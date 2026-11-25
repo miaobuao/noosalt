@@ -1,0 +1,275 @@
+//! Strong typed protocol identifiers, canonical sets, and storage epochs.
+
+use std::fmt;
+
+use crate::cbor::{Decoder, Encoder, WireValue};
+use crate::error::DecodeError;
+
+mod sealed {
+    pub trait ByteOrderedId {}
+}
+
+pub trait ByteOrderedId: sealed::ByteOrderedId + Ord + WireValue {}
+
+macro_rules! define_id32 {
+    ($name:ident) => {
+        #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+        pub struct $name([u8; 32]);
+
+        impl $name {
+            pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+                Self(bytes)
+            }
+
+            pub const fn as_bytes(&self) -> &[u8; 32] {
+                &self.0
+            }
+
+            pub fn to_hex(&self) -> String {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let mut out = String::with_capacity(64);
+                for &b in &self.0 {
+                    out.push(char::from(HEX[usize::from(b >> 4)]));
+                    out.push(char::from(HEX[usize::from(b & 0x0f)]));
+                }
+                out
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}({}..)", stringify!($name), &self.to_hex()[..12])
+            }
+        }
+
+        impl sealed::ByteOrderedId for $name {}
+        impl ByteOrderedId for $name {}
+
+        impl WireValue for $name {
+            fn encode(&self, encoder: &mut Encoder) {
+                encoder.bytes(&self.0);
+            }
+
+            fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+                Ok(Self(decoder.fixed_bytes()?))
+            }
+        }
+    };
+}
+
+define_id32!(UserId);
+define_id32!(DeviceId);
+define_id32!(AccessDomainId);
+define_id32!(DomainControlId);
+define_id32!(ObjectId);
+define_id32!(RecordId);
+define_id32!(SubkeyId);
+define_id32!(GroupId);
+define_id32!(WriteGrantId);
+define_id32!(EndpointId);
+define_id32!(TopicId);
+define_id32!(BlobChunkId);
+define_id32!(ContentHash);
+define_id32!(ChunkFingerprint);
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ObjectNonce([u8; 24]);
+
+impl ObjectNonce {
+    pub const fn from_bytes(bytes: [u8; 24]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 24] {
+        &self.0
+    }
+}
+
+impl WireValue for ObjectNonce {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.bytes(&self.0);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(Self(decoder.fixed_bytes()?))
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Ed25519Signature([u8; 64]);
+
+impl Ed25519Signature {
+    pub const fn from_bytes(bytes: [u8; 64]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 64] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Ed25519Signature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Ed25519Signature(..64B)")
+    }
+}
+
+impl WireValue for Ed25519Signature {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.bytes(&self.0);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(Self(decoder.fixed_bytes()?))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct DeviceRef {
+    pub user: UserId,
+    pub device: DeviceId,
+}
+
+impl WireValue for DeviceRef {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        self.user.encode(encoder);
+        self.device.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        Ok(Self {
+            user: UserId::decode(decoder)?,
+            device: DeviceId::decode(decoder)?,
+        })
+    }
+}
+
+/// Deterministic UTC-day storage time bucket (zero authorization semantics).
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub struct StorageEpoch(pub u32);
+
+impl StorageEpoch {
+    pub fn from_unix_ms(unix_ms: u64) -> Self {
+        let days = unix_ms / 86_400_000;
+        Self(u32::try_from(days).unwrap_or(u32::MAX))
+    }
+}
+
+impl WireValue for StorageEpoch {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(u64::from(self.0));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let raw = decoder.unsigned()?;
+        u32::try_from(raw)
+            .map(Self)
+            .map_err(|_| DecodeError::InvalidValue)
+    }
+}
+
+/// Opaque versioned internal projector type tag (e.g. `core.file@1`, `core.dir@1`, `core.log@1`).
+/// L1 kernel never interprets its payload semantics.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct TypeId(String);
+
+impl TypeId {
+    pub const MAX_LEN: usize = 64;
+
+    pub fn new(raw: impl Into<String>) -> Result<Self, DecodeError> {
+        let s = raw.into();
+        if s.is_empty()
+            || s.len() > Self::MAX_LEN
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'@' | b'-' | b'_'))
+        {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl WireValue for TypeId {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.text(&self.0);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let s = decoder.text(Self::MAX_LEN)?;
+        Self::new(s)
+    }
+}
+
+/// Strictly sorted, duplicate-free canonical set encoded as a deterministic CBOR array.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct CanonicalSet<T: Ord + WireValue>(Vec<T>);
+
+impl<T: Ord + WireValue> Default for CanonicalSet<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T: Ord + WireValue> CanonicalSet<T> {
+    pub fn new(mut members: Vec<T>) -> Self {
+        members.sort();
+        members.dedup();
+        Self(members)
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, value: &T) -> bool {
+        self.0.binary_search(value).is_ok()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.0.iter()
+    }
+
+    pub fn decode_bounded(
+        decoder: &mut Decoder<'_>,
+        max_items: usize,
+    ) -> Result<Self, DecodeError> {
+        let count = decoder.bounded_array_len_max(max_items)?;
+        let mut members = Vec::new();
+        for _ in 0..count {
+            let member = T::decode(decoder)?;
+            if members.last().is_some_and(|last| last >= &member) {
+                return Err(DecodeError::NonCanonical);
+            }
+            members.push(member);
+        }
+        Ok(Self(members))
+    }
+}
+
+impl<T: Ord + WireValue> WireValue for CanonicalSet<T> {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(self.0.len() as u64);
+        for member in &self.0 {
+            member.encode(encoder);
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Self::decode_bounded(decoder, 4096)
+    }
+}

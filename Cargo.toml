@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/protocol-types", "crates/protocol-crypto", "crates/identity-root", "crates/replica-kernel", "crates/net-transport", "crates/device-session", "crates/crdt-doc", "crates/peer-workflows", "crates/local-repository", "crates/platform-keyhost", "crates/peer-transport", "crates/peer-runtime", "crates/space-vfs", "crates/space-vfs-adapters", "crates/space-apps", "crates/sys-apps", "crates/space-shell", "crates/space-shell-wasm", "crates/client-core", "crates/gui-bridge", "crates/test-harness"]
+members = ["crates/protocol-types", "crates/protocol-crypto", "crates/identity-root", "crates/replica-kernel", "crates/net-transport", "crates/device-session", "crates/crdt-doc", "crates/peer-workflows", "crates/local-repository", "crates/platform-keyhost", "crates/peer-transport", "crates/peer-runtime", "crates/space-vfs", "crates/space-vfs-adapters", "crates/space-apps", "crates/sys-apps", "crates/space-shell", "crates/space-shell-wasm", "crates/client-core", "crates/gui-bridge", "crates/test-harness", "crates/protocol-core", "crates/causal-kernel", "crates/node-substrate", "crates/peer-fabric", "crates/space-os"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -9,6 +9,11 @@ rust-version = "1.99"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
+protocol-core = { path = "crates/protocol-core" }
+causal-kernel = { path = "crates/causal-kernel" }
+node-substrate = { path = "crates/node-substrate" }
+peer-fabric = { path = "crates/peer-fabric" }
+space-os = { path = "crates/space-os" }
 client-core = { path = "crates/client-core" }
 crdt-doc = { path = "crates/crdt-doc" }
 space-vfs = { path = "crates/space-vfs" }

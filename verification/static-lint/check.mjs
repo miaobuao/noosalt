@@ -90,6 +90,12 @@ export const WORKSPACE_LAYER_DAG = {
   'gui-bridge': ['client-core', 'platform-keyhost'],
   // Test-only harness (dev-dependencies ONLY; never allowed as a production dep)
   'test-harness': ['identity-root', 'protocol-crypto', 'protocol-types', 'replica-kernel'],
+  // LayeredKernel Strict Adjacent Six-Layer Vertical Backbone (Stage 2A -> Stage 4 cutover)
+  'protocol-core': [],
+  'causal-kernel': ['protocol-core'],
+  'node-substrate': ['causal-kernel'],
+  'peer-fabric': ['node-substrate'],
+  'space-os': ['peer-fabric', 'space-vfs'],
 };
 
 const PURE_DETERMINISTIC_CRATES = [
@@ -100,6 +106,8 @@ const PURE_DETERMINISTIC_CRATES = [
   'device-session',
   'crdt-doc',
   'space-vfs',
+  'protocol-core',
+  'causal-kernel',
 ];
 
 const MIRRORED_LINTS_ALLOWLIST = new Set(['platform-keyhost', 'gui-bridge']);
@@ -504,6 +512,38 @@ export function checkRustPurity(rustFiles) {
     }
     if (/\b(?:std::time::)?SystemTime::now\b/.test(clean) || /\b(?:std::time::)?Instant::now\b/.test(clean)) {
       errors.push(`${relPath}: wall/monotonic clock read (SystemTime::now / Instant::now) is forbidden in ${crateName}`);
+    }
+  }
+
+  // LayeredKernel architectural isolation guards for the new 6-layer vertical backbone
+  const formalCrates = new Set(['protocol-core', 'causal-kernel', 'node-substrate', 'peer-fabric', 'space-os']);
+  for (const { crateName, relPath, text } of rustFiles) {
+    if (!formalCrates.has(crateName)) continue;
+    const clean = stripRustTestsAndComments(text);
+
+    // 1. zstd / zstd_sys strictly isolated to protocol-core/src/blob_compression.rs
+    if (relPath !== 'crates/protocol-core/src/blob_compression.rs' && /\bzstd(?:_sys)?\b/.test(clean)) {
+      errors.push(`${relPath}: zstd usage is strictly isolated to crates/protocol-core/src/blob_compression.rs`);
+    }
+    // 2. L0/L1 pure synchronous: forbid async/Future in protocol-core and causal-kernel
+    if ((crateName === 'protocol-core' || crateName === 'causal-kernel') && /\basync\s+fn\b/.test(clean)) {
+      errors.push(`${relPath}: async fn is forbidden in pure synchronous L0/L1 crate ${crateName}`);
+    }
+    // 3. L2/L3 zero vendor leakage (iroh / rusqlite / web_sys)
+    if ((crateName === 'node-substrate' || crateName === 'peer-fabric')
+      && /\b(?:iroh|rusqlite|web_sys)\b/.test(clean)) {
+      errors.push(`${relPath}: vendor driver dependency (iroh/rusqlite/web_sys) is forbidden in ${crateName}`);
+    }
+    // 4. L4 space-os strict internal unidirectional isolation: projectors -> vfs -> runtime_services
+    if (relPath === 'crates/space-os/src/projectors.rs' && /\bcrate::(?:vfs|runtime_services)\b/.test(clean)) {
+      errors.push(`${relPath}: space-os::projectors must not depend on vfs or runtime_services`);
+    }
+    if (relPath === 'crates/space-os/src/vfs.rs' && /\bcrate::runtime_services\b/.test(clean)) {
+      errors.push(`${relPath}: space-os::vfs must not depend on runtime_services`);
+    }
+    // 5. L0-L4 zero single-app privileged concepts
+    if (/\b(?:CrdtDoc|loro)\b|com\.noosalt\.conversations/.test(clean)) {
+      errors.push(`${relPath}: single-app privileged concept (CrdtDoc/loro/conversations) is forbidden in LayeredKernel L0-L4`);
     }
   }
   return errors;

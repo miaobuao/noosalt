@@ -1,0 +1,52 @@
+//! L1 Verifiable Pure Synchronous Kernel:
+//! - 100% pure synchronous, zero `Future`/`async`, zero IO, zero clocks, zero `HashMap`/`HashSet`.
+//! - Four orthogonal primitives (`Identity`, `AccessDomain`, `Blob`, `CausalObject`)
+//!   + single semantic admission entry (`Kernel::accept_record`).
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::let_underscore_must_use
+    )
+)]
+
+pub mod blob;
+pub mod causal;
+pub mod domain;
+pub mod error;
+pub mod identity;
+
+pub use blob::{
+    BlobRef, ChunkDescriptor, CipherHeaderV1, CipherKind, CipherObjectV1, SealedChunk, open_chunk,
+    read_blob_range, seal_chunk,
+};
+pub use causal::{
+    AcceptOutcome, BaseWritePolicy, CommittedAckRootEntry, DagPolicy, GcMarkCheckpoint,
+    GcStepOutcome, InboundState, Kernel, LocalWorkEntry, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS,
+    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1, ObjectState,
+    RecordBodyV1, RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RefScope, RetentionRef,
+    SignedRecordV1, SubkeyClaimV1, WritePolicy,
+};
+pub use domain::{
+    DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainState, DomainVisibility, Role,
+    WriteGrantSpec,
+};
+pub use error::KernelError;
+pub use identity::{
+    DeviceIdentity, HandshakeAuth, HandshakeHello, PeerCaps, PeerHandshakeInitiator,
+    PeerHandshakeResponder, StorageClass, UserControlOp, UserControlRecordV1, UserControlState,
+    UserIdentity, VerifiedPeerLink,
+};
+
+// Transparent re-export of L0 pure value handles.
+pub use protocol_core::{
+    AccessDomainId, AeadBox, BlobChunkId, BlobCompressionPolicy, BlobCompressionPreset,
+    BlobCompressionV1, CanonicalSet, ChunkFingerprint, ContentHash, CoreError, DecodeError,
+    Decoder, DeviceId, DeviceRef, DomainControlId, DomainIndexKey, Ed25519Signature, Encoder,
+    EndpointId, FastCdcSplit, GroupId, MAX_CHUNK_BYTES, ObjectId, ObjectNonce, PhaseSecret,
+    RecordId, SchemaVersion, SigningKeyPair, StorageEpoch, SubkeyId, SymmetricKey, TopicId, TypeId,
+    UserId, WireValue, WriteGrantId, aead_decrypt, aead_encrypt, derive_content_hash,
+    derive_topic_keys, split_fastcdc, verify_ed25519,
+};
