@@ -1,0 +1,463 @@
+import type {
+  RequestResponseCapability,
+  RuntimeRequestKind,
+  RuntimeRequestPayload,
+  RuntimeRequestRecord,
+  RuntimeRequestResolution,
+  ThreadOriginKind,
+  ThreadPolicy,
+  ToolEffect,
+} from "../../domain/types.ts";
+export {
+  assertAgentPolicyTransition,
+  assertCanDriveThread,
+  assertChildPolicy,
+  assertPeerCreatePolicy,
+  assertPolicyWithinCeiling,
+  INTERACTION_MODE_RANK,
+  isInteractionModeBroader,
+  isRuntimeModeBroader,
+  RUNTIME_MODE_RANK,
+  type CallerAuthority,
+} from "../../domain/policy.ts";
+import type { Plugin } from "../../kernel/kernel.ts";
+import { TOKENS } from "../../kernel/tokens.ts";
+import { generateUuid } from "../../utils/id.ts";
+
+export interface PolicyGateInput {
+  threadId: string;
+  originKind: ThreadOriginKind;
+  policy: ThreadPolicy;
+  toolCallId: string;
+  parentToolCallId?: string;
+  toolName: string;
+  effect: ToolEffect;
+  readOnlyHint?: boolean;
+  supportsReadOnlySandbox?: boolean;
+  allowSubagent?: boolean;
+  args: Record<string, unknown>;
+  diffPreview?: { diff: string; addedLines: number; removedLines: number };
+}
+
+export type PolicyGateOutcome =
+  | { allowed: true }
+  | { allowed: false; code: string; reason: string; feedback?: string };
+
+export interface OpenRequestInput {
+  threadId: string;
+  kind: RuntimeRequestKind;
+  payload: RuntimeRequestPayload;
+  /** Maximum ms to hold open synchronously before downgrading to offline `message` capability. `null` waits indefinitely (tool approval). */
+  syncWaitMs?: number | null;
+}
+
+export interface OpenRequestOutcome {
+  requestId: string;
+  resolved: boolean;
+  resolution?: RuntimeRequestResolution;
+}
+
+export interface PermissionService {
+  setSyncWaitTimeoutMs(ms: number): void;
+  getSyncWaitTimeoutMs(): number;
+  getPendingPolicyIntent(threadId: string): Partial<ThreadPolicy> | null;
+  stagePolicyChange(
+    threadId: string,
+    patch: Partial<ThreadPolicy>,
+    opts?: { immediate?: boolean },
+  ): Promise<ThreadPolicy>;
+  commitPendingPolicyIntents(threadId: string): Promise<ThreadPolicy | null>;
+  isToolSessionApproved(threadId: string, toolName: string): boolean;
+  listPendingRequests(threadId?: string): RuntimeRequestRecord[];
+  openRequest(input: OpenRequestInput): Promise<OpenRequestOutcome>;
+  resolveRequest(
+    requestId: string,
+    resolution: RuntimeRequestResolution,
+  ): Promise<RuntimeRequestRecord | null>;
+  cancelPendingForThread(threadId: string, reason?: string): Promise<void>;
+  checkPolicyGate(input: PolicyGateInput): Promise<PolicyGateOutcome>;
+}
+
+export const permissionPlugin: Plugin = {
+  id: "core:permissions",
+  name: "Unified PolicyGate & Durable Request Manager",
+  setup(kernel) {
+    const bus = kernel.require(TOKENS.eventBus);
+    const threads = kernel.require(TOKENS.threads);
+    const contextRegistry = kernel.require(TOKENS.context);
+
+    let defaultSyncWaitMs = 1500;
+    const pendingPolicyIntents = new Map<string, Partial<ThreadPolicy>>();
+    const sessionApprovedTools = new Map<string, Set<string>>();
+
+    interface LiveWaiter {
+      requestId: string;
+      threadId: string;
+      resolve: (res: RuntimeRequestResolution) => void;
+    }
+    const liveWaiters = new Map<string, LiveWaiter>();
+
+    const unregPolicySection = contextRegistry.registerSection({
+      key: "thread.policy",
+      layer: "runtime_fact",
+      ownerPluginId: "core:permissions",
+      priority: 20,
+      render: ({ policy }) => {
+        const lines = [
+          `runtimeMode: ${policy.runtimeMode}`,
+          `interactionMode: ${policy.interactionMode}`,
+          `maxDelegationDepth: ${policy.maxDelegationDepth}`,
+        ];
+        if (policy.interactionMode === "plan") {
+          lines.push(
+            "PLAN MODE ACTIVE: Explore read-only only. Mutating workspace files or external writes are blocked, and bash runs in a read-only VFS sandbox (all writes denied) until the user approves your plan via propose_plan.",
+          );
+        }
+        return lines.join("\n");
+      },
+    });
+
+    const unsubThreadDelete = bus.on("thread:changed", ({ threadId, kind }) => {
+      if (kind !== "deleted") return;
+      pendingPolicyIntents.delete(threadId);
+      sessionApprovedTools.delete(threadId);
+      for (const [reqId, waiter] of Array.from(liveWaiters.entries())) {
+        if (waiter.threadId === threadId) {
+          waiter.resolve({ decision: "cancel" });
+          liveWaiters.delete(reqId);
+        }
+      }
+    });
+
+    kernel.onDispose(() => {
+      unsubThreadDelete();
+      for (const waiter of liveWaiters.values()) {
+        waiter.resolve({ decision: "cancel" });
+      }
+      liveWaiters.clear();
+      pendingPolicyIntents.clear();
+      sessionApprovedTools.clear();
+      unregPolicySection();
+    });
+
+    const isMutatingEffect = (effect: ToolEffect, readOnlyHint?: boolean): boolean => {
+      if (effect === "write" || effect === "exec") return true;
+      if (effect === "external") return !readOnlyHint;
+      return false;
+    };
+
+    const service: PermissionService = {
+      setSyncWaitTimeoutMs(ms) {
+        defaultSyncWaitMs = Math.max(0, ms);
+      },
+
+      getSyncWaitTimeoutMs() {
+        return defaultSyncWaitMs;
+      },
+
+      getPendingPolicyIntent(threadId) {
+        return pendingPolicyIntents.get(threadId) ?? null;
+      },
+
+      async stagePolicyChange(threadId, patch, opts) {
+        const current = await threads.get(threadId);
+        const isActiveRun =
+          current.status === "running" || current.status === "queued";
+
+        if (isActiveRun && opts?.immediate !== true) {
+          const prevIntent = pendingPolicyIntents.get(threadId) ?? {};
+          const mergedIntent = { ...prevIntent, ...patch };
+          pendingPolicyIntents.set(threadId, mergedIntent);
+          const previewPolicy: ThreadPolicy = {
+            ...current.policy,
+            ...mergedIntent,
+          };
+          bus.emit("policy:changed", {
+            threadId,
+            policy: previewPolicy,
+            staged: true,
+          });
+          return previewPolicy;
+        }
+
+        const prevPending = pendingPolicyIntents.get(threadId);
+        pendingPolicyIntents.delete(threadId);
+        const nextPolicy: ThreadPolicy = {
+          ...current.policy,
+          ...prevPending,
+          ...patch,
+        };
+        await threads.patchMeta(threadId, { policy: nextPolicy });
+        contextRegistry.markDirty("policy:updated", {
+          threadId,
+          layer: "runtime_fact",
+          sectionKey: "thread.policy",
+        });
+        bus.emit("policy:changed", {
+          threadId,
+          policy: nextPolicy,
+          staged: false,
+        });
+        return nextPolicy;
+      },
+
+      async commitPendingPolicyIntents(threadId) {
+        const intent = pendingPolicyIntents.get(threadId);
+        if (!intent) return null;
+        pendingPolicyIntents.delete(threadId);
+        const current = await threads.get(threadId);
+        const nextPolicy: ThreadPolicy = { ...current.policy, ...intent };
+        await threads.patchMeta(threadId, { policy: nextPolicy });
+        contextRegistry.markDirty("policy:committed", {
+          threadId,
+          layer: "runtime_fact",
+          sectionKey: "thread.policy",
+        });
+        bus.emit("policy:changed", {
+          threadId,
+          policy: nextPolicy,
+          staged: false,
+        });
+        return nextPolicy;
+      },
+
+      isToolSessionApproved(threadId, toolName) {
+        return sessionApprovedTools.get(threadId)?.has(toolName) ?? false;
+      },
+
+      listPendingRequests(threadId) {
+        return threads.listPendingRequests(threadId);
+      },
+
+      async openRequest(input) {
+        const requestId = `req_${generateUuid()}`;
+        const initialCap: RequestResponseCapability = "live";
+        await threads.append(input.threadId, {
+          type: "request.opened",
+          requestId,
+          kind: input.kind,
+          payload: input.payload,
+          responseCapability: initialCap,
+        });
+
+        const waitMs =
+          input.kind === "approval"
+            ? input.syncWaitMs ?? null
+            : input.syncWaitMs !== undefined
+              ? input.syncWaitMs
+              : defaultSyncWaitMs;
+
+        if (waitMs === 0) {
+          await threads.append(input.threadId, {
+            type: "request.opened",
+            requestId,
+            kind: input.kind,
+            payload: input.payload,
+            responseCapability: "message",
+          });
+          return { requestId, resolved: false };
+        }
+
+        return await new Promise<OpenRequestOutcome>((resolveOutcome) => {
+          let settled = false;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+
+          liveWaiters.set(requestId, {
+            requestId,
+            threadId: input.threadId,
+            resolve: (resolution) => {
+              if (settled) return;
+              settled = true;
+              if (timer !== undefined) clearTimeout(timer);
+              liveWaiters.delete(requestId);
+              resolveOutcome({ requestId, resolved: true, resolution });
+            },
+          });
+
+          if (waitMs !== null && waitMs > 0) {
+            timer = setTimeout(async () => {
+              if (settled) return;
+              settled = true;
+              liveWaiters.delete(requestId);
+              try {
+                await threads.append(input.threadId, {
+                  type: "request.opened",
+                  requestId,
+                  kind: input.kind,
+                  payload: input.payload,
+                  responseCapability: "message",
+                });
+              } catch {
+                // Thread might be deleted
+              }
+              resolveOutcome({ requestId, resolved: false });
+            }, waitMs);
+          }
+        });
+      },
+
+      async resolveRequest(requestId, resolution) {
+        const pending = threads.listPendingRequests().find((r) => r.requestId === requestId);
+        if (!pending) return null;
+
+        const nextStatus =
+          resolution.decision === "cancel" ? "cancelled" : "resolved";
+
+        const { state } = await threads.append(pending.threadId, {
+          type: "request.resolved",
+          requestId,
+          status: nextStatus,
+          resolution,
+        });
+
+        if (
+          pending.kind === "approval" &&
+          resolution.decision === "approve_session" &&
+          "toolName" in pending.payload
+        ) {
+          let approved = sessionApprovedTools.get(pending.threadId);
+          if (!approved) {
+            approved = new Set();
+            sessionApprovedTools.set(pending.threadId, approved);
+          }
+          approved.add(pending.payload.toolName);
+        }
+
+        const updatedRecord =
+          state.requests.find((r) => r.requestId === requestId) ?? null;
+
+        const waiter = liveWaiters.get(requestId);
+        const hadLiveWaiter = Boolean(waiter);
+
+        await bus.runHook("request_resolved", {
+          request: pending,
+          resolution,
+          threadState: state,
+          hadLiveWaiter,
+        });
+
+        if (waiter) {
+          waiter.resolve(resolution);
+          return updatedRecord;
+        }
+
+        // Offline / timed-out resumption via clean request_resume message
+        if (pending.responseCapability === "message" && resolution.decision !== "cancel") {
+          const delegation = kernel.optional(TOKENS.delegation);
+          if (delegation && typeof delegation.resumeFromRequest === "function") {
+            void delegation
+              .resumeFromRequest(pending.threadId, pending, resolution)
+              .catch((err) => {
+                bus.emit("ui:notify", {
+                  level: "error",
+                  message: err instanceof Error ? err.message : String(err),
+                });
+              });
+          }
+        }
+
+        return updatedRecord;
+      },
+
+      async cancelPendingForThread(threadId, _reason) {
+        const pending = threads
+          .listPendingRequests(threadId)
+          .filter((r) => r.kind === "approval" || liveWaiters.has(r.requestId));
+        for (const req of pending) {
+          const waiter = liveWaiters.get(req.requestId);
+          if (waiter) {
+            waiter.resolve({ decision: "cancel" });
+          }
+          await threads.append(threadId, {
+            type: "request.resolved",
+            requestId: req.requestId,
+            status: "cancelled",
+            resolution: { decision: "cancel" },
+          });
+        }
+      },
+
+      async checkPolicyGate(input) {
+        if (input.originKind === "subagent" && input.allowSubagent === false) {
+          return {
+            allowed: false,
+            code: "DELEGATED_CALLER",
+            reason: `Subagent threads cannot invoke "${input.toolName}" (${input.originKind} caller). Report findings or return control to the parent thread instead.`,
+          };
+        }
+
+        if (!isMutatingEffect(input.effect, input.readOnlyHint)) {
+          return { allowed: true };
+        }
+
+        if (
+          input.supportsReadOnlySandbox &&
+          (input.policy.interactionMode === "plan" ||
+            input.policy.runtimeMode === "read-only")
+        ) {
+          return { allowed: true };
+        }
+
+        if (input.policy.interactionMode === "plan") {
+          return {
+            allowed: false,
+            code: "PLAN_MODE_READONLY",
+            reason: `Blocked "${input.toolName}": thread is currently in plan interactionMode. Complete read-only exploration and call propose_plan to request approval before mutating files or running commands.`,
+          };
+        }
+
+        if (input.policy.runtimeMode === "read-only") {
+          return {
+            allowed: false,
+            code: "READ_ONLY_MODE",
+            reason: `Blocked "${input.toolName}": thread runtimeMode is read-only.`,
+          };
+        }
+
+        if (input.policy.runtimeMode === "auto") {
+          return { allowed: true };
+        }
+
+        if (this.isToolSessionApproved(input.threadId, input.toolName)) {
+          return { allowed: true };
+        }
+
+        const outcome = await this.openRequest({
+          threadId: input.threadId,
+          kind: "approval",
+          payload: {
+            toolCallId: input.toolCallId,
+            ...(input.parentToolCallId ? { parentToolCallId: input.parentToolCallId } : {}),
+            toolName: input.toolName,
+            args: input.args,
+            ...(input.diffPreview ? { diffPreview: input.diffPreview } : {}),
+          },
+          syncWaitMs: null,
+        });
+
+        const decision = outcome.resolution?.decision ?? "cancel";
+        if (decision === "approve_once" || decision === "approve_session") {
+          return { allowed: true };
+        }
+        const feedback = outcome.resolution?.feedback?.trim();
+        if (decision === "cancel") {
+          return {
+            allowed: false,
+            code: "CANCELLED",
+            reason: `Tool "${input.toolName}" cancelled before execution.`,
+          };
+        }
+        return {
+          allowed: false,
+          code: "USER_DECLINED",
+          reason: feedback
+            ? `User declined tool "${input.toolName}": ${feedback}`
+            : `User declined execution of tool "${input.toolName}".`,
+          ...(feedback ? { feedback } : {}),
+        };
+      },
+    };
+
+    kernel.provide(TOKENS.permissions, service);
+  },
+};

@@ -1,0 +1,35 @@
+import type { Plugin } from "../../../../kernel/kernel.ts";
+import { TOKENS } from "../../../../kernel/tokens.ts";
+import {
+  BASH_TOOL_DESCRIPTION,
+  createBashTool,
+  type BashToolShell,
+} from "./bashTool.ts";
+
+export function createShellToolsPlugin(shell: BashToolShell): Plugin {
+  return {
+    id: "tools:shell",
+    name: "Workspace Shell Toolset",
+    setup(kernel) {
+      const registry = kernel.require(TOKENS.tools);
+      const dispose = registry.registerTool({
+        id: "tools:shell:bash",
+        name: "bash",
+        description: BASH_TOOL_DESCRIPTION,
+        namespace: "shell",
+        effect: "exec",
+        exposure: "direct",
+        readOnlyHint: false,
+        supportsReadOnlySandbox: true,
+        pluginId: "tools:shell",
+        create: (ctx) =>
+          createBashTool(shell, {
+            readOnly:
+              ctx.policy.interactionMode === "plan" ||
+              ctx.policy.runtimeMode === "read-only",
+          }),
+      });
+      return () => dispose();
+    },
+  };
+}

@@ -1,0 +1,776 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import vm from "node:vm";
+import { createKernel } from "../src/kernel/kernel.ts";
+import { TOKENS } from "../src/kernel/tokens.ts";
+import { createConfigPlugin } from "../src/plugins/core/configPlugin.ts";
+import { createContextRegistryPlugin } from "../src/plugins/core/contextRegistryPlugin.ts";
+import { eventBusPlugin } from "../src/plugins/core/eventBusPlugin.ts";
+import { permissionPlugin } from "../src/plugins/core/permissionPlugin.ts";
+import { createThreadStorePlugin } from "../src/plugins/core/threadStorePlugin.ts";
+import { createToolRegistryPlugin } from "../src/plugins/core/toolRegistryPlugin.ts";
+import { createWorkspacePlugin } from "../src/plugins/core/workspacePlugin.ts";
+import {
+  createCodemodeTool,
+  createWorkerCodemodeExecutor,
+} from "../src/plugins/features/codemode/codemodeSandbox.ts";
+import { createUserExtensionsPlugin } from "../src/plugins/features/userExtensionsPlugin.ts";
+import {
+  createSealedWorkerScript,
+  defaultBlobWorkerFactory,
+  spawnWorkerSandbox,
+} from "../src/runtime/workerSandbox.ts";
+
+function createVmWorkerFactory({ omitAddEventListener = false } = {}) {
+  const stats = {
+    spawned: 0,
+    terminated: 0,
+    cleanedUp: 0,
+    errors: [],
+  };
+
+  const workerFactory = (workerSource) => {
+    stats.spawned += 1;
+    let terminated = false;
+    let cleanedUp = false;
+    const msgListeners = new Set();
+    const activeTimeouts = new Set();
+    const activeIntervals = new Set();
+
+    const vmSetTimeout = (fn, delay, ...args) => {
+      const id = setTimeout(() => {
+        activeTimeouts.delete(id);
+        if (!terminated && typeof fn === "function") fn(...args);
+      }, delay);
+      activeTimeouts.add(id);
+      return id;
+    };
+    const vmClearTimeout = (id) => {
+      activeTimeouts.delete(id);
+      clearTimeout(id);
+    };
+    const vmSetInterval = (fn, delay, ...args) => {
+      const id = setInterval(() => {
+        if (!terminated && typeof fn === "function") fn(...args);
+      }, delay);
+      activeIntervals.add(id);
+      return id;
+    };
+    const vmClearInterval = (id) => {
+      activeIntervals.delete(id);
+      clearInterval(id);
+    };
+
+    const sandbox = Object.assign(Object.create(null), {
+      self: null,
+      globalThis: null,
+      onmessage: null,
+      setTimeout: vmSetTimeout,
+      clearTimeout: vmClearTimeout,
+      setInterval: vmSetInterval,
+      clearInterval: vmClearInterval,
+      fetch: () => Promise.reject(new Error("real fetch")),
+      XMLHttpRequest: function XMLHttpRequest() {},
+      WebSocket: function WebSocket() {},
+      Worker: function Worker() {},
+      importScripts: () => {},
+      location: { href: "https://example.invalid/" },
+      navigator: { userAgent: "test" },
+      indexedDB: {},
+      queueMicrotask,
+    });
+
+    if (!omitAddEventListener) {
+      sandbox.addEventListener = (type, fn) => {
+        if (type === "message" && typeof fn === "function") msgListeners.add(fn);
+      };
+      sandbox.removeEventListener = (type, fn) => {
+        if (type === "message") msgListeners.delete(fn);
+      };
+    }
+
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+
+    const worker = {
+      onmessage: null,
+      onerror: null,
+      postMessage(data) {
+        if (terminated) return;
+        const cloned = structuredClone(data);
+        queueMicrotask(() => {
+          if (terminated) return;
+          const ev = { data: cloned };
+          if (typeof sandbox.onmessage === "function") sandbox.onmessage(ev);
+          for (const fn of Array.from(msgListeners)) fn(ev);
+        });
+      },
+      terminate() {
+        if (terminated) return;
+        terminated = true;
+        stats.terminated += 1;
+        for (const id of activeTimeouts) clearTimeout(id);
+        for (const id of activeIntervals) clearInterval(id);
+        activeTimeouts.clear();
+        activeIntervals.clear();
+      },
+    };
+
+    sandbox.postMessage = (data) => {
+      if (terminated) return;
+      const cloned = structuredClone(data);
+      queueMicrotask(() => {
+        if (terminated) return;
+        worker.onmessage?.({ data: cloned });
+      });
+    };
+
+    const ctx = vm.createContext(sandbox);
+    queueMicrotask(() => {
+      if (terminated) return;
+      try {
+        vm.runInContext(workerSource, ctx);
+      } catch (err) {
+        if (!terminated) {
+          const message = err instanceof Error ? err.message : String(err);
+          stats.errors.push(message);
+          worker.onerror?.({ message });
+        }
+      }
+    });
+
+    return {
+      worker,
+      cleanupUrl() {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        stats.cleanedUp += 1;
+      },
+    };
+  };
+
+  return { workerFactory, stats };
+}
+
+function createMinimalPluginEnv(initialFiles = []) {
+  const files = new Map(initialFiles);
+  const dirs = new Set(["/ctx", "/ctx/work", "/home", "/home/sessions", "/home/extensions", "/var", "/var/sessions"]);
+
+  const vfs = {
+    async mounts() {
+      return [];
+    },
+    async stat(p) {
+      if (dirs.has(p)) return { kind: "Directory", size: 0 };
+      if (files.has(p)) return { kind: "File", size: String(files.get(p)).length };
+      throw new Error(`ENOENT: ${p}`);
+    },
+    async readdir(dir) {
+      if (!dirs.has(dir)) throw new Error(`ENOENT dir: ${dir}`);
+      const prefix = dir.endsWith("/") ? dir : `${dir}/`;
+      const out = [];
+      for (const [p, val] of files.entries()) {
+        if (p.startsWith(prefix)) {
+          const rest = p.slice(prefix.length);
+          if (!rest.includes("/")) out.push({ name: rest, kind: "File", size: String(val).length });
+        }
+      }
+      return out;
+    },
+    async readText(p) {
+      if (!files.has(p)) throw new Error(`ENOENT: ${p}`);
+      return String(files.get(p));
+    },
+    async writeText(p, text) {
+      files.set(p, text);
+    },
+    async mkdir(p) {
+      dirs.add(p);
+    },
+  };
+
+  const api = {
+    vfs,
+    http: {
+      async fetch() {
+        return { ok: false, status: 404, contentType: "text/plain", text: () => "" };
+      },
+      async stream() {
+        throw new Error("unused");
+      },
+    },
+    shell: {
+      async exec() {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    },
+    crdt: {
+      async open() {
+        return { text: "", opCount: 0 };
+      },
+      async edit() {
+        return { text: "", opCount: 0 };
+      },
+    },
+  };
+
+  return { api, vfs, files };
+}
+
+test("workerSandbox: bidirectional RPC, events, lockdown, addEventListener & onmessage fallback", async () => {
+  assert.throws(
+    () =>
+      createSealedWorkerScript({
+        userSource: "}); globalThis.pwned = true; (() => {",
+        blockTimers: true,
+        runtimeBody: "",
+      }),
+    /Unexpected '\}'/i,
+  );
+
+  for (const omitAddEventListener of [false, true]) {
+    const vmBridge = createVmWorkerFactory({ omitAddEventListener });
+    const source = createSealedWorkerScript({
+      userSource: `
+        const blocked = {
+          fetch: typeof globalThis.fetch === "undefined",
+          xhr: typeof globalThis.XMLHttpRequest === "undefined",
+          ws: typeof globalThis.WebSocket === "undefined",
+          worker: typeof globalThis.Worker === "undefined",
+          timer: typeof globalThis.setTimeout === "undefined",
+          postMessage: typeof globalThis.postMessage === "undefined",
+          callHost: typeof callHost === "undefined",
+          onHostCall: typeof onHostCall === "undefined",
+          emit: typeof emit === "undefined",
+          onEvent: typeof onEvent === "undefined",
+        };
+        let protoFrozen = false;
+        try { Object.prototype.polluted = 1; } catch { protoFrozen = true; }
+        const obj = {};
+        obj.toString = () => "override-ok";
+        let onmessageLocked = true;
+        if (${omitAddEventListener}) {
+          onmessageLocked = false;
+          try { globalThis.onmessage = () => {}; } catch { onmessageLocked = true; }
+        }
+        return __report({ blocked, protoFrozen, overrideOk: obj.toString(), onmessageLocked });
+      `,
+      blockTimers: true,
+      config: { greeting: "hello" },
+      runtimeBody: `
+        let latestReport = null;
+        const receivedEvents = [];
+        onEvent("host_ping", (payload) => {
+          receivedEvents.push(payload);
+          emit("worker_pong", { echo: payload, greeting: __config.greeting });
+        });
+        onHostCall(async (method, params) => {
+          if (method === "sum") {
+            const extra = await callHost("host_bonus", { base: params.a + params.b });
+            return { total: params.a + params.b + extra, events: receivedEvents, report: latestReport };
+          }
+          if (method === "fail_sync") {
+            throw new __TypeError("sync boom");
+          }
+          if (method === "slow") {
+            return new __Promise(() => {});
+          }
+          throw new __Error("unknown:" + method);
+        });
+        globalThis.__report = (r) => { latestReport = r; };
+      `,
+    });
+
+    const sandbox = spawnWorkerSandbox({
+      source,
+      workerFactory: vmBridge.workerFactory,
+      label: "TestSandbox",
+    });
+
+    const hostBonusSignals = [];
+    sandbox.onCall("host_bonus", async (params, signal) => {
+      hostBonusSignals.push(signal);
+      return Number(params.base) * 2;
+    });
+
+    const pongs = [];
+    sandbox.onEvent("worker_pong", (payload) => pongs.push(payload));
+    sandbox.emit("host_ping", { seq: 1 });
+
+    const sumRes = await sandbox.call("sum", { a: 2, b: 3 });
+    assert.equal(sumRes.total, 15);
+    assert.deepEqual(sumRes.events, [{ seq: 1 }]);
+    assert.deepEqual(sumRes.report, {
+      blocked: {
+        fetch: true,
+        xhr: true,
+        ws: true,
+        worker: true,
+        timer: true,
+        postMessage: true,
+        callHost: true,
+        onHostCall: true,
+        emit: true,
+        onEvent: true,
+      },
+      protoFrozen: true,
+      overrideOk: "override-ok",
+      onmessageLocked: true,
+    });
+    assert.deepEqual(pongs, [{ echo: { seq: 1 }, greeting: "hello" }]);
+    assert.equal(hostBonusSignals.length, 1);
+    assert.equal(hostBonusSignals[0].aborted, false);
+
+    await assert.rejects(() => sandbox.call("fail_sync"), /sync boom/);
+    await assert.rejects(() => sandbox.call("slow", {}, { timeoutMs: 25 }), /TestSandbox timed out after 25ms/);
+
+    const ac = new AbortController();
+    const abortedCall = sandbox.call("slow", {}, { signal: ac.signal });
+    ac.abort();
+    await assert.rejects(() => abortedCall, /TestSandbox call aborted/);
+
+    const pendingAtDispose = sandbox.call("slow");
+    sandbox.dispose("manual shutdown");
+    sandbox.dispose("idempotent second call");
+    await assert.rejects(() => pendingAtDispose, /manual shutdown/);
+    assert.equal(sandbox.disposed, true);
+    assert.equal(sandbox.signal.aborted, true);
+    assert.equal(vmBridge.stats.terminated, 1);
+    assert.equal(vmBridge.stats.cleanedUp, 1);
+  }
+});
+
+test("workerSandbox: overall timeout, AbortSignal termination, and defaultBlobWorkerFactory cleanup", async () => {
+  const vmBridge = createVmWorkerFactory();
+  const hangSource = createSealedWorkerScript({
+    userSource: "return 1;",
+    blockTimers: false,
+    runtimeBody: `
+      onHostCall(async (method) => {
+        if (method === "hang_on_host") {
+          return await callHost("wait_forever", {});
+        }
+      });
+    `,
+  });
+
+  // 1) Overall timeoutMs aborts in-flight host call signal, terminates worker, emits timeout error
+  let hostCallSignal;
+  const timedSandbox = spawnWorkerSandbox({
+    source: hangSource,
+    workerFactory: vmBridge.workerFactory,
+    timeoutMs: 30,
+    label: "Timed",
+  });
+  timedSandbox.onCall("wait_forever", (_params, signal) => {
+    hostCallSignal = signal;
+    return new Promise(() => {});
+  });
+  const errors = [];
+  timedSandbox.onError((info) => errors.push(info));
+  const rpcPromise = timedSandbox.call("hang_on_host");
+  await assert.rejects(() => rpcPromise, /Timed timed out after 30 ms/);
+  assert.equal(hostCallSignal.aborted, true);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].kind, "timeout");
+  assert.equal(vmBridge.stats.terminated, 1);
+  assert.equal(vmBridge.stats.cleanedUp, 1);
+
+  // 2) Pre-aborted signal does not even spawn a worker and immediately notifies onError
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const preSandbox = spawnWorkerSandbox({
+    source: hangSource,
+    workerFactory: vmBridge.workerFactory,
+    signal: preAborted.signal,
+  });
+  assert.equal(vmBridge.stats.spawned, 1);
+  assert.equal(preSandbox.disposed, true);
+  const preErrors = [];
+  preSandbox.onError((info) => preErrors.push(info));
+  assert.equal(preErrors.length, 1);
+  assert.equal(preErrors[0].kind, "aborted");
+
+  // 3) defaultBlobWorkerFactory creates Blob URL, cleans up idempotently, and cleans up if Worker() throws
+  const prevBlob = globalThis.Blob;
+  const prevWorker = globalThis.Worker;
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  const revoked = [];
+  const createdBlobs = [];
+  let throwOnWorker = false;
+  globalThis.Blob = class MockBlob {
+    constructor(parts, opts) {
+      this.text = parts.join("");
+      this.type = opts?.type;
+      createdBlobs.push(this);
+    }
+  };
+  URL.createObjectURL = () => "blob:mock-1";
+  URL.revokeObjectURL = (u) => revoked.push(u);
+  globalThis.Worker = class MockWorker {
+    constructor(url) {
+      if (throwOnWorker) throw new Error("CSP blocked");
+      this.url = url;
+      this.onmessage = null;
+      this.onerror = null;
+    }
+    postMessage() {}
+    terminate() {}
+  };
+  try {
+    const built = defaultBlobWorkerFactory("/* worker */");
+    assert.equal(createdBlobs.length, 1);
+    assert.equal(createdBlobs[0].type, "text/javascript");
+    built.cleanupUrl?.();
+    built.cleanupUrl?.();
+    assert.deepEqual(revoked, ["blob:mock-1"]);
+
+    throwOnWorker = true;
+    assert.throws(() => defaultBlobWorkerFactory("/* fail */"), /CSP blocked/);
+    assert.deepEqual(revoked, ["blob:mock-1", "blob:mock-1"]);
+  } finally {
+    globalThis.Blob = prevBlob;
+    globalThis.Worker = prevWorker;
+    URL.createObjectURL = prevCreate;
+    URL.revokeObjectURL = prevRevoke;
+  }
+});
+
+test("codemodeSandbox: end-to-end worker execution, lockdown, tools, store/load, exit, timeout & abort", async () => {
+  for (const omitAddEventListener of [false, true]) {
+    const vmBridge = createVmWorkerFactory({ omitAddEventListener });
+    const executor = createWorkerCodemodeExecutor(vmBridge.workerFactory);
+    const echoTool = {
+      name: "read_note",
+      label: "read_note",
+      description: "Read a note by id",
+      parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      async execute(_callId, args) {
+        if (args.id === "boom") {
+          return { content: [{ type: "text", text: "missing note" }], isError: true };
+        }
+        return { content: [{ type: "text", text: `note:${args.id}` }] };
+      },
+    };
+
+    let persistedStore = { existing: "yes" };
+    const codemode = createCodemodeTool({
+      getCallableTools: () => [echoTool],
+      readStore: () => ({ ...persistedStore }),
+      onStoreWrites: async (delta) => {
+        const next = { ...persistedStore };
+        for (const k of delta.delete) delete next[k];
+        Object.assign(next, delta.set);
+        persistedStore = next;
+      },
+      executor,
+    });
+
+    // 1) Normal run with lockdown assertions, tools, searchTools, describeTool, store/load, text, console
+    const res1 = await codemode.execute("cm_1", {
+      code: `
+        const blocked = {
+          fetch: typeof fetch === "undefined",
+          xhr: typeof XMLHttpRequest === "undefined",
+          worker: typeof Worker === "undefined",
+          setTimeout: typeof setTimeout === "undefined",
+          setInterval: typeof setInterval === "undefined",
+          postMessage: typeof postMessage === "undefined",
+          callHost: typeof callHost === "undefined",
+        };
+        let protoFrozen = false;
+        try { Object.prototype.evil = 1; } catch { protoFrozen = true; }
+        const o = {};
+        o.toString = () => "safe-override";
+        const note = await tools.read_note({ id: "42" });
+        const errMsg = await tools.read_note({ id: "boom" }).catch((e) => e.message);
+        let typoMsg = "";
+        try { tools.read_notee(); } catch (e) { typoMsg = e.message; }
+        const searchHits = await searchTools("note", { limit: 3 });
+        const desc = await describeTool("read_note");
+        const prev = load("existing");
+        store("existing", undefined);
+        store("saved", { count: 7 });
+        text("alpha");
+        console.warn("log-line", 99);
+        return {
+          blocked,
+          protoFrozen,
+          override: o.toString(),
+          note,
+          errMsg,
+          typoMsg,
+          searchHits: searchHits.length,
+          hasDecl: desc.includes("read_note"),
+          prev,
+          allCount: ALL_TOOLS.length,
+        };
+      `,
+    });
+    assert.equal(res1.isError, undefined);
+    const out1 = res1.content[0].text;
+    assert.ok(out1.includes("==> text 1/2 <==\nalpha"));
+    assert.ok(out1.includes("<console_output>\nlog-line 99\n</console_output>"));
+    assert.ok(out1.includes('"note":"note:42"'));
+    assert.ok(out1.includes('"errMsg":"missing note"'));
+    assert.ok(out1.includes("Did you mean tools.read_note?"));
+    assert.ok(out1.includes('"protoFrozen":true'));
+    assert.ok(out1.includes('"override":"safe-override"'));
+    assert.ok(out1.includes('"prev":"yes"'));
+    assert.deepEqual(persistedStore, { saved: { count: 7 } });
+
+    // 2) exit() cleanly flushes store writes and text() without returning trailing value
+    const resExit = await codemode.execute("cm_exit", {
+      code: `
+        store("afterExit", 123);
+        text("before-exit");
+        exit();
+        text("after-exit");
+      `,
+    });
+    assert.equal(resExit.isError, undefined);
+    assert.ok(resExit.content[0].text.includes("before-exit"));
+    assert.ok(!resExit.content[0].text.includes("after-exit"));
+    assert.deepEqual(persistedStore, { saved: { count: 7 }, afterExit: 123 });
+  }
+
+  // 3) Syntax escape, parse-time error, timeout termination, and AbortSignal cancellation
+  const vmBridge = createVmWorkerFactory();
+  const executor = createWorkerCodemodeExecutor(vmBridge.workerFactory);
+
+  const escapeRes = await executor({
+    code: "}); globalThis.pwn = 1; (async () => {",
+    tools: [],
+    globals: [],
+    store: {},
+    timeoutMs: 1000,
+  });
+  assert.equal(escapeRes.ok, false);
+  assert.equal(escapeRes.error?.kind, "script");
+  assert.equal(escapeRes.error?.name, "SyntaxError");
+
+  const parseErrRes = await executor({
+    code: "const = ;",
+    tools: [],
+    globals: [],
+    store: {},
+    timeoutMs: 1000,
+  });
+  assert.equal(parseErrRes.ok, false);
+  assert.equal(parseErrRes.error?.kind, "script");
+  assert.equal(parseErrRes.error?.name, "SyntaxError");
+
+  let toolAbortSignal;
+  const hangTool = {
+    name: "hang",
+    jsName: "hang",
+    description: "Hangs forever",
+    execute(_args, signal) {
+      toolAbortSignal = signal;
+      return new Promise(() => {});
+    },
+  };
+  const timeoutRes = await executor({
+    code: "await tools.hang({});",
+    tools: [hangTool],
+    globals: [],
+    store: {},
+    timeoutMs: 30,
+  });
+  assert.equal(timeoutRes.ok, false);
+  assert.equal(timeoutRes.error?.kind, "timeout");
+  assert.match(timeoutRes.error?.message ?? "", /30 ms/);
+  assert.equal(toolAbortSignal.aborted, true);
+
+  let abortToolSignal;
+  const ac = new AbortController();
+  const abortPromise = executor({
+    code: "await tools.hang({});",
+    tools: [
+      {
+        ...hangTool,
+        execute(_args, signal) {
+          abortToolSignal = signal;
+          ac.abort();
+          return new Promise(() => {});
+        },
+      },
+    ],
+    globals: [],
+    store: {},
+    timeoutMs: 5000,
+    signal: ac.signal,
+  });
+  const abortRes = await abortPromise;
+  assert.equal(abortRes.ok, false);
+  assert.equal(abortRes.error?.kind, "aborted");
+  assert.equal(abortToolSignal.aborted, true);
+  assert.equal(vmBridge.stats.terminated, vmBridge.stats.spawned);
+  assert.equal(vmBridge.stats.cleanedUp, vmBridge.stats.spawned);
+});
+
+test("userExtensionsPlugin: long-lived worker lifecycle, timers allowed, bus events, hooks & dispose", async () => {
+  for (const omitAddEventListener of [false, true]) {
+    const vmBridge = createVmWorkerFactory({ omitAddEventListener });
+    const { api, vfs } = createMinimalPluginEnv();
+
+    const k = createKernel();
+    await k.use(eventBusPlugin);
+    await k.use(createContextRegistryPlugin());
+    await k.use(createConfigPlugin(api));
+    await k.use(createWorkspacePlugin(api));
+    await k.use(createThreadStorePlugin(vfs, "local"));
+    await k.use(permissionPlugin);
+    await k.use(createToolRegistryPlugin(vfs));
+    await k.use(
+      createUserExtensionsPlugin(vfs, {
+        workerFactory: vmBridge.workerFactory,
+      }),
+    );
+
+    const threads = k.require(TOKENS.threads);
+    const thr = await threads.create({
+      id: `thr_ue_${omitAddEventListener ? "fallback" : "ael"}`,
+      policy: { runtimeMode: "auto", interactionMode: "default", maxDelegationDepth: 2 },
+    });
+    const tools = k.require(TOKENS.tools);
+    const bus = k.require(TOKENS.eventBus);
+    const ctxReg = k.require(TOKENS.context);
+    const userExt = k.require(TOKENS.userExtensions);
+
+    const uiEvents = [];
+    bus.on("ui:status", (e) => uiEvents.push({ kind: "status", ...e }));
+    bus.on("ui:notify", (e) => uiEvents.push({ kind: "notify", ...e }));
+    const busOut = [];
+    bus.on("ext:channel", (e) => {
+      if (e.channel === "pong") busOut.push(e.data);
+    });
+
+    const info = await userExt.loadInline(
+      "inline:timer_ext",
+      "timer_ext",
+      `export default function (pi) {
+        let count = 0;
+        let protoFrozen = false;
+        try { Object.prototype.polluted = 1; } catch { protoFrozen = true; }
+        const blocked = {
+          fetch: typeof fetch === "undefined",
+          xhr: typeof XMLHttpRequest === "undefined",
+          worker: typeof Worker === "undefined",
+        };
+        const unsubPing = pi.events.on("ping", (data) => {
+          pi.events.emit("pong", { seen: data, count });
+        });
+        pi.registerCommand("bump", {
+          description: "Bump counter asynchronously via setTimeout",
+          async handler(args, ctx) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            count += 1;
+            ctx.ui.setStatus("cnt", String(count));
+            ctx.ui.notify("bumped:" + args, "info");
+            pi.writeState("state", { count, protoFrozen, blocked });
+          },
+        });
+        pi.registerTool({
+          name: "ext_ping",
+          effect: "read",
+          exposure: "direct",
+          description: "Ping extension",
+          execute(_callId, params) {
+            if (params.unsub) unsubPing();
+            pi.sendCustomMessage({ customType: "ext_msg", content: "count=" + count });
+            return "pong:" + count;
+          },
+        });
+        pi.registerContextSection({
+          key: "summary",
+          layer: "runtime_fact",
+          render: () => "COUNT=" + count,
+        });
+        pi.on("input", (p) => {
+          if (p.text === "rewrite") return { action: "transform", text: "rewritten" };
+        });
+        pi.on("tool_call", (p) => {
+          if (p.toolName === "forbidden") return { block: true, reason: "no forbidden" };
+        });
+      }`,
+    );
+    assert.equal(info.status, "active");
+    assert.deepEqual(info.tools, ["ext_ping"]);
+    assert.deepEqual(info.commands, ["bump"]);
+
+    // 1) Command uses setTimeout (allowed in userExtensions) + writes state + emits UI events
+    const ranCmd = await tools.executeCommand("/bump hello", { threadId: thr.id });
+    assert.equal(ranCmd, true);
+    await new Promise((r) => setTimeout(r, 25));
+
+    // 2) Tool & context section reflect persisted state inside long-lived worker
+    const toolOut = await tools.executeToolCall(
+      { threadId: thr.id, originKind: "root", policy: thr.policy },
+      "ext_ping",
+      {},
+      { toolCallId: "tc_ext_1" },
+    );
+    assert.equal(toolOut.content[0].text, "pong:1");
+    const sections = await ctxReg.resolveSections({
+      threadId: thr.id,
+      origin: thr.origin,
+      policy: thr.policy,
+      activePlan: null,
+    });
+    assert.equal(sections.runtime_fact["ext.timer_ext.summary"], "COUNT=1");
+
+    // 3) Bidirectional pi.events bus + unsubscribe
+    bus.emit("ext:channel", { channel: "ping", data: "first" });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.deepEqual(busOut, [{ seen: "first", count: 1 }]);
+    await tools.executeToolCall(
+      { threadId: thr.id, originKind: "root", policy: thr.policy },
+      "ext_ping",
+      { unsub: true },
+      { toolCallId: "tc_ext_2" },
+    );
+    bus.emit("ext:channel", { channel: "ping", data: "second" });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.deepEqual(busOut, [{ seen: "first", count: 1 }]);
+
+    // 4) Hooks work across the same long-lived worker
+    const inputRes = await bus.runHook("input", {
+      threadId: thr.id,
+      text: "rewrite",
+      source: "user",
+    });
+    assert.deepEqual(inputRes, [{ action: "transform", text: "rewritten" }]);
+    const tcRes = await bus.runHook("tool_call", {
+      threadId: thr.id,
+      toolCallId: "tc_block",
+      toolName: "forbidden",
+      args: {},
+      effect: "exec",
+      originKind: "root",
+      policy: thr.policy,
+    });
+    assert.deepEqual(tcRes, [{ block: true, reason: "no forbidden" }]);
+
+    // Verify state, custom message, and UI events
+    const state = await threads.get(thr.id);
+    assert.deepEqual(JSON.parse(JSON.stringify(state.customStates["ext.timer_ext.state"]?.data)), {
+      count: 1,
+      protoFrozen: true,
+      blocked: { fetch: true, xhr: true, worker: true },
+    });
+    assert.ok(state.timeline.some((it) => it.kind === "custom" && it.content === "count=1"));
+    assert.ok(uiEvents.some((e) => e.kind === "status" && e.key === "inline:timer_ext:cnt" && e.text === "1"));
+    assert.ok(uiEvents.some((e) => e.kind === "notify" && e.message === "bumped:hello"));
+
+    // 5) Unload cleans up capabilities, terminates worker, and cleans up URL
+    userExt.unload("inline:timer_ext");
+    assert.equal(tools.getToolSpec("ext_ping"), null);
+    assert.equal(tools.getCommand("/bump"), null);
+    assert.equal(vmBridge.stats.terminated, 1);
+    assert.equal(vmBridge.stats.cleanedUp, 1);
+
+    await k.dispose();
+  }
+});
