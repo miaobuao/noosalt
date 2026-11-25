@@ -17,8 +17,7 @@
 
 use std::sync::Arc;
 
-use bytes::Bytes;
-use node_substrate::hal::{HalError, KvNamespace, KvWriteOp, RawStorePort};
+use node_substrate::hal::{HalError, RawStorePort};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod sqlite;
@@ -66,35 +65,6 @@ pub async fn write_web_registry(root_key: &str, bytes: &[u8]) -> Result<(), HalE
 pub async fn destroy_namespace(data_dir: &str) -> Result<(), HalError> {
     let ns = data_dir.to_owned();
     send_wrapper::SendWrapper::new(async move { wasm::destroy_namespace(&ns).await }).await
-}
-
-/// Loads a durable 32-byte seed from `(ns, key)`, or persists `fallback_seed` if absent.
-pub async fn load_or_create_seed_32(
-    store: &Arc<dyn RawStorePort>,
-    ns: KvNamespace,
-    key: &[u8],
-    fallback_seed: [u8; 32],
-) -> Result<[u8; 32], HalError> {
-    if let Some(bytes) = store.get(ns, key).await? {
-        if bytes.len() != 32 {
-            return Err(HalError::Store(format!(
-                "corrupt 32-byte seed in store (got {} bytes)",
-                bytes.len()
-            )));
-        }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&bytes);
-        return Ok(seed);
-    }
-    store
-        .commit_batch(vec![KvWriteOp::Put {
-            ns,
-            key: key.to_vec(),
-            value: Bytes::copy_from_slice(&fallback_seed),
-        }])
-        .await?;
-    store.flush_durable().await?;
-    Ok(fallback_seed)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

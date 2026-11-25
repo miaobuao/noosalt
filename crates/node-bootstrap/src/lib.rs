@@ -200,12 +200,17 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
             let store = st::open_platform_store(d).await.map_err(herr("store"))?;
             let kp = kh::open_platform_key_port(d, req.key_file.as_deref(), iid(d))
                 .map_err(herr("keyhost"))?;
-            let mut fresh = [0u8; 32];
-            SystemEnv::default().fill_random(&mut fresh);
+            let env = SystemEnv::default();
             let ns = KvNamespace::Fabric(9);
-            let seed = st::load_or_create_seed_32(&store, ns, b"endpoint_secret_v1", fresh)
-                .await
-                .map_err(herr("seed"))?;
+            let seed = node_substrate::load_or_create_sealed_seed_32(
+                &store,
+                &kp,
+                &env,
+                ns,
+                b"endpoint_secret_v1",
+            )
+            .await
+            .map_err(herr("seed"))?;
             let cfg = IrohDriverConfig::for_platform(
                 &FABRIC_ALPNS,
                 req.bind_addr.as_deref(),
