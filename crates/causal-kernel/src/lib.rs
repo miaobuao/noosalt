@@ -17,21 +17,24 @@ pub mod causal;
 pub mod domain;
 pub mod error;
 pub mod identity;
+#[cfg(kani)]
+mod kani_proofs;
 
 pub use blob::{
     BlobRef, ChunkDescriptor, CipherHeaderV1, CipherKind, CipherObjectV1, SealedChunk, open_chunk,
     read_blob_range, seal_chunk,
 };
 pub use causal::{
-    AcceptOutcome, BaseWritePolicy, CommittedAckRootEntry, DagPolicy, GcMarkCheckpoint,
-    GcStepOutcome, InboundState, Kernel, LocalWorkEntry, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS,
-    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1, ObjectState,
-    RecordBodyV1, RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RefScope, RetentionRef,
-    SignedRecordV1, SubkeyClaimV1, WritePolicy,
+    AcceptOutcome, AdmissionOrigin, BaseWritePolicy, DagPolicy, GcMarkCheckpoint, GcStepOutcome,
+    InboundState, Kernel, LeaseId, LocalWorkEntry, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS,
+    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1, ObjectLease,
+    ObjectState, RecordBodyV1, RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RefScope,
+    RetentionPin, RetentionRef, SignedRecordV1, SubkeyClaimV1, WritePolicy,
+    validate_external_payload_retention, validate_no_compression_flag,
 };
 pub use domain::{
-    DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainState, DomainVisibility, Role,
-    WriteGrantSpec,
+    ChildTakeoverGrant, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainState,
+    DomainVisibility, Role, TakeoverProof, WriteGrantSpec,
 };
 pub use error::KernelError;
 pub use identity::{

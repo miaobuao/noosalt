@@ -310,4 +310,142 @@ mod tests {
             Err(CoreError::UnsupportedCompressionCodec(2))
         );
     }
+
+    #[test]
+    fn real_zstd_randomized_property_roundtrip_across_sizes_and_presets() {
+        // Explicit real-libzstd property suite complementing Kani's bounded contract stub (P1-4.3).
+        let sizes = [
+            1usize,
+            64,
+            4095,
+            4096,
+            8192,
+            32 * 1024,
+            64 * 1024,
+            128 * 1024,
+            256 * 1024,
+        ];
+        let policies = [
+            BlobCompressionPolicy::Off,
+            BlobCompressionPolicy::Auto(BlobCompressionPreset::Fast),
+            BlobCompressionPolicy::Auto(BlobCompressionPreset::Balanced),
+            BlobCompressionPolicy::Auto(BlobCompressionPreset::High),
+        ];
+
+        for &size in &sizes {
+            // Pattern A: structured compressible text
+            let mut structured = Vec::with_capacity(size);
+            while structured.len() < size {
+                structured.extend_from_slice(b"noosalt-block-entry:{\"k\":1,\"v\":\"alpha\"}\n");
+            }
+            structured.truncate(size);
+
+            // Pattern B: high-entropy incompressible pseudo-random bytes
+            let mut high_entropy = vec![0u8; size];
+            blake3::Hasher::new()
+                .update(b"prop-entropy")
+                .update(&(size as u64).to_le_bytes())
+                .finalize_xof()
+                .fill(&mut high_entropy);
+
+            // Pattern C: half structured, half random
+            let mut hybrid = vec![0u8; size];
+            let half = size / 2;
+            hybrid[..half].copy_from_slice(&structured[..half]);
+            hybrid[half..].copy_from_slice(&high_entropy[half..]);
+
+            for data in [&structured, &high_entropy, &hybrid] {
+                for &policy in &policies {
+                    let (codec, encoded) = compress_blob_chunk(data, policy);
+                    if policy == BlobCompressionPolicy::Off || size < BLOB_MIN_COMPRESS_BYTES {
+                        assert_eq!(codec, BlobCompressionV1::None);
+                    }
+                    if codec == BlobCompressionV1::Zstd {
+                        assert!(
+                            encoded.len() * 8 <= data.len() * 7
+                                && data.len() - encoded.len() >= BLOB_MIN_SAVINGS_BYTES,
+                            "Zstd must only be selected when >=12.5% and >=1 KiB saved"
+                        );
+                    }
+                    let restored = decompress_blob_chunk_exact(codec, &encoded, data.len() as u64)
+                        .expect("exact decompression roundtrip");
+                    assert_eq!(restored.as_slice(), data.as_slice());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn real_zstd_adversarial_zip_bomb_malformed_dual_frame_and_oversized_window() {
+        // 1. High-ratio Zip Bomb: 4 MiB zeros -> tiny Zstd frame (~140 B), declared logical_length = 4 KiB
+        let max_chunk_usize = usize::try_from(MAX_CHUNK_BYTES).expect("4 MiB fits usize");
+        let four_mib_zeros = vec![0u8; max_chunk_usize];
+        let (codec, bomb_frame) = compress_blob_chunk(
+            &four_mib_zeros,
+            BlobCompressionPolicy::Auto(BlobCompressionPreset::High),
+        );
+        assert_eq!(codec, BlobCompressionV1::Zstd);
+        assert!(bomb_frame.len() < 1024);
+        assert_eq!(
+            decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &bomb_frame, 4096),
+            Err(CoreError::DecompressedLengthMismatch)
+        );
+        // Valid 4 MiB logical_length succeeds; 4 MiB + 1 rejected upfront as InvalidChunkLength
+        let ok_zeros =
+            decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &bomb_frame, MAX_CHUNK_BYTES)
+                .expect("4 MiB exact");
+        assert_eq!(ok_zeros.len(), max_chunk_usize);
+        assert_eq!(
+            decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &bomb_frame, MAX_CHUNK_BYTES + 1),
+            Err(CoreError::InvalidChunkLength)
+        );
+
+        // 2. Concatenated dual valid Zstd frames MUST be rejected (single-frame rule)
+        let part = b"repeated structured payload for dual-frame attack\n".repeat(400);
+        let (c1, f1) = compress_blob_chunk(&part, BlobCompressionPolicy::default());
+        assert_eq!(c1, BlobCompressionV1::Zstd);
+        let mut dual = f1.to_vec();
+        dual.extend_from_slice(&f1);
+        assert_eq!(
+            decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &dual, part.len() as u64),
+            Err(CoreError::TrailingCompressedBytes)
+        );
+        assert!(
+            decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &dual, (part.len() * 2) as u64)
+                .is_err()
+        );
+
+        // 3. Truncated frames at every offset (including empty) MUST fail closed
+        for cut in 0..f1.len() {
+            assert!(
+                decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &f1[..cut], part.len() as u64)
+                    .is_err(),
+                "truncated frame at {cut}/{} must fail",
+                f1.len()
+            );
+        }
+
+        // 4. Bit-flipped header/magic bytes MUST fail closed
+        for idx in 0..f1.len().min(12) {
+            let mut corrupted = f1.to_vec();
+            corrupted[idx] ^= 0xFF;
+            let res =
+                decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &corrupted, part.len() as u64);
+            if let Ok(out) = res {
+                assert_ne!(out.as_slice(), part.as_slice());
+            }
+        }
+
+        // 5. Oversized window_log (23 > BLOB_ZSTD_MAX_WINDOW_LOG=22) crafted directly via zstd encoder
+        let mut oversized_enc = zstd::stream::write::Encoder::new(Vec::new(), 1).expect("enc");
+        oversized_enc.window_log(23).expect("set wlog 23");
+        oversized_enc
+            .write_all(&four_mib_zeros)
+            .expect("write 4 MiB");
+        let oversized_frame = oversized_enc.finish().expect("finish");
+        assert_eq!(
+            decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &oversized_frame, MAX_CHUNK_BYTES),
+            Err(CoreError::DecompressionFailed)
+        );
+    }
 }

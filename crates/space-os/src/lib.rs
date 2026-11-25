@@ -20,11 +20,11 @@ pub mod vfs;
 
 pub use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BlobCompressionPreset,
-    BlobCompressionV1, BlobRef, CanonicalSet, DagPolicy, DeviceRef, DomainControlId,
-    DomainControlOp, DomainGenesisSpec, DomainVisibility, EphemeralClass, EphemeralMessage,
-    EphemeralPublishRequest, FabricError, FabricEvent, FabricFacade, GroupId, ObjectFlags,
-    ObjectGenesisV1, ObjectId, RecordId, RecordSummaryPage, RetentionRef, Role, StorageEpoch,
-    SubkeyClaimV1, SubkeyId, TipsQuery, TypeId, UserId, WritePolicy,
+    BlobCompressionV1, BlobRef, CanonicalSet, ChildTakeoverGrant, DagPolicy, DeviceRef,
+    DomainControlId, DomainControlOp, DomainGenesisSpec, DomainVisibility, EphemeralClass,
+    EphemeralMessage, EphemeralPublishRequest, FabricError, FabricEvent, FabricFacade, GroupId,
+    ObjectFlags, ObjectGenesisV1, ObjectId, RecordId, RecordSummaryPage, RetentionRef, Role,
+    StorageEpoch, SubkeyClaimV1, SubkeyId, TakeoverProof, TipsQuery, TypeId, UserId, WritePolicy,
 };
 pub use projectors::{
     DirEntryView, DirOpV1, DirProjection, FileContentView, FileProjection, LogEventView,

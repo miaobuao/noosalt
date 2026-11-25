@@ -11,7 +11,7 @@ peer-fabric.workspace = true
 space-vfs.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 node-substrate.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 

@@ -219,9 +219,15 @@ impl<T: Ord + WireValue> Default for CanonicalSet<T> {
 
 impl<T: Ord + WireValue> CanonicalSet<T> {
     pub fn new(mut members: Vec<T>) -> Self {
-        members.sort();
-        members.dedup();
+        if members.len() > 1 {
+            members.sort();
+            members.dedup();
+        }
         Self(members)
+    }
+
+    pub fn singleton(member: T) -> Self {
+        Self(vec![member])
     }
 
     pub fn as_slice(&self) -> &[T] {
