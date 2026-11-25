@@ -119,6 +119,8 @@ run = [
   "cargo test -p peer-runtime --target wasm32-unknown-unknown --locked --lib",
   "cargo test -p platform-keyhost --target wasm32-unknown-unknown --locked --lib",
   "cargo test -p client-core --target wasm32-unknown-unknown --locked --lib",
+  "cargo test -p driver-storage --target wasm32-unknown-unknown --locked --lib",
+  "cargo test -p driver-keyhost --target wasm32-unknown-unknown --locked --lib",
 ]
 
 [tasks.check-web-storage.env]

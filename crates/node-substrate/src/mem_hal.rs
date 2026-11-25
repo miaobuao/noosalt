@@ -170,6 +170,16 @@ pub struct InMemoryRawNet {
     max_frame_bytes: usize,
 }
 
+impl InMemoryRawNet {
+    /// Non-blocking pop of the next queued mesh event for deterministic DST event scheduling.
+    pub fn try_pop_mesh_event(&self) -> Option<MeshEvent> {
+        self.mesh_rx
+            .try_lock()
+            .ok()
+            .and_then(|mut rx| rx.try_recv().ok())
+    }
+}
+
 impl RawNetPort for InMemoryRawNet {
     fn local_endpoint_id(&self) -> EndpointId {
         self.endpoint

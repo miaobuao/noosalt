@@ -1,0 +1,396 @@
+//! Explicit operator-approved `0o600` non-following key file implementing [`KeyPort`].
+//! Never used as an implicit fallback when OS keychain is requested.
+//!
+//! Security guarantees:
+//! - Rejects symlinks (`O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`), hardlinks (`nlink != 1`),
+//!   and broad permissions (`mode & 0o077 != 0`) on Unix.
+//! - Bounds file reads strictly (`<= 128` bytes via `Read::take`) preventing size-TOCTOU OOM.
+//! - Creates staging file with `O_CREAT | O_EXCL | O_NOFOLLOW` at `0o600` and publishes without
+//!   clobbering an existing target (`renameat_with(NOREPLACE)` or `linkat` + `unlinkat`) + parent fsync.
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::Path;
+#[cfg(not(unix))]
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use node_substrate::hal::{HalError, HalFuture, KeyHostSecurityTier, KeyPort};
+use zeroize::Zeroizing;
+
+use crate::generate_master_key;
+
+const MAX_KEY_FILE_BYTES: u64 = 128;
+
+/// Explicit local `0o600` key file with non-following descriptor checks, atomic no-replace
+/// publish, and parent directory fsync.
+pub struct FileKeyPort {
+    #[cfg(not(unix))]
+    parent_path: PathBuf,
+    file_name: OsString,
+    staging_name: OsString,
+    #[cfg(unix)]
+    parent_dir: File,
+    gate: Mutex<()>,
+}
+
+impl FileKeyPort {
+    /// Targets `path` (creating its parent directory if absent).
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, HalError> {
+        let path = path.as_ref();
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| HalError::Key("key file missing filename".into()))?
+            .to_os_string();
+        let parent_raw = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent_raw)
+            .map_err(|e| HalError::Key(format!("create key parent dir: {e}")))?;
+        let parent_path = parent_raw
+            .canonicalize()
+            .map_err(|e| HalError::Key(format!("canonicalize key parent dir: {e}")))?;
+        let mut staging_name = file_name.clone();
+        staging_name.push(".noosalt-master-key-v1.pending");
+        #[cfg(unix)]
+        let parent_dir = File::open(&parent_path)
+            .map_err(|e| HalError::Key(format!("open key parent dir: {e}")))?;
+        Ok(Self {
+            #[cfg(not(unix))]
+            parent_path,
+            file_name,
+            staging_name,
+            #[cfg(unix)]
+            parent_dir,
+            gate: Mutex::new(()),
+        })
+    }
+
+    #[cfg(unix)]
+    fn read_existing(&self) -> Result<Option<Zeroizing<[u8; 32]>>, HalError> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+
+        let stat = match statat(
+            &self.parent_dir,
+            self.file_name.as_os_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(s) => s,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(HalError::Key(format!("stat key file: {e}"))),
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(HalError::Key(
+                "refusing non-regular file or symlink at key path".into(),
+            ));
+        }
+        if (stat.st_mode & 0o077) != 0 {
+            return Err(HalError::Key(
+                "refusing key file with group/other permissions (must be 0o600)".into(),
+            ));
+        }
+        if stat.st_nlink != 1 {
+            return Err(HalError::Key("refusing hardlinked key file".into()));
+        }
+
+        let fd = openat(
+            &self.parent_dir,
+            self.file_name.as_os_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|e| HalError::Key(format!("open key file (NOFOLLOW): {e}")))?;
+        let file = File::from(fd);
+        let meta = file
+            .metadata()
+            .map_err(|e| HalError::Key(format!("fstat key file: {e}")))?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || (meta.permissions().mode() & 0o077) != 0
+            || meta.len() > MAX_KEY_FILE_BYTES
+            || meta.dev() != stat.st_dev
+            || meta.ino() != stat.st_ino
+        {
+            return Err(HalError::Key(
+                "key file metadata failed strict 0o600/regular-file verification".into(),
+            ));
+        }
+
+        let mut raw = Zeroizing::new(Vec::new());
+        file.take(MAX_KEY_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|e| HalError::Key(format!("read key file: {e}")))?;
+        if (raw.len() as u64) > MAX_KEY_FILE_BYTES {
+            return Err(HalError::Key("key file exceeded max bounded length".into()));
+        }
+        parse_hex_key(&raw).map(Some)
+    }
+
+    #[cfg(not(unix))]
+    fn read_existing(&self) -> Result<Option<Zeroizing<[u8; 32]>>, HalError> {
+        let full = self.parent_path.join(&self.file_name);
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(HalError::Key(format!("stat key file: {e}"))),
+        };
+        if !meta.is_file() || meta.len() > MAX_KEY_FILE_BYTES {
+            return Err(HalError::Key(
+                "refusing symlink or invalid key file metadata".into(),
+            ));
+        }
+        let file = File::open(&full).map_err(|e| HalError::Key(format!("open key file: {e}")))?;
+        let mut raw = Zeroizing::new(Vec::new());
+        file.take(MAX_KEY_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|e| HalError::Key(format!("read key file: {e}")))?;
+        if (raw.len() as u64) > MAX_KEY_FILE_BYTES {
+            return Err(HalError::Key("key file exceeded max bounded length".into()));
+        }
+        parse_hex_key(&raw).map(Some)
+    }
+
+    #[cfg(unix)]
+    fn write_new_key(&self, key: &[u8; 32]) -> Result<(), HalError> {
+        use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+
+        let mode_600 = Mode::from_raw_mode(0o600);
+        let fd = openat(
+            &self.parent_dir,
+            self.staging_name.as_os_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            mode_600,
+        )
+        .map_err(|e| HalError::Key(format!("create exclusive 0o600 staging key file: {e}")))?;
+        let mut staged = File::from(fd);
+
+        let encoded = Zeroizing::new(hex::encode(key));
+        if let Err(e) = staged
+            .write_all(encoded.as_bytes())
+            .and_then(|()| staged.sync_all())
+        {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort staging cleanup after write/sync failure"
+            )]
+            let _ = unlinkat(
+                &self.parent_dir,
+                self.staging_name.as_os_str(),
+                AtFlags::empty(),
+            );
+            return Err(HalError::Key(format!("write/fsync staging key file: {e}")));
+        }
+        drop(staged);
+        self.parent_dir
+            .sync_all()
+            .map_err(|e| HalError::Key(format!("fsync key dir before publish: {e}")))?;
+
+        // Publish without replacing an existing target key or symlink!
+        #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "redox"))]
+        let publish_res = rustix::fs::renameat_with(
+            &self.parent_dir,
+            self.staging_name.as_os_str(),
+            &self.parent_dir,
+            self.file_name.as_os_str(),
+            rustix::fs::RenameFlags::NOREPLACE,
+        );
+        #[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "redox")))]
+        let publish_res = rustix::fs::linkat(
+            &self.parent_dir,
+            self.staging_name.as_os_str(),
+            &self.parent_dir,
+            self.file_name.as_os_str(),
+            AtFlags::empty(),
+        )
+        .and_then(|()| {
+            unlinkat(
+                &self.parent_dir,
+                self.staging_name.as_os_str(),
+                AtFlags::empty(),
+            )
+        });
+
+        if let Err(e) = publish_res {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort staging cleanup on failed no-replace publish"
+            )]
+            let _ = unlinkat(
+                &self.parent_dir,
+                self.staging_name.as_os_str(),
+                AtFlags::empty(),
+            );
+            return Err(HalError::Key(format!(
+                "atomic no-replace key file publish failed: {e}"
+            )));
+        }
+        self.parent_dir
+            .sync_all()
+            .map_err(|e| HalError::Key(format!("fsync key dir after publish: {e}")))?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn write_new_key(&self, key: &[u8; 32]) -> Result<(), HalError> {
+        let staging = self.parent_path.join(&self.staging_name);
+        let target = self.parent_path.join(&self.file_name);
+        let encoded = Zeroizing::new(hex::encode(key));
+        let mut staged = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&staging)
+            .map_err(|e| HalError::Key(format!("create staging key file: {e}")))?;
+        staged
+            .write_all(encoded.as_bytes())
+            .and_then(|()| staged.sync_all())
+            .map_err(|e| HalError::Key(format!("write/fsync staging key file: {e}")))?;
+        drop(staged);
+        if std::fs::symlink_metadata(&target).is_ok() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of staging file when target already exists"
+            )]
+            let _ = std::fs::remove_file(&staging);
+            return Err(HalError::Key("target key file already exists".into()));
+        }
+        std::fs::rename(&staging, &target)
+            .map_err(|e| HalError::Key(format!("publish key file: {e}")))?;
+        Ok(())
+    }
+}
+
+fn parse_hex_key(raw: &[u8]) -> Result<Zeroizing<[u8; 32]>, HalError> {
+    let decoded = Zeroizing::new(
+        hex::decode(raw.trim_ascii()).map_err(|_| HalError::Key("corrupt hex key file".into()))?,
+    );
+    let arr: [u8; 32] = decoded
+        .as_slice()
+        .try_into()
+        .map_err(|_| HalError::Key("master key must be exactly 32 bytes".into()))?;
+    Ok(Zeroizing::new(arr))
+}
+
+impl KeyPort for FileKeyPort {
+    fn security_tier(&self) -> KeyHostSecurityTier {
+        KeyHostSecurityTier::SoftwareMemory
+    }
+
+    fn load_or_create_master_key(&self) -> HalFuture<'_, Result<Zeroizing<[u8; 32]>, HalError>> {
+        Box::pin(async move {
+            let _guard = self
+                .gate
+                .lock()
+                .map_err(|_| HalError::Key("file keyhost lock poisoned".into()))?;
+            if let Some(existing) = self.read_existing()? {
+                return Ok(existing);
+            }
+            let key = generate_master_key()?;
+            self.write_new_key(&key)?;
+            Ok(key)
+        })
+    }
+
+    fn wipe_master_key(&self) -> HalFuture<'_, Result<(), HalError>> {
+        Box::pin(async move {
+            let _guard = self
+                .gate
+                .lock()
+                .map_err(|_| HalError::Key("file keyhost lock poisoned".into()))?;
+            #[cfg(unix)]
+            {
+                use rustix::fs::{AtFlags, unlinkat};
+                for name in [self.staging_name.as_os_str(), self.file_name.as_os_str()] {
+                    match unlinkat(&self.parent_dir, name, AtFlags::empty()) {
+                        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                        Err(e) => return Err(HalError::Key(format!("unlink key file: {e}"))),
+                    }
+                }
+                self.parent_dir
+                    .sync_all()
+                    .map_err(|e| HalError::Key(format!("fsync key dir after wipe: {e}")))?;
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            {
+                for p in [
+                    self.parent_path.join(&self.staging_name),
+                    self.parent_path.join(&self.file_name),
+                ] {
+                    match std::fs::remove_file(&p) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(HalError::Key(format!("remove key file: {e}"))),
+                    }
+                }
+                Ok(())
+            }
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "noosalt-driver-keyhost-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn file_key_port_roundtrip_enforces_0600_and_rejects_symlinks_and_broad_perms() {
+        let dir = temp_dir("security");
+
+        // 1. Valid creation enforces 0o600 and idempotent reload + wipe
+        let key_path = dir.join("master.key");
+        let port = FileKeyPort::open(&key_path).expect("open");
+        let k1 = port.load_or_create_master_key().await.expect("create");
+        let mode = std::fs::symlink_metadata(&key_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let k2 = port.load_or_create_master_key().await.expect("reload");
+        assert_eq!(*k1, *k2);
+
+        // 2. Broad permissions (0o644) MUST fail closed!
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(
+            port.load_or_create_master_key().await.is_err(),
+            "0o644 key file must be rejected"
+        );
+        port.wipe_master_key().await.expect("wipe");
+        assert!(!key_path.exists());
+
+        // 3. Symlink at target path MUST be rejected (no symlink following or clobber)!
+        let decoy = dir.join("decoy.txt");
+        std::fs::write(&decoy, "do-not-touch").expect("decoy");
+        symlink(&decoy, &key_path).expect("symlink");
+        assert!(
+            port.load_or_create_master_key().await.is_err(),
+            "Symlink at key path must be rejected"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&decoy).expect("decoy intact"),
+            "do-not-touch"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1364,6 +1364,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "driver-iroh"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "iroh",
+ "iroh-gossip",
+ "n0-future",
+ "node-substrate",
+ "tokio",
+ "wasm-bindgen-test",
+]
+
+[[package]]
+name = "driver-keyhost"
+version = "0.1.0"
+dependencies = [
+ "core-foundation",
+ "core-foundation-sys",
+ "getrandom 0.4.3",
+ "hex",
+ "js-sys",
+ "node-substrate",
+ "rustix",
+ "secret-service",
+ "security-framework-sys",
+ "send_wrapper",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+ "web-sys",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "driver-storage"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "hex",
+ "js-sys",
+ "node-substrate",
+ "rusqlite",
+ "rustix",
+ "send_wrapper",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+ "web-sys",
+]
+
+[[package]]
 name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3451,6 +3506,27 @@ dependencies = [
  "windows",
  "windows-result 0.4.1",
  "wmi",
+]
+
+[[package]]
+name = "node-bootstrap"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chacha20 0.10.2",
+ "driver-iroh",
+ "driver-keyhost",
+ "driver-storage",
+ "getrandom 0.4.3",
+ "n0-future",
+ "node-substrate",
+ "peer-fabric",
+ "space-os",
+ "space-vfs",
+ "sys-apps",
+ "tokio",
+ "wasm-bindgen-test",
+ "web-time",
 ]
 
 [[package]]
