@@ -28,13 +28,13 @@ use node_substrate::{
     Decoder, DeviceId, DeviceIdentity, DeviceRef, DomainControlId, DomainControlOp,
     DomainControlRecordV1, Ed25519Signature, Encoder, EndpointId, FabricKvOp, HpkeBox,
     HpkePublicKey, LocalNode, NodeError, ObjectId, ObjectNonce, PhaseSecret, RecordId, Role,
-    SchemaVersion, SignedRecordV1, StorageClass, SymmetricKey, UserId, WireValue, aead_decrypt,
-    aead_encrypt, derive_content_hash, domain_separated_hash, hpke_seal, verify_ed25519,
+    SchemaVersion, SignedRecordV1, SymmetricKey, UserId, WireValue, aead_decrypt, aead_encrypt,
+    derive_content_hash, domain_separated_hash, hpke_seal, verify_ed25519,
 };
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::wire::{AckCoverageKind, DurableAckV1};
+use crate::wire::{AckCoverageKind, DurableAckV1, StorageClass, VerifiedFabricPeerLink};
 
 /// Hard cap for a single blind Drop envelope.
 pub const MAX_DROP_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
@@ -3061,7 +3061,7 @@ impl crate::engine::FabricNode {
     pub(crate) async fn on_peer_sync_completed(
         &self,
         peer_endpoint: EndpointId,
-        verified: node_substrate::VerifiedPeerLink,
+        verified: VerifiedFabricPeerLink,
         domain: AccessDomainId,
         shared_objects: Option<&CanonicalSet<ObjectId>>,
         converged_in_shared: bool,
@@ -3254,13 +3254,14 @@ mod tests {
     };
     use node_substrate::{
         AccessDomainId, BaseWritePolicy, CanonicalSet, DagPolicy, DeviceIdentity, DomainVisibility,
-        EndpointId, LocalNode, ObjectFlags, ObjectGenesisV1, PeerCaps, RecordPayloadV1, Role,
-        StorageClass, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy,
+        EndpointId, LocalNode, ObjectFlags, ObjectGenesisV1, RecordPayloadV1, Role, TypeId,
+        UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy,
     };
 
-    use super::{DropEnvelopeV1, derive_domain_drop_bucket};
+    use super::{DropEnvelopeV1, StorageClass, derive_domain_drop_bucket};
     use crate::engine::FabricNode;
     use crate::facade::{AppendRecordRequest, DomainGenesisSpec, FabricEvent, FabricFacade};
+    use crate::wire::PeerCaps;
 
     /// Regression test for `drop_recv_gate` reentrant self-deadlock on live `seq > expected_seq`
     /// gap recovery: receiving `seq = 2` (out-of-order `rec2` depending on missing `rec1`) when

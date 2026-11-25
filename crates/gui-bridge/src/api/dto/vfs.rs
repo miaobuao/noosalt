@@ -1,4 +1,4 @@
-use client_core::model;
+use space_os::runtime_services::model;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileVersionDto {
@@ -25,7 +25,7 @@ impl From<model::FileVersionInfo> for FileVersionDto {
 pub enum VfsNodeKindDto {
     File,
     Directory,
-    CrdtDoc,
+    AppendLog,
 }
 
 impl From<model::VfsNodeKind> for VfsNodeKindDto {
@@ -33,7 +33,7 @@ impl From<model::VfsNodeKind> for VfsNodeKindDto {
         match v {
             model::VfsNodeKind::File => Self::File,
             model::VfsNodeKind::Directory => Self::Directory,
-            model::VfsNodeKind::CrdtDoc => Self::CrdtDoc,
+            model::VfsNodeKind::AppendLog => Self::AppendLog,
         }
     }
 }
@@ -257,42 +257,96 @@ impl From<model::SaveAsStreamSessionInfo> for SaveAsStreamSessionDto {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CrdtDocStateDto {
-    pub text: String,
-    pub map_json: String,
-    pub list_json: String,
-    pub frontiers: Vec<String>,
-    pub tips: Vec<String>,
-    pub op_count: u64,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VfsLogReadDirectionDto {
+    Forward,
+    Backward,
 }
 
-impl From<model::CrdtDocStateInfo> for CrdtDocStateDto {
-    fn from(v: model::CrdtDocStateInfo) -> Self {
-        Self {
-            text: v.text,
-            map_json: v.map_json,
-            list_json: v.list_json,
-            frontiers: v.frontiers,
-            tips: v.tips,
-            op_count: v.op_count,
+impl From<VfsLogReadDirectionDto> for model::VfsLogReadDirectionKind {
+    fn from(v: VfsLogReadDirectionDto) -> Self {
+        match v {
+            VfsLogReadDirectionDto::Forward => Self::Forward,
+            VfsLogReadDirectionDto::Backward => Self::Backward,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VfsLogMutationKindDto {
+    Edit,
+    Redact,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsLogMutationOpDto {
+    pub kind: VfsLogMutationKindDto,
+    pub body: Option<Vec<u8>>,
+}
+
+impl TryFrom<VfsLogMutationOpDto> for model::VfsLogMutationOpInfo {
+    type Error = crate::api::dto::ClientErrorDto;
+
+    fn try_from(v: VfsLogMutationOpDto) -> Result<Self, Self::Error> {
+        let invalid = |message: &str| crate::api::dto::ClientErrorDto {
+            code: crate::api::dto::ClientErrorCodeDto::InvalidInput,
+            message: message.to_owned(),
+        };
+        match (v.kind, v.body) {
+            (VfsLogMutationKindDto::Edit, Some(body)) => Ok(Self::Edit(body)),
+            (VfsLogMutationKindDto::Edit, None) => {
+                Err(invalid("body is required for Edit log mutation"))
+            }
+            (VfsLogMutationKindDto::Redact, None) => Ok(Self::Redact),
+            (VfsLogMutationKindDto::Redact, Some(_)) => {
+                Err(invalid("body is not allowed for Redact log mutation"))
+            }
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CrdtShallowExportDto {
-    pub dest_path: String,
-    pub byte_len: u64,
-    pub state: CrdtDocStateDto,
+pub struct VfsLogEventDto {
+    pub subkey_owner_hex: String,
+    pub subkey_nonce_hex: String,
+    pub subkey_id_hex: String,
+    pub author_user_hex: String,
+    pub storage_epoch: u64,
+    pub latest_record_hex: String,
+    pub active_record_hexes: Vec<String>,
+    pub body: Option<Vec<u8>>,
+    pub redacted: bool,
+    pub has_conflict: bool,
 }
 
-impl From<model::CrdtShallowExportInfo> for CrdtShallowExportDto {
-    fn from(v: model::CrdtShallowExportInfo) -> Self {
+impl From<model::VfsLogEventInfo> for VfsLogEventDto {
+    fn from(v: model::VfsLogEventInfo) -> Self {
         Self {
-            dest_path: v.dest_path,
-            byte_len: v.byte_len,
-            state: v.state.into(),
+            subkey_owner_hex: v.subkey_owner_hex,
+            subkey_nonce_hex: v.subkey_nonce_hex,
+            subkey_id_hex: v.subkey_id_hex,
+            author_user_hex: v.author_user_hex,
+            storage_epoch: v.storage_epoch,
+            latest_record_hex: v.latest_record_hex,
+            active_record_hexes: v.active_record_hexes,
+            body: v.body,
+            redacted: v.redacted,
+            has_conflict: v.has_conflict,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsLogReadPageDto {
+    pub events: Vec<VfsLogEventDto>,
+    pub next_cursor: Option<String>,
+}
+
+impl From<model::VfsLogReadPageInfo> for VfsLogReadPageDto {
+    fn from(v: model::VfsLogReadPageInfo) -> Self {
+        Self {
+            events: v.events.into_iter().map(Into::into).collect(),
+            next_cursor: v.next_cursor,
         }
     }
 }

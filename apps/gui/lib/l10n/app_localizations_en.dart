@@ -950,9 +950,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get capBindingsManage => 'Manage default contract & file bindings';
 
   @override
-  String get capRealtime => 'Collaborate over realtime channels';
-
-  @override
   String get errReadOnly => 'This location is read-only.';
 
   @override
@@ -1203,9 +1200,16 @@ class AppLocalizationsEn extends AppLocalizations {
   String get standaloneSpaceCurrentBadge => 'Current';
 
   @override
-  String get capConversations =>
-      'Access Space channels and private conversations';
+  String get capDomainsRead => 'Read encrypted sub-domains in this Space';
 
   @override
-  String get capMemberChannel => 'Exchange real-time encrypted member signals';
+  String get capDomainsManage =>
+      'Create and manage encrypted sub-domains in this Space';
+
+  @override
+  String get capPubsubWatch => 'Watch live Space and file change notifications';
+
+  @override
+  String get capPubsubEphemeral =>
+      'Exchange real-time encrypted presence and edit signals';
 }

@@ -7,62 +7,47 @@
         clippy::let_underscore_must_use
     )
 )]
+//! Thin Composition Root (`< 300 LoC`, LayeredKernel & §7.2): wires peripheral drivers strictly
+//! upward through `L2 LocalNode -> L3 FabricNode -> L4 SpaceOs`. Zero business logic.
 
-//! Thin Composition Root (`< 300 LoC`, LayeredKernel & §7.2):
-//! Assembles peripheral platform drivers (`driver-iroh`, `driver-storage`, `driver-keyhost`)
-//! strictly upward through `L2 LocalNode -> L3 FabricNode -> L4 SpaceOs`.
-//! Zero business logic, zero cryptographic protocols, zero scheduling loops.
-
-use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use driver_iroh::{IrohDriverConfig, IrohNetDriver};
+use driver_keyhost as kh;
 #[cfg(not(target_arch = "wasm32"))]
-use driver_keyhost::FileKeyPort;
-use driver_keyhost::MemoryKeyPort;
-#[cfg(target_arch = "wasm32")]
-use driver_keyhost::WebSubtleKeyPort;
-#[cfg(not(target_arch = "wasm32"))]
-use driver_storage::SqliteRawStore;
-#[cfg(target_arch = "wasm32")]
-use driver_storage::WasmIdbRawStore;
+pub use driver_keyhost::NativeKeyMode;
+#[cfg(target_os = "android")]
+pub use driver_keyhost::init_android_keyhost;
+use driver_storage as st;
 use n0_future::task::{AbortOnDropHandle, spawn};
 use n0_future::time::sleep;
 use node_substrate::hal::{
-    AlpnId, EnvPort, HalError, HalFuture, KeyPort, RawNetPort, RawStorePort,
+    EnvPort, HalError, HalFuture, KeyPort, KvNamespace, RawNetPort, RawStorePort,
 };
-use node_substrate::{DeviceIdentity, LocalNode, NodeError, PeerCaps, StorageClass};
-use peer_fabric::{FabricError, FabricFacade, FabricNode, PEER_LINK_ALPN};
+use node_substrate::{DeviceIdentity, LocalNode};
+use peer_fabric::{FABRIC_ALPNS, FabricFacade, FabricFuture, FabricNode, PeerCaps, StorageClass};
 use space_os::SpaceOs;
+use space_os::runtime_services::{
+    ClientError, OpenNodeRequest, OpenedPlatformNode, PlatformRuntimeDriver, SysTree,
+    register_platform_driver,
+};
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Production wall/monotonic clock + OS CSPRNG environment port (portable across native & Web).
-pub struct SystemEnv {
-    started_at: Instant,
-}
+pub type BootstrapError = ClientError;
 
-impl SystemEnv {
-    pub fn new() -> Self {
-        Self {
-            started_at: Instant::now(),
-        }
-    }
-}
-
+pub struct SystemEnv(Instant);
 impl Default for SystemEnv {
     fn default() -> Self {
-        Self::new()
+        Self(Instant::now())
     }
 }
-
 impl EnvPort for SystemEnv {
     fn monotonic_ms(&self) -> u64 {
-        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
-
     fn wall_clock_ms(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -70,60 +55,14 @@ impl EnvPort for SystemEnv {
             .and_then(|d| u64::try_from(d.as_millis()).ok())
             .unwrap_or(0)
     }
-
     fn fill_random(&self, dst: &mut [u8]) {
-        // Fail-closed: NEVER return silently with all-zero key/nonce buffers on OS CSPRNG failure!
         if getrandom::fill(dst).is_err() {
             std::process::abort();
         }
     }
-
     fn sleep_ms(&self, ms: u64) -> HalFuture<'_, ()> {
-        Box::pin(async move {
-            sleep(Duration::from_millis(ms)).await;
-        })
+        Box::pin(async move { sleep(Duration::from_millis(ms)).await })
     }
-}
-
-#[derive(Debug)]
-pub enum BootstrapError {
-    Hal(HalError),
-    Node(NodeError),
-    Fabric(FabricError),
-}
-
-impl From<HalError> for BootstrapError {
-    fn from(v: HalError) -> Self {
-        Self::Hal(v)
-    }
-}
-impl From<NodeError> for BootstrapError {
-    fn from(v: NodeError) -> Self {
-        Self::Node(v)
-    }
-}
-impl From<FabricError> for BootstrapError {
-    fn from(v: FabricError) -> Self {
-        Self::Fabric(v)
-    }
-}
-impl fmt::Display for BootstrapError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-impl std::error::Error for BootstrapError {}
-
-/// Explicit native keyhost protection mode (strictly fail-closed; never falls back silently).
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Debug)]
-pub enum NativeKeyMode {
-    /// OS Keychain (Linux Secret Service / macOS Keychain / Windows DPAPI).
-    OsKeychain { installation_id: String },
-    /// Explicit operator-approved `0o600` local key file inside data directory.
-    ExplicitKeyFile { path: PathBuf },
-    /// Ephemeral in-memory key (tests / stateless sessions).
-    EphemeralMemory,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -136,17 +75,6 @@ pub struct NativeBootstrapConfig {
     pub iroh: IrohDriverConfig,
 }
 
-#[cfg(target_arch = "wasm32")]
-#[derive(Clone)]
-pub struct WebBootstrapConfig {
-    pub namespace: String,
-    pub device: DeviceIdentity,
-    pub storage_class: StorageClass,
-    pub iroh: IrohDriverConfig,
-    pub ephemeral_key: bool,
-}
-
-/// Assembled live node stack (`L2 LocalNode -> L3 FabricNode -> L4 SpaceOs`).
 pub struct BootstrappedNode {
     pub local: Arc<LocalNode>,
     pub fabric: Arc<FabricNode>,
@@ -154,17 +82,11 @@ pub struct BootstrappedNode {
     pub iroh: Option<Arc<IrohNetDriver>>,
     bg_tasks: Vec<AbortOnDropHandle<()>>,
 }
-
 impl BootstrappedNode {
-    /// Gracefully aborts and awaits background fabric tasks (ensuring all `Arc<RawStorePort>`
-    /// / writer-lock handles are dropped synchronously before returning) and closes `iroh`.
     pub async fn shutdown(self) {
         for task in self.bg_tasks {
             task.abort();
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "aborted JoinHandle returns JoinError::Cancelled"
-            )]
+            #[expect(clippy::let_underscore_must_use, reason = "abort shutdown loop")]
             let _ = task.await;
         }
         if let Some(iroh) = self.iroh {
@@ -173,7 +95,63 @@ impl BootstrappedNode {
     }
 }
 
-/// Generic Composition Root helper wiring any concrete HAL ports into `L2 -> L3 -> L4`.
+fn herr(ctx: &str) -> impl FnOnce(HalError) -> ClientError + '_ {
+    move |e| ClientError::from_hal(ctx, &e)
+}
+fn iid(dir: &str) -> String {
+    hex::encode(blake3::hash(dir.as_bytes()).as_bytes())
+}
+
+async fn boot_core(
+    device: Option<DeviceIdentity>,
+    storage_class: StorageClass,
+    net: Arc<dyn RawNetPort>,
+    store: Arc<dyn RawStorePort>,
+    kp: Arc<dyn KeyPort>,
+    env: Arc<dyn EnvPort>,
+    iroh: Option<Arc<IrohNetDriver>>,
+) -> Result<BootstrappedNode, BootstrapError> {
+    let max_frame_bytes = u32::try_from(net.max_mesh_frame_bytes()).unwrap_or(u32::MAX);
+    let local = match device {
+        Some(dev) => LocalNode::boot_from_store(dev, net, store, kp, env).await,
+        None => LocalNode::open_store(net, store, kp, env).await,
+    }
+    .map_err(|e| ClientError::from_node("open local node", &e))?;
+    let caps = PeerCaps {
+        storage_class,
+        max_frame_bytes,
+        protocol_flags: 1,
+    };
+    let fabric = FabricNode::boot(Arc::clone(&local), caps)
+        .await
+        .map_err(|e| ClientError::from_fabric("boot fabric", &e))?;
+    let bg_tasks = vec![
+        AbortOnDropHandle::new(spawn(Arc::clone(&fabric).run_stream_accept_loop())),
+        AbortOnDropHandle::new(spawn(Arc::clone(&fabric).run_mesh_event_loop())),
+    ];
+    let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricFacade>);
+    Ok(BootstrappedNode {
+        local,
+        fabric,
+        os,
+        iroh,
+        bg_tasks,
+    })
+}
+
+async fn boot_iroh(
+    store: Arc<dyn RawStorePort>,
+    kp: Arc<dyn KeyPort>,
+    cfg: IrohDriverConfig,
+    device: Option<DeviceIdentity>,
+    class: StorageClass,
+) -> Result<BootstrappedNode, BootstrapError> {
+    let iroh = IrohNetDriver::bind(cfg).await.map_err(herr("iroh"))?;
+    let net: Arc<dyn RawNetPort> = Arc::clone(&iroh) as Arc<dyn RawNetPort>;
+    let env: Arc<dyn EnvPort> = Arc::new(SystemEnv::default());
+    boot_core(device, class, net, store, kp, env, Some(iroh)).await
+}
+
 pub async fn boot_with_ports(
     device: DeviceIdentity,
     storage_class: StorageClass,
@@ -183,109 +161,130 @@ pub async fn boot_with_ports(
     env: Arc<dyn EnvPort>,
     iroh: Option<Arc<IrohNetDriver>>,
 ) -> Result<BootstrappedNode, BootstrapError> {
-    let max_frame_bytes = u32::try_from(net.max_mesh_frame_bytes()).unwrap_or(u32::MAX);
-    let local = LocalNode::boot_from_store(device, net, store, key_port, env).await?;
-    let caps = PeerCaps {
-        storage_class,
-        max_frame_bytes,
-        protocol_flags: 1,
-    };
-    let fabric = FabricNode::boot(Arc::clone(&local), caps).await?;
-    let stream_loop = AbortOnDropHandle::new(spawn(Arc::clone(&fabric).run_stream_accept_loop()));
-    let mesh_loop = AbortOnDropHandle::new(spawn(Arc::clone(&fabric).run_mesh_event_loop()));
-    let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricFacade>);
-    Ok(BootstrappedNode {
-        local,
-        fabric,
-        os,
-        iroh,
-        bg_tasks: vec![stream_loop, mesh_loop],
-    })
+    boot_core(Some(device), storage_class, net, store, key_port, env, iroh).await
 }
 
-fn ensure_peer_link_alpn(alpns: &mut Vec<AlpnId>) {
-    if !alpns.iter().any(|a| a.0.as_slice() == PEER_LINK_ALPN) {
-        alpns.push(AlpnId::from_bytes(PEER_LINK_ALPN));
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn boot_native(
+    mut cfg: NativeBootstrapConfig,
+) -> Result<BootstrappedNode, BootstrapError> {
+    cfg.iroh.ensure_alpns(&FABRIC_ALPNS);
+    let store: Arc<dyn RawStorePort> =
+        Arc::new(st::SqliteRawStore::open(&cfg.data_dir).map_err(herr("store"))?);
+    let kp = kh::open_native_key_port(&cfg.data_dir, cfg.key_mode).map_err(herr("keyhost"))?;
+    boot_iroh(store, kp, cfg.iroh, Some(cfg.device), cfg.storage_class).await
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-lazy-sys-apps"))]
+struct WebFetcher;
+#[cfg(all(target_arch = "wasm32", feature = "web-lazy-sys-apps"))]
+impl space_os::runtime_services::SysAssetFetcher for WebFetcher {
+    fn fetch<'a>(
+        &'a self,
+        r: &'a str,
+        p: &'a str,
+    ) -> space_os::runtime_services::SysAssetFuture<'a> {
+        Box::pin(sys_apps::fetch_lazy_asset(r, p))
     }
 }
 
-/// Boots a full native Noosalt node backed by real `driver-iroh`, `driver-storage` (SQLite WAL),
-/// and `driver-keyhost`.
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn boot_native(
-    mut config: NativeBootstrapConfig,
-) -> Result<BootstrappedNode, BootstrapError> {
-    ensure_peer_link_alpn(&mut config.iroh.alpns);
-    let store: Arc<dyn RawStorePort> = Arc::new(SqliteRawStore::open(&config.data_dir)?);
-    let key_port: Arc<dyn KeyPort> = match config.key_mode {
-        NativeKeyMode::ExplicitKeyFile { path } => Arc::new(FileKeyPort::open(path)?),
-        NativeKeyMode::EphemeralMemory => Arc::new(MemoryKeyPort::new()),
-        NativeKeyMode::OsKeychain { installation_id } => {
-            #[cfg(target_os = "linux")]
-            {
-                Arc::new(driver_keyhost::LinuxSecretServiceKeyPort::new(
-                    installation_id,
-                ))
+static SHARED_SYS: OnceLock<Result<Arc<SysTree>, String>> = OnceLock::new();
+struct BootstrapPlatformDriver;
+impl PlatformRuntimeDriver for BootstrapPlatformDriver {
+    fn open_node(
+        &self,
+        req: OpenNodeRequest,
+    ) -> FabricFuture<'_, Result<OpenedPlatformNode, ClientError>> {
+        Box::pin(async move {
+            let d = &req.data_dir;
+            let store = st::open_platform_store(d).await.map_err(herr("store"))?;
+            let kp = kh::open_platform_key_port(d, req.key_file.as_deref(), iid(d))
+                .map_err(herr("keyhost"))?;
+            let mut fresh = [0u8; 32];
+            SystemEnv::default().fill_random(&mut fresh);
+            let ns = KvNamespace::Fabric(9);
+            let seed = st::load_or_create_seed_32(&store, ns, b"endpoint_secret_v1", fresh)
+                .await
+                .map_err(herr("seed"))?;
+            let cfg = IrohDriverConfig::for_platform(
+                &FABRIC_ALPNS,
+                req.bind_addr.as_deref(),
+                req.no_relay,
+                seed,
+            )
+            .map_err(|e| ClientError::invalid_input(e.to_string()))?;
+            let cls = if cfg!(target_arch = "wasm32") {
+                StorageClass::Intermittent
+            } else {
+                StorageClass::Durable
+            };
+            let node = boot_iroh(store, kp, cfg, None, cls).await?;
+            let fabric: Arc<dyn FabricFacade> = Arc::clone(&node.fabric) as Arc<dyn FabricFacade>;
+            let shutdown = Box::new(move || {
+                let fut: FabricFuture<'static, ()> = Box::pin(async move { node.shutdown().await });
+                fut
+            });
+            Ok(OpenedPlatformNode { fabric, shutdown })
+        })
+    }
+    fn shared_sys_tree(&self) -> Result<Arc<SysTree>, ClientError> {
+        SHARED_SYS
+            .get_or_init(|| {
+                let pre = sys_apps::system_app_index()
+                    .iter()
+                    .map(|a| (a.app_id, a.tree_hash_hex));
+                #[cfg(all(target_arch = "wasm32", feature = "web-lazy-sys-apps"))]
+                let tree = SysTree::from_lazy(
+                    sys_apps::system_asset_index()
+                        .iter()
+                        .map(|m| (m.path, m.size, m.blake3)),
+                    sys_apps::system_assets(),
+                    Arc::new(WebFetcher),
+                    pre,
+                );
+                #[cfg(not(all(target_arch = "wasm32", feature = "web-lazy-sys-apps")))]
+                let tree = SysTree::from_embedded(sys_apps::system_assets(), pre);
+                tree.map(Arc::new).map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(|m| ClientError::internal(format!("init sys assets: {m}")))
+    }
+    fn read_web_registry<'a>(
+        &'a self,
+        k: &'a str,
+    ) -> FabricFuture<'a, Result<Option<Vec<u8>>, ClientError>> {
+        Box::pin(async move { st::read_web_registry(k).await.map_err(herr("read reg")) })
+    }
+    fn write_web_registry<'a>(
+        &'a self,
+        k: &'a str,
+        b: &'a [u8],
+    ) -> FabricFuture<'a, Result<(), ClientError>> {
+        Box::pin(async move {
+            st::write_web_registry(k, b)
+                .await
+                .map_err(herr("write reg"))
+        })
+    }
+    fn purge_account_storage<'a>(
+        &'a self,
+        d: &'a str,
+        kf: Option<&'a str>,
+    ) -> FabricFuture<'a, Result<(), ClientError>> {
+        Box::pin(async move {
+            if let Ok(kp) = kh::open_platform_key_port(d, kf, iid(d)) {
+                #[expect(clippy::let_underscore_must_use, reason = "best-effort wipe")]
+                let _ = kp.wipe_master_key().await;
             }
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            {
-                Arc::new(driver_keyhost::AppleKeychainKeyPort::new(installation_id))
-            }
-            #[cfg(windows)]
-            {
-                let _ = installation_id;
-                Arc::new(driver_keyhost::WindowsDpapiKeyPort::open(&config.data_dir)?)
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
-            {
-                let _ = installation_id;
-                // Fail-closed: NEVER silently fall back to plaintext key files when OsKeychain is requested!
-                return Err(BootstrapError::Hal(HalError::Key(
-                    "OS keychain protection unavailable on this platform".into(),
-                )));
-            }
-        }
-    };
-    let iroh = IrohNetDriver::bind(config.iroh).await?;
-    let env: Arc<dyn EnvPort> = Arc::new(SystemEnv::new());
-    boot_with_ports(
-        config.device,
-        config.storage_class,
-        Arc::clone(&iroh) as Arc<dyn RawNetPort>,
-        store,
-        key_port,
-        env,
-        Some(iroh),
-    )
-    .await
+            st::destroy_namespace(d).await.map_err(herr("destroy"))
+        })
+    }
 }
 
-/// Boots a full Web (`wasm32`) Noosalt node backed by real `driver-iroh`, `driver-storage`
-/// (strict IndexedDB), and `driver-keyhost` (`SubtleCrypto` non-extractable wrapping key).
-#[cfg(target_arch = "wasm32")]
-pub async fn boot_web(mut config: WebBootstrapConfig) -> Result<BootstrappedNode, BootstrapError> {
-    ensure_peer_link_alpn(&mut config.iroh.alpns);
-    let store: Arc<dyn RawStorePort> = Arc::new(WasmIdbRawStore::open(&config.namespace).await?);
-    let key_port: Arc<dyn KeyPort> = if config.ephemeral_key {
-        Arc::new(MemoryKeyPort::new())
-    } else {
-        Arc::new(WebSubtleKeyPort::new(config.namespace))
-    };
-    let iroh = IrohNetDriver::bind(config.iroh).await?;
-    let env: Arc<dyn EnvPort> = Arc::new(SystemEnv::new());
-    boot_with_ports(
-        config.device,
-        config.storage_class,
-        Arc::clone(&iroh) as Arc<dyn RawNetPort>,
-        store,
-        key_port,
-        env,
-        Some(iroh),
-    )
-    .await
+pub fn ensure_platform_driver_registered() {
+    register_platform_driver(Arc::new(BootstrapPlatformDriver));
 }
-
-/// Embedded system app bundle count probe (confirms `sys-apps` asset availability at composition root).
 pub fn embedded_sys_apps_available() -> bool {
     !sys_apps::system_app_index().is_empty()
 }

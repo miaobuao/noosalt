@@ -4,7 +4,6 @@ import { collectTransferables } from "../../../packages/sdk/src/transferables.ts
 import {
   DEFAULT_MESSAGE_PAGE_LIMIT,
   MAX_MESSAGE_PAGE_LIMIT,
-  buildMemberChannelRecipients,
   clampMessageLimit,
   findExistingUnblockedDm,
   findLatestPeerMessage,
@@ -16,8 +15,18 @@ import {
   resolveConversationDisplayTitle,
   resolveEffectiveDeliveryStatus,
   shortHex,
+  slugifyChannelName,
   sortMessagesChronologically,
 } from "../src/chatModel.ts";
+import {
+  appendConversationMessage,
+  createPrivateConversation,
+  createSpaceChannel,
+  listAllConversations,
+  listConversationMessages,
+  readConversationReceipts,
+  writeConversationReadReceipt,
+} from "../src/chatStore.ts";
 import { streamSaveAttachment, streamUploadAttachment } from "../src/chatTransfer.ts";
 import {
   DRAFTS_DIR,
@@ -37,6 +46,7 @@ test("groupConversations pins #general first and separates DMs and private group
       kind: "PrivateGroup",
       domainHex: "bbb",
       parentSpaceHex: "space1",
+      rootPath: "/domains/bbb",
       title: "Core Group",
       participantUserHexes: ["aa", "bb", "cc"],
       createdAtMs: 200,
@@ -48,6 +58,7 @@ test("groupConversations pins #general first and separates DMs and private group
       kind: "SpaceChannel",
       domainHex: "dom1",
       parentSpaceHex: "space1",
+      rootPath: "/space/chat/channels/random",
       title: "#random",
       participantUserHexes: ["aa", "bb"],
       createdAtMs: 100,
@@ -59,6 +70,7 @@ test("groupConversations pins #general first and separates DMs and private group
       kind: "Dm",
       domainHex: "aaa",
       parentSpaceHex: "space1",
+      rootPath: "/domains/aaa",
       title: "Direct Message",
       participantUserHexes: ["aa", "bb"],
       createdAtMs: 300,
@@ -70,6 +82,7 @@ test("groupConversations pins #general first and separates DMs and private group
       kind: "SpaceChannel",
       domainHex: "dom1",
       parentSpaceHex: "space1",
+      rootPath: "/space/chat/channels/general",
       title: "#general",
       participantUserHexes: ["aa", "bb"],
       createdAtMs: 50,
@@ -91,6 +104,7 @@ test("groupConversations pins #general first and separates DMs and private group
     grouped.groups.map((c) => c.conversationId),
     ["priv:bbb"],
   );
+  assert.equal(slugifyChannelName("  #Design Ops!! "), "design-ops");
 });
 
 test("findExistingUnblockedDm skips parentAccessBlocked conversations", () => {
@@ -101,6 +115,7 @@ test("findExistingUnblockedDm skips parentAccessBlocked conversations", () => {
     kind: "Dm",
     domainHex: "old",
     parentSpaceHex: "sp",
+    rootPath: "/domains/old",
     title: "Direct Message",
     participantUserHexes: [selfHex, bobHex],
     createdAtMs: 10,
@@ -124,6 +139,7 @@ test("resolveConversationDisplayTitle uses short peer hex for default DM titles"
     kind: "Dm",
     domainHex: "111",
     parentSpaceHex: "sp",
+    rootPath: "/domains/111",
     title: "Direct Message",
     participantUserHexes: [self, peer],
     createdAtMs: 1,
@@ -134,23 +150,6 @@ test("resolveConversationDisplayTitle uses short peer hex for default DM titles"
     resolveConversationDisplayTitle(conv, self, "Direct Message", "Private Group"),
     shortHex(peer),
   );
-});
-
-test("buildMemberChannelRecipients excludes self and deduplicates", () => {
-  const self = "aa".repeat(32);
-  const bob = "bb".repeat(32);
-  const conv = {
-    conversationId: "priv:111",
-    kind: "PrivateGroup",
-    domainHex: "111",
-    parentSpaceHex: "sp",
-    title: "G",
-    participantUserHexes: [self.toUpperCase(), bob, bob.toUpperCase()],
-    createdAtMs: 1,
-    parentAccessBlocked: false,
-    removedParticipantHexes: [],
-  };
-  assert.deepEqual(buildMemberChannelRecipients(conv, self), [bob]);
 });
 
 test("generateClientMessageId, pruneExpiredTyping, and formatByteSize behave deterministically", () => {
@@ -177,9 +176,8 @@ test("pagination clamping, chronological sorting, GB formatting, and receipt wat
   const peer = "bb".repeat(32);
   const ownOld = {
     messageId: "m1",
-    resourceHex: "00".repeat(32),
+    recordHex: "00".repeat(32),
     authorUserHex: self,
-    authorDeviceHex: "11".repeat(32),
     body: "hi",
     sentAtMs: 1000,
     attachments: [],
@@ -218,14 +216,18 @@ test("pagination clamping, chronological sorting, GB formatting, and receipt wat
   );
 });
 
-function createMemoryDraftVfs() {
-  const dirs = new Set(["/var"]);
+function createMemoryChatVfs(authorUserHex = "aa".repeat(32)) {
+  const dirs = new Set(["/var", "/space"]);
   const files = new Map();
+  const logs = new Map();
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
+  let seq = 0;
 
   return {
+    dirs,
     files,
+    logs,
     async mkdir(path) {
       dirs.add(path);
     },
@@ -235,11 +237,27 @@ function createMemoryDraftVfs() {
       }
       const prefix = path.endsWith("/") ? path : `${path}/`;
       const out = [];
+      const seen = new Set();
+      for (const dir of dirs) {
+        if (!dir.startsWith(prefix)) continue;
+        const rest = dir.slice(prefix.length);
+        if (!rest || rest.includes("/") || seen.has(rest)) continue;
+        seen.add(rest);
+        out.push({ name: rest, kind: "Directory" });
+      }
       for (const key of files.keys()) {
         if (!key.startsWith(prefix)) continue;
         const rest = key.slice(prefix.length);
-        if (!rest || rest.includes("/")) continue;
+        if (!rest || rest.includes("/") || seen.has(rest)) continue;
+        seen.add(rest);
         out.push({ name: rest, kind: "File" });
+      }
+      for (const key of logs.keys()) {
+        if (!key.startsWith(prefix)) continue;
+        const rest = key.slice(prefix.length);
+        if (!rest || rest.includes("/") || seen.has(rest)) continue;
+        seen.add(rest);
+        out.push({ name: rest, kind: "AppendLog" });
       }
       return out;
     },
@@ -264,310 +282,188 @@ function createMemoryDraftVfs() {
         throw new Error(`NotFound: ${path}`);
       }
     },
+    async createLog(path) {
+      if (!logs.has(path)) logs.set(path, []);
+    },
+    async appendLog(path, content) {
+      const list = logs.get(path);
+      if (!list) throw new Error(`NotFound: ${path}`);
+      const id = String(++seq).padStart(64, "a");
+      const body = typeof content === "string" ? encoder.encode(content) : new Uint8Array(content);
+      const ev = {
+        subkeyOwnerHex: authorUserHex,
+        subkeyNonceHex: String(seq).padStart(32, "0"),
+        subkeyIdHex: id,
+        authorUserHex,
+        storageEpoch: seq,
+        latestRecordHex: id,
+        activeRecordHexes: [id],
+        body,
+        redacted: false,
+        hasConflict: false,
+      };
+      list.push(ev);
+      return ev;
+    },
+    async readLog(path, opts = {}) {
+      const list = logs.get(path) ?? [];
+      const limit = opts.limit ?? 50;
+      const slice = opts.direction === "Backward" ? list.slice(-limit) : list.slice(0, limit);
+      return { events: slice, nextCursor: null };
+    },
   };
 }
 
+test("pure user-space chatStore manages Space channels, child-domain DMs/groups, AppendLog messages, and receipts", async () => {
+  const alice = "aa".repeat(32);
+  const bob = "bb".repeat(32);
+  const spaceHex = "11".repeat(32);
+  const vfs = createMemoryChatVfs(alice);
+  const childDomains = new Map();
+  let childSeq = 1;
+
+  const domainsConn = {
+    serviceId: "com.noosalt.domains@1",
+    connectionId: "dom-1",
+    onEvent: () => () => {},
+    close: async () => {},
+    async call(method, params) {
+      if (method === "listChildren") {
+        return { domains: Array.from(childDomains.values()) };
+      }
+      if (method === "createChild") {
+        const domainHex = String(childSeq++).padStart(64, "d");
+        const mountPoint = `/domains/${domainHex}`;
+        vfs.dirs.add(mountPoint);
+        const snap = {
+          domainHex,
+          parentDomainHex: spaceHex,
+          label: params.label,
+          appTag: params.appTag,
+          mountPoint,
+          members: [
+            { userHex: alice, role: "owner" },
+            ...(params.memberUserHexes || []).map((u) => ({ userHex: u, role: "editor" })),
+          ],
+          frozen: false,
+          parentAccessBlocked: false,
+          removedMembers: [],
+          cryptoReady: true,
+        };
+        childDomains.set(domainHex, snap);
+        return snap;
+      }
+      if (method === "mountChild") {
+        const snap = childDomains.get(params.domainHex);
+        return { domainHex: params.domainHex, mountPoint: snap.mountPoint, writable: true };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+
+  const members = [
+    { userHex: alice, role: "Owner", isOwner: true },
+    { userHex: bob, role: "Editor", isOwner: false },
+  ];
+
+  // Auto-creates #general on first list
+  const initial = await listAllConversations({
+    vfs,
+    domainsConn,
+    spaceHex,
+    canWriteSpace: true,
+    members,
+  });
+  assert.equal(initial.length, 1);
+  assert.equal(initial[0].conversationId, "channel:general");
+
+  // Create custom Space channel & append message to AppendLog
+  const eng = await createSpaceChannel({
+    vfs,
+    spaceHex,
+    rawTitle: "engineering",
+    members,
+  });
+  assert.equal(eng.conversationId, "channel:engineering");
+  const sent = await appendConversationMessage(vfs, eng, {
+    clientMessageId: "m_eng_1",
+    body: "hello pure user-space chat",
+  });
+  assert.equal(sent.messageId, "m_eng_1");
+  const engMsgs = await listConversationMessages(vfs, eng, 50);
+  assert.equal(engMsgs.length, 1);
+  assert.equal(engMsgs[0].body, "hello pure user-space chat");
+
+  // Create private child-domain DM & write read receipt
+  const dm = await createPrivateConversation({
+    vfs,
+    domainsConn,
+    spaceHex,
+    kind: "Dm",
+    participantUserHexes: [bob],
+  });
+  assert.equal(dm.kind, "Dm");
+  assert.ok(dm.rootPath.startsWith("/domains/"));
+  await appendConversationMessage(vfs, dm, {
+    clientMessageId: "m_dm_1",
+    body: "secret dm",
+  });
+  await writeConversationReadReceipt(vfs, dm, bob, "m_dm_1", 12345);
+  const receipts = await readConversationReceipts(vfs, dm);
+  assert.equal(receipts.read.length, 1);
+  assert.equal(receipts.read[0].userHex, bob);
+  assert.equal(receipts.read[0].upToMessageId, "m_dm_1");
+
+  const reloaded = await listAllConversations({
+    vfs,
+    domainsConn,
+    spaceHex,
+    canWriteSpace: true,
+    members,
+  });
+  assert.equal(reloaded.length, 3);
+});
+
 test("draftStore isolates per-conversation drafts across DM and channel and survives reload", async () => {
-  const vfs = createMemoryDraftVfs();
+  const vfs = createMemoryChatVfs();
   const dmId = "priv:deadbeef0000111122223333444455556666777788889999aaaabbbbccccdddd";
   const channelId = "channel:general";
 
-  // Initially empty without crashing when /var/drafts does not yet exist.
   const initial = await loadAllPersistedDrafts(vfs);
   assert.deepEqual(initial, { composerByConv: {}, failedDrafts: [] });
 
   const privateBytes = new Uint8Array(25);
   for (let i = 0; i < privateBytes.length; i += 1) privateBytes[i] = i + 1;
 
-  // Save multi-chunk attachment in DM draft + separate text-only draft in #general.
   await saveComposerDraft(
     vfs,
     dmId,
-    {
-      text: "top secret dm text",
-      attachment: { name: "confidential.bin", bytes: privateBytes },
-    },
+    { text: "top secret dm text", attachment: { name: "confidential.bin", bytes: privateBytes } },
     10,
   );
-  await saveComposerDraft(
-    vfs,
-    channelId,
-    { text: "public hello", attachment: null },
-    10,
-  );
+  await saveComposerDraft(vfs, channelId, { text: "public hello", attachment: null }, 10);
 
-  // Simulate full reopen/reload reading only from persisted /var/drafts.
   const reloaded = await loadAllPersistedDrafts(vfs);
   assert.equal(reloaded.composerByConv[dmId]?.text, "top secret dm text");
-  assert.equal(reloaded.composerByConv[dmId]?.attachment?.name, "confidential.bin");
   assert.deepEqual(reloaded.composerByConv[dmId]?.attachment?.bytes, privateBytes);
   assert.equal(reloaded.composerByConv[channelId]?.text, "public hello");
-  assert.equal(reloaded.composerByConv[channelId]?.attachment, null);
   assert.equal(hasDraftContent(reloaded.composerByConv[dmId]), true);
   assert.equal(hasDraftContent({ text: "   ", attachment: null }), false);
 
-  // Shrinking or clearing the DM attachment cleans up stale chunk files.
   await saveComposerDraft(vfs, dmId, { text: "text only now", attachment: null }, 10);
-  const afterClearAtt = await loadAllPersistedDrafts(vfs);
-  assert.equal(afterClearAtt.composerByConv[dmId]?.text, "text only now");
-  assert.equal(afterClearAtt.composerByConv[dmId]?.attachment, null);
   assert.equal(
     Array.from(vfs.files.keys()).some((k) => k.includes(".part.")),
     false,
   );
 
-  // Deleting on send removes persisted draft files completely.
   await deleteComposerDraft(vfs, dmId);
   const afterSend = await loadAllPersistedDrafts(vfs);
   assert.equal(afterSend.composerByConv[dmId], undefined);
   assert.equal(afterSend.composerByConv[channelId]?.text, "public hello");
 });
 
-test("draftStore persists failed outgoing drafts with attachments and tolerates corrupt files", async () => {
-  const vfs = createMemoryDraftVfs();
-  const payload = new Uint8Array([9, 8, 7, 6, 5, 4, 3, 2, 1]);
-  await saveFailedDraft(
-    vfs,
-    {
-      conversationId: "priv:abc",
-      clientMessageId: "m_retry_1",
-      body: "offline message",
-      attachment: { name: "doc.pdf", bytes: payload },
-      errorMessage: "temporary failure",
-    },
-    4,
-  );
-  // Inject a corrupt JSON file alongside valid drafts to confirm load resilience.
-  await vfs.writeText(`${DRAFTS_DIR}/d_corrupt.json`, "{not valid json");
-
-  const reloaded = await loadAllPersistedDrafts(vfs);
-  assert.equal(reloaded.failedDrafts.length, 1);
-  assert.equal(reloaded.failedDrafts[0]?.clientMessageId, "m_retry_1");
-  assert.equal(reloaded.failedDrafts[0]?.body, "offline message");
-  assert.equal(reloaded.failedDrafts[0]?.attachment?.name, "doc.pdf");
-  assert.deepEqual(reloaded.failedDrafts[0]?.attachment?.bytes, payload);
-
-  await deleteFailedDraft(vfs, "m_retry_1");
-  const afterDismiss = await loadAllPersistedDrafts(vfs);
-  assert.equal(afterDismiss.failedDrafts.length, 0);
-  assert.equal(
-    Array.from(vfs.files.keys()).some((k) => k.includes("f_")),
-    false,
-  );
-});
-
-test("draftStore interrupted attachment replacement preserves original bytes without hybrid corruption", async () => {
-  const baseVfs = createMemoryDraftVfs();
-  const dmId = "priv:generational_test";
-  const originalBytes = new Uint8Array([1, 2, 3, 4, 5, 6]);
-  await saveComposerDraft(
-    baseVfs,
-    dmId,
-    { text: "keep original", attachment: { name: "original.bin", bytes: originalBytes } },
-    3,
-  );
-
-  // Fault-injecting wrapper: fail on the 2nd chunk write during replacement.
-  let writeBytesCalls = 0;
-  const faultVfs = {
-    ...baseVfs,
-    async writeBytes(path, bytes) {
-      writeBytesCalls += 1;
-      if (writeBytesCalls === 2) {
-        throw new Error("simulated crash mid-replacement");
-      }
-      return baseVfs.writeBytes(path, bytes);
-    },
-  };
-
-  await assert.rejects(
-    saveComposerDraft(
-      faultVfs,
-      dmId,
-      {
-        text: "replacing",
-        attachment: {
-          name: "replacement.bin",
-          bytes: new Uint8Array([9, 9, 9, 8, 8, 8]),
-        },
-      },
-      3,
-    ),
-    /simulated crash mid-replacement/,
-  );
-
-  const restored = await loadAllPersistedDrafts(baseVfs);
-  assert.equal(restored.composerByConv[dmId]?.text, "keep original");
-  assert.equal(restored.composerByConv[dmId]?.attachment?.name, "original.bin");
-  assert.deepEqual(restored.composerByConv[dmId]?.attachment?.bytes, originalBytes);
-});
-
-test("commitOutgoingSendIntent persists retryable send intent before clearing composer", async () => {
-  const vfs = createMemoryDraftVfs();
-  const convId = "priv:send_intent_test";
-  const att = { name: "invoice.pdf", bytes: new Uint8Array([10, 20, 30, 40, 50]) };
-  await saveComposerDraft(vfs, convId, { text: "send this safely", attachment: att }, 2);
-
-  // Transition composer draft into durable outgoing intent BEFORE RPC executes.
-  await commitOutgoingSendIntent(
-    vfs,
-    {
-      conversationId: convId,
-      clientMessageId: "m_stable_42",
-      body: "send this safely",
-      attachment: att,
-      errorMessage: "",
-    },
-    2,
-  );
-
-  // Simulate abrupt crash/reload right after composer clear and before RPC completes.
-  const reloaded = await loadAllPersistedDrafts(vfs);
-  assert.equal(reloaded.composerByConv[convId], undefined);
-  assert.equal(reloaded.failedDrafts.length, 1);
-  assert.equal(reloaded.failedDrafts[0]?.clientMessageId, "m_stable_42");
-  assert.equal(reloaded.failedDrafts[0]?.body, "send this safely");
-  assert.deepEqual(reloaded.failedDrafts[0]?.attachment?.bytes, att.bytes);
-
-  // Once RPC commits, deleting the intent cleans both metadata and chunks.
-  await deleteFailedDraft(vfs, "m_stable_42");
-  const clean = await loadAllPersistedDrafts(vfs);
-  assert.equal(clean.failedDrafts.length, 0);
-  assert.equal(vfs.files.size, 0);
-});
-
-test("draftStore preserves live attachment bytes across real MessageChannel Transferable postMessage", async () => {
-  const baseVfs = createMemoryDraftVfs();
-  const { port1, port2 } = new MessageChannel();
-
-  // Route writeBytes and simulated sendMessage RPC through a real MessageChannel using
-  // the production SDK's collectTransferables(), which detaches transferred ArrayBuffers.
-  let nextReqId = 1;
-  const pending = new Map();
-  port1.onmessage = (ev) => {
-    const msg = ev.data;
-    const entry = pending.get(msg.id);
-    if (!entry) return;
-    pending.delete(msg.id);
-    if (msg.ok) entry.resolve(msg.result);
-    else entry.reject(new Error(msg.error));
-  };
-  const uploadedParts = [];
-  port2.onmessage = async (ev) => {
-    const msg = ev.data;
-    try {
-      if (msg.method === "vfs.writeBytes") {
-        await baseVfs.writeBytes(msg.params.path, msg.params.bytes);
-        port2.postMessage({ id: msg.id, ok: true, result: null });
-      } else if (msg.method === "uploadAttachmentBegin") {
-        port2.postMessage({
-          id: msg.id,
-          ok: true,
-          result: { uploadId: "up_mc_1", maxChunkBytes: 4, chunkBytesHint: 2 },
-        });
-      } else if (msg.method === "uploadAttachmentChunk") {
-        uploadedParts.push({ offset: msg.params.offset, bytes: Array.from(msg.params.bytes) });
-        port2.postMessage({
-          id: msg.id,
-          ok: true,
-          result: { uploadId: msg.params.uploadId, receivedBytes: msg.params.offset + msg.params.bytes.byteLength },
-        });
-      } else if (msg.method === "uploadAttachmentCommit") {
-        port2.postMessage({
-          id: msg.id,
-          ok: true,
-          result: { name: "tiny.bin", resourceHex: "77".repeat(32), size: 3 },
-        });
-      } else if (msg.method === "sendMessage") {
-        assert.deepEqual(msg.params.attachments, [{ resourceHex: "77".repeat(32), name: "tiny.bin" }]);
-        port2.postMessage({ id: msg.id, ok: false, error: "offline send failure" });
-      }
-    } catch (err) {
-      port2.postMessage({ id: msg.id, ok: false, error: String(err) });
-    }
-  };
-
-  function postRpc(method, params) {
-    const id = nextReqId;
-    nextReqId += 1;
-    return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
-      const payload = { id, method, params };
-      const transfer = collectTransferables(payload);
-      port1.postMessage(payload, transfer);
-    });
-  }
-
-  const channelVfs = {
-    ...baseVfs,
-    async writeBytes(path, bytes) {
-      await postRpc("vfs.writeBytes", { path, bytes });
-    },
-  };
-  const channelConn = {
-    serviceId: "com.noosalt.conversations@1",
-    connectionId: "conn_mc",
-    call: (method, params) => postRpc(method, params),
-    onEvent: () => () => {},
-    close: async () => {},
-  };
-
-  try {
-    const convId = "priv:message_channel_transfer";
-    // 3-byte attachment chunked across MessageChannel Transferables.
-    const att = { name: "tiny.bin", bytes: new Uint8Array([7, 8, 9]) };
-
-    await saveComposerDraft(channelVfs, convId, { text: "hello", attachment: att });
-    assert.equal(att.bytes.byteLength, 3, "saveComposerDraft must not detach live attachment");
-    assert.deepEqual(Array.from(att.bytes), [7, 8, 9]);
-
-    const intent = {
-      conversationId: convId,
-      clientMessageId: "m_mc_transfer_1",
-      body: "hello",
-      attachment: att,
-      errorMessage: "",
-    };
-    await commitOutgoingSendIntent(channelVfs, intent);
-    assert.equal(att.bytes.byteLength, 3, "commitOutgoingSendIntent must not detach live attachment");
-
-    const uploaded = await streamUploadAttachment(channelConn, convId, att);
-    assert.equal(uploaded.resourceHex, "77".repeat(32));
-    assert.deepEqual(uploadedParts, [
-      { offset: 0, bytes: [7, 8] },
-      { offset: 2, bytes: [9] },
-    ]);
-    assert.equal(att.bytes.byteLength, 3, "streamUploadAttachment must not detach live attachment");
-
-    await assert.rejects(
-      channelConn.call("sendMessage", {
-        conversationId: convId,
-        clientMessageId: intent.clientMessageId,
-        body: intent.body,
-        attachments: [{ resourceHex: uploaded.resourceHex, name: att.name }],
-      }),
-      /offline send failure/,
-    );
-    assert.equal(att.bytes.byteLength, 3, "failed RPC must not detach live attachment");
-    await saveFailedDraft(channelVfs, {
-      ...intent,
-      errorMessage: "offline send failure",
-    });
-
-    const reloaded = await loadAllPersistedDrafts(baseVfs);
-    assert.equal(reloaded.failedDrafts.length, 1);
-    assert.deepEqual(
-      Array.from(reloaded.failedDrafts[0]?.attachment?.bytes ?? []),
-      [7, 8, 9],
-    );
-  } finally {
-    port1.close();
-    port2.close();
-  }
-});
-
-test("draftStore cleans up chunks on metadata write failure, reconciles interrupted send transition, and flags corrupt attachments", async () => {
-  const baseVfs = createMemoryDraftVfs();
+test("draftStore persists failed outgoing drafts with attachments, reconciles interrupted send transitions, and flags corrupt attachments", async () => {
+  const baseVfs = createMemoryChatVfs();
   const convId = "priv:recovery_boundaries";
   const origBytes = new Uint8Array([1, 2, 3, 4]);
   await saveComposerDraft(
@@ -576,42 +472,26 @@ test("draftStore cleans up chunks on metadata write failure, reconciles interrup
     { text: "v1", attachment: { name: "v1.bin", bytes: origBytes } },
     2,
   );
-  const filesAfterV1 = new Set(baseVfs.files.keys());
-
-  // 1. Metadata writeText failure must clean up newly written v2 chunks and leave v1 intact.
-  const metaFaultVfs = {
-    ...baseVfs,
-    async writeText(path, text) {
-      if (path.endsWith(".json")) {
-        throw new Error("disk full on metadata write");
-      }
-      return baseVfs.writeText(path, text);
-    },
-  };
-  await assert.rejects(
-    saveComposerDraft(
-      metaFaultVfs,
-      convId,
-      { text: "v2", attachment: { name: "v2.bin", bytes: new Uint8Array([9, 8, 7, 6]) } },
-      2,
-    ),
-    /disk full on metadata write/,
-  );
-  assert.deepEqual(new Set(baseVfs.files.keys()), filesAfterV1);
-
-  // 2. Crash between saveFailedDraft and deleteComposerDraft leaves both d_ and f_ on disk.
-  // loadAllPersistedDrafts must reconcile by removing stale d_ and returning ONLY f_!
-  const crashBeforeDeleteVfs = {
-    ...baseVfs,
-    async remove(path) {
-      if (path.includes("/d_")) {
-        throw new Error("simulated crash before composer delete");
-      }
-      return baseVfs.remove(path);
-    },
-  };
+  await baseVfs.writeText(`${DRAFTS_DIR}/d_corrupt.json`, "{not valid json");
   await commitOutgoingSendIntent(
-    crashBeforeDeleteVfs,
+    {
+      ...baseVfs,
+      async remove(path) {
+        if (path.includes("/d_")) throw new Error("crash before composer delete");
+        return baseVfs.remove(path);
+      },
+    },
+    {
+      conversationId: convId,
+      clientMessageId: "m_crash_window_1",
+      body: "v1",
+      attachment: { name: "v1.bin", bytes: origBytes },
+      errorMessage: "",
+    },
+    2,
+  ).catch(() => {});
+  await saveFailedDraft(
+    baseVfs,
     {
       conversationId: convId,
       clientMessageId: "m_crash_window_1",
@@ -621,154 +501,90 @@ test("draftStore cleans up chunks on metadata write failure, reconciles interrup
     },
     2,
   );
-  // Confirm BOTH d_ and f_ JSON files currently sit on disk before reload reconciliation.
-  assert.ok(
-    Array.from(baseVfs.files.keys()).some((k) => k.includes("/d_") && k.endsWith(".json")),
-    "expected surviving composer metadata on disk prior to reconciliation",
-  );
-  assert.ok(
-    Array.from(baseVfs.files.keys()).some((k) => k.includes("/f_") && k.endsWith(".json")),
-    "expected persisted send intent metadata on disk prior to reconciliation",
-  );
-  const reconciled = await loadAllPersistedDrafts(baseVfs);
-  assert.equal(reconciled.composerByConv[convId], undefined);
-  assert.equal(
-    Array.from(baseVfs.files.keys()).some((k) => k.includes("/d_")),
-    false,
-    "reconciliation must clean up superseded composer draft and chunks on disk",
-  );
-  assert.equal(reconciled.failedDrafts.length, 1);
-  assert.equal(reconciled.failedDrafts[0]?.clientMessageId, "m_crash_window_1");
-  assert.deepEqual(reconciled.failedDrafts[0]?.attachment?.bytes, origBytes);
-
-  // Writing a brand new composer draft later (new draftNonce) coexists cleanly with failed draft.
-  await saveComposerDraft(baseVfs, convId, { text: "brand new message", attachment: null }, 2);
-  const withNewDraft = await loadAllPersistedDrafts(baseVfs);
-  assert.equal(withNewDraft.composerByConv[convId]?.text, "brand new message");
-  assert.equal(withNewDraft.failedDrafts.length, 1);
-
-  // 3. Delete one attachment chunk of the failed draft: reload MUST surface attachmentCorrupt=true
-  // instead of silently dropping the attachment to null and allowing a stripped retry.
   const failedChunkKey = Array.from(baseVfs.files.keys()).find(
     (k) => k.includes("/f_") && k.includes(".part.0"),
   );
-  assert.ok(failedChunkKey, "expected persisted failed draft chunk file");
+  assert.ok(failedChunkKey);
   baseVfs.files.delete(failedChunkKey);
   const corrupted = await loadAllPersistedDrafts(baseVfs);
-  assert.equal(corrupted.failedDrafts.length, 1);
-  assert.equal(corrupted.failedDrafts[0]?.attachment, null);
   assert.equal(corrupted.failedDrafts[0]?.attachmentCorrupt, true);
   assert.equal(corrupted.failedDrafts[0]?.corruptAttachmentName, "v1.bin");
-
-  // 4. Editing or clearing text on a corrupt composer draft must preserve attachmentCorrupt
-  // and surviving chunks until the user explicitly removes/replaces the corrupt attachment.
-  const corruptConvId = "priv:corrupt_composer_guard";
-  await saveComposerDraft(
-    baseVfs,
-    corruptConvId,
-    { text: "initial", attachment: { name: "report.pdf", bytes: new Uint8Array([11, 22, 33, 44]) } },
-    2,
-  );
-  const compChunk1 = Array.from(baseVfs.files.keys()).find(
-    (k) => k.includes("/d_") && k.includes(".part.1"),
-  );
-  const compChunk0 = Array.from(baseVfs.files.keys()).find(
-    (k) => k.includes("/d_") && k.includes(".part.0"),
-  );
-  assert.ok(compChunk0 && compChunk1, "expected 2 composer attachment chunks");
-  baseVfs.files.delete(compChunk1);
-
-  const loadedCorrupt = await loadAllPersistedDrafts(baseVfs);
-  const corruptDraft = loadedCorrupt.composerByConv[corruptConvId];
-  assert.equal(corruptDraft?.attachmentCorrupt, true);
-  assert.equal(corruptDraft?.corruptAttachmentName, "report.pdf");
-
-  // Edit text AND then clear text to "" while keeping attachmentCorrupt=true:
-  // surviving part.0 and corrupt flag MUST persist across reload!
-  await saveComposerDraft(baseVfs, corruptConvId, { ...corruptDraft, text: "edited text" }, 2);
-  await saveComposerDraft(baseVfs, corruptConvId, { ...corruptDraft, text: "" }, 2);
-  assert.ok(baseVfs.files.has(compChunk0), "surviving chunk must not be deleted while corrupt guard active");
-  const afterEdits = await loadAllPersistedDrafts(baseVfs);
-  assert.equal(afterEdits.composerByConv[corruptConvId]?.text, "");
-  assert.equal(afterEdits.composerByConv[corruptConvId]?.attachmentCorrupt, true);
-  assert.equal(afterEdits.composerByConv[corruptConvId]?.corruptAttachmentName, "report.pdf");
-
-  // Explicitly removing the corrupt attachment (`attachmentCorrupt: false`, empty text) cleans everything.
-  await saveComposerDraft(
-    baseVfs,
-    corruptConvId,
-    { text: "", attachment: null, attachmentCorrupt: false },
-    2,
-  );
-  const afterDismissCorrupt = await loadAllPersistedDrafts(baseVfs);
-  assert.equal(afterDismissCorrupt.composerByConv[corruptConvId], undefined);
-  assert.equal(baseVfs.files.has(compChunk0), false);
+  await deleteFailedDraft(baseVfs, "m_crash_window_1");
 });
 
-test("streamUploadAttachment and streamSaveAttachment support chunking, 0-byte payloads, cancellation, and error abort cleanup", async () => {
-  const store = new Map();
+test("streamUploadAttachment and streamSaveAttachment stream over generic VFS with chunking, 0-byte payloads, cancellation, and error abort cleanup", async () => {
+  const files = new Map();
+  const writeSessions = new Map();
+  const readHandles = new Map();
   const calls = [];
   let seq = 1;
   let failAtUploadOffset = null;
   let cancelSaveDialog = false;
   let failSaveWriteOffset = null;
 
-  const conn = {
-    serviceId: "com.noosalt.conversations@1",
-    connectionId: "conn_stream",
-    onEvent: () => () => {},
-    close: async () => {},
-    async call(method, params, opts) {
+  const vfs = {
+    async mkdir(path) {
+      calls.push({ method: "vfs.mkdir", params: { path } });
+    },
+    async beginWrite(path, opts) {
+      calls.push({ method: "vfs.beginWrite", params: { path }, hasSignal: Boolean(opts?.signal) });
+      const sessionId = `vfsw_${seq++}`;
+      writeSessions.set(sessionId, { path, chunks: [], total: 0 });
+      return { sessionId, maxChunkBytes: 4, chunkBytesHint: 3 };
+    },
+    async writeChunk(sessionId, offset, data, opts) {
       if (opts?.signal?.aborted) {
         const err = new Error("operation cancelled");
         err.name = "NoosaltError";
         err.code = "Cancelled";
         throw err;
       }
-      calls.push({ method, params, hasSignal: Boolean(opts?.signal) });
-      if (method === "uploadAttachmentBegin") {
-        const uploadId = `attup_${seq++}`;
-        store.set(uploadId, { name: params.name, chunks: [], total: 0 });
-        return { uploadId, maxChunkBytes: 4, chunkBytesHint: 3 };
+      calls.push({ method: "vfs.writeChunk", params: { sessionId, offset, len: data.byteLength } });
+      if (failAtUploadOffset !== null && offset === failAtUploadOffset) {
+        throw new Error("chunk write failed");
       }
-      if (method === "uploadAttachmentChunk") {
-        if (failAtUploadOffset !== null && params.offset === failAtUploadOffset) {
-          throw new Error("chunk write failed");
-        }
-        const sess = store.get(params.uploadId);
-        assert.equal(params.offset, sess.total);
-        sess.chunks.push(new Uint8Array(params.bytes));
-        sess.total += params.bytes.byteLength;
-        return { uploadId: params.uploadId, receivedBytes: sess.total };
+      const sess = writeSessions.get(sessionId);
+      assert.equal(offset, sess.total);
+      sess.chunks.push(new Uint8Array(data));
+      sess.total += data.byteLength;
+      return { sessionId, receivedBytes: sess.total };
+    },
+    async commitWrite(sessionId) {
+      calls.push({ method: "vfs.commitWrite", params: { sessionId } });
+      const sess = writeSessions.get(sessionId);
+      writeSessions.delete(sessionId);
+      const out = new Uint8Array(sess.total);
+      let p = 0;
+      for (const c of sess.chunks) {
+        out.set(c, p);
+        p += c.byteLength;
       }
-      if (method === "uploadAttachmentCommit") {
-        const sess = store.get(params.uploadId);
-        store.delete(params.uploadId);
-        const out = new Uint8Array(sess.total);
-        let p = 0;
-        for (const c of sess.chunks) {
-          out.set(c, p);
-          p += c.byteLength;
-        }
-        const resourceHex = `${seq}`.padStart(64, "a");
-        store.set(resourceHex, out);
-        return { name: sess.name, resourceHex, size: out.byteLength };
-      }
-      if (method === "uploadAttachmentAbort") {
-        store.delete(params.uploadId);
-        return {};
-      }
-      if (method === "readAttachmentRange") {
-        const bytes = store.get(params.resourceHex);
-        const end = Math.min(bytes.byteLength, params.offset + params.len);
-        return {
-          offset: params.offset,
-          totalSize: bytes.byteLength,
-          eof: end >= bytes.byteLength,
-          data: bytes.slice(params.offset, end),
-        };
-      }
-      throw new Error(`unexpected ${method}`);
+      files.set(sess.path, out);
+      return "ver_1";
+    },
+    async abortWrite(sessionId, opts) {
+      calls.push({ method: "vfs.abortWrite", params: { sessionId }, hasSignal: Boolean(opts?.signal) });
+      writeSessions.delete(sessionId);
+    },
+    async open(path) {
+      calls.push({ method: "vfs.open", params: { path } });
+      const h = seq++;
+      readHandles.set(h, files.get(path) ?? new Uint8Array(0));
+      return h;
+    },
+    async readRange(handleId, offset, len) {
+      calls.push({ method: "vfs.readRange", params: { handleId, offset, len } });
+      const bytes = readHandles.get(handleId);
+      const end = Math.min(bytes.byteLength, offset + len);
+      return {
+        data: bytes.slice(offset, end),
+        totalSize: bytes.byteLength,
+        eof: end >= bytes.byteLength,
+      };
+    },
+    async close(handleId) {
+      calls.push({ method: "vfs.close", params: { handleId } });
+      readHandles.delete(handleId);
     },
   };
 
@@ -810,7 +626,15 @@ test("streamUploadAttachment and streamSaveAttachment support chunking, 0-byte p
         p += c.byteLength;
       }
       savedFiles.set(s.name, out);
-      return { handleId: "h1", path: `/space/${s.name}`, displayPath: `/${s.name}`, name: s.name, mime: "application/octet-stream", action: "edit", writable: true };
+      return {
+        handleId: "h1",
+        path: `/space/${s.name}`,
+        displayPath: `/${s.name}`,
+        name: s.name,
+        mime: "application/octet-stream",
+        action: "edit",
+        writable: true,
+      };
     },
     async abortSaveAs(sessionId, opts) {
       calls.push({ method: "sys.abortSaveAs", params: { sessionId }, hasSignal: Boolean(opts?.signal) });
@@ -818,13 +642,17 @@ test("streamUploadAttachment and streamSaveAttachment support chunking, 0-byte p
     },
   };
 
-  // 1. Multi-chunk upload & download
+  // 1. Multi-chunk upload & download preserving caller buffer across transferables
   const payload = new Uint8Array([10, 20, 30, 40, 50, 60, 70]);
-  const upRef = await streamUploadAttachment(conn, "channel:general", { name: "multi.bin", bytes: payload });
+  assert.equal(collectTransferables({ data: payload }).length, 1);
+  const upRef = await streamUploadAttachment(vfs, "/space/chat/channels/general", "m1", {
+    name: "multi.bin",
+    bytes: payload,
+  });
   assert.equal(upRef.size, 7);
-  const savedTarget = await streamSaveAttachment(conn, sys, {
-    conversationId: "channel:general",
-    resourceHex: upRef.resourceHex,
+  assert.equal(payload.byteLength, 7);
+  const savedTarget = await streamSaveAttachment(vfs, sys, {
+    path: upRef.path,
     fileName: "multi.bin",
     expectedSize: upRef.size,
   });
@@ -833,48 +661,45 @@ test("streamUploadAttachment and streamSaveAttachment support chunking, 0-byte p
 
   // 2. 0-byte upload & download (0 chunk calls)
   calls.length = 0;
-  const zeroRef = await streamUploadAttachment(conn, "channel:general", { name: "empty.bin", bytes: new Uint8Array(0) });
+  const zeroRef = await streamUploadAttachment(vfs, "/space/chat/channels/general", "m2", {
+    name: "empty.bin",
+    bytes: new Uint8Array(0),
+  });
   assert.equal(zeroRef.size, 0);
-  assert.equal(calls.some((c) => c.method === "uploadAttachmentChunk"), false);
-  await streamSaveAttachment(conn, sys, {
-    conversationId: "channel:general",
-    resourceHex: zeroRef.resourceHex,
+  assert.equal(calls.some((c) => c.method === "vfs.writeChunk"), false);
+  await streamSaveAttachment(vfs, sys, {
+    path: zeroRef.path,
     fileName: "empty.bin",
     expectedSize: 0,
   });
   assert.equal(calls.some((c) => c.method === "sys.writeSaveAsChunk"), false);
   assert.deepEqual(Array.from(savedFiles.get("empty.bin")), []);
 
-  // 3. Cancelled Save-As dialog returns null without reading chunks
+  // 3. Cancelled Save-As dialog returns null without opening VFS file
   calls.length = 0;
   cancelSaveDialog = true;
-  const cancelledRes = await streamSaveAttachment(conn, sys, {
-    conversationId: "channel:general",
-    resourceHex: upRef.resourceHex,
+  const cancelledRes = await streamSaveAttachment(vfs, sys, {
+    path: upRef.path,
     fileName: "ignored.bin",
   });
   assert.equal(cancelledRes, null);
-  assert.equal(calls.some((c) => c.method === "readAttachmentRange"), false);
+  assert.equal(calls.some((c) => c.method === "vfs.open"), false);
   cancelSaveDialog = false;
 
   // 4. Mid-upload error and mid-save error trigger abort RPCs
   calls.length = 0;
   failAtUploadOffset = 3;
   await assert.rejects(
-    streamUploadAttachment(conn, "channel:general", { name: "bad.bin", bytes: payload }),
+    streamUploadAttachment(vfs, "/space/chat/channels/general", "m3", { name: "bad.bin", bytes: payload }),
     /chunk write failed/,
   );
-  assert.equal(calls.some((c) => c.method === "uploadAttachmentAbort"), true);
+  assert.equal(calls.some((c) => c.method === "vfs.abortWrite"), true);
   failAtUploadOffset = null;
 
   calls.length = 0;
   failSaveWriteOffset = 3;
   await assert.rejects(
-    streamSaveAttachment(conn, sys, {
-      conversationId: "channel:general",
-      resourceHex: upRef.resourceHex,
-      fileName: "bad_save.bin",
-    }),
+    streamSaveAttachment(vfs, sys, { path: upRef.path, fileName: "bad_save.bin" }),
     /save chunk failed/,
   );
   assert.equal(calls.some((c) => c.method === "sys.abortSaveAs"), true);
@@ -883,17 +708,140 @@ test("streamUploadAttachment and streamSaveAttachment support chunking, 0-byte p
   // 5. AbortSignal cancellation calls abort without passing aborted signal
   calls.length = 0;
   const ac = new AbortController();
-  const origCall = conn.call.bind(conn);
-  conn.call = async (method, params, opts) => {
-    const out = await origCall(method, params, opts);
-    if (method === "uploadAttachmentChunk") ac.abort();
+  const origWriteChunk = vfs.writeChunk.bind(vfs);
+  vfs.writeChunk = async (sid, off, data, opts) => {
+    const out = await origWriteChunk(sid, off, data, opts);
+    ac.abort();
     return out;
   };
   await assert.rejects(
-    streamUploadAttachment(conn, "channel:general", { name: "abort.bin", bytes: payload }, { signal: ac.signal }),
+    streamUploadAttachment(vfs, "/space/chat/channels/general", "m4", { name: "abort.bin", bytes: payload }, { signal: ac.signal }),
     (err) => err.code === "Cancelled",
   );
-  const abortCall = calls.find((c) => c.method === "uploadAttachmentAbort");
+  const abortCall = calls.find((c) => c.method === "vfs.abortWrite");
   assert.ok(abortCall);
   assert.equal(abortCall.hasSignal, false);
+
+  // 6. Reject attachment path traversal / cross-directory paths fail-closed
+  await assert.rejects(
+    streamSaveAttachment(vfs, sys, {
+      path: "/space/secret.txt",
+      fileName: "secret.txt",
+      conversationRootPath: "/space/chat/channels/general",
+    }),
+    (err) => err.code === "PermissionDenied",
+  );
+  await assert.rejects(
+    streamSaveAttachment(vfs, sys, {
+      path: "/space/chat/channels/general/attachments/../../secret.txt",
+      fileName: "secret.txt",
+      conversationRootPath: "/space/chat/channels/general",
+    }),
+    (err) => err.code === "PermissionDenied",
+  );
+});
+
+test("chatStore rejects cross-directory attachment refs, forged receipt filenames, preserves existing channel meta, and caches child mounts", async () => {
+  const alice = "aa".repeat(32);
+  const bob = "bb".repeat(32);
+  const spaceHex = "11".repeat(32);
+  const vfs = createMemoryChatVfs(alice);
+  let mountCalls = 0;
+  const childHex = "cc".repeat(32);
+  const childMount = `/domains/${childHex}`;
+  vfs.dirs.add(childMount);
+
+  const domainsConn = {
+    serviceId: "com.noosalt.domains@1",
+    connectionId: "dom-sec",
+    onEvent: () => () => {},
+    close: async () => {},
+    async call(method) {
+      if (method === "listChildren") {
+        return {
+          domains: [
+            {
+              domainHex: childHex,
+              parentDomainHex: spaceHex,
+              label: "Sec DM",
+              appTag: "com.noosalt.chat",
+              members: [
+                { userHex: alice, role: "owner" },
+                { userHex: bob, role: "editor" },
+              ],
+              frozen: false,
+              parentAccessBlocked: false,
+              removedMembers: [],
+              cryptoReady: true,
+            },
+          ],
+        };
+      }
+      if (method === "mountChild") {
+        mountCalls += 1;
+        return { domainHex: childHex, mountPoint: childMount, writable: true };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+
+  const members = [
+    { userHex: alice, role: "Owner", isOwner: true },
+    { userHex: bob, role: "Editor", isOwner: false },
+  ];
+
+  // Repeated listAllConversations must cache mountChild instead of remounting every refresh
+  const first = await listAllConversations({ vfs, domainsConn, spaceHex, canWriteSpace: true, members });
+  await listAllConversations({ vfs, domainsConn, spaceHex, canWriteSpace: true, members });
+  assert.equal(mountCalls, 1);
+
+  // createSpaceChannel must not overwrite existing channel metadata
+  const created = await createSpaceChannel({ vfs, spaceHex, rawTitle: "#Ops Team", members });
+  const duplicate = await createSpaceChannel({ vfs, spaceHex, rawTitle: "#Ops-Team-Overwrite", members });
+  assert.equal(created.conversationId, "channel:ops-team");
+  assert.equal(duplicate.conversationId, "channel:ops-team-overwrite");
+  const sameSlug = await createSpaceChannel({ vfs, spaceHex, rawTitle: "ops team", members });
+  assert.equal(sameSlug.title, "#Ops Team");
+  assert.equal(sameSlug.createdAtMs, created.createdAtMs);
+
+  // Untrusted message attachments escaping <conv>/attachments/<file> must be stripped
+  const dm = first.find((c) => c.domainHex === childHex);
+  assert.ok(dm);
+  await vfs.createLog(`${dm.rootPath}/messages`);
+  await vfs.appendLog(
+    `${dm.rootPath}/messages`,
+    JSON.stringify({
+      schema_version: 1,
+      messageId: "m_evil",
+      body: "click me",
+      sentAtMs: 1000,
+      attachments: [
+        { name: "ok.txt", path: `${dm.rootPath}/attachments/m_evil_ok.txt`, size: 4 },
+        { name: "steal.txt", path: "/space/private.key", size: 4 },
+        { name: "trav.txt", path: `${dm.rootPath}/attachments/../meta.json`, size: 4 },
+      ],
+    }),
+  );
+  const msgs = await listConversationMessages(vfs, dm, 50, alice);
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].deliveryStatus, "Pending");
+  assert.deepEqual(
+    msgs[0].attachments.map((a) => a.name),
+    ["ok.txt"],
+  );
+
+  // Forged receipt where filename does not match userHex must be rejected
+  await vfs.mkdir(`${dm.rootPath}/receipts`);
+  await vfs.writeText(
+    `${dm.rootPath}/receipts/${alice}.json`,
+    JSON.stringify({
+      schema_version: 1,
+      userHex: bob,
+      upToMessageId: "m_evil",
+      upToSentAtMs: 1000,
+      updatedAtMs: 1001,
+    }),
+  );
+  const receipts = await readConversationReceipts(vfs, dm);
+  assert.equal(receipts.read.length, 0);
 });

@@ -15,6 +15,7 @@
     )
 )]
 
+pub mod ceremonies;
 pub mod drop;
 pub mod engine;
 pub mod facade;
@@ -30,28 +31,42 @@ pub use drop::{
 };
 pub use engine::{FabricError, FabricNode, SyncObligationEntry};
 pub use facade::{
-    AppendRecordRequest, AreaOfInterest, DomainGenesisSpec, EphemeralMessage,
-    EphemeralPublishRequest, FabricEvent, FabricFacade, FabricFuture, OpenedRecord,
+    AppendRecordRequest, ApproverPairingPhase, ApproverPairingSnapshot, AreaOfInterest,
+    DomainGenesisSpec, DomainInfoSnapshot, DomainSyncPhase, DomainSyncProgressSnapshot,
+    EnrolleePairingPhase, EnrolleePairingSnapshot, EphemeralMessage, EphemeralPublishRequest,
+    FabricEvent, FabricFacade, FabricFuture, FabricNodeStatus, InvitationClaimPhase, OpenedRecord,
+    PendingInvitationSnapshot,
 };
 pub use wire::{
-    AckCoverageKind, DurableAckV1, EphemeralClass, GossipFrameV1, PEER_LINK_ALPN, PeerLinkReq,
-    PeerLinkResp, SyncResponsePayload,
+    AckCoverageKind, DurableAckV1, EphemeralClass, GossipFrameV1, PEER_LINK_ALPN, PeerCaps,
+    PeerLinkReq, PeerLinkResp, StorageClass, SyncResponsePayload, VerifiedFabricPeerLink,
 };
+
+/// All L3 peer-fabric ALPNs registered on the peripheral network driver by the composition root.
+pub const FABRIC_ALPNS: [&[u8]; 4] = [PEER_LINK_ALPN, PAIRING_ALPN, INVITATION_ALPN, RECOVERY_ALPN];
 
 // Transparent re-export of pure value types from L2.
 pub use node_substrate::{
-    AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobChunkId,
+    AcceptOutcome, AccessDomainId, AdmissionOrigin, Argon2idParams, BaseWritePolicy, BlobChunkId,
     BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1, BlobRef, BlobStorageStats,
-    BlobWriteSessionId, CanonicalSet, ChildTakeoverGrant, ContentHash, DagPolicy, DecodeError,
-    Decoder, DeviceId, DeviceIdentity, DeviceRef, DomainControlId, DomainControlOp,
-    DomainControlRecordV1, DomainGenesisV1, DomainState, DomainVisibility, Ed25519Signature,
-    Encoder, EndpointId, GcStepOutcome, GroupId, HpkeBox, HpkeKeyPair, HpkePublicKey, KernelError,
-    LeaseId, LocalNode, LocalWorkEntry, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS,
-    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, NodeError, ObjectFlags, ObjectGenesisV1,
-    ObjectId, ObjectLease, ObjectNonce, PeerCaps, PhaseSecret, RecordBodyV1, RecordContextV1,
-    RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummary, RecordSummaryPage, RefScope,
-    RetentionPin, RetentionPinReceipt, RetentionPinRequest, RetentionRef, Role, SchemaVersion,
-    SignedRecordV1, StorageClass, StorageEpoch, SubkeyClaimV1, SubkeyId, TakeoverProof, TipsQuery,
-    TopicId, TypeId, UserControlOp, UserControlRecordV1, UserId, UserIdentity, WireValue,
+    BlobWriteSessionId, CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE, CanonicalSet,
+    ChildTakeoverGrant, ContentHash, DagPolicy, DecodeError, Decoder, DeviceId, DeviceIdentity,
+    DeviceRef, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
+    DomainInvitationV1, DomainState, DomainVisibility, ENCRYPTED_CARD_ARMOR_PREFIX,
+    Ed25519Signature, Encoder, EncryptedRecoveryCard, EncryptedRecoveryCardPreview, EndpointId,
+    GcStepOutcome, GrantAudience, GroupId, HalError, HpkeBox, HpkeKeyPair, HpkePublicKey,
+    INVITATION_ALPN, IdentityProfileId, InvitationBundleV1, InvitationEntrypoint, InvitationId,
+    JoinGrantSpec, JoinGrantState, KernelError, LeaseId, LocalNode, LocalWorkEntry,
+    MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, MAX_RECOVERY_HINT_BYTES,
+    MAX_RETAINED_REFS_PER_RECORD, MIN_RECOVERY_PASSWORD_CHARS, NodeError, ObjectFlags,
+    ObjectGenesisV1, ObjectId, ObjectLease, ObjectNonce, OperationId, PAIRING_ALPN,
+    PASSWORD_CARD_TYPE, PUBLIC_READ_ALPN, PairingBundleV1, PairingCeremonyId, PairingOfferV1,
+    PhaseSecret, ProtocolProfileId, RECOVERY_ALPN, RecordBodyV1, RecordContextV1, RecordId,
+    RecordPayloadV1, RecordPlaintextV1, RecordSummary, RecordSummaryPage, RecoveryAssistBundleV1,
+    RecoveryCard, RecoveryCardBytes, RecoveryCardId, RecoveryError, RecoveryMaterialBinding,
+    RecoveryPhrase, RecoveryPublicKey, RecoveryWords, RefScope, RetentionPin, RetentionPinReceipt,
+    RetentionPinRequest, RetentionRef, Role, SchemaVersion, SignedRecordV1, SpaceId, StorageEpoch,
+    SubkeyClaimV1, SubkeyId, TakeoverProof, TipsQuery, TopicId, TypeId, UserControlOp,
+    UserControlRecordV1, UserControlSigner, UserDeviceSummary, UserId, UserIdentity, WireValue,
     WriteGrantId, WriteGrantSpec, WritePolicy, derive_content_hash,
 };

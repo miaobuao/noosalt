@@ -394,14 +394,14 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
 
       <aside
         class={cn(
-          "ws-sidebar relative z-20 flex min-h-0 flex-col border-r border-ns-border bg-ns-surface-low shadow-[inset_-1px_0_0_color-mix(in_srgb,var(--ns-border)_40%,transparent)]",
+          "ws-sidebar flex min-h-0 flex-col border-r border-ns-border bg-ns-surface-low shadow-[inset_-1px_0_0_color-mix(in_srgb,var(--ns-border)_40%,transparent)]",
           props.isNarrow
             ? cn(
                 "mobile-drawer fixed inset-y-0 left-0 z-50 w-[min(296px,84vw)] overflow-hidden rounded-r-[20px] shadow-[0_18px_48px_rgba(0,0,0,0.3)] transition-transform duration-220 ease-[var(--ns-ease-emphasized)]",
                 props.mobileOpen ? "open translate-x-0" : "-translate-x-[104%]",
               )
             : cn(
-                "shrink-0 transition-[width] duration-240 ease-[var(--ns-ease-emphasized)]",
+                "relative z-20 shrink-0 transition-[width] duration-240 ease-[var(--ns-ease-emphasized)]",
                 isMiniRail() ? "mini w-[52px]" : "w-[248px]",
               ),
         )}

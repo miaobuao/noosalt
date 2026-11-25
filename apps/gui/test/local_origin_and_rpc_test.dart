@@ -1955,7 +1955,7 @@ void main() {
             jsonEncode({
               'method': 'sys.connect',
               'params': {
-                'serviceId': 'com.noosalt.conversations@1',
+                'serviceId': 'com.noosalt.domains@1',
                 'versionRange': '^1',
               },
             }),
@@ -2278,19 +2278,12 @@ void main() {
       final spacesBefore = gateway.listSpacesCalls;
       watchController.add(
         WatchBatchDto(
-          events: [
-            WatchEventDto(
-              cursor: BigInt.one,
-              kind: WatchEventKindDto.memberChannelMessage,
-              domainHex: 'dom_rpc',
-              detail: 'com.noosalt.chat:chat.typing',
-            ),
-          ],
+          events: const [],
           serviceEvents: [
             ServiceEventDto(
               pid: chatPid,
               connectionId: connId,
-              serviceId: 'com.noosalt.member-channel@1',
+              serviceId: 'com.noosalt.pubsub@1',
               eventJson: jsonEncode({
                 'appId': 'com.noosalt.chat',
                 'channel': 'chat.typing',
@@ -2307,7 +2300,7 @@ void main() {
 
       final pushed = await gotEvent.future.timeout(const Duration(seconds: 3));
       expect(pushed['connectionId'], connId);
-      expect(pushed['serviceId'], 'com.noosalt.member-channel@1');
+      expect(pushed['serviceId'], 'com.noosalt.pubsub@1');
       expect((pushed['data'] as Map<String, dynamic>)['channel'], 'chat.typing');
       expect(
         base64Decode(pushed['payloadBase64'] as String),

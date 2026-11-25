@@ -14,6 +14,8 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
+// These functions are ignored because they are not marked as `pub`: `ensure_bootstrapped`
+
 Future<BundlePreviewDto> inspectPairingBundle({required String bundleHex}) =>
     GuiBridgeLib.instance.api.crateApiInspectPairingBundle(
       bundleHex: bundleHex,
@@ -741,50 +743,62 @@ Future<List<FileVersionDto>> vfsFileHistory({
   path: path,
 );
 
-Future<CrdtDocStateDto> crdtOpen({
+Future<void> vfsCreateLog({
   required BigInt nodeId,
   required BigInt pid,
   required String path,
-}) => GuiBridgeLib.instance.api.crateApiCrdtOpen(
+  required int flags,
+}) => GuiBridgeLib.instance.api.crateApiVfsCreateLog(
   nodeId: nodeId,
   pid: pid,
   path: path,
+  flags: flags,
 );
 
-Future<CrdtDocStateDto> crdtApplyEdit({
+Future<VfsLogEventDto> vfsAppendLog({
   required BigInt nodeId,
   required BigInt pid,
   required String path,
-  required String editJson,
-}) => GuiBridgeLib.instance.api.crateApiCrdtApplyEdit(
+  required List<int> body,
+}) => GuiBridgeLib.instance.api.crateApiVfsAppendLog(
   nodeId: nodeId,
   pid: pid,
   path: path,
-  editJson: editJson,
+  body: body,
 );
 
-Future<CrdtShallowExportDto> crdtExportShallowSnapshot({
+Future<String> vfsMutateLog({
   required BigInt nodeId,
   required BigInt pid,
   required String path,
-  required String destPath,
-}) => GuiBridgeLib.instance.api.crateApiCrdtExportShallowSnapshot(
+  required String ownerHex,
+  required String nonceHex,
+  required List<String> parentRecordHexes,
+  required VfsLogMutationOpDto op,
+}) => GuiBridgeLib.instance.api.crateApiVfsMutateLog(
   nodeId: nodeId,
   pid: pid,
   path: path,
-  destPath: destPath,
+  ownerHex: ownerHex,
+  nonceHex: nonceHex,
+  parentRecordHexes: parentRecordHexes,
+  op: op,
 );
 
-Future<CrdtShallowExportDto> crdtExportCleanSnapshot({
+Future<VfsLogReadPageDto> vfsReadLog({
   required BigInt nodeId,
   required BigInt pid,
   required String path,
-  required String destPath,
-}) => GuiBridgeLib.instance.api.crateApiCrdtExportCleanSnapshot(
+  String? cursor,
+  required int limit,
+  required VfsLogReadDirectionDto direction,
+}) => GuiBridgeLib.instance.api.crateApiVfsReadLog(
   nodeId: nodeId,
   pid: pid,
   path: path,
-  destPath: destPath,
+  cursor: cursor,
+  limit: limit,
+  direction: direction,
 );
 
 Future<ShellExecDto> shellExec({

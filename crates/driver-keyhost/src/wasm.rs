@@ -384,12 +384,34 @@ async fn load_or_create_kek(
     validate_non_extractable_kek(&kek)?;
 
     let kek_clone = kek.clone();
-    strict_write_stores(db, &[STORE_KEK], move |tx| {
+    // Use `add_with_key` (insert-only, never overwrite) so concurrent tabs racing on
+    // first boot cannot clobber each other's non-extractable KEK.
+    if strict_write_stores(db, &[STORE_KEK], move |tx| {
         let s = tx.object_store(STORE_KEK)?;
-        let _r = s.put_with_key(&kek_clone.into(), &JsValue::from_str(KEK_KEY_ID))?;
+        let _r = s.add_with_key(&kek_clone.into(), &JsValue::from_str(KEK_KEY_ID))?;
         Ok(())
     })
-    .await?;
+    .await
+    .is_err()
+    {
+        let tx = db
+            .transaction_with_str_and_mode(STORE_KEK, IdbTransactionMode::Readonly)
+            .map_err(|_| HalError::Key("idb kek re-read tx failed".into()))?;
+        let store = tx
+            .object_store(STORE_KEK)
+            .map_err(|_| HalError::Key("idb kek store missing".into()))?;
+        let existing = await_req(
+            store
+                .get(&JsValue::from_str(KEK_KEY_ID))
+                .map_err(|_| HalError::Key("idb kek re-read failed".into()))?,
+        )
+        .await?;
+        let won = existing.dyn_into::<CryptoKey>().map_err(|_| {
+            HalError::Key("concurrent kek write failed and no stored kek found".into())
+        })?;
+        validate_non_extractable_kek(&won)?;
+        return Ok(won);
+    }
     Ok(kek)
 }
 
@@ -511,10 +533,27 @@ mod tests {
 
     use super::*;
 
-    wasm_bindgen_test_configure!(run_in_browser);
+    fn has_web_keyhost() -> bool {
+        let g = js_sys::global();
+        let has_idb = js_sys::Reflect::get(&g, &JsValue::from_str("indexedDB"))
+            .ok()
+            .is_some_and(|v| !v.is_undefined() && !v.is_null());
+        let has_crypto = js_sys::Reflect::get(&g, &JsValue::from_str("crypto"))
+            .ok()
+            .is_some_and(|v| !v.is_undefined() && !v.is_null());
+        let available = has_idb && has_crypto;
+        assert!(
+            available || option_env!("WASM_BINDGEN_USE_BROWSER").is_none(),
+            "browser keyhost tests require IndexedDB and WebCrypto"
+        );
+        available
+    }
 
     #[wasm_bindgen_test]
     async fn web_subtle_key_port_roundtrip_and_wipe() {
+        if !has_web_keyhost() {
+            return;
+        }
         let ns = "driver-keyhost-test-v1";
         let port = WebSubtleKeyPort::new(ns);
         port.wipe_master_key().await.expect("clean");

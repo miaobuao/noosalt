@@ -1,0 +1,763 @@
+//! Pure synchronous portable BIP39 recovery cards & Argon2id + XChaCha20-Poly1305
+//! encrypted recovery cards.
+//! Zero async, zero OS RNG, zero IO, zero clocks.
+
+use std::fmt;
+
+use argon2::{Algorithm, Argon2, Block, Params, Version};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bip39::{Language, Mnemonic};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
+use hkdf::Hkdf;
+use protocol_core::{
+    DecodeError, Decoder, Encoder, HpkeKeyPair, IdentityProfileId, OperationId, ProtocolProfileId,
+    RecoveryCardId, RecoveryPublicKey, SchemaVersion, UserId, WireValue,
+};
+use sha2::Sha256;
+use unicode_normalization::UnicodeNormalization;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::identity::UserIdentity;
+
+const IDENTITY_SALT: &[u8] = b"resource-identity-v1";
+const USER_ROOT_INFO: &[u8] = b"user-root-ed25519";
+const RECOVERY_HPKE_INFO: &[u8] = b"recovery-hpke-ikm";
+const CARD_PURPOSE: &[u8] = b"resource-recovery-card-v1";
+const ENCRYPTED_CARD_PURPOSE: &[u8] = b"noosalt-encrypted-recovery-card-v1";
+const MAX_ENCRYPTED_CARD_BYTES: usize = 4096;
+
+pub const PASSWORD_CARD_TYPE: &str = "password-argon2id-xchacha20poly1305";
+pub const ENCRYPTED_CARD_ARMOR_PREFIX: &str = "noosalt-recovery-v1:";
+pub const MIN_RECOVERY_PASSWORD_CHARS: usize = 8;
+pub const MAX_RECOVERY_HINT_BYTES: usize = 256;
+
+/// Canonical client identity profile identifier (Schema v1).
+pub const CLIENT_IDENTITY_PROFILE: IdentityProfileId = IdentityProfileId::from_bytes([
+    0x6e, 0x6f, 0x6f, 0x73, 0x61, 0x6c, 0x74, 0x2d, 0x69, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x74, 0x79,
+    0x2d, 0x70, 0x72, 0x6f, 0x66, 0x69, 0x6c, 0x65, 0x2d, 0x76, 0x31, 0x00, 0x00, 0x00, 0x00, 0x01,
+]);
+
+/// Canonical client protocol profile identifier (Schema v1).
+pub const CLIENT_PROTOCOL_PROFILE: ProtocolProfileId = ProtocolProfileId::from_bytes([
+    0x6e, 0x6f, 0x6f, 0x73, 0x61, 0x6c, 0x74, 0x2d, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x63, 0x6f, 0x6c,
+    0x2d, 0x70, 0x72, 0x6f, 0x66, 0x69, 0x6c, 0x65, 0x2d, 0x76, 0x31, 0x00, 0x00, 0x00, 0x00, 0x01,
+]);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryError {
+    UnsupportedPassphrase,
+    InvalidWordCount,
+    InvalidMnemonic,
+    UserMismatch,
+    InvalidRecoveryCard,
+    UnsupportedRecoveryCardType,
+    WeakRecoveryPassword,
+    HintTooLong,
+    WrongRecoveryPassword,
+}
+
+impl fmt::Display for RecoveryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::UnsupportedPassphrase => "BIP39 passphrase must be empty",
+            Self::InvalidWordCount => "exactly 24 English words required",
+            Self::InvalidMnemonic => "invalid English mnemonic or checksum",
+            Self::UserMismatch => "identity does not match the expected user",
+            Self::InvalidRecoveryCard => "invalid or mismatched recovery card",
+            Self::UnsupportedRecoveryCardType => "unsupported recovery card type",
+            Self::WeakRecoveryPassword => "recovery password is too short",
+            Self::HintTooLong => "recovery hint exceeds maximum length",
+            Self::WrongRecoveryPassword => "incorrect recovery password",
+        })
+    }
+}
+
+impl std::error::Error for RecoveryError {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecoveryMaterialBinding {
+    pub user: UserId,
+    pub profile: IdentityProfileId,
+    pub public_key: RecoveryPublicKey,
+}
+
+/// Deliberately exposed plaintext words, wiped on drop and not implicitly printable.
+pub struct RecoveryWords(Zeroizing<String>);
+
+impl RecoveryWords {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Sensitive 24-word BIP39 root recovery phrase; intentionally neither Debug nor Clone.
+pub struct RecoveryPhrase {
+    mnemonic: Mnemonic,
+}
+
+impl RecoveryPhrase {
+    pub fn from_entropy(entropy_32: [u8; 32]) -> Result<Self, RecoveryError> {
+        let mut entropy = Zeroizing::new(entropy_32);
+        let mnemonic = Mnemonic::from_entropy_in(Language::English, entropy.as_ref())
+            .map_err(|_| RecoveryError::InvalidMnemonic)?;
+        entropy.zeroize();
+        Ok(Self { mnemonic })
+    }
+
+    pub fn import(phrase: &str, passphrase: &str) -> Result<Self, RecoveryError> {
+        if !passphrase.is_empty() {
+            return Err(RecoveryError::UnsupportedPassphrase);
+        }
+        let normalized = Zeroizing::new(phrase.nfkd().collect::<String>());
+        if normalized.split_whitespace().count() != 24 {
+            return Err(RecoveryError::InvalidWordCount);
+        }
+        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &normalized)
+            .map_err(|_| RecoveryError::InvalidMnemonic)?;
+        Ok(Self { mnemonic })
+    }
+
+    pub fn expose_words(&self) -> RecoveryWords {
+        RecoveryWords(Zeroizing::new(self.mnemonic.to_string()))
+    }
+
+    fn derive_key(&self, info: &[u8]) -> Zeroizing<[u8; 32]> {
+        let seed = Zeroizing::new(self.mnemonic.to_seed_normalized(""));
+        let mut key = Zeroizing::new([0_u8; 32]);
+        let hk = Hkdf::<Sha256>::new(Some(IDENTITY_SALT), seed.as_ref());
+        // 32 bytes is strictly within HKDF-SHA256 output limits (255 * 32).
+        if hk.expand(info, key.as_mut()).is_err() {
+            key.zeroize();
+        }
+        key
+    }
+
+    pub fn user_identity(&self) -> UserIdentity {
+        let root_seed = self.derive_key(USER_ROOT_INFO);
+        UserIdentity::from_seed(*root_seed)
+    }
+
+    pub fn user_id(&self) -> UserId {
+        self.user_identity().user_id
+    }
+
+    pub fn recovery_public_key(&self) -> RecoveryPublicKey {
+        let ikm = self.derive_key(RECOVERY_HPKE_INFO);
+        let hpke = HpkeKeyPair::from_seed(*ikm);
+        RecoveryPublicKey::from_bytes(*hpke.public_key().as_bytes())
+    }
+
+    pub fn verify_user(&self, expected: UserId) -> Result<(), RecoveryError> {
+        if self.user_id() == expected {
+            Ok(())
+        } else {
+            Err(RecoveryError::UserMismatch)
+        }
+    }
+}
+
+/// Deliberate plaintext disclosure of canonical recovery card bytes; zeroized on drop.
+pub struct RecoveryCardBytes(Zeroizing<Vec<u8>>);
+
+impl RecoveryCardBytes {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Portable plaintext recovery card (intentionally no Debug/Clone/WireValue).
+pub struct RecoveryCard {
+    operation: OperationId,
+    binding: RecoveryMaterialBinding,
+    phrase: RecoveryPhrase,
+}
+
+impl RecoveryCard {
+    pub fn generate(
+        operation: OperationId,
+        profile: IdentityProfileId,
+        entropy_32: [u8; 32],
+    ) -> Result<Self, RecoveryError> {
+        let phrase = RecoveryPhrase::from_entropy(entropy_32)?;
+        Ok(Self {
+            operation,
+            binding: RecoveryMaterialBinding {
+                user: phrase.user_id(),
+                profile,
+                public_key: phrase.recovery_public_key(),
+            },
+            phrase,
+        })
+    }
+
+    pub fn import(bytes: &[u8]) -> Result<Self, RecoveryError> {
+        let invalid = || RecoveryError::InvalidRecoveryCard;
+        if bytes.len() > Self::maximum_encoded_length() {
+            return Err(invalid());
+        }
+        let parsed = || -> Result<_, DecodeError> {
+            let mut decoder = Decoder::new(bytes);
+            decoder.array(7)?;
+            SchemaVersion::decode(&mut decoder)?;
+            if decoder.bytes()? != CARD_PURPOSE {
+                return Err(DecodeError::UnsupportedProfile);
+            }
+            let operation = OperationId::decode(&mut decoder)?;
+            let profile = IdentityProfileId::decode(&mut decoder)?;
+            let user = UserId::decode(&mut decoder)?;
+            let public_key = RecoveryPublicKey::decode(&mut decoder)?;
+            let words = decoder.text(512)?;
+            decoder.finish()?;
+            Ok((
+                operation,
+                RecoveryMaterialBinding {
+                    user,
+                    profile,
+                    public_key,
+                },
+                words,
+            ))
+        };
+        let (operation, binding, words) = parsed().map_err(|_| invalid())?;
+        let phrase = RecoveryPhrase::import(&words, "").map_err(|_| invalid())?;
+        if phrase.expose_words().as_str() != words
+            || phrase.user_id() != binding.user
+            || phrase.recovery_public_key() != binding.public_key
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            operation,
+            binding,
+            phrase,
+        })
+    }
+
+    pub const fn operation(&self) -> OperationId {
+        self.operation
+    }
+
+    pub const fn binding(&self) -> RecoveryMaterialBinding {
+        self.binding
+    }
+
+    pub const fn phrase(&self) -> &RecoveryPhrase {
+        &self.phrase
+    }
+
+    pub fn user_identity(&self) -> UserIdentity {
+        self.phrase.user_identity()
+    }
+
+    pub fn id(&self) -> RecoveryCardId {
+        RecoveryCardId::for_card(self.expose_bytes().as_bytes())
+    }
+
+    pub fn expose_bytes(&self) -> RecoveryCardBytes {
+        let words = self.phrase.expose_words();
+        RecoveryCardBytes(Zeroizing::new(encode_card(
+            self.operation,
+            self.binding,
+            words.as_str(),
+        )))
+    }
+
+    pub fn maximum_encoded_length() -> usize {
+        let longest = Language::English
+            .word_list()
+            .iter()
+            .map(|word| word.len())
+            .max()
+            .unwrap_or(0);
+        let words = "a".repeat(24 * longest + 23);
+        encode_card(
+            OperationId::from_bytes([0; 32]),
+            RecoveryMaterialBinding {
+                user: UserId::from_bytes([0; 32]),
+                profile: IdentityProfileId::from_bytes([0; 32]),
+                public_key: RecoveryPublicKey::from_bytes([0; 32]),
+            },
+            &words,
+        )
+        .len()
+    }
+}
+
+fn encode_card(operation: OperationId, binding: RecoveryMaterialBinding, words: &str) -> Vec<u8> {
+    let mut encoder = Encoder::default();
+    encoder.array(7);
+    SchemaVersion.encode(&mut encoder);
+    encoder.bytes(CARD_PURPOSE);
+    operation.encode(&mut encoder);
+    binding.profile.encode(&mut encoder);
+    binding.user.encode(&mut encoder);
+    binding.public_key.encode(&mut encoder);
+    encoder.text(words);
+    encoder.into_bytes()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Argon2idParams {
+    pub m_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+}
+
+impl Argon2idParams {
+    pub const MIN_M_KIB: u32 = 19_456;
+    pub const MAX_M_KIB: u32 = 262_144;
+    pub const MIN_T_COST: u32 = 2;
+    pub const MAX_T_COST: u32 = 16;
+    pub const MIN_P_COST: u32 = 1;
+    pub const MAX_P_COST: u32 = 4;
+
+    pub const DEFAULT: Self = Self {
+        m_kib: 32_768,
+        t_cost: 3,
+        p_cost: 1,
+    };
+
+    fn validate(self) -> Result<Params, RecoveryError> {
+        if !(Self::MIN_M_KIB..=Self::MAX_M_KIB).contains(&self.m_kib)
+            || !(Self::MIN_T_COST..=Self::MAX_T_COST).contains(&self.t_cost)
+            || !(Self::MIN_P_COST..=Self::MAX_P_COST).contains(&self.p_cost)
+            || self.m_kib < self.p_cost.saturating_mul(8)
+        {
+            return Err(RecoveryError::InvalidRecoveryCard);
+        }
+        Params::new(self.m_kib, self.t_cost, self.p_cost, Some(32))
+            .map_err(|_| RecoveryError::InvalidRecoveryCard)
+    }
+}
+
+impl Default for Argon2idParams {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EncryptedRecoveryCardPreview {
+    pub card_type: String,
+    pub user: UserId,
+    pub profile: IdentityProfileId,
+    pub hint: Option<String>,
+}
+
+/// Password-encrypted portable recovery card (Schema v1 canonical CBOR).
+#[derive(Clone, Eq, PartialEq)]
+pub struct EncryptedRecoveryCard {
+    card_type: String,
+    user: UserId,
+    profile: IdentityProfileId,
+    hint: Option<String>,
+    salt: [u8; 16],
+    params: Argon2idParams,
+    nonce: [u8; 24],
+    ciphertext: Vec<u8>,
+}
+
+impl EncryptedRecoveryCard {
+    pub fn seal(
+        card: &RecoveryCard,
+        password: &str,
+        hint: Option<&str>,
+        salt: [u8; 16],
+        nonce: [u8; 24],
+    ) -> Result<Self, RecoveryError> {
+        Self::seal_with_params(card, password, hint, Argon2idParams::DEFAULT, salt, nonce)
+    }
+
+    pub fn seal_with_params(
+        card: &RecoveryCard,
+        password: &str,
+        hint: Option<&str>,
+        params: Argon2idParams,
+        salt: [u8; 16],
+        nonce: [u8; 24],
+    ) -> Result<Self, RecoveryError> {
+        params.validate()?;
+        let normalized_hint = normalize_hint(hint)?;
+        let normalized_pwd = Zeroizing::new(password.nfkc().collect::<String>());
+        if normalized_pwd.trim().is_empty()
+            || normalized_pwd.chars().count() < MIN_RECOVERY_PASSWORD_CHARS
+        {
+            return Err(RecoveryError::WeakRecoveryPassword);
+        }
+
+        let key = derive_argon2_key(normalized_pwd.as_str(), &salt, params)?;
+        let user = card.binding().user;
+        let profile = card.binding().profile;
+        let aad = encode_aad(
+            PASSWORD_CARD_TYPE,
+            user,
+            profile,
+            normalized_hint.as_deref(),
+            &salt,
+            params,
+            &nonce,
+        );
+
+        let raw_card = card.expose_bytes();
+        let mut ciphertext = Zeroizing::new(raw_card.as_bytes().to_vec());
+        drop(raw_card);
+        XChaCha20Poly1305::new(key.as_ref().into())
+            .encrypt_in_place(XNonce::from_slice(&nonce), &aad, &mut *ciphertext)
+            .map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+
+        Ok(Self {
+            card_type: PASSWORD_CARD_TYPE.to_owned(),
+            user,
+            profile,
+            hint: normalized_hint,
+            salt,
+            params,
+            nonce,
+            ciphertext: std::mem::take(&mut *ciphertext),
+        })
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, RecoveryError> {
+        if bytes.len() > MAX_ENCRYPTED_CARD_BYTES {
+            return Err(RecoveryError::InvalidRecoveryCard);
+        }
+        let mut decoder = Decoder::new(bytes);
+        let len = decoder
+            .bounded_array_len_max(16)
+            .map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+        if len < 3 {
+            return Err(RecoveryError::InvalidRecoveryCard);
+        }
+        SchemaVersion::decode(&mut decoder).map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+        if decoder
+            .bytes()
+            .map_err(|_| RecoveryError::InvalidRecoveryCard)?
+            != ENCRYPTED_CARD_PURPOSE
+        {
+            return Err(RecoveryError::InvalidRecoveryCard);
+        }
+        let card_type = decoder
+            .text(128)
+            .map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+        if card_type.is_empty() {
+            return Err(RecoveryError::InvalidRecoveryCard);
+        }
+        if card_type != PASSWORD_CARD_TYPE {
+            return Err(RecoveryError::UnsupportedRecoveryCardType);
+        }
+        if len != 9 {
+            return Err(RecoveryError::InvalidRecoveryCard);
+        }
+
+        let user = UserId::decode(&mut decoder).map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+        let profile = IdentityProfileId::decode(&mut decoder)
+            .map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+        let hint = decoder
+            .optional_text(MAX_RECOVERY_HINT_BYTES)
+            .map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+        if let Some(ref text) = hint
+            && (text.trim().is_empty() || text.len() > MAX_RECOVERY_HINT_BYTES)
+        {
+            return Err(RecoveryError::InvalidRecoveryCard);
+        }
+
+        decoder
+            .array(4)
+            .map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+        let salt: [u8; 16] = decoder
+            .fixed_bytes()
+            .map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+        let m_kib = u32::try_from(
+            decoder
+                .unsigned()
+                .map_err(|_| RecoveryError::InvalidRecoveryCard)?,
+        )
+        .map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+        let t_cost = u32::try_from(
+            decoder
+                .unsigned()
+                .map_err(|_| RecoveryError::InvalidRecoveryCard)?,
+        )
+        .map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+        let p_cost = u32::try_from(
+            decoder
+                .unsigned()
+                .map_err(|_| RecoveryError::InvalidRecoveryCard)?,
+        )
+        .map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+        let params = Argon2idParams {
+            m_kib,
+            t_cost,
+            p_cost,
+        };
+        params.validate()?;
+
+        let nonce: [u8; 24] = decoder
+            .fixed_bytes()
+            .map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+        let ciphertext = decoder
+            .bounded_bytes(MAX_ENCRYPTED_CARD_BYTES)
+            .map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+        decoder
+            .finish()
+            .map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+
+        if ciphertext.len() < 16 {
+            return Err(RecoveryError::InvalidRecoveryCard);
+        }
+
+        Ok(Self {
+            card_type,
+            user,
+            profile,
+            hint,
+            salt,
+            params,
+            nonce,
+            ciphertext,
+        })
+    }
+
+    pub fn from_bytes_or_armor(input: &[u8]) -> Result<Self, RecoveryError> {
+        if let Ok(text) = std::str::from_utf8(input) {
+            let trimmed = text.trim();
+            if let Some(rest) = trimmed.strip_prefix(ENCRYPTED_CARD_ARMOR_PREFIX) {
+                let cleaned: String = rest.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                if cleaned.len() > MAX_ENCRYPTED_CARD_BYTES * 2 {
+                    return Err(RecoveryError::InvalidRecoveryCard);
+                }
+                let decoded = URL_SAFE_NO_PAD
+                    .decode(cleaned.as_bytes())
+                    .map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+                return Self::from_bytes(&decoded);
+            }
+        }
+        Self::from_bytes(input)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut encoder = Encoder::default();
+        encoder.array(9);
+        encode_header(
+            &mut encoder,
+            &self.card_type,
+            self.user,
+            self.profile,
+            self.hint.as_deref(),
+            &self.salt,
+            self.params,
+            &self.nonce,
+        );
+        encoder.bytes(&self.ciphertext);
+        encoder.into_bytes()
+    }
+
+    pub fn to_armor(&self) -> String {
+        format!(
+            "{ENCRYPTED_CARD_ARMOR_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(self.to_bytes())
+        )
+    }
+
+    pub fn preview(&self) -> EncryptedRecoveryCardPreview {
+        EncryptedRecoveryCardPreview {
+            card_type: self.card_type.clone(),
+            user: self.user,
+            profile: self.profile,
+            hint: self.hint.clone(),
+        }
+    }
+
+    pub fn card_type(&self) -> &str {
+        &self.card_type
+    }
+
+    pub const fn user(&self) -> UserId {
+        self.user
+    }
+
+    pub const fn profile(&self) -> IdentityProfileId {
+        self.profile
+    }
+
+    pub fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
+    }
+
+    pub fn open(&self, password: &str) -> Result<RecoveryCard, RecoveryError> {
+        if self.card_type != PASSWORD_CARD_TYPE {
+            return Err(RecoveryError::UnsupportedRecoveryCardType);
+        }
+        self.params.validate()?;
+        let normalized_pwd = Zeroizing::new(password.nfkc().collect::<String>());
+        if normalized_pwd.trim().is_empty() {
+            return Err(RecoveryError::WrongRecoveryPassword);
+        }
+        let key = derive_argon2_key(normalized_pwd.as_str(), &self.salt, self.params)?;
+        let aad = encode_aad(
+            &self.card_type,
+            self.user,
+            self.profile,
+            self.hint.as_deref(),
+            &self.salt,
+            self.params,
+            &self.nonce,
+        );
+        if self.ciphertext.len() < 16 {
+            return Err(RecoveryError::InvalidRecoveryCard);
+        }
+        let (ct, tag) = self.ciphertext.split_at(self.ciphertext.len() - 16);
+        let mut plaintext = Zeroizing::new(ct.to_vec());
+        XChaCha20Poly1305::new(key.as_ref().into())
+            .decrypt_in_place_detached(
+                XNonce::from_slice(&self.nonce),
+                &aad,
+                &mut plaintext,
+                Tag::from_slice(tag),
+            )
+            .map_err(|_| RecoveryError::WrongRecoveryPassword)?;
+        let card =
+            RecoveryCard::import(&plaintext).map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+        if card.binding().user != self.user || card.binding().profile != self.profile {
+            return Err(RecoveryError::InvalidRecoveryCard);
+        }
+        Ok(card)
+    }
+}
+
+fn normalize_hint(hint: Option<&str>) -> Result<Option<String>, RecoveryError> {
+    let Some(raw) = hint else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_RECOVERY_HINT_BYTES {
+        return Err(RecoveryError::HintTooLong);
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn derive_argon2_key(
+    normalized_password: &str,
+    salt: &[u8; 16],
+    params: Argon2idParams,
+) -> Result<Zeroizing<[u8; 32]>, RecoveryError> {
+    let argon_params = params.validate()?;
+    let mut blocks = vec![Block::new(); argon_params.block_count()];
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
+    let mut key = Zeroizing::new([0_u8; 32]);
+    let res = argon2.hash_password_into_with_memory(
+        normalized_password.as_bytes(),
+        salt,
+        key.as_mut(),
+        &mut blocks,
+    );
+    for block in &mut blocks {
+        block.zeroize();
+    }
+    res.map_err(|_| RecoveryError::InvalidRecoveryCard)?;
+    Ok(key)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "AAD binds all public encrypted recovery card header fields"
+)]
+fn encode_aad(
+    card_type: &str,
+    user: UserId,
+    profile: IdentityProfileId,
+    hint: Option<&str>,
+    salt: &[u8; 16],
+    params: Argon2idParams,
+    nonce: &[u8; 24],
+) -> Vec<u8> {
+    let mut encoder = Encoder::default();
+    encoder.array(8);
+    encode_header(
+        &mut encoder,
+        card_type,
+        user,
+        profile,
+        hint,
+        salt,
+        params,
+        nonce,
+    );
+    encoder.into_bytes()
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "header encoding mirrors canonical CBOR schema"
+)]
+fn encode_header(
+    encoder: &mut Encoder,
+    card_type: &str,
+    user: UserId,
+    profile: IdentityProfileId,
+    hint: Option<&str>,
+    salt: &[u8; 16],
+    params: Argon2idParams,
+    nonce: &[u8; 24],
+) {
+    SchemaVersion.encode(encoder);
+    encoder.bytes(ENCRYPTED_CARD_PURPOSE);
+    encoder.text(card_type);
+    user.encode(encoder);
+    profile.encode(encoder);
+    match hint {
+        Some(text) => encoder.text(text),
+        None => encoder.null(),
+    }
+    encoder.array(4);
+    encoder.bytes(salt);
+    encoder.unsigned(u64::from(params.m_kib));
+    encoder.unsigned(u64::from(params.t_cost));
+    encoder.unsigned(u64::from(params.p_cost));
+    encoder.bytes(nonce);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encrypted_recovery_card_roundtrip_armor_and_wrong_password() {
+        let op = OperationId::from_bytes([0x11; 32]);
+        let card = RecoveryCard::generate(op, CLIENT_IDENTITY_PROFILE, [0x22; 32]).unwrap();
+        let params = Argon2idParams {
+            m_kib: Argon2idParams::MIN_M_KIB,
+            t_cost: Argon2idParams::MIN_T_COST,
+            p_cost: 1,
+        };
+        let sealed = EncryptedRecoveryCard::seal_with_params(
+            &card,
+            "correct-horse-battery",
+            Some("desk drawer"),
+            params,
+            [0x33; 16],
+            [0x44; 24],
+        )
+        .unwrap();
+
+        let armor = sealed.to_armor();
+        assert!(armor.starts_with(ENCRYPTED_CARD_ARMOR_PREFIX));
+        let parsed = EncryptedRecoveryCard::from_bytes_or_armor(armor.as_bytes()).unwrap();
+        assert_eq!(parsed.user(), card.binding().user);
+        assert_eq!(parsed.hint(), Some("desk drawer"));
+
+        let opened = parsed.open("correct-horse-battery").unwrap();
+        assert_eq!(opened.binding(), card.binding());
+        assert_eq!(opened.user_identity().user_id, card.user_identity().user_id);
+
+        assert_eq!(
+            parsed.open("wrong-password-123").err(),
+            Some(RecoveryError::WrongRecoveryPassword)
+        );
+    }
+}

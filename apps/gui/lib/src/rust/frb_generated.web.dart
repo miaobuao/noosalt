@@ -113,6 +113,11 @@ abstract class GuiBridgeLibApiImplPlatform
   BigInt dco_decode_box_autoadd_u_64(dynamic raw);
 
   @protected
+  VfsLogMutationOpDto dco_decode_box_autoadd_vfs_log_mutation_op_dto(
+    dynamic raw,
+  );
+
+  @protected
   VfsWritePolicyDto dco_decode_box_autoadd_vfs_write_policy_dto(dynamic raw);
 
   @protected
@@ -138,12 +143,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   CommittedOpenDto dco_decode_committed_open_dto(dynamic raw);
-
-  @protected
-  CrdtDocStateDto dco_decode_crdt_doc_state_dto(dynamic raw);
-
-  @protected
-  CrdtShallowExportDto dco_decode_crdt_shallow_export_dto(dynamic raw);
 
   @protected
   DeviceInfoDto dco_decode_device_info_dto(dynamic raw);
@@ -272,6 +271,9 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   List<VfsFileTipDto> dco_decode_list_vfs_file_tip_dto(dynamic raw);
+
+  @protected
+  List<VfsLogEventDto> dco_decode_list_vfs_log_event_dto(dynamic raw);
 
   @protected
   List<VfsMountDto> dco_decode_list_vfs_mount_dto(dynamic raw);
@@ -472,6 +474,21 @@ abstract class GuiBridgeLibApiImplPlatform
   VfsFileTipDto dco_decode_vfs_file_tip_dto(dynamic raw);
 
   @protected
+  VfsLogEventDto dco_decode_vfs_log_event_dto(dynamic raw);
+
+  @protected
+  VfsLogMutationKindDto dco_decode_vfs_log_mutation_kind_dto(dynamic raw);
+
+  @protected
+  VfsLogMutationOpDto dco_decode_vfs_log_mutation_op_dto(dynamic raw);
+
+  @protected
+  VfsLogReadDirectionDto dco_decode_vfs_log_read_direction_dto(dynamic raw);
+
+  @protected
+  VfsLogReadPageDto dco_decode_vfs_log_read_page_dto(dynamic raw);
+
+  @protected
   VfsMountDto dco_decode_vfs_mount_dto(dynamic raw);
 
   @protected
@@ -608,6 +625,11 @@ abstract class GuiBridgeLibApiImplPlatform
   BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
 
   @protected
+  VfsLogMutationOpDto sse_decode_box_autoadd_vfs_log_mutation_op_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   VfsWritePolicyDto sse_decode_box_autoadd_vfs_write_policy_dto(
     SseDeserializer deserializer,
   );
@@ -641,14 +663,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   CommittedOpenDto sse_decode_committed_open_dto(SseDeserializer deserializer);
-
-  @protected
-  CrdtDocStateDto sse_decode_crdt_doc_state_dto(SseDeserializer deserializer);
-
-  @protected
-  CrdtShallowExportDto sse_decode_crdt_shallow_export_dto(
-    SseDeserializer deserializer,
-  );
 
   @protected
   DeviceInfoDto sse_decode_device_info_dto(SseDeserializer deserializer);
@@ -825,6 +839,11 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   List<VfsFileTipDto> sse_decode_list_vfs_file_tip_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<VfsLogEventDto> sse_decode_list_vfs_log_event_dto(
     SseDeserializer deserializer,
   );
 
@@ -1067,6 +1086,29 @@ abstract class GuiBridgeLibApiImplPlatform
   VfsFileTipDto sse_decode_vfs_file_tip_dto(SseDeserializer deserializer);
 
   @protected
+  VfsLogEventDto sse_decode_vfs_log_event_dto(SseDeserializer deserializer);
+
+  @protected
+  VfsLogMutationKindDto sse_decode_vfs_log_mutation_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  VfsLogMutationOpDto sse_decode_vfs_log_mutation_op_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  VfsLogReadDirectionDto sse_decode_vfs_log_read_direction_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  VfsLogReadPageDto sse_decode_vfs_log_read_page_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   VfsMountDto sse_decode_vfs_mount_dto(SseDeserializer deserializer);
 
   @protected
@@ -1242,6 +1284,12 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_vfs_log_mutation_op_dto(
+    VfsLogMutationOpDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_vfs_write_policy_dto(
     VfsWritePolicyDto self,
     SseSerializer serializer,
@@ -1289,18 +1337,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_committed_open_dto(
     CommittedOpenDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_crdt_doc_state_dto(
-    CrdtDocStateDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_crdt_shallow_export_dto(
-    CrdtShallowExportDto self,
     SseSerializer serializer,
   );
 
@@ -1526,6 +1562,12 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_list_vfs_file_tip_dto(
     List<VfsFileTipDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_vfs_log_event_dto(
+    List<VfsLogEventDto> self,
     SseSerializer serializer,
   );
 
@@ -1832,6 +1874,36 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_vfs_file_tip_dto(
     VfsFileTipDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_vfs_log_event_dto(
+    VfsLogEventDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_vfs_log_mutation_kind_dto(
+    VfsLogMutationKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_vfs_log_mutation_op_dto(
+    VfsLogMutationOpDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_vfs_log_read_direction_dto(
+    VfsLogReadDirectionDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_vfs_log_read_page_dto(
+    VfsLogReadPageDto self,
     SseSerializer serializer,
   );
 

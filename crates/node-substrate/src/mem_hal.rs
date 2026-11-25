@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use causal_kernel::{BlobChunkId, EndpointId, TopicId};
+use replica_kernel::{BlobChunkId, EndpointId, TopicId};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use zeroize::Zeroizing;
 

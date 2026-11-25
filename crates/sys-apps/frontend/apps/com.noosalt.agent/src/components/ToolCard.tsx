@@ -320,11 +320,9 @@ function renderToolIcon(toolName: string, size = 14): JSX.Element {
     case "thread_search":
       return <SearchIcon size={size} />;
     case "read":
-    case "crdt_read":
       return <FileTextIcon size={size} />;
     case "write":
     case "edit":
-    case "crdt_edit":
       return <EditIcon size={size} />;
     case "bash":
       return <TerminalIcon size={size} />;

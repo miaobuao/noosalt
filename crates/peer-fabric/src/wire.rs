@@ -14,6 +14,80 @@ pub const PEER_LINK_ALPN: &[u8] = b"noosalt/replication/1";
 const PURPOSE_EPHEMERAL: &[u8] = b"noosalt/ephemeral/v1";
 const PURPOSE_DURABLE_ACK: &[u8] = b"noosalt/durable-ack/v1";
 
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub enum StorageClass {
+    Ephemeral = 0,
+    Intermittent = 1,
+    #[default]
+    Durable = 2,
+    AlwaysOn = 3,
+}
+
+impl WireValue for StorageClass {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(u64::from(*self as u8));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decoder.unsigned()? {
+            0 => Ok(Self::Ephemeral),
+            1 => Ok(Self::Intermittent),
+            2 => Ok(Self::Durable),
+            3 => Ok(Self::AlwaysOn),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerCaps {
+    pub storage_class: StorageClass,
+    pub max_frame_bytes: u32,
+    pub protocol_flags: u32,
+}
+
+impl Default for PeerCaps {
+    fn default() -> Self {
+        Self {
+            storage_class: StorageClass::Durable,
+            max_frame_bytes: 48 * 1024,
+            protocol_flags: 1,
+        }
+    }
+}
+
+impl WireValue for PeerCaps {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        SchemaVersion.encode(encoder);
+        self.storage_class.encode(encoder);
+        encoder.unsigned(u64::from(self.max_frame_bytes));
+        encoder.unsigned(u64::from(self.protocol_flags));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(4)?;
+        SchemaVersion::decode(decoder)?;
+        let storage_class = StorageClass::decode(decoder)?;
+        let max_frame_bytes =
+            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        let protocol_flags =
+            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        Ok(Self {
+            storage_class,
+            max_frame_bytes,
+            protocol_flags,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerifiedFabricPeerLink {
+    pub peer: DeviceRef,
+    pub caps: PeerCaps,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum EphemeralClass {

@@ -1,0 +1,1204 @@
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use base64::Engine;
+use peer_fabric::SpaceId;
+use serde::{Deserialize, Serialize};
+use space_vfs::{VfsBackend, VfsError, VfsNodeKind, VfsPath};
+
+pub const SPACE_MANIFEST_PATH: &str = "/etc/space.json";
+pub const SPACE_ICONS_DIR: &str = "/share/icons";
+
+const MANAGED_ICON_EXTENSIONS: &[&str] = &["svg", "png", "jpg", "jpeg", "webp"];
+
+fn default_schema_version() -> u64 {
+    1
+}
+
+/// Space-level declarative manifest stored at `/space/etc/space.json`.
+/// Only stores metadata references (such as `icon` pointing to `/space/share/icons/...`),
+/// preserving unknown future keys via `extra` when updating `schema_version = 1`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SpaceManifest {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for SpaceManifest {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            icon: None,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl SpaceManifest {
+    pub fn parse_validated(bytes: &[u8]) -> Result<Self, VfsError> {
+        let manifest: Self = serde_json::from_slice(bytes)
+            .map_err(|e| VfsError::InvalidInput(format!("invalid space.json: {e}")))?;
+        if manifest.schema_version != 1 {
+            return Err(VfsError::InvalidInput(format!(
+                "unsupported space.json schema_version {}",
+                manifest.schema_version
+            )));
+        }
+        Ok(manifest)
+    }
+
+    pub fn to_pretty_bytes(&self) -> Result<Vec<u8>, VfsError> {
+        if self.schema_version != 1 {
+            return Err(VfsError::InvalidInput(format!(
+                "unsupported space.json schema_version {}",
+                self.schema_version
+            )));
+        }
+        serde_json::to_vec_pretty(self).map_err(|e| VfsError::Backend(e.to_string()))
+    }
+}
+
+/// Resolve a `space.json` `icon` field into a normalized path relative to `/space`.
+/// Accepts `/space/share/icons/logo.svg`, `/share/icons/logo.svg`, or `share/icons/logo.svg`.
+pub fn resolve_space_icon_path(raw: &str) -> Option<VfsPath> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "/space" || trimmed == "/space/" {
+        return None;
+    }
+    let normalized_storage;
+    let rel = if let Some(rest) = trimmed.strip_prefix("/space/") {
+        format!("/{rest}")
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        normalized_storage = format!("/{trimmed}");
+        normalized_storage
+    };
+    let parsed = VfsPath::parse(&rel).ok()?;
+    if parsed.is_root() { None } else { Some(parsed) }
+}
+
+fn is_managed_icon_path(path: &VfsPath) -> bool {
+    let s = path.as_str();
+    let Some(file_name) = s.strip_prefix("/share/icons/") else {
+        return false;
+    };
+    !file_name.contains('/')
+        && MANAGED_ICON_EXTENSIONS
+            .iter()
+            .any(|ext| file_name == format!("logo.{ext}"))
+}
+
+fn skip_svg_prolog(mut s: &str) -> &str {
+    s = s.strip_prefix('\u{feff}').unwrap_or(s);
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("<?") {
+            let Some(end) = rest.find("?>") else {
+                return s;
+            };
+            s = &rest[end + 2..];
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("<!--") {
+            let Some(end) = rest.find("-->") else {
+                return s;
+            };
+            s = &rest[end + 3..];
+            continue;
+        }
+        let lower_head: String = s.chars().take(9).collect::<String>().to_ascii_lowercase();
+        if lower_head.starts_with("<!doctype") {
+            let Some(end) = s.find('>') else {
+                return s;
+            };
+            s = &s[end + 1..];
+            continue;
+        }
+        return s;
+    }
+}
+
+const FORBIDDEN_SVG_ELEMENTS: &[&str] = &[
+    "script",
+    "foreignobject",
+    "animate",
+    "animatemotion",
+    "animatetransform",
+    "animatecolor",
+    "set",
+    "iframe",
+    "object",
+    "embed",
+    "applet",
+    "frame",
+    "frameset",
+    "meta",
+    "link",
+    "base",
+    "audio",
+    "video",
+    "handler",
+    "listener",
+];
+
+fn validate_xml_entities(text: &str) -> Result<(), VfsError> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let start = i + 1;
+            if start >= bytes.len() || bytes[start] == b'#' {
+                return Err(VfsError::InvalidInput(
+                    "SVG icon cannot contain numeric XML character references".into(),
+                ));
+            }
+            let Some(semi_rel) = bytes[start..].iter().position(|&b| b == b';') else {
+                return Err(VfsError::InvalidInput(
+                    "SVG icon contains malformed XML entity reference".into(),
+                ));
+            };
+            let entity = &text[start..start + semi_rel];
+            if !matches!(entity, "amp" | "lt" | "gt" | "quot" | "apos") {
+                return Err(VfsError::InvalidInput(format!(
+                    "SVG icon contains unsupported XML entity '&{entity};'"
+                )));
+            }
+            i = start + semi_rel + 1;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+fn validate_safe_url(raw: &str, fragment_only: bool) -> Result<(), VfsError> {
+    let compact: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let trimmed = compact.trim_matches(['"', '\'']);
+    if trimmed.is_empty() {
+        return Err(VfsError::InvalidInput("SVG icon contains empty URL".into()));
+    }
+    if trimmed.starts_with('#') {
+        return Ok(());
+    }
+    if fragment_only {
+        return Err(VfsError::InvalidInput(
+            "SVG <use> element may only reference local #fragment identifiers".into(),
+        ));
+    }
+    if trimmed.starts_with("data:image/png;")
+        || trimmed.starts_with("data:image/jpeg;")
+        || trimmed.starts_with("data:image/webp;")
+    {
+        return Ok(());
+    }
+    Err(VfsError::InvalidInput(
+        "SVG icon contains unsupported external, script, or data:image/svg URL".into(),
+    ))
+}
+
+fn strip_css_comments(raw: &str) -> Result<String, VfsError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("*/") else {
+            return Err(VfsError::InvalidInput(
+                "SVG icon contains unclosed CSS comment".into(),
+            ));
+        };
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn validate_url_functions(lower: &str) -> Result<(), VfsError> {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"url")
+            && (i == 0
+                || (!bytes[i - 1].is_ascii_alphanumeric()
+                    && bytes[i - 1] != b'-'
+                    && bytes[i - 1] != b'_'))
+        {
+            let after_url = &lower[i + 3..];
+            let trimmed_ws = after_url.trim_start();
+            if let Some(inside) = trimmed_ws.strip_prefix('(') {
+                let Some(close) = inside.find(')') else {
+                    return Err(VfsError::InvalidInput(
+                        "SVG icon contains unclosed url() reference".into(),
+                    ));
+                };
+                validate_safe_url(&inside[..close], false)?;
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn validate_safe_css(raw: &str) -> Result<(), VfsError> {
+    if raw.contains('\\') {
+        return Err(VfsError::InvalidInput(
+            "SVG icon CSS cannot contain backslash escapes".into(),
+        ));
+    }
+    let no_comments = strip_css_comments(raw)?;
+    let lower = no_comments.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    if lower.contains("@import")
+        || compact.contains("@import")
+        || compact.contains("javascript:")
+        || compact.contains("vbscript:")
+        || compact.contains("data:image/svg")
+        || compact.contains("data:text/")
+        || compact.contains("data:application/")
+        || compact.contains("expression(")
+        || compact.contains("-moz-binding")
+    {
+        return Err(VfsError::InvalidInput(
+            "SVG icon CSS contains disallowed @import or script directive".into(),
+        ));
+    }
+    validate_url_functions(&lower)
+}
+
+fn validate_attr_value_refs(raw: &str) -> Result<(), VfsError> {
+    let lower = raw.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    if compact.contains("javascript:")
+        || compact.contains("vbscript:")
+        || compact.contains("data:image/svg")
+        || compact.contains("data:text/")
+        || compact.contains("data:application/")
+    {
+        return Err(VfsError::InvalidInput(
+            "SVG icon attribute contains unsafe script or data:image/svg URL".into(),
+        ));
+    }
+    validate_url_functions(&lower)
+}
+
+fn local_xml_name(name: &str) -> &str {
+    name.rsplit_once(':')
+        .map(|(_, local)| local)
+        .unwrap_or(name)
+}
+
+/// Strictly validate an SVG document as a static, self-contained icon:
+/// - rejects NUL bytes, non-UTF-8, XML entities outside the 5 predefined XML entities, and CDATA
+/// - parses XML tags and attribute boundaries properly so quoted attribute adjacency (`"onload=`)
+///   or slash separators (`<svg/onload=`) cannot bypass event-handler blocking
+/// - blocks `<script>`, `<foreignObject>`, `<animate*>`, `<set>`, external/data `<use>`,
+///   `<style>@import`, CSS escapes, and unsafe URL schemes including `data:image/svg`.
+pub fn validate_safe_svg(bytes: &[u8]) -> Result<(), VfsError> {
+    if bytes.contains(&0) {
+        return Err(VfsError::InvalidInput(
+            "SVG icon cannot contain NUL bytes".into(),
+        ));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| VfsError::InvalidInput("SVG icon must be valid UTF-8".into()))?;
+    validate_xml_entities(text)?;
+
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut saw_root_svg = false;
+    let mut root_closed = false;
+    let mut in_style = false;
+    let mut style_buf = String::new();
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            let next_lt = bytes[i..]
+                .iter()
+                .position(|&b| b == b'<')
+                .map(|off| i + off)
+                .unwrap_or(bytes.len());
+            if in_style {
+                style_buf.push_str(&text[i..next_lt]);
+            }
+            i = next_lt;
+            continue;
+        }
+
+        // Comment: <!-- ... -->
+        if text[i..].starts_with("<!--") {
+            let Some(end_rel) = text[i + 4..].find("-->") else {
+                return Err(VfsError::InvalidInput(
+                    "SVG icon contains unclosed XML comment".into(),
+                ));
+            };
+            i = i + 4 + end_rel + 3;
+            continue;
+        }
+
+        // Processing instruction: <? ... ?>
+        if text[i..].starts_with("<?") {
+            let Some(end_rel) = text[i + 2..].find("?>") else {
+                return Err(VfsError::InvalidInput(
+                    "SVG icon contains unclosed processing instruction".into(),
+                ));
+            };
+            let pi_body = text[i + 2..i + 2 + end_rel].trim();
+            let pi_target = pi_body
+                .split(|c: char| c.is_ascii_whitespace())
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if pi_target != "xml" {
+                return Err(VfsError::InvalidInput(format!(
+                    "SVG icon contains unsupported processing instruction '<?{pi_target}'"
+                )));
+            }
+            i = i + 2 + end_rel + 2;
+            continue;
+        }
+
+        // CDATA or declaration: <![CDATA[...]]>, <!DOCTYPE ...>, <!ENTITY ...>
+        if text[i..].starts_with("<!") {
+            let Some(end_rel) = text[i + 2..].find('>') else {
+                return Err(VfsError::InvalidInput(
+                    "SVG icon contains unclosed declaration".into(),
+                ));
+            };
+            let decl = &text[i + 2..i + 2 + end_rel];
+            let decl_lower = decl.to_ascii_lowercase();
+            if decl_lower.starts_with("[cdata[")
+                || decl_lower.contains("entity")
+                || decl.contains('[')
+                || !decl_lower.trim_start().starts_with("doctype")
+                || decl_lower.contains("system")
+                || decl_lower.contains("public")
+            {
+                return Err(VfsError::InvalidInput(
+                    "SVG icon contains disallowed DTD, entity, or CDATA declaration".into(),
+                ));
+            }
+            i = i + 2 + end_rel + 1;
+            continue;
+        }
+
+        // Closing tag: </name>
+        if text[i..].starts_with("</") {
+            let Some(end_rel) = text[i + 2..].find('>') else {
+                return Err(VfsError::InvalidInput(
+                    "SVG icon contains unclosed closing tag".into(),
+                ));
+            };
+            let close_name = text[i + 2..i + 2 + end_rel].trim().to_ascii_lowercase();
+            let local = local_xml_name(&close_name);
+            if local == "style" && in_style {
+                validate_safe_css(&style_buf)?;
+                style_buf.clear();
+                in_style = false;
+            }
+            if local == "svg" {
+                root_closed = true;
+            }
+            i = i + 2 + end_rel + 1;
+            continue;
+        }
+
+        // Opening or self-closing tag: <name ...>
+        i += 1; // skip '<'
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'>' | b'/' | b'<' | b'"' | b'\'' | b'=')
+        {
+            i += 1;
+        }
+        if i == name_start {
+            return Err(VfsError::InvalidInput(
+                "SVG icon contains malformed element tag".into(),
+            ));
+        }
+        let tag_lower = text[name_start..i].to_ascii_lowercase();
+        let tag_local = local_xml_name(&tag_lower);
+
+        if !saw_root_svg {
+            if tag_local != "svg" {
+                return Err(VfsError::InvalidInput(
+                    "SVG icon root element must be <svg>".into(),
+                ));
+            }
+            saw_root_svg = true;
+        }
+        if FORBIDDEN_SVG_ELEMENTS.contains(&tag_local) {
+            return Err(VfsError::InvalidInput(format!(
+                "SVG icon contains disallowed element <{tag_local}>"
+            )));
+        }
+
+        // Parse attributes strictly until '>' or '/>'
+        let mut self_closing = false;
+        loop {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(VfsError::InvalidInput(
+                    "SVG icon contains unclosed start tag".into(),
+                ));
+            }
+            if bytes[i] == b'>' {
+                i += 1;
+                break;
+            }
+            if bytes[i] == b'/' {
+                if bytes.get(i + 1) == Some(&b'>') {
+                    self_closing = true;
+                    i += 2;
+                    break;
+                }
+                // Treat stray '/' inside tag (e.g. `<svg/onload=...>`) as separator, then parse next attr.
+                i += 1;
+                continue;
+            }
+
+            let attr_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'=' | b'/' | b'>' | b'<' | b'"' | b'\'')
+            {
+                i += 1;
+            }
+            if i == attr_start {
+                return Err(VfsError::InvalidInput(
+                    "SVG icon contains malformed attribute".into(),
+                ));
+            }
+            let attr_lower = text[attr_start..i].to_ascii_lowercase();
+            let attr_local = local_xml_name(&attr_lower);
+
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let attr_val = if i < bytes.len() && bytes[i] == b'=' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err(VfsError::InvalidInput(
+                        "SVG icon attribute missing value".into(),
+                    ));
+                }
+                if matches!(bytes[i], b'"' | b'\'') {
+                    let quote = bytes[i];
+                    i += 1;
+                    let val_start = i;
+                    while i < bytes.len() && bytes[i] != quote {
+                        if bytes[i] == b'<' {
+                            return Err(VfsError::InvalidInput(
+                                "SVG icon attribute value cannot contain '<'".into(),
+                            ));
+                        }
+                        i += 1;
+                    }
+                    if i >= bytes.len() {
+                        return Err(VfsError::InvalidInput(
+                            "SVG icon contains unclosed attribute quote".into(),
+                        ));
+                    }
+                    let v = &text[val_start..i];
+                    i += 1; // closing quote; next attr may start immediately with no whitespace
+                    v
+                } else {
+                    let val_start = i;
+                    while i < bytes.len()
+                        && !bytes[i].is_ascii_whitespace()
+                        && !matches!(bytes[i], b'>' | b'/' | b'<')
+                    {
+                        i += 1;
+                    }
+                    &text[val_start..i]
+                }
+            } else {
+                ""
+            };
+
+            if attr_lower.starts_with("on") || attr_local.starts_with("on") {
+                return Err(VfsError::InvalidInput(format!(
+                    "SVG icon cannot contain inline event handler '{attr_lower}'"
+                )));
+            }
+            if attr_local == "style" {
+                validate_safe_css(attr_val)?;
+            } else if matches!(attr_local, "href" | "src" | "action" | "formaction") {
+                validate_safe_url(attr_val, tag_local == "use")?;
+            } else {
+                validate_attr_value_refs(attr_val)?;
+            }
+        }
+
+        if tag_local == "svg" && self_closing {
+            root_closed = true;
+        }
+        if tag_local == "style" && !self_closing {
+            in_style = true;
+            style_buf.clear();
+        }
+    }
+
+    if in_style {
+        return Err(VfsError::InvalidInput(
+            "SVG icon contains unclosed <style> tag".into(),
+        ));
+    }
+    if !saw_root_svg {
+        return Err(VfsError::InvalidInput(
+            "SVG icon root element must be <svg>".into(),
+        ));
+    }
+    if !root_closed {
+        return Err(VfsError::InvalidInput(
+            "SVG icon is missing closing <svg> tag".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Authoritatively detect, validate, and encode an icon file (`svg`, `png`,
+/// `jpg`/`jpeg`, `webp`) into `(canonical_extension, isolated_data_url)`.
+/// Binary formats are verified strictly by magic bytes; SVGs are sanitized against
+/// active scripting, XML entity obfuscation, CSS imports, and external resource fetches.
+pub fn validate_and_encode_icon(
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<(&'static str, String), VfsError> {
+    if bytes.is_empty() {
+        return Err(VfsError::InvalidInput("icon cannot be empty".into()));
+    }
+    let (ext, mime) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        ("png", "image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        ("jpg", "image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ("webp", "image/webp")
+    } else {
+        let ext = super::content_type::normalize_extension(file_name);
+        let looks_like_svg = ext == ".svg"
+            || std::str::from_utf8(bytes)
+                .ok()
+                .is_some_and(|s| skip_svg_prolog(s).to_ascii_lowercase().starts_with("<svg"));
+        if !looks_like_svg {
+            return Err(VfsError::InvalidInput(
+                "icon must be a valid SVG, PNG, JPEG, or WebP image".into(),
+            ));
+        }
+        validate_safe_svg(bytes)?;
+        ("svg", "image/svg+xml")
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok((ext, format!("data:{mime};base64,{b64}")))
+}
+
+/// Authoritatively detect, validate, and encode a Space icon file (`svg`, `png`,
+/// `jpg`/`jpeg`, `webp`) into `(canonical_extension, isolated_data_url)`.
+pub fn validate_and_encode_space_icon(
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<(&'static str, String), VfsError> {
+    validate_and_encode_icon(file_name, bytes)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CachedSpaceIcon {
+    manifest_resource_hex: Option<String>,
+    manifest_version_hex: Option<String>,
+    icon_path: Option<String>,
+    icon_resource_hex: Option<String>,
+    icon_version_hex: Option<String>,
+    data_url: Option<String>,
+}
+
+/// Node-scoped in-memory version cache for `/space/etc/space.json` resolved icons
+/// so repeated `list_spaces` calls avoid re-reading or re-encoding unchanged image blobs.
+#[derive(Default)]
+pub struct SpaceIconCache {
+    entries: Mutex<BTreeMap<SpaceId, CachedSpaceIcon>>,
+}
+
+impl SpaceIconCache {
+    pub fn invalidate(&self, space: SpaceId) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.remove(&space);
+        }
+    }
+
+    fn get(&self, space: SpaceId) -> Option<CachedSpaceIcon> {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&space).cloned())
+    }
+
+    fn insert(&self, space: SpaceId, entry: CachedSpaceIcon) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert(space, entry);
+        }
+    }
+}
+
+async fn ensure_space_dir(backend: &dyn VfsBackend, path: &VfsPath) -> Result<(), VfsError> {
+    match backend.mkdir(path).await {
+        Ok(()) | Err(VfsError::AlreadyExists) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Resolve and validate a Space's configured icon via `/space/etc/space.json`.
+/// Returns `None` smoothly when unconfigured, missing synced blobs, or malformed.
+pub async fn resolve_space_icon_data_url(
+    space: SpaceId,
+    backend: &dyn VfsBackend,
+    cache: &SpaceIconCache,
+) -> Option<String> {
+    let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH).ok()?;
+    let manifest_stat = match backend.stat(&manifest_path).await {
+        Ok(st) => st,
+        Err(VfsError::NotFound) => {
+            cache.invalidate(space);
+            return None;
+        }
+        Err(_) => {
+            return cache.get(space).and_then(|c| c.data_url);
+        }
+    };
+    if manifest_stat.kind != VfsNodeKind::File {
+        cache.invalidate(space);
+        return None;
+    }
+
+    if let (Some(cached), Some(_cur_m_ver)) = (cache.get(space), manifest_stat.version_hex.as_ref())
+        && cached.manifest_resource_hex == manifest_stat.resource_hex
+        && cached.manifest_version_hex == manifest_stat.version_hex
+    {
+        match &cached.icon_path {
+            None => return None,
+            Some(raw_path) => {
+                if cached.icon_version_hex.is_some()
+                    && let Ok(icon_vfs) = VfsPath::parse(raw_path)
+                    && let Ok(icon_stat) = backend.stat(&icon_vfs).await
+                    && icon_stat.kind == VfsNodeKind::File
+                    && icon_stat.resource_hex == cached.icon_resource_hex
+                    && icon_stat.version_hex == cached.icon_version_hex
+                {
+                    return cached.data_url;
+                }
+            }
+        }
+    }
+
+    let manifest_bytes = match backend.read(&manifest_path).await {
+        Ok(b) => b,
+        Err(VfsError::NotFound) => {
+            cache.invalidate(space);
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let Ok(manifest) = SpaceManifest::parse_validated(&manifest_bytes) else {
+        cache.insert(
+            space,
+            CachedSpaceIcon {
+                manifest_resource_hex: manifest_stat.resource_hex,
+                manifest_version_hex: manifest_stat.version_hex,
+                icon_path: None,
+                icon_resource_hex: None,
+                icon_version_hex: None,
+                data_url: None,
+            },
+        );
+        return None;
+    };
+
+    let Some(ref raw_icon_ref) = manifest.icon else {
+        cache.insert(
+            space,
+            CachedSpaceIcon {
+                manifest_resource_hex: manifest_stat.resource_hex,
+                manifest_version_hex: manifest_stat.version_hex,
+                icon_path: None,
+                icon_resource_hex: None,
+                icon_version_hex: None,
+                data_url: None,
+            },
+        );
+        return None;
+    };
+    let Some(icon_path) = resolve_space_icon_path(raw_icon_ref) else {
+        cache.insert(
+            space,
+            CachedSpaceIcon {
+                manifest_resource_hex: manifest_stat.resource_hex,
+                manifest_version_hex: manifest_stat.version_hex,
+                icon_path: None,
+                icon_resource_hex: None,
+                icon_version_hex: None,
+                data_url: None,
+            },
+        );
+        return None;
+    };
+
+    let Ok(icon_stat) = backend.stat(&icon_path).await else {
+        return None;
+    };
+    if icon_stat.kind != VfsNodeKind::File {
+        cache.insert(
+            space,
+            CachedSpaceIcon {
+                manifest_resource_hex: manifest_stat.resource_hex,
+                manifest_version_hex: manifest_stat.version_hex,
+                icon_path: Some(icon_path.as_str().to_owned()),
+                icon_resource_hex: icon_stat.resource_hex,
+                icon_version_hex: icon_stat.version_hex,
+                data_url: None,
+            },
+        );
+        return None;
+    }
+
+    let Ok(icon_bytes) = backend.read(&icon_path).await else {
+        return None;
+    };
+    let file_name = icon_path.file_name().unwrap_or_default();
+    let encoded = validate_and_encode_space_icon(file_name, &icon_bytes)
+        .ok()
+        .map(|(_, url)| url);
+
+    cache.insert(
+        space,
+        CachedSpaceIcon {
+            manifest_resource_hex: manifest_stat.resource_hex,
+            manifest_version_hex: manifest_stat.version_hex,
+            icon_path: Some(icon_path.as_str().to_owned()),
+            icon_resource_hex: icon_stat.resource_hex,
+            icon_version_hex: icon_stat.version_hex,
+            data_url: encoded.clone(),
+        },
+    );
+    encoded
+}
+
+/// Write a validated Space icon into `/space/share/icons/logo.<ext>` and update
+/// `/space/etc/space.json` (`schema_version = 1`), cleaning up any stale managed logo file.
+pub async fn set_space_icon(
+    space: SpaceId,
+    backend: &dyn VfsBackend,
+    cache: &SpaceIconCache,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<String, VfsError> {
+    let (ext, data_url) = validate_and_encode_space_icon(file_name, bytes)?;
+    let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH)?;
+    let target_rel = VfsPath::parse(&format!("{SPACE_ICONS_DIR}/logo.{ext}"))?;
+
+    let mut manifest = match backend.read(&manifest_path).await {
+        Ok(existing) => SpaceManifest::parse_validated(&existing).unwrap_or_default(),
+        Err(VfsError::NotFound) => SpaceManifest::default(),
+        Err(err) => return Err(err),
+    };
+    let previous_managed = manifest
+        .icon
+        .as_deref()
+        .and_then(resolve_space_icon_path)
+        .filter(|prev| *prev != target_rel && is_managed_icon_path(prev));
+
+    ensure_space_dir(backend, &VfsPath::parse("/share")?).await?;
+    ensure_space_dir(backend, &VfsPath::parse(SPACE_ICONS_DIR)?).await?;
+    ensure_space_dir(backend, &VfsPath::parse("/etc")?).await?;
+
+    backend.write(&target_rel, bytes).await?;
+
+    manifest.schema_version = 1;
+    manifest.icon = Some(format!("/space{}", target_rel.as_str()));
+    let manifest_bytes = manifest.to_pretty_bytes()?;
+    backend.write(&manifest_path, &manifest_bytes).await?;
+
+    if let Some(old_path) = previous_managed {
+        match backend.remove(&old_path).await {
+            Ok(()) | Err(VfsError::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    cache.invalidate(space);
+    let _ = resolve_space_icon_data_url(space, backend, cache).await;
+    Ok(data_url)
+}
+
+/// Clear the Space's configured icon from `/space/etc/space.json` and remove any
+/// managed logo file under `/space/share/icons/logo.<ext>`.
+pub async fn clear_space_icon(
+    space: SpaceId,
+    backend: &dyn VfsBackend,
+    cache: &SpaceIconCache,
+) -> Result<(), VfsError> {
+    let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH)?;
+    let raw = match backend.read(&manifest_path).await {
+        Ok(bytes) => bytes,
+        Err(VfsError::NotFound) => {
+            cache.invalidate(space);
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+
+    let Ok(mut manifest) = SpaceManifest::parse_validated(&raw) else {
+        match backend.remove(&manifest_path).await {
+            Ok(()) | Err(VfsError::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+        cache.invalidate(space);
+        return Ok(());
+    };
+
+    let managed_icon = manifest
+        .icon
+        .take()
+        .as_deref()
+        .and_then(resolve_space_icon_path)
+        .filter(is_managed_icon_path);
+
+    if manifest.extra.is_empty() {
+        match backend.remove(&manifest_path).await {
+            Ok(()) | Err(VfsError::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+    } else {
+        let updated = manifest.to_pretty_bytes()?;
+        backend.write(&manifest_path, &updated).await?;
+    }
+
+    if let Some(icon_path) = managed_icon {
+        match backend.remove(&icon_path).await {
+            Ok(()) | Err(VfsError::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    cache.invalidate(space);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R',
+    ];
+    const MINIMAL_JPEG: &[u8] = &[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    const MINIMAL_WEBP: &[u8] = b"RIFF\x18\x00\x00\x00WEBPVP8 ";
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn validates_magic_bytes_and_sanitizes_svg_strictly() {
+        let safe_svg = br##"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" viewBox="0 0 24 24">
+  <defs><linearGradient id="g"><stop offset="0" stop-color="#3145D2"/></linearGradient></defs>
+  <rect width="24" height="24" fill="url(#g)" />
+</svg>"##;
+        let (ext, svg_url) = validate_and_encode_space_icon("distro.svg", safe_svg).unwrap();
+        assert_eq!(ext, "svg");
+        assert!(svg_url.starts_with("data:image/svg+xml;base64,"));
+
+        // Magic bytes win over lying extension.
+        let (png_ext, png_url) = validate_and_encode_space_icon("logo.jpg", MINIMAL_PNG).unwrap();
+        assert_eq!(png_ext, "png");
+        assert!(png_url.starts_with("data:image/png;base64,"));
+
+        let (jpg_ext, jpg_url) =
+            validate_and_encode_space_icon("photo.jpeg", MINIMAL_JPEG).unwrap();
+        assert_eq!(jpg_ext, "jpg");
+        assert!(jpg_url.starts_with("data:image/jpeg;base64,"));
+
+        let (webp_ext, webp_url) =
+            validate_and_encode_space_icon("badge.webp", MINIMAL_WEBP).unwrap();
+        assert_eq!(webp_ext, "webp");
+        assert!(webp_url.starts_with("data:image/webp;base64,"));
+
+        assert!(validate_and_encode_space_icon("empty.png", &[]).is_err());
+        assert!(validate_and_encode_space_icon("junk.bin", b"not an image").is_err());
+        assert!(
+            validate_and_encode_space_icon(
+                "evil.svg",
+                br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_encode_space_icon(
+                "evil2.svg",
+                br#"<svg onload="alert(1)" viewBox="0 0 1 1"/>"#
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_encode_space_icon(
+                "evil3.svg",
+                br#"<svg><a href="https://evil.example/x"><rect/></a></svg>"#
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_encode_space_icon(
+                "evil4.svg",
+                br#"<svg><foreignObject><body/></foreignObject></svg>"#
+            )
+            .is_err()
+        );
+
+        // Hardened adversarial XSS / exfiltration bypasses must all be rejected.
+        let adversarial_svgs: &[&[u8]] = &[
+            // Quoted attribute adjacency without whitespace
+            br#"<svg id="x"onload="alert(1)"/>"#,
+            br#"<svg id='x'onload='alert(1)'/>"#,
+            // Slash separator before event handler
+            br#"<svg/onload="alert(1)"/>"#,
+            // Namespace-prefixed script & animate elements
+            br#"<svg xmlns:s="http://www.w3.org/2000/svg"><s:script>alert(1)</s:script></svg>"#,
+            br#"<svg><animate attributeName="href" to="javascript:alert(1)"/></svg>"#,
+            br#"<svg><set attributeName="onbegin" to="alert(1)"/></svg>"#,
+            // Numeric & custom XML entity obfuscation
+            br#"<svg><a href="&#106;avascript:alert(1)"><rect/></a></svg>"#,
+            br#"<svg><title>&custom;</title></svg>"#,
+            // data:image/svg recursive payload
+            br#"<svg><image href="data:image/svg+xml;base64,PHN2Zy8+"/></svg>"#,
+            // External & data: <use> references
+            br#"<svg><use href="https://evil.example/sprite.svg#x"/></svg>"#,
+            br#"<svg><use xlink:href="data:image/svg+xml,<svg id='x'/>"/></svg>"#,
+            br#"<svg><use href="local.svg#x"/></svg>"#,
+            // CSS @import & CSS escape obfuscation inside <style> and inline style
+            br#"<svg><style>@import url("https://evil.example/a.css");</style></svg>"#,
+            br#"<svg><style>/*c*/@import "x.css";</style></svg>"#,
+            br#"<svg><style>@\69mport "x.css";</style></svg>"#,
+            br#"<svg style="background:url(data:image/svg+xml;base64,PHN2Zy8+)"/>"#,
+            // CDATA smuggling
+            br#"<svg><style><![CDATA[@import url(https://evil.example);]]></style></svg>"#,
+        ];
+        for payload in adversarial_svgs {
+            assert!(
+                validate_and_encode_icon("evil.svg", payload).is_err(),
+                "adversarial SVG must be rejected: {}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+
+        // Local #fragment <use> and predefined XML entities (&amp; &lt; &gt; &quot; &apos;) stay valid.
+        let safe_with_use = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <title>A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos;</title>
+  <defs><circle id="dot" cx="8" cy="8" r="4"/></defs>
+  <use href="#dot"/>
+</svg>"##;
+        assert!(validate_and_encode_icon("safe.svg", safe_with_use).is_ok());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn resolves_space_icon_paths_and_rejects_traversal() {
+        assert_eq!(
+            resolve_space_icon_path("/space/share/icons/logo.svg")
+                .unwrap()
+                .as_str(),
+            "/share/icons/logo.svg"
+        );
+        assert_eq!(
+            resolve_space_icon_path("branding/arch.png")
+                .unwrap()
+                .as_str(),
+            "/branding/arch.png"
+        );
+        assert!(resolve_space_icon_path("").is_none());
+        assert!(resolve_space_icon_path("/space").is_none());
+        assert!(resolve_space_icon_path("/space/../etc/passwd").is_none());
+        assert!(resolve_space_icon_path("../secret.png").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn manifest_roundtrip_preserves_extra_cleans_stale_managed_icon_and_tracks_cache() {
+        let mem = space_vfs::MemoryBackend::new();
+        let cache = SpaceIconCache::default();
+        let space = SpaceId::from_bytes([0x44; 32]);
+
+        assert_eq!(resolve_space_icon_data_url(space, &mem, &cache).await, None);
+
+        // Seed existing extra keys in /etc/space.json.
+        mem.mkdir(&VfsPath::parse("/etc").unwrap()).await.unwrap();
+        mem.write(
+            &VfsPath::parse(SPACE_MANIFEST_PATH).unwrap(),
+            br#"{"schema_version":1,"description":"Arch collab","theme":"cobalt"}"#,
+        )
+        .await
+        .unwrap();
+
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><circle cx="4" cy="4" r="4"/></svg>"#;
+        let svg_url = set_space_icon(space, &mem, &cache, "distro.svg", svg)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_space_icon_data_url(space, &mem, &cache).await,
+            Some(svg_url.clone())
+        );
+
+        let manifest_raw = mem
+            .read(&VfsPath::parse(SPACE_MANIFEST_PATH).unwrap())
+            .await
+            .unwrap();
+        let manifest = SpaceManifest::parse_validated(&manifest_raw).unwrap();
+        assert_eq!(
+            manifest.icon.as_deref(),
+            Some("/space/share/icons/logo.svg")
+        );
+        assert_eq!(
+            manifest.extra.get("description").and_then(|v| v.as_str()),
+            Some("Arch collab")
+        );
+
+        // Switching to PNG removes /share/icons/logo.svg cleanly.
+        let png_url = set_space_icon(space, &mem, &cache, "badge.png", MINIMAL_PNG)
+            .await
+            .unwrap();
+        assert_ne!(png_url, svg_url);
+        assert!(
+            mem.stat(&VfsPath::parse("/share/icons/logo.svg").unwrap())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            resolve_space_icon_data_url(space, &mem, &cache).await,
+            Some(png_url)
+        );
+
+        // Clear preserves extra fields while removing `icon` & managed file.
+        clear_space_icon(space, &mem, &cache).await.unwrap();
+        assert_eq!(resolve_space_icon_data_url(space, &mem, &cache).await, None);
+        assert!(
+            mem.stat(&VfsPath::parse("/share/icons/logo.png").unwrap())
+                .await
+                .is_err()
+        );
+        let after_clear = SpaceManifest::parse_validated(
+            &mem.read(&VfsPath::parse(SPACE_MANIFEST_PATH).unwrap())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_clear.icon, None);
+        assert_eq!(
+            after_clear.extra.get("theme").and_then(|v| v.as_str()),
+            Some("cobalt")
+        );
+
+        // Removing custom icon when no extra keys remain deletes /etc/space.json too.
+        mem.write(
+            &VfsPath::parse(SPACE_MANIFEST_PATH).unwrap(),
+            br#"{"schema_version":1,"icon":"/space/share/icons/custom.jpg"}"#,
+        )
+        .await
+        .unwrap();
+        mem.write(
+            &VfsPath::parse("/share/icons/custom.jpg").unwrap(),
+            MINIMAL_JPEG,
+        )
+        .await
+        .unwrap();
+        assert!(
+            resolve_space_icon_data_url(space, &mem, &cache)
+                .await
+                .is_some()
+        );
+        clear_space_icon(space, &mem, &cache).await.unwrap();
+        assert!(
+            mem.stat(&VfsPath::parse(SPACE_MANIFEST_PATH).unwrap())
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn svg_sanitizer_handles_multibyte_utf8_in_attributes_and_css_without_panicking() {
+        let valid_utf8_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><title>中文图标🔥</title><style>/* 注释：蓝色 */ .icon { fill: #3366ff; }</style><rect data-label="你好世界" width="24" height="24" class="icon"/></svg>"#;
+        assert!(validate_safe_svg(valid_utf8_svg.as_bytes()).is_ok());
+
+        let evil_utf8_css = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="/* 你好 */ background: url(javascript:alert(1))"/></svg>"#;
+        assert!(validate_safe_svg(evil_utf8_css.as_bytes()).is_err());
+
+        let evil_utf8_attr = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect data-x="中文" fill="url(https://evil.example/a.svg)"/></svg>"#;
+        assert!(validate_safe_svg(evil_utf8_attr.as_bytes()).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod proptest_svg_adversarial {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn proptest_svg_sanitizer_never_panics_on_arbitrary_bytes_or_utf8(
+                raw in proptest::collection::vec(any::<u8>(), 0..512)
+            ) {
+                let _ = validate_safe_svg(&raw);
+                let _ = SpaceManifest::parse_validated(&raw);
+            }
+
+            #[test]
+            fn proptest_svg_sanitizer_always_rejects_active_content_vectors(
+                prefix_ws in "[ \t\r\n]{0,4}",
+                unicode_noise in "[a-zA-Z0-9中文🔥]{0,16}",
+                vector_idx in 0_usize..14,
+            ) {
+                let payload = match vector_idx {
+                    0 => format!("{prefix_ws}<svg><script>alert(1)</script></svg>"),
+                    1 => format!("{prefix_ws}<svg><svg:script>alert(1)</svg:script></svg>"),
+                    2 => format!("{prefix_ws}<svg><foreignObject><div>{unicode_noise}</div></foreignObject></svg>"),
+                    3 => format!("{prefix_ws}<svg/onload=alert(1)></svg>"),
+                    4 => format!("{prefix_ws}<svg data-u=\"{unicode_noise}\" onClick=\"alert(1)\"></svg>"),
+                    5 => format!("{prefix_ws}<svg><a xlink:href=\"javascript:alert(1)\">x</a></svg>"),
+                    6 => format!("{prefix_ws}<svg><use href=\"https://evil.test/x.svg#a\"/></svg>"),
+                    7 => format!("{prefix_ws}<svg><image href=\"data:image/svg+xml;base64,PHN2Zz4=\"/></svg>"),
+                    8 => format!("{prefix_ws}<svg><style>/* {unicode_noise} */ @import url(https://evil.test/a.css);</style></svg>"),
+                    9 => format!("{prefix_ws}<svg><style>.a{{background:u\\72l(https://evil.test)}}</style></svg>"),
+                    10 => format!("{prefix_ws}<svg><rect style=\"/* {unicode_noise} */ fill: url(javascript:x)\"/></svg>"),
+                    11 => format!("{prefix_ws}<svg><![CDATA[<script>alert(1)</script>]]></svg>"),
+                    12 => format!("{prefix_ws}<svg><a href=\"&#x6a;avascript:alert(1)\">x</a></svg>"),
+                    _ => format!("{prefix_ws}<!DOCTYPE svg [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><svg>&xxe;</svg>"),
+                };
+                prop_assert!(
+                    validate_safe_svg(payload.as_bytes()).is_err(),
+                    "active SVG vector unexpectedly accepted: {payload}"
+                );
+            }
+        }
+    }
+}

@@ -17,12 +17,12 @@ use node_substrate::mem_hal::{
 use node_substrate::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, CanonicalSet, DagPolicy,
     DeviceIdentity, DomainVisibility, EndpointId, GcStepOutcome, LocalNode, ObjectFlags,
-    ObjectGenesisV1, PeerCaps, RecordId, RecordPayloadV1, Role, StorageClass, TipsQuery, TypeId,
-    UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy,
+    ObjectGenesisV1, RecordId, RecordPayloadV1, Role, TipsQuery, TypeId, UserControlOp,
+    UserControlRecordV1, UserIdentity, WritePolicy,
 };
 use peer_fabric::{
-    AppendRecordRequest, DomainGenesisSpec, DropEnvelopeV1, FabricFacade, FabricNode,
-    derive_domain_drop_bucket,
+    AppendRecordRequest, DomainGenesisSpec, DropEnvelopeV1, FabricFacade, FabricNode, PeerCaps,
+    StorageClass, derive_domain_drop_bucket,
 };
 use space_os::{NodeFlags, SpaceOs};
 use space_vfs::{VfsCapability, VfsPath};

@@ -5,11 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+web-lazy-sys-apps = ["sys-apps/web-lazy-assets"]
+
 [dependencies]
+blake3.workspace = true
 driver-iroh.workspace = true
 driver-keyhost.workspace = true
 driver-storage.workspace = true
 getrandom.workspace = true
+hex.workspace = true
 n0-future.workspace = true
 node-substrate.workspace = true
 peer-fabric.workspace = true

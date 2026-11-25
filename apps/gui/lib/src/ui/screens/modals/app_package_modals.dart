@@ -51,11 +51,12 @@ String localizeAppCapability(AppLocalizations l10n, String capability) {
     'com.noosalt.members@1:manage' ||
     'members.manage' =>
       l10n.capMembersManage,
-    'com.noosalt.realtime@1' => l10n.capRealtime,
+    'com.noosalt.domains@1:read' => l10n.capDomainsRead,
+    'com.noosalt.domains@1:manage' => l10n.capDomainsManage,
+    'com.noosalt.pubsub@1:watch' => l10n.capPubsubWatch,
+    'com.noosalt.pubsub@1:ephemeral' => l10n.capPubsubEphemeral,
     'com.noosalt.net@1:http' => l10n.capNetHttp,
     'com.noosalt.home@1:agent' => l10n.capHomeAgent,
-    'com.noosalt.conversations@1' => l10n.capConversations,
-    'com.noosalt.member-channel@1' => l10n.capMemberChannel,
     _ => capability,
   };
 }

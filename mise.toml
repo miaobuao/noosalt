@@ -52,7 +52,7 @@ run = [
 ]
 
 [tasks.test-fast]
-description = "Fast inner-loop native workspace tests (excludes heavy soak/10k benchmarks)"
+description = "Fast inner-loop native workspace tests (excludes heavy soak/chaos runs)"
 depends = ["build-sys-apps"]
 run = "cargo nextest run --workspace --locked --profile fast"
 
@@ -62,8 +62,8 @@ depends = ["build-sys-apps"]
 run = "cargo nextest run --workspace --locked --profile adversarial"
 
 [tasks.test-sim]
-description = "Run deterministic multi-node chaos simulation engine (reproducible via NOOSALT_SIM_SEED)"
-run = "cargo nextest run -p peer-workflows --locked --test dst_chaos --profile soak"
+description = "Run deterministic multi-node chaos simulation engine (deterministic multi-node DST)"
+run = "cargo nextest run -p node-bootstrap --locked --test multi_node_dst_chaos --profile soak"
 
 [tasks.check-frontend]
 description = "Lint, typecheck and test embedded sys-apps micro frontends and SDK"
@@ -87,7 +87,7 @@ run = [
 ]
 
 [tasks.check]
-description = "Check protocol contracts, identity rules and bounded kernel models"
+description = "Check protocol contracts, identity rules, bounded formal models, frontend, and Flutter UI"
 depends = ["build-sys-apps"]
 run = [
   "cargo fmt --all -- --check",
@@ -100,12 +100,12 @@ run = [
 ]
 
 [tasks.check-wasm]
-description = "Check and execute shared rule vectors on WebAssembly"
+description = "Check WASM32 build, lazy sys-apps feature, tree purity (zero bashkit/space-shell/loro), and tests"
 depends = ["build-sys-apps"]
 run = [
   "cargo clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings",
-  "cargo clippy -p gui-bridge -p client-core --all-targets --target wasm32-unknown-unknown --features web-lazy-sys-apps --locked -- -D warnings",
-  "cargo clippy -p client-core --all-targets --features web-lazy-sys-apps --locked -- -D warnings",
+  "cargo clippy -p node-bootstrap -p gui-bridge --all-targets --target wasm32-unknown-unknown --features node-bootstrap/web-lazy-sys-apps,gui-bridge/web-lazy-sys-apps --locked -- -D warnings",
+  "bash -lc '! cargo tree -p gui-bridge --target wasm32-unknown-unknown --features web-lazy-sys-apps --locked | grep -Eq \"\\\\b(bashkit|space-shell|loro)\\\\b\"'",
   "cargo test --workspace --lib --tests --target wasm32-unknown-unknown --locked",
 ]
 
@@ -113,14 +113,11 @@ run = [
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER = "wasm-bindgen-test-runner"
 
 [tasks.check-web-storage]
-description = "Run IndexedDB, Web Locks and runtime durability tests in a real browser (requires WebDriver)"
+description = "Run IndexedDB, Web Locks and keyhost durability tests in a real browser (requires WebDriver)"
 run = [
-  "cargo test -p local-repository --target wasm32-unknown-unknown --locked --lib",
-  "cargo test -p peer-runtime --target wasm32-unknown-unknown --locked --lib",
-  "cargo test -p platform-keyhost --target wasm32-unknown-unknown --locked --lib",
-  "cargo test -p client-core --target wasm32-unknown-unknown --locked --lib",
   "cargo test -p driver-storage --target wasm32-unknown-unknown --locked --lib",
   "cargo test -p driver-keyhost --target wasm32-unknown-unknown --locked --lib",
+  "cargo test -p gui-bridge --target wasm32-unknown-unknown --locked --lib",
 ]
 
 [tasks.check-web-storage.env]
@@ -130,10 +127,6 @@ WASM_BINDGEN_USE_BROWSER = "1"
 [tasks.check-web-browser]
 description = "Run real multi-tab, cross-tab IDB blocked, SIGKILL crash recovery, and dual-browser Relay E2E checks in Playwright"
 run = "node verification/web-browser/check.mjs"
-
-[tasks.check-keyhost-linux]
-description = "Verify Linux key protection on an isolated real GNOME Keyring and private D-Bus"
-run = "cargo test -p platform-keyhost --locked --lib linux::tests::isolated_gnome_keyring_contract -- --exact --ignored --nocapture"
 
 [tasks.frb-gen]
 description = "Regenerate Flutter Rust Bridge bindings for crates/gui-bridge and apps/gui"
@@ -157,60 +150,24 @@ depends = ["build-web"]
 run = "wrangler deploy"
 
 [tasks.check-formal]
-description = "Check all 33 bounded kernel TLA+ models (parallel + cached) and batched Rust trace conformance"
-run = "node verification/run-formal.mjs"
-
-[tasks.check-formal-cold]
-description = "Check all 33 bounded kernel TLA+ models without TLC cache"
-run = "node verification/run-formal.mjs --no-cache"
-
-[tasks.check-formal]
-description = "Check TLA+ formal protocol protocol models (all 17 assertions + INV-17..27) and negative mutations"
+description = "Check LayeredKernel TLA+ protocol models (all 17 assertions + INV-17..27) and negative mutations"
 run = [
-  "node --test verification/formal/mutations.test.mjs",
+  "node --test verification/mutation.test.mjs verification/formal/mutations.test.mjs",
   "node verification/formal/check.mjs --mutations",
 ]
 
-[tasks.check-formal-mutations]
-description = "Ensure kernel verification rejects broken safety guards"
-run = [
-  "node verification/authority/check.mjs --mutations",
-  "node verification/seal/check.mjs --mutations",
-  "node verification/device-session/check.mjs --mutations",
-  "node verification/recovery-session/check.mjs --mutations",
-  "node verification/user-control/check.mjs --mutations",
-  "node verification/domain-control/check.mjs --mutations",
-  "node verification/replica-inventory/check.mjs --mutations",
-  "node verification/replica-metadata/check.mjs --mutations",
-  "node verification/retention-lease/check.mjs --mutations",
-  "node verification/body-check/check.mjs --mutations",
-  "node verification/replica-body/check.mjs --mutations",
-  "node verification/replica-demand/check.mjs --mutations",
-  "node verification/file-fetch/check.mjs --mutations",
-  "node verification/fetch-schedule/check.mjs --mutations",
-  "node verification/fetch-sources/check.mjs --mutations",
-  "node verification/fetch-events/check.mjs --mutations",
-  "node verification/file-protection/check.mjs --mutations",
-  "node verification/custody-service/check.mjs --mutations",
-  "node verification/pairing-outbox/check.mjs --mutations",
-  "node verification/anti-entropy-cursor/check.mjs --mutations",
-  "node verification/signed-grants/check.mjs --mutations",
-  "node verification/gossip-rotation/check.mjs --mutations",
-  "node verification/write-policy/check.mjs --mutations",
-  "node verification/unified-policy/check.mjs --mutations",
-  "node verification/key-distribution/check.mjs --mutations",
-  "node verification/web-storage/check.mjs --mutations",
-]
+[tasks.check-formal-cold]
+description = "Alias for uncached LayeredKernel TLA+ formal model verification"
+run = "mise run check-formal"
 
-[tasks.bench-infra]
-description = "Run L0-L3 infrastructure performance benchmark suite (release)"
-run = "cargo run --release -p peer-runtime --example infra_bench --locked"
+[tasks.check-formal]
+description = "Check TLA+ formal protocol protocol models (all 17 assertions + INV-17..27) and negative mutations"
+run = "mise run check-formal"
 
 [tasks.check-kani]
-description = "Run Kani bounded symbolic proofs for codec, authority RBAC, causal-kernel, and VFS path invariants"
+description = "Run Kani bounded symbolic proofs for protocol-core, replica-kernel, and space-vfs"
 run = [
-  "cargo kani -p protocol-types",
+  "cargo kani -p protocol-core",
   "cargo kani -p replica-kernel",
-  "cargo kani -p causal-kernel",
   "cargo kani -p space-vfs",
 ]

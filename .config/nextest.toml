@@ -13,7 +13,7 @@ final-status-level = "flaky"
 inherits = "default"
 fail-fast = true
 slow-timeout = { period = "10s", terminate-after = 3 }
-default-filter = "not (binary(e2e) | binary(durable) | binary(dst_chaos) | binary(client_facade_e2e) | binary(multi_account_e2e) | test(/soak|scale_10k/))"
+default-filter = "not (binary(multi_node_dst_chaos) | binary(real_drivers_integration) | test(/soak|scale_260/))"
 
 [profile.adversarial]
 inherits = "default"

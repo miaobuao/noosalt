@@ -15,21 +15,24 @@ use node_substrate::{
     DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, Ed25519Signature,
     Encoder, EndpointId, FabricKvOp, GcStepOutcome, HandshakeAuth, HandshakeHello, KernelError,
     LeaseId, LocalNode, LocalWorkEntry, MeshEvent, NodeError, ObjectGenesisV1, ObjectId,
-    ObjectLease, ObjectNonce, PeerCaps, PhaseSecret, RecordBodyV1, RecordContextV1, RecordId,
+    ObjectLease, ObjectNonce, PhaseSecret, RecordBodyV1, RecordContextV1, RecordId,
     RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage, RetentionPinRequest, RetentionRef, Role,
     SchemaVersion, SignedRecordV1, StorageEpoch, TakeoverProof, TipsQuery, TopicId, UserId,
     WireValue, aead_decrypt, aead_encrypt, derive_content_hash, derive_topic_keys,
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
+use crate::ceremonies::CeremonyRuntimeState;
 use crate::drop::DropSubsystemState;
 use crate::facade::{
-    AppendRecordRequest, AreaOfInterest, DomainGenesisSpec, EphemeralMessage,
-    EphemeralPublishRequest, FabricEvent, FabricFacade, FabricFuture, OpenedRecord,
+    AppendRecordRequest, ApproverPairingPhase, ApproverPairingSnapshot, AreaOfInterest,
+    DomainGenesisSpec, DomainInfoSnapshot, DomainSyncPhase, DomainSyncProgressSnapshot,
+    EnrolleePairingSnapshot, EphemeralMessage, EphemeralPublishRequest, FabricEvent, FabricFacade,
+    FabricFuture, FabricNodeStatus, OpenedRecord, PendingInvitationSnapshot,
 };
 use crate::wire::{
-    AckCoverageKind, DurableAckV1, EphemeralClass, GossipFrameV1, PEER_LINK_ALPN, PeerLinkReq,
-    PeerLinkResp, SyncResponsePayload,
+    AckCoverageKind, DurableAckV1, EphemeralClass, GossipFrameV1, PEER_LINK_ALPN, PeerCaps,
+    PeerLinkReq, PeerLinkResp, SyncResponsePayload, VerifiedFabricPeerLink,
 };
 
 const FABRIC_BUCKET_OBLIGATIONS: u8 = 1;
@@ -139,6 +142,7 @@ pub struct FabricNode {
     pub(crate) caps: PeerCaps,
     state: Mutex<FabricRuntimeState>,
     pub(crate) drop: Mutex<DropSubsystemState>,
+    pub(crate) ceremonies: Mutex<CeremonyRuntimeState>,
     pub(crate) drop_write_gate: AsyncMutex<()>,
     pub(crate) drop_recv_gate: AsyncMutex<()>,
     pub(crate) events_tx: broadcast::Sender<FabricEvent>,
@@ -174,6 +178,7 @@ impl FabricNode {
             caps,
             state: Mutex::new(st),
             drop: Mutex::new(DropSubsystemState::with_default_quota()),
+            ceremonies: Mutex::new(CeremonyRuntimeState::default()),
             drop_write_gate: AsyncMutex::new(()),
             drop_recv_gate: AsyncMutex::new(()),
             events_tx,
@@ -453,9 +458,21 @@ impl FabricNode {
         &self,
         inbound: node_substrate::InboundRawStream,
     ) -> Result<(), FabricError> {
-        if inbound.alpn.0.as_slice() != PEER_LINK_ALPN {
-            inbound.stream.close().await;
-            return Ok(());
+        match inbound.alpn.0.as_slice() {
+            x if x == PEER_LINK_ALPN => {}
+            x if x == node_substrate::PAIRING_ALPN => {
+                return self.handle_inbound_pairing_stream(inbound).await;
+            }
+            x if x == node_substrate::INVITATION_ALPN => {
+                return self.handle_inbound_invitation_stream(inbound).await;
+            }
+            x if x == node_substrate::RECOVERY_ALPN => {
+                return self.handle_inbound_recovery_stream(inbound).await;
+            }
+            _ => {
+                inbound.stream.close().await;
+                return Ok(());
+            }
         }
         // Step 1: Receive Client Hello -> run L2/L1 bidirectional Ed25519 handshake!
         let Some(hello_bytes) = inbound
@@ -468,7 +485,11 @@ impl FabricNode {
         };
         let client_hello =
             HandshakeHello::from_canonical_bytes(&hello_bytes).map_err(KernelError::from)?;
-        let (responder, server_auth) = self.node.respond_handshake(self.caps, client_hello)?;
+        let _client_caps =
+            PeerCaps::from_canonical_bytes(&client_hello.peer_meta).map_err(KernelError::from)?;
+        let (responder, server_auth) = self
+            .node
+            .respond_handshake(self.caps.to_canonical_bytes(), client_hello)?;
         inbound
             .stream
             .send_frame(Bytes::from(server_auth.to_canonical_bytes()))
@@ -545,15 +566,25 @@ impl FabricNode {
                     )]
                     let _ = self.node.apply_user_control(uc).await;
                 }
+                // Only accept domain controls belonging to `domain` or its parent anchor!
+                let parent_domain = self
+                    .node
+                    .domain_state(domain)?
+                    .and_then(|d| d.genesis.parent_domain);
                 for dc in offered_domain_controls {
+                    let dc_domain = dc.domain;
+                    if dc_domain != domain && Some(dc_domain) != parent_domain {
+                        continue;
+                    }
                     if let Ok(head) = self.node.apply_domain_control(dc).await {
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "watch channel may have no subscribers"
                         )]
-                        let _ = self
-                            .events_tx
-                            .send(FabricEvent::DomainControlUpdated { domain, head });
+                        let _ = self.events_tx.send(FabricEvent::DomainControlUpdated {
+                            domain: dc_domain,
+                            head,
+                        });
                     }
                 }
                 // Check peer's effective authorization in `domain` (INV-26: domain-scoped check!)
@@ -695,7 +726,7 @@ impl FabricNode {
 
                 let remote_control_head = self.node.domain_state(domain)?.map(|d| d.head);
                 Ok(PeerLinkResp::Sync(Box::new(SyncResponsePayload {
-                    user_controls: self.node.all_user_controls()?,
+                    user_controls: self.node.domain_member_user_controls(domain)?,
                     domain_controls,
                     missing_records,
                     remote_control_head,
@@ -713,7 +744,9 @@ impl FabricNode {
                 }
                 let mut chunks = Vec::new();
                 for id in chunk_ids {
-                    if let Some(raw) = self.node.get_raw_blob_chunk(id).await? {
+                    if self.node.domain_owns_blob_chunk(domain, id)?
+                        && let Some(raw) = self.node.get_raw_blob_chunk(id).await?
+                    {
                         chunks.push((id, raw.to_vec()));
                     }
                 }
@@ -749,13 +782,7 @@ impl FabricNode {
     pub(crate) async fn open_authenticated_peer_stream(
         &self,
         peer: EndpointId,
-    ) -> Result<
-        (
-            node_substrate::VerifiedPeerLink,
-            Box<dyn node_substrate::ByteStream>,
-        ),
-        FabricError,
-    > {
+    ) -> Result<(VerifiedFabricPeerLink, Box<dyn node_substrate::ByteStream>), FabricError> {
         let stream = self
             .node
             .raw_net()
@@ -764,7 +791,8 @@ impl FabricNode {
             .map_err(|e| FabricError::Transport(e.to_string()))?;
 
         // Bidirectional Ed25519 PeerLink handshake
-        let (initiator, client_hello) = self.node.start_handshake(self.caps)?;
+        let (initiator, client_hello) =
+            self.node.start_handshake(self.caps.to_canonical_bytes())?;
         stream
             .send_frame(Bytes::from(client_hello.to_canonical_bytes()))
             .await
@@ -779,18 +807,26 @@ impl FabricNode {
         let (verified, client_sig) = self
             .node
             .finish_initiator_handshake(initiator, &server_auth)?;
+        let peer_caps =
+            PeerCaps::from_canonical_bytes(&verified.peer_meta).map_err(KernelError::from)?;
         stream
             .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?;
-        Ok((verified, stream))
+        Ok((
+            VerifiedFabricPeerLink {
+                peer: verified.peer,
+                caps: peer_caps,
+            },
+            stream,
+        ))
     }
 
     pub(crate) async fn send_peer_request_verified(
         &self,
         peer: EndpointId,
         req: PeerLinkReq,
-    ) -> Result<(node_substrate::VerifiedPeerLink, PeerLinkResp), FabricError> {
+    ) -> Result<(VerifiedFabricPeerLink, PeerLinkResp), FabricError> {
         let (verified, stream) = self.open_authenticated_peer_stream(peer).await?;
         // Send request & receive response
         stream
@@ -855,7 +891,7 @@ impl FabricNode {
             known_record_ids: CanonicalSet::new(known_ids.into_iter().collect()),
             offered_records,
             offered_domain_controls,
-            offered_user_controls: self.node.all_user_controls()?,
+            offered_user_controls: self.node.domain_member_user_controls(domain)?,
         };
         let (verified, resp) = self.send_peer_request_verified(peer, req).await?;
         let PeerLinkResp::Sync(sync_payload) = resp else {
@@ -1474,9 +1510,35 @@ impl FabricFacade for FabricNode {
         Box::pin(async move { Ok(self.node.local_device()?.user_id) })
     }
 
+    fn status(&self) -> FabricFuture<'_, Result<FabricNodeStatus, FabricError>> {
+        Box::pin(async move {
+            let net = self.node.raw_net();
+            Ok(FabricNodeStatus {
+                unlocked: self.node.is_unlocked(),
+                user: self.node.local_user_opt(),
+                device: self.node.local_device_opt(),
+                endpoint: net.local_endpoint_id(),
+                addrs: net.local_addrs(),
+            })
+        })
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        self.node.env().wall_clock_ms()
+    }
+
+    fn fill_random(&self, dst: &mut [u8]) {
+        self.node.env().fill_random(dst);
+    }
+
     fn lock(&self) -> FabricFuture<'_, Result<(), FabricError>> {
         Box::pin(async move {
             self.node.lock().await?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::HostChanged);
             Ok(())
         })
     }
@@ -1484,8 +1546,214 @@ impl FabricFacade for FabricNode {
     fn unlock(&self) -> FabricFuture<'_, Result<(), FabricError>> {
         Box::pin(async move {
             self.node.unlock().await?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::HostChanged);
             Ok(())
         })
+    }
+
+    fn initialize_identity(
+        &self,
+        user: node_substrate::UserIdentity,
+        device_seed: [u8; 32],
+    ) -> FabricFuture<'_, Result<node_substrate::DeviceRef, FabricError>> {
+        Box::pin(async move {
+            let dev = self.node.initialize_identity(&user, device_seed).await?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::HostChanged);
+            Ok(dev.device_ref())
+        })
+    }
+
+    fn list_devices(
+        &self,
+    ) -> FabricFuture<'_, Result<Vec<node_substrate::UserDeviceSummary>, FabricError>> {
+        Box::pin(async move {
+            let user = self.node.local_device()?.user_id;
+            Ok(self.node.user_devices(user)?)
+        })
+    }
+
+    fn request_management_handover(
+        &self,
+    ) -> FabricFuture<'_, Result<node_substrate::UserControlRecordV1, FabricError>> {
+        Box::pin(async move {
+            let dev = self.node.local_device()?;
+            let rec = self
+                .node
+                .apply_local_user_control(node_substrate::UserControlOp::SetManagementHost {
+                    device: dev.device_id,
+                })
+                .await?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::HostChanged);
+            Ok(rec)
+        })
+    }
+
+    fn retire_device(
+        &self,
+        device: node_substrate::DeviceId,
+    ) -> FabricFuture<'_, Result<node_substrate::UserControlRecordV1, FabricError>> {
+        Box::pin(async move {
+            let local_dev = self.node.local_device()?;
+            let rec = self
+                .node
+                .apply_local_user_control(node_substrate::UserControlOp::RetireDevice { device })
+                .await?;
+            if device == local_dev.device_id {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "watch channel may have no subscribers"
+                )]
+                let _ = self.events_tx.send(FabricEvent::LocalRetired);
+            } else {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "watch channel may have no subscribers"
+                )]
+                let _ = self.events_tx.send(FabricEvent::HostChanged);
+            }
+            Ok(rec)
+        })
+    }
+
+    fn create_pairing_offer(
+        &self,
+    ) -> FabricFuture<'_, Result<node_substrate::PairingBundleV1, FabricError>> {
+        Box::pin(async move { self.create_pairing_offer_impl().await })
+    }
+
+    fn join_pairing(
+        &self,
+        bundle: node_substrate::PairingBundleV1,
+    ) -> FabricFuture<'_, Result<EnrolleePairingSnapshot, FabricError>> {
+        Box::pin(async move { self.join_pairing_impl(bundle).await })
+    }
+
+    fn enrollee_pairing_status(
+        &self,
+    ) -> FabricFuture<'_, Result<Option<EnrolleePairingSnapshot>, FabricError>> {
+        Box::pin(async move { self.poll_enrollee_pairing_impl().await })
+    }
+
+    fn reset_enrollee_pairing(&self) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            let mut guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            guard.enrollee_pairing = None;
+            Ok(())
+        })
+    }
+
+    fn list_pairings(&self) -> FabricFuture<'_, Result<Vec<ApproverPairingSnapshot>, FabricError>> {
+        Box::pin(async move {
+            let guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            Ok(guard
+                .approver_pairings
+                .values()
+                .map(|e| ApproverPairingSnapshot {
+                    ceremony: e.ceremony,
+                    phase: e.phase,
+                    verified: matches!(
+                        e.phase,
+                        ApproverPairingPhase::Verified | ApproverPairingPhase::Approved
+                    ),
+                    candidate_user: e.candidate_user,
+                    candidate_device: e.candidate_device,
+                })
+                .collect())
+        })
+    }
+
+    fn approve_pairing(
+        &self,
+        ceremony: node_substrate::PairingCeremonyId,
+    ) -> FabricFuture<'_, Result<ApproverPairingSnapshot, FabricError>> {
+        Box::pin(async move { self.approve_pairing_impl(ceremony).await })
+    }
+
+    fn reject_pairing(
+        &self,
+        ceremony: node_substrate::PairingCeremonyId,
+    ) -> FabricFuture<'_, Result<ApproverPairingSnapshot, FabricError>> {
+        Box::pin(async move {
+            let snap = {
+                let mut guard = self
+                    .ceremonies
+                    .lock()
+                    .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+                let entry = guard
+                    .approver_pairings
+                    .get_mut(&ceremony)
+                    .ok_or(FabricError::Unauthorized)?;
+                entry.phase = ApproverPairingPhase::Rejected;
+                ApproverPairingSnapshot {
+                    ceremony: entry.ceremony,
+                    phase: entry.phase,
+                    verified: false,
+                    candidate_user: entry.candidate_user,
+                    candidate_device: entry.candidate_device,
+                }
+            };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::PairingUpdated);
+            Ok(snap)
+        })
+    }
+
+    fn dismiss_pairing(
+        &self,
+        ceremony: node_substrate::PairingCeremonyId,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            let mut guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            guard.approver_pairings.remove(&ceremony);
+            Ok(())
+        })
+    }
+
+    fn create_recovery_assist_bundle(
+        &self,
+    ) -> FabricFuture<'_, Result<node_substrate::RecoveryAssistBundleV1, FabricError>> {
+        Box::pin(async move {
+            let _ = self.node.local_device()?;
+            let assist_secret = self.arm_recovery_assist_secret()?;
+            let net = self.node.raw_net();
+            Ok(node_substrate::RecoveryAssistBundleV1 {
+                endpoint: net.local_endpoint_id(),
+                addrs: net.local_addrs(),
+                assist_secret,
+            })
+        })
+    }
+
+    fn recover_identity_from_peer(
+        &self,
+        user: node_substrate::UserIdentity,
+        assist: node_substrate::RecoveryAssistBundleV1,
+    ) -> FabricFuture<'_, Result<node_substrate::DeviceRef, FabricError>> {
+        Box::pin(async move { self.recover_identity_from_peer_impl(&user, assist).await })
     }
 
     fn create_domain(
@@ -1535,6 +1803,80 @@ impl FabricFacade for FabricNode {
 
     fn list_domains(&self) -> FabricFuture<'_, Result<Vec<AccessDomainId>, FabricError>> {
         Box::pin(async move { Ok(self.node.list_domains()?) })
+    }
+
+    fn domain_info(
+        &self,
+        domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<Option<DomainInfoSnapshot>, FabricError>> {
+        Box::pin(async move {
+            let Some(dom) = self.node.domain_state(domain)? else {
+                return Ok(None);
+            };
+            let parent_state = match dom.genesis.parent_domain {
+                Some(pid) => self.node.domain_state(pid)?,
+                None => None,
+            };
+            let local_user = self.node.local_user_opt();
+            let local_role = match local_user {
+                Some(u) => self.node.effective_role(domain, u)?,
+                None => None,
+            };
+            let mut members = Vec::new();
+            let mut removed_members = Vec::new();
+            for (&u, &local_r) in &dom.members {
+                match self.node.effective_role(domain, u)? {
+                    Some(eff) => members.push((u, eff)),
+                    None => {
+                        let _ = local_r;
+                        removed_members.push(u);
+                    }
+                }
+            }
+            let parent_access_blocked = local_user.is_some_and(|u| {
+                dom.genesis.parent_domain.is_some()
+                    && (dom.frozen
+                        || dom.has_unrotated_parent_revocation(parent_state.as_ref())
+                        || parent_state
+                            .as_ref()
+                            .is_some_and(|p| !p.members.contains_key(&u)))
+            });
+            let crypto_ready = self.node.domain_phase_secret(domain, dom.head)?.is_some();
+            Ok(Some(DomainInfoSnapshot {
+                domain,
+                parent_domain: dom.genesis.parent_domain,
+                owner: dom.current_owner,
+                local_role,
+                member_count: members.len() as u64,
+                members,
+                frozen: dom.frozen,
+                parent_access_blocked,
+                removed_members,
+                domain_roots: dom.domain_roots.into_iter().collect(),
+                label: dom.label,
+                app_tag: dom.app_tag,
+                crypto_ready,
+            }))
+        })
+    }
+
+    fn list_children(
+        &self,
+        parent: AccessDomainId,
+        app_tag: Option<String>,
+    ) -> FabricFuture<'_, Result<Vec<DomainInfoSnapshot>, FabricError>> {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for d in self.node.list_domains()? {
+                if let Some(info) = self.domain_info(d).await?
+                    && info.parent_domain == Some(parent)
+                    && (app_tag.is_none() || info.app_tag == app_tag)
+                {
+                    out.push(info);
+                }
+            }
+            Ok(out)
+        })
     }
 
     fn domain_members(
@@ -1697,6 +2039,160 @@ impl FabricFacade for FabricNode {
                 head: new_head,
             });
             Ok(new_head)
+        })
+    }
+
+    fn create_invitation(
+        &self,
+        domain: AccessDomainId,
+        space: Option<node_substrate::SpaceId>,
+        role: Role,
+        audience: node_substrate::GrantAudience,
+        expires_at_unix_secs: Option<u64>,
+        hint_space_name: Option<String>,
+    ) -> FabricFuture<
+        '_,
+        Result<
+            (
+                node_substrate::InvitationId,
+                node_substrate::InvitationBundleV1,
+            ),
+            FabricError,
+        >,
+    > {
+        Box::pin(async move {
+            self.create_invitation_impl(
+                domain,
+                space,
+                role,
+                audience,
+                expires_at_unix_secs,
+                hint_space_name,
+            )
+            .await
+        })
+    }
+
+    fn claim_invitation(
+        &self,
+        bundle: node_substrate::InvitationBundleV1,
+    ) -> FabricFuture<'_, Result<PendingInvitationSnapshot, FabricError>> {
+        Box::pin(async move { self.claim_invitation_impl(bundle).await })
+    }
+
+    fn list_pending_invitations(
+        &self,
+    ) -> FabricFuture<'_, Result<Vec<PendingInvitationSnapshot>, FabricError>> {
+        Box::pin(async move {
+            let guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            Ok(guard
+                .pending_invitations
+                .values()
+                .map(|e| PendingInvitationSnapshot {
+                    invitation_id: e.invitation_id,
+                    domain: e.domain,
+                    space: e.space,
+                    hint_space_name: e.hint_space_name.clone(),
+                    role: e.role,
+                    include_history: e.include_history,
+                    phase: e.phase,
+                    expires_at_unix_secs: e.expires_at_unix_secs,
+                    inviter: e.inviter,
+                })
+                .collect())
+        })
+    }
+
+    fn cancel_pending_invitation(
+        &self,
+        invitation_id: node_substrate::InvitationId,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            let mut guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            guard.pending_invitations.remove(&invitation_id);
+            Ok(())
+        })
+    }
+
+    fn list_domain_grants(
+        &self,
+        domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<Vec<node_substrate::JoinGrantState>, FabricError>> {
+        Box::pin(async move {
+            let dom = self
+                .node
+                .domain_state(domain)?
+                .ok_or(KernelError::UnknownDomain)?;
+            Ok(dom.join_grants.into_values().collect())
+        })
+    }
+
+    fn revoke_domain_grant(
+        &self,
+        domain: AccessDomainId,
+        grant_id: node_substrate::InvitationId,
+    ) -> FabricFuture<'_, Result<DomainControlId, FabricError>> {
+        Box::pin(async move {
+            if let Ok(mut guard) = self.ceremonies.lock() {
+                guard.issued_invitation_secrets.remove(&grant_id);
+            }
+            self.apply_domain_control(domain, DomainControlOp::RevokeJoinGrant { grant_id })
+                .await
+        })
+    }
+
+    fn invite_child_members(
+        &self,
+        parent_domain: AccessDomainId,
+        child_domain: AccessDomainId,
+        members: Vec<UserId>,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            let dom = self
+                .node
+                .domain_state(child_domain)?
+                .ok_or(KernelError::UnknownDomain)?;
+            let phase_secrets = self.node.domain_all_phase_secrets(child_domain)?;
+            if phase_secrets.is_empty() {
+                return Err(KernelError::MissingPhaseSecret.into());
+            }
+            let controls = self.node.domain_control_records(child_domain)?;
+            let payload = crate::drop::UserDropPayloadV1::ChildDomainInvite {
+                child_domain,
+                parent_domain,
+                domain_controls: controls,
+                phase_secrets,
+                root_object: dom.domain_roots.iter().next().copied(),
+            };
+            let custodians: Vec<EndpointId> = self
+                .state
+                .lock()
+                .map(|st| st.known_peers.iter().copied().collect())
+                .unwrap_or_default();
+            for member in members {
+                for &custodian in &custodians {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort drop replication across known custodians"
+                    )]
+                    let _ = self
+                        .send_user_drop_hpke(
+                            custodian,
+                            parent_domain,
+                            member,
+                            &payload,
+                            crate::drop::DEFAULT_DROP_TTL_MS,
+                        )
+                        .await;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -1894,6 +2390,29 @@ impl FabricFacade for FabricNode {
         })
     }
 
+    fn store_id(&self) -> [u8; 32] {
+        self.node.store_id_bytes()
+    }
+
+    fn local_kv_get<'a>(
+        &'a self,
+        key: &'a [u8],
+    ) -> FabricFuture<'a, Result<Option<Vec<u8>>, FabricError>> {
+        Box::pin(async move { Ok(self.node.get_sealed_local_kv(key).await?) })
+    }
+
+    fn local_kv_put<'a>(
+        &'a self,
+        key: &'a [u8],
+        value: &'a [u8],
+    ) -> FabricFuture<'a, Result<(), FabricError>> {
+        Box::pin(async move { Ok(self.node.put_sealed_local_kv(key, value).await?) })
+    }
+
+    fn local_kv_delete<'a>(&'a self, key: &'a [u8]) -> FabricFuture<'a, Result<(), FabricError>> {
+        Box::pin(async move { Ok(self.node.delete_sealed_local_kv(key).await?) })
+    }
+
     fn set_area_of_interest(
         &self,
         aoi: AreaOfInterest,
@@ -1906,6 +2425,72 @@ impl FabricFacade for FabricNode {
                     .map_or(1, |(v, _)| v.saturating_add(1));
                 st.aoi.insert(aoi.domain, (next_ver, aoi.objects));
                 st.converged_shared.retain(|(_, d), _| *d != aoi.domain);
+            }
+            Ok(())
+        })
+    }
+
+    fn sync_progress(
+        &self,
+        domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<DomainSyncProgressSnapshot, FabricError>> {
+        Box::pin(async move {
+            let (pending, total, has_peers) = self
+                .state
+                .lock()
+                .map(|st| {
+                    let all: Vec<_> = st
+                        .obligations
+                        .values()
+                        .filter(|o| o.domain == domain)
+                        .collect();
+                    let done = all.iter().filter(|o| o.satisfied).count() as u64;
+                    (
+                        all.len() as u64 - done,
+                        all.len() as u64,
+                        !st.known_peers.is_empty(),
+                    )
+                })
+                .unwrap_or((0, 0, false));
+            let phase = if pending > 0 && has_peers {
+                DomainSyncPhase::SyncingMetadata
+            } else {
+                DomainSyncPhase::Idle
+            };
+            Ok(DomainSyncProgressSnapshot {
+                domain,
+                phase,
+                meta_done: if has_peers {
+                    total.saturating_sub(pending)
+                } else {
+                    total
+                },
+                meta_total: total,
+                files_done: 0,
+                files_total: 0,
+                bytes_done: 0,
+                bytes_total: 0,
+            })
+        })
+    }
+
+    fn trigger_sync(&self) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            self.reconcile_obligations().await?;
+            let domains = self.node.list_domains()?;
+            let peers: Vec<EndpointId> = self
+                .state
+                .lock()
+                .map(|st| st.known_peers.iter().copied().collect())
+                .unwrap_or_default();
+            for domain in domains {
+                for &peer in &peers {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort explicit sync trigger across known peers"
+                    )]
+                    let _ = self.sync_with_peer(peer, domain).await;
+                }
             }
             Ok(())
         })

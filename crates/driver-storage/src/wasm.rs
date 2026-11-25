@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
 use bytes::Bytes;
-use js_sys::{Array, Function, Object, Reflect, Uint8Array};
+use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
 use node_substrate::hal::{
     BlobChunkId, HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp, PageCursor,
     RawStorePort,
@@ -33,8 +33,111 @@ use web_sys::{
 };
 
 const DB_PREFIX: &str = "noosalt-rawstore-v1:";
+const LOCK_PREFIX: &str = "noosalt-rawstore-writer-v1:";
+const REGISTRY_DB_PREFIX: &str = "noosalt-registry-v1:";
+const REGISTRY_LOCK_PREFIX: &str = "noosalt-registry-lock-v1:";
 const STORE_KV: &str = "kv_store";
 const STORE_BLOBS: &str = "blob_chunks";
+const STORE_REGISTRY: &str = "registry";
+const REGISTRY_KEY: &str = "accounts_v1";
+
+struct WebExclusiveLock {
+    releaser: Option<Function>,
+    _request: Promise,
+    _on_reject: Option<Closure<dyn FnMut(JsValue)>>,
+}
+
+impl Drop for WebExclusiveLock {
+    fn drop(&mut self) {
+        if let Some(releaser) = self.releaser.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate Web Locks releaser JS exceptions"
+            )]
+            let _ = releaser.call0(&JsValue::UNDEFINED);
+        }
+    }
+}
+
+async fn acquire_web_lock(
+    lock_name: &str,
+    if_available: bool,
+) -> Result<WebExclusiveLock, HalError> {
+    let global = js_sys::global();
+    let navigator = Reflect::get(&global, &JsValue::from_str("navigator"))
+        .map_err(|_| HalError::Store("navigator unavailable".into()))?;
+    let locks = Reflect::get(&navigator, &JsValue::from_str("locks"))
+        .map_err(|_| HalError::Store("navigator.locks unavailable".into()))?;
+    if locks.is_null() || locks.is_undefined() {
+        return Err(HalError::Store("Web Locks API unavailable".into()));
+    }
+    let request_fn = Reflect::get(&locks, &JsValue::from_str("request"))
+        .and_then(|v| v.dyn_into::<Function>())
+        .map_err(|_| HalError::Store("navigator.locks.request unavailable".into()))?;
+    let options = Object::new();
+    Reflect::set(
+        &options,
+        &JsValue::from_str("mode"),
+        &JsValue::from_str("exclusive"),
+    )
+    .map_err(|_| HalError::Store("lock options failed".into()))?;
+    if if_available {
+        Reflect::set(
+            &options,
+            &JsValue::from_str("ifAvailable"),
+            &JsValue::from_bool(true),
+        )
+        .map_err(|_| HalError::Store("lock options failed".into()))?;
+    }
+
+    let (slot, fut) = oneshot_pair::<Function>();
+    let cb_slot = Rc::clone(&slot);
+    let callback = Closure::once(move |lock: JsValue| -> Promise {
+        if lock.is_null() || lock.is_undefined() {
+            resolve_oneshot(
+                &cb_slot,
+                Err(HalError::Busy(
+                    "storage namespace locked by another tab".into(),
+                )),
+            );
+            return Promise::resolve(&JsValue::UNDEFINED);
+        }
+        Promise::new(&mut |resolve: Function, _reject: Function| {
+            resolve_oneshot(&cb_slot, Ok(resolve));
+        })
+    });
+    let lock_promise: Promise = request_fn
+        .call3(
+            &locks,
+            &JsValue::from_str(lock_name),
+            &options,
+            callback.as_ref().unchecked_ref(),
+        )
+        .and_then(|v| v.dyn_into::<Promise>())
+        .map_err(|_| HalError::Store("navigator.locks.request failed".into()))?;
+    let rej_slot = Rc::clone(&slot);
+    let on_reject = Closure::once(move |_err: JsValue| {
+        resolve_oneshot(&rej_slot, Err(HalError::Store("web lock rejected".into())));
+    });
+    drop(lock_promise.catch(&on_reject));
+
+    let releaser = match fut.await {
+        Ok(r) => r,
+        Err(err) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "await outer lock promise settlement before dropping callback closure"
+            )]
+            let _ = wasm_bindgen_futures::JsFuture::from(lock_promise.clone()).await;
+            return Err(err);
+        }
+    };
+    Ok(WebExclusiveLock {
+        releaser: Some(releaser),
+        _request: lock_promise,
+        _on_reject: Some(on_reject),
+    })
+}
 
 #[derive(Default)]
 struct MemoryMirror {
@@ -43,37 +146,194 @@ struct MemoryMirror {
 }
 
 /// Web IndexedDB (`durability: "strict"`) domain-agnostic [`RawStorePort`].
-/// Hydrates on `open(namespace)` and serializes every batch/blob through strict IDB transactions.
+/// Acquires an exclusive Web Lock per namespace, closes cleanly on `versionchange`,
+/// hydrates on `open(namespace)`, and serializes every batch/blob through strict IDB transactions.
 pub struct WasmIdbRawStore {
     db: SendWrapper<IdbDatabase>,
+    _on_versionchange: SendWrapper<Closure<dyn FnMut(Event)>>,
+    _lock: SendWrapper<WebExclusiveLock>,
     write_gate: AsyncMutex<()>,
     mirror: Arc<Mutex<MemoryMirror>>,
 }
 
 impl Drop for WasmIdbRawStore {
     fn drop(&mut self) {
+        self.db.set_onversionchange(None);
         self.db.close();
     }
 }
 
 impl WasmIdbRawStore {
-    /// Opens or creates the IndexedDB store for `namespace` and hydrates its ordered read mirror.
+    /// Opens or creates the IndexedDB store for `namespace` under an exclusive Web Lock
+    /// and hydrates its ordered read mirror.
     pub async fn open(namespace: &str) -> Result<Self, HalError> {
+        let lock_name = format!("{LOCK_PREFIX}{namespace}");
+        let lock = acquire_web_lock(&lock_name, true).await?;
         let name = format!("{DB_PREFIX}{namespace}");
         let db = open_idb(&name).await?;
+        let db_for_vc = db.clone();
+        let on_versionchange = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+            db_for_vc.close();
+        });
+        db.set_onversionchange(Some(on_versionchange.as_ref().unchecked_ref()));
         let mirror = match hydrate_mirror(&db).await {
             Ok(m) => m,
             Err(e) => {
+                db.set_onversionchange(None);
                 db.close();
                 return Err(e);
             }
         };
         Ok(Self {
             db: SendWrapper::new(db),
+            _on_versionchange: SendWrapper::new(on_versionchange),
+            _lock: SendWrapper::new(lock),
             write_gate: AsyncMutex::new(()),
             mirror: Arc::new(Mutex::new(mirror)),
         })
     }
+}
+
+/// Deletes the IndexedDB database backing `namespace` under an exclusive Web Lock.
+pub async fn destroy_namespace(namespace: &str) -> Result<(), HalError> {
+    let lock_name = format!("{LOCK_PREFIX}{namespace}");
+    let _lock = acquire_web_lock(&lock_name, true).await?;
+    let factory = idb_factory()?;
+    let db_name = format!("{DB_PREFIX}{namespace}");
+    let req: IdbOpenDbRequest = factory
+        .delete_database(&db_name)
+        .map_err(|_| HalError::Store("indexedDB deleteDatabase failed".into()))?;
+    let (slot, fut) = oneshot_pair::<()>();
+    let slot_ok = Rc::clone(&slot);
+    let on_success = Closure::<dyn FnMut(Event)>::new(move |_| {
+        resolve_oneshot(&slot_ok, Ok(()));
+    });
+    let slot_err = Rc::clone(&slot);
+    let on_error = Closure::<dyn FnMut(Event)>::new(move |_| {
+        resolve_oneshot(
+            &slot_err,
+            Err(HalError::Store("indexedDB deleteDatabase error".into())),
+        );
+    });
+    let slot_blocked = Rc::clone(&slot);
+    let on_blocked = Closure::<dyn FnMut(Event)>::new(move |_| {
+        resolve_oneshot(
+            &slot_blocked,
+            Err(HalError::Busy(
+                "indexedDB deleteDatabase blocked by another tab".into(),
+            )),
+        );
+    });
+    req.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+    req.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    req.set_onblocked(Some(on_blocked.as_ref().unchecked_ref()));
+    let res = fut.await;
+    req.set_onsuccess(None);
+    req.set_onerror(None);
+    req.set_onblocked(None);
+    res
+}
+
+async fn open_registry_idb(root_key: &str) -> Result<IdbDatabase, HalError> {
+    let factory = idb_factory()?;
+    let name = format!("{REGISTRY_DB_PREFIX}{root_key}");
+    let request: IdbOpenDbRequest = factory
+        .open_with_u32(&name, 1)
+        .map_err(|_| HalError::Store("registry indexedDB open failed".into()))?;
+    let req_up = request.clone();
+    let on_upgrade = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        if let Ok(res) = req_up.result()
+            && let Ok(db) = res.dyn_into::<IdbDatabase>()
+            && !db.object_store_names().contains(STORE_REGISTRY)
+        {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "IDB onupgradeneeded callback cannot propagate errors"
+            )]
+            let _ = db.create_object_store(STORE_REGISTRY);
+        }
+    });
+    request.set_onupgradeneeded(Some(on_upgrade.as_ref().unchecked_ref()));
+    let (slot, fut) = oneshot_pair::<IdbDatabase>();
+    let req_ok = request.clone();
+    let slot_ok = Rc::clone(&slot);
+    let on_success = Closure::<dyn FnMut(Event)>::new(move |_| {
+        let res = req_ok
+            .result()
+            .and_then(|v| v.dyn_into::<IdbDatabase>())
+            .map_err(|_| HalError::Store("registry indexedDB open result invalid".into()));
+        resolve_oneshot(&slot_ok, res);
+    });
+    let slot_err = Rc::clone(&slot);
+    let on_error = Closure::<dyn FnMut(Event)>::new(move |_| {
+        resolve_oneshot(
+            &slot_err,
+            Err(HalError::Store("registry indexedDB open error".into())),
+        );
+    });
+    request.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+    request.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    let _guard = OpenReqGuard {
+        req: request,
+        _on_upgrade: on_upgrade,
+        _on_success: on_success,
+        _on_error: on_error,
+    };
+    fut.await
+}
+
+/// Reads opaque workspace registry bytes from strict IndexedDB under a Web Lock.
+pub async fn read_web_registry(root_key: &str) -> Result<Option<Vec<u8>>, HalError> {
+    let lock_name = format!("{REGISTRY_LOCK_PREFIX}{root_key}");
+    let _lock = acquire_web_lock(&lock_name, false).await?;
+    let db = open_registry_idb(root_key).await?;
+    let tx = db
+        .transaction_with_str_and_mode(STORE_REGISTRY, IdbTransactionMode::Readonly)
+        .map_err(|_| {
+            db.close();
+            HalError::Store("registry readonly tx failed".into())
+        })?;
+    let (mut tx_guard, tx_done) = observe_tx(tx);
+    let store = tx_guard
+        .tx
+        .object_store(STORE_REGISTRY)
+        .map_err(|_| HalError::Store("registry store missing".into()))?;
+    let (_req_guard, req_fut) = observe_request(
+        store
+            .get(&JsValue::from_str(REGISTRY_KEY))
+            .map_err(|_| HalError::Store("registry get failed".into()))?,
+    );
+    let val = req_fut.await;
+    let tx_res = tx_done.await;
+    tx_guard.finished = true;
+    db.close();
+    tx_res?;
+    let js_val = val?;
+    if js_val.is_null() || js_val.is_undefined() {
+        return Ok(None);
+    }
+    let arr = js_val
+        .dyn_into::<Uint8Array>()
+        .map_err(|_| HalError::Store("corrupt registry bytes".into()))?;
+    Ok(Some(arr.to_vec()))
+}
+
+/// Persists opaque workspace registry bytes into strict IndexedDB under a Web Lock.
+pub async fn write_web_registry(root_key: &str, bytes: &[u8]) -> Result<(), HalError> {
+    let lock_name = format!("{REGISTRY_LOCK_PREFIX}{root_key}");
+    let _lock = acquire_web_lock(&lock_name, false).await?;
+    let db = open_registry_idb(root_key).await?;
+    let owned = bytes.to_vec();
+    let res = run_strict_write_tx(&db, STORE_REGISTRY, move |tx| {
+        let store = tx.object_store(STORE_REGISTRY)?;
+        let k = JsValue::from_str(REGISTRY_KEY);
+        let v = Uint8Array::from(owned.as_slice());
+        let _req = store.put_with_key(&v.into(), &k)?;
+        Ok(())
+    })
+    .await;
+    db.close();
+    res
 }
 
 fn encode_kv_idb_key(ns: KvNamespace, key: &[u8]) -> String {
@@ -683,10 +943,22 @@ mod tests {
 
     use super::*;
 
-    wasm_bindgen_test_configure!(run_in_browser);
+    fn has_browser_indexed_db() -> bool {
+        let available = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("indexedDB"))
+            .ok()
+            .is_some_and(|v| !v.is_undefined() && !v.is_null());
+        assert!(
+            available || option_env!("WASM_BINDGEN_USE_BROWSER").is_none(),
+            "browser storage tests require IndexedDB"
+        );
+        available
+    }
 
     #[wasm_bindgen_test]
     async fn wasm_idb_raw_store_persists_and_rehydrates_cleanly() {
+        if !has_browser_indexed_db() {
+            return;
+        }
         let ns_name = "driver-storage-test-v1";
         let store1 = WasmIdbRawStore::open(ns_name).await.expect("open 1");
         let ns = KvNamespace::Kernel(3);

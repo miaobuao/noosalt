@@ -164,13 +164,9 @@ export function extractFileOpsFromEvents(
       const args = (block.arguments ?? {}) as Record<string, unknown>;
       const filePath = typeof args.path === "string" ? args.path : "";
       if (!filePath) continue;
-      if (block.name === "read" || block.name === "crdt_read") {
+      if (block.name === "read") {
         read.add(filePath);
-      } else if (
-        block.name === "write" ||
-        block.name === "edit" ||
-        block.name === "crdt_edit"
-      ) {
+      } else if (block.name === "write" || block.name === "edit") {
         modified.add(filePath);
       }
     }

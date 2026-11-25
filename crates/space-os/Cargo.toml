@@ -6,14 +6,38 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
+blake3.workspace = true
 bytes.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+n0-future.workspace = true
 peer-fabric.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 space-vfs.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+unicode-normalization.workspace = true
+web-time.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+space-shell.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 node-substrate.workspace = true
+proptest.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
 
 [lints]
 workspace = true

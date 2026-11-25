@@ -1,48 +1,25 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use protocol_types::codec::WireValue;
-use protocol_types::replication::{
-    DomainSyncIndex, DomainSyncKey, DomainSyncRangeClaim, DomainSyncRangeResolution,
-};
-use protocol_types::{FactId, ObjectId, ResourceId};
+use peer_fabric::{DropStreamFrame, GossipFrameV1, PeerLinkReq, PeerLinkResp, WireValue};
 
 fuzz_target!(|data: &[u8]| {
-    if data.len() < 4 {
-        return;
+    // Adversarial Sync / Fetch / Gossip / Drop frame decoding must remain strictly bounded
+    // and canonical without panicking or pre-allocating untrusted lengths.
+    if let Ok(req) = PeerLinkReq::from_canonical_bytes(data) {
+        let encoded = req.to_canonical_bytes();
+        assert_eq!(encoded.as_slice(), data);
     }
-    let key_count = usize::from(data[0] % 16);
-    let mut keys = Vec::with_capacity(key_count);
-    let mut cursor = 1;
-    for _ in 0..key_count {
-        if cursor + 64 > data.len() {
-            break;
-        }
-        let mut r = [0_u8; 32];
-        let mut f = [0_u8; 32];
-        r.copy_from_slice(&data[cursor..cursor + 32]);
-        f.copy_from_slice(&data[cursor + 32..cursor + 64]);
-        cursor += 64;
-        keys.push(DomainSyncKey {
-            resource: ResourceId::from_bytes(r),
-            fact: FactId::from_object_id(ObjectId::from_bytes(f)),
-        });
+    if let Ok(resp) = PeerLinkResp::from_canonical_bytes(data) {
+        let encoded = resp.to_canonical_bytes();
+        assert_eq!(encoded.as_slice(), data);
     }
-    let index = DomainSyncIndex::from_keys(keys);
-    let root = index.root_claim();
-
-    if let Ok(res) = DomainSyncRangeResolution::from_canonical_bytes(&data[cursor..]) {
-        let mut missing = Vec::new();
-        let mut next: Vec<DomainSyncRangeClaim> = Vec::new();
-        if index
-            .apply_resolution_for(&root, &res, &mut missing, &mut next)
-            .is_ok()
-        {
-            assert!(next.len() <= DomainSyncRangeResolution::MAX_SPLIT_CLAIMS);
-            for sub in &next {
-                assert!(sub.start >= root.start);
-                assert!(sub.end <= root.end);
-            }
-        }
+    if let Ok(gossip) = GossipFrameV1::from_canonical_bytes(data) {
+        let encoded = gossip.to_canonical_bytes();
+        assert_eq!(encoded.as_slice(), data);
+    }
+    if let Ok(drop_frame) = DropStreamFrame::from_canonical_bytes(data) {
+        let encoded = drop_frame.to_canonical_bytes();
+        assert_eq!(encoded.as_slice(), data);
     }
 });

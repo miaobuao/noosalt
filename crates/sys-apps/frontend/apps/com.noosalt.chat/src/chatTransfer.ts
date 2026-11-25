@@ -1,17 +1,12 @@
 import {
   NoosaltError,
-  readAttachmentRange,
-  uploadAttachmentAbort,
-  uploadAttachmentBegin,
-  uploadAttachmentChunk,
-  uploadAttachmentCommit,
   type CallOptions,
-  type ConversationAttachmentRef,
   type NoosaltApi,
-  type NoosaltServiceConnection,
   type OpenTarget,
   type PickedFilePayload,
 } from "@noosalt/sdk";
+import type { ConversationAttachmentRef } from "./chatModel.ts";
+import { isSafeConversationAttachmentPath } from "./chatStore.ts";
 
 const DEFAULT_CHUNK_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_CHUNK_BYTES = 4 * 1024 * 1024;
@@ -30,19 +25,48 @@ function resolveChunkSize(hint: number, max: number): number {
   return Math.max(1, Math.min(safeHint, safeMax));
 }
 
+function sanitizeAttachmentFileName(raw: string): string {
+  const base = raw.split(/[\\/]/).pop() ?? "attachment.bin";
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 96);
+  return cleaned || "attachment.bin";
+}
+
+export type AttachmentUploadVfs = Pick<
+  NoosaltApi["vfs"],
+  "mkdir" | "beginWrite" | "writeChunk" | "commitWrite" | "abortWrite"
+>;
+
+export type AttachmentDownloadVfs = Pick<
+  NoosaltApi["vfs"],
+  "open" | "readRange" | "close"
+>;
+
+/**
+ * Streams an attachment directly into the conversation's VFS `attachments/` folder
+ * using generic `api.vfs` streaming write primitives (`beginWrite`/`writeChunk`/`commitWrite`).
+ */
 export async function streamUploadAttachment(
-  conn: NoosaltServiceConnection,
-  conversationId: string,
+  vfs: AttachmentUploadVfs,
+  conversationRootPath: string,
+  clientMessageId: string,
   attachment: PickedFilePayload,
   opts?: CallOptions,
 ): Promise<ConversationAttachmentRef> {
   throwIfAborted(opts?.signal);
+  const root = conversationRootPath.replace(/\/+$/, "");
+  const attachmentsDir = `${root}/attachments`;
+  try {
+    await vfs.mkdir(attachmentsDir, opts);
+  } catch {
+    // Directory may already exist.
+  }
+  const safeName = sanitizeAttachmentFileName(attachment.name);
+  const destPath = `${attachmentsDir}/${clientMessageId}_${safeName}`;
   const totalSize = attachment.bytes.byteLength;
-  const session = await uploadAttachmentBegin(
-    conn,
-    { conversationId, name: attachment.name, totalSize },
-    opts,
-  );
+  const session = await vfs.beginWrite(destPath, {
+    totalSize,
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
   const chunkSize = resolveChunkSize(
     session.chunkBytesHint,
     session.maxChunkBytes,
@@ -54,35 +78,59 @@ export async function streamUploadAttachment(
       throwIfAborted(opts?.signal);
       const end = Math.min(totalSize, offset + chunkSize);
       const chunk = attachment.bytes.slice(offset, end);
-      await uploadAttachmentChunk(
-        conn,
-        { uploadId: session.uploadId, offset, bytes: chunk },
-        opts,
-      );
+      await vfs.writeChunk(session.sessionId, offset, chunk, opts);
       offset = end;
     }
     throwIfAborted(opts?.signal);
-    const ref = await uploadAttachmentCommit(conn, session.uploadId, opts);
+    await vfs.commitWrite(session.sessionId, opts);
     committed = true;
-    return ref;
+    return {
+      name: attachment.name,
+      path: destPath,
+      size: totalSize,
+    };
   } catch (err) {
     if (!committed) {
-      // Do not pass the caller's aborted signal so host cleanup still executes.
-      await uploadAttachmentAbort(conn, session.uploadId).catch(() => {});
+      await vfs.abortWrite(session.sessionId).catch(() => {});
     }
     throw err;
   }
 }
 
 export interface StreamSaveAttachmentParams {
-  conversationId: string;
-  resourceHex: string;
+  path: string;
   fileName: string;
   expectedSize?: number;
+  conversationRootPath?: string;
 }
 
+function validateAttachmentReadPath(path: string, conversationRootPath?: string): void {
+  if (conversationRootPath) {
+    if (!isSafeConversationAttachmentPath(path, conversationRootPath)) {
+      throw new NoosaltError(
+        "PermissionDenied",
+        "attachment path escapes conversation attachments directory",
+      );
+    }
+    return;
+  }
+  if (
+    !path.startsWith("/") ||
+    path.includes("\\") ||
+    path.includes("\0") ||
+    path.includes("//") ||
+    path.split("/").some((seg) => seg === "." || seg === "..") ||
+    !path.includes("/attachments/")
+  ) {
+    throw new NoosaltError("PermissionDenied", "unsafe attachment path");
+  }
+}
+
+/**
+ * Streams an attachment from VFS (`open`/`readRange`/`close`) into the host Save-As stream.
+ */
 export async function streamSaveAttachment(
-  conn: NoosaltServiceConnection,
+  vfs: AttachmentDownloadVfs,
   sys: Pick<
     NoosaltApi["sys"],
     "beginSaveAs" | "writeSaveAsChunk" | "commitSaveAsStream" | "abortSaveAs"
@@ -91,6 +139,7 @@ export async function streamSaveAttachment(
   opts?: CallOptions,
 ): Promise<OpenTarget | null> {
   throwIfAborted(opts?.signal);
+  validateAttachmentReadPath(params.path, params.conversationRootPath);
   const session = await sys.beginSaveAs(params.fileName, {
     ...(params.expectedSize !== undefined
       ? { totalSize: params.expectedSize }
@@ -104,21 +153,16 @@ export async function streamSaveAttachment(
     session.chunkBytesHint,
     session.maxChunkBytes,
   );
+  const handleId = await vfs.open(params.path, {
+    writable: false,
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
   let committed = false;
   try {
     let offset = 0;
     while (true) {
       throwIfAborted(opts?.signal);
-      const chunk = await readAttachmentRange(
-        conn,
-        {
-          conversationId: params.conversationId,
-          resourceHex: params.resourceHex,
-          offset,
-          len: chunkSize,
-        },
-        opts,
-      );
+      const chunk = await vfs.readRange(handleId, offset, chunkSize, opts);
       if (chunk.data.byteLength > 0) {
         throwIfAborted(opts?.signal);
         await sys.writeSaveAsChunk(session.sessionId, offset, chunk.data, opts);
@@ -143,5 +187,7 @@ export async function streamSaveAttachment(
       await sys.abortSaveAs(session.sessionId).catch(() => {});
     }
     throw err;
+  } finally {
+    await vfs.close(handleId).catch(() => {});
   }
 }

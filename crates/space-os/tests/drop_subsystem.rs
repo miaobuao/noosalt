@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
-    DeviceIdentity, EndpointId, GcStepOutcome, LocalNode, PeerCaps, RecordPayloadV1, StorageClass,
-    UserControlOp, UserControlRecordV1, UserIdentity, WriteGrantId, WriteGrantSpec,
+    DeviceIdentity, EndpointId, GcStepOutcome, LocalNode, RecordPayloadV1, UserControlOp,
+    UserControlRecordV1, UserIdentity, WriteGrantId, WriteGrantSpec,
 };
 use peer_fabric::{
     AckCoverageKind, DropCandidate, DropEnvelopeV1, DropPutDecision, DropQuotaConfig, FabricEvent,
-    FabricFacade, FabricNode, OfflineDeliveryState, UserDropPayloadV1, WireValue,
-    derive_domain_drop_bucket, derive_user_drop_bucket, select_drop_custodians,
+    FabricFacade, FabricNode, OfflineDeliveryState, PeerCaps, StorageClass, UserDropPayloadV1,
+    WireValue, derive_domain_drop_bucket, derive_user_drop_bucket, select_drop_custodians,
 };
 use space_os::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, CanonicalSet, DagPolicy,

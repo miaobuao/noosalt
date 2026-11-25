@@ -403,7 +403,6 @@
   "copyIdentityId": "Copy identity ID",
   "appNameTerminal": "Terminal",
   "capBindingsManage": "Manage default contract & file bindings",
-  "capRealtime": "Collaborate over realtime channels",
   "errReadOnly": "This location is read-only.",
   "errNotADirectory": "Path is not a directory.",
   "errIsADirectory": "Path is a directory.",
@@ -536,6 +535,8 @@
   "standaloneContextPopoverSubtitle": "Mounted under /ctx/* · Personal Space stays isolated",
   "standaloneMountCustomFolder": "Custom folder subpath…",
   "standaloneSpaceCurrentBadge": "Current",
-  "capConversations": "Access Space channels and private conversations",
-  "capMemberChannel": "Exchange real-time encrypted member signals"
+  "capDomainsRead": "Read encrypted sub-domains in this Space",
+  "capDomainsManage": "Create and manage encrypted sub-domains in this Space",
+  "capPubsubWatch": "Watch live Space and file change notifications",
+  "capPubsubEphemeral": "Exchange real-time encrypted presence and edit signals"
 }

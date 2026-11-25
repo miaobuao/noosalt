@@ -10,12 +10,11 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "=1.5.0", features = ["derive"] }
-protocol-types = { path = "../crates/protocol-types" }
-protocol-crypto = { path = "../crates/protocol-crypto" }
-identity-root = { path = "../crates/identity-root" }
-crdt-doc = { path = "../crates/crdt-doc" }
+protocol-core = { path = "../crates/protocol-core" }
+replica-kernel = { path = "../crates/replica-kernel" }
+peer-fabric = { path = "../crates/peer-fabric" }
 space-vfs = { path = "../crates/space-vfs" }
-space-apps = { path = "../crates/space-apps" }
+space-os = { path = "../crates/space-os" }
 space-shell = { path = "../crates/space-shell" }
 tokio = { version = "=1.54.1", features = ["rt", "macros"] }
 
@@ -29,13 +28,6 @@ bench = false
 [[bin]]
 name = "fuzz_rbsr_adversarial"
 path = "fuzz_targets/fuzz_rbsr_adversarial.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "fuzz_crdt_loro"
-path = "fuzz_targets/fuzz_crdt_loro.rs"
 test = false
 doc = false
 bench = false

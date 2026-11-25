@@ -61,7 +61,7 @@ impl ExclusiveDirLock {
             .map_err(|e| HalError::Store(format!("open writer lock: {e}")))?;
 
         file.try_lock().map_err(|e| {
-            HalError::Store(format!("database already locked by another writer: {e}"))
+            HalError::Busy(format!("database already locked by another writer: {e}"))
         })?;
         Ok(Self { file })
     }

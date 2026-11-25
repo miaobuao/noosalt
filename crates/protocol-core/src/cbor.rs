@@ -73,6 +73,16 @@ impl Encoder {
         self.write_head(0, value);
     }
 
+    pub fn integer(&mut self, value: i64) {
+        if value >= 0 {
+            self.write_head(0, value.cast_unsigned());
+        } else {
+            // CBOR major type 1 encodes `-1 - n`, computed without i64::MIN overflow.
+            let n = u64::MAX - value.cast_unsigned();
+            self.write_head(1, n);
+        }
+    }
+
     pub fn boolean(&mut self, value: bool) {
         self.buf.push(if value { 0xf5 } else { 0xf4 });
     }
@@ -191,6 +201,21 @@ impl<'a> Decoder<'a> {
         self.head(0)
     }
 
+    pub fn integer(&mut self) -> Result<i64, DecodeError> {
+        let initial = self.input.first().copied().ok_or(DecodeError::Truncated)?;
+        match initial >> 5 {
+            0 => i64::try_from(self.head(0)?).map_err(|_| DecodeError::InvalidValue),
+            1 => {
+                let n = self.head(1)?;
+                if n > i64::MAX.cast_unsigned() {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok((u64::MAX - n).cast_signed())
+            }
+            _ => Err(DecodeError::UnexpectedType),
+        }
+    }
+
     pub fn boolean(&mut self) -> Result<bool, DecodeError> {
         match self.byte()? {
             0xf4 => Ok(false),
@@ -228,12 +253,35 @@ impl<'a> Decoder<'a> {
             .map_err(|_| DecodeError::InvalidUtf8)
     }
 
+    pub fn optional_text(&mut self, max_len: usize) -> Result<Option<String>, DecodeError> {
+        if self.input.first().copied() == Some(0xf6) {
+            let _ = self.byte()?;
+            return Ok(None);
+        }
+        self.text(max_len).map(Some)
+    }
+
     pub fn array(&mut self, expected: u64) -> Result<(), DecodeError> {
         let len = self.head(4)?;
         if len != expected {
             return Err(DecodeError::InvalidValue);
         }
         Ok(())
+    }
+
+    pub fn prealloc_capacity<T>(declared: usize) -> usize {
+        let elem = std::mem::size_of::<T>().max(1);
+        let max_elems = MAX_DECODE_PREALLOC_BYTES / elem;
+        declared.min(max_elems)
+    }
+
+    pub fn bounded_array_len(&mut self) -> Result<usize, DecodeError> {
+        let raw = self.head(4)?;
+        let len = usize::try_from(raw).map_err(|_| DecodeError::LimitExceeded)?;
+        if len > self.remaining_len() {
+            return Err(DecodeError::Truncated);
+        }
+        Ok(len)
     }
 
     pub fn bounded_array_len_max(&mut self, max_items: usize) -> Result<usize, DecodeError> {

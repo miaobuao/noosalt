@@ -1,15 +1,19 @@
 pub mod dto;
 
-use client_core::host;
+use space_os::runtime_services::{accounts as rs_accounts, bundle, host};
 
 pub use dto::*;
 
 use crate::frb_generated::StreamSink;
 
+fn ensure_bootstrapped() {
+    node_bootstrap::ensure_platform_driver_registered();
+}
+
 pub async fn inspect_pairing_bundle(
     bundle_hex: String,
 ) -> Result<BundlePreviewDto, ClientErrorDto> {
-    client_core::inspect_pairing_bundle(&bundle_hex)
+    bundle::inspect_pairing_bundle(&bundle_hex)
         .map(Into::into)
         .map_err(Into::into)
 }
@@ -17,7 +21,7 @@ pub async fn inspect_pairing_bundle(
 pub async fn inspect_recovery_assist_bundle(
     bundle_hex: String,
 ) -> Result<BundlePreviewDto, ClientErrorDto> {
-    client_core::inspect_recovery_assist_bundle(&bundle_hex)
+    bundle::inspect_recovery_assist_bundle(&bundle_hex)
         .map(Into::into)
         .map_err(Into::into)
 }
@@ -270,6 +274,7 @@ pub async fn watch_events(
 }
 
 pub async fn read_sys_asset(path: String) -> Result<Vec<u8>, ClientErrorDto> {
+    ensure_bootstrapped();
     host::read_sys_asset(path).await.map_err(Into::into)
 }
 
@@ -839,48 +844,61 @@ pub async fn vfs_file_history(
         .map_err(Into::into)
 }
 
-pub async fn crdt_open(
+pub async fn vfs_create_log(
     node_id: u64,
     pid: u64,
     path: String,
-) -> Result<CrdtDocStateDto, ClientErrorDto> {
-    host::crdt_open(node_id, pid, path)
+    flags: u8,
+) -> Result<(), ClientErrorDto> {
+    host::vfs_create_log(node_id, pid, path, flags)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn vfs_append_log(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    body: Vec<u8>,
+) -> Result<VfsLogEventDto, ClientErrorDto> {
+    host::vfs_append_log(node_id, pid, path, body)
         .await
         .map(Into::into)
         .map_err(Into::into)
 }
 
-pub async fn crdt_apply_edit(
+pub async fn vfs_mutate_log(
     node_id: u64,
     pid: u64,
     path: String,
-    edit_json: String,
-) -> Result<CrdtDocStateDto, ClientErrorDto> {
-    host::crdt_apply_edit(node_id, pid, path, edit_json)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
+    owner_hex: String,
+    nonce_hex: String,
+    parent_record_hexes: Vec<String>,
+    op: VfsLogMutationOpDto,
+) -> Result<String, ClientErrorDto> {
+    let op_info = op.try_into()?;
+    host::vfs_mutate_log(
+        node_id,
+        pid,
+        path,
+        owner_hex,
+        nonce_hex,
+        parent_record_hexes,
+        op_info,
+    )
+    .await
+    .map_err(Into::into)
 }
 
-pub async fn crdt_export_shallow_snapshot(
+pub async fn vfs_read_log(
     node_id: u64,
     pid: u64,
     path: String,
-    dest_path: String,
-) -> Result<CrdtShallowExportDto, ClientErrorDto> {
-    host::crdt_export_shallow_snapshot(node_id, pid, path, dest_path)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn crdt_export_clean_snapshot(
-    node_id: u64,
-    pid: u64,
-    path: String,
-    dest_path: String,
-) -> Result<CrdtShallowExportDto, ClientErrorDto> {
-    host::crdt_export_clean_snapshot(node_id, pid, path, dest_path)
+    cursor: Option<String>,
+    limit: u32,
+    direction: VfsLogReadDirectionDto,
+) -> Result<VfsLogReadPageDto, ClientErrorDto> {
+    host::vfs_read_log(node_id, pid, path, cursor, limit, direction.into())
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -1012,7 +1030,8 @@ pub async fn open_accounts_workspace(
     bind_addr: Option<String>,
     no_relay: bool,
 ) -> Result<dto::AccountsWorkspaceDto, ClientErrorDto> {
-    client_core::accounts::open_accounts_workspace(root_dir, key_file, bind_addr, no_relay)
+    ensure_bootstrapped();
+    rs_accounts::open_accounts_workspace(root_dir, key_file, bind_addr, no_relay)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -1025,7 +1044,8 @@ pub async fn create_account_slot(
     no_relay: bool,
     label: Option<String>,
 ) -> Result<dto::AccountSessionDto, ClientErrorDto> {
-    client_core::accounts::create_account_slot(root_dir, key_file, bind_addr, no_relay, label)
+    ensure_bootstrapped();
+    rs_accounts::create_account_slot(root_dir, key_file, bind_addr, no_relay, label)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -1038,7 +1058,8 @@ pub async fn reopen_account(
     bind_addr: Option<String>,
     no_relay: bool,
 ) -> Result<dto::AccountSessionDto, ClientErrorDto> {
-    client_core::accounts::reopen_account(root_dir, account_id, key_file, bind_addr, no_relay)
+    ensure_bootstrapped();
+    rs_accounts::reopen_account(root_dir, account_id, key_file, bind_addr, no_relay)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -1048,7 +1069,8 @@ pub async fn set_active_account(
     root_dir: String,
     account_id: String,
 ) -> Result<String, ClientErrorDto> {
-    client_core::accounts::set_active_account(root_dir, account_id)
+    ensure_bootstrapped();
+    rs_accounts::set_active_account(root_dir, account_id)
         .await
         .map_err(Into::into)
 }
@@ -1058,7 +1080,8 @@ pub async fn rename_account(
     account_id: String,
     label: Option<String>,
 ) -> Result<Option<String>, ClientErrorDto> {
-    client_core::accounts::rename_account(root_dir, account_id, label)
+    ensure_bootstrapped();
+    rs_accounts::rename_account(root_dir, account_id, label)
         .await
         .map_err(Into::into)
 }
@@ -1070,14 +1093,16 @@ pub async fn remove_account(
     bind_addr: Option<String>,
     no_relay: bool,
 ) -> Result<dto::AccountsWorkspaceDto, ClientErrorDto> {
-    client_core::accounts::remove_account(root_dir, account_id, key_file, bind_addr, no_relay)
+    ensure_bootstrapped();
+    rs_accounts::remove_account(root_dir, account_id, key_file, bind_addr, no_relay)
         .await
         .map(Into::into)
         .map_err(Into::into)
 }
 
 pub async fn close_accounts_workspace(root_dir: String) -> Result<(), ClientErrorDto> {
-    client_core::accounts::close_accounts_workspace(root_dir)
+    ensure_bootstrapped();
+    rs_accounts::close_accounts_workspace(root_dir)
         .await
         .map_err(Into::into)
 }
@@ -1086,7 +1111,8 @@ pub async fn update_client_preferences(
     root_dir: String,
     preferences: dto::ClientPreferencesDto,
 ) -> Result<dto::ClientPreferencesDto, ClientErrorDto> {
-    client_core::accounts::update_client_preferences(root_dir, preferences.into())
+    ensure_bootstrapped();
+    rs_accounts::update_client_preferences(root_dir, preferences.into())
         .await
         .map(Into::into)
         .map_err(Into::into)

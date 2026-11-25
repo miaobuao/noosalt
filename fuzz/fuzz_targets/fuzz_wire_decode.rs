@@ -1,13 +1,15 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use protocol_types::cipher::CipherObjectV1;
-use protocol_types::codec::WireValue;
-use protocol_types::control::{DomainControlPayloadV1, UserControlPayloadV1};
-use protocol_types::envelope::KeyEnvelopeShardV1;
-use protocol_types::replication::{
-    DomainSyncRangeResolution, DomainSyncRequest, DomainSyncResponse, InvitationClaimRequestV1,
-    ReplicaBodyRequest, ReplicaMetadataResponse,
+use peer_fabric::{
+    DropEnvelopeV1, DropStreamFrame, DropUserEnvelopeV1, DurableAckV1, GossipFrameV1,
+    PeerLinkReq, PeerLinkResp,
+};
+use protocol_core::{BlobCompressionV1, WireValue, decompress_blob_chunk_exact};
+use replica_kernel::{
+    CipherObjectV1, DomainControlRecordV1, DomainInvitationV1, InvitationWireReq,
+    InvitationWireResp, PairingWireReq, PairingWireResp, RecoveryWireReq, RecoveryWireResp,
+    SignedRecordV1, UserControlRecordV1,
 };
 
 fn check_canonical<T: WireValue>(data: &[u8]) {
@@ -26,13 +28,31 @@ fn check_canonical<T: WireValue>(data: &[u8]) {
 
 fuzz_target!(|data: &[u8]| {
     check_canonical::<CipherObjectV1>(data);
-    check_canonical::<DomainSyncRangeResolution>(data);
-    check_canonical::<DomainSyncRequest>(data);
-    check_canonical::<DomainSyncResponse>(data);
-    check_canonical::<InvitationClaimRequestV1>(data);
-    check_canonical::<ReplicaBodyRequest>(data);
-    check_canonical::<ReplicaMetadataResponse>(data);
-    check_canonical::<DomainControlPayloadV1>(data);
-    check_canonical::<UserControlPayloadV1>(data);
-    check_canonical::<KeyEnvelopeShardV1>(data);
+    check_canonical::<SignedRecordV1>(data);
+    check_canonical::<DomainControlRecordV1>(data);
+    check_canonical::<UserControlRecordV1>(data);
+    check_canonical::<DomainInvitationV1>(data);
+    check_canonical::<PairingWireReq>(data);
+    check_canonical::<PairingWireResp>(data);
+    check_canonical::<InvitationWireReq>(data);
+    check_canonical::<InvitationWireResp>(data);
+    check_canonical::<RecoveryWireReq>(data);
+    check_canonical::<RecoveryWireResp>(data);
+    check_canonical::<GossipFrameV1>(data);
+    check_canonical::<DurableAckV1>(data);
+    check_canonical::<PeerLinkReq>(data);
+    check_canonical::<PeerLinkResp>(data);
+    check_canonical::<DropStreamFrame>(data);
+    check_canonical::<DropEnvelopeV1>(data);
+    check_canonical::<DropUserEnvelopeV1>(data);
+
+    // Bounded zstd decompression must never panic or expand beyond expected_len.
+    if data.len() >= 2 {
+        let expected_len = u32::from(data[0]) * 64 + u32::from(data[1]);
+        let _ = decompress_blob_chunk_exact(
+            BlobCompressionV1::Zstd,
+            &data[2..],
+            expected_len,
+        );
+    }
 });

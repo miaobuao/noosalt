@@ -58,7 +58,7 @@ fn map_vfs_err(err: VfsError) -> bashkit::Error {
 fn meta_from_stat(kind: VfsNodeKind, size: u64, readonly: bool) -> Metadata {
     let file_type = match kind {
         VfsNodeKind::Directory => FileType::Directory,
-        VfsNodeKind::File | VfsNodeKind::CrdtDoc => FileType::File,
+        VfsNodeKind::File | VfsNodeKind::AppendLog => FileType::File,
     };
     let mode = match (kind, readonly) {
         (VfsNodeKind::Directory, true) => 0o555,

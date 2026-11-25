@@ -1,10 +1,7 @@
-//! Deterministic file/directory metadata, access-control and key-distribution model,
-//! without network or storage IO or application-content semantics.
-//!
-//! Resource metadata and control evidence share strict canonical encoding.
-//! Neither is an encrypted transport protocol. File roots are opaque:
-//! body/key availability, durable save and recoverable backup are not established.
-
+//! L1 Verifiable Pure Synchronous Kernel:
+//! - 100% pure synchronous, zero `Future`/`async`, zero IO, zero clocks, zero `HashMap`/`HashSet`.
+//! - Four orthogonal primitives (`Identity`, `AccessDomain`, `Blob`, `CausalObject`)
+//!   + single semantic admission entry (`Kernel::accept_record`).
 #![cfg_attr(
     not(test),
     deny(
@@ -15,46 +12,61 @@
     )
 )]
 
-pub mod authority;
-mod control;
-mod control_evidence;
-mod error;
-pub mod files;
-pub mod grants;
+pub mod blob;
+pub mod causal;
+pub mod ceremony;
+pub mod domain;
+pub mod error;
 pub mod identity;
-mod journal;
-mod kernel;
-pub mod keys;
-mod lifetime;
-pub mod objects;
-mod persistent_map;
-pub mod replication;
-pub mod repository;
-pub mod retention;
+#[cfg(kani)]
+mod kani_proofs;
+pub mod recovery;
 
-pub use control::{Appointment, ControlAction, ControlRecord, Request, SignedRequest};
-pub use control_evidence::{ControlEvidence, ControlEvidenceKey, replay_user_identity};
-pub use error::RuleError;
-pub use grants::{
-    AdmitMemberAction, GrantAction, GrantAudience, SignedGrantV1, WriteResourceAction,
+pub use blob::{
+    BlobRef, ChunkDescriptor, CipherHeaderV1, CipherKind, CipherObjectV1, SealedChunk, open_chunk,
+    read_blob_range, seal_chunk,
 };
-pub use journal::ControlStatus;
-pub use kernel::{
-    Caller, ControlCheckpoint, ControlTransition, DeviceSession, DeviceSessionInvalidated,
-    DeviceSessionStart, DirectoryWritePlan, DomainControlIntakeInvalidated,
-    DomainControlPreviewStep, DomainIndexHandle, FileReadHandle, FileReadRequest, FileWritePlan,
-    HistoricalFactEvidence, HistoricalFileRecoveryInput, HistoricalPhaseMaterial,
-    HistoricalPhaseSecretHandle, HistoryKeyPublication, Kernel, KeyPublication, LocalWorkHandle,
-    LogWritePlan, OpenedFileRecoveryBundle, PendingDeviceSession, PhaseSecretHandle,
-    PlannedFileRecoveryBasis, PreparedAdmission, PreparedKeyDistribution, ReadHandle,
-    RecoveryBundleBodyCheck, RecoveryBundleError, RecoveryBundleRangeReader,
-    RecoveryBundleReadStep, RecoverySession, RecoverySessionInvalidated, RecoverySessionStart,
-    ReplicaCandidateStatus, ReplicaDomainControlIntake, ReplicaDomainControlView,
-    ReplicaDomainSealIntake, ReplicaFileIntake, ReplicaFileView, ReplicaIntake, ReplicaInvalidated,
-    ReplicaInventoryChanged, ReplicaInventoryCursor, ReplicaInventoryPage,
-    ReplicaInventorySnapshot, ReplicaUserControlIntake, ReplicaView, UserControlIntakeInvalidated,
-    VerifiedHistoricalFileRecovery, VerifiedRecoveryBundleBody, WorkDisposition,
-    open_file_recovery_bundle, seal_file_recovery_bundle, verify_historical_file_recovery,
+pub use causal::{
+    AcceptOutcome, AdmissionOrigin, BaseWritePolicy, DagPolicy, GcMarkCheckpoint, GcStepOutcome,
+    InboundState, Kernel, LeaseId, LocalWorkEntry, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS,
+    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1, ObjectLease,
+    ObjectState, RecordBodyV1, RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RefScope,
+    RetentionPin, RetentionRef, SignedRecordV1, SubkeyClaimV1, WritePolicy,
+    validate_external_payload_retention, validate_no_compression_flag,
 };
-pub use keys::{PhaseAccessGrant, PublicReadKeyMaterial};
-pub use protocol_types::{DeviceRef, DomainVisibility, GroupId, Subject};
+pub use ceremony::{
+    DomainBootstrapBundle, DomainInvitationV1, GrantAudience, INVITATION_ALPN, InvitationBundleV1,
+    InvitationEntrypoint, InvitationWireReq, InvitationWireResp, JoinGrantSpec, JoinGrantState,
+    PAIRING_ALPN, PUBLIC_READ_ALPN, PairingBundleV1, PairingOfferV1, PairingWireReq,
+    PairingWireResp, RECOVERY_ALPN, RecoveryAssistBundleV1, RecoveryWireReq, RecoveryWireResp,
+    phase_secret_to_bytes,
+};
+pub use domain::{
+    ChildTakeoverGrant, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainState,
+    DomainVisibility, Role, TakeoverProof, WriteGrantSpec,
+};
+pub use error::KernelError;
+pub use identity::{
+    DeviceIdentity, HandshakeAuth, HandshakeHello, MAX_HANDSHAKE_META_BYTES,
+    PeerHandshakeInitiator, PeerHandshakeResponder, UserControlOp, UserControlRecordV1,
+    UserControlSigner, UserControlState, UserIdentity, VerifiedPeerLink,
+};
+pub use recovery::{
+    Argon2idParams, CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE, ENCRYPTED_CARD_ARMOR_PREFIX,
+    EncryptedRecoveryCard, EncryptedRecoveryCardPreview, MAX_RECOVERY_HINT_BYTES,
+    MIN_RECOVERY_PASSWORD_CHARS, PASSWORD_CARD_TYPE, RecoveryCard, RecoveryCardBytes,
+    RecoveryError, RecoveryMaterialBinding, RecoveryPhrase, RecoveryWords,
+};
+
+// Transparent re-export of L0 pure value handles.
+pub use protocol_core::{
+    AccessDomainId, AeadBox, BlobChunkId, BlobCompressionPolicy, BlobCompressionPreset,
+    BlobCompressionV1, CanonicalSet, ChunkFingerprint, ContentHash, CoreError, DecodeError,
+    Decoder, DeviceId, DeviceRef, DomainControlId, DomainIndexKey, Ed25519Signature, Encoder,
+    EndpointId, FastCdcSplit, GroupId, HpkeBox, HpkeKeyPair, HpkePublicKey, IdentityProfileId,
+    InvitationId, MAX_CHUNK_BYTES, ObjectId, ObjectNonce, OperationId, PairingCeremonyId,
+    PhaseSecret, ProtocolProfileId, RecordId, RecoveryCardId, RecoveryPublicKey, SchemaVersion,
+    SigningKeyPair, SpaceId, StorageEpoch, SubkeyId, SymmetricKey, TopicId, TypeId, UserId,
+    WireValue, WriteGrantId, aead_decrypt, aead_encrypt, derive_content_hash, derive_topic_keys,
+    domain_separated_hash, hpke_seal, split_fastcdc, verify_ed25519,
+};

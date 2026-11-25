@@ -50,7 +50,7 @@ class _BrowserWebShellService implements WebShellService {
   String _vfsKindWire(VfsNodeKindDto kind) => switch (kind) {
     VfsNodeKindDto.file => 'File',
     VfsNodeKindDto.directory => 'Directory',
-    VfsNodeKindDto.crdtDoc => 'CrdtDoc',
+    VfsNodeKindDto.appendLog => 'AppendLog',
   };
 
   JSObject _asyncJsPromise(Future<JSAny?> Function() fn) {

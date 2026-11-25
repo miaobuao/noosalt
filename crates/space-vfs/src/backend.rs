@@ -15,7 +15,40 @@ pub type ScopedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub enum VfsNodeKind {
     File,
     Directory,
-    CrdtDoc,
+    AppendLog,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum VfsLogReadDirection {
+    #[default]
+    Forward,
+    Backward,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum VfsLogMutationOp {
+    Edit(Vec<u8>),
+    Redact,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VfsLogEvent {
+    pub subkey_owner_hex: String,
+    pub subkey_nonce_hex: String,
+    pub subkey_id_hex: String,
+    pub author_user_hex: String,
+    pub storage_epoch: u64,
+    pub latest_record_hex: String,
+    pub active_record_hexes: Vec<String>,
+    pub body: Option<Vec<u8>>,
+    pub redacted: bool,
+    pub has_conflict: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VfsLogReadPage {
+    pub events: Vec<VfsLogEvent>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
@@ -304,6 +337,47 @@ pub trait VfsBackend: Send + Sync {
         _parent_version_hexes: &'a [String],
         _data: &'a [u8],
     ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        let _ = path;
+        Box::pin(async { Err(VfsError::Unsupported) })
+    }
+
+    fn create_log<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        _flags: u8,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        let _ = path;
+        Box::pin(async { Err(VfsError::Unsupported) })
+    }
+
+    fn append_log<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        _body: &'a [u8],
+    ) -> ScopedFuture<'a, Result<VfsLogEvent, VfsError>> {
+        let _ = path;
+        Box::pin(async { Err(VfsError::Unsupported) })
+    }
+
+    fn mutate_log<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        _owner_hex: &'a str,
+        _nonce_hex: &'a str,
+        _parent_record_hexes: &'a [String],
+        _op: VfsLogMutationOp,
+    ) -> ScopedFuture<'a, Result<String, VfsError>> {
+        let _ = path;
+        Box::pin(async { Err(VfsError::Unsupported) })
+    }
+
+    fn read_log<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        _cursor: Option<&'a str>,
+        _limit: u32,
+        _direction: VfsLogReadDirection,
+    ) -> ScopedFuture<'a, Result<VfsLogReadPage, VfsError>> {
         let _ = path;
         Box::pin(async { Err(VfsError::Unsupported) })
     }

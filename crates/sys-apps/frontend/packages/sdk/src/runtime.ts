@@ -15,6 +15,8 @@ import type {
   ShellPtyOpenResult,
   ShellPtyPollResult,
   VfsBeginWriteOptions,
+  VfsLogEvent,
+  VfsLogMutationOp,
   VfsReadChunk,
   VfsWriteChunkAck,
   VfsWriteSession,
@@ -448,13 +450,17 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         channel:
           typeof rawData.channel === "string" ? rawData.channel : undefined,
         senderUserHex:
-          typeof rawData.senderUserHex === "string"
-            ? rawData.senderUserHex
-            : undefined,
+          typeof rawData.authorUserHex === "string"
+            ? rawData.authorUserHex
+            : typeof rawData.senderUserHex === "string"
+              ? rawData.senderUserHex
+              : undefined,
         senderDeviceHex:
-          typeof rawData.senderDeviceHex === "string"
-            ? rawData.senderDeviceHex
-            : undefined,
+          typeof rawData.authorDeviceHex === "string"
+            ? rawData.authorDeviceHex
+            : typeof rawData.senderDeviceHex === "string"
+              ? rawData.senderDeviceHex
+              : undefined,
         payload,
         raw: rawData,
       };
@@ -1231,14 +1237,61 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       rename: (from, to, opts) => call("vfs.rename", { from, to }, undefined, opts),
       mounts: (opts) => call("vfs.mounts", {}, undefined, opts),
       history: (path, opts) => call("vfs.history", { path }, undefined, opts),
-    },
-    crdt: {
-      open: (path, opts) => call("crdt.open", { path }, undefined, opts),
-      edit: (path, edit, opts) => call("crdt.edit", { path, edit }, undefined, opts),
-      shallowSnapshot: (path, destPath, opts) =>
-        call("crdt.shallowSnapshot", { path, destPath }, undefined, opts),
-      cleanSnapshot: (path, destPath, opts) =>
-        call("crdt.cleanSnapshot", { path, destPath }, undefined, opts),
+      createLog: (path, opts) =>
+        call(
+          "vfs.createLog",
+          opts?.flags !== undefined ? { path, flags: opts.flags } : { path },
+          undefined,
+          opts,
+        ),
+      appendLog: async (path, content, opts) => {
+        const res = await call<VfsLogEvent & { body?: unknown }>(
+          "vfs.appendLog",
+          { path, bytes: normalizeContentBytes(content) },
+          undefined,
+          opts,
+        );
+        return {
+          ...res,
+          body: res.body !== null && res.body !== undefined ? toUint8Array(res.body) : null,
+        };
+      },
+      mutateLog: (path, ownerHex, nonceHex, parentRecordHexes, op: VfsLogMutationOp, opts) => {
+        const params: Record<string, unknown> = {
+          path,
+          ownerHex,
+          nonceHex,
+          parentRecordHexes,
+          kind: op.kind,
+        };
+        if (op.kind === "Edit") {
+          params.bytes = normalizeContentBytes(op.body);
+        }
+        return call<string>("vfs.mutateLog", params, undefined, opts);
+      },
+      readLog: async (path, opts) => {
+        const params: Record<string, unknown> = { path };
+        if (opts?.cursor !== undefined && opts.cursor !== null) {
+          params.cursor = opts.cursor;
+        }
+        if (opts?.limit !== undefined) {
+          params.limit = opts.limit;
+        }
+        if (opts?.direction !== undefined) {
+          params.direction = opts.direction;
+        }
+        const res = await call<{
+          events: Array<VfsLogEvent & { body?: unknown }>;
+          nextCursor?: string | null;
+        }>("vfs.readLog", params, undefined, opts);
+        return {
+          events: (res.events || []).map((ev) => ({
+            ...ev,
+            body: ev.body !== null && ev.body !== undefined ? toUint8Array(ev.body) : null,
+          })),
+          nextCursor: res.nextCursor ?? null,
+        };
+      },
     },
     sys: {
       open: (path, opts) =>

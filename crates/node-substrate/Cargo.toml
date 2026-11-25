@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 bytes.workspace = true
-causal-kernel.workspace = true
+replica-kernel.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 zeroize.workspace = true
 

@@ -19,7 +19,7 @@ pub extern "system" fn Java_com_noosalt_app_AndroidKeystoreHelper_nativeInit<'lo
     mut env: jni::JNIEnv<'local>,
     class: jni::objects::JClass<'local>,
 ) -> jni::sys::jboolean {
-    match platform_keyhost::init_android_keyhost(&mut env, class) {
+    match node_bootstrap::init_android_keyhost(&mut env, class) {
         Ok(()) => jni::sys::JNI_TRUE,
         Err(_) => jni::sys::JNI_FALSE,
     }

@@ -446,31 +446,37 @@ abstract interface class ClientGateway {
     required String path,
   });
 
-  Future<CrdtDocStateDto> crdtOpen({
+  Future<void> vfsCreateLog({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
+    required int flags,
   });
 
-  Future<CrdtDocStateDto> crdtApplyEdit({
+  Future<VfsLogEventDto> vfsAppendLog({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    required String editJson,
+    required List<int> body,
   });
 
-  Future<CrdtShallowExportDto> crdtExportShallowSnapshot({
+  Future<String> vfsMutateLog({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    required String destPath,
+    required String ownerHex,
+    required String nonceHex,
+    required List<String> parentRecordHexes,
+    required VfsLogMutationOpDto op,
   });
 
-  Future<CrdtShallowExportDto> crdtExportCleanSnapshot({
+  Future<VfsLogReadPageDto> vfsReadLog({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    required String destPath,
+    String? cursor,
+    required int limit,
+    required VfsLogReadDirectionDto direction,
   });
 
   Future<ShellExecDto> shellExec({
@@ -1398,54 +1404,66 @@ class FrbClientGateway implements ClientGateway {
       frb.vfsFileHistory(nodeId: nodeId, pid: pid, path: path);
 
   @override
-  Future<CrdtDocStateDto> crdtOpen({
+  Future<void> vfsCreateLog({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-  }) =>
-      frb.crdtOpen(nodeId: nodeId, pid: pid, path: path);
+    required int flags,
+  }) => frb.vfsCreateLog(
+    nodeId: nodeId,
+    pid: pid,
+    path: path,
+    flags: flags,
+  );
 
   @override
-  Future<CrdtDocStateDto> crdtApplyEdit({
+  Future<VfsLogEventDto> vfsAppendLog({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    required String editJson,
-  }) =>
-      frb.crdtApplyEdit(
-        nodeId: nodeId,
-        pid: pid,
-        path: path,
-        editJson: editJson,
-      );
+    required List<int> body,
+  }) => frb.vfsAppendLog(
+    nodeId: nodeId,
+    pid: pid,
+    path: path,
+    body: body,
+  );
 
   @override
-  Future<CrdtShallowExportDto> crdtExportShallowSnapshot({
+  Future<String> vfsMutateLog({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    required String destPath,
-  }) =>
-      frb.crdtExportShallowSnapshot(
-        nodeId: nodeId,
-        pid: pid,
-        path: path,
-        destPath: destPath,
-      );
+    required String ownerHex,
+    required String nonceHex,
+    required List<String> parentRecordHexes,
+    required VfsLogMutationOpDto op,
+  }) => frb.vfsMutateLog(
+    nodeId: nodeId,
+    pid: pid,
+    path: path,
+    ownerHex: ownerHex,
+    nonceHex: nonceHex,
+    parentRecordHexes: parentRecordHexes,
+    op: op,
+  );
 
   @override
-  Future<CrdtShallowExportDto> crdtExportCleanSnapshot({
+  Future<VfsLogReadPageDto> vfsReadLog({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    required String destPath,
-  }) =>
-      frb.crdtExportCleanSnapshot(
-        nodeId: nodeId,
-        pid: pid,
-        path: path,
-        destPath: destPath,
-      );
+    String? cursor,
+    required int limit,
+    required VfsLogReadDirectionDto direction,
+  }) => frb.vfsReadLog(
+    nodeId: nodeId,
+    pid: pid,
+    path: path,
+    cursor: cursor,
+    limit: limit,
+    direction: direction,
+  );
 
   @override
   Future<ShellExecDto> shellExec({
