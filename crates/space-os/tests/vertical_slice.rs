@@ -1226,6 +1226,7 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
     alice
         .local
         .write_blob_chunk(sid, &vec![0x33; 80 * 1024])
+        .await
         .expect("write");
     let (fresh_blob, fresh_lease) = alice
         .local
@@ -1457,6 +1458,7 @@ async fn kernel_hardening_and_persist_before_commit() {
     alice
         .local
         .write_blob_chunk(sid, &compressible)
+        .await
         .expect("wr");
     let (comp_blob, comp_lease) = alice.local.commit_blob_write(sid).await.expect("commit");
     assert_eq!(comp_blob.chunks[0].compression, BlobCompressionV1::Zstd);

@@ -534,7 +534,10 @@ async fn fetch_chunks_blocks_cross_domain_chunk_oracle() {
                 let sid = local
                     .begin_blob_write(domain, BlobCompressionPolicy::default())
                     .expect("begin blob");
-                local.write_blob_chunk(sid, &data).expect("write chunk");
+                local
+                    .write_blob_chunk(sid, &data)
+                    .await
+                    .expect("write chunk");
                 let (blob_ref, _lease) = local.commit_blob_write(sid).await.expect("commit blob");
                 let payload = RecordPayloadV1::External(blob_ref.clone());
                 let spec = ObjectGenesisV1 {

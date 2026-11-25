@@ -209,7 +209,15 @@ pub struct AdmittedObjectRecord {
 struct ActiveBlobSession {
     domain: AccessDomainId,
     policy: BlobCompressionPolicy,
-    buffer: Vec<u8>,
+    tail: Vec<u8>,
+    chunks: Vec<ChunkDescriptor>,
+    staged_new_chunks: Vec<(ChunkDescriptor, u64)>,
+    staged_dedup: BTreeMap<ChunkFingerprint, ChunkDescriptor>,
+    total_logical: u64,
+    total_physical: u64,
+    pending_added_physical: u64,
+    pending_added_logical: u64,
+    lease_id: LeaseId,
 }
 
 struct NodeKernelState {
@@ -1147,7 +1155,10 @@ impl LocalNode {
         guard.unlocked = false;
         guard.master_key = None;
         guard.local_device = None;
-        guard.blob_sessions.clear();
+        let active_sessions = std::mem::take(&mut guard.blob_sessions);
+        for (_, sess) in active_sessions {
+            let _ = guard.kernel.release_object_lease(sess.lease_id);
+        }
         guard.kernel.phase_secrets.clear();
         Ok(())
     }
@@ -1957,31 +1968,241 @@ impl LocalNode {
         }
         let id = BlobWriteSessionId(guard.next_session_id);
         guard.next_session_id = guard.next_session_id.saturating_add(1);
+        let (lease_id, _) = guard.kernel.acquire_object_lease(ObjectLease {
+            objects: BTreeSet::new(),
+            chunks: BTreeSet::new(),
+        });
         guard.blob_sessions.insert(
             id,
             ActiveBlobSession {
                 domain,
                 policy,
-                buffer: Vec::new(),
+                tail: Vec::new(),
+                chunks: Vec::new(),
+                staged_new_chunks: Vec::new(),
+                staged_dedup: BTreeMap::new(),
+                total_logical: 0,
+                total_physical: 0,
+                pending_added_physical: 0,
+                pending_added_logical: 0,
+                lease_id,
             },
         );
         Ok(id)
     }
 
-    pub fn write_blob_chunk(
+    /// Streams plaintext bytes into an active Blob write session, incrementally cutting, sealing,
+    /// and persisting finalized FastCDC chunks once the rolling tail reaches `MAX_CHUNK_BYTES`
+    /// (4 MiB) so peak RAM stays `O(MAX_CHUNK_BYTES)` regardless of total file size.
+    pub async fn write_blob_chunk(
         &self,
         session: BlobWriteSessionId,
         data: &[u8],
     ) -> Result<(), NodeError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        let active = guard
-            .blob_sessions
-            .get_mut(&session)
-            .ok_or(NodeError::SessionNotFound)?;
-        active.buffer.extend_from_slice(data);
+        if data.is_empty() {
+            return Ok(());
+        }
+        let max_chunk_usize = usize::try_from(replica_kernel::MAX_CHUNK_BYTES)
+            .map_err(|_| NodeError::Hal(HalError::Store("MAX_CHUNK_BYTES overflow".into())))?;
+
+        for slice in data.chunks(max_chunk_usize) {
+            let needs_flush = {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+                if !guard.unlocked {
+                    return Err(NodeError::Locked);
+                }
+                let active = guard
+                    .blob_sessions
+                    .get_mut(&session)
+                    .ok_or(NodeError::SessionNotFound)?;
+                active.tail.extend_from_slice(slice);
+                active.tail.len() >= max_chunk_usize
+            };
+
+            if needs_flush {
+                self.flush_finalized_blob_chunks(session, max_chunk_usize)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn flush_finalized_blob_chunks(
+        &self,
+        session: BlobWriteSessionId,
+        max_chunk_usize: usize,
+    ) -> Result<(), NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        let domain = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            if !guard.unlocked {
+                return Err(NodeError::Locked);
+            }
+            guard
+                .blob_sessions
+                .get(&session)
+                .ok_or(NodeError::SessionNotFound)?
+                .domain
+        };
+        let index = self.domain_index_key(domain)?;
+
+        // Seal every finalized FastCDC chunk from the prefix of `active.tail` without draining
+        // until `put_blob_chunk` succeeds.
+        let mut batch_descs: Vec<ChunkDescriptor> = Vec::new();
+        let mut batch_new_writes: Vec<(ChunkDescriptor, Bytes)> = Vec::new();
+        let mut batch_logical: u64 = 0;
+        let mut batch_physical: u64 = 0;
+        let mut batch_added_physical: u64 = 0;
+        let mut batch_added_logical: u64 = 0;
+        let mut consumed_bytes: usize = 0;
+
+        {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            if !guard.unlocked {
+                return Err(NodeError::Locked);
+            }
+            let active = guard
+                .blob_sessions
+                .get(&session)
+                .ok_or(NodeError::SessionNotFound)?;
+            if active.tail.len() < max_chunk_usize {
+                return Ok(());
+            }
+            let splits = replica_kernel::split_fastcdc(&active.tail);
+            let mut batch_dedup: BTreeMap<ChunkFingerprint, ChunkDescriptor> = BTreeMap::new();
+            let all_sessions_pending_physical: u64 = guard
+                .blob_sessions
+                .values()
+                .fold(0u64, |acc, s| acc.saturating_add(s.pending_added_physical));
+
+            for split in splits {
+                let split_end = split.offset.saturating_add(split.length);
+                let is_finalized = split_end < active.tail.len() || split.length == max_chunk_usize;
+                if !is_finalized {
+                    break;
+                }
+                let slice = &active.tail[split.offset..split_end];
+                let mut dek = [0u8; 32];
+                let mut nonce_raw = [0u8; 24];
+                self.env.fill_random(&mut dek);
+                self.env.fill_random(&mut nonce_raw);
+
+                let sealed = seal_chunk(
+                    &index,
+                    slice,
+                    active.policy,
+                    |fp| {
+                        batch_dedup
+                            .get(&fp)
+                            .or_else(|| active.staged_dedup.get(&fp))
+                            .or_else(|| guard.dedup_index.get(&(active.domain, fp)))
+                            .cloned()
+                    },
+                    dek,
+                    ObjectNonce::from_bytes(nonce_raw),
+                )?;
+
+                if let Some(obj) = sealed.new_object {
+                    let raw = Bytes::from(obj.to_canonical_bytes());
+                    let added_physical = raw.len() as u64;
+                    if let Some(quota) = guard.physical_quota_bytes
+                        && guard
+                            .storage_stats
+                            .physical_bytes
+                            .saturating_add(all_sessions_pending_physical)
+                            .saturating_add(batch_added_physical)
+                            .saturating_add(added_physical)
+                            > quota
+                    {
+                        return Err(NodeError::QuotaExceeded);
+                    }
+                    batch_added_physical = batch_added_physical.saturating_add(added_physical);
+                    batch_added_logical =
+                        batch_added_logical.saturating_add(sealed.descriptor.logical_length);
+                    batch_dedup.insert(sealed.descriptor.fingerprint, sealed.descriptor.clone());
+                    batch_new_writes.push((sealed.descriptor.clone(), raw));
+                }
+                batch_logical = batch_logical.saturating_add(sealed.descriptor.logical_length);
+                batch_physical = batch_physical
+                    .saturating_add(sealed.descriptor.encoded_length.saturating_add(16));
+                batch_descs.push(sealed.descriptor);
+                consumed_bytes = split_end;
+            }
+        }
+
+        if consumed_bytes == 0 {
+            return Ok(());
+        }
+
+        // Persist newly sealed chunks to `RawStorePort` immediately to free RAM.
+        let mut written_ids: Vec<BlobChunkId> = Vec::new();
+        for (desc, raw) in &batch_new_writes {
+            if let Err(err) = self.store.put_blob_chunk(desc.chunk_id, raw.clone()).await {
+                if !written_ids.is_empty() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort cleanup of partially staged chunks after put_blob_chunk failure"
+                    )]
+                    let _ = self.store.delete_blob_chunks(&written_ids).await;
+                }
+                return Err(err.into());
+            }
+            written_ids.push(desc.chunk_id);
+        }
+
+        let commit_err: Option<NodeError> = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            if !guard.unlocked {
+                Some(NodeError::Locked)
+            } else if let Some(lease_id) = guard.blob_sessions.get(&session).map(|s| s.lease_id) {
+                if let Some(lease) = guard.kernel.object_leases.get_mut(&lease_id) {
+                    for desc in &batch_descs {
+                        lease.chunks.insert(desc.chunk_id);
+                    }
+                }
+                if let Some(active) = guard.blob_sessions.get_mut(&session) {
+                    active.tail.drain(..consumed_bytes);
+                    active.chunks.extend(batch_descs);
+                    for (desc, raw) in batch_new_writes {
+                        active.staged_dedup.insert(desc.fingerprint, desc.clone());
+                        active.staged_new_chunks.push((desc, raw.len() as u64));
+                    }
+                    active.total_logical = active.total_logical.saturating_add(batch_logical);
+                    active.total_physical = active.total_physical.saturating_add(batch_physical);
+                    active.pending_added_physical = active
+                        .pending_added_physical
+                        .saturating_add(batch_added_physical);
+                    active.pending_added_logical = active
+                        .pending_added_logical
+                        .saturating_add(batch_added_logical);
+                }
+                None
+            } else {
+                Some(NodeError::SessionNotFound)
+            }
+        };
+        if let Some(err) = commit_err {
+            if !written_ids.is_empty() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup of staged chunks after session invalidated mid-stream"
+                )]
+                let _ = self.store.delete_blob_chunks(&written_ids).await;
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -1990,19 +2211,21 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.blob_sessions.remove(&session);
+        if let Some(active) = guard.blob_sessions.remove(&session) {
+            let _ = guard.kernel.release_object_lease(active.lease_id);
+        }
         Ok(())
     }
 
     /// Commits a streaming Blob write under `write_sweep_gate` (Persist-Before-Commit) and
-    /// automatically acquires a runtime `ObjectLease` covering every chunk in the returned `BlobRef`,
+    /// transfers the session's runtime `ObjectLease` covering every chunk in the returned `BlobRef`,
     /// closing the `commit_blob_write -> admit_record` concurrent GC window (P0-1).
     pub async fn commit_blob_write(
         &self,
         session: BlobWriteSessionId,
     ) -> Result<(BlobRef, LeaseId), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
-        let active = {
+        let mut active = {
             let mut guard = self
                 .inner
                 .lock()
@@ -2015,23 +2238,37 @@ impl LocalNode {
                 .remove(&session)
                 .ok_or(NodeError::SessionNotFound)?
         };
-        let index = self.domain_index_key(active.domain)?;
-        let splits = replica_kernel::split_fastcdc(&active.buffer);
+        let lease_id = active.lease_id;
+        let release_lease = |this: &Self| {
+            if let Ok(mut guard) = this.inner.lock() {
+                let _ = guard.kernel.release_object_lease(lease_id);
+            }
+        };
 
-        let mut chunks = Vec::new();
-        let mut new_writes: Vec<(ChunkDescriptor, Bytes)> = Vec::new();
-        let mut total_logical: u64 = 0;
-        let mut total_physical: u64 = 0;
-        let mut pending_added_physical: u64 = 0;
-        let mut pending_added_logical: u64 = 0;
+        let index = match self.domain_index_key(active.domain) {
+            Ok(idx) => idx,
+            Err(err) => {
+                release_lease(self);
+                return Err(err);
+            }
+        };
+        let splits = replica_kernel::split_fastcdc(&active.tail);
 
-        {
+        let mut final_new_writes: Vec<(ChunkDescriptor, Bytes)> = Vec::new();
+        let mut final_added_physical: u64 = 0;
+        let mut final_added_logical: u64 = 0;
+
+        let seal_res: Result<(), NodeError> = (|| {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let other_sessions_pending_physical: u64 = guard
+                .blob_sessions
+                .values()
+                .fold(0u64, |acc, s| acc.saturating_add(s.pending_added_physical));
             for split in splits {
-                let slice = &active.buffer[split.offset..split.offset + split.length];
+                let slice = &active.tail[split.offset..split.offset + split.length];
                 let mut dek = [0u8; 32];
                 let mut nonce_raw = [0u8; 24];
                 self.env.fill_random(&mut dek);
@@ -2041,7 +2278,13 @@ impl LocalNode {
                     &index,
                     slice,
                     active.policy,
-                    |fp| guard.dedup_index.get(&(active.domain, fp)).cloned(),
+                    |fp| {
+                        active
+                            .staged_dedup
+                            .get(&fp)
+                            .or_else(|| guard.dedup_index.get(&(active.domain, fp)))
+                            .cloned()
+                    },
                     dek,
                     ObjectNonce::from_bytes(nonce_raw),
                 )?;
@@ -2053,41 +2296,64 @@ impl LocalNode {
                         && guard
                             .storage_stats
                             .physical_bytes
-                            .saturating_add(pending_added_physical)
+                            .saturating_add(other_sessions_pending_physical)
+                            .saturating_add(active.pending_added_physical)
+                            .saturating_add(final_added_physical)
                             .saturating_add(added_physical)
                             > quota
                     {
                         return Err(NodeError::QuotaExceeded);
                     }
-                    pending_added_physical = pending_added_physical.saturating_add(added_physical);
-                    pending_added_logical =
-                        pending_added_logical.saturating_add(sealed.descriptor.logical_length);
-                    new_writes.push((sealed.descriptor.clone(), raw));
+                    final_added_physical = final_added_physical.saturating_add(added_physical);
+                    final_added_logical =
+                        final_added_logical.saturating_add(sealed.descriptor.logical_length);
+                    active
+                        .staged_dedup
+                        .insert(sealed.descriptor.fingerprint, sealed.descriptor.clone());
+                    final_new_writes.push((sealed.descriptor.clone(), raw));
                 }
-                total_logical = total_logical.saturating_add(sealed.descriptor.logical_length);
-                total_physical = total_physical
+                active.total_logical = active
+                    .total_logical
+                    .saturating_add(sealed.descriptor.logical_length);
+                active.total_physical = active
+                    .total_physical
                     .saturating_add(sealed.descriptor.encoded_length.saturating_add(16));
-                chunks.push(sealed.descriptor);
+                active.chunks.push(sealed.descriptor);
+            }
+            Ok(())
+        })();
+        if let Err(err) = seal_res {
+            release_lease(self);
+            return Err(err);
+        }
+
+        // Persist final tail chunks + durability barrier covering all chunks FIRST!
+        for (desc, raw) in &final_new_writes {
+            if let Err(err) = self.store.put_blob_chunk(desc.chunk_id, raw.clone()).await {
+                release_lease(self);
+                return Err(err.into());
             }
         }
-
-        // Persist chunks + durability barrier FIRST!
-        for (desc, raw) in &new_writes {
-            self.store
-                .put_blob_chunk(desc.chunk_id, raw.clone())
-                .await?;
+        if let Err(err) = self.store.flush_durable().await {
+            release_lease(self);
+            return Err(err.into());
         }
-        self.store.flush_durable().await?;
 
-        // Only AFTER flush_durable succeeds: update in-memory dedup, stats, AND acquire ObjectLease!
+        // Only AFTER flush_durable succeeds: commit in-memory dedup, stats, AND finalize ObjectLease!
         let blob_ref = BlobRef {
             domain: active.domain,
-            total_logical_length: total_logical,
-            total_physical_length: total_physical,
-            chunks,
+            total_logical_length: active.total_logical,
+            total_physical_length: active.total_physical,
+            chunks: active.chunks,
         };
         let lease_chunks: BTreeSet<BlobChunkId> = blob_ref.chunk_ids().into_iter().collect();
-        let lease_id = {
+        let total_added_logical = active
+            .pending_added_logical
+            .saturating_add(final_added_logical);
+        let total_added_physical = active
+            .pending_added_physical
+            .saturating_add(final_added_physical);
+        {
             let mut guard = self
                 .inner
                 .lock()
@@ -2095,12 +2361,18 @@ impl LocalNode {
             guard.storage_stats.logical_bytes = guard
                 .storage_stats
                 .logical_bytes
-                .saturating_add(pending_added_logical);
+                .saturating_add(total_added_logical);
             guard.storage_stats.physical_bytes = guard
                 .storage_stats
                 .physical_bytes
-                .saturating_add(pending_added_physical);
-            for (desc, raw) in new_writes {
+                .saturating_add(total_added_physical);
+            for (desc, phys_len) in active.staged_new_chunks {
+                guard.chunk_physical_sizes.insert(desc.chunk_id, phys_len);
+                guard
+                    .dedup_index
+                    .insert((active.domain, desc.fingerprint), desc);
+            }
+            for (desc, raw) in final_new_writes {
                 guard
                     .chunk_physical_sizes
                     .insert(desc.chunk_id, raw.len() as u64);
@@ -2108,15 +2380,21 @@ impl LocalNode {
                     .dedup_index
                     .insert((active.domain, desc.fingerprint), desc);
             }
-            let (lid, _) = guard.kernel.acquire_object_lease(ObjectLease {
-                objects: BTreeSet::new(),
-                chunks: lease_chunks,
-            });
-            lid
-        };
+            if let Some(lease) = guard.kernel.object_leases.get_mut(&lease_id) {
+                lease.chunks = lease_chunks;
+            } else {
+                let (lid, _) = guard.kernel.acquire_object_lease(ObjectLease {
+                    objects: BTreeSet::new(),
+                    chunks: lease_chunks,
+                });
+                return Ok((blob_ref, lid));
+            }
+        }
         Ok((blob_ref, lease_id))
     }
 
+    /// Reads an arbitrary logical byte range `[offset, offset + len)` by fetching, verifying, and
+    /// decrypting ONLY the FastCDC chunks intersecting the requested range.
     pub async fn read_blob_range(
         &self,
         blob: &BlobRef,
@@ -2126,10 +2404,35 @@ impl LocalNode {
         if !self.is_unlocked() {
             return Err(NodeError::Locked);
         }
+        blob.validate()?;
+        let end = offset
+            .checked_add(len)
+            .ok_or(KernelError::InvalidBlobRange)?;
+        if end > blob.total_logical_length {
+            return Err(KernelError::InvalidBlobRange.into());
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
         let index = self.domain_index_key(blob.domain)?;
         let mut fetched = BTreeMap::new();
+        let mut cursor: u64 = 0;
         for chunk in &blob.chunks {
-            if let Some(bytes) = self.store.get_blob_chunk(chunk.chunk_id).await? {
+            let chunk_start = cursor;
+            let chunk_end = chunk_start
+                .checked_add(chunk.logical_length)
+                .ok_or(KernelError::InvalidBlobRange)?;
+            cursor = chunk_end;
+
+            if chunk_start >= end {
+                break;
+            }
+            let overlap_start = chunk_start.max(offset);
+            let overlap_end = chunk_end.min(end);
+            if overlap_start < overlap_end
+                && !fetched.contains_key(&chunk.chunk_id)
+                && let Some(bytes) = self.store.get_blob_chunk(chunk.chunk_id).await?
+            {
                 let obj =
                     CipherObjectV1::from_canonical_bytes(&bytes).map_err(KernelError::from)?;
                 fetched.insert(chunk.chunk_id, obj);
