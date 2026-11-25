@@ -162,6 +162,13 @@ run = "node verification/run-formal.mjs"
 description = "Check all 33 bounded kernel TLA+ models without TLC cache"
 run = "node verification/run-formal.mjs --no-cache"
 
+[tasks.check-formal]
+description = "Check TLA+ formal protocol protocol models (all 17 assertions + INV-17..27) and negative mutations"
+run = [
+  "node --test verification/formal/mutations.test.mjs",
+  "node verification/formal/check.mjs --mutations",
+]
+
 [tasks.check-formal-mutations]
 description = "Ensure kernel verification rejects broken safety guards"
 run = [
