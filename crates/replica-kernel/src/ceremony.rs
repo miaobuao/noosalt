@@ -788,7 +788,7 @@ pub fn open_pairing_bootstrap(
     let mut domains = Vec::new();
     for _ in 0..dlen {
         decoder.array(2)?;
-        let clen = decoder.bounded_array_len_max(512)?;
+        let clen = decoder.bounded_array_len_max(2048)?;
         let mut ctrls = Vec::new();
         for _ in 0..clen {
             ctrls.push(DomainControlRecordV1::decode(&mut decoder)?);
@@ -999,7 +999,7 @@ impl WireValue for InvitationWireResp {
                 for _ in 0..ulen {
                     member_user_controls.push(UserControlRecordV1::decode(decoder)?);
                 }
-                let clen = decoder.bounded_array_len_max(512)?;
+                let clen = decoder.bounded_array_len_max(2048)?;
                 let mut domain_controls = Vec::new();
                 for _ in 0..clen {
                     domain_controls.push(DomainControlRecordV1::decode(decoder)?);
@@ -1229,7 +1229,7 @@ impl WireValue for RecoveryWireResp {
                 let mut domains = Vec::new();
                 for _ in 0..dlen {
                     decoder.array(2)?;
-                    let clen = decoder.bounded_array_len_max(512)?;
+                    let clen = decoder.bounded_array_len_max(2048)?;
                     let mut ctrls = Vec::new();
                     for _ in 0..clen {
                         ctrls.push(DomainControlRecordV1::decode(decoder)?);

@@ -68,6 +68,7 @@ pub use protocol_core::{
     InvitationId, MAX_CHUNK_BYTES, ObjectId, ObjectNonce, OperationId, PairingCeremonyId,
     PhaseSecret, ProtocolProfileId, RecordId, RecoveryCardId, RecoveryPublicKey, SchemaVersion,
     SigningKeyPair, SpaceId, StorageEpoch, SubkeyId, SymmetricKey, TopicId, TypeId, UserId,
-    WireValue, WriteGrantId, aead_decrypt, aead_encrypt, derive_content_hash, derive_topic_keys,
-    domain_separated_hash, hpke_seal, split_fastcdc, verify_ed25519,
+    WireValue, WriteGrantId, aead_decrypt, aead_encrypt, derive_content_hash,
+    derive_phase_secret_commit, derive_topic_keys, domain_separated_hash, hpke_seal, split_fastcdc,
+    verify_ed25519,
 };

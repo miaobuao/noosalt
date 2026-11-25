@@ -56,7 +56,7 @@ pub use replica_kernel::{
     TakeoverProof, TopicId, TypeId, UserControlOp, UserControlRecordV1, UserControlSigner,
     UserControlState, UserId, UserIdentity, VerifiedPeerLink, WireValue, WriteGrantId,
     WriteGrantSpec, WritePolicy, aead_decrypt, aead_encrypt, derive_content_hash,
-    derive_history_seal_root, derive_topic_keys, domain_separated_hash, hpke_seal,
-    open_pairing_bootstrap, phase_secret_to_bytes, seal_pairing_bootstrap, split_fastcdc,
-    verify_ed25519,
+    derive_history_seal_root, derive_phase_secret_commit, derive_topic_keys, domain_separated_hash,
+    hpke_seal, open_pairing_bootstrap, phase_secret_to_bytes, seal_pairing_bootstrap,
+    split_fastcdc, verify_ed25519,
 };

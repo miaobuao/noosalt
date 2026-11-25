@@ -3,11 +3,11 @@
 
 use protocol_core::{
     AccessDomainId, AeadBox, BlobChunkId, BlobCompressionPolicy, BlobCompressionV1,
-    ChunkFingerprint, DecodeError, Decoder, DomainIndexKey, Encoder, MAX_CHUNK_BYTES, ObjectNonce,
-    SchemaVersion, SymmetricKey, WireValue, aead_decrypt, aead_encrypt, compress_blob_chunk,
-    decompress_blob_chunk_exact, derive_content_hash,
+    ChunkFingerprint, DecodeError, Decoder, DomainControlId, DomainIndexKey, Encoder,
+    MAX_CHUNK_BYTES, ObjectNonce, SchemaVersion, SymmetricKey, WireValue, aead_decrypt,
+    aead_encrypt, compress_blob_chunk, decompress_blob_chunk_exact, derive_content_hash,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::KernelError;
 
@@ -114,7 +114,8 @@ impl WireValue for CipherObjectV1 {
 }
 
 /// Private chunk descriptor stored inside encrypted `BlobRef` / `ManifestNode::Leaf`.
-/// Separates `logical_length` (LSIZE) from `encoded_length` (PSIZE) and records self-describing codec tag.
+/// Separates `logical_length` (LSIZE) from `encoded_length` (PSIZE), records self-describing codec tag,
+/// and binds `index_phase` so every member with that phase secret derives the identical `DomainIndexKey`.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ChunkDescriptor {
     pub chunk_id: BlobChunkId,
@@ -124,6 +125,13 @@ pub struct ChunkDescriptor {
     pub fingerprint: ChunkFingerprint,
     pub logical_length: u64,
     pub compression: BlobCompressionV1,
+    pub index_phase: DomainControlId,
+}
+
+impl Drop for ChunkDescriptor {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 impl ChunkDescriptor {
@@ -144,7 +152,7 @@ impl ChunkDescriptor {
 
 impl WireValue for ChunkDescriptor {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(8);
+        encoder.array(9);
         SchemaVersion.encode(encoder);
         self.chunk_id.encode(encoder);
         self.domain_id.encode(encoder);
@@ -153,10 +161,11 @@ impl WireValue for ChunkDescriptor {
         self.fingerprint.encode(encoder);
         encoder.unsigned(self.logical_length);
         self.compression.encode(encoder);
+        self.index_phase.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(8)?;
+        decoder.array(9)?;
         SchemaVersion::decode(decoder)?;
         let desc = Self {
             chunk_id: BlobChunkId::decode(decoder)?,
@@ -166,6 +175,7 @@ impl WireValue for ChunkDescriptor {
             fingerprint: ChunkFingerprint::decode(decoder)?,
             logical_length: decoder.unsigned()?,
             compression: BlobCompressionV1::decode(decoder)?,
+            index_phase: DomainControlId::decode(decoder)?,
         };
         if desc.validate().is_err() {
             return Err(DecodeError::InvalidValue);
@@ -255,6 +265,7 @@ pub struct SealedChunk {
 /// Seals one FastCDC plaintext chunk with transparent Zstd compression and `Off` dedup isolation.
 pub fn seal_chunk<F>(
     index: &DomainIndexKey,
+    index_phase: DomainControlId,
     plaintext: &[u8],
     policy: BlobCompressionPolicy,
     dedup_lookup: F,
@@ -272,9 +283,11 @@ where
     }
     let fingerprint = index.fingerprint(plaintext);
 
-    // Check plaintext fingerprint dedup, enforcing LayeredKernel Off dedup isolation!
+    // Check plaintext fingerprint dedup, enforcing LayeredKernel Off dedup isolation
+    // AND phase isolation (`existing.index_phase == index_phase`)!
     if let Some(existing) = dedup_lookup(fingerprint)
         && existing.domain_id == index.domain()
+        && existing.index_phase == index_phase
         && existing.logical_length == logical_length
     {
         let allowed = match policy {
@@ -313,6 +326,7 @@ where
         fingerprint,
         logical_length,
         compression,
+        index_phase,
     };
     Ok(SealedChunk {
         new_object: Some(object),
@@ -380,16 +394,18 @@ pub fn open_chunk(
 }
 
 /// Reads an arbitrary logical byte range `[offset, offset + len)` by decrypting & decompressing
-/// ONLY the intersecting FastCDC chunks.
-pub fn read_blob_range<F>(
+/// ONLY the intersecting FastCDC chunks, resolving each chunk's exact `DomainIndexKey` from its
+/// recorded `chunk.index_phase`.
+pub fn read_blob_range<F, I>(
     blob: &BlobRef,
     offset: u64,
     len: u64,
-    index: &DomainIndexKey,
+    mut index_for_phase: I,
     mut fetch_chunk: F,
 ) -> Result<Vec<u8>, KernelError>
 where
     F: FnMut(BlobChunkId) -> Option<CipherObjectV1>,
+    I: FnMut(DomainControlId) -> Option<DomainIndexKey>,
 {
     blob.validate()?;
     let end = offset
@@ -413,8 +429,10 @@ where
         let overlap_start = chunk_start.max(offset);
         let overlap_end = chunk_end.min(end);
         if overlap_start < overlap_end {
+            let index =
+                index_for_phase(chunk.index_phase).ok_or(KernelError::MissingPhaseSecret)?;
             let obj = fetch_chunk(chunk.chunk_id).ok_or(KernelError::MissingBlobChunk)?;
-            let plain = open_chunk(index, chunk, &obj)?;
+            let plain = open_chunk(&index, chunk, &obj)?;
             let sel_start = usize::try_from(overlap_start - chunk_start)
                 .map_err(|_| KernelError::InvalidBlobRange)?;
             let sel_end = usize::try_from(overlap_end - chunk_start)

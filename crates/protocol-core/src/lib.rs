@@ -30,8 +30,9 @@ pub use cbor::{Decoder, Encoder, MAX_DECODE_PREALLOC_BYTES, SchemaVersion, WireV
 pub use crypto::{
     AeadBox, DomainIndexKey, FastCdcSplit, HpkeBox, HpkeKeyPair, PhaseSecret, SigningKeyPair,
     SymmetricKey, aead_decrypt, aead_encrypt, derive_chunk_fingerprint, derive_content_hash,
-    derive_object_id, derive_record_aad, derive_record_id, derive_record_sig_msg, derive_subkey_id,
-    derive_topic_keys, domain_separated_hash, hpke_seal, split_fastcdc, verify_ed25519,
+    derive_object_id, derive_phase_secret_commit, derive_record_aad, derive_record_id,
+    derive_record_sig_msg, derive_subkey_id, derive_topic_keys, domain_separated_hash, hpke_seal,
+    split_fastcdc, verify_ed25519,
 };
 pub use error::{CoreError, DecodeError};
 pub use ids::{
