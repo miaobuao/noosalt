@@ -287,10 +287,7 @@ impl UserControlState {
                 UserControlOp::SetDeviceEndpoint { device, .. } => {
                     device == dev || self.management_host == Some(dev)
                 }
-                UserControlOp::SetManagementHost { device } => {
-                    // Either current management host hands off, or any active device claims handover when requested.
-                    self.management_host == Some(dev) || device == dev
-                }
+                UserControlOp::SetManagementHost { .. } => self.management_host == Some(dev),
                 UserControlOp::AuthorizeDevice { .. } | UserControlOp::RetireDevice { .. } => {
                     self.management_host == Some(dev)
                 }
@@ -343,6 +340,13 @@ impl UserControlState {
 
     pub fn is_device_active(&self, device: DeviceId) -> bool {
         self.active_devices.get(&device).copied().unwrap_or(false)
+    }
+
+    /// Returns `true` iff `device` was legitimately authorized in this user's control chain
+    /// (whether currently active or subsequently retired). Used to admit historical records
+    /// explicitly covered by an authoritative `HistorySeal` even after device retirement (D6).
+    pub fn was_device_ever_authorized(&self, device: DeviceId) -> bool {
+        self.active_devices.contains_key(&device)
     }
 
     pub fn active_device_hpke_keys(&self) -> Vec<(DeviceId, HpkePublicKey)> {

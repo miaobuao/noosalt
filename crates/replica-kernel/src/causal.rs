@@ -654,6 +654,89 @@ impl ObjectState {
         }
         out
     }
+
+    /// Deterministically rebuilds `tips`, `causal_height`, and `active_refs` from the remaining
+    /// `admitted_records` in canonical topological order (used after evicting out-of-seal records, D6a).
+    pub(crate) fn rebuild_derived_state(&mut self) {
+        self.tips.clear();
+        self.causal_height.clear();
+        self.active_refs.clear();
+
+        // Sort remaining records topologically (parents before children; tie-break by RecordId).
+        let mut remaining: BTreeSet<RecordId> = self.admitted_records.keys().copied().collect();
+        let mut ordered = Vec::with_capacity(remaining.len());
+        while !remaining.is_empty() {
+            let ready: Vec<RecordId> = remaining
+                .iter()
+                .copied()
+                .filter(|rid| {
+                    self.admitted_records.get(rid).is_some_and(|(rec, _, _)| {
+                        rec.context.parents.iter().all(|p| !remaining.contains(p))
+                    })
+                })
+                .collect();
+            if ready.is_empty() {
+                // Defensive break against malformed cycles (impossible in valid DAGs).
+                ordered.extend(remaining.iter().copied());
+                break;
+            }
+            for rid in ready {
+                remaining.remove(&rid);
+                ordered.push(rid);
+            }
+        }
+
+        let mut canonical_genesis_refs_inserted = false;
+        for rid in ordered {
+            let Some((rec, pt, scope)) = self.admitted_records.get(&rid) else {
+                continue;
+            };
+            let is_genesis = matches!(pt.body, RecordBodyV1::Genesis { .. });
+            let same_domain_refs: Vec<RetentionRef> = pt
+                .retained_refs
+                .iter()
+                .filter(|r| match r {
+                    RetentionRef::Object { domain: d, .. } => *d == self.domain,
+                    RetentionRef::Blob(b) => b.domain == self.domain,
+                })
+                .cloned()
+                .collect();
+
+            if is_genesis {
+                self.causal_height.insert(rid, 0);
+                self.tips.insert(rid);
+                if !canonical_genesis_refs_inserted && !same_domain_refs.is_empty() {
+                    self.active_refs
+                        .insert((RefScope::Object, rid), same_domain_refs);
+                    canonical_genesis_refs_inserted = true;
+                }
+            } else {
+                let mut max_parent_height = 0u64;
+                for &p in rec.context.parents.iter() {
+                    self.tips.remove(&p);
+                    if let Some(&h) = self.causal_height.get(&p) {
+                        max_parent_height = max_parent_height.max(h);
+                    }
+                    if let Some((_, _, p_scope)) = self.admitted_records.get(&p)
+                        && *p_scope == *scope
+                    {
+                        self.active_refs.remove(&(*scope, p));
+                    }
+                }
+                if *scope == RefScope::Object {
+                    for &gid in &self.genesis_record_ids {
+                        self.active_refs.remove(&(RefScope::Object, gid));
+                    }
+                }
+                if !same_domain_refs.is_empty() {
+                    self.active_refs.insert((*scope, rid), same_domain_refs);
+                }
+                self.tips.insert(rid);
+                self.causal_height
+                    .insert(rid, max_parent_height.saturating_add(1));
+            }
+        }
+    }
 }
 
 /// Domain-agnostic persistent retention pin with Fail-Closed Monotonic Clock TTL (P0-3 + P1-4.2).
@@ -830,6 +913,7 @@ impl Kernel {
             let mut updated = existing;
             let cid = updated.apply_control(record, &self.users, parent.as_ref())?;
             self.domains.insert(domain_id, updated);
+            self.reconcile_sealed_objects(domain_id);
             self.refresh_child_freeze_states(domain_id);
             cid
         } else {
@@ -845,6 +929,69 @@ impl Kernel {
         };
         self.bump_retention_gen();
         Ok(cid)
+    }
+
+    /// Order-independent seal reconciliation (D6a): whenever a `DomainControlRecordV1` seals
+    /// one or more historical phases, evict any already-admitted records in those phases that
+    /// are NOT covered by the authoritative `HistorySeal` (plus their causal descendants) and
+    /// rebuild derived tips/heights/refs deterministically.
+    fn reconcile_sealed_objects(&mut self, domain_id: AccessDomainId) {
+        let Some(sealed_phases) = self
+            .domains
+            .get(&domain_id)
+            .map(|d| d.sealed_phases.clone())
+        else {
+            return;
+        };
+        if sealed_phases.is_empty() {
+            return;
+        }
+        let mut empty_objects = Vec::new();
+        for (&(d, obj_id), obj) in &mut self.objects {
+            if d != domain_id {
+                continue;
+            }
+            let mut evicted: BTreeSet<RecordId> = BTreeSet::new();
+            for (&rid, (rec, _, _)) in &obj.admitted_records {
+                if let Some(allowed) = sealed_phases.get(&rec.context.policy_phase)
+                    && !allowed.contains(&rid)
+                {
+                    evicted.insert(rid);
+                }
+            }
+            if evicted.is_empty() {
+                continue;
+            }
+            // Transitively evict any causal descendant depending on an evicted parent.
+            loop {
+                let mut newly_evicted = Vec::new();
+                for (&rid, (rec, _, _)) in &obj.admitted_records {
+                    if !evicted.contains(&rid)
+                        && rec.context.parents.iter().any(|p| evicted.contains(p))
+                    {
+                        newly_evicted.push(rid);
+                    }
+                }
+                if newly_evicted.is_empty() {
+                    break;
+                }
+                evicted.extend(newly_evicted);
+            }
+            for rid in &evicted {
+                obj.admitted_records.remove(rid);
+                obj.genesis_record_ids.remove(rid);
+                self.record_states
+                    .insert(*rid, InboundState::DeterministicallyRejected);
+            }
+            if obj.genesis_record_ids.is_empty() || obj.admitted_records.is_empty() {
+                empty_objects.push((d, obj_id));
+            } else {
+                obj.rebuild_derived_state();
+            }
+        }
+        for key in empty_objects {
+            self.objects.remove(&key);
+        }
     }
 
     fn refresh_child_freeze_states(&mut self, updated_parent_id: AccessDomainId) {
@@ -888,6 +1035,43 @@ impl Kernel {
             }
         }
         CanonicalSet::new(ids)
+    }
+
+    /// Returns all currently admitted record IDs across EVERY unsealed phase in `domain`
+    /// up to `up_to_control` (inclusive), sorted and deduplicated, for S2/D3 sealing.
+    pub fn admitted_records_in_unsealed_phases(
+        &self,
+        domain: AccessDomainId,
+        up_to_control: Option<DomainControlId>,
+    ) -> Vec<RecordId> {
+        let Some(dom) = self.domains.get(&domain) else {
+            return Vec::new();
+        };
+        let max_seq = up_to_control
+            .and_then(|cid| dom.seq_by_control.get(&cid).copied())
+            .unwrap_or_else(|| dom.control_records.len().saturating_sub(1));
+        let mut ids = Vec::new();
+        for ((d, _), obj) in &self.objects {
+            if *d != domain {
+                continue;
+            }
+            for (&rid, (signed, _, _)) in &obj.admitted_records {
+                let p = signed.context.policy_phase;
+                if dom.sealed_phases.contains_key(&p) {
+                    continue;
+                }
+                if dom
+                    .seq_by_control
+                    .get(&p)
+                    .is_some_and(|&seq| seq <= max_seq)
+                {
+                    ids.push(rid);
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        ids
     }
 
     fn check_base_write_policy(
@@ -938,22 +1122,17 @@ impl Kernel {
             };
         }
 
-        // 1. Outer signature + device active check
+        // 1. Outer signature + user existence check
         if let Err(err) = record.verify_outer_signature() {
             self.record_states
                 .insert(record_id, InboundState::DeterministicallyRejected);
             return AcceptOutcome::DeterministicallyRejected(err);
         }
-        let Some(user_state) = self.users.get(&record.context.author.user) else {
+        let Some(user_state) = self.users.get(&record.context.author.user).cloned() else {
             self.record_states
                 .insert(record_id, InboundState::DeterministicallyRejected);
             return AcceptOutcome::DeterministicallyRejected(KernelError::UnknownUser);
         };
-        if !user_state.is_device_active(record.context.author.device) {
-            self.record_states
-                .insert(record_id, InboundState::DeterministicallyRejected);
-            return AcceptOutcome::DeterministicallyRejected(KernelError::DeviceRetired);
-        }
 
         let Some(domain) = self.domains.get(&record.context.domain).cloned() else {
             // Do NOT pollute `record_states` for unknown domains (prevents cross-domain GC paralysis);
@@ -983,6 +1162,9 @@ impl Kernel {
         }
 
         // 2. Explicit `HistorySeal` & Frozen / Pre-Rotation Barrier adjudication (separated by Local vs Remote!)
+        // D6b: Check `HistorySeal` BEFORE `is_device_active` so legitimately sealed historical
+        // records remain replayable even after the author's old device was retired; unsealed
+        // writes still strictly require a currently active device!
         let sealed_entry = domain.sealed_phases.get(&record.context.policy_phase);
         if let Some(allowed_set) = sealed_entry {
             if !allowed_set.contains(&record_id) {
@@ -1005,8 +1187,18 @@ impl Kernel {
                     }
                 }
             }
-            // Record IS covered by `HistorySeal`: allow historical catchup admission even if domain later froze!
+            if !user_state.was_device_ever_authorized(record.context.author.device) {
+                self.record_states
+                    .insert(record_id, InboundState::DeterministicallyRejected);
+                return AcceptOutcome::DeterministicallyRejected(KernelError::DeviceRetired);
+            }
+            // Record IS covered by `HistorySeal` from an ever-authorized device: allow historical catchup!
         } else {
+            if !user_state.is_device_active(record.context.author.device) {
+                self.record_states
+                    .insert(record_id, InboundState::DeterministicallyRejected);
+                return AcceptOutcome::DeterministicallyRejected(KernelError::DeviceRetired);
+            }
             // Phase is NOT sealed yet -> enforce fail-closed Frozen / pre-rotation barrier!
             let barrier_reason = if domain.frozen {
                 Some(KernelError::DomainFrozen)
@@ -1310,6 +1502,21 @@ impl Kernel {
                     );
                 }
 
+                // INV-20 / F-14: Author MUST hold an active effective role at `phase` even when
+                // presenting a delegated `WriteGrant` (revocation ALWAYS subordinates WriteGrant).
+                if domain
+                    .effective_role_at_phase(
+                        record.context.author.user,
+                        phase,
+                        parent_domain.as_ref(),
+                    )
+                    .is_none()
+                {
+                    self.record_states
+                        .insert(record_id, InboundState::DeterministicallyRejected);
+                    return AcceptOutcome::DeterministicallyRejected(KernelError::Unauthorized);
+                }
+
                 // P0-2: Strict `WritePolicy <-> subkey <-> RefScope` bijection + O(1) self-certified SubkeyClaimV1.
                 let scope = match obj.genesis.write_policy {
                     WritePolicy::Direct(base) => {
@@ -1360,9 +1567,8 @@ impl Kernel {
                                 parent_domain.as_ref(),
                             )
                             .is_some_and(crate::domain::Role::is_manager_or_owner);
-                        let owner_ok = record.context.author.user == claim.owner_user
-                            || is_admin
-                            || has_valid_grant;
+                        // F-14: Delegated WriteGrant satisfies base access, NEVER another author's subkey ownership.
+                        let owner_ok = record.context.author.user == claim.owner_user || is_admin;
                         if (!base_ok && !has_valid_grant) || !owner_ok {
                             self.record_states
                                 .insert(record_id, InboundState::DeterministicallyRejected);

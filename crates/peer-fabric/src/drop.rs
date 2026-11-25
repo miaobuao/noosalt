@@ -206,6 +206,12 @@ pub enum UserDropPayloadV1 {
         proposal_id: RecordId,
         payload: Vec<u8>,
     },
+    /// Rotated `PhaseSecret` distribution for active members after revocation / rotation (S3).
+    PhaseSecretUpdate {
+        domain: AccessDomainId,
+        domain_controls: Vec<DomainControlRecordV1>,
+        phase_secrets: Vec<(DomainControlId, [u8; 32])>,
+    },
 }
 
 impl WireValue for UserDropPayloadV1 {
@@ -257,6 +263,26 @@ impl WireValue for UserDropPayloadV1 {
                 proposal_id.encode(encoder);
                 encoder.bytes(payload);
             }
+            Self::PhaseSecretUpdate {
+                domain,
+                domain_controls,
+                phase_secrets,
+            } => {
+                encoder.array(5);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(3);
+                domain.encode(encoder);
+                encoder.array(domain_controls.len() as u64);
+                for dc in domain_controls {
+                    dc.encode(encoder);
+                }
+                encoder.array(phase_secrets.len() as u64);
+                for (cid, sec) in phase_secrets {
+                    encoder.array(2);
+                    cid.encode(encoder);
+                    encoder.bytes(sec);
+                }
+            }
         }
     }
 
@@ -299,6 +325,27 @@ impl WireValue for UserDropPayloadV1 {
                 proposal_id: RecordId::decode(decoder)?,
                 payload: decoder.bounded_bytes(MAX_DROP_ENVELOPE_BYTES)?,
             }),
+            (3, 5) => {
+                let domain = AccessDomainId::decode(decoder)?;
+                let nc = decoder.bounded_array_len_max(512)?;
+                let mut domain_controls = Vec::new();
+                for _ in 0..nc {
+                    domain_controls.push(DomainControlRecordV1::decode(decoder)?);
+                }
+                let ns = decoder.bounded_array_len_max(512)?;
+                let mut phase_secrets = Vec::new();
+                for _ in 0..ns {
+                    decoder.array(2)?;
+                    let cid = DomainControlId::decode(decoder)?;
+                    let sec = decoder.fixed_bytes()?;
+                    phase_secrets.push((cid, sec));
+                }
+                Ok(Self::PhaseSecretUpdate {
+                    domain,
+                    domain_controls,
+                    phase_secrets,
+                })
+            }
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -2426,6 +2473,116 @@ impl crate::engine::FabricNode {
                 Ok(UserPayloadApplyOutcome::Applied {
                     made_progress: false,
                 })
+            }
+            UserDropPayloadV1::PhaseSecretUpdate {
+                domain,
+                domain_controls,
+                phase_secrets,
+            } => {
+                if domain_controls.iter().any(|dc| dc.domain != *domain) {
+                    return Ok(UserPayloadApplyOutcome::Rejected);
+                }
+                if !domain_controls.is_empty() {
+                    let preview_role = match self.node.preview_domain_controls_effective_role(
+                        *domain,
+                        domain_controls,
+                        user_env.uploader.user,
+                    ) {
+                        Ok(role) => role,
+                        Err(NodeError::Kernel(
+                            node_substrate::KernelError::UnknownDomain
+                            | node_substrate::KernelError::InvalidControlChain
+                            | node_substrate::KernelError::MissingParentControlAnchor,
+                        )) => return Ok(UserPayloadApplyOutcome::PendingDependency),
+                        Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => {
+                            return Err(err.into());
+                        }
+                        Err(_) => return Ok(UserPayloadApplyOutcome::Rejected),
+                    };
+                    if !preview_role.is_some_and(Role::is_manager_or_owner) {
+                        return Ok(UserPayloadApplyOutcome::Rejected);
+                    }
+                } else {
+                    let role = self.node.effective_role(*domain, user_env.uploader.user)?;
+                    if !role.is_some_and(Role::is_manager_or_owner) {
+                        return Ok(UserPayloadApplyOutcome::Rejected);
+                    }
+                }
+
+                let mut made_progress = false;
+                for dc in domain_controls {
+                    match self.node.apply_domain_control(dc.clone()).await {
+                        Ok(head) => {
+                            made_progress = true;
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "watch channel may have no subscribers"
+                            )]
+                            let _ = self.events_tx.send(
+                                crate::facade::FabricEvent::DomainControlUpdated {
+                                    domain: *domain,
+                                    head,
+                                },
+                            );
+                        }
+                        Err(NodeError::Kernel(
+                            node_substrate::KernelError::UnknownDomain
+                            | node_substrate::KernelError::InvalidControlChain
+                            | node_substrate::KernelError::MissingParentControlAnchor,
+                        )) => return Ok(UserPayloadApplyOutcome::PendingDependency),
+                        Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => {
+                            return Err(err.into());
+                        }
+                        Err(_) => return Ok(UserPayloadApplyOutcome::Rejected),
+                    }
+                }
+
+                // Enforce parent-domain binding if child domain, and confirm both uploader and local member authority.
+                if let Some(dom_state) = self.node.domain_state(*domain)?
+                    && let Some(pid) = dom_state.genesis.parent_domain
+                    && pid != user_env.parent_domain
+                {
+                    return Ok(UserPayloadApplyOutcome::Rejected);
+                }
+                if !self
+                    .node
+                    .effective_role(*domain, user_env.uploader.user)?
+                    .is_some_and(Role::is_manager_or_owner)
+                {
+                    return Ok(UserPayloadApplyOutcome::Rejected);
+                }
+
+                let valid_cids: BTreeSet<DomainControlId> = self
+                    .node
+                    .domain_control_records(*domain)?
+                    .into_iter()
+                    .map(|dc| dc.control_id())
+                    .collect();
+                for &(cid, raw_sec) in phase_secrets {
+                    if !valid_cids.contains(&cid) {
+                        continue;
+                    }
+                    if self.node.domain_phase_secret(*domain, cid)?.is_some() {
+                        continue;
+                    }
+                    self.node
+                        .register_phase_secret(*domain, cid, PhaseSecret::from_bytes(raw_sec))
+                        .await?;
+                    made_progress = true;
+                }
+                self.join_domain_topic(*domain).await?;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "watch channel may have no subscribers"
+                )]
+                let _ = self
+                    .events_tx
+                    .send(crate::facade::FabricEvent::DropUserPayloadReceived {
+                        parent_domain: user_env.parent_domain,
+                        uploader: user_env.uploader,
+                        payload: Box::new(payload),
+                    });
+                Ok(UserPayloadApplyOutcome::Applied { made_progress })
             }
         }
     }

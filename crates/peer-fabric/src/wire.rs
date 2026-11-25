@@ -4,8 +4,9 @@
 
 use node_substrate::{
     AccessDomainId, BlobChunkId, CanonicalSet, ContentHash, DecodeError, Decoder, DeviceIdentity,
-    DeviceRef, DomainControlId, DomainControlRecordV1, Ed25519Signature, Encoder, ObjectId,
-    RecordId, SchemaVersion, SignedRecordV1, UserControlRecordV1, WireValue, verify_ed25519,
+    DeviceRef, DomainControlId, DomainControlRecordV1, Ed25519Signature, Encoder, HpkeBox,
+    ObjectId, RecordId, SchemaVersion, SignedRecordV1, UserControlRecordV1, WireValue,
+    verify_ed25519,
 };
 
 use crate::drop::{DropBucketId, DropEnvelopeV1, DropSubscribeCursor};
@@ -570,6 +571,8 @@ pub struct SyncResponsePayload {
     pub peer_aoi_digest: ContentHash,
     pub remote_aoi_version: u64,
     pub durable_ack: Option<DurableAckV1>,
+    /// HPKE-sealed `PhaseSecret` envelopes bound strictly to `(domain, phase, recipient_device)` (S3).
+    pub phase_secret_envelopes: Vec<(DomainControlId, HpkeBox)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -592,7 +595,7 @@ impl WireValue for PeerLinkResp {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
             Self::Sync(payload) => {
-                encoder.array(12);
+                encoder.array(13);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 encoder.array(payload.user_controls.len() as u64);
@@ -614,6 +617,12 @@ impl WireValue for PeerLinkResp {
                 payload.peer_aoi_digest.encode(encoder);
                 encoder.unsigned(payload.remote_aoi_version);
                 encoder.option(payload.durable_ack.as_ref());
+                encoder.array(payload.phase_secret_envelopes.len() as u64);
+                for (cid, boxed) in &payload.phase_secret_envelopes {
+                    encoder.array(2);
+                    cid.encode(encoder);
+                    boxed.encode(encoder);
+                }
             }
             Self::FetchChunks { chunks } => {
                 encoder.array(3);
@@ -657,11 +666,11 @@ impl WireValue for PeerLinkResp {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(12)?;
+        let len = decoder.bounded_array_len_max(13)?;
         SchemaVersion::decode(decoder)?;
         let tag = decoder.unsigned()?;
         match (tag, len) {
-            (0, 12) => {
+            (0, 13) => {
                 let nu = decoder.bounded_array_len_max(512)?;
                 let mut user_controls = Vec::new();
                 for _ in 0..nu {
@@ -684,6 +693,17 @@ impl WireValue for PeerLinkResp {
                 let peer_aoi_digest = ContentHash::decode(decoder)?;
                 let remote_aoi_version = decoder.unsigned()?;
                 let durable_ack = decoder.option()?;
+                let ne = decoder.bounded_array_len_max(512)?;
+                let mut phase_secret_envelopes = Vec::new();
+                for _ in 0..ne {
+                    decoder.array(2)?;
+                    let cid = DomainControlId::decode(decoder)?;
+                    let boxed = HpkeBox::decode(decoder)?;
+                    if boxed.ciphertext.len() > 128 {
+                        return Err(DecodeError::LimitExceeded);
+                    }
+                    phase_secret_envelopes.push((cid, boxed));
+                }
                 Ok(Self::Sync(Box::new(SyncResponsePayload {
                     user_controls,
                     domain_controls,
@@ -695,6 +715,7 @@ impl WireValue for PeerLinkResp {
                     peer_aoi_digest,
                     remote_aoi_version,
                     durable_ack,
+                    phase_secret_envelopes,
                 })))
             }
             (1, 3) => {

@@ -4,8 +4,8 @@
 
 use protocol_core::{
     AccessDomainId, DecodeError, Decoder, DeviceId, DeviceRef, Ed25519Signature, Encoder,
-    EndpointId, HpkePublicKey, InvitationId, PairingCeremonyId, PhaseSecret, SchemaVersion,
-    SpaceId, UserId, WireValue, verify_ed25519,
+    EndpointId, HpkeBox, HpkePublicKey, InvitationId, PairingCeremonyId, PhaseSecret,
+    SchemaVersion, SpaceId, UserId, WireValue, domain_separated_hash, hpke_seal, verify_ed25519,
 };
 
 use crate::domain::{DomainControlRecordV1, Role};
@@ -18,6 +18,10 @@ pub const RECOVERY_ALPN: &[u8] = b"noosalt/recovery/1";
 pub const PUBLIC_READ_ALPN: &[u8] = b"noosalt/public-read/1";
 
 const PURPOSE_PAIRING_OFFER: &[u8] = b"noosalt/pairing-offer/v1";
+const PURPOSE_PAIRING_JOIN: &[u8] = b"noosalt/pairing-join/v1";
+const PURPOSE_PAIRING_POLL: &[u8] = b"noosalt/pairing-poll/v1";
+const PURPOSE_PAIRING_BOOTSTRAP_INFO: &[u8] = b"noosalt/pairing-bootstrap-info/v1";
+const PURPOSE_PAIRING_BOOTSTRAP_AAD: &[u8] = b"noosalt/pairing-bootstrap-aad/v1";
 const PURPOSE_DOMAIN_INVITATION: &[u8] = b"noosalt/domain-invitation/v1";
 const PURPOSE_RECOVERY_ASSIST: &[u8] = b"noosalt-recovery-assist-v1";
 const PURPOSE_RECOVERY_CHALLENGE: &[u8] = b"noosalt/recovery-challenge/v1";
@@ -540,12 +544,108 @@ pub enum PairingWireReq {
         candidate_device: DeviceId,
         candidate_hpke: HpkePublicKey,
         candidate_endpoint: EndpointId,
+        candidate_sig: Ed25519Signature,
     },
     Poll {
         ceremony: PairingCeremonyId,
         secret: [u8; 32],
         candidate_device: DeviceId,
+        poll_nonce: [u8; 32],
+        candidate_sig: Ed25519Signature,
     },
+}
+
+impl PairingWireReq {
+    fn join_signable(
+        ceremony: PairingCeremonyId,
+        secret: &[u8; 32],
+        candidate_device: DeviceId,
+        candidate_hpke: HpkePublicKey,
+        candidate_endpoint: EndpointId,
+    ) -> Vec<u8> {
+        let mut enc = Encoder::default();
+        enc.array(6);
+        SchemaVersion.encode(&mut enc);
+        ceremony.encode(&mut enc);
+        enc.bytes(secret);
+        candidate_device.encode(&mut enc);
+        candidate_hpke.encode(&mut enc);
+        candidate_endpoint.encode(&mut enc);
+        enc.into_bytes()
+    }
+
+    pub fn sign_join(
+        candidate: &DeviceIdentity,
+        ceremony: PairingCeremonyId,
+        secret: &[u8; 32],
+        candidate_endpoint: EndpointId,
+    ) -> Ed25519Signature {
+        let msg = Self::join_signable(
+            ceremony,
+            secret,
+            candidate.device_id,
+            candidate.hpke_public_key(),
+            candidate_endpoint,
+        );
+        candidate.signing_key.sign(PURPOSE_PAIRING_JOIN, &msg)
+    }
+
+    pub fn verify_join(
+        ceremony: PairingCeremonyId,
+        secret: &[u8; 32],
+        candidate_device: DeviceId,
+        candidate_hpke: HpkePublicKey,
+        candidate_endpoint: EndpointId,
+        sig: &Ed25519Signature,
+    ) -> Result<(), KernelError> {
+        let msg = Self::join_signable(
+            ceremony,
+            secret,
+            candidate_device,
+            candidate_hpke,
+            candidate_endpoint,
+        );
+        verify_ed25519(candidate_device.as_bytes(), PURPOSE_PAIRING_JOIN, &msg, sig)?;
+        Ok(())
+    }
+
+    fn poll_signable(
+        ceremony: PairingCeremonyId,
+        secret: &[u8; 32],
+        candidate_device: DeviceId,
+        poll_nonce: &[u8; 32],
+    ) -> Vec<u8> {
+        let mut enc = Encoder::default();
+        enc.array(5);
+        SchemaVersion.encode(&mut enc);
+        ceremony.encode(&mut enc);
+        enc.bytes(secret);
+        candidate_device.encode(&mut enc);
+        enc.bytes(poll_nonce);
+        enc.into_bytes()
+    }
+
+    pub fn sign_poll(
+        candidate: &DeviceIdentity,
+        ceremony: PairingCeremonyId,
+        secret: &[u8; 32],
+        poll_nonce: &[u8; 32],
+    ) -> Ed25519Signature {
+        let msg = Self::poll_signable(ceremony, secret, candidate.device_id, poll_nonce);
+        candidate.signing_key.sign(PURPOSE_PAIRING_POLL, &msg)
+    }
+
+    pub fn verify_poll(
+        ceremony: PairingCeremonyId,
+        secret: &[u8; 32],
+        candidate_device: DeviceId,
+        poll_nonce: &[u8; 32],
+        sig: &Ed25519Signature,
+    ) -> Result<(), KernelError> {
+        let msg = Self::poll_signable(ceremony, secret, candidate_device, poll_nonce);
+        verify_ed25519(candidate_device.as_bytes(), PURPOSE_PAIRING_POLL, &msg, sig)?;
+        Ok(())
+    }
 }
 
 impl WireValue for PairingWireReq {
@@ -557,8 +657,9 @@ impl WireValue for PairingWireReq {
                 candidate_device,
                 candidate_hpke,
                 candidate_endpoint,
+                candidate_sig,
             } => {
-                encoder.array(7);
+                encoder.array(8);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 ceremony.encode(encoder);
@@ -566,37 +667,45 @@ impl WireValue for PairingWireReq {
                 candidate_device.encode(encoder);
                 candidate_hpke.encode(encoder);
                 candidate_endpoint.encode(encoder);
+                candidate_sig.encode(encoder);
             }
             Self::Poll {
                 ceremony,
                 secret,
                 candidate_device,
+                poll_nonce,
+                candidate_sig,
             } => {
-                encoder.array(5);
+                encoder.array(7);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(1);
                 ceremony.encode(encoder);
                 encoder.bytes(secret);
                 candidate_device.encode(encoder);
+                encoder.bytes(poll_nonce);
+                candidate_sig.encode(encoder);
             }
         }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(7)?;
+        let len = decoder.bounded_array_len_max(8)?;
         SchemaVersion::decode(decoder)?;
         match (decoder.unsigned()?, len) {
-            (0, 7) => Ok(Self::Join {
+            (0, 8) => Ok(Self::Join {
                 ceremony: PairingCeremonyId::decode(decoder)?,
                 secret: decoder.fixed_bytes()?,
                 candidate_device: DeviceId::decode(decoder)?,
                 candidate_hpke: HpkePublicKey::decode(decoder)?,
                 candidate_endpoint: EndpointId::decode(decoder)?,
+                candidate_sig: Ed25519Signature::decode(decoder)?,
             }),
-            (1, 5) => Ok(Self::Poll {
+            (1, 7) => Ok(Self::Poll {
                 ceremony: PairingCeremonyId::decode(decoder)?,
                 secret: decoder.fixed_bytes()?,
                 candidate_device: DeviceId::decode(decoder)?,
+                poll_nonce: decoder.fixed_bytes()?,
+                candidate_sig: Ed25519Signature::decode(decoder)?,
             }),
             _ => Err(DecodeError::InvalidValue),
         }
@@ -609,16 +718,100 @@ pub type DomainBootstrapBundle = (
     Vec<(crate::DomainControlId, [u8; 32])>,
 );
 
+fn pairing_bootstrap_aad(ceremony: PairingCeremonyId, candidate_device: DeviceId) -> [u8; 32] {
+    domain_separated_hash(
+        PURPOSE_PAIRING_BOOTSTRAP_AAD,
+        &[ceremony.as_bytes(), candidate_device.as_bytes()],
+    )
+}
+
+/// HPKE-seals pairing bootstrap bundles exclusively to the approved candidate device's `HpkePublicKey` (S4).
+pub fn seal_pairing_bootstrap(
+    ceremony: PairingCeremonyId,
+    candidate_device: DeviceId,
+    candidate_hpke: &HpkePublicKey,
+    user_controls: &[UserControlRecordV1],
+    domains: &[DomainBootstrapBundle],
+    ephemeral_seed: [u8; 32],
+) -> Result<HpkeBox, KernelError> {
+    let mut enc = Encoder::default();
+    enc.array(3);
+    SchemaVersion.encode(&mut enc);
+    enc.array(user_controls.len() as u64);
+    for uc in user_controls {
+        uc.encode(&mut enc);
+    }
+    enc.array(domains.len() as u64);
+    for (ctrls, secrets) in domains {
+        enc.array(2);
+        enc.array(ctrls.len() as u64);
+        for dc in ctrls {
+            dc.encode(&mut enc);
+        }
+        enc.array(secrets.len() as u64);
+        for (cid, key) in secrets {
+            enc.array(2);
+            cid.encode(&mut enc);
+            enc.bytes(key);
+        }
+    }
+    let aad = pairing_bootstrap_aad(ceremony, candidate_device);
+    let boxed = hpke_seal(
+        candidate_hpke,
+        PURPOSE_PAIRING_BOOTSTRAP_INFO,
+        &aad,
+        &enc.into_bytes(),
+        ephemeral_seed,
+    )?;
+    Ok(boxed)
+}
+
+/// Opens an HPKE-sealed pairing bootstrap payload on the exact approved candidate device (S4).
+pub fn open_pairing_bootstrap(
+    ceremony: PairingCeremonyId,
+    candidate: &DeviceIdentity,
+    sealed_bootstrap: &HpkeBox,
+) -> Result<(Vec<UserControlRecordV1>, Vec<DomainBootstrapBundle>), KernelError> {
+    let aad = pairing_bootstrap_aad(ceremony, candidate.device_id);
+    let plain = candidate
+        .hpke_key
+        .open(sealed_bootstrap, PURPOSE_PAIRING_BOOTSTRAP_INFO, &aad)?;
+    let mut decoder = Decoder::new(&plain);
+    decoder.array(3)?;
+    SchemaVersion::decode(&mut decoder)?;
+    let ulen = decoder.bounded_array_len_max(512)?;
+    let mut user_controls = Vec::new();
+    for _ in 0..ulen {
+        user_controls.push(UserControlRecordV1::decode(&mut decoder)?);
+    }
+    let dlen = decoder.bounded_array_len_max(512)?;
+    let mut domains = Vec::new();
+    for _ in 0..dlen {
+        decoder.array(2)?;
+        let clen = decoder.bounded_array_len_max(512)?;
+        let mut ctrls = Vec::new();
+        for _ in 0..clen {
+            ctrls.push(DomainControlRecordV1::decode(&mut decoder)?);
+        }
+        let slen = decoder.bounded_array_len_max(512)?;
+        let mut secrets = Vec::new();
+        for _ in 0..slen {
+            decoder.array(2)?;
+            let cid = crate::DomainControlId::decode(&mut decoder)?;
+            let key: [u8; 32] = decoder.fixed_bytes()?;
+            secrets.push((cid, key));
+        }
+        domains.push((ctrls, secrets));
+    }
+    decoder.finish()?;
+    Ok((user_controls, domains))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PairingWireResp {
     Pending,
-    Approved {
-        user_controls: Vec<UserControlRecordV1>,
-        domains: Vec<DomainBootstrapBundle>,
-    },
-    Rejected {
-        reason: String,
-    },
+    Approved { sealed_bootstrap: HpkeBox },
+    Rejected { reason: String },
 }
 
 impl WireValue for PairingWireResp {
@@ -629,31 +822,11 @@ impl WireValue for PairingWireResp {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
             }
-            Self::Approved {
-                user_controls,
-                domains,
-            } => {
-                encoder.array(4);
+            Self::Approved { sealed_bootstrap } => {
+                encoder.array(3);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(1);
-                encoder.array(user_controls.len() as u64);
-                for uc in user_controls {
-                    uc.encode(encoder);
-                }
-                encoder.array(domains.len() as u64);
-                for (ctrls, secrets) in domains {
-                    encoder.array(2);
-                    encoder.array(ctrls.len() as u64);
-                    for dc in ctrls {
-                        dc.encode(encoder);
-                    }
-                    encoder.array(secrets.len() as u64);
-                    for (cid, key) in secrets {
-                        encoder.array(2);
-                        cid.encode(encoder);
-                        encoder.bytes(key);
-                    }
-                }
+                sealed_bootstrap.encode(encoder);
             }
             Self::Rejected { reason } => {
                 encoder.array(3);
@@ -665,40 +838,13 @@ impl WireValue for PairingWireResp {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(4)?;
+        let len = decoder.bounded_array_len_max(3)?;
         SchemaVersion::decode(decoder)?;
         match (decoder.unsigned()?, len) {
             (0, 2) => Ok(Self::Pending),
-            (1, 4) => {
-                let ulen = decoder.bounded_array_len_max(512)?;
-                let mut user_controls = Vec::new();
-                for _ in 0..ulen {
-                    user_controls.push(UserControlRecordV1::decode(decoder)?);
-                }
-                let dlen = decoder.bounded_array_len_max(512)?;
-                let mut domains = Vec::new();
-                for _ in 0..dlen {
-                    decoder.array(2)?;
-                    let clen = decoder.bounded_array_len_max(512)?;
-                    let mut ctrls = Vec::new();
-                    for _ in 0..clen {
-                        ctrls.push(DomainControlRecordV1::decode(decoder)?);
-                    }
-                    let slen = decoder.bounded_array_len_max(512)?;
-                    let mut secrets = Vec::new();
-                    for _ in 0..slen {
-                        decoder.array(2)?;
-                        let cid = crate::DomainControlId::decode(decoder)?;
-                        let key: [u8; 32] = decoder.fixed_bytes()?;
-                        secrets.push((cid, key));
-                    }
-                    domains.push((ctrls, secrets));
-                }
-                Ok(Self::Approved {
-                    user_controls,
-                    domains,
-                })
-            }
+            (1, 3) => Ok(Self::Approved {
+                sealed_bootstrap: HpkeBox::decode(decoder)?,
+            }),
             (2, 3) => Ok(Self::Rejected {
                 reason: decoder.text(512)?,
             }),
