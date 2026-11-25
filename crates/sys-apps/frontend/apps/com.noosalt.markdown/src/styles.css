@@ -293,3 +293,30 @@
 .cm-md-table tbody tr:hover td {
   background: color-mix(in srgb, var(--ns-primary) 4%, transparent);
 }
+
+@media (max-width: 560px) {
+  #editor .cm-foldGutter {
+    display: none !important;
+  }
+  #editor .cm-gutters {
+    padding-left: 0 !important;
+    background-color: transparent !important;
+    border-right-color: color-mix(in srgb, var(--ns-border) 55%, transparent) !important;
+  }
+  #editor .cm-lineNumbers .cm-gutterElement {
+    min-width: 2.1em !important;
+    padding: 0 5px 0 4px !important;
+    font-size: 0.78em !important;
+    opacity: 0.55 !important;
+  }
+  #editor.mode-live .cm-content,
+  #editor.mode-reading .cm-content {
+    padding: 14px 14px 48px 14px !important;
+  }
+  #editor.mode-source .cm-content {
+    padding: 8px 0 28px 0 !important;
+  }
+  #editor.mode-source .cm-line {
+    padding: 0 10px 0 8px !important;
+  }
+}

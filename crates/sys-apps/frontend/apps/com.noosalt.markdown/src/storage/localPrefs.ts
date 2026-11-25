@@ -14,8 +14,8 @@ export interface MarkdownPrefs {
   showSourceLineNumbers: boolean;
 }
 
-export const MIN_MD_FONT_SIZE = 13;
-export const MAX_MD_FONT_SIZE = 22;
+export const MIN_MD_FONT_SIZE = 11;
+export const MAX_MD_FONT_SIZE = 32;
 
 export function defaultMarkdownPrefs(): MarkdownPrefs {
   return {

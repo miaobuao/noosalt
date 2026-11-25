@@ -1085,9 +1085,9 @@ class SpaceAvatar extends StatelessWidget {
           borderRadius: BorderRadius.circular(effectiveRadius),
           boxShadow: [
             BoxShadow(
-              color: palette[1].withValues(alpha: 0.28),
-              blurRadius: 8,
-              offset: const Offset(0, 3),
+              color: Colors.black.withValues(alpha: isDark ? 0.22 : 0.07),
+              blurRadius: 2.5,
+              offset: const Offset(0, 1),
             ),
           ],
         ),

@@ -153,7 +153,6 @@ export function AppIcon(props: AppIconProps) {
         "border-radius": `${radius()}px`,
         background: safeSrc() ? "transparent" : fallbackGradient(props.appId, props.accent),
         "box-shadow": safeSrc() ? "none" : undefined,
-        filter: safeSrc() ? "drop-shadow(0 2px 5px rgba(15, 23, 42, 0.14))" : undefined,
       }}
     >
       <Show

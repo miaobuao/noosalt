@@ -49,6 +49,7 @@ import {
   placeholder,
 } from "@codemirror/view";
 import {
+  attachPinchFontZoom,
   buildSearchQuery,
   computeSearchStats,
   createSyntaxHighlightExtension,
@@ -56,13 +57,17 @@ import {
   type FindQueryState,
   type SearchStats,
 } from "@noosalt/editor-core";
-import { createEffect, onCleanup, onMount } from "solid-js";
+import { Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
 import {
   applyMarkdownFormat,
   type MarkdownFormatAction,
 } from "../editor/formatting";
 import { createLivePreviewExtension } from "../editor/livePreview";
-import type { MarkdownViewMode } from "../storage/localPrefs";
+import {
+  MAX_MD_FONT_SIZE,
+  MIN_MD_FONT_SIZE,
+  type MarkdownViewMode,
+} from "../storage/localPrefs";
 
 export interface MarkdownMetricsSnapshot {
   line: number;
@@ -113,6 +118,7 @@ export interface MarkdownEditorProps {
   onRequestGoto: () => void;
   onRequestToggleMode: () => void;
   onRequestToggleOutline: () => void;
+  onFontSizeChange?: (nextSize: number) => void;
 }
 
 function createMarkdownSurfaceTheme(
@@ -220,6 +226,8 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
   let hostEl: HTMLDivElement | undefined;
   let view: EditorView | null = null;
   let suppressChangeEvent = false;
+  let zoomHudTimer: ReturnType<typeof setTimeout> | null = null;
+  const [zoomHudSize, setZoomHudSize] = createSignal<number | null>(null);
 
   const surfaceThemeComp = new Compartment();
   const syntaxThemeComp = new Compartment();
@@ -556,7 +564,29 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
 
     props.onControllerReady(controller);
 
+    const detachPinch = attachPinchFontZoom(hostEl, {
+      getFontSize: () => props.fontSize,
+      min: MIN_MD_FONT_SIZE,
+      max: MAX_MD_FONT_SIZE,
+      onChange: (nextSize) => {
+        props.onFontSizeChange?.(nextSize);
+      },
+      onZoomActivity: (size) => {
+        setZoomHudSize(size);
+        if (zoomHudTimer !== null) clearTimeout(zoomHudTimer);
+        zoomHudTimer = setTimeout(() => {
+          zoomHudTimer = null;
+          setZoomHudSize(null);
+        }, 900);
+      },
+    });
+
     onCleanup(() => {
+      detachPinch();
+      if (zoomHudTimer !== null) {
+        clearTimeout(zoomHudTimer);
+        zoomHudTimer = null;
+      }
       editorView.destroy();
       view = null;
     });
@@ -608,11 +638,21 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
       id="editor"
       class={
         props.visible
-          ? `mode-${props.mode} flex min-h-0 flex-1 flex-col overflow-hidden bg-ns-surface`
+          ? `mode-${props.mode} relative flex min-h-0 flex-1 flex-col overflow-hidden bg-ns-surface`
           : "hidden"
       }
     >
       <div ref={hostEl} class="min-h-0 h-full w-full flex-1 overflow-hidden" />
+      <Show when={zoomHudSize() !== null}>
+        <div
+          id="editorZoomHud"
+          role="status"
+          aria-live="polite"
+          class="pointer-events-none absolute top-2.5 left-1/2 z-20 -translate-x-1/2 rounded-full border border-ns-border bg-ns-surface/94 px-2.5 py-0.5 font-mono text-[12px] font-semibold text-ns-ink shadow-[0_4px_14px_rgba(15,23,42,0.12)] backdrop-blur-md tabular-nums"
+        >
+          {zoomHudSize()}px
+        </div>
+      </Show>
     </div>
   );
 }

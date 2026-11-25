@@ -1248,23 +1248,26 @@ export function App() {
               <div class="ns-bar">
                 <button
                   type="button"
-                  class="ns-btn ns-btn-text mobile-back-btn"
+                  class="mobile-back-btn"
+                  aria-label={dict().back}
+                  title={dict().back}
                   onClick={() => setMobilePane("list")}
                 >
                   <svg
-                    width="15"
-                    height="15"
+                    width="16"
+                    height="16"
                     viewBox="0 0 24 24"
                     fill="none"
                     stroke="currentColor"
-                    stroke-width="2.2"
+                    stroke-width="2"
                     stroke-linecap="round"
                     stroke-linejoin="round"
                     aria-hidden="true"
                   >
-                    <path d="m15 18-6-6 6-6" />
+                    <line x1="4" y1="7" x2="20" y2="7" />
+                    <line x1="4" y1="12" x2="20" y2="12" />
+                    <line x1="4" y1="17" x2="14" y2="17" />
                   </svg>
-                  <span>{dict().back}</span>
                 </button>
                 <div class="thread-header-meta">
                   <span class="bar-title ns-truncate" id="activeConvTitle">
@@ -1355,23 +1358,43 @@ export function App() {
                     </div>
                   </Show>
                   <For each={activeMessages()}>
-                    {(msg) => {
+                    {(msg, idx) => {
                       const isOwn = () =>
                         Boolean(selfHex()) &&
                         msg.authorUserHex.trim().toLowerCase() === selfHex();
+                      const isGrouped = () => {
+                        const prev = activeMessages()[idx() - 1];
+                        if (!prev) return false;
+                        return (
+                          prev.authorUserHex.trim().toLowerCase() ===
+                            msg.authorUserHex.trim().toLowerCase() &&
+                          Math.abs(msg.sentAtMs - prev.sentAtMs) < 120_000
+                        );
+                      };
+                      const isLastInGroup = () => {
+                        const next = activeMessages()[idx() + 1];
+                        if (!next) return true;
+                        return (
+                          next.authorUserHex.trim().toLowerCase() !==
+                            msg.authorUserHex.trim().toLowerCase() ||
+                          Math.abs(next.sentAtMs - msg.sentAtMs) >= 120_000
+                        );
+                      };
                       return (
                         <div
-                          class={`msg-row${isOwn() ? " own" : ""}`}
+                          class={`msg-row${isOwn() ? " own" : ""}${isGrouped() ? " grouped" : ""}`}
                           data-message-id={msg.messageId}
                         >
-                          <div class="msg-meta">
-                            <span class="msg-author">
-                              {isOwn()
-                                ? dict().you
-                                : shortHex(msg.authorUserHex)}
-                            </span>
-                            <span>{formatMessageTime(msg.sentAtMs)}</span>
-                          </div>
+                          <Show when={!isGrouped()}>
+                            <div class="msg-meta">
+                              <Show when={!isOwn()}>
+                                <span class="msg-author">
+                                  {shortHex(msg.authorUserHex)}
+                                </span>
+                              </Show>
+                              <span>{formatMessageTime(msg.sentAtMs)}</span>
+                            </div>
+                          </Show>
                           <div class="msg-bubble">
                             <Show when={msg.body.length > 0}>
                               <div>{msg.body}</div>
@@ -1403,7 +1426,7 @@ export function App() {
                               </div>
                             </Show>
                           </div>
-                          <Show when={isOwn()}>
+                          <Show when={isOwn() && isLastInGroup()}>
                             {(() => {
                               const status = () =>
                                 resolveEffectiveDeliveryStatus(
@@ -1566,8 +1589,10 @@ export function App() {
                   />
                   <button
                     type="button"
-                    class="ns-btn ns-btn-primary"
+                    class="composer-send-btn"
                     id="sendBtn"
+                    title={sending() ? dict().sending : dict().send}
+                    aria-label={sending() ? dict().sending : dict().send}
                     disabled={
                       !canSendInActive() ||
                       sending() ||
@@ -1577,7 +1602,20 @@ export function App() {
                       submitComposer().catch(() => {});
                     }}
                   >
-                    {sending() ? dict().sending : dict().send}
+                    <svg
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2.3"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M12 19V5" />
+                      <path d="m5 12 7-7 7 7" />
+                    </svg>
                   </button>
                 </div>
               </div>

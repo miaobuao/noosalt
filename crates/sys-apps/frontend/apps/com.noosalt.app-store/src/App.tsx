@@ -373,8 +373,8 @@ export function App() {
       }}
     >
       {/* Sticky Apple App Store / Google Play Header */}
-      <div class="ns-bar h-[56px] min-h-[56px] gap-3 bg-ns-surface/92 px-4 backdrop-blur-md sm:px-5">
-        <div class="flex shrink-0 items-center gap-2.5">
+      <div class="ns-bar h-[56px] min-h-[56px] gap-3 bg-ns-surface/92 px-4 backdrop-blur-md sm:px-5 max-[560px]:h-[46px] max-[560px]:min-h-[46px] max-[560px]:gap-2 max-[560px]:px-3">
+        <div class="flex shrink-0 items-center gap-2.5 max-[560px]:hidden">
           <AppIcon
             appId={PKG_APP_STORE}
             iconDataUrl={storePkg()?.iconDataUrl}

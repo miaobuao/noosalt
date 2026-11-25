@@ -52,6 +52,7 @@ import {
   rectangularSelection,
 } from "@codemirror/view";
 import {
+  attachPinchFontZoom,
   buildSearchQuery,
   computeSearchStats,
   createEditorBaseTheme,
@@ -61,7 +62,8 @@ import {
   type LanguageId,
   type SearchStats,
 } from "@noosalt/editor-core";
-import { createEffect, onCleanup, onMount } from "solid-js";
+import { Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
+import { MAX_FONT_SIZE, MIN_FONT_SIZE } from "../storage/localPrefs";
 import type { CursorSnapshot } from "./StatusBar";
 
 export interface EditorMetricsSnapshot {
@@ -113,6 +115,7 @@ export interface CodeEditorProps {
   onRequestFind: (withReplace: boolean) => void;
   onRequestGoto: () => void;
   onRequestToggleWrap: () => void;
+  onFontSizeChange?: (nextSize: number) => void;
 }
 
 function extractMetrics(state: EditorState): EditorMetricsSnapshot {
@@ -141,6 +144,8 @@ export function CodeEditor(props: CodeEditorProps) {
   let view: EditorView | null = null;
   let suppressChangeEvent = false;
   let langLoadSeq = 0;
+  let zoomHudTimer: ReturnType<typeof setTimeout> | null = null;
+  const [zoomHudSize, setZoomHudSize] = createSignal<number | null>(null);
 
   const baseThemeComp = new Compartment();
   const syntaxThemeComp = new Compartment();
@@ -470,7 +475,29 @@ export function CodeEditor(props: CodeEditorProps) {
 
     props.onControllerReady(controller);
 
+    const detachPinch = attachPinchFontZoom(hostEl, {
+      getFontSize: () => props.fontSize,
+      min: MIN_FONT_SIZE,
+      max: MAX_FONT_SIZE,
+      onChange: (nextSize) => {
+        props.onFontSizeChange?.(nextSize);
+      },
+      onZoomActivity: (size) => {
+        setZoomHudSize(size);
+        if (zoomHudTimer !== null) clearTimeout(zoomHudTimer);
+        zoomHudTimer = setTimeout(() => {
+          zoomHudTimer = null;
+          setZoomHudSize(null);
+        }, 900);
+      },
+    });
+
     onCleanup(() => {
+      detachPinch();
+      if (zoomHudTimer !== null) {
+        clearTimeout(zoomHudTimer);
+        zoomHudTimer = null;
+      }
       langLoadSeq++;
       editorView.destroy();
       view = null;
@@ -578,6 +605,16 @@ export function CodeEditor(props: CodeEditorProps) {
       }
     >
       <div ref={hostEl} class="min-h-0 h-full w-full flex-1 overflow-hidden" />
+      <Show when={zoomHudSize() !== null}>
+        <div
+          id="editorZoomHud"
+          role="status"
+          aria-live="polite"
+          class="pointer-events-none absolute top-2.5 left-1/2 z-20 -translate-x-1/2 rounded-full border border-ns-border bg-ns-surface/94 px-2.5 py-0.5 font-mono text-[12px] font-semibold text-ns-ink shadow-[0_4px_14px_rgba(15,23,42,0.12)] backdrop-blur-md tabular-nums"
+        >
+          {zoomHudSize()}px
+        </div>
+      </Show>
     </div>
   );
 }

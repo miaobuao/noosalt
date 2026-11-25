@@ -2,8 +2,8 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
-const double kPaneHeaderHeight = 56.0;
-const Color kSeedColor = Color(0xFF3145D2);
+const double kPaneHeaderHeight = 52.0;
+const Color kSeedColor = Color(0xFF2563EB);
 
 const List<String> kMonoFontFallback = [
   'JetBrains Mono',
@@ -14,10 +14,50 @@ const List<String> kMonoFontFallback = [
 ];
 
 ThemeData buildExpressiveTheme(Brightness brightness) {
-  final cs = ColorScheme.fromSeed(
+  final isDark = brightness == Brightness.dark;
+  final base = ColorScheme.fromSeed(
     seedColor: kSeedColor,
     brightness: brightness,
   );
+  // Calibrate neutral surfaces to crisp, un-tinted slate so cards, sheets, and
+  // webviews share the clean neutral craft of the Agent workspace.
+  final cs = isDark
+      ? base.copyWith(
+          primary: const Color(0xFF6C8CFF),
+          onPrimary: const Color(0xFF0B193D),
+          primaryContainer: const Color(0xFF1C294A),
+          onPrimaryContainer: const Color(0xFFDCE6FF),
+          secondaryContainer: const Color(0xFF222633),
+          onSecondaryContainer: const Color(0xFFE6E9F2),
+          surface: const Color(0xFF14161D),
+          surfaceContainerLowest: const Color(0xFF0F1117),
+          surfaceContainerLow: const Color(0xFF191C25),
+          surfaceContainer: const Color(0xFF101218),
+          surfaceContainerHigh: const Color(0xFF212532),
+          surfaceContainerHighest: const Color(0xFF2A2F3E),
+          onSurface: const Color(0xFFECEEF4),
+          onSurfaceVariant: const Color(0xFF959CB0),
+          outline: const Color(0xFF6E768A),
+          outlineVariant: const Color(0xFF2A2F3D),
+        )
+      : base.copyWith(
+          primary: const Color(0xFF2563EB),
+          onPrimary: const Color(0xFFFFFFFF),
+          primaryContainer: const Color(0xFFEFF4FF),
+          onPrimaryContainer: const Color(0xFF1D4ED8),
+          secondaryContainer: const Color(0xFFEEF1F6),
+          onSecondaryContainer: const Color(0xFF181C26),
+          surface: const Color(0xFFFFFFFF),
+          surfaceContainerLowest: const Color(0xFFFFFFFF),
+          surfaceContainerLow: const Color(0xFFF7F8FA),
+          surfaceContainer: const Color(0xFFF2F4F7),
+          surfaceContainerHigh: const Color(0xFFEAEDF2),
+          surfaceContainerHighest: const Color(0xFFE2E5EC),
+          onSurface: const Color(0xFF111318),
+          onSurfaceVariant: const Color(0xFF606775),
+          outline: const Color(0xFF8A91A0),
+          outlineVariant: const Color(0xFFE4E7EE),
+        );
   const shapePill = StadiumBorder();
 
   return ThemeData(
