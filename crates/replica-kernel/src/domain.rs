@@ -5,6 +5,7 @@
 //! and fail-closed pre-rotation barrier.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use protocol_core::{
     AccessDomainId, CanonicalSet, ContentHash, DecodeError, Decoder, DeviceRef, DomainControlId,
@@ -598,6 +599,7 @@ pub struct DomainControlRecordV1 {
     pub parent_control_anchor: Option<DomainControlId>,
     pub op: DomainControlOp,
     pub history_seal: Option<HistorySealV1>,
+    pub phase_secret_commit: Option<ContentHash>,
     pub author: DeviceRef,
     pub signature: Ed25519Signature,
 }
@@ -615,10 +617,11 @@ impl DomainControlRecordV1 {
         parent_control_anchor: Option<DomainControlId>,
         op: &DomainControlOp,
         history_seal: Option<&HistorySealV1>,
+        phase_secret_commit: Option<&ContentHash>,
         author: DeviceRef,
     ) -> Vec<u8> {
         let mut enc = Encoder::default();
-        enc.array(9);
+        enc.array(10);
         SchemaVersion.encode(&mut enc);
         domain.encode(&mut enc);
         enc.option(prev.as_ref());
@@ -627,6 +630,7 @@ impl DomainControlRecordV1 {
         enc.option(parent_control_anchor.as_ref());
         op.encode(&mut enc);
         enc.option(history_seal);
+        enc.option(phase_secret_commit);
         author.encode(&mut enc);
         enc.into_bytes()
     }
@@ -644,13 +648,14 @@ impl DomainControlRecordV1 {
         op: DomainControlOp,
         signer: &DeviceIdentity,
     ) -> Self {
-        Self::sign_with_seal(
+        Self::sign_with_seal_and_commit(
             domain,
             prev,
             seq,
             owner_epoch,
             parent_control_anchor,
             op,
+            None,
             None,
             signer,
         )
@@ -670,6 +675,34 @@ impl DomainControlRecordV1 {
         history_seal: Option<HistorySealV1>,
         signer: &DeviceIdentity,
     ) -> Self {
+        Self::sign_with_seal_and_commit(
+            domain,
+            prev,
+            seq,
+            owner_epoch,
+            parent_control_anchor,
+            op,
+            history_seal,
+            None,
+            signer,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "domain control record signing takes full canonical header plus optional HistorySealV1 and phase secret commit"
+    )]
+    pub fn sign_with_seal_and_commit(
+        domain: AccessDomainId,
+        prev: Option<DomainControlId>,
+        seq: u64,
+        owner_epoch: u64,
+        parent_control_anchor: Option<DomainControlId>,
+        op: DomainControlOp,
+        history_seal: Option<HistorySealV1>,
+        phase_secret_commit: Option<ContentHash>,
+        signer: &DeviceIdentity,
+    ) -> Self {
         let author = signer.device_ref();
         let bytes = Self::signable_bytes(
             domain,
@@ -679,6 +712,7 @@ impl DomainControlRecordV1 {
             parent_control_anchor,
             &op,
             history_seal.as_ref(),
+            phase_secret_commit.as_ref(),
             author,
         );
         let signature = signer.signing_key.sign(PURPOSE_DOMAIN_CONTROL, &bytes);
@@ -690,6 +724,7 @@ impl DomainControlRecordV1 {
             parent_control_anchor,
             op,
             history_seal,
+            phase_secret_commit,
             author,
             signature,
         }
@@ -710,6 +745,7 @@ impl DomainControlRecordV1 {
             self.parent_control_anchor,
             &self.op,
             self.history_seal.as_ref(),
+            self.phase_secret_commit.as_ref(),
             self.author,
         );
         verify_ed25519(
@@ -724,7 +760,7 @@ impl DomainControlRecordV1 {
 
 impl WireValue for DomainControlRecordV1 {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(10);
+        encoder.array(11);
         SchemaVersion.encode(encoder);
         self.domain.encode(encoder);
         encoder.option(self.prev.as_ref());
@@ -733,12 +769,13 @@ impl WireValue for DomainControlRecordV1 {
         encoder.option(self.parent_control_anchor.as_ref());
         self.op.encode(encoder);
         encoder.option(self.history_seal.as_ref());
+        encoder.option(self.phase_secret_commit.as_ref());
         self.author.encode(encoder);
         self.signature.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(10)?;
+        decoder.array(11)?;
         SchemaVersion::decode(decoder)?;
         Ok(Self {
             domain: AccessDomainId::decode(decoder)?,
@@ -748,6 +785,7 @@ impl WireValue for DomainControlRecordV1 {
             parent_control_anchor: decoder.option()?,
             op: DomainControlOp::decode(decoder)?,
             history_seal: decoder.option()?,
+            phase_secret_commit: decoder.option()?,
             author: DeviceRef::decode(decoder)?,
             signature: Ed25519Signature::decode(decoder)?,
         })
@@ -773,8 +811,8 @@ pub struct DomainState {
     pub join_grants: BTreeMap<InvitationId, JoinGrantState>,
     pub label: Option<String>,
     pub app_tag: Option<String>,
-    /// Explicit `HistorySeal` record sets: `sealed_phase -> allowed historical RecordIds`.
-    pub sealed_phases: BTreeMap<DomainControlId, BTreeSet<RecordId>>,
+    /// Explicit `HistorySeal` record sets: `sealed_phase -> allowed historical RecordIds` (Arc-shared to avoid O(K*N) cloning).
+    pub sealed_phases: BTreeMap<DomainControlId, Arc<BTreeSet<RecordId>>>,
     /// Staged verifiable `SealHistoryChunk` shards keyed by `seal_root` until consumed by a seal (D3).
     pub pending_seal_chunks: BTreeMap<ContentHash, BTreeMap<u32, Vec<RecordId>>>,
     /// Proof type of the takeover that established `owner_epoch` (for deterministic Path B > Path A precedence, D6).
@@ -782,6 +820,10 @@ pub struct DomainState {
     pub control_records: Vec<DomainControlRecordV1>,
     /// Historical member snapshot after each control_id, enabling exact interval checks `(P_old, P_new]`.
     pub members_by_control: BTreeMap<DomainControlId, BTreeMap<UserId, Role>>,
+    /// Per-phase write_grants snapshot for order-independent sealed history replay (P1-3).
+    pub write_grants_by_control: BTreeMap<DomainControlId, BTreeMap<WriteGrantId, WriteGrantSpec>>,
+    /// Per-phase groups snapshot for order-independent sealed history replay (P1-3).
+    pub groups_by_control: BTreeMap<DomainControlId, BTreeMap<GroupId, BTreeSet<UserId>>>,
     pub parent_anchor_by_control: BTreeMap<DomainControlId, Option<DomainControlId>>,
     pub epoch_by_control: BTreeMap<DomainControlId, u64>,
     pub designated_successor_by_control: BTreeMap<DomainControlId, Option<DeviceRef>>,
@@ -801,7 +843,8 @@ impl DomainState {
         let user_state = users
             .get(&record.author.user)
             .ok_or(KernelError::UnknownUser)?;
-        if !user_state.is_device_active(record.author.device) {
+        // P0-2: Historical Genesis signed by a founder's subsequently retired device MUST remain replayable!
+        if !user_state.was_device_ever_authorized(record.author.device) {
             return Err(KernelError::DeviceRetired);
         }
         let DomainControlOp::Genesis {
@@ -861,6 +904,10 @@ impl DomainState {
         let cid = record.control_id();
         let mut members_by_control = BTreeMap::new();
         members_by_control.insert(cid, members.clone());
+        let mut write_grants_by_control = BTreeMap::new();
+        write_grants_by_control.insert(cid, BTreeMap::new());
+        let mut groups_by_control = BTreeMap::new();
+        groups_by_control.insert(cid, BTreeMap::new());
         let mut parent_anchor_by_control = BTreeMap::new();
         parent_anchor_by_control.insert(cid, spec.parent_control_anchor);
         let mut epoch_by_control = BTreeMap::new();
@@ -891,6 +938,8 @@ impl DomainState {
             last_takeover_proof: None,
             control_records: vec![record],
             members_by_control,
+            write_grants_by_control,
+            groups_by_control,
             parent_anchor_by_control,
             epoch_by_control,
             designated_successor_by_control,
@@ -1037,12 +1086,12 @@ impl DomainState {
         Ok(BTreeSet::new())
     }
 
-    fn seal_all_prior_unsealed_phases(&mut self, seal_set: &BTreeSet<RecordId>) {
+    fn seal_all_prior_unsealed_phases(&mut self, seal_set: Arc<BTreeSet<RecordId>>) {
         for ctrl in &self.control_records {
             let old_cid = ctrl.control_id();
             self.sealed_phases
                 .entry(old_cid)
-                .or_insert_with(|| seal_set.clone());
+                .or_insert_with(|| Arc::clone(&seal_set));
         }
     }
 
@@ -1051,6 +1100,16 @@ impl DomainState {
         record: DomainControlRecordV1,
         users: &BTreeMap<UserId, UserControlState>,
         parent: Option<&DomainState>,
+    ) -> Result<DomainControlId, KernelError> {
+        self.apply_control_inner(record, users, parent, false)
+    }
+
+    fn apply_control_inner(
+        &mut self,
+        record: DomainControlRecordV1,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+        replay_prefix: bool,
     ) -> Result<DomainControlId, KernelError> {
         record.verify_signature()?;
         let cid = record.control_id();
@@ -1061,11 +1120,13 @@ impl DomainState {
             return Err(KernelError::InvalidControlChain);
         }
 
-        // Check signer device is active in UserControl.
+        // P0-2: Check signer device was legitimately authorized in UserControl (preserving
+        // replayability of historical control chains after a founder retires an old device;
+        // ClaimTakeover strictly requires a currently active device below).
         let user_state = users
             .get(&record.author.user)
             .ok_or(KernelError::UnknownUser)?;
-        if !user_state.is_device_active(record.author.device) {
+        if !user_state.was_device_ever_authorized(record.author.device) {
             return Err(KernelError::DeviceRetired);
         }
 
@@ -1075,7 +1136,17 @@ impl DomainState {
             ref sealed_records,
         } = record.op
         {
-            return self.apply_claim_takeover(record.clone(), cid, proof, sealed_records, parent);
+            if !replay_prefix && !user_state.is_device_active(record.author.device) {
+                return Err(KernelError::DeviceRetired);
+            }
+            return self.apply_claim_takeover(
+                record.clone(),
+                cid,
+                proof,
+                sealed_records,
+                users,
+                parent,
+            );
         }
 
         if record.prev != Some(self.head)
@@ -1085,12 +1156,28 @@ impl DomainState {
             return Err(KernelError::InvalidControlChain);
         }
 
+        // P1-6: Allow an authorized takeover successor to stage `SealHistoryChunk` records even
+        // when a managed child domain is frozen (so frozen child domains with > 4096 unsealed
+        // records can preserve full history across `ClaimTakeover`).
+        let is_frozen_takeover_seal_chunk =
+            matches!(record.op, DomainControlOp::SealHistoryChunk { .. })
+                && self.genesis.parent_domain.is_some()
+                && self.evaluate_parent_freeze(parent)
+                && (self.designated_successor == Some(record.author)
+                    || parent.is_some_and(|p| {
+                        p.child_takeover_grants
+                            .get(&(self.genesis.domain, self.owner_epoch.saturating_add(1)))
+                            .is_some_and(|g| g.successor == record.author)
+                    }));
+
         // Evaluate deterministic Frozen if sole child Owner was revoked in parent.
-        if self.evaluate_parent_freeze(parent) {
+        // Skipped only during internal deterministic prefix rebuild of already-accepted records.
+        if !replay_prefix && !is_frozen_takeover_seal_chunk && self.evaluate_parent_freeze(parent) {
             return Err(KernelError::DomainFrozen);
         }
 
-        // Single-writer control check: managed child domains strictly require `current_owner`;
+        // Single-writer control check: managed child domains strictly require `current_owner`
+        // (or an authorized takeover successor staging `SealHistoryChunk` while frozen);
         // on root domains, `Owner` may apply any control op, and `Manager` may manage join grants.
         let is_owner = record.author.user == self.current_owner;
         let is_root_manager_grant_op = self.genesis.parent_domain.is_none()
@@ -1104,7 +1191,7 @@ impl DomainState {
                     | DomainControlOp::RevokeJoinGrant { .. }
                     | DomainControlOp::AdmitByGrant { .. }
             );
-        if !is_owner && !is_root_manager_grant_op {
+        if !is_owner && !is_root_manager_grant_op && !is_frozen_takeover_seal_chunk {
             return Err(KernelError::Unauthorized);
         }
 
@@ -1114,7 +1201,7 @@ impl DomainState {
         let mut seal_old = false;
         let mut removed_users: BTreeSet<UserId> = BTreeSet::new();
 
-        if self.genesis.parent_domain.is_some() {
+        if self.genesis.parent_domain.is_some() && !is_frozen_takeover_seal_chunk {
             let Some(new_anchor) = record.parent_control_anchor else {
                 return Err(KernelError::ParentDomainInvalid);
             };
@@ -1150,7 +1237,7 @@ impl DomainState {
                 }
                 next_anchor = Some(new_anchor);
             }
-        } else if record.parent_control_anchor.is_some() {
+        } else if self.genesis.parent_domain.is_none() && record.parent_control_anchor.is_some() {
             return Err(KernelError::ParentDomainInvalid);
         }
 
@@ -1161,7 +1248,11 @@ impl DomainState {
                 return Err(KernelError::InvalidControlChain);
             }
             DomainControlOp::SetMemberRole { user, role } => {
-                if *role == Role::Owner && *user != self.current_owner {
+                // P1-5: Owner cannot transfer ownership via SetMemberRole AND cannot self-downgrade
+                // (leaving the domain without an Owner would brick ClaimTakeover).
+                if (*role == Role::Owner && *user != self.current_owner)
+                    || (*user == self.current_owner && *role != Role::Owner)
+                {
                     return Err(KernelError::Unauthorized);
                 }
                 if let (Some(parent_state), Some(anchor)) = (parent, next_anchor) {
@@ -1267,7 +1358,7 @@ impl DomainState {
                     return Err(KernelError::TakeoverUnauthorized);
                 }
                 let succ_user = users.get(&successor.user).ok_or(KernelError::UnknownUser)?;
-                if !succ_user.is_device_active(successor.device) {
+                if !succ_user.was_device_ever_authorized(successor.device) {
                     return Err(KernelError::DeviceRetired);
                 }
                 self.child_takeover_grants.insert(
@@ -1283,7 +1374,11 @@ impl DomainState {
                 self.domain_roots.insert(*root_object);
             }
             DomainControlOp::IssueJoinGrant { grant } => {
-                if grant.role == Role::Owner {
+                // P1-4: Verify issuer binding; forbid Owner grants; restrict Manager grants to Owner.
+                if grant.issuer != record.author
+                    || grant.role == Role::Owner
+                    || (!is_owner && grant.role == Role::Manager)
+                {
                     return Err(KernelError::Unauthorized);
                 }
                 self.join_grants.insert(
@@ -1324,6 +1419,22 @@ impl DomainState {
                 if *user == self.current_owner {
                     return Err(KernelError::Unauthorized);
                 }
+                // P1-4: Never allow AdmitByGrant to demote an existing higher-privileged member!
+                if next_members
+                    .get(user)
+                    .is_some_and(|cur| *cur > state.spec.role)
+                {
+                    return Err(KernelError::Unauthorized);
+                }
+                // P1-4: Managed child domains require invitee to be a member of parent at `next_anchor`.
+                if let (Some(parent_state), Some(anchor)) = (parent, next_anchor) {
+                    let Some(pm) = parent_state.members_by_control.get(&anchor) else {
+                        return Err(KernelError::MissingParentControlAnchor);
+                    };
+                    if !pm.contains_key(user) {
+                        return Err(KernelError::Unauthorized);
+                    }
+                }
                 if !state.spec.include_history {
                     seal_old = true;
                 }
@@ -1360,6 +1471,9 @@ impl DomainState {
         if !removed_users.is_empty() {
             self.write_grants
                 .retain(|_, g| !removed_users.contains(&g.grantee));
+            for members in self.groups.values_mut() {
+                members.retain(|u| !removed_users.contains(u));
+            }
         }
         if let Some(dev) = next_designated
             && !next_members.contains_key(&dev.user)
@@ -1368,9 +1482,10 @@ impl DomainState {
         }
 
         if seal_old || record.history_seal.is_some() {
-            let resolved =
-                self.resolve_history_seal(record.history_seal.as_ref(), op_sealed_ref.as_ref())?;
-            self.seal_all_prior_unsealed_phases(&resolved);
+            let resolved = Arc::new(
+                self.resolve_history_seal(record.history_seal.as_ref(), op_sealed_ref.as_ref())?,
+            );
+            self.seal_all_prior_unsealed_phases(resolved);
         }
         let next_idx = self.control_records.len();
         self.members = next_members;
@@ -1378,6 +1493,9 @@ impl DomainState {
         self.designated_successor = next_designated;
         self.head = cid;
         self.members_by_control.insert(cid, self.members.clone());
+        self.write_grants_by_control
+            .insert(cid, self.write_grants.clone());
+        self.groups_by_control.insert(cid, self.groups.clone());
         self.parent_anchor_by_control
             .insert(cid, self.locked_parent_anchor);
         self.epoch_by_control.insert(cid, self.owner_epoch);
@@ -1394,6 +1512,7 @@ impl DomainState {
         cid: DomainControlId,
         proof: TakeoverProof,
         sealed_records: &CanonicalSet<RecordId>,
+        users: &BTreeMap<UserId, UserControlState>,
         parent: Option<&DomainState>,
     ) -> Result<DomainControlId, KernelError> {
         if self.genesis.parent_domain.is_none() {
@@ -1508,22 +1627,34 @@ impl DomainState {
         }
 
         // Resolve and verify bounded inline or chunked HistorySeal BEFORE mutating state (D3).
-        let seal_set =
-            self.resolve_history_seal(record.history_seal.as_ref(), Some(sealed_records))?;
+        let seal_set = Arc::new(
+            self.resolve_history_seal(record.history_seal.as_ref(), Some(sealed_records))?,
+        );
 
-        // Deterministically truncate any unsynced old-epoch orphan suffix after `base_cid`
-        // (sealing orphaned phases as empty so orphaned writes are ClosedPhase across all nodes).
+        // P0-3: When truncating any superseded suffix after `base_cid` (orphan old-epoch suffix OR
+        // `ParentArbitration` superseding `DesignatedSuccessor` at the same `owner_epoch`),
+        // deterministically rebuild `DomainState` from `control_records[0..=base_idx]` so ALL side
+        // tables (`sealed_phases`, `write_grants`, `groups`, `join_grants`, `domain_roots`, metadata)
+        // converge identically regardless of arrival order!
         if base_idx + 1 < self.control_records.len() {
-            for orphan in &self.control_records[base_idx + 1..] {
-                let ocid = orphan.control_id();
-                self.seq_by_control.remove(&ocid);
-                self.sealed_phases.insert(ocid, BTreeSet::new());
+            let orphan_cids: Vec<DomainControlId> = self.control_records[base_idx + 1..]
+                .iter()
+                .map(DomainControlRecordV1::control_id)
+                .collect();
+            let prefix = self.control_records[..=base_idx].to_vec();
+            let mut rebuilt = DomainState::from_genesis(prefix[0].clone(), users, parent)?;
+            for ctrl in prefix.into_iter().skip(1) {
+                let _ = rebuilt.apply_control_inner(ctrl, users, parent, true)?;
             }
-            self.control_records.truncate(base_idx + 1);
+            let empty_seal = Arc::new(BTreeSet::new());
+            for ocid in orphan_cids {
+                rebuilt.sealed_phases.insert(ocid, Arc::clone(&empty_seal));
+            }
+            *self = rebuilt;
         }
 
         // S2: Seal ALL prior unsealed phases `<= base_cid` with the verified HistorySeal set.
-        self.seal_all_prior_unsealed_phases(&seal_set);
+        self.seal_all_prior_unsealed_phases(seal_set);
 
         // Compute surviving members: strip old owner and anyone not continuously in parent over (base_anchor, new_anchor].
         let mut next_members = BTreeMap::new();
@@ -1541,6 +1672,13 @@ impl DomainState {
         }
         next_members.insert(record.author.user, Role::Owner);
 
+        // P0-3: Strip write_grants and group memberships for old owner & any removed child members.
+        self.write_grants
+            .retain(|_, g| next_members.contains_key(&g.grantee));
+        for group_members in self.groups.values_mut() {
+            group_members.retain(|u| next_members.contains_key(u));
+        }
+
         let next_idx = self.control_records.len();
         self.current_owner = record.author.user;
         self.owner_epoch = record.owner_epoch;
@@ -1551,6 +1689,9 @@ impl DomainState {
         self.members = next_members;
         self.head = cid;
         self.members_by_control.insert(cid, self.members.clone());
+        self.write_grants_by_control
+            .insert(cid, self.write_grants.clone());
+        self.groups_by_control.insert(cid, self.groups.clone());
         self.parent_anchor_by_control.insert(cid, Some(new_anchor));
         self.epoch_by_control.insert(cid, self.owner_epoch);
         self.designated_successor_by_control.insert(cid, None);

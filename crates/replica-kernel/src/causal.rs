@@ -861,6 +861,9 @@ pub struct Kernel {
     pub phase_secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret>,
     pub objects: BTreeMap<(AccessDomainId, ObjectId), ObjectState>,
     pub record_states: BTreeMap<RecordId, InboundState>,
+    /// Tracks `(domain, policy_phase)` for live `PendingDependency` records so sealing a phase
+    /// prunes obsolete pending entries and prevents permanent GC paralysis (P1-2).
+    pub pending_dep_meta: BTreeMap<RecordId, (AccessDomainId, DomainControlId)>,
     pub local_works: Vec<LocalWorkEntry>,
     pub retention_pins: BTreeMap<RecordId, RetentionPin>,
     pub history_retained_chunks: BTreeSet<BlobChunkId>,
@@ -882,13 +885,31 @@ impl Kernel {
     }
 
     /// Write-once registration of `(domain, phase) -> PhaseSecret`.
-    /// Idempotent for identical secret; rejects overwriting an existing phase secret with a different key!
+    /// Requires `phase` to exist in `domain`'s control chain, and verifies `phase_secret_commit`
+    /// when committed in the Owner-signed `DomainControlRecordV1` (prevents Sync/Drop poisoning!).
+    /// Idempotent for identical secret; rejects overwriting an existing phase secret with a different key.
     pub fn register_phase_secret(
         &mut self,
         domain: AccessDomainId,
         phase: DomainControlId,
         secret: PhaseSecret,
     ) -> Result<(), KernelError> {
+        let dom = self
+            .domains
+            .get(&domain)
+            .ok_or(KernelError::UnknownDomain)?;
+        let &ctrl_idx = dom
+            .seq_by_control
+            .get(&phase)
+            .ok_or(KernelError::InvalidControlChain)?;
+        if let Some(expected_commit) = dom
+            .control_records
+            .get(ctrl_idx)
+            .and_then(|c| c.phase_secret_commit)
+            && protocol_core::derive_phase_secret_commit(domain, &secret) != expected_commit
+        {
+            return Err(KernelError::Unauthorized);
+        }
         if let Some(existing) = self.phase_secrets.get(&(domain, phase)) {
             if existing.as_key() == secret.as_key() {
                 return Ok(());
@@ -992,6 +1013,27 @@ impl Kernel {
         for key in empty_objects {
             self.objects.remove(&key);
         }
+        // P1-2: Prune stale `PendingDependency` entries whose phase is now sealed so they never
+        // permanently paralyze node-wide conservative GC.
+        let mut resolved_pending = Vec::new();
+        for (&rid, &(d, phase)) in &self.pending_dep_meta {
+            if d == domain_id
+                && let Some(allowed) = sealed_phases.get(&phase)
+            {
+                resolved_pending.push((rid, allowed.contains(&rid)));
+            }
+        }
+        for (rid, is_allowed) in resolved_pending {
+            self.pending_dep_meta.remove(&rid);
+            if self.record_states.get(&rid) == Some(&InboundState::PendingDependency) {
+                if is_allowed {
+                    self.record_states.remove(&rid);
+                } else {
+                    self.record_states
+                        .insert(rid, InboundState::DeterministicallyRejected);
+                }
+            }
+        }
     }
 
     fn refresh_child_freeze_states(&mut self, updated_parent_id: AccessDomainId) {
@@ -1090,10 +1132,13 @@ impl Kernel {
             BaseWritePolicy::AuthorOnly => author == creator || role.is_manager_or_owner(),
             BaseWritePolicy::DomainEditors => role.can_edit(),
             BaseWritePolicy::Group(g) => {
+                let groups_at_phase = domain
+                    .groups_by_control
+                    .get(&phase)
+                    .unwrap_or(&domain.groups);
                 role.is_manager_or_owner()
                     || (role.can_edit()
-                        && domain
-                            .groups
+                        && groups_at_phase
                             .get(&g)
                             .is_some_and(|members| members.contains(&author)))
             }
@@ -1149,12 +1194,23 @@ impl Kernel {
             .cloned();
 
         // Ensure referenced policy_phase exists in domain control history (else PendingDependency for control backfill).
+        // P1-2: Never let a non-member of `domain` poison `record_states` with an unresolvable `PendingDependency`!
         if !domain
             .members_by_control
             .contains_key(&record.context.policy_phase)
         {
-            self.record_states
-                .insert(record_id, InboundState::PendingDependency);
+            let author_known_in_domain = domain
+                .members_by_control
+                .values()
+                .any(|m| m.contains_key(&record.context.author.user));
+            if author_known_in_domain {
+                self.record_states
+                    .insert(record_id, InboundState::PendingDependency);
+                self.pending_dep_meta.insert(
+                    record_id,
+                    (record.context.domain, record.context.policy_phase),
+                );
+            }
             return AcceptOutcome::PendingDependency {
                 record_id,
                 missing_parents: Vec::new(),
@@ -1181,6 +1237,7 @@ impl Kernel {
                         return AcceptOutcome::RoutedToLocalWork(Box::new(entry));
                     }
                     AdmissionOrigin::Remote => {
+                        self.pending_dep_meta.remove(&record_id);
                         self.record_states
                             .insert(record_id, InboundState::DeterministicallyRejected);
                         return AcceptOutcome::DeterministicallyRejected(KernelError::ClosedPhase);
@@ -1188,6 +1245,7 @@ impl Kernel {
                 }
             }
             if !user_state.was_device_ever_authorized(record.context.author.device) {
+                self.pending_dep_meta.remove(&record_id);
                 self.record_states
                     .insert(record_id, InboundState::DeterministicallyRejected);
                 return AcceptOutcome::DeterministicallyRejected(KernelError::DeviceRetired);
@@ -1195,6 +1253,7 @@ impl Kernel {
             // Record IS covered by `HistorySeal` from an ever-authorized device: allow historical catchup!
         } else {
             if !user_state.is_device_active(record.context.author.device) {
+                self.pending_dep_meta.remove(&record_id);
                 self.record_states
                     .insert(record_id, InboundState::DeterministicallyRejected);
                 return AcceptOutcome::DeterministicallyRejected(KernelError::DeviceRetired);
@@ -1239,6 +1298,10 @@ impl Kernel {
                         // Hold remote unsealed tainted record in PendingDependency until rotation/HistorySeal decides!
                         self.record_states
                             .insert(record_id, InboundState::PendingDependency);
+                        self.pending_dep_meta.insert(
+                            record_id,
+                            (record.context.domain, record.context.policy_phase),
+                        );
                         return AcceptOutcome::PendingDependency {
                             record_id,
                             missing_parents: Vec::new(),
@@ -1252,8 +1315,21 @@ impl Kernel {
             .phase_secrets
             .get(&(record.context.domain, record.context.policy_phase))
         else {
-            self.record_states
-                .insert(record_id, InboundState::PendingDependency);
+            if domain
+                .effective_role_at_phase(
+                    record.context.author.user,
+                    record.context.policy_phase,
+                    parent_domain.as_ref(),
+                )
+                .is_some()
+            {
+                self.record_states
+                    .insert(record_id, InboundState::PendingDependency);
+                self.pending_dep_meta.insert(
+                    record_id,
+                    (record.context.domain, record.context.policy_phase),
+                );
+            }
             return AcceptOutcome::PendingDependency {
                 record_id,
                 missing_parents: Vec::new(),
@@ -1263,13 +1339,17 @@ impl Kernel {
         let plaintext = match record.open_plaintext(phase_secret) {
             Ok(pt) => pt,
             Err(err) => {
+                self.pending_dep_meta.remove(&record_id);
                 self.record_states
                     .insert(record_id, InboundState::DeterministicallyRejected);
                 return AcceptOutcome::DeterministicallyRejected(err);
             }
         };
+        // Clear any prior PendingDependency metadata; re-inserted below only if parked again.
+        self.pending_dep_meta.remove(&record_id);
 
         if plaintext.retained_refs.len() > MAX_RETAINED_REFS_PER_RECORD {
+            self.pending_dep_meta.remove(&record_id);
             self.record_states
                 .insert(record_id, InboundState::DeterministicallyRejected);
             return AcceptOutcome::DeterministicallyRejected(
@@ -1277,8 +1357,13 @@ impl Kernel {
             );
         }
 
+        // P1-3: Evaluate WriteGrant against the per-phase snapshot for order-independent replay!
+        let grants_at_phase = domain
+            .write_grants_by_control
+            .get(&record.context.policy_phase)
+            .unwrap_or(&domain.write_grants);
         let has_valid_grant = record.context.write_grant.is_some_and(|gid| {
-            domain.write_grants.get(&gid).is_some_and(|g| {
+            grants_at_phase.get(&gid).is_some_and(|g| {
                 g.object == record.context.object && g.grantee == record.context.author.user
             })
         });
@@ -1477,6 +1562,10 @@ impl Kernel {
                 let Some(obj) = self.objects.get(&obj_key) else {
                     self.record_states
                         .insert(record_id, InboundState::PendingDependency);
+                    self.pending_dep_meta.insert(
+                        record_id,
+                        (record.context.domain, record.context.policy_phase),
+                    );
                     return AcceptOutcome::PendingDependency {
                         record_id,
                         missing_parents: record.context.parents.as_slice().to_vec(),
@@ -1593,6 +1682,10 @@ impl Kernel {
                 if !missing_parents.is_empty() {
                     self.record_states
                         .insert(record_id, InboundState::PendingDependency);
+                    self.pending_dep_meta.insert(
+                        record_id,
+                        (record.context.domain, record.context.policy_phase),
+                    );
                     return AcceptOutcome::PendingDependency {
                         record_id,
                         missing_parents,

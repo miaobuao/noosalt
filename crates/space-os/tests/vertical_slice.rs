@@ -2327,17 +2327,9 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         "Remote ClosedPhase rejection must NEVER pollute local_works!"
     );
 
-    // Offline member Dave catches up AFTER takeover: gets Phase 1 secret (via HPKE in prod), syncs,
-    // and successfully admits BOTH sealed Phase 0 historical record AND new Phase 1 record!
-    let phase1_secret = alice
-        .local
-        .domain_phase_secret(team_id, new_phase_head)
-        .expect("p1")
-        .expect("exists");
-    dave.local
-        .register_phase_secret(team_id, new_phase_head, phase1_secret)
-        .await
-        .expect("reg p1 for dave");
+    // Offline member Dave catches up AFTER takeover: syncs control chain + HPKE-sealed Phase 1
+    // secret directly from Alice, and admits BOTH sealed Phase 0 historical record AND new Phase 1 record!
+    let _ = new_phase_head;
     dave.fabric.add_peer(alice.endpoint);
     dave.fabric
         .sync_with_peer(alice.endpoint, team_id)

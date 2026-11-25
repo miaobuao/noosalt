@@ -312,6 +312,11 @@ impl UserControlState {
                 }
             }
             UserControlOp::RetireDevice { device } => {
+                // Only legitimately authorized devices may be retired; never insert an unknown
+                // device as `false` (which would poison `was_device_ever_authorized`).
+                if !self.active_devices.contains_key(&device) {
+                    return Err(KernelError::Unauthorized);
+                }
                 self.active_devices.insert(device, false);
                 self.device_hpke_keys.remove(&device);
                 if self.management_host == Some(device) {

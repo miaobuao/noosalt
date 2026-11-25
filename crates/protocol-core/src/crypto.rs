@@ -3,7 +3,7 @@
 use chacha20::ChaCha20Rng;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use hpke::aead::ChaCha20Poly1305 as HpkeChaCha20Poly1305;
 use hpke::kdf::HkdfSha256 as HpkeHkdfSha256;
@@ -71,6 +71,17 @@ impl DomainIndexKey {
         }
     }
 
+    /// Cryptographically derives a domain-separated `DomainIndexKey` from a `PhaseSecret`,
+    /// keeping the BLAKE3 keyed-MAC index key strictly separated from the XChaCha20-Poly1305 AEAD key.
+    pub fn derive_from_phase_secret(domain: AccessDomainId, phase_secret: &PhaseSecret) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(b"noosalt/domain-index-key/v1");
+        h.update(domain.as_bytes());
+        h.update(phase_secret.expose_secret());
+        let derived = Zeroizing::new(*h.finalize().as_bytes());
+        Self::from_bytes(domain, *derived)
+    }
+
     pub const fn domain(&self) -> AccessDomainId {
         self.domain
     }
@@ -129,7 +140,7 @@ pub fn verify_ed25519(
     h.update(purpose);
     h.update(message);
     let digest = h.finalize();
-    vk.verify(digest.as_bytes(), &sig)
+    vk.verify_strict(digest.as_bytes(), &sig)
         .map_err(|_| CoreError::InvalidSignature)
 }
 
@@ -362,6 +373,17 @@ pub fn derive_chunk_fingerprint(
     h.update(&(uncompressed_plaintext.len() as u64).to_be_bytes());
     h.update(uncompressed_plaintext);
     ChunkFingerprint::from_bytes(*h.finalize().as_bytes())
+}
+
+pub fn derive_phase_secret_commit(
+    domain: AccessDomainId,
+    phase_secret: &PhaseSecret,
+) -> ContentHash {
+    let mut h = blake3::Hasher::new();
+    h.update(b"noosalt/phase-secret-commit/v1");
+    h.update(domain.as_bytes());
+    h.update(phase_secret.expose_secret());
+    ContentHash::from_bytes(*h.finalize().as_bytes())
 }
 
 pub fn derive_topic_keys(
