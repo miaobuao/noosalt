@@ -1188,6 +1188,7 @@ dependencies = [
  "node-substrate",
  "tokio",
  "wasm-bindgen-test",
+ "zeroize",
 ]
 
 [[package]]
