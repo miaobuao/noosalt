@@ -7,6 +7,7 @@ import { displayAppName } from "./appHelpers";
 export interface WorkspacePaneProps {
   pane: WorkspacePaneModel;
   layoutMode: LayoutMode;
+  mobileActivity?: boolean;
   visible: boolean;
   isActive: boolean;
   splitRole: "primary" | "secondary" | null;
@@ -41,7 +42,9 @@ export function WorkspacePane(props: WorkspacePaneProps) {
   // the Space Sidebar header in single focus mode. Show a compact pane header
   // in split view (for focus/close clarity) or for custom third-party apps.
   const showHeader = createMemo(
-    () => props.layoutMode === "split" || !props.pane.builtIn,
+    () =>
+      !props.mobileActivity &&
+      (props.layoutMode === "split" || !props.pane.builtIn),
   );
 
   const paneStyle = createMemo<JSX.CSSProperties>(() => {
@@ -62,6 +65,7 @@ export function WorkspacePane(props: WorkspacePaneProps) {
     <div
       class={cn(
         "ws-pane min-w-0 min-h-0 flex-1 flex-col bg-ns-surface relative overflow-hidden",
+        props.mobileActivity && "ws-activity-in",
         props.layoutMode === "split" &&
           "rounded-[12px] border bg-ns-surface-low transition-colors duration-140",
         props.layoutMode === "split" &&

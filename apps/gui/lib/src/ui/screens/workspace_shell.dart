@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../../l10n/app_localizations.dart';
+import '../../runtime/host_rpc_dispatcher.dart';
 import '../../rust/api/dto.dart';
 import '../../state/workspace_controller.dart';
 import '../theme/app_theme.dart';
@@ -49,6 +50,35 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   bool _agentEverOpened = false;
   bool _agentExpanded = false;
   double _agentWidth = 420;
+  final GlobalKey<DesktopSurfaceState> _compactDesktopKey =
+      GlobalKey<DesktopSurfaceState>();
+  ActiveWindowInfo? _compactActiveWindow;
+  String? _compactActiveSpaceHex;
+
+  void _handleCompactActiveWindowChanged(
+    String spaceHex,
+    ActiveWindowInfo? info,
+  ) {
+    if (!mounted) return;
+    if (_compactActiveSpaceHex == spaceHex && _compactActiveWindow == info) {
+      return;
+    }
+    setState(() {
+      _compactActiveSpaceHex = spaceHex;
+      _compactActiveWindow = info;
+    });
+  }
+
+  void _handleCompactActivityBack() {
+    final popped = _compactDesktopKey.currentState?.navigateBack() ?? false;
+    if (!popped) {
+      setState(() {
+        _compactActiveWindow = null;
+        _compactActiveSpaceHex = null;
+      });
+      widget.controller.clearSelectedSpace();
+    }
+  }
 
   void _toggleAgentDrawer() {
     if (widget.controller.nodeId == null) return;
@@ -681,102 +711,204 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                     key: ValueKey(
                       'compact_space_${ctrl.selectedSpace!.spaceHex}',
                     ),
-                    child: Material(
-                      color: cs.surface,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          PaneHeaderBar(
-                            padding: const EdgeInsets.symmetric(horizontal: 10),
-                            child: Row(
+                    child: Builder(
+                      builder: (spaceCtx) {
+                        final space = ctrl.selectedSpace!;
+                        final activeWin =
+                            _compactActiveSpaceHex == space.spaceHex
+                                ? _compactActiveWindow
+                                : null;
+                        final headerIconStyle = IconButton.styleFrom(
+                          fixedSize: const Size(38, 38),
+                          minimumSize: const Size(38, 38),
+                          maximumSize: const Size(38, 38),
+                          padding: EdgeInsets.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          foregroundColor: cs.onSurfaceVariant,
+                        );
+                        return PopScope(
+                          canPop: activeWin == null,
+                          onPopInvokedWithResult: (didPop, _) {
+                            if (!didPop && activeWin != null) {
+                              _handleCompactActivityBack();
+                            }
+                          },
+                          child: Material(
+                            color: cs.surface,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                TextButton.icon(
-                                  key: const ValueKey('compact_back_to_spaces'),
-                                  style: TextButton.styleFrom(
-                                    minimumSize: const Size(0, 36),
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                    ),
+                                PaneHeaderBar(
+                                  padding: const EdgeInsets.fromLTRB(6, 0, 8, 0),
+                                  child: Row(
+                                    children: [
+                                      if (activeWin == null)
+                                        IconButton(
+                                          key: const ValueKey(
+                                            'compact_back_to_spaces',
+                                          ),
+                                          style: headerIconStyle,
+                                          onPressed: () {
+                                            setState(() {
+                                              _compactActiveWindow = null;
+                                              _compactActiveSpaceHex = null;
+                                            });
+                                            ctrl.clearSelectedSpace();
+                                          },
+                                          tooltip: l10n.spaces,
+                                          iconSize: 21,
+                                          icon: const Icon(
+                                            Icons.arrow_back_rounded,
+                                          ),
+                                        )
+                                      else
+                                        IconButton(
+                                          key: const ValueKey(
+                                            'compact_activity_back',
+                                          ),
+                                          style: headerIconStyle,
+                                          onPressed: _handleCompactActivityBack,
+                                          tooltip: space.name,
+                                          iconSize: 21,
+                                          icon: const Icon(
+                                            Icons.arrow_back_rounded,
+                                          ),
+                                        ),
+                                      const SizedBox(width: 4),
+                                      if (activeWin == null) ...[
+                                        SpaceAvatar(
+                                          spaceHex: space.spaceHex,
+                                          name: space.name,
+                                          iconDataUrl: space.iconDataUrl,
+                                          isPersonal: space.isPersonal,
+                                          size: 28,
+                                          radius: 9,
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Expanded(
+                                          child: Text(
+                                            space.name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: cs.onSurface,
+                                              fontSize: 16,
+                                              fontWeight: FontWeight.w700,
+                                              letterSpacing: -0.2,
+                                            ),
+                                          ),
+                                        ),
+                                      ] else
+                                        Expanded(
+                                          child: Column(
+                                            mainAxisAlignment:
+                                                MainAxisAlignment.center,
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                activeWin.title,
+                                                key: const ValueKey(
+                                                  'compact_activity_title',
+                                                ),
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  color: cs.onSurface,
+                                                  fontSize: 15.5,
+                                                  fontWeight: FontWeight.w700,
+                                                  letterSpacing: -0.2,
+                                                  height: 1.15,
+                                                ),
+                                              ),
+                                              Text(
+                                                activeWin.subtitle ??
+                                                    space.name,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  color: cs.onSurfaceVariant,
+                                                  fontSize: 11.5,
+                                                  fontWeight: FontWeight.w500,
+                                                  height: 1.15,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      const SizedBox(width: 4),
+                                      IconButton(
+                                        key: const ValueKey(
+                                          'mobile_space_agent_toggle_button',
+                                        ),
+                                        style: headerIconStyle.copyWith(
+                                          backgroundColor:
+                                              WidgetStatePropertyAll(
+                                            _agentOpen
+                                                ? cs.primaryContainer
+                                                : Colors.transparent,
+                                          ),
+                                          foregroundColor:
+                                              WidgetStatePropertyAll(
+                                            _agentOpen
+                                                ? cs.onPrimaryContainer
+                                                : cs.onSurfaceVariant,
+                                          ),
+                                        ),
+                                        iconSize: 20,
+                                        onPressed: ctrl.nodeId == null
+                                            ? null
+                                            : _toggleAgentDrawer,
+                                        tooltip: l10n.toggleAgentDrawer,
+                                        icon: Icon(
+                                          _agentOpen
+                                              ? Icons.auto_awesome_rounded
+                                              : Icons.auto_awesome_outlined,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 2),
+                                      IconButton(
+                                        style: headerIconStyle,
+                                        iconSize: 20,
+                                        onPressed: ctrl.busy
+                                            ? null
+                                            : ctrl.triggerSync,
+                                        tooltip: l10n.syncNow,
+                                        icon: const Icon(Icons.sync_rounded),
+                                      ),
+                                    ],
                                   ),
-                                  onPressed: ctrl.clearSelectedSpace,
-                                  icon: const Icon(
-                                    Icons.arrow_back_rounded,
-                                    size: 17,
+                                ),
+                                if (_safeModeSpaces.contains(
+                                  _safeModeKey(space.spaceHex),
+                                ))
+                                  _buildSafeModeBanner(
+                                    spaceCtx,
+                                    space.spaceHex,
                                   ),
-                                  label: Text(l10n.spaces),
-                                ),
-                                const SizedBox(width: 4),
-                                SpaceAvatar(
-                                  spaceHex: ctrl.selectedSpace!.spaceHex,
-                                  name: ctrl.selectedSpace!.name,
-                                  iconDataUrl: ctrl.selectedSpace!.iconDataUrl,
-                                  isPersonal: ctrl.selectedSpace!.isPersonal,
-                                  size: 26,
-                                  radius: 8,
-                                ),
-                                const SizedBox(width: 8),
                                 Expanded(
-                                  child: Text(
-                                    ctrl.selectedSpace!.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      color: cs.onSurface,
-                                      fontSize: 16,
-                                      fontWeight: FontWeight.w700,
+                                  child: DesktopSurface(
+                                    key: _compactDesktopKey,
+                                    controller: ctrl,
+                                    nodeId: ctrl.nodeId!,
+                                    space: space,
+                                    forceBuiltin: _safeModeSpaces.contains(
+                                      _safeModeKey(space.spaceHex),
+                                    ),
+                                    hidden: _agentOpen,
+                                    onImportFiles: widget.onImportFiles,
+                                    onActiveWindowChanged: (info) =>
+                                        _handleCompactActiveWindowChanged(
+                                      space.spaceHex,
+                                      info,
                                     ),
                                   ),
-                                ),
-                                IconButton(
-                                  key: const ValueKey(
-                                    'mobile_space_agent_toggle_button',
-                                  ),
-                                  onPressed: ctrl.nodeId == null
-                                      ? null
-                                      : _toggleAgentDrawer,
-                                  tooltip: l10n.toggleAgentDrawer,
-                                  icon: Icon(
-                                    _agentOpen
-                                        ? Icons.auto_awesome_rounded
-                                        : Icons.auto_awesome_outlined,
-                                    color: _agentOpen
-                                        ? cs.primary
-                                        : cs.onSurfaceVariant,
-                                  ),
-                                ),
-                                IconButton(
-                                  onPressed:
-                                      ctrl.busy ? null : ctrl.triggerSync,
-                                  tooltip: l10n.syncNow,
-                                  icon: const Icon(Icons.sync_rounded),
                                 ),
                               ],
                             ),
                           ),
-                          if (_safeModeSpaces.contains(
-                            _safeModeKey(ctrl.selectedSpace!.spaceHex),
-                          ))
-                            _buildSafeModeBanner(
-                              context,
-                              ctrl.selectedSpace!.spaceHex,
-                            ),
-                          Expanded(
-                            child: DesktopSurface(
-                              key: ValueKey(
-                                'desktop_surface_${ctrl.activeAccountId}_${ctrl.selectedSpace!.spaceHex}',
-                              ),
-                              controller: ctrl,
-                              nodeId: ctrl.nodeId!,
-                              space: ctrl.selectedSpace!,
-                              forceBuiltin: _safeModeSpaces.contains(
-                                _safeModeKey(ctrl.selectedSpace!.spaceHex),
-                              ),
-                              hidden: _agentOpen,
-                              onImportFiles: widget.onImportFiles,
-                            ),
-                          ),
-                        ],
-                      ),
+                        );
+                      },
                     ),
                   ),
                 if (_agentOpen && ctrl.nodeId != null)

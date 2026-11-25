@@ -1544,10 +1544,25 @@ void main() {
       expect(stolenJson['ok'], isFalse);
       expect(stolenJson['errorCode'], 'PermissionDenied');
 
-      // Focus filesPid -> sys.open succeeds, returns sanitized result, pushes wm-event to desktop!
+      // Focus filesPid with localized metadata -> activeWindowInfo updates & requestNavigateBack pushes wm-event!
       await dispatcher.dispatch(desktopProc.pid, 'wm.setActiveWindow', {
         'pid': filesPid.toInt(),
+        'title': 'Files',
+        'subtitle': 'Demo Space',
       });
+      expect(dispatcher.activeWindowInfo?.pid, filesPid);
+      expect(dispatcher.activeWindowInfo?.title, 'Files');
+      expect(dispatcher.activeWindowInfo?.subtitle, 'Demo Space');
+      expect(dispatcher.requestNavigateBack(), isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(
+        desktopEvents.any(
+          (e) =>
+              e['event'] == 'wm-event' &&
+              (e['payload'] as Map?)?['kind'] == 'navigate-back',
+        ),
+        isTrue,
+      );
       final openResp = await _postRpcRaw(
         client: client,
         server: filesServer,

@@ -62,8 +62,6 @@ export const desktopEn = {
   permOne: "1 folder",
   permMany: (n: number) => `${n} folders`,
   openCount: (n: number) => (n === 1 ? "1 open" : `${n} open`),
-  mobileChannels: "Space",
-  mobileSwitch: "Switch",
 };
 
 export type DesktopDict = typeof desktopEn;

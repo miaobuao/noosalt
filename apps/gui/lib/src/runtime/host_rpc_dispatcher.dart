@@ -39,6 +39,29 @@ class LaunchDescriptor {
   const LaunchDescriptor({this.launchUrl, this.attachNonce});
 }
 
+class ActiveWindowInfo {
+  final BigInt pid;
+  final String title;
+  final String? subtitle;
+
+  const ActiveWindowInfo({
+    required this.pid,
+    required this.title,
+    this.subtitle,
+  });
+
+  @override
+  bool operator ==(Object other) {
+    return other is ActiveWindowInfo &&
+        other.pid == pid &&
+        other.title == title &&
+        other.subtitle == subtitle;
+  }
+
+  @override
+  int get hashCode => Object.hash(pid, title, subtitle);
+}
+
 abstract interface class HostUiDelegate {
   Future<PackageApprovalResult?> showPackageApproval(
     PackageSummaryDto summary, {
@@ -112,6 +135,7 @@ class HostRpcDispatcher {
   })?
   onRequestSpaceMount;
   final void Function(List<VfsMountDto> mounts)? onRootMountsChanged;
+  final void Function(ActiveWindowInfo? activeWindow)? onActiveWindowChanged;
 
   final WebShellService _webShell = WebShellService();
   final HostHttpStreamClient _httpStreams = HostHttpStreamClient();
@@ -119,6 +143,7 @@ class HostRpcDispatcher {
   final Map<BigInt, LaunchedProcessDto> _childProcs = {};
   final Map<BigInt, OpenTargetDto> _initialTargets = {};
   BigInt? _activeWindowPid;
+  ActiveWindowInfo? _activeWindowInfo;
   Map<String, String> _tokens = const {};
   Map<String, Object?> _env = const {};
   bool _isDark = false;
@@ -135,15 +160,38 @@ class HostRpcDispatcher {
     this.onDesktopKilled,
     this.onRequestSpaceMount,
     this.onRootMountsChanged,
+    this.onActiveWindowChanged,
   }) : _space = space; // ignore: prefer_initializing_formals
 
   SpaceSummaryDto? get space => _space;
   LaunchedProcessDto? get desktopProc => _desktopProc;
   BigInt? get activeWindowPid => _activeWindowPid;
+  ActiveWindowInfo? get activeWindowInfo => _activeWindowInfo;
   Map<String, String> get tokens => _tokens;
   Map<String, Object?> get env => _env;
   bool get isDark => _isDark;
   bool get isDisposed => _disposed;
+
+  void _setActiveWindowState(BigInt? pid, ActiveWindowInfo? info) {
+    final changed = _activeWindowPid != pid || _activeWindowInfo != info;
+    _activeWindowPid = pid;
+    _activeWindowInfo = info;
+    if (changed && !_disposed) {
+      onActiveWindowChanged?.call(info);
+    }
+  }
+
+  /// Request the active Desktop WM to pop its foreground Activity back stack.
+  bool requestNavigateBack() {
+    final desk = _desktopProc;
+    if (_disposed || desk == null || _activeWindowPid == null) {
+      return false;
+    }
+    transportDelegate.pushEvent(desk.pid, 'wm-event', <String, Object?>{
+      'payload': const <String, Object?>{'kind': 'navigate-back'},
+    });
+    return true;
+  }
 
   LaunchedProcessDto? processForPid(BigInt pid) {
     if (_desktopProc?.pid == pid) return _desktopProc;
@@ -161,7 +209,7 @@ class HostRpcDispatcher {
     _desktopProc = desktop;
     _childProcs.clear();
     _initialTargets.clear();
-    _activeWindowPid = null;
+    _setActiveWindowState(null, null);
     _lastHostUpdateJson = null;
   }
 
@@ -692,7 +740,7 @@ class HostRpcDispatcher {
       _webShell.invalidatePid(k);
       _httpStreams.abortAllForPid(k);
       if (_activeWindowPid == k) {
-        _activeWindowPid = null;
+        _setActiveWindowState(null, null);
       }
       if (_desktopProc?.pid == k) {
         desktopKilled = true;
@@ -911,13 +959,27 @@ class HostRpcDispatcher {
         _requireDesktopWm(callerPid, targetApp);
         final rawPid = params['pid'];
         if (rawPid == null) {
-          _activeWindowPid = null;
+          _setActiveWindowState(null, null);
           return null;
         }
         final nextPid = _parseOptionalBigInt(rawPid);
         if (nextPid != null &&
             (nextPid == desk.pid || _childProcs.containsKey(nextPid))) {
-          _activeWindowPid = nextPid;
+          final child = _childProcs[nextPid];
+          final title = _optionalTrimmedString(params['title']) ??
+              child?.name ??
+              desk.name;
+          final subtitle = _optionalTrimmedString(params['subtitle']);
+          _setActiveWindowState(
+            nextPid,
+            nextPid == desk.pid
+                ? null
+                : ActiveWindowInfo(
+                    pid: nextPid,
+                    title: title,
+                    subtitle: subtitle,
+                  ),
+          );
         }
         return null;
 

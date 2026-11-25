@@ -63,6 +63,4 @@ export const desktopZh: DesktopDict = {
   permOne: "1 个目录",
   permMany: (n: number) => `${n} 个目录`,
   openCount: (n: number) => `${n} 个打开中`,
-  mobileChannels: "导航",
-  mobileSwitch: "切换",
 };

@@ -121,11 +121,13 @@ Map<String, Object?> buildAppEnv(
   final locale = Localizations.localeOf(context).languageCode;
   final isDark = theme.brightness == Brightness.dark;
   final coarse = _isCoarsePointer(defaultTargetPlatform);
+  final compactHost = MediaQuery.sizeOf(context).width < 640;
 
   return <String, Object?>{
     'locale': locale,
     'isDark': isDark,
     'pointer': coarse ? 'coarse' : 'fine',
+    'compactHost': compactHost,
     'spaceHex': space.spaceHex,
     'spaceName': space.name,
     'spaceRole': _roleWire(space.role),

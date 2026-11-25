@@ -128,6 +128,7 @@ export interface AppEnv {
   locale: string;
   isDark: boolean;
   pointer: "coarse" | "fine" | string;
+  compactHost?: boolean;
   spaceHex: string;
   spaceName: string;
   spaceRole: MemberRole;
@@ -269,10 +270,15 @@ export interface WmMountsUpdatedEvent {
   mounts: VfsMountInfo[];
 }
 
+export interface WmNavigateBackEvent {
+  kind: "navigate-back";
+}
+
 export type WmEvent =
   | WmWindowOpenedEvent
   | WmTargetUpdatedEvent
-  | WmMountsUpdatedEvent;
+  | WmMountsUpdatedEvent
+  | WmNavigateBackEvent;
 
 export interface ProcessSummary {
   pid: number;
@@ -698,7 +704,10 @@ export interface NoosaltApi {
     kill: (pid: number, opts?: CallOptions) => Promise<number[]>;
   };
   wm: {
-    setActiveWindow: (pid: number | null, opts?: CallOptions) => Promise<void>;
+    setActiveWindow: (
+      pid: number | null,
+      opts?: ({ title?: string; subtitle?: string } & CallOptions),
+    ) => Promise<void>;
     grantMount: (
       targetPid: number,
       opts?: {
