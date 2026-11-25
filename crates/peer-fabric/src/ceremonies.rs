@@ -1,7 +1,7 @@
 //! L3 Ceremony protocols (`PAIRING_ALPN`, `INVITATION_ALPN`, `RECOVERY_ALPN`)
 //! implemented purely over `node_substrate::hal::RawNetPort` (zero vendor imports).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use node_substrate::{
@@ -10,8 +10,8 @@ use node_substrate::{
     InvitationBundleV1, InvitationEntrypoint, InvitationId, InvitationWireReq, InvitationWireResp,
     JoinGrantSpec, KernelError, PAIRING_ALPN, PairingBundleV1, PairingCeremonyId, PairingOfferV1,
     PairingWireReq, PairingWireResp, RECOVERY_ALPN, RecoveryAssistBundleV1, RecoveryWireReq,
-    RecoveryWireResp, Role, SpaceId, UserControlOp, UserControlRecordV1, UserId, UserIdentity,
-    WireValue, open_pairing_bootstrap, seal_pairing_bootstrap,
+    RecoveryWireResp, Role, SpaceId, UserControlOp, UserControlRecordV1, UserControlState, UserId,
+    UserIdentity, WireValue, open_pairing_bootstrap, seal_pairing_bootstrap,
 };
 use zeroize::Zeroizing;
 
@@ -27,6 +27,9 @@ pub(crate) struct ApproverPairingEntry {
     pub secret: [u8; 32],
     pub phase: ApproverPairingPhase,
     pub consumed: bool,
+    pub delivering: bool,
+    pub created_mono_ms: u64,
+    pub seen_poll_nonces: BTreeSet<[u8; 32]>,
     pub candidate_user: Option<UserId>,
     pub candidate_device: Option<DeviceId>,
     pub candidate_hpke: Option<HpkePublicKey>,
@@ -59,6 +62,9 @@ pub(crate) struct PendingInvitationEntry {
 
 const MAX_ACTIVE_RECOVERY_ASSISTS: usize = 16;
 const RECOVERY_ASSIST_TTL_MS: u64 = 60 * 60 * 1000;
+const MAX_ACTIVE_PAIRINGS: usize = 32;
+const PAIRING_OFFER_TTL_MS: u64 = 10 * 60 * 1000;
+const MAX_SEEN_POLL_NONCES: usize = 256;
 
 #[derive(Default)]
 pub(crate) struct CeremonyRuntimeState {
@@ -73,22 +79,64 @@ pub(crate) struct CeremonyRuntimeState {
 }
 
 impl FabricNode {
-    fn collect_domain_bootstrap_bundles(
+    /// Collects all domain bootstrap bundles for `for_user` in topological order (root domains
+    /// before managed child domains) AND all co-member `UserControlRecordV1` chains needed to
+    /// replay those domains cleanly without `UnknownUser` or `MissingParentControlAnchor` (P1-1).
+    fn collect_bootstrap_state(
         &self,
         for_user: UserId,
-    ) -> Result<Vec<DomainBootstrapBundle>, FabricError> {
-        let mut out = Vec::new();
+    ) -> Result<(Vec<UserControlRecordV1>, Vec<DomainBootstrapBundle>), FabricError> {
+        let mut root_domains = Vec::new();
+        let mut child_domains = Vec::new();
+        let mut included_domains = Vec::new();
         for domain in self.node.list_domains()? {
             if self.node.effective_role(domain, for_user)?.is_none() {
                 continue;
             }
             let ctrls = self.node.domain_control_records(domain)?;
             let secrets = self.node.domain_all_phase_secrets(domain)?;
-            if !ctrls.is_empty() {
-                out.push((ctrls, secrets));
+            if ctrls.is_empty() {
+                continue;
+            }
+            included_domains.push(domain);
+            let is_child = ctrls.first().is_some_and(|dc| {
+                matches!(
+                    &dc.op,
+                    DomainControlOp::Genesis { spec, .. } if spec.parent_domain.is_some()
+                )
+            });
+            if is_child {
+                child_domains.push((ctrls, secrets));
+            } else {
+                root_domains.push((ctrls, secrets));
             }
         }
-        Ok(out)
+        let mut user_controls = Vec::new();
+        let mut seen_users = BTreeSet::new();
+        if seen_users.insert(for_user) {
+            user_controls.extend(self.node.user_control_records(for_user)?);
+        }
+        for domain in included_domains {
+            for uc in self.node.domain_member_user_controls(domain)? {
+                if seen_users.contains(&uc.user) {
+                    continue;
+                }
+                user_controls.push(uc);
+            }
+            // Mark users added from this domain as seen so multi-domain co-members aren't duplicated.
+            if let Some(dom) = self.node.domain_state(domain)? {
+                for &u in dom.members.keys() {
+                    seen_users.insert(u);
+                }
+                for snap in dom.members_by_control.values() {
+                    for &u in snap.keys() {
+                        seen_users.insert(u);
+                    }
+                }
+            }
+        }
+        let domains = root_domains.into_iter().chain(child_domains).collect();
+        Ok((user_controls, domains))
     }
 
     pub(crate) fn arm_recovery_assist_secret(&self) -> Result<[u8; 32], FabricError> {
@@ -102,7 +150,12 @@ impl FabricNode {
             .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
         guard.recovery_assist_secrets.retain(|_, exp| *exp > now);
         while guard.recovery_assist_secrets.len() >= MAX_ACTIVE_RECOVERY_ASSISTS {
-            if let Some(oldest_key) = guard.recovery_assist_secrets.keys().next().copied() {
+            if let Some(oldest_key) = guard
+                .recovery_assist_secrets
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| *k)
+            {
                 guard.recovery_assist_secrets.remove(&oldest_key);
             } else {
                 break;
@@ -125,6 +178,8 @@ impl FabricNode {
             return Ok(());
         };
         let req = PairingWireReq::from_canonical_bytes(&frame).map_err(KernelError::from)?;
+        let now_mono = self.node.env().monotonic_ms();
+        let mut deliver_ceremony: Option<PairingCeremonyId> = None;
         let resp = match req {
             PairingWireReq::Join {
                 ceremony,
@@ -134,7 +189,11 @@ impl FabricNode {
                 candidate_endpoint,
                 candidate_sig,
             } => {
-                if PairingWireReq::verify_join(
+                if candidate_endpoint != inbound.peer {
+                    PairingWireResp::Rejected {
+                        reason: "candidate endpoint does not match transport peer".into(),
+                    }
+                } else if PairingWireReq::verify_join(
                     ceremony,
                     &secret,
                     candidate_device,
@@ -153,6 +212,9 @@ impl FabricNode {
                         .ceremonies
                         .lock()
                         .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+                    guard.approver_pairings.retain(|_, e| {
+                        now_mono.saturating_sub(e.created_mono_ms) < PAIRING_OFFER_TTL_MS
+                    });
                     match guard.approver_pairings.get_mut(&ceremony) {
                         Some(entry) if entry.secret == secret && !entry.consumed => {
                             let same_candidate = entry.candidate_device == Some(candidate_device)
@@ -215,23 +277,36 @@ impl FabricNode {
                             .ceremonies
                             .lock()
                             .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+                        guard.approver_pairings.retain(|_, e| {
+                            now_mono.saturating_sub(e.created_mono_ms) < PAIRING_OFFER_TTL_MS
+                        });
                         match guard.approver_pairings.get_mut(&ceremony) {
                             Some(e)
                                 if e.secret == secret
                                     && e.candidate_device == Some(candidate_device)
-                                    && !e.consumed =>
+                                    && !e.consumed
+                                    && !e.delivering =>
                             {
-                                match e.phase {
-                                    ApproverPairingPhase::Approved => {
-                                        if let Some(hpke) = e.candidate_hpke {
-                                            // Single-use consume BEFORE returning sealed bootstrap material!
-                                            e.consumed = true;
-                                            Some((ApproverPairingPhase::Approved, Some(hpke)))
-                                        } else {
-                                            None
+                                if e.seen_poll_nonces.contains(&poll_nonce)
+                                    || e.seen_poll_nonces.len() >= MAX_SEEN_POLL_NONCES
+                                {
+                                    None
+                                } else {
+                                    e.seen_poll_nonces.insert(poll_nonce);
+                                    match e.phase {
+                                        ApproverPairingPhase::Approved => {
+                                            if let Some(hpke) = e.candidate_hpke {
+                                                // Mark in-flight delivering; finalize `consumed = true`
+                                                // only after `send_frame` succeeds (prevents concurrent
+                                                // double-delivery AND prevents bricking on transient drop).
+                                                e.delivering = true;
+                                                Some((ApproverPairingPhase::Approved, Some(hpke)))
+                                            } else {
+                                                None
+                                            }
                                         }
+                                        other => Some((other, None)),
                                     }
-                                    other => Some((other, None)),
                                 }
                             }
                             _ => None,
@@ -240,18 +315,30 @@ impl FabricNode {
                     match poll_decision {
                         Some((ApproverPairingPhase::Approved, Some(cand_hpke))) => {
                             let user = self.node.local_device()?.user_id;
-                            let user_controls = self.node.user_control_records(user)?;
-                            let domains = self.collect_domain_bootstrap_bundles(user)?;
+                            let (user_controls, domains) = self.collect_bootstrap_state(user)?;
                             let mut eph_seed = Zeroizing::new([0u8; 32]);
                             self.node.env().fill_random(&mut *eph_seed);
-                            let sealed_bootstrap = seal_pairing_bootstrap(
+                            let sealed_bootstrap = match seal_pairing_bootstrap(
                                 ceremony,
                                 candidate_device,
                                 &cand_hpke,
                                 &user_controls,
                                 &domains,
                                 *eph_seed,
-                            )?;
+                            ) {
+                                Ok(sealed) => {
+                                    deliver_ceremony = Some(ceremony);
+                                    sealed
+                                }
+                                Err(err) => {
+                                    if let Ok(mut guard) = self.ceremonies.lock()
+                                        && let Some(e) = guard.approver_pairings.get_mut(&ceremony)
+                                    {
+                                        e.delivering = false;
+                                    }
+                                    return Err(err.into());
+                                }
+                            };
                             PairingWireResp::Approved { sealed_bootstrap }
                         }
                         Some((ApproverPairingPhase::Rejected, _)) => PairingWireResp::Rejected {
@@ -265,11 +352,21 @@ impl FabricNode {
                 }
             }
         };
-        inbound
+        let send_res = inbound
             .stream
             .send_frame(Bytes::from(resp.to_canonical_bytes()))
             .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
+            .map_err(|e| FabricError::Transport(e.to_string()));
+        if let Some(cid) = deliver_ceremony
+            && let Ok(mut guard) = self.ceremonies.lock()
+            && let Some(e) = guard.approver_pairings.get_mut(&cid)
+        {
+            e.delivering = false;
+            if send_res.is_ok() {
+                e.consumed = true;
+            }
+        }
+        send_res?;
         inbound.stream.close().await;
         Ok(())
     }
@@ -343,8 +440,11 @@ impl FabricNode {
         {
             return Err(FabricError::Unauthorized);
         }
-        // Apply claimer's UserControl chain so they are cryptographically authenticated.
+        // Apply claimer's own UserControl chain ONLY (reject foreign-user control smuggling).
         for uc in req.claimer_user_controls {
+            if uc.user != req.claimer_device.user {
+                return Err(FabricError::Unauthorized);
+            }
             self.node.apply_user_control(uc).await?;
         }
         if !self.node.is_device_active(req.claimer_device)? {
@@ -498,13 +598,14 @@ impl FabricNode {
                                     .into(),
                             }
                         } else {
-                            // Consume single-use assist secret atomically before disclosing bundles.
+                            // Consume single-use assist secret atomically (re-verifying expiry!) before disclosing bundles.
+                            let now_prove = self.node.env().monotonic_ms();
                             let consumed = self
                                 .ceremonies
                                 .lock()
                                 .ok()
                                 .and_then(|mut g| g.recovery_assist_secrets.remove(&assist_secret))
-                                .is_some();
+                                .is_some_and(|exp| exp > now_prove);
                             if !consumed {
                                 RecoveryWireResp::Rejected {
                                     reason: "recovery assist secret already used or expired".into(),
@@ -522,8 +623,8 @@ impl FabricNode {
                                         reason: err.to_string(),
                                     }
                                 } else {
-                                    let user_controls = self.node.user_control_records(user)?;
-                                    let domains = self.collect_domain_bootstrap_bundles(user)?;
+                                    let (user_controls, domains) =
+                                        self.collect_bootstrap_state(user)?;
                                     RecoveryWireResp::Recovered {
                                         user_controls,
                                         domains,
@@ -562,11 +663,27 @@ impl FabricNode {
         let ep = self.node.raw_net().local_endpoint_id();
         let offer = PairingOfferV1::sign(ceremony, secret, &dev, ep);
         let addrs = self.node.raw_net().local_addrs();
+        let now_mono = self.node.env().monotonic_ms();
         {
             let mut guard = self
                 .ceremonies
                 .lock()
                 .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            guard
+                .approver_pairings
+                .retain(|_, e| now_mono.saturating_sub(e.created_mono_ms) < PAIRING_OFFER_TTL_MS);
+            while guard.approver_pairings.len() >= MAX_ACTIVE_PAIRINGS {
+                if let Some(oldest) = guard
+                    .approver_pairings
+                    .iter()
+                    .min_by_key(|(_, e)| e.created_mono_ms)
+                    .map(|(k, _)| *k)
+                {
+                    guard.approver_pairings.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
             guard.approver_pairings.insert(
                 ceremony,
                 ApproverPairingEntry {
@@ -574,6 +691,9 @@ impl FabricNode {
                     secret,
                     phase: ApproverPairingPhase::Offered,
                     consumed: false,
+                    delivering: false,
+                    created_mono_ms: now_mono,
+                    seen_poll_nonces: BTreeSet::new(),
                     candidate_user: None,
                     candidate_device: None,
                     candidate_hpke: None,
@@ -774,6 +894,9 @@ impl FabricNode {
                 .approver_pairings
                 .get(&ceremony)
                 .ok_or(FabricError::Unauthorized)?;
+            if entry.phase != ApproverPairingPhase::Verified || entry.consumed {
+                return Err(FabricError::Unauthorized);
+            }
             (
                 entry.candidate_device.ok_or(FabricError::Unauthorized)?,
                 entry.candidate_hpke.ok_or(FabricError::Unauthorized)?,
@@ -1044,10 +1167,24 @@ impl FabricNode {
             return Err(FabricError::Unauthorized);
         };
 
+        // P2-2: Cryptographically verify `existing_user_controls` belong strictly to `user_identity`
+        // and form a valid signed UserControlState chain BEFORE choosing `next_seq` & signing with root key!
+        if existing_user_controls.is_empty()
+            || existing_user_controls
+                .iter()
+                .any(|uc| uc.user != user_identity.user_id)
+        {
+            stream.close().await;
+            return Err(FabricError::Unauthorized);
+        }
+        let mut verified_uc_state = UserControlState::default();
+        for uc in &existing_user_controls {
+            verified_uc_state.apply(uc.clone())?;
+        }
         let mut dev_seed = Zeroizing::new([0u8; 32]);
         self.node.env().fill_random(&mut *dev_seed);
         let new_dev = DeviceIdentity::from_seed(user_identity.user_id, *dev_seed);
-        let next_seq = existing_user_controls.len() as u64;
+        let next_seq = verified_uc_state.records.len() as u64;
         let c0 = UserControlRecordV1::sign(
             user_identity,
             next_seq,

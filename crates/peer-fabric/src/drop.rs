@@ -123,11 +123,16 @@ pub fn derive_user_drop_bucket(parent_domain: AccessDomainId, recipient: UserId)
     ))
 }
 
-/// Derives bucket-scoped L2 `RetentionPin` ID so distinct buckets never collide or truncate pins.
-fn derive_drop_pin_id(bucket: DropBucketId, envelope_bytes: &[u8]) -> RecordId {
+/// Derives `(parent_domain, bucket)`-scoped L2 `RetentionPin` ID so distinct spaces/buckets never
+/// collide or truncate pins (Wave 4C P0-1).
+fn derive_drop_pin_id(
+    parent_domain: AccessDomainId,
+    bucket: DropBucketId,
+    envelope_bytes: &[u8],
+) -> RecordId {
     RecordId::from_bytes(domain_separated_hash(
         PURPOSE_DROP_PIN_ID,
-        &[bucket.as_bytes(), envelope_bytes],
+        &[parent_domain.as_bytes(), bucket.as_bytes(), envelope_bytes],
     ))
 }
 
@@ -1119,10 +1124,22 @@ impl WireValue for OfflineDeliveryObligation {
 
 // ==================== Key Encoding Helpers for FabricKv ====================
 
-pub(crate) fn drop_item_kv_key(bucket: DropBucketId, seq: u64) -> Vec<u8> {
-    let mut k = Vec::with_capacity(40);
+pub(crate) fn drop_item_kv_key(
+    parent_domain: AccessDomainId,
+    bucket: DropBucketId,
+    seq: u64,
+) -> Vec<u8> {
+    let mut k = Vec::with_capacity(72);
+    k.extend_from_slice(parent_domain.as_bytes());
     k.extend_from_slice(bucket.as_bytes());
     k.extend_from_slice(&seq.to_be_bytes());
+    k
+}
+
+pub(crate) fn drop_seq_kv_key(parent_domain: AccessDomainId, bucket: DropBucketId) -> Vec<u8> {
+    let mut k = Vec::with_capacity(64);
+    k.extend_from_slice(parent_domain.as_bytes());
+    k.extend_from_slice(bucket.as_bytes());
     k
 }
 
@@ -1153,7 +1170,7 @@ pub(crate) fn decode_seq_u64(bytes: &[u8]) -> Result<u64, DecodeError> {
 // ==================== Drop Subsystem Runtime State ====================
 
 pub(crate) type ActiveQuotaPartition = (
-    Vec<((DropBucketId, u64), RecordId)>,
+    Vec<((AccessDomainId, DropBucketId, u64), RecordId)>,
     u64,
     BTreeMap<(AccessDomainId, DeviceRef), u64>,
 );
@@ -1193,12 +1210,12 @@ impl Drop for SubscriberGuard<'_> {
 #[derive(Default)]
 pub(crate) struct DropSubsystemState {
     pub quota: DropQuotaConfig,
-    /// Custodian stored metadata indexed by `(bucket, seq)`.
-    pub stored_items: BTreeMap<(DropBucketId, u64), DropStoredMeta>,
-    /// Next sequence number per bucket on custodian.
-    pub next_seq: BTreeMap<DropBucketId, u64>,
-    /// Live push subscribers per bucket (bounded channels, event-driven, zero polling).
-    pub subscribers: BTreeMap<DropBucketId, Vec<DropSubscriber>>,
+    /// Custodian stored metadata strictly namespaced by `(parent_domain, bucket, seq)` (P0-1).
+    pub stored_items: BTreeMap<(AccessDomainId, DropBucketId, u64), DropStoredMeta>,
+    /// Next sequence number per `(parent_domain, bucket)` on custodian.
+    pub next_seq: BTreeMap<(AccessDomainId, DropBucketId), u64>,
+    /// Live push subscribers per `(parent_domain, bucket)` (bounded channels, event-driven, zero polling).
+    pub subscribers: BTreeMap<(AccessDomainId, DropBucketId), Vec<DropSubscriber>>,
     pub next_subscriber_id: u64,
     /// Receiver durable cursors indexed by `(custodian, bucket)`.
     pub cursors: BTreeMap<(EndpointId, DropBucketId), DropCursorState>,
@@ -1243,19 +1260,27 @@ impl DropSubsystemState {
 
     pub fn find_active_pin_in_bucket(
         &self,
+        parent_domain: AccessDomainId,
         bucket: DropBucketId,
         pin_id: RecordId,
     ) -> Option<DropStoredMeta> {
         self.stored_items
-            .range((bucket, 0)..=(bucket, u64::MAX))
+            .range((parent_domain, bucket, 0)..=(parent_domain, bucket, u64::MAX))
             .find_map(|(_, meta)| (meta.pin_id == pin_id).then(|| meta.clone()))
     }
 
-    pub fn bucket_watermark(&self, bucket: DropBucketId) -> DropBucketWatermark {
+    pub fn bucket_watermark(
+        &self,
+        parent_domain: AccessDomainId,
+        bucket: DropBucketId,
+    ) -> DropBucketWatermark {
         let mut min_seq: u64 = 0;
         let mut max_seq: u64 = 0;
-        for (&(b, seq), _) in self.stored_items.range((bucket, 0)..=(bucket, u64::MAX)) {
-            if b != bucket {
+        for (&(p, b, seq), _) in self
+            .stored_items
+            .range((parent_domain, bucket, 0)..=(parent_domain, bucket, u64::MAX))
+        {
+            if p != parent_domain || b != bucket {
                 break;
             }
             if min_seq == 0 {
@@ -1265,7 +1290,7 @@ impl DropSubsystemState {
         }
         let latest = max_seq.max(
             self.next_seq
-                .get(&bucket)
+                .get(&(parent_domain, bucket))
                 .copied()
                 .unwrap_or(1)
                 .saturating_sub(1),
@@ -1279,6 +1304,7 @@ impl DropSubsystemState {
 
     pub fn register_subscriber(
         &mut self,
+        parent_domain: AccessDomainId,
         buckets: &BTreeSet<DropBucketId>,
         tx: mpsc::Sender<DropStreamFrame>,
     ) -> u64 {
@@ -1286,7 +1312,7 @@ impl DropSubsystemState {
         self.next_subscriber_id = self.next_subscriber_id.saturating_add(1);
         for &b in buckets {
             self.subscribers
-                .entry(b)
+                .entry((parent_domain, b))
                 .or_default()
                 .push(DropSubscriber { id, tx: tx.clone() });
         }
@@ -1300,8 +1326,14 @@ impl DropSubsystemState {
         });
     }
 
-    pub fn push_to_subscribers(&mut self, bucket: DropBucketId, frame: DropStreamFrame) {
-        if let Some(subs) = self.subscribers.get_mut(&bucket) {
+    pub fn push_to_subscribers(
+        &mut self,
+        parent_domain: AccessDomainId,
+        bucket: DropBucketId,
+        frame: DropStreamFrame,
+    ) {
+        let key = (parent_domain, bucket);
+        if let Some(subs) = self.subscribers.get_mut(&key) {
             subs.retain(|s| match s.tx.try_send(frame.clone()) {
                 Ok(()) => true,
                 // Bounded backpressure: slow or closed subscribers are pruned cleanly (never OOM!).
@@ -1310,7 +1342,7 @@ impl DropSubsystemState {
                 }
             });
             if subs.is_empty() {
-                self.subscribers.remove(&bucket);
+                self.subscribers.remove(&key);
             }
         }
     }
@@ -1318,13 +1350,13 @@ impl DropSubsystemState {
 
 /// Pure helper producing `FabricKvOp`s to clean up expired custodian items (NEVER active pins!).
 pub(crate) fn expired_item_delete_ops(
-    expired: &[((DropBucketId, u64), RecordId)],
+    expired: &[((AccessDomainId, DropBucketId, u64), RecordId)],
 ) -> Vec<FabricKvOp> {
     expired
         .iter()
-        .map(|&((bucket, seq), _)| FabricKvOp::Delete {
+        .map(|&((parent_domain, bucket, seq), _)| FabricKvOp::Delete {
             bucket: FABRIC_BUCKET_DROP_ITEMS,
-            key: drop_item_kv_key(bucket, seq),
+            key: drop_item_kv_key(parent_domain, bucket, seq),
         })
         .collect()
 }
@@ -1377,7 +1409,7 @@ impl crate::engine::FabricNode {
                 .await?;
             for (_, val) in page.entries {
                 if let Ok(meta) = DropStoredMeta::from_canonical_bytes(&val) {
-                    stored_items.insert((meta.bucket, meta.seq), meta);
+                    stored_items.insert((meta.parent_domain, meta.bucket, meta.seq), meta);
                 }
             }
             match page.next_cursor {
@@ -1386,7 +1418,7 @@ impl crate::engine::FabricNode {
             }
         }
 
-        // 2. Recover custodian per-bucket next_seq
+        // 2. Recover custodian per-(parent_domain, bucket) next_seq
         let mut next_seq = BTreeMap::new();
         let mut cursor = None;
         loop {
@@ -1394,11 +1426,18 @@ impl crate::engine::FabricNode {
                 .scan_prefix(FABRIC_BUCKET_DROP_SEQ, Vec::new(), cursor, 256)
                 .await?;
             for (k, val) in page.entries {
-                if k.len() == 32
-                    && let Ok(arr) = <[u8; 32]>::try_from(k.as_slice())
+                if k.len() == 64
+                    && let Ok(parent_arr) = <[u8; 32]>::try_from(&k[..32])
+                    && let Ok(bucket_arr) = <[u8; 32]>::try_from(&k[32..])
                     && let Ok(seq) = decode_seq_u64(&val)
                 {
-                    next_seq.insert(DropBucketId::from_bytes(arr), seq);
+                    next_seq.insert(
+                        (
+                            AccessDomainId::from_bytes(parent_arr),
+                            DropBucketId::from_bytes(bucket_arr),
+                        ),
+                        seq,
+                    );
                 }
             }
             match page.next_cursor {
@@ -1536,7 +1575,23 @@ impl crate::engine::FabricNode {
             .lock()
             .map(|st| {
                 st.stored_items
-                    .range((bucket, 0)..=(bucket, u64::MAX))
+                    .keys()
+                    .filter(|(_, b, _)| *b == bucket)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn custodian_stored_count_in_parent(
+        &self,
+        parent_domain: AccessDomainId,
+        bucket: DropBucketId,
+    ) -> usize {
+        self.drop
+            .lock()
+            .map(|st| {
+                st.stored_items
+                    .range((parent_domain, bucket, 0)..=(parent_domain, bucket, u64::MAX))
                     .count()
             })
             .unwrap_or(0)
@@ -1673,7 +1728,7 @@ impl crate::engine::FabricNode {
         let envelope_bytes = Bytes::from(envelope.to_canonical_bytes());
         let byte_len = envelope_bytes.len() as u64;
         let envelope_digest = derive_content_hash(&envelope_bytes);
-        let pin_id = derive_drop_pin_id(bucket, &envelope_bytes);
+        let pin_id = derive_drop_pin_id(parent_domain, bucket, &envelope_bytes);
 
         let _drop_gate = self.drop_write_gate.lock().await;
 
@@ -1688,10 +1743,14 @@ impl crate::engine::FabricNode {
             if envelope_bytes.len() > st.quota.max_envelope_bytes {
                 return Ok(crate::wire::PeerLinkResp::DropRejected);
             }
-            let existing = st.find_active_pin_in_bucket(bucket, pin_id);
+            let existing = st.find_active_pin_in_bucket(parent_domain, bucket, pin_id);
             let (_, total_act, per_up) = st.partition_expired_and_active(&self.node)?;
             let up_act = per_up.get(&(parent_domain, peer)).copied().unwrap_or(0);
-            let next = st.next_seq.get(&bucket).copied().unwrap_or(1);
+            let next = st
+                .next_seq
+                .get(&(parent_domain, bucket))
+                .copied()
+                .unwrap_or(1);
             (st.quota, existing, total_act, up_act, next)
         };
 
@@ -1746,12 +1805,12 @@ impl crate::engine::FabricNode {
         let fabric_ops = vec![
             FabricKvOp::Put {
                 bucket: FABRIC_BUCKET_DROP_ITEMS,
-                key: drop_item_kv_key(bucket, seq),
+                key: drop_item_kv_key(parent_domain, bucket, seq),
                 value: Bytes::from(meta.to_canonical_bytes()),
             },
             FabricKvOp::Put {
                 bucket: FABRIC_BUCKET_DROP_SEQ,
-                key: bucket.as_bytes().to_vec(),
+                key: drop_seq_kv_key(parent_domain, bucket),
                 value: encode_seq_u64(next_seq_val),
             },
         ];
@@ -1771,9 +1830,10 @@ impl crate::engine::FabricNode {
 
         // ONLY AFTER durable L2 RetentionPinReceipt: update in-memory index, notify live subscribers, sign DurableAckV1!
         if let Ok(mut st) = self.drop.lock() {
-            st.stored_items.insert((bucket, seq), meta);
-            st.next_seq.insert(bucket, next_seq_val);
+            st.stored_items.insert((parent_domain, bucket, seq), meta);
+            st.next_seq.insert((parent_domain, bucket), next_seq_val);
             st.push_to_subscribers(
+                parent_domain,
                 bucket,
                 DropStreamFrame::Item {
                     bucket,
@@ -1869,25 +1929,27 @@ impl crate::engine::FabricNode {
                 .drop
                 .lock()
                 .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
-            let sub_id = st.register_subscriber(&unique_buckets, tx);
+            let sub_id = st.register_subscriber(parent_domain, &unique_buckets, tx);
             let mut watermarks = Vec::with_capacity(dedup_subs.len());
             let mut backlog = Vec::new();
             for sub in &dedup_subs {
-                watermarks.push(st.bucket_watermark(sub.bucket));
+                watermarks.push(st.bucket_watermark(parent_domain, sub.bucket));
                 let start_after =
                     if sub.known_boot_epoch != 0 && sub.known_boot_epoch != custodian_boot_epoch {
                         0
                     } else {
                         sub.after_seq
                     };
-                for (&(b, _seq), meta) in st
-                    .stored_items
-                    .range((sub.bucket, start_after.saturating_add(1))..=(sub.bucket, u64::MAX))
-                {
-                    if b != sub.bucket {
+                for (&(p, b, _seq), meta) in st.stored_items.range(
+                    (parent_domain, sub.bucket, start_after.saturating_add(1))
+                        ..=(parent_domain, sub.bucket, u64::MAX),
+                ) {
+                    if p != parent_domain || b != sub.bucket {
                         break;
                     }
-                    backlog.push(meta.clone());
+                    if meta.parent_domain == parent_domain {
+                        backlog.push(meta.clone());
+                    }
                 }
             }
             (sub_id, watermarks, backlog)
@@ -1987,17 +2049,37 @@ impl crate::engine::FabricNode {
         let clamped_req_ttl = ttl_ms.min(MAX_DROP_TTL_MS);
         let envelope_bytes = envelope.to_canonical_bytes();
         let envelope_digest = derive_content_hash(&envelope_bytes);
-        let (verified, resp) = self
-            .send_peer_request_verified(
-                custodian,
-                crate::wire::PeerLinkReq::DropPut {
-                    parent_domain,
-                    bucket,
-                    envelope: Box::new(envelope),
-                    ttl_ms: clamped_req_ttl,
-                },
-            )
-            .await?;
+        // P2-1: Authenticate custodian FIRST and verify membership in `parent_domain` BEFORE
+        // sending any blind envelope or bucket ID (prevents cross-Space metadata leakage!).
+        let (verified, stream) = self.open_authenticated_peer_stream(custodian).await?;
+        if self
+            .node
+            .effective_role(parent_domain, verified.peer.user)?
+            .is_none()
+        {
+            stream.close().await;
+            return Ok(DropPutDecision::Unauthorized);
+        }
+        let req = crate::wire::PeerLinkReq::DropPut {
+            parent_domain,
+            bucket,
+            envelope: Box::new(envelope),
+            ttl_ms: clamped_req_ttl,
+        };
+        stream
+            .send_frame(Bytes::from(req.to_canonical_bytes()))
+            .await
+            .map_err(|e| crate::engine::FabricError::Transport(e.to_string()))?;
+        let resp_bytes = stream
+            .recv_frame()
+            .await
+            .map_err(|e| crate::engine::FabricError::Transport(e.to_string()))?
+            .ok_or_else(|| {
+                crate::engine::FabricError::Transport("drop put stream closed before reply".into())
+            })?;
+        stream.close().await;
+        let resp = crate::wire::PeerLinkResp::from_canonical_bytes(&resp_bytes)
+            .map_err(node_substrate::KernelError::from)?;
         match resp {
             crate::wire::PeerLinkResp::DropPutOk {
                 ack,
@@ -2101,6 +2183,7 @@ impl crate::engine::FabricNode {
             .ok_or_else(|| {
                 crate::engine::FabricError::Transport("drop subscribe closed before hello".into())
             })?;
+        let subscribed_set: BTreeSet<DropBucketId> = buckets.iter().copied().collect();
         let hello = DropStreamFrame::from_canonical_bytes(&hello_bytes)
             .map_err(node_substrate::KernelError::from)?;
         let custodian_boot_epoch = match hello {
@@ -2108,8 +2191,13 @@ impl crate::engine::FabricNode {
                 custodian_boot_epoch,
                 watermarks,
             } => {
-                self.process_drop_hello(custodian, custodian_boot_epoch, &watermarks)
-                    .await?;
+                self.process_drop_hello(
+                    custodian,
+                    custodian_boot_epoch,
+                    &watermarks,
+                    &subscribed_set,
+                )
+                .await?;
                 custodian_boot_epoch
             }
             DropStreamFrame::Unauthorized => return Err(crate::engine::FabricError::Unauthorized),
@@ -2131,6 +2219,10 @@ impl crate::engine::FabricNode {
                 else {
                     break;
                 };
+                // P2-4: Reject unsolicited items for buckets not in this subscription!
+                if !subscribed_set.contains(&bucket) {
+                    break;
+                }
                 // INV-25: NEVER skip an unpersisted item (`seq = N`) and advance cursor on `N+1`!
                 // Any transient/full-queue/lock failure breaks & closes the stream so reconnect retries `N`.
                 if fabric
@@ -2157,6 +2249,7 @@ impl crate::engine::FabricNode {
         custodian: EndpointId,
         custodian_boot_epoch: u64,
         watermarks: &[DropBucketWatermark],
+        subscribed_buckets: &BTreeSet<DropBucketId>,
     ) -> Result<(), crate::engine::FabricError> {
         let mut cursor_ops = Vec::new();
         let mut staged_cursors = Vec::new();
@@ -2169,6 +2262,9 @@ impl crate::engine::FabricNode {
                 .lock()
                 .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
             for wm in watermarks {
+                if !subscribed_buckets.contains(&wm.bucket) {
+                    continue;
+                }
                 let prev = st
                     .cursors
                     .get(&(custodian, wm.bucket))
@@ -2392,11 +2488,16 @@ impl crate::engine::FabricNode {
                         // Write-once immutability: never overwrite an already-registered PhaseSecret!
                         continue;
                     }
-                    self.node
+                    if self
+                        .node
                         .register_phase_secret(*child_domain, cid, PhaseSecret::from_bytes(raw_sec))
-                        .await?;
+                        .await
+                        .is_err()
+                    {
+                        return Ok(UserPayloadApplyOutcome::Rejected);
+                    }
                 }
-                self.join_domain_topic(*child_domain).await?;
+                self.refresh_or_leave_domain_topic(*child_domain).await?;
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "watch channel may have no subscribers"
@@ -2482,6 +2583,30 @@ impl crate::engine::FabricNode {
                 if domain_controls.iter().any(|dc| dc.domain != *domain) {
                     return Ok(UserPayloadApplyOutcome::Rejected);
                 }
+                // P0-3: Verify strict parent_domain binding BEFORE applying ANY domain_controls!
+                // A `PhaseSecretUpdate` delivered via `user_env.parent_domain` may ONLY target
+                // `user_env.parent_domain` itself (root) or a managed child whose `parent_domain == user_env.parent_domain`.
+                let existing_dom = self.node.domain_state(*domain)?;
+                let genesis_parent_ok = match &existing_dom {
+                    Some(dom_state) => match dom_state.genesis.parent_domain {
+                        Some(pid) => pid == user_env.parent_domain,
+                        None => *domain == user_env.parent_domain,
+                    },
+                    None => match domain_controls.first().map(|dc| &dc.op) {
+                        Some(DomainControlOp::Genesis { spec, .. }) => {
+                            spec.domain == *domain
+                                && match spec.parent_domain {
+                                    Some(pid) => pid == user_env.parent_domain,
+                                    None => *domain == user_env.parent_domain,
+                                }
+                        }
+                        _ => return Ok(UserPayloadApplyOutcome::PendingDependency),
+                    },
+                };
+                if !genesis_parent_ok {
+                    return Ok(UserPayloadApplyOutcome::Rejected);
+                }
+                // Only the Domain Owner rotates & distributes PhaseSecrets (plus L1 verifies phase_secret_commit).
                 if !domain_controls.is_empty() {
                     let preview_role = match self.node.preview_domain_controls_effective_role(
                         *domain,
@@ -2499,12 +2624,12 @@ impl crate::engine::FabricNode {
                         }
                         Err(_) => return Ok(UserPayloadApplyOutcome::Rejected),
                     };
-                    if !preview_role.is_some_and(Role::is_manager_or_owner) {
+                    if preview_role != Some(Role::Owner) {
                         return Ok(UserPayloadApplyOutcome::Rejected);
                     }
                 } else {
                     let role = self.node.effective_role(*domain, user_env.uploader.user)?;
-                    if !role.is_some_and(Role::is_manager_or_owner) {
+                    if role != Some(Role::Owner) {
                         return Ok(UserPayloadApplyOutcome::Rejected);
                     }
                 }
@@ -2537,18 +2662,17 @@ impl crate::engine::FabricNode {
                     }
                 }
 
-                // Enforce parent-domain binding if child domain, and confirm both uploader and local member authority.
-                if let Some(dom_state) = self.node.domain_state(*domain)?
-                    && let Some(pid) = dom_state.genesis.parent_domain
-                    && pid != user_env.parent_domain
-                {
-                    return Ok(UserPayloadApplyOutcome::Rejected);
+                // Re-verify post-commit authority & parent binding before registering phase secrets.
+                if let Some(dom_state) = self.node.domain_state(*domain)? {
+                    let parent_ok = match dom_state.genesis.parent_domain {
+                        Some(pid) => pid == user_env.parent_domain,
+                        None => *domain == user_env.parent_domain,
+                    };
+                    if !parent_ok {
+                        return Ok(UserPayloadApplyOutcome::Rejected);
+                    }
                 }
-                if !self
-                    .node
-                    .effective_role(*domain, user_env.uploader.user)?
-                    .is_some_and(Role::is_manager_or_owner)
-                {
+                if self.node.effective_role(*domain, user_env.uploader.user)? != Some(Role::Owner) {
                     return Ok(UserPayloadApplyOutcome::Rejected);
                 }
 
@@ -2565,12 +2689,18 @@ impl crate::engine::FabricNode {
                     if self.node.domain_phase_secret(*domain, cid)?.is_some() {
                         continue;
                     }
-                    self.node
+                    // L1 verifies cryptographic `phase_secret_commit`; reject forged secrets cleanly.
+                    if self
+                        .node
                         .register_phase_secret(*domain, cid, PhaseSecret::from_bytes(raw_sec))
-                        .await?;
+                        .await
+                        .is_err()
+                    {
+                        return Ok(UserPayloadApplyOutcome::Rejected);
+                    }
                     made_progress = true;
                 }
-                self.join_domain_topic(*domain).await?;
+                self.refresh_or_leave_domain_topic(*domain).await?;
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "watch channel may have no subscribers"
@@ -2743,6 +2873,11 @@ impl crate::engine::FabricNode {
                         if let Ok(mut st) = self.drop.lock() {
                             st.cursors.insert((custodian, bucket), next_cursor);
                         }
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort topic refresh/leave after drop domain control"
+                        )]
+                        let _ = self.refresh_or_leave_domain_topic(dom).await;
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "watch channel may have no subscribers"
@@ -2946,6 +3081,11 @@ impl crate::engine::FabricNode {
                                 }
                                 progressed = true;
                                 admitted_total = admitted_total.saturating_add(1);
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "best-effort topic refresh/leave after pending domain control drain"
+                                )]
+                                let _ = self.refresh_or_leave_domain_topic(dom).await;
                                 #[expect(
                                     clippy::let_underscore_must_use,
                                     reason = "watch channel may have no subscribers"

@@ -508,12 +508,12 @@ impl WireValue for PeerLinkReq {
                 for _ in 0..nr {
                     offered_records.push(SignedRecordV1::decode(decoder)?);
                 }
-                let nc = decoder.bounded_array_len_max(512)?;
+                let nc = decoder.bounded_array_len_max(2048)?;
                 let mut offered_domain_controls = Vec::new();
                 for _ in 0..nc {
                     offered_domain_controls.push(DomainControlRecordV1::decode(decoder)?);
                 }
-                let nu = decoder.bounded_array_len_max(512)?;
+                let nu = decoder.bounded_array_len_max(2048)?;
                 let mut offered_user_controls = Vec::new();
                 for _ in 0..nu {
                     offered_user_controls.push(UserControlRecordV1::decode(decoder)?);
@@ -573,6 +573,8 @@ pub struct SyncResponsePayload {
     pub durable_ack: Option<DurableAckV1>,
     /// HPKE-sealed `PhaseSecret` envelopes bound strictly to `(domain, phase, recipient_device)` (S3).
     pub phase_secret_envelopes: Vec<(DomainControlId, HpkeBox)>,
+    /// True when responder truncated `missing_records` to stay within per-round Sync frame limits.
+    pub has_more_records: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -595,7 +597,7 @@ impl WireValue for PeerLinkResp {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
             Self::Sync(payload) => {
-                encoder.array(13);
+                encoder.array(14);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 encoder.array(payload.user_controls.len() as u64);
@@ -623,6 +625,7 @@ impl WireValue for PeerLinkResp {
                     cid.encode(encoder);
                     boxed.encode(encoder);
                 }
+                encoder.boolean(payload.has_more_records);
             }
             Self::FetchChunks { chunks } => {
                 encoder.array(3);
@@ -666,17 +669,17 @@ impl WireValue for PeerLinkResp {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(13)?;
+        let len = decoder.bounded_array_len_max(14)?;
         SchemaVersion::decode(decoder)?;
         let tag = decoder.unsigned()?;
         match (tag, len) {
-            (0, 13) => {
-                let nu = decoder.bounded_array_len_max(512)?;
+            (0, 14) => {
+                let nu = decoder.bounded_array_len_max(2048)?;
                 let mut user_controls = Vec::new();
                 for _ in 0..nu {
                     user_controls.push(UserControlRecordV1::decode(decoder)?);
                 }
-                let nc = decoder.bounded_array_len_max(512)?;
+                let nc = decoder.bounded_array_len_max(2048)?;
                 let mut domain_controls = Vec::new();
                 for _ in 0..nc {
                     domain_controls.push(DomainControlRecordV1::decode(decoder)?);
@@ -704,6 +707,7 @@ impl WireValue for PeerLinkResp {
                     }
                     phase_secret_envelopes.push((cid, boxed));
                 }
+                let has_more_records = decoder.boolean()?;
                 Ok(Self::Sync(Box::new(SyncResponsePayload {
                     user_controls,
                     domain_controls,
@@ -716,6 +720,7 @@ impl WireValue for PeerLinkResp {
                     remote_aoi_version,
                     durable_ack,
                     phase_secret_envelopes,
+                    has_more_records,
                 })))
             }
             (1, 3) => {

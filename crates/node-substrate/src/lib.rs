@@ -60,3 +60,49 @@ pub use replica_kernel::{
     hpke_seal, open_pairing_bootstrap, phase_secret_to_bytes, seal_pairing_bootstrap,
     split_fastcdc, verify_ed25519,
 };
+
+/// Loads an AEAD-sealed 32-byte seed from `(ns, key)` under the OS `KeyPort` master key,
+/// or generates and seals a fresh 32-byte seed if absent (never stores endpoint keys in plaintext).
+pub async fn load_or_create_sealed_seed_32(
+    store: &std::sync::Arc<dyn RawStorePort>,
+    key_port: &std::sync::Arc<dyn KeyPort>,
+    env: &dyn EnvPort,
+    ns: KvNamespace,
+    key: &[u8],
+) -> Result<[u8; 32], HalError> {
+    let master_key = key_port.load_or_create_master_key().await?;
+    let sym_key = SymmetricKey::from_bytes(*master_key);
+    let mut aad = Vec::with_capacity(28 + key.len());
+    aad.extend_from_slice(b"noosalt/sealed-seed/v1:");
+    aad.extend_from_slice(key);
+    if let Some(bytes) = store.get(ns, key).await? {
+        let boxed = AeadBox::from_canonical_bytes(&bytes)
+            .map_err(|_| HalError::Store("corrupt sealed 32-byte seed".into()))?;
+        let plain = aead_decrypt(&sym_key, &boxed, &aad)
+            .map_err(|_| HalError::Key("failed to unseal 32-byte seed".into()))?;
+        if plain.len() != 32 {
+            return Err(HalError::Store(format!(
+                "corrupt unsealed 32-byte seed (got {} bytes)",
+                plain.len()
+            )));
+        }
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&plain);
+        return Ok(seed);
+    }
+    let mut fresh = [0u8; 32];
+    let mut nonce = [0u8; 24];
+    env.fill_random(&mut fresh);
+    env.fill_random(&mut nonce);
+    let boxed = aead_encrypt(&sym_key, ObjectNonce::from_bytes(nonce), &aad, &fresh)
+        .map_err(|_| HalError::Key("failed to seal 32-byte seed".into()))?;
+    store
+        .commit_batch(vec![KvWriteOp::Put {
+            ns,
+            key: key.to_vec(),
+            value: bytes::Bytes::from(boxed.to_canonical_bytes()),
+        }])
+        .await?;
+    store.flush_durable().await?;
+    Ok(fresh)
+}
