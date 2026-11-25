@@ -1463,7 +1463,29 @@ impl ProcessManager {
                 )
                 .await
                 {
-                    Ok(pkg) if pkg.manifest.provides_contract(CONTRACT_SURFACE_DESKTOP) => {
+                    Ok(pkg)
+                        if {
+                            let surface_unit = match binding
+                                .target_unit_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                Some(uid) => pkg
+                                    .manifest
+                                    .unit(uid)
+                                    .filter(|u| u.kind == UnitKind::Surface),
+                                None => pkg
+                                    .manifest
+                                    .units
+                                    .iter()
+                                    .find(|u| u.kind == UnitKind::Surface),
+                            };
+                            surface_unit.is_some_and(|u| {
+                                u.provides.iter().any(|p| p == CONTRACT_SURFACE_DESKTOP)
+                            })
+                        } =>
+                    {
                         (pkg, binding.target_unit_id.clone())
                     }
                     _ => (
@@ -1763,6 +1785,7 @@ impl ProcessManager {
         approved_capabilities: Vec<String>,
         availability: PackageAvailabilityScope,
         installed_at_ms: u64,
+        expected_source_hash_hex: Option<&str>,
     ) -> Result<PackageInstallOutcome, VfsError> {
         let proc_ref = self.ensure_pkg_manage(pid)?;
         let target_space = proc_ref.require_space()?;
@@ -1770,7 +1793,7 @@ impl ProcessManager {
             Some(raw) => Some(parse_space_id_hex(raw)?),
             None => None,
         };
-        Box::pin(self.install_or_update_package(
+        Box::pin(self.install_or_update_package_checked(
             target_space,
             source_space,
             app_id,
@@ -1778,6 +1801,7 @@ impl ProcessManager {
             approved_capabilities,
             availability,
             installed_at_ms,
+            expected_source_hash_hex,
         ))
         .await
     }
@@ -2397,7 +2421,19 @@ impl ProcessManager {
         {
             return Err(VfsError::PermissionDenied);
         }
-        let unit_id = narrow_package_to_surface_unit(&mut resolved_pkg, None)?;
+        let matched_unit_id = resolved_pkg
+            .manifest
+            .units
+            .iter()
+            .find(|u| {
+                u.kind == UnitKind::Surface
+                    && u.triggers.iter().any(|t| {
+                        matches!(t, UnitTrigger::Intent { id, .. } if id == &chosen_cand.handler_id)
+                    })
+            })
+            .map(|u| u.id.clone());
+        let unit_id =
+            narrow_package_to_surface_unit(&mut resolved_pkg, matched_unit_id.as_deref())?;
         let launch_mode = resolved_pkg.manifest.launch_mode;
         let resolved_source_space = resolved_pkg.source_space;
 
@@ -2905,7 +2941,7 @@ impl ProcessManager {
         let (resolved, unit, can_write) = self
             .prepare_service_unit_unlocked(space, source_space_hex, app_id, unit_id_trimmed)
             .await?;
-        if unit.kind == UnitKind::Service
+        if matches!(unit.kind, UnitKind::Service | UnitKind::Oneshot)
             && let Some(pid) =
                 self.find_running_service_unit(space, resolved.source_space, app_id, &unit.id)?
         {

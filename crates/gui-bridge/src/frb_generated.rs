@@ -1550,6 +1550,7 @@ fn wire__crate__api__pkg_install_or_update_impl(
             let api_availability =
                 <crate::api::dto::runtime::PackageAvailabilityDto>::sse_decode(&mut deserializer);
             let api_installed_at_ms = <u64>::sse_decode(&mut deserializer);
+            let api_expected_source_hash_hex = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
@@ -1563,6 +1564,7 @@ fn wire__crate__api__pkg_install_or_update_impl(
                             api_approved_capabilities,
                             api_availability,
                             api_installed_at_ms,
+                            api_expected_source_hash_hex,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)

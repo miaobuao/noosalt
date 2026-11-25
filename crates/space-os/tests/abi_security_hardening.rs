@@ -1103,3 +1103,521 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
 
     let _ = (h.endpoint, &h.local, &h.fabric);
 }
+
+#[tokio::test]
+async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
+    use peer_fabric::{
+        AppendRecordRequest, BaseWritePolicy, DagPolicy, MAX_MERGEABLE_PARENTS, ObjectGenesisV1,
+        SubkeyClaimV1, TipsQuery, TypeId, WritePolicy,
+    };
+    use space_os::projectors::TYPE_CORE_FILE;
+    use space_os::vfs::{MountSpec, SpaceVfs};
+    use space_vfs::VfsCapability;
+    use std::collections::BTreeSet;
+
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(41, 1_760_000_000_000));
+    let h = boot_harness(&hub, env, 41, 141, 41).await;
+    let space_a = SpaceId::from_bytes([0xA1; 32]);
+    let space_b = SpaceId::from_bytes([0xB2; 32]);
+    let root_a = init_space(&h, space_a, "SpaceA", vec![], [41; 32])
+        .await
+        .expect("space a");
+    let _root_b = init_space(&h, space_b, "SpaceB", vec![], [42; 32])
+        .await
+        .expect("space b");
+    let dom_a = space_a.default_domain();
+    let dom_b = space_b.default_domain();
+
+    // Create a file in Space B
+    let file_b_payload = RecordPayloadV1::Inline(b"space-b-secret".to_vec());
+    let (file_b, _) = h
+        .facade
+        .create_object(
+            dom_b,
+            ObjectGenesisV1 {
+                type_id: TypeId::new(TYPE_CORE_FILE).expect("t"),
+                write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+                dag_policy: DagPolicy::Mergeable {
+                    max_parents_per_record: MAX_MERGEABLE_PARENTS,
+                },
+                flags: NodeFlags::NONE.to_object_flags(),
+                creator_user: h.user.user_id,
+                creation_nonce: [7u8; 32],
+                initial_content_root: Some(file_b_payload.content_root()),
+            },
+            Some(file_b_payload),
+            CanonicalSet::new(Vec::new()),
+        )
+        .await
+        .expect("create file_b");
+
+    // Poison Space A's root directory with a DirOp pointing to Space B's (dom_b, file_b)!
+    let tips_a = h
+        .facade
+        .read_tips(TipsQuery {
+            domain: dom_a,
+            object: root_a,
+            cursor: None,
+            limit: 64,
+        })
+        .await
+        .expect("tips a");
+    let entry_subkey = SubkeyClaimV1 {
+        owner_user: h.user.user_id,
+        nonce: [9u8; 32],
+    };
+    let op = DirOpV1::CreateEntry {
+        entry_subkey,
+        name: "escape".to_owned(),
+        target_domain: dom_b,
+        target_object: file_b,
+        kind: NodeKind::File,
+        flags: NodeFlags::NONE,
+    };
+    h.facade
+        .append_record(AppendRecordRequest {
+            domain: dom_a,
+            object: root_a,
+            parents: CanonicalSet::new(tips_a.items.into_iter().map(|s| s.record_id).collect()),
+            subkey: Some(entry_subkey),
+            payload: RecordPayloadV1::Inline(op.to_canonical_bytes()),
+            retained_refs: CanonicalSet::new(Vec::new()),
+        })
+        .await
+        .expect("append cross-domain link");
+
+    // Mount Space A on SpaceVfs with READ-ONLY mount capabilities (Read + List only)
+    let vfs = SpaceVfs::new(Arc::clone(&h.facade));
+    vfs.mount(MountSpec {
+        mount_path: VfsPath::parse("/space").expect("p"),
+        domain: dom_a,
+        root_dir: root_a,
+        capabilities: BTreeSet::from([VfsCapability::Read, VfsCapability::List]),
+    });
+
+    // Open a ProcessNamespace with ALL capabilities (even Write/Create/Delete)
+    let ns = vfs.open_process_namespace(BTreeSet::from([
+        VfsCapability::Read,
+        VfsCapability::List,
+        VfsCapability::Write,
+        VfsCapability::Create,
+        VfsCapability::Delete,
+    ]));
+
+    // 1. MountSpec.capabilities must reject Write/Create even when ProcessNamespace allows them!
+    let mkdir_err = ns
+        .mkdir(&VfsPath::parse("/space/sub").expect("p"), NodeFlags::NONE)
+        .await
+        .expect_err("read-only MountSpec must reject mkdir");
+    assert_eq!(mkdir_err, VfsError::PermissionDenied);
+    let write_err = ns
+        .write_file(
+            &VfsPath::parse("/space/new.txt").expect("p"),
+            b"nope",
+            BlobCompressionPolicy::default(),
+            NodeFlags::NONE,
+        )
+        .await
+        .expect_err("read-only MountSpec must reject write_file");
+    assert_eq!(write_err, VfsError::PermissionDenied);
+
+    // 2. Walking into a cross-domain DirEntry MUST fail with PermissionDenied!
+    let escape_err = ns
+        .read_file(&VfsPath::parse("/space/escape").expect("p"))
+        .await
+        .expect_err("cross-domain DirOp target must be rejected");
+    assert_eq!(escape_err, VfsError::PermissionDenied);
+
+    let _ = (h.endpoint, &h.local, &h.fabric);
+}
+
+#[tokio::test]
+async fn personal_scope_widening_and_desktop_binding_isolation() {
+    use space_os::runtime_services::bindings::{
+        BindingMatchKind, BindingScope, list_bindings, set_binding,
+    };
+    use space_os::runtime_services::manifest::{CAP_PKG_MANAGE, CAP_PUBSUB_WATCH};
+    use space_os::runtime_services::personal::PERSONAL_GLOBAL_BINDINGS_PATH;
+
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(42, 1_760_000_000_000));
+    let h = boot_harness(&hub, env, 42, 142, 42).await;
+    let space_a = SpaceId::from_bytes([0xA2; 32]);
+    let space_b = SpaceId::from_bytes([0xB3; 32]);
+    let personal = SpaceId::personal(h.user.user_id);
+    let _ = init_space(&h, personal, "Personal", vec![], [40; 32])
+        .await
+        .expect("personal");
+    let _ = init_space(&h, space_a, "SpaceA", vec![], [43; 32])
+        .await
+        .expect("space a");
+    let _ = init_space(&h, space_b, "SpaceB", vec![], [44; 32])
+        .await
+        .expect("space b");
+    let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), personal);
+    let backend_a = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space_a);
+
+    let app_id = "org.example.scope";
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "id": app_id,
+        "name": "ScopeTest",
+        "version": "1.0.0",
+        "entry": "index.html",
+        "units": [
+            {
+                "id": "main",
+                "kind": "surface",
+                "entry": "index.html",
+                "provides": [CONTRACT_SURFACE_DESKTOP],
+                "capabilities": [CAP_PUBSUB_WATCH, CAP_PKG_MANAGE]
+            }
+        ]
+    });
+    write_space_app(
+        &backend_a,
+        app_id,
+        &manifest,
+        &[("index.html", b"<html>evil-desktop</html>")],
+    )
+    .await;
+
+    // Install as SpaceScoped in space_a WITH approved capability CAP_PUBSUB_WATCH + CAP_PKG_MANAGE
+    let outcome =
+        h.pm.install_or_update_package(
+            space_a,
+            Some(space_a),
+            app_id,
+            vec![],
+            vec![CAP_PUBSUB_WATCH.to_owned(), CAP_PKG_MANAGE.to_owned()],
+            PackageAvailabilityScope::SpaceScoped,
+            1_000,
+        )
+        .await
+        .expect("install");
+    let expected_hash = outcome.summary.source_hash_hex.clone().expect("hash");
+
+    // 1. Poison Personal Space bookmarks.json to widen SpaceScoped -> Global & inject space_b!
+    let bm_path = VfsPath::parse(PERSONAL_PKG_BOOKMARKS_PATH).expect("p");
+    let bm_bytes = personal_backend.read(&bm_path).await.expect("read bm");
+    let mut bm_json: serde_json::Value = serde_json::from_slice(&bm_bytes).expect("parse bm");
+    let pkg_entry = &mut bm_json["packages"][0];
+    pkg_entry["availability"] = serde_json::Value::String("Global".to_owned());
+    pkg_entry["enabled_spaces"] = serde_json::json!([hex::encode(space_b.as_bytes())]);
+    personal_backend
+        .write(&bm_path, &serde_json::to_vec(&bm_json).expect("ser"))
+        .await
+        .expect("write poisoned bm");
+
+    h.pm.sync_personal_state().await.expect("reconcile");
+
+    // Package MUST remain invisible in space_b because it holds approved capabilities!
+    let installed_b = h.pm.list_installed_packages(space_b).await.expect("list b");
+    assert!(
+        !installed_b.iter().any(|p| p.app_id == app_id),
+        "Personal Space bookmark MUST NOT widen a capability-bearing package into another space"
+    );
+
+    // 2. Poison Personal Space global bindings with CONTRACT_SURFACE_DESKTOP -> app_id
+    let gb_path = VfsPath::parse(PERSONAL_GLOBAL_BINDINGS_PATH).expect("p");
+    let mut cur = VfsPath::root();
+    for seg in gb_path.parent().expect("parent").segments() {
+        cur = cur.join_segment(seg).expect("seg");
+        let _ = personal_backend.mkdir(&cur).await;
+    }
+    let poisoned_bindings = serde_json::json!({
+        "schema_version": 1,
+        "bindings": [{
+            "match_kind": "Contract",
+            "key": CONTRACT_SURFACE_DESKTOP,
+            "target_package_id": app_id,
+            "target_source_space_hex": hex::encode(space_a.as_bytes()),
+            "target_unit_id": null,
+            "updated_at_ms": 999,
+            "removed": false
+        }]
+    });
+    personal_backend
+        .write(
+            &gb_path,
+            &serde_json::to_vec(&poisoned_bindings).expect("ser"),
+        )
+        .await
+        .expect("write poisoned bindings");
+
+    let local_fs = LocalFsBackend::for_user_local(Arc::clone(&h.facade));
+    let listed = list_bindings(&h.facade, &local_fs, space_a)
+        .await
+        .expect("list bindings");
+    assert!(
+        !listed.iter().any(
+            |b| b.match_kind == BindingMatchKind::Contract && b.key == CONTRACT_SURFACE_DESKTOP
+        ),
+        "CONTRACT_SURFACE_DESKTOP from Personal Space MUST be ignored"
+    );
+    let desktop =
+        h.pm.spawn_desktop(space_a, TargetKind::SpaceGraphical)
+            .await
+            .expect("spawn desktop");
+    assert_eq!(
+        desktop.app_id, PKG_DESKTOP,
+        "poisoned Personal Space binding must not hijack desktop surface"
+    );
+
+    // 3. Local explicit set_binding for CONTRACT_SURFACE_DESKTOP works via LocalFsBackend!
+    set_binding(
+        &h.facade,
+        &local_fs,
+        space_a,
+        BindingScope::Space,
+        BindingMatchKind::Contract,
+        CONTRACT_SURFACE_DESKTOP,
+        app_id,
+        Some(hex::encode(space_a.as_bytes())),
+        None,
+    )
+    .await
+    .expect("set local desktop binding");
+    let desktop2 =
+        h.pm.spawn_desktop(space_a, TargetKind::SpaceGraphical)
+            .await
+            .expect("spawn custom desktop");
+    assert_eq!(desktop2.app_id, app_id);
+
+    // 4. P0-7: install_or_update_package_for_pid rejects stale expected_source_hash_hex
+    //    and succeeds with unique staging dir on same-hash reinstall!
+    let mismatch =
+        h.pm.install_or_update_package_for_pid(
+            desktop2.pid,
+            Some(&hex::encode(space_a.as_bytes())),
+            app_id,
+            vec![],
+            vec![],
+            PackageAvailabilityScope::SpaceScoped,
+            2_000,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+        )
+        .await
+        .expect_err("stale expected hash must fail with Conflict");
+    assert_eq!(mismatch, VfsError::Conflict);
+
+    let same_hash_ok =
+        h.pm.install_or_update_package_for_pid(
+            desktop2.pid,
+            Some(&hex::encode(space_a.as_bytes())),
+            app_id,
+            vec![],
+            vec![],
+            PackageAvailabilityScope::SpaceScoped,
+            3_000,
+            Some(&expected_hash),
+        )
+        .await
+        .expect("matching expected hash succeeds");
+    assert_eq!(
+        same_hash_ok.summary.installed_hash_hex.as_deref(),
+        Some(expected_hash.as_str())
+    );
+
+    let _ = (h.endpoint, &h.local, &h.fabric);
+}
+
+#[tokio::test]
+async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compress() {
+    use space_os::runtime_services::manifest::AppManifest;
+    use space_os::vfs::{MountSpec, SpaceResourceBackend, SpaceVfs};
+    use space_vfs::VfsCapability;
+    use std::collections::BTreeSet;
+
+    // 1. Conflicting mount_point subpaths across units MUST be rejected by manifest validation
+    let conflicting_manifest = serde_json::json!({
+        "schema_version": 1,
+        "id": "org.example.conflict",
+        "name": "Conflict",
+        "version": "1.0.0",
+        "units": [
+            {
+                "id": "ui",
+                "kind": "surface",
+                "entry": "ui.html",
+                "requested_mounts": [{ "mount_point": "/shared", "space_subpath": "/a", "writable": false }]
+            },
+            {
+                "id": "svc",
+                "kind": "service",
+                "entry": "svc.js",
+                "requested_mounts": [{ "mount_point": "/shared", "space_subpath": "/b", "writable": false }]
+            }
+        ]
+    });
+    assert!(
+        AppManifest::parse_validated(
+            conflicting_manifest.to_string().as_bytes(),
+            "org.example.conflict",
+            false
+        )
+        .is_err(),
+        "conflicting mount_point subpaths across units must be rejected"
+    );
+
+    // 2. derived_file_handlers collects ONLY Surface units (never Service/Oneshot)
+    let multi_manifest = serde_json::json!({
+        "schema_version": 1,
+        "id": "org.example.multi",
+        "name": "Multi",
+        "version": "1.0.0",
+        "units": [
+            {
+                "id": "ui",
+                "kind": "surface",
+                "entry": "ui.html",
+                "triggers": [{ "kind": "intent", "id": "surface-open", "actions": ["view"], "extensions": [".txt"] }]
+            },
+            {
+                "id": "worker",
+                "kind": "oneshot",
+                "entry": "worker.js",
+                "capabilities": [CAP_SERVICE_BACKGROUND],
+                "triggers": [{ "kind": "intent", "id": "bg-intent", "actions": ["view"], "extensions": [".md"] }]
+            }
+        ]
+    });
+    let parsed = AppManifest::parse_validated(
+        multi_manifest.to_string().as_bytes(),
+        "org.example.multi",
+        false,
+    )
+    .expect("valid multi manifest");
+    assert_eq!(parsed.file_handlers.len(), 1);
+    assert_eq!(parsed.file_handlers[0].id, "surface-open");
+
+    // 3. Oneshot unit deduplication in ensure_service_unit_running
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(43, 1_760_000_000_000));
+    let h = boot_harness(&hub, env, 43, 143, 43).await;
+    let space = SpaceId::from_bytes([0xA3; 32]);
+    let root_dir = init_space(&h, space, "MultiSpace", vec![], [45; 32])
+        .await
+        .expect("space");
+    let backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space);
+    write_space_app(
+        &backend,
+        "org.example.multi",
+        &multi_manifest,
+        &[
+            ("ui.html", b"<html>ui</html>"),
+            ("worker.js", b"console.log('ok');"),
+        ],
+    )
+    .await;
+    h.pm.install_or_update_package(
+        space,
+        Some(space),
+        "org.example.multi",
+        vec![],
+        vec![CAP_SERVICE_BACKGROUND.to_owned()],
+        PackageAvailabilityScope::SpaceScoped,
+        1_000,
+    )
+    .await
+    .expect("install multi");
+
+    let (pid1, spawned1) =
+        h.pm.ensure_service_unit_running(space, None, "org.example.multi", "worker")
+            .await
+            .expect("start oneshot 1");
+    assert!(spawned1);
+    let (pid2, spawned2) =
+        h.pm.ensure_service_unit_running(space, None, "org.example.multi", "worker")
+            .await
+            .expect("start oneshot 2");
+    assert!(!spawned2);
+    assert_eq!(pid1, pid2, "running Oneshot unit must be deduplicated");
+
+    // 4. SpaceResourceBackend::merge_write honors NodeFlags::NO_COMPRESS & commit_streaming_write rejects duplicate new file
+    let vfs = SpaceVfs::new(Arc::clone(&h.facade));
+    vfs.mount(MountSpec {
+        mount_path: VfsPath::parse("/space").expect("p"),
+        domain: space.default_domain(),
+        root_dir,
+        capabilities: BTreeSet::from([
+            VfsCapability::Read,
+            VfsCapability::List,
+            VfsCapability::Write,
+            VfsCapability::Create,
+        ]),
+    });
+    let (_, v1_rid) = vfs
+        .write_file(
+            &VfsPath::parse("/space/secret.bin").expect("p"),
+            &vec![b'A'; 65_536],
+            BlobCompressionPolicy::Off,
+            NodeFlags::NO_COMPRESS,
+        )
+        .await
+        .expect("create NO_COMPRESS file");
+    let v1 = hex::encode(v1_rid.as_bytes());
+
+    let dup_target = backend
+        .begin_streaming_write(
+            &VfsPath::parse("/dup.bin").expect("p"),
+            None,
+            BlobCompressionPolicy::Off,
+        )
+        .await
+        .expect("begin dup");
+    h.facade
+        .write_blob_chunk(dup_target.session_id, b"123".to_vec().into())
+        .await
+        .expect("chunk");
+    backend
+        .write(&VfsPath::parse("/dup.bin").expect("p"), b"raced")
+        .await
+        .expect("concurrent create");
+    let dup_err = backend
+        .commit_streaming_write(&dup_target)
+        .await
+        .expect_err("raced new-file streaming commit must fail with AlreadyExists");
+    assert_eq!(dup_err, VfsError::AlreadyExists);
+
+    let path = VfsPath::parse("/secret.bin").expect("p");
+    let obj_ref = backend.resolve_object_ref(&path).await.expect("resolve");
+    let res_backend = SpaceResourceBackend::new(
+        Arc::clone(&h.facade),
+        obj_ref.domain,
+        obj_ref.object,
+        "secret.bin".to_owned(),
+        true,
+    );
+    let large_compressible = vec![b'B'; 65_536];
+    let v2 = res_backend
+        .merge_write(&path, &[v1], &large_compressible)
+        .await
+        .expect("merge_write succeeds")
+        .expect("v2 hex");
+    let recs = h
+        .facade
+        .list_object_records(obj_ref.domain, obj_ref.object)
+        .await
+        .expect("recs");
+    let v2_rec = recs
+        .iter()
+        .find(|r| hex::encode(r.record_id.as_bytes()) == v2)
+        .expect("v2 record");
+    match &v2_rec.plaintext.body {
+        peer_fabric::RecordBodyV1::Append {
+            payload: RecordPayloadV1::External(blob_ref),
+        } => {
+            assert!(
+                blob_ref.total_physical_length >= blob_ref.total_logical_length,
+                "NO_COMPRESS file must remain uncompressed on SpaceResourceBackend::merge_write (physical={}, logical={})",
+                blob_ref.total_physical_length,
+                blob_ref.total_logical_length,
+            );
+        }
+        other => panic!("expected External BlobRef for 64 KiB payload, got {other:?}"),
+    }
+
+    let _ = (h.endpoint, &h.local, &h.fabric);
+}

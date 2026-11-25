@@ -513,6 +513,7 @@ impl AppManifest {
         }
 
         let mut seen_units = BTreeSet::new();
+        let mut seen_mount_subpaths: BTreeMap<String, String> = BTreeMap::new();
         for unit in &mut self.units {
             unit.id = unit.id.trim().to_owned();
             if unit.id.is_empty() || !seen_units.insert(unit.id.clone()) {
@@ -529,8 +530,20 @@ impl AppManifest {
             }
             let _ = VfsPath::parse("/app")?.join(&unit.entry)?;
             for mount in &unit.requested_mounts {
-                let _ = validate_app_mount_point(&mount.mount_point)?;
-                let _ = VfsPath::parse(&mount.space_subpath)?;
+                let mp = validate_app_mount_point(&mount.mount_point)?;
+                let sub = VfsPath::parse(&mount.space_subpath)?;
+                if let Some(prev_sub) = seen_mount_subpaths.get(mp.as_str()) {
+                    if prev_sub != sub.as_str() {
+                        return Err(VfsError::InvalidInput(format!(
+                            "conflicting mount_point '{}' maps to both '{}' and '{}'",
+                            mp.as_str(),
+                            prev_sub,
+                            sub.as_str()
+                        )));
+                    }
+                } else {
+                    seen_mount_subpaths.insert(mp.as_str().to_owned(), sub.as_str().to_owned());
+                }
             }
             unit.provides = unit
                 .provides
@@ -655,6 +668,9 @@ impl AppManifest {
     pub fn derived_file_handlers(&self) -> Vec<FileHandlerSpec> {
         let mut out = Vec::new();
         for unit in &self.units {
+            if unit.kind != UnitKind::Surface {
+                continue;
+            }
             for trig in &unit.triggers {
                 if let UnitTrigger::Intent {
                     id,

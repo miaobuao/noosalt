@@ -328,6 +328,7 @@ Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
   required List<String> approvedCapabilities,
   required PackageAvailabilityDto availability,
   required BigInt installedAtMs,
+  String? expectedSourceHashHex,
 }) => GuiBridgeLib.instance.api.crateApiPkgInstallOrUpdate(
   nodeId: nodeId,
   pid: pid,
@@ -337,6 +338,7 @@ Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
   approvedCapabilities: approvedCapabilities,
   availability: availability,
   installedAtMs: installedAtMs,
+  expectedSourceHashHex: expectedSourceHashHex,
 );
 
 Future<PackageUninstallOutcomeDto> pkgUninstall({
