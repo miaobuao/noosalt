@@ -1,6 +1,5 @@
 import { Show } from "solid-js";
 import {
-  ArrowDownIcon,
   ArrowRightIcon,
   NsButton,
   SlidersIcon,
@@ -130,28 +129,6 @@ export function ChatFeed(props: { state: AgentStateContext }) {
           </div>
         </div>
       }
-      renderJumpToLatest={(scrollToBottom) => (
-        <Show
-          when={
-            !s().isAtBottom() &&
-            (s().currentTimeline().length > 0 || s().streamingMsg() !== null) &&
-            !s().modelMenuOpen() &&
-            s().slashSuggestions().length === 0 &&
-            !(s().atQuery() !== null && s().filteredAtFiles().length > 0)
-          }
-        >
-          <button
-            type="button"
-            class="absolute left-1/2 z-[18] inline-flex h-7 -translate-x-1/2 cursor-pointer items-center gap-[5px] rounded-full border border-ag-rim-strong bg-ag-floating px-[11px] font-[inherit] text-[11.5px] font-semibold text-ns-ink shadow-[var(--ag-shadow-md)] transition hover:border-ns-primary/45 hover:text-ns-primary"
-            data-testid="agent-jump-to-latest"
-            style={{ bottom: `${s().composerInsetPx()}px` }}
-            onClick={() => scrollToBottom(true)}
-          >
-            <ArrowDownIcon size={13} />
-            <span>{t().jumpToLatest}</span>
-          </button>
-        </Show>
-      )}
     />
   );
 }

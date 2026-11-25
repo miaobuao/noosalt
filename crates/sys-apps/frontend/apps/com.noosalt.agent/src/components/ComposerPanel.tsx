@@ -1,5 +1,6 @@
 import { For, onCleanup, onMount, Show } from "solid-js";
 import {
+  ArrowDownIcon,
   ArrowUpIcon,
   BrainIcon,
   CheckIcon,
@@ -58,6 +59,27 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
       ref={wrapEl}
     >
       <div class="pointer-events-none relative mx-auto w-full max-w-[680px]">
+        <Show
+          when={
+            !s().isAtBottom() &&
+            (s().currentTimeline().length > 0 || s().streamingMsg() !== null) &&
+            !s().modelMenuOpen() &&
+            s().slashSuggestions().length === 0 &&
+            !(s().atQuery() !== null && s().filteredAtFiles().length > 0)
+          }
+        >
+          <button
+            type="button"
+            class="ag-fade-up pointer-events-auto absolute bottom-[calc(100%+10px)] left-1/2 z-[25] inline-flex h-8 w-8 -translate-x-1/2 cursor-pointer items-center justify-center rounded-full border border-ag-rim-strong bg-ag-floating/95 text-ns-ink shadow-[var(--ag-shadow-md)] backdrop-blur-md transition hover:border-ns-primary/45 hover:bg-ag-floating hover:text-ns-primary active:scale-94"
+            data-testid="agent-jump-to-latest"
+            title={t().jumpToLatest}
+            aria-label={t().jumpToLatest}
+            onClick={() => s().feedApi()?.scrollToBottom(true, { smooth: true })}
+          >
+            <ArrowDownIcon size={15} strokeWidth={2.2} />
+          </button>
+        </Show>
+
         <ComposerBannerStack
           extensionStatuses={s().extraExtensionStatuses()}
           runningSubagents={s().runningSubagents()}

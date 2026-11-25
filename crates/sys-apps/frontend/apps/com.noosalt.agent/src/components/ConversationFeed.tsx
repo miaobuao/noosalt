@@ -65,6 +65,7 @@ import { extractAssistantTurnText } from "../utils/clipboard";
 import { MarkdownView, renderInlineMarkdown } from "./MarkdownView";
 import { ProviderLogoMask } from "./ProviderLogoMask";
 import { ProposedPlanCard, SystemNoticeChip } from "./RuntimeRequestPanels";
+import { computeNextStickState } from "./scrollFollow";
 import { SkillEnvelopePill, SyntheticEnvelopeCard } from "./SyntheticUserBubble";
 import { ToolCallCard } from "./ToolCard";
 
@@ -132,39 +133,48 @@ export function projectHistoricalBlocks(
   const includeCompactions = opts?.includeCompactions ?? true;
   const blocks: FeedBlock[] = [];
   let currentTurn: Extract<FeedBlock, { kind: "assistant_turn" }> | null = null;
+  let lastAnchorKey = "root";
 
   for (const item of timeline) {
     if (item.kind === "tool_result") continue;
     if (item.kind === "compaction") {
       if (!includeCompactions) continue;
       currentTurn = null;
+      const key = `compact_${item.id}`;
+      lastAnchorKey = key;
       blocks.push({
         kind: "compaction",
-        key: `compact_${item.id}`,
+        key,
         entryUuid: item.id,
         item,
       });
     } else if (item.kind === "notice") {
       currentTurn = null;
+      const key = `notice_${item.id}`;
+      lastAnchorKey = key;
       blocks.push({
         kind: "notice",
-        key: `notice_${item.id}`,
+        key,
         entryUuid: item.id,
         item,
       });
     } else if (item.kind === "custom") {
       currentTurn = null;
+      const key = `custom_${item.id}`;
+      lastAnchorKey = key;
       blocks.push({
         kind: "custom",
-        key: `custom_${item.id}`,
+        key,
         entryUuid: item.id,
         item,
       });
     } else if (item.kind === "user") {
       currentTurn = null;
+      const key = `user_${item.id}`;
+      lastAnchorKey = key;
       blocks.push({
         kind: "user",
-        key: `user_${item.id}`,
+        key,
         entryUuid: item.id,
         item,
       });
@@ -179,7 +189,7 @@ export function projectHistoricalBlocks(
       } else {
         currentTurn = {
           kind: "assistant_turn",
-          key: `asst_${item.id}`,
+          key: `turn_after_${lastAnchorKey}`,
           entryUuid: item.id,
           steps: [step],
           isLive: false,
@@ -208,11 +218,12 @@ export function appendLiveStreamingStep(
       },
     ];
   }
+  const prevAnchorKey = tail ? tail.key : "root";
   return [
     ...base,
     {
       kind: "assistant_turn",
-      key: `live_${live.timestamp}`,
+      key: `turn_after_${prevAnchorKey}`,
       steps: [liveStep],
       isLive: true,
     },
@@ -264,7 +275,9 @@ export interface ConversationFeedProps {
   onFeedClick?: () => void;
   onRegisterFeedApi?: (api: FeedApiHandle) => void;
   emptyFallback?: JSX.Element;
-  renderJumpToLatest?: (scrollToBottom: (force?: boolean) => void) => JSX.Element;
+  renderJumpToLatest?: (
+    scrollToBottom: (force?: boolean, opts?: { smooth?: boolean }) => void,
+  ) => JSX.Element;
 }
 
 function summarizeTurnFooter(
@@ -344,7 +357,13 @@ export function ConversationFeed(props: ConversationFeedProps) {
   } | null>(null);
 
   let feedEl: HTMLDivElement | undefined;
+  let contentEl: HTMLDivElement | undefined;
   let stickToBottom = true;
+  let lastScrollTop = 0;
+  let programmaticWrite = false;
+  let chaseRaf: number | null = null;
+  let settleRaf: number | null = null;
+  let smoothSettleTimer: ReturnType<typeof setTimeout> | null = null;
   let jumpSeq = 0;
   let jumpClearTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -395,16 +414,72 @@ export function ConversationFeed(props: ConversationFeedProps) {
     if (isMain()) requestAnimationFrame(remeasureVisible);
   };
 
-  const scrollToBottom = (force = false) => {
+  const clearScheduledScrolls = () => {
+    if (chaseRaf !== null) {
+      cancelAnimationFrame(chaseRaf);
+      chaseRaf = null;
+    }
+    if (settleRaf !== null) {
+      cancelAnimationFrame(settleRaf);
+      settleRaf = null;
+    }
+    if (smoothSettleTimer !== null) {
+      clearTimeout(smoothSettleTimer);
+      smoothSettleTimer = null;
+    }
+  };
+
+  const snapToBottomNow = () => {
+    if (!feedEl) return;
+    programmaticWrite = true;
+    feedEl.scrollTop = feedEl.scrollHeight;
+    lastScrollTop = feedEl.scrollTop;
+    queueMicrotask(() => {
+      programmaticWrite = false;
+    });
+  };
+
+  const scrollToBottom = (force = false, opts?: { smooth?: boolean }) => {
     if (!force && !stickToBottom) return;
     if (force) {
       stickToBottom = true;
       props.onAtBottomChange?.(true);
     }
-    requestAnimationFrame(() => {
-      if (feedEl) {
-        feedEl.scrollTop = feedEl.scrollHeight;
-        props.onAtBottomChange?.(true);
+    const smooth = Boolean(opts?.smooth);
+    if (force || smooth) {
+      clearScheduledScrolls();
+    } else if (chaseRaf !== null) {
+      return;
+    }
+    chaseRaf = requestAnimationFrame(() => {
+      chaseRaf = null;
+      if (!feedEl) return;
+      if (!force && !stickToBottom) return;
+      if (isMain()) remeasureVisible();
+      if (smooth && typeof feedEl.scrollTo === "function") {
+        feedEl.scrollTo({ top: feedEl.scrollHeight, behavior: "smooth" });
+        smoothSettleTimer = setTimeout(() => {
+          smoothSettleTimer = null;
+          if (!feedEl || !stickToBottom) return;
+          if (isMain()) remeasureVisible();
+          const dist = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight;
+          if (dist > 4) {
+            snapToBottomNow();
+          }
+        }, 260);
+      } else {
+        snapToBottomNow();
+        if (isMain()) {
+          settleRaf = requestAnimationFrame(() => {
+            settleRaf = null;
+            if (!feedEl || !stickToBottom) return;
+            remeasureVisible();
+            const dist = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight;
+            if (dist > 4) {
+              snapToBottomNow();
+            }
+          });
+        }
       }
     });
   };
@@ -449,6 +524,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
     if (idx < 0) return;
 
     stickToBottom = false;
+    clearScheduledScrolls();
     props.onAtBottomChange?.(false);
 
     const scrollPass = (attempt: number) => {
@@ -500,27 +576,36 @@ export function ConversationFeed(props: ConversationFeedProps) {
       scrollToMainApproval,
     });
 
-    if (!isMain()) {
-      onCleanup(() => {
-        if (jumpClearTimer) clearTimeout(jumpClearTimer);
-      });
-      return;
-    }
-
     let lastFeedWidth = feedEl?.clientWidth ?? 0;
-    const ro =
+    const feedRo =
       typeof ResizeObserver !== "undefined" && feedEl
         ? new ResizeObserver(() => {
             const w = feedEl?.clientWidth ?? 0;
-            if (w > 0 && w !== lastFeedWidth) {
+            if (isMain() && w > 0 && w !== lastFeedWidth) {
               lastFeedWidth = w;
-              requestAnimationFrame(remeasureVisible);
+              requestAnimationFrame(() => {
+                remeasureVisible();
+                if (stickToBottom) scrollToBottom(false);
+              });
             }
           })
         : null;
-    if (feedEl && ro) ro.observe(feedEl);
+    if (feedEl && feedRo) feedRo.observe(feedEl);
+
+    const contentRo =
+      typeof ResizeObserver !== "undefined" && contentEl
+        ? new ResizeObserver(() => {
+            if (stickToBottom) {
+              scrollToBottom(false);
+            }
+          })
+        : null;
+    if (contentEl && contentRo) contentRo.observe(contentEl);
+
     onCleanup(() => {
-      ro?.disconnect();
+      feedRo?.disconnect();
+      contentRo?.disconnect();
+      clearScheduledScrolls();
       if (jumpClearTimer) clearTimeout(jumpClearTimer);
     });
   });
@@ -532,12 +617,10 @@ export function ConversationFeed(props: ConversationFeedProps) {
     if (isMain()) {
       requestAnimationFrame(() => {
         remeasureVisible();
-        scrollToBottom();
+        if (stickToBottom) scrollToBottom(false);
       });
-    } else {
-      requestAnimationFrame(() => {
-        if (feedEl) feedEl.scrollTop = feedEl.scrollHeight;
-      });
+    } else if (stickToBottom) {
+      scrollToBottom(false);
     }
   });
 
@@ -547,18 +630,41 @@ export function ConversationFeed(props: ConversationFeedProps) {
     const nextInset = props.composerInsetPx();
     const delta = nextInset - prevInset;
     prevInset = nextInset;
-    if (delta > 0 && props.isAtBottom?.() && feedEl) {
+    if (delta > 0 && stickToBottom && feedEl) {
       requestAnimationFrame(() => {
-        if (feedEl) feedEl.scrollTop += delta;
+        if (feedEl && stickToBottom) {
+          programmaticWrite = true;
+          feedEl.scrollTop += delta;
+          lastScrollTop = feedEl.scrollTop;
+          queueMicrotask(() => {
+            programmaticWrite = false;
+          });
+        }
       });
     }
   });
 
   const handleScroll = () => {
-    if (!isMain() || !feedEl) return;
-    const distance = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight;
-    stickToBottom = distance < 96;
-    props.onAtBottomChange?.(stickToBottom);
+    if (!feedEl) return;
+    if (programmaticWrite) {
+      lastScrollTop = feedEl.scrollTop;
+      return;
+    }
+    const nextStick = computeNextStickState({
+      scrollTop: feedEl.scrollTop,
+      scrollHeight: feedEl.scrollHeight,
+      clientHeight: feedEl.clientHeight,
+      lastScrollTop,
+      wasSticking: stickToBottom,
+    });
+    lastScrollTop = feedEl.scrollTop;
+    if (nextStick !== stickToBottom) {
+      stickToBottom = nextStick;
+      if (!nextStick) {
+        clearScheduledScrolls();
+      }
+      props.onAtBottomChange?.(nextStick);
+    }
   };
 
   const matchApprovalRequestForCall = (
@@ -1352,12 +1458,18 @@ export function ConversationFeed(props: ConversationFeedProps) {
     <Show
       when={isMain()}
       fallback={
-        <div
-          class="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto p-3.5"
-          ref={feedEl}
-        >
-          <For each={feedBlocks()}>{(b) => renderFeedBlock(b)}</For>
-          {streamingPill()}
+        <div class="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div
+            class="flex min-h-0 flex-1 flex-col overflow-y-auto p-3.5"
+            ref={feedEl}
+            onScroll={handleScroll}
+          >
+            <div class="flex flex-col gap-3.5" ref={contentEl}>
+              <For each={feedBlocks()}>{(b) => renderFeedBlock(b)}</For>
+              {streamingPill()}
+            </div>
+          </div>
+          {props.renderJumpToLatest?.(scrollToBottom)}
         </div>
       }
     >
@@ -1368,7 +1480,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
           onScroll={handleScroll}
           onClick={props.onFeedClick}
         >
-          <div class="mx-auto w-full max-w-[680px]">
+          <div class="mx-auto w-full max-w-[680px]" ref={contentEl}>
             <Show when={feedBlocks().length > 0} fallback={props.emptyFallback}>
               <div
                 class="relative w-full"
