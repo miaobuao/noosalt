@@ -90,12 +90,24 @@ export const WORKSPACE_LAYER_DAG = {
   'gui-bridge': ['client-core', 'platform-keyhost'],
   // Test-only harness (dev-dependencies ONLY; never allowed as a production dep)
   'test-harness': ['identity-root', 'protocol-crypto', 'protocol-types', 'replica-kernel'],
-  // LayeredKernel Strict Adjacent Six-Layer Vertical Backbone (Stage 2A -> Stage 4 cutover)
+  // LayeredKernel Strict Adjacent Six-Layer Vertical Backbone + Peripheral Drivers (Stage 2 -> Stage 4 cutover)
   'protocol-core': [],
   'causal-kernel': ['protocol-core'],
   'node-substrate': ['causal-kernel'],
+  'driver-iroh': ['node-substrate'],
+  'driver-storage': ['node-substrate'],
+  'driver-keyhost': ['node-substrate'],
   'peer-fabric': ['node-substrate'],
   'space-os': ['peer-fabric', 'space-vfs'],
+  'node-bootstrap': [
+    'driver-iroh',
+    'driver-keyhost',
+    'driver-storage',
+    'node-substrate',
+    'peer-fabric',
+    'space-os',
+    'sys-apps',
+  ],
 };
 
 const PURE_DETERMINISTIC_CRATES = [
@@ -110,7 +122,7 @@ const PURE_DETERMINISTIC_CRATES = [
   'causal-kernel',
 ];
 
-const MIRRORED_LINTS_ALLOWLIST = new Set(['platform-keyhost', 'gui-bridge']);
+const MIRRORED_LINTS_ALLOWLIST = new Set(['platform-keyhost', 'driver-keyhost', 'gui-bridge']);
 
 function walkFiles(dir, predicate, out = []) {
   if (!existsSync(dir)) return out;
@@ -515,8 +527,19 @@ export function checkRustPurity(rustFiles) {
     }
   }
 
-  // LayeredKernel architectural isolation guards for the new 6-layer vertical backbone
-  const formalCrates = new Set(['protocol-core', 'causal-kernel', 'node-substrate', 'peer-fabric', 'space-os']);
+  // LayeredKernel architectural isolation guards for the new 6-layer vertical backbone & peripheral drivers
+  const formalCrates = new Set([
+    'protocol-core',
+    'causal-kernel',
+    'node-substrate',
+    'driver-iroh',
+    'driver-storage',
+    'driver-keyhost',
+    'peer-fabric',
+    'space-os',
+    'node-bootstrap',
+  ]);
+  const driverCrates = new Set(['driver-iroh', 'driver-storage', 'driver-keyhost']);
   for (const { crateName, relPath, text } of rustFiles) {
     if (!formalCrates.has(crateName)) continue;
     const clean = stripRustTestsAndComments(text);
@@ -538,6 +561,15 @@ export function checkRustPurity(rustFiles) {
       && /\b(?:SyncObligation|StateDigest|DropBucket|CustodyManifest)\b/.test(clean)) {
       errors.push(`${relPath}: L3 distributed protocol concept is forbidden in domain-agnostic L2 node-substrate`);
     }
+    // 3b. Peripheral driver purity: driver-* may ONLY import node_substrate::hal::*
+    if (driverCrates.has(crateName)) {
+      if (/\bnode_substrate::(?!hal\b)/.test(clean)) {
+        errors.push(`${relPath}: peripheral driver ${crateName} may ONLY import node_substrate::hal::*`);
+      }
+      if (/\b(?:LocalNode|AccessDomainId|UserIdentity|DeviceIdentity|SignedRecordV1|DomainControlRecordV1|PeerCaps)\b/.test(clean)) {
+        errors.push(`${relPath}: peripheral driver ${crateName} must remain domain/identity-agnostic`);
+      }
+    }
     // 4. L4 space-os strict internal unidirectional isolation: projectors -> vfs -> runtime_services
     if (relPath === 'crates/space-os/src/projectors.rs' && /\bcrate::(?:vfs|runtime_services)\b/.test(clean)) {
       errors.push(`${relPath}: space-os::projectors must not depend on vfs or runtime_services`);
@@ -545,7 +577,7 @@ export function checkRustPurity(rustFiles) {
     if (relPath === 'crates/space-os/src/vfs.rs' && /\bcrate::runtime_services\b/.test(clean)) {
       errors.push(`${relPath}: space-os::vfs must not depend on runtime_services`);
     }
-    // 5. L0-L4 zero single-app privileged concepts
+    // 5. L0-L4 & drivers zero single-app privileged concepts
     if (/\b(?:CrdtDoc|loro)\b|com\.noosalt\.conversations/.test(clean)) {
       errors.push(`${relPath}: single-app privileged concept (CrdtDoc/loro/conversations) is forbidden in LayeredKernel L0-L4`);
     }

@@ -400,31 +400,53 @@ impl FabricNode {
     }
 
     /// Spawns background inbound stream & mesh event handlers for this node.
+    /// Spawns background stream-accept and mesh-event loops (native `tokio::spawn`).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn spawn_handlers(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
         let fabric_stream = Arc::clone(self);
         let stream_task = tokio::spawn(async move {
-            let net = fabric_stream.node.raw_net();
-            while let Some(inbound) = net.accept_raw_stream().await {
-                let handler = Arc::clone(&fabric_stream);
-                tokio::spawn(async move {
-                    if let Err(err) = handler.handle_inbound_stream(inbound).await {
-                        let _ = err;
-                    }
-                });
-            }
+            fabric_stream.run_stream_accept_loop().await;
         });
 
         let fabric_mesh = Arc::clone(self);
         let mesh_task = tokio::spawn(async move {
-            let net = fabric_mesh.node.raw_net();
-            while let Some(event) = net.next_mesh_event().await {
-                if let Err(err) = fabric_mesh.handle_mesh_event(event).await {
-                    let _ = err;
-                }
-            }
+            fabric_mesh.run_mesh_event_loop().await;
         });
 
         vec![stream_task, mesh_task]
+    }
+
+    /// Portable async loop accepting inbound raw `PeerLink` streams (for `node-bootstrap` on native & Web).
+    pub async fn run_stream_accept_loop(self: Arc<Self>) {
+        let net = self.node.raw_net();
+        while let Some(inbound) = net.accept_raw_stream().await {
+            let handler = Arc::clone(&self);
+            #[cfg(not(target_arch = "wasm32"))]
+            tokio::spawn(async move {
+                if let Err(err) = handler.handle_inbound_stream(inbound).await {
+                    let _ = err;
+                }
+            });
+            #[cfg(target_arch = "wasm32")]
+            if let Err(err) = handler.handle_inbound_stream(inbound).await {
+                let _ = err;
+            }
+        }
+    }
+
+    /// Processes one inbound `MeshEvent` (exposed for deterministic single-threaded DST event pumps).
+    pub async fn process_mesh_event(&self, event: MeshEvent) -> Result<(), FabricError> {
+        self.handle_mesh_event(event).await
+    }
+
+    /// Portable async loop draining inbound `RawNetPort` mesh events (for `node-bootstrap` on native & Web).
+    pub async fn run_mesh_event_loop(self: Arc<Self>) {
+        let net = self.node.raw_net();
+        while let Some(event) = net.next_mesh_event().await {
+            if let Err(err) = self.handle_mesh_event(event).await {
+                let _ = err;
+            }
+        }
     }
 
     async fn handle_inbound_stream(

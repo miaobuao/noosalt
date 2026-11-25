@@ -7,7 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use bytes::Bytes;
-use causal_kernel::{BlobChunkId, EndpointId, TopicId};
+pub use causal_kernel::{BlobChunkId, EndpointId, TopicId};
 use zeroize::Zeroizing;
 
 pub type HalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

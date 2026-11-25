@@ -1,0 +1,529 @@
+//! Web (`wasm32`) `SubtleCrypto` non-extractable AES-GCM wrapping key + strict IndexedDB [`KeyPort`].
+//!
+//! Security & durability guarantees:
+//! - RAII `Drop` guards unconditionally clear JS event handlers & close `IdbDatabase` handles (zero Closure UAF / handle leaks).
+//! - Verifies `tx.durability === "strict"` on every write transaction (fail closed if unsupported).
+//! - Validates `!kek.extractable()`, `AES-GCM` 256-bit algorithm, and `encrypt`/`decrypt` usages on every loaded/generated KEK.
+//! - Zeroes JS heap plaintext `Uint8Array` buffers immediately after copying.
+//! - Serializes `load_or_create_master_key` & `wipe_master_key` under an async mutex and atomically wipes both sealed key and KEK.
+
+use std::cell::RefCell;
+use std::future::poll_fn;
+use std::rc::Rc;
+use std::task::{Poll, Waker};
+
+use js_sys::{Array, ArrayBuffer, Function, Object, Reflect, Uint8Array};
+use node_substrate::hal::{HalError, HalFuture, KeyHostSecurityTier, KeyPort};
+use send_wrapper::SendWrapper;
+use tokio::sync::Mutex as AsyncMutex;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{
+    AesGcmParams, AesKeyGenParams, Crypto, CryptoKey, Event, IdbDatabase, IdbFactory,
+    IdbOpenDbRequest, IdbRequest, IdbTransaction, IdbTransactionMode, SubtleCrypto,
+};
+use zeroize::Zeroizing;
+
+use crate::generate_master_key;
+
+const DB_PREFIX: &str = "noosalt-keyhost-v1:";
+const STORE_KEK: &str = "wrapping_keys";
+const STORE_SEALED: &str = "sealed_master_keys";
+const KEK_KEY_ID: &str = "kek-v1";
+const MASTER_KEY_ID: &str = "master-v1";
+const AAD_DOMAIN: &[u8] = b"noosalt-web-master-key-v1";
+const GCM_IV_LEN: usize = 12;
+
+/// Web Crypto non-extractable AES-GCM-256 wrapping key + IndexedDB strict persistence [`KeyPort`].
+pub struct WebSubtleKeyPort {
+    namespace: String,
+    gate: AsyncMutex<()>,
+}
+
+impl WebSubtleKeyPort {
+    pub fn new(namespace: impl Into<String>) -> Self {
+        Self {
+            namespace: namespace.into(),
+            gate: AsyncMutex::new(()),
+        }
+    }
+}
+
+struct DbCloseGuard(IdbDatabase);
+impl Drop for DbCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+struct OpenReqGuard {
+    req: IdbOpenDbRequest,
+    _on_upgrade: Closure<dyn FnMut(Event)>,
+    _on_success: Closure<dyn FnMut(Event)>,
+    _on_error: Closure<dyn FnMut(Event)>,
+}
+
+impl Drop for OpenReqGuard {
+    fn drop(&mut self) {
+        self.req.set_onupgradeneeded(None);
+        self.req.set_onsuccess(None);
+        self.req.set_onerror(None);
+    }
+}
+
+struct ReqGuard {
+    req: IdbRequest,
+    _on_success: Closure<dyn FnMut(Event)>,
+    _on_error: Closure<dyn FnMut(Event)>,
+}
+
+impl Drop for ReqGuard {
+    fn drop(&mut self) {
+        self.req.set_onsuccess(None);
+        self.req.set_onerror(None);
+    }
+}
+
+struct TxGuard {
+    tx: IdbTransaction,
+    finished: bool,
+    _on_complete: Closure<dyn FnMut(Event)>,
+    _on_abort: Closure<dyn FnMut(Event)>,
+}
+
+impl Drop for TxGuard {
+    fn drop(&mut self) {
+        self.tx.set_oncomplete(None);
+        self.tx.set_onabort(None);
+        if !self.finished {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "IDB abort throws if transaction already terminated"
+            )]
+            let _ = self.tx.abort();
+        }
+    }
+}
+
+struct OneshotState<T> {
+    value: Option<Result<T, HalError>>,
+    waker: Option<Waker>,
+}
+
+fn oneshot_pair<T>() -> (
+    Rc<RefCell<OneshotState<T>>>,
+    impl std::future::Future<Output = Result<T, HalError>>,
+) {
+    let slot = Rc::new(RefCell::new(OneshotState {
+        value: None,
+        waker: None,
+    }));
+    let reader = Rc::clone(&slot);
+    let fut = poll_fn(move |cx| {
+        let mut guard = reader.borrow_mut();
+        if let Some(val) = guard.value.take() {
+            Poll::Ready(val)
+        } else {
+            guard.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    });
+    (slot, fut)
+}
+
+fn resolve_oneshot<T>(slot: &Rc<RefCell<OneshotState<T>>>, val: Result<T, HalError>) {
+    let waker = {
+        let mut guard = slot.borrow_mut();
+        if guard.value.is_none() {
+            guard.value = Some(val);
+        }
+        guard.waker.take()
+    };
+    if let Some(w) = waker {
+        w.wake();
+    }
+}
+
+fn web_subtle() -> Result<SubtleCrypto, HalError> {
+    let global = js_sys::global();
+    let crypto = Reflect::get(&global, &JsValue::from_str("crypto"))
+        .and_then(|v| v.dyn_into::<Crypto>())
+        .map_err(|_| HalError::Key("web crypto unavailable".into()))?;
+    Reflect::get(&crypto, &JsValue::from_str("subtle"))
+        .and_then(|v| v.dyn_into::<SubtleCrypto>())
+        .map_err(|_| HalError::Key("SubtleCrypto unavailable".into()))
+}
+
+fn validate_non_extractable_kek(kek: &CryptoKey) -> Result<(), HalError> {
+    if kek.extractable() {
+        return Err(HalError::Key(
+            "refusing extractable SubtleCrypto wrapping key".into(),
+        ));
+    }
+    if kek.type_() != "secret" {
+        return Err(HalError::Key(
+            "SubtleCrypto wrapping key must have type 'secret'".into(),
+        ));
+    }
+    let algo = kek
+        .algorithm()
+        .map_err(|_| HalError::Key("SubtleCrypto wrapping key algorithm unavailable".into()))?;
+    let name = Reflect::get(&algo, &JsValue::from_str("name"))
+        .ok()
+        .and_then(|v| v.as_string());
+    let length = Reflect::get(&algo, &JsValue::from_str("length"))
+        .ok()
+        .and_then(|v| v.as_f64());
+    if name.as_deref() != Some("AES-GCM") || length != Some(256.0) {
+        return Err(HalError::Key(
+            "unexpected SubtleCrypto wrapping key algorithm/length".into(),
+        ));
+    }
+    let usages = Array::from(&kek.usages());
+    let mut has_enc = false;
+    let mut has_dec = false;
+    for i in 0..usages.length() {
+        match usages.get(i).as_string().as_deref() {
+            Some("encrypt") => has_enc = true,
+            Some("decrypt") => has_dec = true,
+            _ => {
+                return Err(HalError::Key(
+                    "SubtleCrypto wrapping key has unexpected usage".into(),
+                ));
+            }
+        }
+    }
+    if usages.length() != 2 || !has_enc || !has_dec {
+        return Err(HalError::Key(
+            "SubtleCrypto wrapping key missing exact encrypt/decrypt usages".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn open_keyhost_idb(namespace: &str) -> Result<DbCloseGuard, HalError> {
+    let global = js_sys::global();
+    let factory = Reflect::get(&global, &JsValue::from_str("indexedDB"))
+        .and_then(|v| v.dyn_into::<IdbFactory>())
+        .map_err(|_| HalError::Key("indexedDB unavailable".into()))?;
+    let name = format!("{DB_PREFIX}{namespace}");
+    let request: IdbOpenDbRequest = factory
+        .open_with_u32(&name, 1)
+        .map_err(|_| HalError::Key("idb open failed".into()))?;
+    let req_up = request.clone();
+    let on_upgrade = Closure::<dyn FnMut(Event)>::new(move |_| {
+        if let Ok(res) = req_up.result()
+            && let Ok(db) = res.dyn_into::<IdbDatabase>()
+        {
+            let existing = db.object_store_names();
+            for s in [STORE_KEK, STORE_SEALED] {
+                if !existing.contains(s) {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "IDB onupgradeneeded callback returns ()"
+                    )]
+                    let _ = db.create_object_store(s);
+                }
+            }
+        }
+    });
+    request.set_onupgradeneeded(Some(on_upgrade.as_ref().unchecked_ref()));
+
+    let (slot, fut) = oneshot_pair::<IdbDatabase>();
+    let req_ok = request.clone();
+    let slot_ok = Rc::clone(&slot);
+    let on_success = Closure::<dyn FnMut(Event)>::new(move |_| {
+        let res = req_ok
+            .result()
+            .and_then(|v| v.dyn_into::<IdbDatabase>())
+            .map_err(|_| HalError::Key("idb open invalid result".into()));
+        resolve_oneshot(&slot_ok, res);
+    });
+    let slot_err = Rc::clone(&slot);
+    let on_error = Closure::<dyn FnMut(Event)>::new(move |_| {
+        resolve_oneshot(&slot_err, Err(HalError::Key("idb open error".into())));
+    });
+    request.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+    request.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+
+    let _guard = OpenReqGuard {
+        req: request,
+        _on_upgrade: on_upgrade,
+        _on_success: on_success,
+        _on_error: on_error,
+    };
+    let db = fut.await?;
+    Ok(DbCloseGuard(db))
+}
+
+async fn await_req(req: IdbRequest) -> Result<JsValue, HalError> {
+    let (slot, fut) = oneshot_pair::<JsValue>();
+    let req_ok = req.clone();
+    let slot_ok = Rc::clone(&slot);
+    let on_success = Closure::<dyn FnMut(Event)>::new(move |_| {
+        resolve_oneshot(
+            &slot_ok,
+            req_ok
+                .result()
+                .map_err(|_| HalError::Key("idb req result error".into())),
+        );
+    });
+    let slot_err = Rc::clone(&slot);
+    let on_error = Closure::<dyn FnMut(Event)>::new(move |_| {
+        resolve_oneshot(&slot_err, Err(HalError::Key("idb req error".into())));
+    });
+    req.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+    req.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    let _guard = ReqGuard {
+        req,
+        _on_success: on_success,
+        _on_error: on_error,
+    };
+    fut.await
+}
+
+async fn strict_write_stores(
+    db: &IdbDatabase,
+    store_names: &[&str],
+    submit: impl FnOnce(&IdbTransaction) -> Result<(), JsValue>,
+) -> Result<(), HalError> {
+    let stores = Array::new();
+    for s in store_names {
+        stores.push(&JsValue::from_str(s));
+    }
+    let tx_fn = Reflect::get(db, &JsValue::from_str("transaction"))
+        .and_then(|v| v.dyn_into::<Function>())
+        .map_err(|_| HalError::Key("idb tx fn missing".into()))?;
+    let opts = Object::new();
+    Reflect::set(
+        &opts,
+        &JsValue::from_str("durability"),
+        &JsValue::from_str("strict"),
+    )
+    .map_err(|_| HalError::Key("idb opts failed".into()))?;
+    let tx = tx_fn
+        .call3(db, &stores, &JsValue::from_str("readwrite"), &opts)
+        .and_then(|v| v.dyn_into::<IdbTransaction>())
+        .map_err(|_| HalError::Key("idb strict tx failed".into()))?;
+    let is_strict = Reflect::get(&tx, &JsValue::from_str("durability"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .as_deref()
+        == Some("strict");
+
+    let (slot, fut) = oneshot_pair::<()>();
+    let slot_ok = Rc::clone(&slot);
+    let on_complete = Closure::<dyn FnMut(Event)>::new(move |_| resolve_oneshot(&slot_ok, Ok(())));
+    let slot_err = Rc::clone(&slot);
+    let on_abort = Closure::<dyn FnMut(Event)>::new(move |_| {
+        resolve_oneshot(&slot_err, Err(HalError::Key("idb tx aborted".into())));
+    });
+    tx.set_oncomplete(Some(on_complete.as_ref().unchecked_ref()));
+    tx.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+
+    let mut guard = TxGuard {
+        tx,
+        finished: false,
+        _on_complete: on_complete,
+        _on_abort: on_abort,
+    };
+
+    let failed = !is_strict || submit(&guard.tx).is_err();
+    if failed {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "idb abort may throw on already-settled transaction"
+        )]
+        let _ = guard.tx.abort();
+    }
+    let res = fut.await;
+    guard.finished = true;
+    if !is_strict {
+        Err(HalError::Key(
+            "browser IndexedDB does not support strict durability".into(),
+        ))
+    } else if failed {
+        Err(HalError::Key("idb submit failed".into()))
+    } else {
+        res
+    }
+}
+
+async fn load_or_create_kek(
+    db: &IdbDatabase,
+    subtle: &SubtleCrypto,
+) -> Result<CryptoKey, HalError> {
+    let tx = db
+        .transaction_with_str_and_mode(STORE_KEK, IdbTransactionMode::Readonly)
+        .map_err(|_| HalError::Key("idb kek readonly tx failed".into()))?;
+    let store = tx
+        .object_store(STORE_KEK)
+        .map_err(|_| HalError::Key("idb kek store missing".into()))?;
+    let existing = await_req(
+        store
+            .get(&JsValue::from_str(KEK_KEY_ID))
+            .map_err(|_| HalError::Key("idb kek get failed".into()))?,
+    )
+    .await?;
+    if !existing.is_undefined() && !existing.is_null() {
+        let kek = existing
+            .dyn_into::<CryptoKey>()
+            .map_err(|_| HalError::Key("stored kek is not CryptoKey".into()))?;
+        validate_non_extractable_kek(&kek)?;
+        return Ok(kek);
+    }
+    let algo = AesKeyGenParams::new("AES-GCM", 256);
+    let usages = Array::of2(&JsValue::from_str("encrypt"), &JsValue::from_str("decrypt"));
+    let promise = subtle
+        .generate_key_with_object(&algo, false, &usages)
+        .map_err(|_| HalError::Key("SubtleCrypto generateKey failed".into()))?;
+    let kek = JsFuture::from(promise)
+        .await
+        .and_then(|v| v.dyn_into::<CryptoKey>())
+        .map_err(|_| HalError::Key("SubtleCrypto generateKey result invalid".into()))?;
+    validate_non_extractable_kek(&kek)?;
+
+    let kek_clone = kek.clone();
+    strict_write_stores(db, &[STORE_KEK], move |tx| {
+        let s = tx.object_store(STORE_KEK)?;
+        let _r = s.put_with_key(&kek_clone.into(), &JsValue::from_str(KEK_KEY_ID))?;
+        Ok(())
+    })
+    .await?;
+    Ok(kek)
+}
+
+impl KeyPort for WebSubtleKeyPort {
+    fn security_tier(&self) -> KeyHostSecurityTier {
+        KeyHostSecurityTier::OsKeychain
+    }
+
+    fn load_or_create_master_key(&self) -> HalFuture<'_, Result<Zeroizing<[u8; 32]>, HalError>> {
+        let ns = self.namespace.clone();
+        let fut = SendWrapper::new(async move {
+            let _gate = self.gate.lock().await;
+            let subtle = web_subtle()?;
+            let db_guard = open_keyhost_idb(&ns).await?;
+            let kek = load_or_create_kek(&db_guard.0, &subtle).await?;
+
+            let tx = db_guard
+                .0
+                .transaction_with_str_and_mode(STORE_SEALED, IdbTransactionMode::Readonly)
+                .map_err(|_| HalError::Key("idb sealed readonly tx failed".into()))?;
+            let store = tx
+                .object_store(STORE_SEALED)
+                .map_err(|_| HalError::Key("idb sealed store missing".into()))?;
+            let existing = await_req(
+                store
+                    .get(&JsValue::from_str(MASTER_KEY_ID))
+                    .map_err(|_| HalError::Key("idb sealed get failed".into()))?,
+            )
+            .await?;
+
+            if !existing.is_undefined() && !existing.is_null() {
+                let blob = existing
+                    .dyn_into::<Uint8Array>()
+                    .map_err(|_| HalError::Key("sealed master key invalid type".into()))?
+                    .to_vec();
+                if blob.len() <= GCM_IV_LEN {
+                    return Err(HalError::Key("sealed master key truncated".into()));
+                }
+                let iv = Uint8Array::from(&blob[..GCM_IV_LEN]);
+                let ct = Uint8Array::from(&blob[GCM_IV_LEN..]);
+                let aad = Uint8Array::from(AAD_DOMAIN);
+                let params = AesGcmParams::new("AES-GCM", &iv);
+                params.set_additional_data(&aad);
+                let dec_promise = subtle
+                    .decrypt_with_object_and_buffer_source(&params, &kek, &ct)
+                    .map_err(|_| HalError::Key("SubtleCrypto decrypt call failed".into()))?;
+                let plain_buf = JsFuture::from(dec_promise)
+                    .await
+                    .and_then(|v| v.dyn_into::<ArrayBuffer>())
+                    .map_err(|_| HalError::Key("SubtleCrypto decrypt failed".into()))?;
+                let plain_u8 = Uint8Array::new(&plain_buf);
+                let plain_vec = Zeroizing::new(plain_u8.to_vec());
+                // Wipe JS heap plaintext immediately after copying into Zeroizing buffer.
+                let _ = plain_u8.fill(0, 0, plain_u8.length());
+                let arr: [u8; 32] = plain_vec
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| HalError::Key("unsealed master key must be 32B".into()))?;
+                return Ok(Zeroizing::new(arr));
+            }
+
+            let key = generate_master_key()?;
+            let mut iv_bytes = [0u8; GCM_IV_LEN];
+            getrandom::fill(&mut iv_bytes)
+                .map_err(|e| HalError::Key(format!("iv csprng failed: {e}")))?;
+            let iv = Uint8Array::from(&iv_bytes[..]);
+            let pt = Uint8Array::from(&key[..]);
+            let aad = Uint8Array::from(AAD_DOMAIN);
+            let params = AesGcmParams::new("AES-GCM", &iv);
+            params.set_additional_data(&aad);
+            let enc_promise = subtle
+                .encrypt_with_object_and_buffer_source(&params, &kek, &pt)
+                .map_err(|_| HalError::Key("SubtleCrypto encrypt call failed".into()));
+            // Wipe JS heap plaintext immediately regardless of encrypt outcome.
+            let _ = pt.fill(0, 0, pt.length());
+            let ct_buf = JsFuture::from(enc_promise?)
+                .await
+                .and_then(|v| v.dyn_into::<ArrayBuffer>())
+                .map_err(|_| HalError::Key("SubtleCrypto encrypt failed".into()))?;
+            let ct_vec = Uint8Array::new(&ct_buf).to_vec();
+            let mut combined = Vec::with_capacity(GCM_IV_LEN + ct_vec.len());
+            combined.extend_from_slice(&iv_bytes);
+            combined.extend_from_slice(&ct_vec);
+
+            strict_write_stores(&db_guard.0, &[STORE_SEALED], move |tx| {
+                let s = tx.object_store(STORE_SEALED)?;
+                let v = Uint8Array::from(combined.as_slice());
+                let _r = s.put_with_key(&v.into(), &JsValue::from_str(MASTER_KEY_ID))?;
+                Ok(())
+            })
+            .await?;
+            Ok(key)
+        });
+        Box::pin(fut)
+    }
+
+    fn wipe_master_key(&self) -> HalFuture<'_, Result<(), HalError>> {
+        let ns = self.namespace.clone();
+        let fut = SendWrapper::new(async move {
+            let _gate = self.gate.lock().await;
+            let db_guard = open_keyhost_idb(&ns).await?;
+            strict_write_stores(&db_guard.0, &[STORE_SEALED, STORE_KEK], move |tx| {
+                let s1 = tx.object_store(STORE_SEALED)?;
+                let _r1 = s1.delete(&JsValue::from_str(MASTER_KEY_ID))?;
+                let s2 = tx.object_store(STORE_KEK)?;
+                let _r2 = s2.delete(&JsValue::from_str(KEK_KEY_ID))?;
+                Ok(())
+            })
+            .await?;
+            Ok(())
+        });
+        Box::pin(fut)
+    }
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod tests {
+    use wasm_bindgen_test::*;
+
+    use super::*;
+
+    wasm_bindgen_test_configure!(run_in_browser);
+
+    #[wasm_bindgen_test]
+    async fn web_subtle_key_port_roundtrip_and_wipe() {
+        let ns = "driver-keyhost-test-v1";
+        let port = WebSubtleKeyPort::new(ns);
+        port.wipe_master_key().await.expect("clean");
+        let k1 = port.load_or_create_master_key().await.expect("create");
+        let k2 = port.load_or_create_master_key().await.expect("reload");
+        assert_eq!(*k1, *k2);
+        port.wipe_master_key().await.expect("wipe");
+        let k3 = port.load_or_create_master_key().await.expect("recreate");
+        assert_ne!(*k1, *k3);
+        port.wipe_master_key().await.expect("final wipe");
+    }
+}

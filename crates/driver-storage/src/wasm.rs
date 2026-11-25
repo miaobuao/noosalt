@@ -1,0 +1,719 @@
+//! Web (`wasm32`) strict-durability IndexedDB implementation of [`RawStorePort`].
+//!
+//! Durability, concurrency, and WASM lifecycle guarantees:
+//! - RAII `Drop` guards unconditionally clear JS event handlers and abort unfinished transactions
+//!   (zero WASM Closure UAF on error or cancellation) and close `IdbDatabase` on drop.
+//! - Verifies `tx.durability === "strict"` on every write transaction (fail closed if unsupported).
+//! - `hydrate_mirror` queues all 4 readonly requests synchronously on one transaction BEFORE
+//!   awaiting any of them, awaits `tx.oncomplete`, and fails closed on corrupt rows or length mismatch.
+//! - Serializes all IDB writes + mirror updates under an async `write_gate` (strict Persist-Before-Commit,
+//!   preventing concurrent `LocalNode`/`FabricKv` write reordering divergence).
+//! - Uses `BTreeMap::range` for `O(log N + K)` `scan_range`.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::future::poll_fn;
+use std::ops::Bound;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::task::{Poll, Waker};
+
+use bytes::Bytes;
+use js_sys::{Array, Function, Object, Reflect, Uint8Array};
+use node_substrate::hal::{
+    BlobChunkId, HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp, PageCursor,
+    RawStorePort,
+};
+use send_wrapper::SendWrapper;
+use tokio::sync::Mutex as AsyncMutex;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use web_sys::{
+    Event, IdbDatabase, IdbFactory, IdbOpenDbRequest, IdbRequest, IdbTransaction,
+    IdbTransactionMode,
+};
+
+const DB_PREFIX: &str = "noosalt-rawstore-v1:";
+const STORE_KV: &str = "kv_store";
+const STORE_BLOBS: &str = "blob_chunks";
+
+#[derive(Default)]
+struct MemoryMirror {
+    kv: BTreeMap<(KvNamespace, Vec<u8>), Bytes>,
+    blobs: BTreeMap<BlobChunkId, Bytes>,
+}
+
+/// Web IndexedDB (`durability: "strict"`) domain-agnostic [`RawStorePort`].
+/// Hydrates on `open(namespace)` and serializes every batch/blob through strict IDB transactions.
+pub struct WasmIdbRawStore {
+    db: SendWrapper<IdbDatabase>,
+    write_gate: AsyncMutex<()>,
+    mirror: Arc<Mutex<MemoryMirror>>,
+}
+
+impl Drop for WasmIdbRawStore {
+    fn drop(&mut self) {
+        self.db.close();
+    }
+}
+
+impl WasmIdbRawStore {
+    /// Opens or creates the IndexedDB store for `namespace` and hydrates its ordered read mirror.
+    pub async fn open(namespace: &str) -> Result<Self, HalError> {
+        let name = format!("{DB_PREFIX}{namespace}");
+        let db = open_idb(&name).await?;
+        let mirror = match hydrate_mirror(&db).await {
+            Ok(m) => m,
+            Err(e) => {
+                db.close();
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            db: SendWrapper::new(db),
+            write_gate: AsyncMutex::new(()),
+            mirror: Arc::new(Mutex::new(mirror)),
+        })
+    }
+}
+
+fn encode_kv_idb_key(ns: KvNamespace, key: &[u8]) -> String {
+    match ns {
+        KvNamespace::Kernel(b) => format!("k:{b:02x}:{}", hex::encode(key)),
+        KvNamespace::Fabric(b) => format!("f:{b:02x}:{}", hex::encode(key)),
+    }
+}
+
+fn decode_kv_idb_key(raw: &str) -> Result<(KvNamespace, Vec<u8>), HalError> {
+    let mut parts = raw.splitn(3, ':');
+    let kind = parts
+        .next()
+        .ok_or_else(|| HalError::Store("missing kv key kind".into()))?;
+    let bucket_hex = parts
+        .next()
+        .ok_or_else(|| HalError::Store("missing kv key bucket".into()))?;
+    let key_hex = parts
+        .next()
+        .ok_or_else(|| HalError::Store("missing kv key body".into()))?;
+    let bucket = u8::from_str_radix(bucket_hex, 16)
+        .map_err(|_| HalError::Store("invalid kv bucket hex".into()))?;
+    let ns = match kind {
+        "k" => KvNamespace::Kernel(bucket),
+        "f" => KvNamespace::Fabric(bucket),
+        _ => return Err(HalError::Store("unknown kv namespace prefix".into())),
+    };
+    let key = hex::decode(key_hex).map_err(|_| HalError::Store("invalid kv key hex".into()))?;
+    Ok((ns, key))
+}
+
+struct OpenReqGuard {
+    req: IdbOpenDbRequest,
+    _on_upgrade: Closure<dyn FnMut(Event)>,
+    _on_success: Closure<dyn FnMut(Event)>,
+    _on_error: Closure<dyn FnMut(Event)>,
+}
+
+impl Drop for OpenReqGuard {
+    fn drop(&mut self) {
+        self.req.set_onupgradeneeded(None);
+        self.req.set_onsuccess(None);
+        self.req.set_onerror(None);
+    }
+}
+
+struct ReqGuard {
+    req: IdbRequest,
+    _on_success: Closure<dyn FnMut(Event)>,
+    _on_error: Closure<dyn FnMut(Event)>,
+}
+
+impl Drop for ReqGuard {
+    fn drop(&mut self) {
+        self.req.set_onsuccess(None);
+        self.req.set_onerror(None);
+    }
+}
+
+struct TxGuard {
+    tx: IdbTransaction,
+    finished: bool,
+    _on_complete: Closure<dyn FnMut(Event)>,
+    _on_abort: Closure<dyn FnMut(Event)>,
+}
+
+impl Drop for TxGuard {
+    fn drop(&mut self) {
+        self.tx.set_oncomplete(None);
+        self.tx.set_onabort(None);
+        if !self.finished {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "idb abort throws if transaction already settled"
+            )]
+            let _ = self.tx.abort();
+        }
+    }
+}
+
+struct OneshotState<T> {
+    value: Option<Result<T, HalError>>,
+    waker: Option<Waker>,
+}
+
+fn oneshot_pair<T>() -> (
+    Rc<RefCell<OneshotState<T>>>,
+    impl std::future::Future<Output = Result<T, HalError>>,
+) {
+    let slot = Rc::new(RefCell::new(OneshotState {
+        value: None,
+        waker: None,
+    }));
+    let reader = Rc::clone(&slot);
+    let fut = poll_fn(move |cx| {
+        let mut guard = reader.borrow_mut();
+        if let Some(val) = guard.value.take() {
+            Poll::Ready(val)
+        } else {
+            guard.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    });
+    (slot, fut)
+}
+
+fn resolve_oneshot<T>(slot: &Rc<RefCell<OneshotState<T>>>, val: Result<T, HalError>) {
+    let waker = {
+        let mut guard = slot.borrow_mut();
+        if guard.value.is_none() {
+            guard.value = Some(val);
+        }
+        guard.waker.take()
+    };
+    if let Some(w) = waker {
+        w.wake();
+    }
+}
+
+fn observe_request(
+    req: IdbRequest,
+) -> (
+    ReqGuard,
+    impl std::future::Future<Output = Result<JsValue, HalError>>,
+) {
+    let (slot, fut) = oneshot_pair::<JsValue>();
+    let req_ok = req.clone();
+    let slot_ok = Rc::clone(&slot);
+    let on_success = Closure::<dyn FnMut(Event)>::new(move |_| {
+        let res = req_ok
+            .result()
+            .map_err(|_| HalError::Store("idb request result error".into()));
+        resolve_oneshot(&slot_ok, res);
+    });
+    let slot_err = Rc::clone(&slot);
+    let on_error = Closure::<dyn FnMut(Event)>::new(move |_| {
+        resolve_oneshot(&slot_err, Err(HalError::Store("idb request error".into())));
+    });
+    req.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+    req.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    (
+        ReqGuard {
+            req,
+            _on_success: on_success,
+            _on_error: on_error,
+        },
+        fut,
+    )
+}
+
+fn observe_tx(
+    tx: IdbTransaction,
+) -> (
+    TxGuard,
+    impl std::future::Future<Output = Result<(), HalError>>,
+) {
+    let (slot, fut) = oneshot_pair::<()>();
+    let slot_ok = Rc::clone(&slot);
+    let on_complete = Closure::<dyn FnMut(Event)>::new(move |_| {
+        resolve_oneshot(&slot_ok, Ok(()));
+    });
+    let slot_err = Rc::clone(&slot);
+    let on_abort = Closure::<dyn FnMut(Event)>::new(move |_| {
+        resolve_oneshot(&slot_err, Err(HalError::Store("idb tx aborted".into())));
+    });
+    tx.set_oncomplete(Some(on_complete.as_ref().unchecked_ref()));
+    tx.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+    (
+        TxGuard {
+            tx,
+            finished: false,
+            _on_complete: on_complete,
+            _on_abort: on_abort,
+        },
+        fut,
+    )
+}
+
+fn idb_factory() -> Result<IdbFactory, HalError> {
+    let global = js_sys::global();
+    let val = Reflect::get(&global, &JsValue::from_str("indexedDB"))
+        .map_err(|_| HalError::Store("indexedDB unavailable".into()))?;
+    if val.is_null() || val.is_undefined() {
+        return Err(HalError::Store("indexedDB absent".into()));
+    }
+    val.dyn_into::<IdbFactory>()
+        .map_err(|_| HalError::Store("indexedDB invalid type".into()))
+}
+
+async fn open_idb(name: &str) -> Result<IdbDatabase, HalError> {
+    let factory = idb_factory()?;
+    let request: IdbOpenDbRequest = factory
+        .open_with_u32(name, 1)
+        .map_err(|_| HalError::Store("indexedDB open failed".into()))?;
+
+    let req_up = request.clone();
+    let on_upgrade = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        if let Ok(res) = req_up.result()
+            && let Ok(db) = res.dyn_into::<IdbDatabase>()
+        {
+            let existing = db.object_store_names();
+            for s in [STORE_KV, STORE_BLOBS] {
+                if !existing.contains(s) {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "IDB onupgradeneeded callback cannot propagate errors"
+                    )]
+                    let _ = db.create_object_store(s);
+                }
+            }
+        }
+    });
+    request.set_onupgradeneeded(Some(on_upgrade.as_ref().unchecked_ref()));
+
+    let (slot, fut) = oneshot_pair::<IdbDatabase>();
+    let req_ok = request.clone();
+    let slot_ok = Rc::clone(&slot);
+    let on_success = Closure::<dyn FnMut(Event)>::new(move |_| {
+        let res = req_ok
+            .result()
+            .and_then(|v| v.dyn_into::<IdbDatabase>())
+            .map_err(|_| HalError::Store("indexedDB open result invalid".into()));
+        resolve_oneshot(&slot_ok, res);
+    });
+    let slot_err = Rc::clone(&slot);
+    let on_error = Closure::<dyn FnMut(Event)>::new(move |_| {
+        resolve_oneshot(
+            &slot_err,
+            Err(HalError::Store("indexedDB open error".into())),
+        );
+    });
+    request.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+    request.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+
+    let _guard = OpenReqGuard {
+        req: request,
+        _on_upgrade: on_upgrade,
+        _on_success: on_success,
+        _on_error: on_error,
+    };
+    fut.await
+}
+
+async fn run_strict_write_tx(
+    db: &IdbDatabase,
+    store_name: &str,
+    submit: impl FnOnce(&IdbTransaction) -> Result<(), JsValue>,
+) -> Result<(), HalError> {
+    let stores = Array::of1(&JsValue::from_str(store_name));
+    let tx_fn = Reflect::get(db, &JsValue::from_str("transaction"))
+        .and_then(|v| v.dyn_into::<Function>())
+        .map_err(|_| HalError::Store("idb transaction method unavailable".into()))?;
+    let opts = Object::new();
+    Reflect::set(
+        &opts,
+        &JsValue::from_str("durability"),
+        &JsValue::from_str("strict"),
+    )
+    .map_err(|_| HalError::Store("idb options failed".into()))?;
+    let tx = tx_fn
+        .call3(db, &stores, &JsValue::from_str("readwrite"), &opts)
+        .and_then(|v| v.dyn_into::<IdbTransaction>())
+        .map_err(|_| HalError::Store("idb readwrite strict tx failed".into()))?;
+    let is_strict = Reflect::get(&tx, &JsValue::from_str("durability"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .as_deref()
+        == Some("strict");
+
+    let (mut guard, terminal) = observe_tx(tx);
+    let submit_failed = !is_strict || submit(&guard.tx).is_err();
+    if submit_failed {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "idb abort may throw if transaction already terminated"
+        )]
+        let _ = guard.tx.abort();
+    }
+    let res = terminal.await;
+    guard.finished = true;
+    if !is_strict {
+        Err(HalError::Store(
+            "browser IndexedDB does not support strict durability".into(),
+        ))
+    } else if submit_failed {
+        Err(HalError::Store("idb tx request submission failed".into()))
+    } else {
+        res
+    }
+}
+
+async fn hydrate_mirror(db: &IdbDatabase) -> Result<MemoryMirror, HalError> {
+    let mut mirror = MemoryMirror::default();
+    let tx = db
+        .transaction_with_str_sequence_and_mode(
+            &Array::of2(
+                &JsValue::from_str(STORE_KV),
+                &JsValue::from_str(STORE_BLOBS),
+            ),
+            IdbTransactionMode::Readonly,
+        )
+        .map_err(|_| HalError::Store("idb readonly hydrate tx failed".into()))?;
+    let (mut tx_guard, tx_done) = observe_tx(tx);
+
+    // Queue ALL 4 requests synchronously on `tx` BEFORE awaiting any of them (prevents IDB auto-commit
+    // `TransactionInactiveError` in real browsers!).
+    let kv_store = tx_guard
+        .tx
+        .object_store(STORE_KV)
+        .map_err(|_| HalError::Store("kv_store missing".into()))?;
+    let blob_store = tx_guard
+        .tx
+        .object_store(STORE_BLOBS)
+        .map_err(|_| HalError::Store("blob_chunks missing".into()))?;
+
+    let (_g1, kv_keys_fut) = observe_request(
+        kv_store
+            .get_all_keys()
+            .map_err(|_| HalError::Store("kv get_all_keys failed".into()))?,
+    );
+    let (_g2, kv_vals_fut) = observe_request(
+        kv_store
+            .get_all()
+            .map_err(|_| HalError::Store("kv get_all failed".into()))?,
+    );
+    let (_g3, blob_keys_fut) = observe_request(
+        blob_store
+            .get_all_keys()
+            .map_err(|_| HalError::Store("blob get_all_keys failed".into()))?,
+    );
+    let (_g4, blob_vals_fut) = observe_request(
+        blob_store
+            .get_all()
+            .map_err(|_| HalError::Store("blob get_all failed".into()))?,
+    );
+
+    let kv_keys_val = kv_keys_fut.await?;
+    let kv_vals_val = kv_vals_fut.await?;
+    let blob_keys_val = blob_keys_fut.await?;
+    let blob_vals_val = blob_vals_fut.await?;
+    let tx_res = tx_done.await;
+    tx_guard.finished = true;
+    tx_res?;
+
+    let kv_keys = Array::from(&kv_keys_val);
+    let kv_vals = Array::from(&kv_vals_val);
+    if kv_keys.length() != kv_vals.length() {
+        return Err(HalError::Store(
+            "corrupt IDB kv_store key/value count mismatch".into(),
+        ));
+    }
+    for i in 0..kv_keys.length() {
+        let k_str = kv_keys
+            .get(i)
+            .as_string()
+            .ok_or_else(|| HalError::Store("corrupt non-string key in IDB kv_store".into()))?;
+        let (ns, key) = decode_kv_idb_key(&k_str)?;
+        let arr = kv_vals
+            .get(i)
+            .dyn_into::<Uint8Array>()
+            .map_err(|_| HalError::Store("corrupt non-Uint8Array value in IDB kv_store".into()))?;
+        mirror.kv.insert((ns, key), Bytes::from(arr.to_vec()));
+    }
+
+    let blob_keys = Array::from(&blob_keys_val);
+    let blob_vals = Array::from(&blob_vals_val);
+    if blob_keys.length() != blob_vals.length() {
+        return Err(HalError::Store(
+            "corrupt IDB blob_chunks key/value count mismatch".into(),
+        ));
+    }
+    for i in 0..blob_keys.length() {
+        let k_str = blob_keys
+            .get(i)
+            .as_string()
+            .ok_or_else(|| HalError::Store("corrupt non-string key in IDB blob_chunks".into()))?;
+        let raw = hex::decode(&k_str).map_err(|_| HalError::Store("invalid blob id hex".into()))?;
+        let arr32: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| HalError::Store("invalid blob id len".into()))?;
+        let u8arr = blob_vals.get(i).dyn_into::<Uint8Array>().map_err(|_| {
+            HalError::Store("corrupt non-Uint8Array value in IDB blob_chunks".into())
+        })?;
+        mirror
+            .blobs
+            .insert(BlobChunkId::from_bytes(arr32), Bytes::from(u8arr.to_vec()));
+    }
+    Ok(mirror)
+}
+
+impl RawStorePort for WasmIdbRawStore {
+    fn commit_batch(&self, ops: Vec<KvWriteOp>) -> HalFuture<'_, Result<(), HalError>> {
+        let fut = SendWrapper::new(async move {
+            if ops.is_empty() {
+                return Ok(());
+            }
+            let _write_guard = self.write_gate.lock().await;
+            let ops_clone = ops.clone();
+            run_strict_write_tx(&self.db, STORE_KV, move |tx| {
+                let store = tx.object_store(STORE_KV)?;
+                for op in ops_clone {
+                    match op {
+                        KvWriteOp::Put { ns, key, value } => {
+                            let k = JsValue::from_str(&encode_kv_idb_key(ns, &key));
+                            let v = Uint8Array::from(value.as_ref());
+                            let _req = store.put_with_key(&v.into(), &k)?;
+                        }
+                        KvWriteOp::Delete { ns, key } => {
+                            let k = JsValue::from_str(&encode_kv_idb_key(ns, &key));
+                            let _req = store.delete(&k)?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+
+            // Persist-Before-Commit: update serialized mirror ONLY after strict IDB commit!
+            let mut guard = self
+                .mirror
+                .lock()
+                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            for op in ops {
+                match op {
+                    KvWriteOp::Put { ns, key, value } => {
+                        guard.kv.insert((ns, key), value);
+                    }
+                    KvWriteOp::Delete { ns, key } => {
+                        guard.kv.remove(&(ns, key));
+                    }
+                }
+            }
+            Ok(())
+        });
+        Box::pin(fut)
+    }
+
+    fn flush_durable(&self) -> HalFuture<'_, Result<(), HalError>> {
+        // Every write already completes a serialized IndexedDB `durability: "strict"` transaction.
+        Box::pin(async move {
+            let _write_guard = self.write_gate.lock().await;
+            Ok(())
+        })
+    }
+
+    fn get(&self, ns: KvNamespace, key: &[u8]) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+        let key_owned = key.to_vec();
+        Box::pin(async move {
+            let guard = self
+                .mirror
+                .lock()
+                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            Ok(guard.kv.get(&(ns, key_owned)).cloned())
+        })
+    }
+
+    fn multi_get(
+        &self,
+        ns: KvNamespace,
+        keys: &[Vec<u8>],
+    ) -> HalFuture<'_, Result<Vec<Option<Bytes>>, HalError>> {
+        let keys_owned = keys.to_vec();
+        Box::pin(async move {
+            let guard = self
+                .mirror
+                .lock()
+                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            Ok(keys_owned
+                .into_iter()
+                .map(|k| guard.kv.get(&(ns, k)).cloned())
+                .collect())
+        })
+    }
+
+    fn scan_range(
+        &self,
+        ns: KvNamespace,
+        range: KeyRange,
+        cursor: Option<PageCursor>,
+        limit: u32,
+    ) -> HalFuture<'_, Result<KvPage, HalError>> {
+        Box::pin(async move {
+            let lim = usize::try_from(limit.max(1)).unwrap_or(1);
+            let guard = self
+                .mirror
+                .lock()
+                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            let start = match &cursor {
+                Some(c) if c.0.as_slice() >= range.prefix.as_slice() => {
+                    Bound::Excluded((ns, c.0.clone()))
+                }
+                _ => Bound::Included((ns, range.prefix.clone())),
+            };
+            let mut entries = Vec::new();
+            let mut has_more = false;
+            for ((item_ns, k), v) in guard.kv.range((start, Bound::Unbounded)) {
+                if *item_ns != ns || !k.starts_with(&range.prefix) {
+                    break;
+                }
+                if entries.len() == lim {
+                    has_more = true;
+                    break;
+                }
+                entries.push((k.clone(), v.clone()));
+            }
+            let next_cursor = if has_more {
+                entries.last().map(|(k, _)| PageCursor(k.clone()))
+            } else {
+                None
+            };
+            Ok(KvPage {
+                entries,
+                next_cursor,
+            })
+        })
+    }
+
+    fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>> {
+        let fut = SendWrapper::new(async move {
+            let _write_guard = self.write_gate.lock().await;
+            let bytes_clone = bytes.clone();
+            run_strict_write_tx(&self.db, STORE_BLOBS, move |tx| {
+                let store = tx.object_store(STORE_BLOBS)?;
+                let k = JsValue::from_str(&hex::encode(id.as_bytes()));
+                let v = Uint8Array::from(bytes_clone.as_ref());
+                let _req = store.put_with_key(&v.into(), &k)?;
+                Ok(())
+            })
+            .await?;
+            let mut guard = self
+                .mirror
+                .lock()
+                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            guard.blobs.insert(id, bytes);
+            Ok(())
+        });
+        Box::pin(fut)
+    }
+
+    fn get_blob_chunk(&self, id: BlobChunkId) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+        Box::pin(async move {
+            let guard = self
+                .mirror
+                .lock()
+                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            Ok(guard.blobs.get(&id).cloned())
+        })
+    }
+
+    fn has_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<Vec<bool>, HalError>> {
+        let ids_owned = ids.to_vec();
+        Box::pin(async move {
+            let guard = self
+                .mirror
+                .lock()
+                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            Ok(ids_owned
+                .into_iter()
+                .map(|id| guard.blobs.contains_key(&id))
+                .collect())
+        })
+    }
+
+    fn delete_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<(), HalError>> {
+        let ids_owned = ids.to_vec();
+        let fut = SendWrapper::new(async move {
+            if ids_owned.is_empty() {
+                return Ok(());
+            }
+            let _write_guard = self.write_gate.lock().await;
+            let ids_clone = ids_owned.clone();
+            run_strict_write_tx(&self.db, STORE_BLOBS, move |tx| {
+                let store = tx.object_store(STORE_BLOBS)?;
+                for id in ids_clone {
+                    let k = JsValue::from_str(&hex::encode(id.as_bytes()));
+                    let _req = store.delete(&k)?;
+                }
+                Ok(())
+            })
+            .await?;
+            let mut guard = self
+                .mirror
+                .lock()
+                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            for id in ids_owned {
+                guard.blobs.remove(&id);
+            }
+            Ok(())
+        });
+        Box::pin(fut)
+    }
+
+    fn list_blob_chunk_ids(&self) -> HalFuture<'_, Result<Vec<BlobChunkId>, HalError>> {
+        Box::pin(async move {
+            let guard = self
+                .mirror
+                .lock()
+                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            Ok(guard.blobs.keys().copied().collect())
+        })
+    }
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod tests {
+    use wasm_bindgen_test::*;
+
+    use super::*;
+
+    wasm_bindgen_test_configure!(run_in_browser);
+
+    #[wasm_bindgen_test]
+    async fn wasm_idb_raw_store_persists_and_rehydrates_cleanly() {
+        let ns_name = "driver-storage-test-v1";
+        let store1 = WasmIdbRawStore::open(ns_name).await.expect("open 1");
+        let ns = KvNamespace::Kernel(3);
+        let chunk_id = BlobChunkId::from_bytes([0x42; 32]);
+        store1
+            .commit_batch(vec![KvWriteOp::Put {
+                ns,
+                key: b"alpha".to_vec(),
+                value: Bytes::from_static(b"hello-idb"),
+            }])
+            .await
+            .expect("commit");
+        store1
+            .put_blob_chunk(chunk_id, Bytes::from_static(b"opaque-blob"))
+            .await
+            .expect("put blob");
+        store1.flush_durable().await.expect("flush");
+        drop(store1);
+
+        let store2 = WasmIdbRawStore::open(ns_name).await.expect("reopen");
+        assert_eq!(
+            store2.get(ns, b"alpha").await.expect("get"),
+            Some(Bytes::from_static(b"hello-idb"))
+        );
+        assert_eq!(
+            store2.get_blob_chunk(chunk_id).await.expect("get blob"),
+            Some(Bytes::from_static(b"opaque-blob"))
+        );
+    }
+}

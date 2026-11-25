@@ -1,0 +1,33 @@
+[package]
+name = "node-bootstrap"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+driver-iroh.workspace = true
+driver-keyhost.workspace = true
+driver-storage.workspace = true
+getrandom.workspace = true
+n0-future.workspace = true
+node-substrate.workspace = true
+peer-fabric.workspace = true
+space-os.workspace = true
+sys-apps.workspace = true
+web-time.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+bytes.workspace = true
+chacha20.workspace = true
+space-vfs.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+
+[lints]
+workspace = true
