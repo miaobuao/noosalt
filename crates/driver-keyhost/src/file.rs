@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use node_substrate::hal::{HalError, HalFuture, KeyHostSecurityTier, KeyPort};
 use zeroize::Zeroizing;
 
-use crate::generate_master_key;
+use crate::{generate_master_key, random_staging_suffix};
 
 const MAX_KEY_FILE_BYTES: u64 = 128;
 
@@ -29,7 +29,6 @@ pub struct FileKeyPort {
     #[cfg(not(unix))]
     parent_path: PathBuf,
     file_name: OsString,
-    staging_name: OsString,
     #[cfg(unix)]
     parent_dir: File,
     gate: Mutex<()>,
@@ -52,8 +51,6 @@ impl FileKeyPort {
         let parent_path = parent_raw
             .canonicalize()
             .map_err(|e| HalError::Key(format!("canonicalize key parent dir: {e}")))?;
-        let mut staging_name = file_name.clone();
-        staging_name.push(".noosalt-master-key-v1.pending");
         #[cfg(unix)]
         let parent_dir = File::open(&parent_path)
             .map_err(|e| HalError::Key(format!("open key parent dir: {e}")))?;
@@ -61,11 +58,18 @@ impl FileKeyPort {
             #[cfg(not(unix))]
             parent_path,
             file_name,
-            staging_name,
             #[cfg(unix)]
             parent_dir,
             gate: Mutex::new(()),
         })
+    }
+
+    fn unique_staging_name(&self) -> Result<OsString, HalError> {
+        let suffix = random_staging_suffix()?;
+        let mut name = self.file_name.clone();
+        name.push(".noosalt-master-key-v1.pending.");
+        name.push(suffix);
+        Ok(name)
     }
 
     #[cfg(unix)]
@@ -158,10 +162,11 @@ impl FileKeyPort {
     fn write_new_key(&self, key: &[u8; 32]) -> Result<(), HalError> {
         use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
 
+        let staging_name = self.unique_staging_name()?;
         let mode_600 = Mode::from_raw_mode(0o600);
         let fd = openat(
             &self.parent_dir,
-            self.staging_name.as_os_str(),
+            staging_name.as_os_str(),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             mode_600,
         )
@@ -177,53 +182,56 @@ impl FileKeyPort {
                 clippy::let_underscore_must_use,
                 reason = "best-effort staging cleanup after write/sync failure"
             )]
-            let _ = unlinkat(
-                &self.parent_dir,
-                self.staging_name.as_os_str(),
-                AtFlags::empty(),
-            );
+            let _ = unlinkat(&self.parent_dir, staging_name.as_os_str(), AtFlags::empty());
             return Err(HalError::Key(format!("write/fsync staging key file: {e}")));
         }
         drop(staged);
-        self.parent_dir
-            .sync_all()
-            .map_err(|e| HalError::Key(format!("fsync key dir before publish: {e}")))?;
+        if let Err(e) = self.parent_dir.sync_all() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort staging cleanup after pre-publish parent fsync failure"
+            )]
+            let _ = unlinkat(&self.parent_dir, staging_name.as_os_str(), AtFlags::empty());
+            return Err(HalError::Key(format!("fsync key dir before publish: {e}")));
+        }
 
-        // Publish without replacing an existing target key or symlink!
-        #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "redox"))]
+        // Publish atomically without replacing an existing target key or symlink!
+        // On Linux/Apple/Android/Redox, `renameat_with(NOREPLACE)` never creates an intermediate
+        // `st_nlink == 2` hardlink window that could brick `read_existing` after a crash.
+        #[cfg(any(
+            target_os = "linux",
+            target_vendor = "apple",
+            target_os = "android",
+            target_os = "redox"
+        ))]
         let publish_res = rustix::fs::renameat_with(
             &self.parent_dir,
-            self.staging_name.as_os_str(),
+            staging_name.as_os_str(),
             &self.parent_dir,
             self.file_name.as_os_str(),
             rustix::fs::RenameFlags::NOREPLACE,
         );
-        #[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "redox")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_vendor = "apple",
+            target_os = "android",
+            target_os = "redox"
+        )))]
         let publish_res = rustix::fs::linkat(
             &self.parent_dir,
-            self.staging_name.as_os_str(),
+            staging_name.as_os_str(),
             &self.parent_dir,
             self.file_name.as_os_str(),
             AtFlags::empty(),
         )
-        .and_then(|()| {
-            unlinkat(
-                &self.parent_dir,
-                self.staging_name.as_os_str(),
-                AtFlags::empty(),
-            )
-        });
+        .and_then(|()| unlinkat(&self.parent_dir, staging_name.as_os_str(), AtFlags::empty()));
 
         if let Err(e) = publish_res {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort staging cleanup on failed no-replace publish"
             )]
-            let _ = unlinkat(
-                &self.parent_dir,
-                self.staging_name.as_os_str(),
-                AtFlags::empty(),
-            );
+            let _ = unlinkat(&self.parent_dir, staging_name.as_os_str(), AtFlags::empty());
             return Err(HalError::Key(format!(
                 "atomic no-replace key file publish failed: {e}"
             )));
@@ -236,7 +244,8 @@ impl FileKeyPort {
 
     #[cfg(not(unix))]
     fn write_new_key(&self, key: &[u8; 32]) -> Result<(), HalError> {
-        let staging = self.parent_path.join(&self.staging_name);
+        let staging_name = self.unique_staging_name()?;
+        let staging = self.parent_path.join(&staging_name);
         let target = self.parent_path.join(&self.file_name);
         let encoded = Zeroizing::new(hex::encode(key));
         let mut staged = std::fs::OpenOptions::new()
@@ -244,11 +253,18 @@ impl FileKeyPort {
             .write(true)
             .open(&staging)
             .map_err(|e| HalError::Key(format!("create staging key file: {e}")))?;
-        staged
+        let write_res = staged
             .write_all(encoded.as_bytes())
-            .and_then(|()| staged.sync_all())
-            .map_err(|e| HalError::Key(format!("write/fsync staging key file: {e}")))?;
+            .and_then(|()| staged.sync_all());
         drop(staged);
+        if let Err(e) = write_res {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of staging file after write/sync failure"
+            )]
+            let _ = std::fs::remove_file(&staging);
+            return Err(HalError::Key(format!("write/fsync staging key file: {e}")));
+        }
         if std::fs::symlink_metadata(&target).is_ok() {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -257,8 +273,14 @@ impl FileKeyPort {
             let _ = std::fs::remove_file(&staging);
             return Err(HalError::Key("target key file already exists".into()));
         }
-        std::fs::rename(&staging, &target)
-            .map_err(|e| HalError::Key(format!("publish key file: {e}")))?;
+        if let Err(e) = std::fs::rename(&staging, &target) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of staging file after rename failure"
+            )]
+            let _ = std::fs::remove_file(&staging);
+            return Err(HalError::Key(format!("publish key file: {e}")));
+        }
         Ok(())
     }
 }
@@ -303,11 +325,13 @@ impl KeyPort for FileKeyPort {
             #[cfg(unix)]
             {
                 use rustix::fs::{AtFlags, unlinkat};
-                for name in [self.staging_name.as_os_str(), self.file_name.as_os_str()] {
-                    match unlinkat(&self.parent_dir, name, AtFlags::empty()) {
-                        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-                        Err(e) => return Err(HalError::Key(format!("unlink key file: {e}"))),
-                    }
+                match unlinkat(
+                    &self.parent_dir,
+                    self.file_name.as_os_str(),
+                    AtFlags::empty(),
+                ) {
+                    Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                    Err(e) => return Err(HalError::Key(format!("unlink key file: {e}"))),
                 }
                 self.parent_dir
                     .sync_all()
@@ -316,15 +340,11 @@ impl KeyPort for FileKeyPort {
             }
             #[cfg(not(unix))]
             {
-                for p in [
-                    self.parent_path.join(&self.staging_name),
-                    self.parent_path.join(&self.file_name),
-                ] {
-                    match std::fs::remove_file(&p) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(HalError::Key(format!("remove key file: {e}"))),
-                    }
+                let p = self.parent_path.join(&self.file_name);
+                match std::fs::remove_file(&p) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(HalError::Key(format!("remove key file: {e}"))),
                 }
                 Ok(())
             }
@@ -389,6 +409,40 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&decoy).expect("decoy intact"),
             "do-not-touch"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn file_key_port_no_replace_and_stale_pending_recovery() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = temp_dir("noreplace");
+        let key_path = dir.join("master.key");
+        // Pre-plant stale legacy `.pending` file as if an earlier crash happened mid-staging.
+        std::fs::write(
+            dir.join("master.key.noosalt-master-key-v1.pending"),
+            "stale",
+        )
+        .expect("stale");
+
+        let port = FileKeyPort::open(&key_path).expect("open");
+        let k1 = port.load_or_create_master_key().await.expect("create");
+        let meta = std::fs::symlink_metadata(&key_path).expect("meta");
+        assert_eq!(meta.nlink(), 1, "renameat(NOREPLACE) must leave nlink == 1");
+
+        // Direct `write_new_key` over an existing target MUST fail without clobbering or leaking staging files.
+        let other_key = [0xEE; 32];
+        assert!(
+            port.write_new_key(&other_key).is_err(),
+            "no-replace publish must reject overwriting existing key"
+        );
+        let k2 = port.load_or_create_master_key().await.expect("reload");
+        assert_eq!(*k1, *k2, "existing key must remain intact");
+        assert_eq!(
+            std::fs::symlink_metadata(&key_path).expect("meta").nlink(),
+            1
         );
 
         let _ = std::fs::remove_dir_all(&dir);

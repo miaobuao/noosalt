@@ -97,6 +97,8 @@ impl SqliteRawStore {
             .map_err(|e| HalError::Store(format!("create store dir: {e}")))?;
         let lock = ExclusiveDirLock::acquire(&dir.join("substrate.lock"))?;
         let db_path = dir.join("substrate.sqlite3");
+        #[cfg(unix)]
+        ensure_private_regular_file(&db_path, true)?;
         let mut conn = Connection::open_with_flags(
             &db_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -105,6 +107,14 @@ impl SqliteRawStore {
         )
         .map_err(map_sql_err)?;
         configure_connection(&mut conn, true)?;
+        #[cfg(unix)]
+        {
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = db_path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                ensure_private_regular_file(Path::new(&sidecar), false)?;
+            }
+        }
         sync_parent_dir(&dir)?;
         Ok(Self {
             inner: Mutex::new(SqliteInner {
@@ -129,6 +139,33 @@ impl SqliteRawStore {
             }),
         })
     }
+}
+
+#[cfg(unix)]
+fn ensure_private_regular_file(path: &Path, create_if_missing: bool) -> Result<(), HalError> {
+    use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, open};
+
+    let flags = if create_if_missing {
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    } else {
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    };
+    let fd = match open(path, flags, Mode::from_raw_mode(0o600)) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) if !create_if_missing => return Ok(()),
+        Err(e) => return Err(HalError::Store(format!("open private db file: {e}"))),
+    };
+    let st = fstat(&fd).map_err(|e| HalError::Store(format!("fstat db file: {e}")))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(HalError::Store(
+            "refusing non-regular file or symlink at SQLite store path".into(),
+        ));
+    }
+    if (st.st_mode & 0o077) != 0 {
+        fchmod(&fd, Mode::from_raw_mode(0o600))
+            .map_err(|e| HalError::Store(format!("fchmod 0o600 db file: {e}")))?;
+    }
+    Ok(())
 }
 
 fn configure_connection(conn: &mut Connection, durable_disk: bool) -> Result<(), HalError> {
@@ -660,5 +697,53 @@ mod tests {
         assert_eq!(p_ff.entries.len(), 2);
         assert_eq!(p_ff.entries[0].0, vec![0xFF, 0x00]);
         assert_eq!(p_ff.entries[1].0, vec![0xFF, 0xFF]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sqlite_store_enforces_0600_perms_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "noosalt-sqlite-perms-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1. Symlink at substrate.sqlite3 MUST be rejected!
+        let decoy = dir.join("decoy");
+        std::fs::write(&decoy, "untouched").expect("decoy");
+        symlink(&decoy, dir.join("substrate.sqlite3")).expect("symlink");
+        assert!(
+            SqliteRawStore::open(&dir).is_err(),
+            "symlink at sqlite store path must be rejected"
+        );
+        std::fs::remove_file(dir.join("substrate.sqlite3")).expect("rm symlink");
+
+        // 2. Fresh store enforces 0o600 on lock and db files.
+        let store = SqliteRawStore::open(&dir).expect("open");
+        store
+            .commit_batch(vec![KvWriteOp::Put {
+                ns: KvNamespace::Kernel(0),
+                key: b"k".to_vec(),
+                value: Bytes::from_static(b"v"),
+            }])
+            .await
+            .expect("commit");
+        store.flush_durable().await.expect("flush");
+        for name in ["substrate.lock", "substrate.sqlite3"] {
+            let mode = std::fs::symlink_metadata(dir.join(name))
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{name} must have mode 0o600, got {mode:o}");
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

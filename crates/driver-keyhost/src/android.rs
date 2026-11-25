@@ -63,7 +63,6 @@ pub struct AndroidKeystoreKeyPort {
     dir_path: PathBuf,
     parent: File,
     file_name: String,
-    staging_name: String,
     gate: Mutex<()>,
 }
 
@@ -83,7 +82,6 @@ impl AndroidKeystoreKeyPort {
             dir_path: dir,
             parent,
             file_name: "master.key.android-keystore".to_owned(),
-            staging_name: ".noosalt-android-keyport-v1.pending".to_owned(),
             gate: Mutex::new(()),
         })
     }
@@ -115,11 +113,13 @@ impl AndroidKeystoreKeyPort {
     fn unseal_blob(&self, bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>, HalError> {
         let (iv, ct) = decode_sealed_blob(bytes)?;
         let plain = jni_decrypt(&self.alias(), &self.aad(), iv, ct)?;
-        let arr: [u8; 32] = (*plain)
-            .clone()
+        let slice: &[u8; 32] = plain
+            .as_slice()
             .try_into()
             .map_err(|_| HalError::Key("invalid unsealed master key length".into()))?;
-        Ok(Zeroizing::new(arr))
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(slice);
+        Ok(out)
     }
 
     fn load_or_create_sync(&self) -> Result<Zeroizing<[u8; 32]>, HalError> {
@@ -134,11 +134,15 @@ impl AndroidKeystoreKeyPort {
         let key = crate::generate_master_key()?;
         let (iv, ct) = jni_encrypt(&self.alias(), &self.aad(), key.as_ref())?;
         let blob = encode_sealed_blob(&iv, &ct)?;
+        let staging_name = format!(
+            ".noosalt-android-keyport-v1.pending.{}",
+            crate::random_staging_suffix()?
+        );
 
         let mut staged = File::from(
             openat(
                 &self.parent,
-                OsStr::new(&self.staging_name),
+                OsStr::new(&staging_name),
                 OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
                 Mode::from_raw_mode(0o600),
             )
@@ -150,18 +154,14 @@ impl AndroidKeystoreKeyPort {
                 clippy::let_underscore_must_use,
                 reason = "best-effort cleanup of staging file after write failure"
             )]
-            let _ = unlinkat(
-                &self.parent,
-                OsStr::new(&self.staging_name),
-                AtFlags::empty(),
-            );
+            let _ = unlinkat(&self.parent, OsStr::new(&staging_name), AtFlags::empty());
             return Err(HalError::Key("write android sealed blob failed".into()));
         }
         drop(staged);
 
         if let Err(e) = renameat_with(
             &self.parent,
-            OsStr::new(&self.staging_name),
+            OsStr::new(&staging_name),
             &self.parent,
             OsStr::new(&self.file_name),
             RenameFlags::NOREPLACE,
@@ -170,11 +170,7 @@ impl AndroidKeystoreKeyPort {
                 clippy::let_underscore_must_use,
                 reason = "best-effort cleanup of staging file after rename failure"
             )]
-            let _ = unlinkat(
-                &self.parent,
-                OsStr::new(&self.staging_name),
-                AtFlags::empty(),
-            );
+            let _ = unlinkat(&self.parent, OsStr::new(&staging_name), AtFlags::empty());
             return Err(HalError::Key(format!("publish android sealed blob: {e}")));
         }
         self.parent
@@ -189,16 +185,16 @@ impl AndroidKeystoreKeyPort {
             .lock()
             .map_err(|_| HalError::Key("android keyhost lock poisoned".into()))?;
         self.check_dir()?;
-        jni_delete(&self.alias())?;
-        for name in [&self.staging_name, &self.file_name] {
-            match unlinkat(&self.parent, OsStr::new(name), AtFlags::empty()) {
-                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-                Err(e) => return Err(HalError::Key(format!("unlink android key blob: {e}"))),
-            }
+        // Unlink local sealed blob + fsync BEFORE deleting Keystore KEK so a crash mid-wipe
+        // never leaves an unreadable orphan sealed blob.
+        match unlinkat(&self.parent, OsStr::new(&self.file_name), AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(HalError::Key(format!("unlink android key blob: {e}"))),
         }
         self.parent
             .sync_all()
             .map_err(|e| HalError::Key(format!("fsync key dir: {e}")))?;
+        jni_delete(&self.alias())?;
         Ok(())
     }
 }

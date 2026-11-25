@@ -56,6 +56,13 @@ pub(crate) fn generate_master_key() -> Result<Zeroizing<[u8; 32]>, HalError> {
     Ok(key)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn random_staging_suffix() -> Result<String, HalError> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|e| HalError::Key(format!("os csprng unavailable: {e}")))?;
+    Ok(hex::encode(raw))
+}
+
 /// Ephemeral in-memory software key port (explicitly selected for ephemeral sessions/tests;
 /// never used as a silent fallback for OS keychain failures).
 pub struct MemoryKeyPort {

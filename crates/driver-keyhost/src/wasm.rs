@@ -499,7 +499,7 @@ impl KeyPort for WebSubtleKeyPort {
             strict_write_stores(&db_guard.0, &[STORE_SEALED], move |tx| {
                 let s = tx.object_store(STORE_SEALED)?;
                 let v = Uint8Array::from(combined.as_slice());
-                let _r = s.put_with_key(&v.into(), &JsValue::from_str(MASTER_KEY_ID))?;
+                let _r = s.add_with_key(&v.into(), &JsValue::from_str(MASTER_KEY_ID))?;
                 Ok(())
             })
             .await?;

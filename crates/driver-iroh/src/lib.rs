@@ -15,9 +15,11 @@
 //! zero hardcoded L3 ALPNs, and zero business or replication protocol knowledge.
 
 use std::collections::BTreeMap;
+use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::stream::StreamExt;
@@ -32,7 +34,8 @@ use node_substrate::hal::{
     AlpnId, ByteStream, EndpointId, HalError, HalFuture, InboundRawStream, MeshEvent, RawNetPort,
     TopicId,
 };
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
+use zeroize::Zeroize;
 
 /// Explicit `iroh-gossip` configured max message size.
 pub const GOSSIP_CONFIG_MAX_MESSAGE_SIZE: usize = 64 * 1024;
@@ -42,18 +45,26 @@ pub const GOSSIP_ENVELOPE_OVERHEAD_BYTES: usize = 16 * 1024;
 pub const GOSSIP_MAX_PEER_STREAMS: u32 = 1024;
 /// Hard byte cap per framed message on raw QUIC bidirectional streams (8 MiB).
 pub const MAX_STREAM_FRAME_BYTES: usize = 8 * 1024 * 1024;
-/// Hard upper bound on concurrent inbound accepted peer connection tasks.
+/// Hard upper bound on concurrent inbound non-gossip peer connection tasks.
 const MAX_CONCURRENT_INBOUND_CONNS: usize = 256;
+/// Separate hard upper bound on concurrent inbound `iroh-gossip` connection tasks.
+const MAX_CONCURRENT_GOSSIP_INBOUND_CONNS: usize = 256;
+/// Hard upper bound on concurrent inbound connections from a single `EndpointId`.
+const MAX_INBOUND_CONNS_PER_PEER: usize = 8;
+/// Hard upper bound on concurrent in-flight QUIC handshakes.
+const MAX_CONCURRENT_HANDSHAKES: usize = 64;
+/// Maximum duration allowed for an inbound QUIC handshake before aborting.
+const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded channel capacity for inbound raw streams and mesh events.
 const CHANNEL_CAPACITY: usize = 512;
 
 /// Configuration for binding [`IrohNetDriver`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct IrohDriverConfig {
     /// Non-gossip ALPN protocols accepted by this endpoint (supplied by composition root).
     /// `iroh_gossip::ALPN` is always registered automatically.
     pub alpns: Vec<AlpnId>,
-    /// Optional explicit 32-byte endpoint secret key seed.
+    /// Optional explicit 32-byte endpoint secret key seed (zeroized on drop).
     pub secret_key_bytes: Option<[u8; 32]>,
     /// Native-only loopback mode disabling external relays (for deterministic local/LAN tests).
     #[cfg(not(target_arch = "wasm32"))]
@@ -61,6 +72,30 @@ pub struct IrohDriverConfig {
     /// Optional explicit native bind address.
     #[cfg(not(target_arch = "wasm32"))]
     pub bind_addr: Option<SocketAddr>,
+}
+
+impl fmt::Debug for IrohDriverConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("IrohDriverConfig");
+        s.field("alpns", &self.alpns).field(
+            "secret_key_bytes",
+            &self.secret_key_bytes.as_ref().map(|_| "<redacted>"),
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            s.field("loopback_only", &self.loopback_only)
+                .field("bind_addr", &self.bind_addr);
+        }
+        s.finish()
+    }
+}
+
+impl Drop for IrohDriverConfig {
+    fn drop(&mut self) {
+        if let Some(ref mut secret) = self.secret_key_bytes {
+            secret.zeroize();
+        }
+    }
 }
 
 impl IrohDriverConfig {
@@ -80,10 +115,8 @@ impl IrohDriverConfig {
         no_relay: bool,
         secret_key_bytes: [u8; 32],
     ) -> Result<Self, HalError> {
-        let mut cfg = Self {
-            secret_key_bytes: Some(secret_key_bytes),
-            ..Self::default()
-        };
+        let mut cfg = Self::default();
+        cfg.secret_key_bytes = Some(secret_key_bytes);
         cfg.ensure_alpns(required_alpns);
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -117,6 +150,7 @@ struct DriverState {
     topics: BTreeMap<TopicId, ActiveTopic>,
     outbound_conns: BTreeMap<(EndpointId, AlpnId), Connection>,
     inbound_conns: BTreeMap<EndpointId, Vec<Connection>>,
+    gossip_inbound_conns: BTreeMap<EndpointId, Vec<Connection>>,
     mesh_tx: Option<mpsc::Sender<MeshEvent>>,
     closed: bool,
 }
@@ -136,8 +170,11 @@ pub struct IrohNetDriver {
 
 impl IrohNetDriver {
     /// Binds a real `iroh::Endpoint` + `iroh_gossip::Gossip` driver and starts its background accept loop.
-    pub async fn bind(config: IrohDriverConfig) -> Result<Arc<Self>, HalError> {
-        let mut alpn_bytes: Vec<Vec<u8>> = config.alpns.into_iter().map(|a| a.0).collect();
+    pub async fn bind(mut config: IrohDriverConfig) -> Result<Arc<Self>, HalError> {
+        let mut alpn_bytes: Vec<Vec<u8>> = std::mem::take(&mut config.alpns)
+            .into_iter()
+            .map(|a| a.0)
+            .collect();
         if !alpn_bytes.iter().any(|a| a.as_slice() == iroh_gossip::ALPN) {
             alpn_bytes.push(iroh_gossip::ALPN.to_vec());
         }
@@ -163,8 +200,8 @@ impl IrohNetDriver {
                 }
                 b
             };
-            if let Some(secret) = config.secret_key_bytes {
-                b = b.secret_key(SecretKey::from_bytes(&secret));
+            if let Some(ref secret) = config.secret_key_bytes {
+                b = b.secret_key(SecretKey::from_bytes(secret));
             }
             b.alpns(alpn_bytes)
         };
@@ -172,8 +209,8 @@ impl IrohNetDriver {
         #[cfg(target_arch = "wasm32")]
         let builder = {
             let mut b = Endpoint::builder(presets::N0);
-            if let Some(secret) = config.secret_key_bytes {
-                b = b.secret_key(SecretKey::from_bytes(&secret));
+            if let Some(ref secret) = config.secret_key_bytes {
+                b = b.secret_key(SecretKey::from_bytes(secret));
             }
             b.alpns(alpn_bytes)
         };
@@ -200,6 +237,7 @@ impl IrohNetDriver {
             topics: BTreeMap::new(),
             outbound_conns: BTreeMap::new(),
             inbound_conns: BTreeMap::new(),
+            gossip_inbound_conns: BTreeMap::new(),
             mesh_tx: Some(mesh_tx),
             closed: false,
         }));
@@ -255,6 +293,9 @@ impl IrohNetDriver {
                 .into_values()
                 .collect();
             for list in std::mem::take(&mut guard.inbound_conns).into_values() {
+                conns.extend(list);
+            }
+            for list in std::mem::take(&mut guard.gossip_inbound_conns).into_values() {
                 conns.extend(list);
             }
             let topics = std::mem::take(&mut guard.topics);
@@ -531,6 +572,9 @@ impl RawNetPort for IrohNetDriver {
                 if let Some(in_list) = guard.inbound_conns.remove(&peer) {
                     list.extend(in_list);
                 }
+                if let Some(g_list) = guard.gossip_inbound_conns.remove(&peer) {
+                    list.extend(g_list);
+                }
                 list
             };
             for conn in to_close {
@@ -572,48 +616,122 @@ fn spawn_topic_forwarder(
     }))
 }
 
+struct InboundConnGuard {
+    state: Arc<Mutex<DriverState>>,
+    peer: EndpointId,
+    stable_id: usize,
+    is_gossip: bool,
+}
+
+impl Drop for InboundConnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            let map = if self.is_gossip {
+                &mut guard.gossip_inbound_conns
+            } else {
+                &mut guard.inbound_conns
+            };
+            if let Some(list) = map.get_mut(&self.peer) {
+                list.retain(|c| c.stable_id() != self.stable_id && c.close_reason().is_none());
+                if list.is_empty() {
+                    map.remove(&self.peer);
+                }
+            }
+        }
+    }
+}
+
 async fn run_accept_loop(
     endpoint: Endpoint,
     gossip: Gossip,
     state: Arc<Mutex<DriverState>>,
     inbound_tx: mpsc::Sender<InboundRawStream>,
 ) {
+    let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    let stream_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_CONNS));
+    let gossip_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_GOSSIP_INBOUND_CONNS));
     let mut active_conns: futures_util::stream::FuturesUnordered<AbortOnDropHandle<()>> =
         futures_util::stream::FuturesUnordered::new();
     loop {
         tokio::select! {
             Some(_) = active_conns.next(), if !active_conns.is_empty() => {}
-            maybe_incoming = endpoint.accept(), if active_conns.len() < MAX_CONCURRENT_INBOUND_CONNS => {
+            permit_res = Arc::clone(&handshake_sem).acquire_owned() => {
+                let Ok(hs_permit) = permit_res else {
+                    break;
+                };
+                let maybe_incoming = tokio::select! {
+                    Some(_) = active_conns.next(), if !active_conns.is_empty() => {
+                        drop(hs_permit);
+                        continue;
+                    }
+                    inc = endpoint.accept() => inc,
+                };
                 let Some(incoming) = maybe_incoming else {
                     break;
                 };
                 let gossip = gossip.clone();
                 let state = Arc::clone(&state);
                 let inbound_tx = inbound_tx.clone();
+                let stream_sem = Arc::clone(&stream_sem);
+                let gossip_sem = Arc::clone(&gossip_sem);
                 active_conns.push(AbortOnDropHandle::new(spawn(async move {
-                    let Ok(conn) = incoming.await else {
+                    let conn_res = tokio::select! {
+                        res = incoming => Some(res),
+                        () = n0_future::time::sleep(INBOUND_HANDSHAKE_TIMEOUT) => None,
+                    };
+                    drop(hs_permit);
+                    let Some(Ok(conn)) = conn_res else {
                         return;
                     };
                     let alpn = conn.alpn().to_vec();
-                    if alpn.as_slice() == iroh_gossip::ALPN {
+                    let is_gossip = alpn.as_slice() == iroh_gossip::ALPN;
+                    let slot_permit = if is_gossip {
+                        gossip_sem.try_acquire_owned().ok()
+                    } else {
+                        stream_sem.try_acquire_owned().ok()
+                    };
+                    let Some(_slot_permit) = slot_permit else {
+                        conn.close(VarInt::from_u32(0), b"inbound-capacity");
+                        return;
+                    };
+                    let peer = EndpointId::from_bytes(*conn.remote_id().as_bytes());
+                    let stable_id = conn.stable_id();
+                    {
+                        let Ok(mut guard) = state.lock() else {
+                            conn.close(VarInt::from_u32(0), b"driver-poisoned");
+                            return;
+                        };
+                        if guard.closed {
+                            conn.close(VarInt::from_u32(0), b"driver-closed");
+                            return;
+                        }
+                        let map = if is_gossip {
+                            &mut guard.gossip_inbound_conns
+                        } else {
+                            &mut guard.inbound_conns
+                        };
+                        let list = map.entry(peer).or_default();
+                        list.retain(|c| c.close_reason().is_none());
+                        if list.len() >= MAX_INBOUND_CONNS_PER_PEER {
+                            conn.close(VarInt::from_u32(0), b"per-peer-limit");
+                            return;
+                        }
+                        list.push(conn.clone());
+                    }
+                    let _conn_guard = InboundConnGuard {
+                        state: Arc::clone(&state),
+                        peer,
+                        stable_id,
+                        is_gossip,
+                    };
+
+                    if is_gossip {
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "per-connection gossip handler failure closes only that peer connection"
                         )]
                         let _ = gossip.handle_connection(conn).await;
                         return;
-                    }
-                    let peer = EndpointId::from_bytes(*conn.remote_id().as_bytes());
-                    if let Ok(mut guard) = state.lock() {
-                        if guard.closed {
-                            conn.close(VarInt::from_u32(0), b"driver-closed");
-                            return;
-                        }
-                        guard
-                            .inbound_conns
-                            .entry(peer)
-                            .or_default()
-                            .push(conn.clone());
                     }
                     let alpn_id = AlpnId(alpn);
                     while let Ok((send, recv)) = conn.accept_bi().await {
@@ -624,14 +742,6 @@ async fn run_accept_loop(
                         };
                         if inbound_tx.send(inbound).await.is_err() {
                             break;
-                        }
-                    }
-                    if let Ok(mut guard) = state.lock()
-                        && let Some(list) = guard.inbound_conns.get_mut(&peer)
-                    {
-                        list.retain(|c| c.close_reason().is_none());
-                        if list.is_empty() {
-                            guard.inbound_conns.remove(&peer);
                         }
                     }
                 })));
@@ -854,5 +964,14 @@ mod tests {
             "next_mesh_event must return None after close()"
         );
         a.close().await;
+    }
+
+    #[test]
+    fn iroh_driver_config_debug_redacts_secret_key() {
+        let mut cfg = IrohDriverConfig::default();
+        cfg.secret_key_bytes = Some([0xAB; 32]);
+        let rendered = format!("{cfg:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("171"));
     }
 }

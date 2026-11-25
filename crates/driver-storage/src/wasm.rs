@@ -10,7 +10,7 @@
 //!   preventing concurrent `LocalNode`/`FabricKv` write reordering divergence).
 //! - Uses `BTreeMap::range` for `O(log N + K)` `scan_range`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::ops::Bound;
@@ -41,10 +41,37 @@ const STORE_BLOBS: &str = "blob_chunks";
 const STORE_REGISTRY: &str = "registry";
 const REGISTRY_KEY: &str = "accounts_v1";
 
+struct PendingLockClosures {
+    _on_grant: Closure<dyn FnMut(JsValue) -> Promise>,
+    _on_reject: Closure<dyn FnMut(JsValue)>,
+}
+
+struct WebLockCancelGuard {
+    cancelled: Rc<Cell<bool>>,
+    slot: Rc<RefCell<OneshotState<Function>>>,
+    armed: bool,
+}
+
+impl Drop for WebLockCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancelled.set(true);
+            if let Ok(mut g) = self.slot.try_borrow_mut()
+                && let Some(Ok(releaser)) = g.value.take()
+            {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "Drop cannot propagate Web Locks releaser JS exceptions"
+                )]
+                let _ = releaser.call0(&JsValue::UNDEFINED);
+            }
+        }
+    }
+}
+
 struct WebExclusiveLock {
     releaser: Option<Function>,
     _request: Promise,
-    _on_reject: Option<Closure<dyn FnMut(JsValue)>>,
 }
 
 impl Drop for WebExclusiveLock {
@@ -91,8 +118,19 @@ async fn acquire_web_lock(
     }
 
     let (slot, fut) = oneshot_pair::<Function>();
+    let cancelled = Rc::new(Cell::new(false));
+    let mut cancel_guard = WebLockCancelGuard {
+        cancelled: Rc::clone(&cancelled),
+        slot: Rc::clone(&slot),
+        armed: true,
+    };
+
     let cb_slot = Rc::clone(&slot);
+    let cb_cancelled = Rc::clone(&cancelled);
     let callback = Closure::once(move |lock: JsValue| -> Promise {
+        if cb_cancelled.get() {
+            return Promise::resolve(&JsValue::UNDEFINED);
+        }
         if lock.is_null() || lock.is_undefined() {
             resolve_oneshot(
                 &cb_slot,
@@ -119,23 +157,36 @@ async fn acquire_web_lock(
     let on_reject = Closure::once(move |_err: JsValue| {
         resolve_oneshot(&rej_slot, Err(HalError::Store("web lock rejected".into())));
     });
-    drop(lock_promise.catch(&on_reject));
+    let settled_promise = lock_promise.catch(&on_reject);
+
+    // Keep both closures alive until `settled_promise` resolves/rejects, even if this Future is
+    // cancelled/dropped early, avoiding WASM closure-dropped panics/UAF.
+    let closures = PendingLockClosures {
+        _on_grant: callback,
+        _on_reject: on_reject,
+    };
+    wasm_bindgen_futures::spawn_local(async move {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "background waiter only keeps JS lock callbacks alive until settlement"
+        )]
+        let _ = wasm_bindgen_futures::JsFuture::from(settled_promise).await;
+        drop(closures);
+    });
 
     let releaser = match fut.await {
-        Ok(r) => r,
+        Ok(r) => {
+            cancel_guard.armed = false;
+            r
+        }
         Err(err) => {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "await outer lock promise settlement before dropping callback closure"
-            )]
-            let _ = wasm_bindgen_futures::JsFuture::from(lock_promise.clone()).await;
+            cancel_guard.armed = false;
             return Err(err);
         }
     };
     Ok(WebExclusiveLock {
         releaser: Some(releaser),
         _request: lock_promise,
-        _on_reject: Some(on_reject),
     })
 }
 
@@ -194,6 +245,21 @@ impl WasmIdbRawStore {
     }
 }
 
+struct DeleteReqGuard {
+    req: IdbOpenDbRequest,
+    _on_success: Closure<dyn FnMut(Event)>,
+    _on_error: Closure<dyn FnMut(Event)>,
+    _on_blocked: Closure<dyn FnMut(Event)>,
+}
+
+impl Drop for DeleteReqGuard {
+    fn drop(&mut self) {
+        self.req.set_onsuccess(None);
+        self.req.set_onerror(None);
+        self.req.set_onblocked(None);
+    }
+}
+
 /// Deletes the IndexedDB database backing `namespace` under an exclusive Web Lock.
 pub async fn destroy_namespace(namespace: &str) -> Result<(), HalError> {
     let lock_name = format!("{LOCK_PREFIX}{namespace}");
@@ -227,11 +293,13 @@ pub async fn destroy_namespace(namespace: &str) -> Result<(), HalError> {
     req.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
     req.set_onerror(Some(on_error.as_ref().unchecked_ref()));
     req.set_onblocked(Some(on_blocked.as_ref().unchecked_ref()));
-    let res = fut.await;
-    req.set_onsuccess(None);
-    req.set_onerror(None);
-    req.set_onblocked(None);
-    res
+    let _guard = DeleteReqGuard {
+        req,
+        _on_success: on_success,
+        _on_error: on_error,
+        _on_blocked: on_blocked,
+    };
+    fut.await
 }
 
 async fn open_registry_idb(root_key: &str) -> Result<IdbDatabase, HalError> {

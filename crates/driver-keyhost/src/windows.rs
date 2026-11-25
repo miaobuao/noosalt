@@ -21,7 +21,7 @@ use windows_sys::Win32::Security::Cryptography::{
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::generate_master_key;
+use crate::{generate_master_key, random_staging_suffix};
 
 const ENTROPY_DOMAIN: &[u8] = b"noosalt-dpapi-master-key-v1";
 const MAX_DPAPI_BLOB_BYTES: u64 = 16 * 1024;
@@ -58,19 +58,19 @@ impl Drop for DpapiBuffer {
 
 /// Windows DPAPI-sealed installation master key adapter.
 pub struct WindowsDpapiKeyPort {
+    dir: PathBuf,
     path: PathBuf,
-    staging: PathBuf,
     gate: Mutex<()>,
 }
 
 impl WindowsDpapiKeyPort {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, HalError> {
-        let dir = dir.as_ref();
-        std::fs::create_dir_all(dir)
+        let dir = dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&dir)
             .map_err(|e| HalError::Key(format!("create dpapi dir: {e}")))?;
         Ok(Self {
             path: dir.join("master.key.dpapi"),
-            staging: dir.join(".noosalt-dpapi-master-key-v1.pending"),
+            dir,
             gate: Mutex::new(()),
         })
     }
@@ -213,10 +213,14 @@ impl KeyPort for WindowsDpapiKeyPort {
 
             let key = generate_master_key()?;
             let sealed = dpapi_protect(&*key)?;
+            let staging = self.dir.join(format!(
+                ".noosalt-dpapi-master-key-v1.pending.{}",
+                random_staging_suffix()?
+            ));
             let mut staged = OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .open(&self.staging)
+                .open(&staging)
                 .map_err(|e| HalError::Key(format!("create dpapi staging file: {e}")))?;
             let write_res = staged.write_all(&sealed).and_then(|()| staged.sync_all());
             // Always close handle before unlinking on Windows (avoids ERROR_SHARING_VIOLATION).
@@ -226,11 +230,11 @@ impl KeyPort for WindowsDpapiKeyPort {
                     clippy::let_underscore_must_use,
                     reason = "best-effort cleanup of dpapi staging file after handle close"
                 )]
-                let _ = std::fs::remove_file(&self.staging);
+                let _ = std::fs::remove_file(&staging);
                 return Err(HalError::Key(format!("write/fsync dpapi staging: {e}")));
             }
 
-            let src_w = wide_null_terminated(&self.staging);
+            let src_w = wide_null_terminated(&staging);
             let dst_w = wide_null_terminated(&self.path);
             #[allow(
                 unsafe_code,
@@ -244,7 +248,7 @@ impl KeyPort for WindowsDpapiKeyPort {
                     clippy::let_underscore_must_use,
                     reason = "best-effort cleanup of dpapi staging file"
                 )]
-                let _ = std::fs::remove_file(&self.staging);
+                let _ = std::fs::remove_file(&staging);
                 return Err(HalError::Key(
                     "MoveFileExW no-replace dpapi publish failed".into(),
                 ));
@@ -259,12 +263,10 @@ impl KeyPort for WindowsDpapiKeyPort {
                 .gate
                 .lock()
                 .map_err(|_| HalError::Key("dpapi lock poisoned".into()))?;
-            for target in [&self.staging, &self.path] {
-                match std::fs::remove_file(target) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(HalError::Key(format!("remove dpapi key: {e}"))),
-                }
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(HalError::Key(format!("remove dpapi key: {e}"))),
             }
             Ok(())
         })
