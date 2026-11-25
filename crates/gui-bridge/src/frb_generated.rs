@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -619257083;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 372934015;
 
 // Section: executor
 
@@ -1943,6 +1943,55 @@ fn wire__crate__api__proc_grant_mount_impl(
         },
     )
 }
+fn wire__crate__api__proc_grant_space_mount_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "proc_grant_space_mount",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_space_hex = <String>::sse_decode(&mut deserializer);
+            let api_mount_point = <String>::sse_decode(&mut deserializer);
+            let api_space_subpath = <String>::sse_decode(&mut deserializer);
+            let api_writable = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::proc_grant_space_mount(
+                            api_node_id,
+                            api_pid,
+                            api_space_hex,
+                            api_mount_point,
+                            api_space_subpath,
+                            api_writable,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__proc_kill_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2009,6 +2058,46 @@ fn wire__crate__api__proc_list_impl(
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
                         let output_ok = crate::api::proc_list(api_node_id, api_pid).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__proc_revoke_mount_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "proc_revoke_mount",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_mount_point = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::proc_revoke_mount(api_node_id, api_pid, api_mount_point)
+                                .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -2095,6 +2184,44 @@ fn wire__crate__api__proc_spawn_desktop_impl(
                         let output_ok =
                             crate::api::proc_spawn_desktop(api_node_id, api_space_hex, api_target)
                                 .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__proc_spawn_standalone_app_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "proc_spawn_standalone_app",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_app_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::proc_spawn_standalone_app(api_node_id, api_app_id).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -2576,13 +2703,19 @@ fn wire__crate__api__shell_exec_impl(
             let api_pid = <u64>::sse_decode(&mut deserializer);
             let api_cwd = <Option<String>>::sse_decode(&mut deserializer);
             let api_command = <String>::sse_decode(&mut deserializer);
+            let api_read_only = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::shell_exec(api_node_id, api_pid, api_cwd, api_command)
-                                .await?;
+                        let output_ok = crate::api::shell_exec(
+                            api_node_id,
+                            api_pid,
+                            api_cwd,
+                            api_command,
+                            api_read_only,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -2801,6 +2934,43 @@ fn wire__crate__api__shell_pty_write_impl(
                             api_input,
                         )
                         .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__shell_reset_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "shell_reset",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::shell_reset(api_node_id, api_pid).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -3263,13 +3433,19 @@ fn wire__crate__api__vfs_mkdir_impl(
             let api_path = <String>::sse_decode(&mut deserializer);
             let api_write_policy =
                 <Option<crate::api::dto::vfs::VfsWritePolicyDto>>::sse_decode(&mut deserializer);
+            let api_shell_scoped = <Option<bool>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::vfs_mkdir(api_node_id, api_pid, api_path, api_write_policy)
-                                .await?;
+                        let output_ok = crate::api::vfs_mkdir(
+                            api_node_id,
+                            api_pid,
+                            api_path,
+                            api_write_policy,
+                            api_shell_scoped,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -3344,12 +3520,14 @@ fn wire__crate__api__vfs_read_impl(
             let api_node_id = <u64>::sse_decode(&mut deserializer);
             let api_pid = <u64>::sse_decode(&mut deserializer);
             let api_path = <String>::sse_decode(&mut deserializer);
+            let api_shell_scoped = <Option<bool>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
                         let output_ok =
-                            crate::api::vfs_read(api_node_id, api_pid, api_path).await?;
+                            crate::api::vfs_read(api_node_id, api_pid, api_path, api_shell_scoped)
+                                .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -3444,6 +3622,51 @@ fn wire__crate__api__vfs_read_tips_impl(
         },
     )
 }
+fn wire__crate__api__vfs_read_version_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "vfs_read_version",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_path = <String>::sse_decode(&mut deserializer);
+            let api_version_hex = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::vfs_read_version(
+                            api_node_id,
+                            api_pid,
+                            api_path,
+                            api_version_hex,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__vfs_readdir_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -3469,12 +3692,18 @@ fn wire__crate__api__vfs_readdir_impl(
             let api_node_id = <u64>::sse_decode(&mut deserializer);
             let api_pid = <u64>::sse_decode(&mut deserializer);
             let api_path = <String>::sse_decode(&mut deserializer);
+            let api_shell_scoped = <Option<bool>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::vfs_readdir(api_node_id, api_pid, api_path).await?;
+                        let output_ok = crate::api::vfs_readdir(
+                            api_node_id,
+                            api_pid,
+                            api_path,
+                            api_shell_scoped,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -3508,12 +3737,18 @@ fn wire__crate__api__vfs_remove_impl(
             let api_node_id = <u64>::sse_decode(&mut deserializer);
             let api_pid = <u64>::sse_decode(&mut deserializer);
             let api_path = <String>::sse_decode(&mut deserializer);
+            let api_shell_scoped = <Option<bool>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::vfs_remove(api_node_id, api_pid, api_path).await?;
+                        let output_ok = crate::api::vfs_remove(
+                            api_node_id,
+                            api_pid,
+                            api_path,
+                            api_shell_scoped,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -3548,12 +3783,19 @@ fn wire__crate__api__vfs_rename_impl(
             let api_pid = <u64>::sse_decode(&mut deserializer);
             let api_from = <String>::sse_decode(&mut deserializer);
             let api_to = <String>::sse_decode(&mut deserializer);
+            let api_shell_scoped = <Option<bool>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::vfs_rename(api_node_id, api_pid, api_from, api_to).await?;
+                        let output_ok = crate::api::vfs_rename(
+                            api_node_id,
+                            api_pid,
+                            api_from,
+                            api_to,
+                            api_shell_scoped,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -3587,12 +3829,14 @@ fn wire__crate__api__vfs_stat_impl(
             let api_node_id = <u64>::sse_decode(&mut deserializer);
             let api_pid = <u64>::sse_decode(&mut deserializer);
             let api_path = <String>::sse_decode(&mut deserializer);
+            let api_shell_scoped = <Option<bool>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
                         let output_ok =
-                            crate::api::vfs_stat(api_node_id, api_pid, api_path).await?;
+                            crate::api::vfs_stat(api_node_id, api_pid, api_path, api_shell_scoped)
+                                .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -3627,12 +3871,19 @@ fn wire__crate__api__vfs_write_impl(
             let api_pid = <u64>::sse_decode(&mut deserializer);
             let api_path = <String>::sse_decode(&mut deserializer);
             let api_data = <Vec<u8>>::sse_decode(&mut deserializer);
+            let api_shell_scoped = <Option<bool>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::vfs_write(api_node_id, api_pid, api_path, api_data).await?;
+                        let output_ok = crate::api::vfs_write(
+                            api_node_id,
+                            api_pid,
+                            api_path,
+                            api_data,
+                            api_shell_scoped,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -3716,6 +3967,7 @@ fn wire__crate__api__vfs_write_with_policy_impl(
             let api_data = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_write_policy =
                 <crate::api::dto::vfs::VfsWritePolicyDto>::sse_decode(&mut deserializer);
+            let api_shell_scoped = <Option<bool>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
@@ -3726,6 +3978,7 @@ fn wire__crate__api__vfs_write_with_policy_impl(
                             api_path,
                             api_data,
                             api_write_policy,
+                            api_shell_scoped,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)
@@ -4974,6 +5227,17 @@ impl SseDecode for Option<crate::api::dto::runtime::BindingScopeDto> {
     }
 }
 
+impl SseDecode for Option<bool> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<bool>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<crate::api::dto::common::ClientErrorCodeDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -5844,50 +6108,55 @@ fn pde_ffi_dispatcher_primary_impl(
             data_len,
         ),
         48 => wire__crate__api__proc_grant_mount_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__proc_kill_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__proc_list_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__proc_spawn_app_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__proc_spawn_desktop_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__read_sys_asset_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__recover_node_identity_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__reject_pairing_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__remove_account_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__rename_account_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__reopen_account_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__request_management_handover_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__reset_enrollee_pairing_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__retire_device_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__set_active_account_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__set_space_icon_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__shell_exec_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__shell_pty_close_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__shell_pty_open_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__shell_pty_resize_impl(port, ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__shell_pty_transcript_impl(port, ptr, rust_vec_len, data_len),
-        69 => wire__crate__api__shell_pty_write_impl(port, ptr, rust_vec_len, data_len),
-        70 => wire__crate__api__sync_personal_state_impl(port, ptr, rust_vec_len, data_len),
-        71 => wire__crate__api__sys_commit_open_impl(port, ptr, rust_vec_len, data_len),
-        72 => wire__crate__api__sys_commit_save_as_impl(port, ptr, rust_vec_len, data_len),
-        73 => wire__crate__api__sys_resolve_open_impl(port, ptr, rust_vec_len, data_len),
-        74 => wire__crate__api__trigger_sync_impl(port, ptr, rust_vec_len, data_len),
-        75 => wire__crate__api__update_client_preferences_impl(port, ptr, rust_vec_len, data_len),
-        76 => wire__crate__api__vfs_close_impl(port, ptr, rust_vec_len, data_len),
-        77 => wire__crate__api__vfs_file_history_impl(port, ptr, rust_vec_len, data_len),
-        78 => wire__crate__api__vfs_list_mounts_impl(port, ptr, rust_vec_len, data_len),
-        79 => wire__crate__api__vfs_merge_write_impl(port, ptr, rust_vec_len, data_len),
-        80 => wire__crate__api__vfs_mkdir_impl(port, ptr, rust_vec_len, data_len),
-        81 => wire__crate__api__vfs_open_impl(port, ptr, rust_vec_len, data_len),
-        82 => wire__crate__api__vfs_read_impl(port, ptr, rust_vec_len, data_len),
-        83 => wire__crate__api__vfs_read_range_impl(port, ptr, rust_vec_len, data_len),
-        84 => wire__crate__api__vfs_read_tips_impl(port, ptr, rust_vec_len, data_len),
-        85 => wire__crate__api__vfs_readdir_impl(port, ptr, rust_vec_len, data_len),
-        86 => wire__crate__api__vfs_remove_impl(port, ptr, rust_vec_len, data_len),
-        87 => wire__crate__api__vfs_rename_impl(port, ptr, rust_vec_len, data_len),
-        88 => wire__crate__api__vfs_stat_impl(port, ptr, rust_vec_len, data_len),
-        89 => wire__crate__api__vfs_write_impl(port, ptr, rust_vec_len, data_len),
-        90 => wire__crate__api__vfs_write_cas_impl(port, ptr, rust_vec_len, data_len),
-        91 => wire__crate__api__vfs_write_with_policy_impl(port, ptr, rust_vec_len, data_len),
-        92 => wire__crate__api__watch_events_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__proc_grant_space_mount_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__proc_kill_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__proc_list_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__proc_revoke_mount_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__proc_spawn_app_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__proc_spawn_desktop_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__proc_spawn_standalone_app_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__read_sys_asset_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__recover_node_identity_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__reject_pairing_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__remove_account_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__rename_account_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__reopen_account_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__request_management_handover_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__reset_enrollee_pairing_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__api__retire_device_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__set_active_account_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__set_space_icon_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__shell_exec_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__shell_pty_close_impl(port, ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__shell_pty_open_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__shell_pty_resize_impl(port, ptr, rust_vec_len, data_len),
+        71 => wire__crate__api__shell_pty_transcript_impl(port, ptr, rust_vec_len, data_len),
+        72 => wire__crate__api__shell_pty_write_impl(port, ptr, rust_vec_len, data_len),
+        73 => wire__crate__api__shell_reset_impl(port, ptr, rust_vec_len, data_len),
+        74 => wire__crate__api__sync_personal_state_impl(port, ptr, rust_vec_len, data_len),
+        75 => wire__crate__api__sys_commit_open_impl(port, ptr, rust_vec_len, data_len),
+        76 => wire__crate__api__sys_commit_save_as_impl(port, ptr, rust_vec_len, data_len),
+        77 => wire__crate__api__sys_resolve_open_impl(port, ptr, rust_vec_len, data_len),
+        78 => wire__crate__api__trigger_sync_impl(port, ptr, rust_vec_len, data_len),
+        79 => wire__crate__api__update_client_preferences_impl(port, ptr, rust_vec_len, data_len),
+        80 => wire__crate__api__vfs_close_impl(port, ptr, rust_vec_len, data_len),
+        81 => wire__crate__api__vfs_file_history_impl(port, ptr, rust_vec_len, data_len),
+        82 => wire__crate__api__vfs_list_mounts_impl(port, ptr, rust_vec_len, data_len),
+        83 => wire__crate__api__vfs_merge_write_impl(port, ptr, rust_vec_len, data_len),
+        84 => wire__crate__api__vfs_mkdir_impl(port, ptr, rust_vec_len, data_len),
+        85 => wire__crate__api__vfs_open_impl(port, ptr, rust_vec_len, data_len),
+        86 => wire__crate__api__vfs_read_impl(port, ptr, rust_vec_len, data_len),
+        87 => wire__crate__api__vfs_read_range_impl(port, ptr, rust_vec_len, data_len),
+        88 => wire__crate__api__vfs_read_tips_impl(port, ptr, rust_vec_len, data_len),
+        89 => wire__crate__api__vfs_read_version_impl(port, ptr, rust_vec_len, data_len),
+        90 => wire__crate__api__vfs_readdir_impl(port, ptr, rust_vec_len, data_len),
+        91 => wire__crate__api__vfs_remove_impl(port, ptr, rust_vec_len, data_len),
+        92 => wire__crate__api__vfs_rename_impl(port, ptr, rust_vec_len, data_len),
+        93 => wire__crate__api__vfs_stat_impl(port, ptr, rust_vec_len, data_len),
+        94 => wire__crate__api__vfs_write_impl(port, ptr, rust_vec_len, data_len),
+        95 => wire__crate__api__vfs_write_cas_impl(port, ptr, rust_vec_len, data_len),
+        96 => wire__crate__api__vfs_write_with_policy_impl(port, ptr, rust_vec_len, data_len),
+        97 => wire__crate__api__watch_events_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -8716,6 +8985,16 @@ impl SseEncode for Option<crate::api::dto::runtime::BindingScopeDto> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <crate::api::dto::runtime::BindingScopeDto>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<bool> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <bool>::sse_encode(value, serializer);
         }
     }
 }

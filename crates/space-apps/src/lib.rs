@@ -25,13 +25,13 @@ pub use content_type::{
     ContentTypeInfo, has_known_extension, normalize_extension, sniff_content_type,
 };
 pub use manifest::{
-    AppBuildSpec, AppManifest, ApprovedMount, CAP_BINDINGS_MANAGE, CAP_INTENT_OPEN,
-    CAP_INTENT_PICK_FILES, CAP_INTENT_SAVE_AS, CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ,
+    AppBuildSpec, AppManifest, ApprovedMount, CAP_BINDINGS_MANAGE, CAP_HOME_AGENT, CAP_INTENT_OPEN,
+    CAP_INTENT_PICK_FILES, CAP_INTENT_SAVE_AS, CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ, CAP_NET_HTTP,
     CAP_PKG_MANAGE, CAP_PKG_READ, CAP_REALTIME, CAP_SERVICE_BACKGROUND, CAP_SHELL_EXEC, CAP_WM,
     CONTRACT_BUILDER_STATIC, CONTRACT_BUILDER_TSX, CONTRACT_SURFACE_DESKTOP, FileHandlerSpec,
-    LaunchMode, PKG_APP_STORE, PKG_DESKTOP, PKG_FILES, PKG_MARKDOWN, PKG_MEMBERS, PKG_TERMINAL,
-    PKG_TEXT_EDITOR, RequestedMount, ServiceSpec, UnitActivation, UnitKind, UnitSpec, UnitTrigger,
-    build_app_sandboxed, compute_app_tree_hash, is_reserved_system_package,
+    LaunchMode, PKG_AGENT, PKG_APP_STORE, PKG_DESKTOP, PKG_FILES, PKG_MARKDOWN, PKG_MEMBERS,
+    PKG_TERMINAL, PKG_TEXT_EDITOR, RequestedMount, ServiceSpec, UnitActivation, UnitKind, UnitSpec,
+    UnitTrigger, build_app_sandboxed, compute_app_tree_hash, is_reserved_system_package,
     validate_app_mount_point, validate_package_id,
 };
 pub use open::{
@@ -41,7 +41,10 @@ pub use package::{
     InstalledPackageRecord, PackageAvailabilityScope, PackageInstallStatus, PackageSourceKind,
     PackageSummary, SysTree, UnitSummary,
 };
-pub use personal::{PersonalSpaceBookmark, list_space_bookmarks, record_space_bookmark};
+pub use personal::{
+    PERSONAL_AGENT_DIR, PersonalSpaceBookmark, ensure_personal_dir_all, list_space_bookmarks,
+    ready_personal_space, record_space_bookmark,
+};
 pub use process::{
     AppBundleFile, AppProcess, CommittedOpen, LaunchedProcess, OpenTargetInfo,
     PackageInstallOutcome, PackageUninstallOutcome, ProcessKind, ProcessManager, ProcessSummary,

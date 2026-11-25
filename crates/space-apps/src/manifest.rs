@@ -15,6 +15,7 @@ pub const PKG_TEXT_EDITOR: &str = "com.noosalt.text-editor";
 pub const PKG_MEMBERS: &str = "com.noosalt.members";
 pub const PKG_APP_STORE: &str = "com.noosalt.app-store";
 pub const PKG_TERMINAL: &str = "com.noosalt.terminal";
+pub const PKG_AGENT: &str = "com.noosalt.agent";
 
 pub const CONTRACT_SURFACE_DESKTOP: &str = "com.noosalt.surface.desktop@1";
 pub const CONTRACT_BUILDER_STATIC: &str = "com.noosalt.builder.static@1";
@@ -32,10 +33,13 @@ pub const CAP_SERVICE_BACKGROUND: &str = "com.noosalt.service@1:background";
 pub const CAP_MEMBERS_READ: &str = "com.noosalt.members@1:read";
 pub const CAP_MEMBERS_MANAGE: &str = "com.noosalt.members@1:manage";
 pub const CAP_REALTIME: &str = "com.noosalt.realtime@1";
+pub const CAP_NET_HTTP: &str = "com.noosalt.net@1:http";
+pub const CAP_HOME_AGENT: &str = "com.noosalt.home@1:agent";
 
 const MAX_PACKAGE_ID_LEN: usize = 128;
-const RESERVED_APP_PREFIXES: &[&str] =
-    &["/sys", "/local", "/open", "/app", "/var", "/dev", "/spaces"];
+const RESERVED_APP_PREFIXES: &[&str] = &[
+    "/sys", "/local", "/home", "/open", "/app", "/var", "/dev", "/spaces",
+];
 
 fn default_schema_version() -> u64 {
     1

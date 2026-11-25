@@ -15,6 +15,7 @@ pub const PERSONAL_PKG_BOOKMARKS_PATH: &str = "/etc/noosalt/apps/bookmarks.json"
 pub const PERSONAL_GLOBAL_BINDINGS_PATH: &str = "/etc/noosalt/bindings/global.json";
 pub const PERSONAL_SPACE_BINDINGS_DIR: &str = "/etc/noosalt/bindings/spaces";
 pub const PERSONAL_SPACE_BOOKMARKS_PATH: &str = "/etc/noosalt/spaces/bookmarks.json";
+pub const PERSONAL_AGENT_DIR: &str = "/agent";
 
 fn default_schema_version() -> u64 {
     1
@@ -88,7 +89,7 @@ impl Default for PersonalSpaceBookmarksDoc {
     }
 }
 
-pub(crate) async fn ready_personal_space<R, O>(
+pub async fn ready_personal_space<R, O>(
     runtime: &RuntimeHandle<R, O>,
 ) -> Result<Option<SpaceId>, VfsError>
 where
@@ -110,6 +111,35 @@ where
         .into_iter()
         .any(|s| s.space == personal && s.crypto_ready)
         .then_some(personal))
+}
+
+/// Ensure a user-visible directory chain exists inside Personal Space (`$HOME`).
+pub async fn ensure_personal_dir_all<R, O>(
+    runtime: &RuntimeHandle<R, O>,
+    personal: SpaceId,
+    dir: &VfsPath,
+) -> Result<(), VfsError>
+where
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+{
+    let backend = SpaceBackend::new(runtime.clone(), personal);
+    let mut cur = VfsPath::root();
+    for seg in dir.segments() {
+        cur = cur.join_segment(seg)?;
+        match backend.stat(&cur).await {
+            Ok(st) => {
+                if st.kind != VfsNodeKind::Directory {
+                    return Err(VfsError::NotADirectory);
+                }
+            }
+            Err(VfsError::NotFound) => {
+                backend.mkdir(&cur).await?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 async fn ensure_managers_only_dir_chain<R, O>(

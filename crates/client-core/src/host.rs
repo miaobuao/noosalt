@@ -9,8 +9,9 @@ mod state;
 
 pub use apps::{
     bindings_clear, bindings_list, bindings_set, pkg_inspect_catalog, pkg_install_or_update,
-    pkg_list_catalog, pkg_list_installed, pkg_uninstall, proc_grant_mount, proc_kill, proc_list,
-    proc_spawn_app, proc_spawn_desktop, read_sys_asset, sync_personal_state, sys_commit_open,
+    pkg_list_catalog, pkg_list_installed, pkg_uninstall, proc_grant_mount, proc_grant_space_mount,
+    proc_kill, proc_list, proc_revoke_mount, proc_spawn_app, proc_spawn_desktop,
+    proc_spawn_standalone_app, read_sys_asset, sync_personal_state, sys_commit_open,
     sys_commit_save_as, sys_resolve_open,
 };
 pub use files::{
@@ -18,8 +19,10 @@ pub use files::{
     create_directory, create_directory_in, file_history, list_directory, list_directory_by_ref,
     put_file_bytes, read_file_bytes, remove_entry, remove_entry_in, rename_entry, rename_entry_in,
     save_file_bytes, vfs_close, vfs_file_history, vfs_list_mounts, vfs_merge_write, vfs_mkdir,
-    vfs_open, vfs_read, vfs_read_range, vfs_read_tips, vfs_readdir, vfs_remove, vfs_rename,
-    vfs_stat, vfs_write, vfs_write_cas, vfs_write_with_policy, write_file_in,
+    vfs_mkdir_scoped, vfs_open, vfs_read, vfs_read_range, vfs_read_scoped, vfs_read_tips,
+    vfs_read_version, vfs_readdir, vfs_readdir_scoped, vfs_remove, vfs_remove_scoped, vfs_rename,
+    vfs_rename_scoped, vfs_stat, vfs_stat_scoped, vfs_write, vfs_write_cas, vfs_write_scoped,
+    vfs_write_with_policy, vfs_write_with_policy_scoped, write_file_in,
 };
 pub(crate) use lifecycle::open_node_with_binding;
 pub use lifecycle::{
@@ -36,7 +39,7 @@ pub use recovery::{
 };
 pub use shell::{
     shell_exec, shell_pty_close, shell_pty_open, shell_pty_resize, shell_pty_transcript,
-    shell_pty_write,
+    shell_pty_write, shell_reset,
 };
 pub use spaces::{
     cancel_pending_invitation, claim_invitation, clear_space_icon, create_space,

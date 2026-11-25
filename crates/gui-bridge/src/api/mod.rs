@@ -298,6 +298,16 @@ pub async fn proc_spawn_app(
         .map_err(Into::into)
 }
 
+pub async fn proc_spawn_standalone_app(
+    node_id: u64,
+    app_id: String,
+) -> Result<LaunchedProcessDto, ClientErrorDto> {
+    host::proc_spawn_standalone_app(node_id, app_id)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
 pub async fn proc_list(node_id: u64, pid: u64) -> Result<Vec<ProcessSummaryDto>, ClientErrorDto> {
     host::proc_list(node_id, pid)
         .await
@@ -317,6 +327,38 @@ pub async fn proc_grant_mount(
     writable: bool,
 ) -> Result<Vec<VfsMountDto>, ClientErrorDto> {
     host::proc_grant_mount(node_id, pid, mount_point, space_subpath, writable)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn proc_grant_space_mount(
+    node_id: u64,
+    pid: u64,
+    space_hex: String,
+    mount_point: String,
+    space_subpath: String,
+    writable: bool,
+) -> Result<Vec<VfsMountDto>, ClientErrorDto> {
+    host::proc_grant_space_mount(
+        node_id,
+        pid,
+        space_hex,
+        mount_point,
+        space_subpath,
+        writable,
+    )
+    .await
+    .map(|items| items.into_iter().map(Into::into).collect())
+    .map_err(Into::into)
+}
+
+pub async fn proc_revoke_mount(
+    node_id: u64,
+    pid: u64,
+    mount_point: String,
+) -> Result<Vec<VfsMountDto>, ClientErrorDto> {
+    host::proc_revoke_mount(node_id, pid, mount_point)
         .await
         .map(|items| items.into_iter().map(Into::into).collect())
         .map_err(Into::into)
@@ -500,8 +542,13 @@ pub async fn bindings_clear(
         .map_err(Into::into)
 }
 
-pub async fn vfs_stat(node_id: u64, pid: u64, path: String) -> Result<VfsStatDto, ClientErrorDto> {
-    host::vfs_stat(node_id, pid, path)
+pub async fn vfs_stat(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    shell_scoped: Option<bool>,
+) -> Result<VfsStatDto, ClientErrorDto> {
+    host::vfs_stat_scoped(node_id, pid, path, shell_scoped.unwrap_or(false))
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -511,15 +558,23 @@ pub async fn vfs_readdir(
     node_id: u64,
     pid: u64,
     path: String,
+    shell_scoped: Option<bool>,
 ) -> Result<Vec<VfsDirEntryDto>, ClientErrorDto> {
-    host::vfs_readdir(node_id, pid, path)
+    host::vfs_readdir_scoped(node_id, pid, path, shell_scoped.unwrap_or(false))
         .await
         .map(|items| items.into_iter().map(Into::into).collect())
         .map_err(Into::into)
 }
 
-pub async fn vfs_read(node_id: u64, pid: u64, path: String) -> Result<Vec<u8>, ClientErrorDto> {
-    host::vfs_read(node_id, pid, path).await.map_err(Into::into)
+pub async fn vfs_read(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    shell_scoped: Option<bool>,
+) -> Result<Vec<u8>, ClientErrorDto> {
+    host::vfs_read_scoped(node_id, pid, path, shell_scoped.unwrap_or(false))
+        .await
+        .map_err(Into::into)
 }
 
 pub async fn vfs_write(
@@ -527,8 +582,9 @@ pub async fn vfs_write(
     pid: u64,
     path: String,
     data: Vec<u8>,
+    shell_scoped: Option<bool>,
 ) -> Result<(), ClientErrorDto> {
-    host::vfs_write(node_id, pid, path, data)
+    host::vfs_write_scoped(node_id, pid, path, data, shell_scoped.unwrap_or(false))
         .await
         .map_err(Into::into)
 }
@@ -539,10 +595,18 @@ pub async fn vfs_write_with_policy(
     path: String,
     data: Vec<u8>,
     write_policy: VfsWritePolicyDto,
+    shell_scoped: Option<bool>,
 ) -> Result<(), ClientErrorDto> {
-    host::vfs_write_with_policy(node_id, pid, path, data, write_policy.try_into()?)
-        .await
-        .map_err(Into::into)
+    host::vfs_write_with_policy_scoped(
+        node_id,
+        pid,
+        path,
+        data,
+        write_policy.try_into()?,
+        shell_scoped.unwrap_or(false),
+    )
+    .await
+    .map_err(Into::into)
 }
 
 pub async fn vfs_mkdir(
@@ -550,19 +614,26 @@ pub async fn vfs_mkdir(
     pid: u64,
     path: String,
     write_policy: Option<VfsWritePolicyDto>,
+    shell_scoped: Option<bool>,
 ) -> Result<(), ClientErrorDto> {
-    host::vfs_mkdir(
+    host::vfs_mkdir_scoped(
         node_id,
         pid,
         path,
         write_policy.map(TryInto::try_into).transpose()?,
+        shell_scoped.unwrap_or(false),
     )
     .await
     .map_err(Into::into)
 }
 
-pub async fn vfs_remove(node_id: u64, pid: u64, path: String) -> Result<(), ClientErrorDto> {
-    host::vfs_remove(node_id, pid, path)
+pub async fn vfs_remove(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    shell_scoped: Option<bool>,
+) -> Result<(), ClientErrorDto> {
+    host::vfs_remove_scoped(node_id, pid, path, shell_scoped.unwrap_or(false))
         .await
         .map_err(Into::into)
 }
@@ -572,8 +643,9 @@ pub async fn vfs_rename(
     pid: u64,
     from: String,
     to: String,
+    shell_scoped: Option<bool>,
 ) -> Result<(), ClientErrorDto> {
-    host::vfs_rename(node_id, pid, from, to)
+    host::vfs_rename_scoped(node_id, pid, from, to, shell_scoped.unwrap_or(false))
         .await
         .map_err(Into::into)
 }
@@ -628,6 +700,17 @@ pub async fn vfs_read_tips(
     host::vfs_read_tips(node_id, pid, path)
         .await
         .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn vfs_read_version(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    version_hex: String,
+) -> Result<Vec<u8>, ClientErrorDto> {
+    host::vfs_read_version(node_id, pid, path, version_hex)
+        .await
         .map_err(Into::into)
 }
 
@@ -713,8 +796,9 @@ pub async fn shell_exec(
     pid: u64,
     cwd: Option<String>,
     command: String,
+    read_only: bool,
 ) -> Result<ShellExecDto, ClientErrorDto> {
-    host::shell_exec(node_id, pid, cwd, command)
+    host::shell_exec(node_id, pid, cwd, command, read_only)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -772,6 +856,10 @@ pub async fn shell_pty_close(node_id: u64, pid: u64, pty_id: u64) -> Result<(), 
     host::shell_pty_close(node_id, pid, pty_id)
         .await
         .map_err(Into::into)
+}
+
+pub async fn shell_reset(node_id: u64, pid: u64) -> Result<(), ClientErrorDto> {
+    host::shell_reset(node_id, pid).await.map_err(Into::into)
 }
 
 pub async fn members_list(node_id: u64, pid: u64) -> Result<Vec<MemberDto>, ClientErrorDto> {

@@ -1460,6 +1460,52 @@ where
     Ok(updated)
 }
 
+pub(crate) async fn resolve_builtin_package(
+    sys: &Arc<SysTree>,
+    app_id: &str,
+) -> Result<ResolvedRunnablePackage, VfsError> {
+    validate_package_id(app_id)?;
+    if !is_reserved_system_package(app_id) {
+        return Err(VfsError::PermissionDenied);
+    }
+    let builtin_ids = discover_builtin_app_ids(sys).await?;
+    if !builtin_ids.iter().any(|id| id == app_id) {
+        return Err(VfsError::NotFound);
+    }
+    let app_root = VfsPath::parse("/apps")?.join_segment(app_id)?;
+    let sys_backend = sys.backend();
+    let manifest_bytes = sys_backend
+        .read(&app_root.join_segment("manifest.json")?)
+        .await?;
+    let manifest = AppManifest::parse_validated(&manifest_bytes, app_id, true)?;
+    let hash_hex = sys.tree_hash_hex(app_id, &app_root).await?;
+    let mounts: Vec<ApprovedMount> = manifest
+        .requested_mounts
+        .iter()
+        .map(|m| ApprovedMount {
+            mount_point: m.mount_point.clone(),
+            space_subpath: m.space_subpath.clone(),
+            writable: m.writable,
+        })
+        .collect();
+    let caps = manifest.capabilities.clone();
+    let sub: Arc<dyn VfsBackend> = Arc::new(ReadOnlyBackend::new(Arc::new(SubtreeBackend::new(
+        sys_backend.clone(),
+        app_root,
+    ))));
+    Ok(ResolvedRunnablePackage {
+        app_id: app_id.to_owned(),
+        source_space: None,
+        source_space_hex: None,
+        built_in: true,
+        manifest,
+        approved_mounts: mounts,
+        approved_capabilities: caps,
+        tree_hash_hex: hash_hex,
+        app_backend: sub,
+    })
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit package resolution parameters match process manager call contract"
@@ -1485,41 +1531,7 @@ where
         if explicit_src.is_some() {
             return Err(VfsError::NotFound);
         }
-        let builtin_ids = discover_builtin_app_ids(sys).await?;
-        if !builtin_ids.iter().any(|id| id == app_id) {
-            return Err(VfsError::NotFound);
-        }
-        let app_root = VfsPath::parse("/apps")?.join_segment(app_id)?;
-        let sys_backend = sys.backend();
-        let manifest_bytes = sys_backend
-            .read(&app_root.join_segment("manifest.json")?)
-            .await?;
-        let manifest = AppManifest::parse_validated(&manifest_bytes, app_id, true)?;
-        let hash_hex = sys.tree_hash_hex(app_id, &app_root).await?;
-        let mounts: Vec<ApprovedMount> = manifest
-            .requested_mounts
-            .iter()
-            .map(|m| ApprovedMount {
-                mount_point: m.mount_point.clone(),
-                space_subpath: m.space_subpath.clone(),
-                writable: m.writable,
-            })
-            .collect();
-        let caps = manifest.capabilities.clone();
-        let sub: Arc<dyn VfsBackend> = Arc::new(ReadOnlyBackend::new(Arc::new(
-            SubtreeBackend::new(sys_backend.clone(), app_root),
-        )));
-        return Ok(ResolvedRunnablePackage {
-            app_id: app_id.to_owned(),
-            source_space: None,
-            source_space_hex: None,
-            built_in: true,
-            manifest,
-            approved_mounts: mounts,
-            approved_capabilities: caps,
-            tree_hash_hex: hash_hex,
-            app_backend: sub,
-        });
+        return resolve_builtin_package(sys, app_id).await;
     }
 
     if rescue_mode {

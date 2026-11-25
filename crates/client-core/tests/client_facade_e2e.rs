@@ -822,7 +822,7 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         let installed_init = host::pkg_list_installed(node, desk.pid)
             .await
             .expect("list installed");
-        assert_eq!(installed_init.len(), 7);
+        assert_eq!(installed_init.len(), 8);
 
         let files = host::proc_spawn_app(node, desk.pid, "com.noosalt.files".to_owned(), None)
             .await
@@ -991,7 +991,7 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         let launched = committed.launched.expect("new process launched");
         assert_eq!(launched.entry_html, "<h1>Custom V1</h1>");
 
-        let shell_denied = host::shell_exec(node, launched.pid, None, "ls /".to_owned())
+        let shell_denied = host::shell_exec(node, launched.pid, None, "ls /".to_owned(), false)
             .await
             .unwrap_err();
         assert_eq!(shell_denied.code, ClientErrorCode::PermissionDenied);
@@ -1152,12 +1152,41 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
             term.pid,
             Some("/space/docs".to_owned()),
             "cat readme.md | tr 'a-z' 'A-Z'".to_owned(),
+            false,
         )
         .await
         .expect("shell_exec bashkit pipe");
         assert_eq!(sh_out.exit_code, 0);
         assert_eq!(sh_out.stdout.trim(), "# HELLO CAS");
         assert_eq!(sh_out.cwd, "/space/docs");
+
+        let ro_grep = host::shell_exec(
+            node,
+            term.pid,
+            Some("/space/docs".to_owned()),
+            "grep -n Hello readme.md".to_owned(),
+            true,
+        )
+        .await
+        .expect("read-only shell_exec grep");
+        assert_eq!(ro_grep.exit_code, 0);
+        assert!(ro_grep.stdout.contains("Hello"));
+
+        let ro_write_denied = host::shell_exec(
+            node,
+            term.pid,
+            Some("/space/docs".to_owned()),
+            "echo blocked > /space/docs/ro_blocked.txt".to_owned(),
+            true,
+        )
+        .await
+        .expect("read-only shell_exec denied write returns non-zero");
+        assert_ne!(ro_write_denied.exit_code, 0);
+        assert!(
+            host::vfs_read(node, files.pid, "/space/docs/ro_blocked.txt".to_owned())
+                .await
+                .is_err()
+        );
 
         let pty = host::shell_pty_open(node, term.pid, Some("/space".to_owned()), 24, 80)
             .await

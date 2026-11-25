@@ -234,6 +234,14 @@ Future<LaunchedProcessDto> procSpawnApp({
   sourceSpaceHex: sourceSpaceHex,
 );
 
+Future<LaunchedProcessDto> procSpawnStandaloneApp({
+  required BigInt nodeId,
+  required String appId,
+}) => GuiBridgeLib.instance.api.crateApiProcSpawnStandaloneApp(
+  nodeId: nodeId,
+  appId: appId,
+);
+
 Future<List<ProcessSummaryDto>> procList({
   required BigInt nodeId,
   required BigInt pid,
@@ -254,6 +262,32 @@ Future<List<VfsMountDto>> procGrantMount({
   mountPoint: mountPoint,
   spaceSubpath: spaceSubpath,
   writable: writable,
+);
+
+Future<List<VfsMountDto>> procGrantSpaceMount({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String spaceHex,
+  required String mountPoint,
+  required String spaceSubpath,
+  required bool writable,
+}) => GuiBridgeLib.instance.api.crateApiProcGrantSpaceMount(
+  nodeId: nodeId,
+  pid: pid,
+  spaceHex: spaceHex,
+  mountPoint: mountPoint,
+  spaceSubpath: spaceSubpath,
+  writable: writable,
+);
+
+Future<List<VfsMountDto>> procRevokeMount({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String mountPoint,
+}) => GuiBridgeLib.instance.api.crateApiProcRevokeMount(
+  nodeId: nodeId,
+  pid: pid,
+  mountPoint: mountPoint,
 );
 
 Future<List<PackageSummaryDto>> pkgListInstalled({
@@ -407,30 +441,36 @@ Future<VfsStatDto> vfsStat({
   required BigInt nodeId,
   required BigInt pid,
   required String path,
+  bool? shellScoped,
 }) => GuiBridgeLib.instance.api.crateApiVfsStat(
   nodeId: nodeId,
   pid: pid,
   path: path,
+  shellScoped: shellScoped,
 );
 
 Future<List<VfsDirEntryDto>> vfsReaddir({
   required BigInt nodeId,
   required BigInt pid,
   required String path,
+  bool? shellScoped,
 }) => GuiBridgeLib.instance.api.crateApiVfsReaddir(
   nodeId: nodeId,
   pid: pid,
   path: path,
+  shellScoped: shellScoped,
 );
 
 Future<Uint8List> vfsRead({
   required BigInt nodeId,
   required BigInt pid,
   required String path,
+  bool? shellScoped,
 }) => GuiBridgeLib.instance.api.crateApiVfsRead(
   nodeId: nodeId,
   pid: pid,
   path: path,
+  shellScoped: shellScoped,
 );
 
 Future<void> vfsWrite({
@@ -438,11 +478,13 @@ Future<void> vfsWrite({
   required BigInt pid,
   required String path,
   required List<int> data,
+  bool? shellScoped,
 }) => GuiBridgeLib.instance.api.crateApiVfsWrite(
   nodeId: nodeId,
   pid: pid,
   path: path,
   data: data,
+  shellScoped: shellScoped,
 );
 
 Future<void> vfsWriteWithPolicy({
@@ -451,12 +493,14 @@ Future<void> vfsWriteWithPolicy({
   required String path,
   required List<int> data,
   required VfsWritePolicyDto writePolicy,
+  bool? shellScoped,
 }) => GuiBridgeLib.instance.api.crateApiVfsWriteWithPolicy(
   nodeId: nodeId,
   pid: pid,
   path: path,
   data: data,
   writePolicy: writePolicy,
+  shellScoped: shellScoped,
 );
 
 Future<void> vfsMkdir({
@@ -464,21 +508,25 @@ Future<void> vfsMkdir({
   required BigInt pid,
   required String path,
   VfsWritePolicyDto? writePolicy,
+  bool? shellScoped,
 }) => GuiBridgeLib.instance.api.crateApiVfsMkdir(
   nodeId: nodeId,
   pid: pid,
   path: path,
   writePolicy: writePolicy,
+  shellScoped: shellScoped,
 );
 
 Future<void> vfsRemove({
   required BigInt nodeId,
   required BigInt pid,
   required String path,
+  bool? shellScoped,
 }) => GuiBridgeLib.instance.api.crateApiVfsRemove(
   nodeId: nodeId,
   pid: pid,
   path: path,
+  shellScoped: shellScoped,
 );
 
 Future<void> vfsRename({
@@ -486,11 +534,13 @@ Future<void> vfsRename({
   required BigInt pid,
   required String from,
   required String to,
+  bool? shellScoped,
 }) => GuiBridgeLib.instance.api.crateApiVfsRename(
   nodeId: nodeId,
   pid: pid,
   from: from,
   to: to,
+  shellScoped: shellScoped,
 );
 
 Future<BigInt> vfsOpen({
@@ -551,6 +601,18 @@ Future<List<VfsFileTipDto>> vfsReadTips({
   nodeId: nodeId,
   pid: pid,
   path: path,
+);
+
+Future<Uint8List> vfsReadVersion({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+  required String versionHex,
+}) => GuiBridgeLib.instance.api.crateApiVfsReadVersion(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+  versionHex: versionHex,
 );
 
 Future<String?> vfsMergeWrite({
@@ -633,11 +695,13 @@ Future<ShellExecDto> shellExec({
   required BigInt pid,
   String? cwd,
   required String command,
+  required bool readOnly,
 }) => GuiBridgeLib.instance.api.crateApiShellExec(
   nodeId: nodeId,
   pid: pid,
   cwd: cwd,
   command: command,
+  readOnly: readOnly,
 );
 
 Future<ShellPtyOpenDto> shellPtyOpen({
@@ -699,6 +763,9 @@ Future<void> shellPtyClose({
   pid: pid,
   ptyId: ptyId,
 );
+
+Future<void> shellReset({required BigInt nodeId, required BigInt pid}) =>
+    GuiBridgeLib.instance.api.crateApiShellReset(nodeId: nodeId, pid: pid);
 
 Future<List<MemberDto>> membersList({
   required BigInt nodeId,

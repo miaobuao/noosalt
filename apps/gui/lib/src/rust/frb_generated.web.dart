@@ -80,6 +80,9 @@ abstract class GuiBridgeLibApiImplPlatform
   BindingScopeDto dco_decode_box_autoadd_binding_scope_dto(dynamic raw);
 
   @protected
+  bool dco_decode_box_autoadd_bool(dynamic raw);
+
+  @protected
   ClientErrorCodeDto dco_decode_box_autoadd_client_error_code_dto(dynamic raw);
 
   @protected
@@ -319,6 +322,9 @@ abstract class GuiBridgeLibApiImplPlatform
   BindingScopeDto? dco_decode_opt_box_autoadd_binding_scope_dto(dynamic raw);
 
   @protected
+  bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
+
+  @protected
   ClientErrorCodeDto? dco_decode_opt_box_autoadd_client_error_code_dto(
     dynamic raw,
   );
@@ -533,6 +539,9 @@ abstract class GuiBridgeLibApiImplPlatform
   BindingScopeDto sse_decode_box_autoadd_binding_scope_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  bool sse_decode_box_autoadd_bool(SseDeserializer deserializer);
 
   @protected
   ClientErrorCodeDto sse_decode_box_autoadd_client_error_code_dto(
@@ -852,6 +861,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
+
+  @protected
   ClientErrorCodeDto? sse_decode_opt_box_autoadd_client_error_code_dto(
     SseDeserializer deserializer,
   );
@@ -1119,6 +1131,9 @@ abstract class GuiBridgeLibApiImplPlatform
     BindingScopeDto self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_box_autoadd_bool(bool self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_client_error_code_dto(
@@ -1521,6 +1536,9 @@ abstract class GuiBridgeLibApiImplPlatform
     BindingScopeDto? self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer);
 
   @protected
   void sse_encode_opt_box_autoadd_client_error_code_dto(

@@ -96,6 +96,32 @@ pub async fn proc_spawn_app(
     .await
 }
 
+pub async fn proc_spawn_standalone_app(
+    node_id: u64,
+    app_id: String,
+) -> Result<LaunchedProcessInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm) = get_node_vfs(node_id)?;
+        let status = handle
+            .status_committed()
+            .await
+            .map_err(|e| ClientError::from_runtime("node status", &e))?;
+        if status.lock_state != HostLockState::Unlocked {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "node is locked",
+            ));
+        }
+        let launched = pm
+            .spawn_standalone_app(&app_id)
+            .await
+            .map_err(|e| map_vfs_error("spawn standalone app", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(map_launched_process(launched))
+    })
+    .await
+}
+
 pub async fn proc_list(node_id: u64, pid: u64) -> Result<Vec<ProcessSummaryInfo>, ClientError> {
     run_on_runtime(async move {
         let (_, _, pm) = get_node_vfs(node_id)?;
@@ -151,6 +177,46 @@ pub async fn proc_grant_mount(
             .await
             .map_err(|e| map_vfs_error("grant mount", e))?;
         flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(map_mounts(mounts))
+    })
+    .await
+}
+
+pub async fn proc_grant_space_mount(
+    node_id: u64,
+    pid: u64,
+    space_hex: String,
+    mount_point: String,
+    space_subpath: String,
+    writable: bool,
+) -> Result<Vec<VfsMountInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm) = get_node_vfs(node_id)?;
+        let target_space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let mounts = pm
+            .grant_space_mount(pid, target_space, &mount_point, &space_subpath, writable)
+            .await
+            .map_err(|e| map_vfs_error("grant space mount", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(map_mounts(mounts))
+    })
+    .await
+}
+
+pub async fn proc_revoke_mount(
+    node_id: u64,
+    pid: u64,
+    mount_point: String,
+) -> Result<Vec<VfsMountInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm) = get_node_vfs(node_id)?;
+        let mounts = pm
+            .revoke_process_mount(pid, &mount_point)
+            .map_err(|e| map_vfs_error("revoke mount", e))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(shell_state) = get_node_shell_state(node_id) {
+            shell_state.remove_pids(&[pid]).await;
+        }
         Ok(map_mounts(mounts))
     })
     .await

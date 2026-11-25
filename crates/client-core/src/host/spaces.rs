@@ -459,7 +459,10 @@ pub async fn members_list(node_id: u64, pid: u64) -> Result<Vec<MemberInfo>, Cli
         let proc_ref = pm
             .ensure_members_read(pid)
             .map_err(|e| map_vfs_error("members list", e))?;
-        list_domain_members_committed(&handle, proc_ref.space.default_domain()).await
+        let space = proc_ref
+            .require_space()
+            .map_err(|e| map_vfs_error("members list", e))?;
+        list_domain_members_committed(&handle, space.default_domain()).await
     })
     .await
 }
@@ -478,12 +481,15 @@ pub async fn members_create_invitation(
         let proc_ref = pm
             .ensure_members_manage(pid)
             .map_err(|e| map_vfs_error("members invite", e))?;
+        let space = proc_ref
+            .require_space()
+            .map_err(|e| map_vfs_error("members invite", e))?;
         build_space_invitation(
             &dir,
             relay_enabled,
             &handle,
             SpaceInvitationOptions {
-                space: proc_ref.space,
+                space,
                 role,
                 expected_user_hex,
                 max_uses,
@@ -504,8 +510,11 @@ pub async fn members_list_grants(
         let proc_ref = pm
             .ensure_members_manage(pid)
             .map_err(|e| map_vfs_error("members list grants", e))?;
+        let space = proc_ref
+            .require_space()
+            .map_err(|e| map_vfs_error("members list grants", e))?;
         let grants = handle
-            .list_domain_grants_committed(proc_ref.space.default_domain())
+            .list_domain_grants_committed(space.default_domain())
             .await
             .map_err(|e| ClientError::from_runtime("members list grants", &e))?;
         Ok(grants.into_iter().map(map_domain_grant_summary).collect())
@@ -523,7 +532,10 @@ pub async fn members_revoke_grant(
         let proc_ref = pm
             .ensure_members_manage(pid)
             .map_err(|e| map_vfs_error("members revoke grant", e))?;
-        let domain = proc_ref.space.default_domain();
+        let domain = proc_ref
+            .require_space()
+            .map_err(|e| map_vfs_error("members revoke grant", e))?
+            .default_domain();
         let grant_id = InvitationId::from_bytes(parse_hex_32(&grant_id_hex, "grant_id")?);
         let outcome = handle
             .revoke_domain_grant(domain, grant_id)

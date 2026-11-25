@@ -25,10 +25,11 @@ use crate::bindings::{
 };
 use crate::content_type::sniff_content_type;
 use crate::manifest::{
-    ApprovedMount, CAP_BINDINGS_MANAGE, CAP_INTENT_OPEN, CAP_INTENT_SAVE_AS, CAP_MEMBERS_MANAGE,
-    CAP_MEMBERS_READ, CAP_PKG_MANAGE, CAP_PKG_READ, CAP_SHELL_EXEC, CAP_WM,
-    CONTRACT_SURFACE_DESKTOP, LaunchMode, PKG_DESKTOP, collect_tree_entries, guess_bundle_mime,
-    load_safe_icon_data_url, validate_app_mount_point, validate_package_id,
+    ApprovedMount, CAP_BINDINGS_MANAGE, CAP_HOME_AGENT, CAP_INTENT_OPEN, CAP_INTENT_SAVE_AS,
+    CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ, CAP_NET_HTTP, CAP_PKG_MANAGE, CAP_PKG_READ,
+    CAP_SHELL_EXEC, CAP_WM, CONTRACT_SURFACE_DESKTOP, LaunchMode, PKG_AGENT, PKG_DESKTOP,
+    collect_tree_entries, guess_bundle_mime, is_reserved_system_package, load_safe_icon_data_url,
+    validate_app_mount_point, validate_package_id,
 };
 use crate::open::{
     OpenDecisionKind, OpenHandlerCandidate, OpenResolution, OpenResolveRequest,
@@ -38,9 +39,12 @@ use crate::package::{
     CatalogSourceCache, PackageAvailabilityScope, PackageSummary, ResolvedRunnablePackage, SysTree,
     inspect_catalog_package, install_or_update_package, is_package_installed_in_any_space,
     list_catalog_packages, list_installed_packages, parse_space_id_hex,
-    reconcile_personal_packages, resolve_runnable_package, uninstall_package,
+    reconcile_personal_packages, resolve_builtin_package, resolve_runnable_package,
+    uninstall_package,
 };
-use crate::personal::{PERSONAL_PKG_BOOKMARKS_PATH, ready_personal_space};
+use crate::personal::{
+    PERSONAL_AGENT_DIR, PERSONAL_PKG_BOOKMARKS_PATH, ensure_personal_dir_all, ready_personal_space,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TargetKind {
@@ -72,8 +76,21 @@ where
 {
     file_vfs_path: VfsPath,
     source_space_path: Option<VfsPath>,
+    source_space_backend: Option<Arc<SpaceBackend<R, O>>>,
     source_resource: Option<Arc<SpaceResourceBackend<R, O>>>,
     target_info: OpenTargetInfo,
+}
+
+#[derive(Clone)]
+struct BoundSpaceMount<R, O>
+where
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+{
+    backend: Arc<SpaceBackend<R, O>>,
+    mount_point: String,
+    space_subpath: String,
+    writable: bool,
 }
 
 type ExistingOpenHandle<R, O> = (Arc<AppProcess<R, O>>, OpenTargetInfo);
@@ -86,6 +103,7 @@ where
     backend: Arc<dyn VfsBackend>,
     backend_path: VfsPath,
     source_space_path: Option<VfsPath>,
+    source_space_backend: Option<Arc<SpaceBackend<R, O>>>,
     source_resource: Option<Arc<SpaceResourceBackend<R, O>>>,
     display_path: String,
     file_name: &'a str,
@@ -164,6 +182,7 @@ where
 {
     Space {
         space_path: VfsPath,
+        space_backend: Arc<SpaceBackend<R, O>>,
         source_resource: Option<Arc<SpaceResourceBackend<R, O>>>,
         display_path: String,
         writable: bool,
@@ -176,6 +195,8 @@ where
     },
 }
 
+pub type ResolvedSpaceMount<R, O> = (Arc<SpaceBackend<R, O>>, VfsPath);
+
 enum ResolvedOpenHandle<R, O>
 where
     R: InstallationRepository + Send + 'static,
@@ -186,6 +207,10 @@ where
     NotOpenHandle,
 }
 
+/// Plan 9 process execution unit: owns a private capability [`Namespace`].
+/// Processes launched inside a Space Desktop carry an optional default `space`
+/// context; standalone user-session processes have `space: None` and obtain all
+/// Space access strictly through explicit `bind`/`unbind` mounts in `namespace`.
 pub struct AppProcess<R, O>
 where
     R: InstallationRepository + Send + 'static,
@@ -194,15 +219,15 @@ where
     pub pid: u64,
     pub ppid: Option<u64>,
     pub kind: ProcessKind,
-    pub space: SpaceId,
+    pub space: Option<SpaceId>,
     pub source_space: Option<SpaceId>,
     pub app_id: String,
     pub name: String,
     pub built_in: bool,
     pub safe_mode: bool,
     pub namespace: Arc<Namespace>,
-    pub space_backend: Arc<SpaceBackend<R, O>>,
-    space_mounts: RwLock<Vec<ApprovedMount>>,
+    runtime: RuntimeHandle<R, O>,
+    space_mounts: RwLock<Vec<BoundSpaceMount<R, O>>>,
     open_handles: RwLock<Vec<BoundOpenFile<R, O>>>,
     capabilities: BTreeSet<String>,
     next_handle_seq: AtomicU64,
@@ -219,6 +244,27 @@ where
 
     pub fn capabilities(&self) -> Vec<String> {
         self.capabilities.iter().cloned().collect()
+    }
+
+    pub fn require_space(&self) -> Result<SpaceId, VfsError> {
+        self.space.ok_or(VfsError::PermissionDenied)
+    }
+
+    /// Plan 9 live masked view for sandboxed shell execution: reflects live parent
+    /// `bind`/`unbind`/`invalidate` updates immediately while hiding private app/agent
+    /// state (`/var`, `/home`) whenever the process acts as an agent (`CAP_NET_HTTP` /
+    /// `CAP_HOME_AGENT`), so revoked mounts disappear instantaneously even across open PTYs.
+    pub fn fork_shell_namespace(&self) -> Result<Arc<Namespace>, VfsError> {
+        if self.namespace.is_invalidated() {
+            return Err(VfsError::SessionInvalidated);
+        }
+        if self.has_capability(CAP_NET_HTTP) || self.has_capability(CAP_HOME_AGENT) {
+            return Ok(Arc::new(Namespace::masked_view(
+                Arc::clone(&self.namespace),
+                [VfsPath::parse("/var")?, VfsPath::parse("/home")?],
+            )?));
+        }
+        Ok(Arc::clone(&self.namespace))
     }
 
     fn resolve_open_handle(
@@ -244,11 +290,11 @@ where
         Ok(ResolvedOpenHandle::NotOpenHandle)
     }
 
-    fn resolve_open_handle_space_path(
+    fn resolve_open_handle_space_target(
         &self,
         vfs_path: &VfsPath,
         require_writable: bool,
-    ) -> Result<Option<VfsPath>, VfsError> {
+    ) -> Result<Option<ResolvedSpaceMount<R, O>>, VfsError> {
         let handles = self
             .open_handles
             .read()
@@ -258,31 +304,33 @@ where
                 if require_writable && !h.target_info.writable {
                     return Err(VfsError::ReadOnly);
                 }
-                return Ok(Some(h.source_space_path.clone().ok_or(VfsError::NotFound)?));
+                let sp = h.source_space_path.clone().ok_or(VfsError::NotFound)?;
+                let sb = h.source_space_backend.clone().ok_or(VfsError::NotFound)?;
+                return Ok(Some((sb, sp)));
             }
         }
         Ok(None)
     }
 
-    /// Map a `/space/...` or `/open/<handle>/<name>` VFS path onto the
-    /// underlying Space path according to the process's granted capabilities.
-    pub fn resolve_space_path(
+    /// Resolve a mounted VFS path to its backing `(SpaceBackend, SpacePath)`
+    /// across any mounted Space (`/space`, `/home`, `/ctx/*`, or `/open/*`).
+    pub fn resolve_space_mount(
         &self,
         vfs_path: &VfsPath,
         require_writable: bool,
-    ) -> Result<VfsPath, VfsError> {
+    ) -> Result<(Arc<SpaceBackend<R, O>>, VfsPath), VfsError> {
         if self.namespace.is_invalidated() {
             return Err(VfsError::SessionInvalidated);
         }
-        if let Some(space_path) = self.resolve_open_handle_space_path(vfs_path, require_writable)? {
-            return Ok(space_path);
+        if let Some(target) = self.resolve_open_handle_space_target(vfs_path, require_writable)? {
+            return Ok(target);
         }
 
         let mounts = self
             .space_mounts
             .read()
             .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
-        let mut best: Option<(usize, &ApprovedMount, VfsPath)> = None;
+        let mut best: Option<(usize, &BoundSpaceMount<R, O>, VfsPath)> = None;
         for m in mounts.iter() {
             let mp = VfsPath::parse(&m.mount_point)?;
             if let Some(rel) = vfs_path.strip_prefix(&mp) {
@@ -297,11 +345,22 @@ where
             return Err(VfsError::ReadOnly);
         }
         let sub = VfsPath::parse(&matched.space_subpath)?;
-        if rel.is_root() {
-            Ok(sub)
+        let resolved_path = if rel.is_root() {
+            sub
         } else {
-            sub.join(rel.as_str().trim_start_matches('/'))
-        }
+            sub.join(rel.as_str().trim_start_matches('/'))?
+        };
+        Ok((Arc::clone(&matched.backend), resolved_path))
+    }
+
+    /// Map a mounted Space VFS path onto its underlying Space path.
+    pub fn resolve_space_path(
+        &self,
+        vfs_path: &VfsPath,
+        require_writable: bool,
+    ) -> Result<VfsPath, VfsError> {
+        self.resolve_space_mount(vfs_path, require_writable)
+            .map(|(_, p)| p)
     }
 
     /// Resolve a file path inside the caller's own namespace without widening
@@ -320,10 +379,12 @@ where
                 .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
             for h in handles.iter() {
                 if &h.file_vfs_path == vfs_path
+                    && let Some(ref sb) = h.source_space_backend
                     && (h.source_space_path.is_some() || h.source_resource.is_some())
                 {
                     return Ok(ResolvedCallerSource::Space {
                         space_path: h.source_space_path.clone().unwrap_or_else(VfsPath::root),
+                        space_backend: Arc::clone(sb),
                         source_resource: h.source_resource.clone(),
                         display_path: h.target_info.display_path.clone(),
                         writable: h.target_info.writable,
@@ -336,7 +397,7 @@ where
             .space_mounts
             .read()
             .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
-        let mut best: Option<(usize, &ApprovedMount, VfsPath)> = None;
+        let mut best: Option<(usize, &BoundSpaceMount<R, O>, VfsPath)> = None;
         for m in mounts.iter() {
             let mp = VfsPath::parse(&m.mount_point)?;
             if let Some(rel) = vfs_path.strip_prefix(&mp) {
@@ -354,12 +415,13 @@ where
                 sub.join(rel.as_str().trim_start_matches('/'))?
             };
             let display_path = if space_path.is_root() {
-                "/space".to_owned()
+                matched.mount_point.clone()
             } else {
-                format!("/space{}", space_path.as_str())
+                format!("{}{}", matched.mount_point, space_path.as_str())
             };
             return Ok(ResolvedCallerSource::Space {
                 space_path,
+                space_backend: Arc::clone(&matched.backend),
                 source_resource: None,
                 display_path,
                 writable: matched.writable,
@@ -405,29 +467,19 @@ where
     }
 
     pub async fn file_history(&self, vfs_path: &VfsPath) -> Result<Vec<VfsFileVersion>, VfsError> {
-        if self.namespace.is_invalidated() {
-            return Err(VfsError::SessionInvalidated);
-        }
-        match self.resolve_open_handle(vfs_path, false)? {
-            ResolvedOpenHandle::Space(res) => return res.file_history().await,
-            ResolvedOpenHandle::NonSpace => return Err(VfsError::NotFound),
-            ResolvedOpenHandle::NotOpenHandle => {}
-        }
-        let space_path = self.resolve_space_path(vfs_path, false)?;
-        self.space_backend.file_history(&space_path).await
+        self.namespace.file_history(vfs_path).await
     }
 
     pub async fn read_tips(&self, vfs_path: &VfsPath) -> Result<Vec<VfsFileTip>, VfsError> {
-        if self.namespace.is_invalidated() {
-            return Err(VfsError::SessionInvalidated);
-        }
-        match self.resolve_open_handle(vfs_path, false)? {
-            ResolvedOpenHandle::Space(res) => return res.read_tips().await,
-            ResolvedOpenHandle::NonSpace => return Err(VfsError::NotFound),
-            ResolvedOpenHandle::NotOpenHandle => {}
-        }
-        let space_path = self.resolve_space_path(vfs_path, false)?;
-        self.space_backend.read_tips(&space_path).await
+        self.namespace.read_tips(vfs_path).await
+    }
+
+    pub async fn read_version(
+        &self,
+        vfs_path: &VfsPath,
+        version_hex: &str,
+    ) -> Result<Vec<u8>, VfsError> {
+        self.namespace.read_version(vfs_path, version_hex).await
     }
 
     pub async fn merge_write(
@@ -436,19 +488,8 @@ where
         parent_version_hexes: &[String],
         data: &[u8],
     ) -> Result<Option<String>, VfsError> {
-        if self.namespace.is_invalidated() {
-            return Err(VfsError::SessionInvalidated);
-        }
-        match self.resolve_open_handle(vfs_path, true)? {
-            ResolvedOpenHandle::Space(res) => {
-                return res.merge_write(parent_version_hexes, data).await;
-            }
-            ResolvedOpenHandle::NonSpace => return Err(VfsError::NotFound),
-            ResolvedOpenHandle::NotOpenHandle => {}
-        }
-        let space_path = self.resolve_space_path(vfs_path, true)?;
-        self.space_backend
-            .merge_write(&space_path, parent_version_hexes, data)
+        self.namespace
+            .merge_write(vfs_path, parent_version_hexes, data)
             .await
     }
 
@@ -459,10 +500,10 @@ where
         let space_lookup = match self.resolve_open_handle(vfs_path, false)? {
             ResolvedOpenHandle::Space(res) => return res.open_crdt_doc().await,
             ResolvedOpenHandle::NonSpace => Err(VfsError::NotFound),
-            ResolvedOpenHandle::NotOpenHandle => self.resolve_space_path(vfs_path, false),
+            ResolvedOpenHandle::NotOpenHandle => self.resolve_space_mount(vfs_path, false),
         };
         match space_lookup {
-            Ok(space_path) => self.space_backend.open_crdt_doc(&space_path).await,
+            Ok((space_backend, space_path)) => space_backend.open_crdt_doc(&space_path).await,
             Err(VfsError::NotFound) => match self.namespace.read(vfs_path).await {
                 Ok(bytes) => {
                     let doc = if bytes.is_empty() {
@@ -512,22 +553,15 @@ where
                 return Ok((doc, Some(target), tips));
             }
             ResolvedOpenHandle::NonSpace => Err(VfsError::NotFound),
-            ResolvedOpenHandle::NotOpenHandle => self.resolve_space_path(vfs_path, true),
+            ResolvedOpenHandle::NotOpenHandle => self.resolve_space_mount(vfs_path, true),
         };
         match space_lookup {
-            Ok(space_path) => {
-                let (doc, target, tips) = self
-                    .space_backend
-                    .apply_crdt_edit(&space_path, edit)
-                    .await?;
+            Ok((space_backend, space_path)) => {
+                let (doc, target, tips) = space_backend.apply_crdt_edit(&space_path, edit).await?;
                 Ok((doc, Some(target), tips))
             }
             Err(VfsError::NotFound) => {
-                let status = self
-                    .space_backend
-                    .runtime()
-                    .status()
-                    .map_err(map_runtime_err)?;
+                let status = self.runtime.status().map_err(map_runtime_err)?;
                 if status.subject.is_none() {
                     return Err(VfsError::PermissionDenied);
                 }
@@ -626,6 +660,7 @@ where
         handles.push(BoundOpenFile {
             file_vfs_path,
             source_space_path: params.source_space_path,
+            source_space_backend: params.source_space_backend,
             source_resource: params.source_resource,
             target_info: target_info.clone(),
         });
@@ -877,7 +912,7 @@ where
         let space_hex = hex::encode(space.as_bytes());
         let mut out = Vec::new();
         for p in map.values() {
-            if p.space == space && !p.namespace.is_invalidated() {
+            if p.space == Some(space) && !p.namespace.is_invalidated() {
                 let active_target = p
                     .open_handles
                     .read()
@@ -914,7 +949,7 @@ where
 
     async fn build_and_register_process(
         &self,
-        space: SpaceId,
+        space: Option<SpaceId>,
         ppid: Option<u64>,
         kind: ProcessKind,
         pkg: ResolvedRunnablePackage,
@@ -922,14 +957,19 @@ where
         safe_mode: bool,
     ) -> Result<(Arc<AppProcess<R, O>>, LaunchedProcess), VfsError> {
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
-        let space_hex = hex::encode(space.as_bytes());
-        let space_backend = Arc::new(SpaceBackend::new(self.runtime.clone(), space));
-        let var_backend = Arc::new(LocalFsBackend::for_app_var_scoped(
-            self.runtime.clone(),
-            space,
-            pkg.source_space_hex.as_deref(),
-            &pkg.app_id,
-        ));
+        let space_hex = space.map_or_else(|| "user".to_owned(), |s| hex::encode(s.as_bytes()));
+        let var_backend = match space {
+            Some(s) => Arc::new(LocalFsBackend::for_app_var_scoped(
+                self.runtime.clone(),
+                s,
+                pkg.source_space_hex.as_deref(),
+                &pkg.app_id,
+            )),
+            None => Arc::new(LocalFsBackend::for_app_local(
+                self.runtime.clone(),
+                &pkg.app_id,
+            )),
+        };
         let dev_backend = Arc::new(DevBackend::new(pid, &space_hex, &pkg.app_id));
 
         let granted_caps: BTreeSet<String> = pkg.approved_capabilities.iter().cloned().collect();
@@ -956,6 +996,32 @@ where
             format!("var:{}", pkg.app_id),
         )?;
         ns.bind(VfsPath::parse("/dev")?, dev_backend, true, "dev")?;
+
+        let mut effective_mounts: Vec<BoundSpaceMount<R, O>> =
+            Vec::with_capacity(pkg.approved_mounts.len() + 1);
+
+        // When a built-in system app requests CAP_HOME_AGENT, bind its Personal Space
+        // `$HOME/agent` subtree at `/home` (E2EE synced across the user's devices,
+        // structurally jailed away from `/etc/noosalt/llm/providers.json`).
+        if pkg.built_in
+            && granted_caps.contains(CAP_HOME_AGENT)
+            && let Some(personal) = ready_personal_space(&self.runtime).await?
+        {
+            let agent_root = VfsPath::parse(PERSONAL_AGENT_DIR)?;
+            let sessions_dir = agent_root.join_segment("sessions")?;
+            ensure_personal_dir_all(&self.runtime, personal, &sessions_dir).await?;
+            let personal_backend = Arc::new(SpaceBackend::new(self.runtime.clone(), personal));
+            let sub: Arc<dyn VfsBackend> =
+                Arc::new(SubtreeBackend::new(personal_backend.clone(), agent_root));
+            ns.bind(VfsPath::parse("/home")?, sub, true, "home:agent")?;
+            effective_mounts.push(BoundSpaceMount {
+                backend: personal_backend,
+                mount_point: "/home".to_owned(),
+                space_subpath: PERSONAL_AGENT_DIR.to_owned(),
+                writable: true,
+            });
+        }
+
         let app_backend = pkg.app_backend;
         let mut raw_files = Vec::new();
         collect_tree_entries(&*app_backend, &VfsPath::root(), &mut raw_files).await?;
@@ -980,21 +1046,28 @@ where
             format!("app:{}", pkg.app_id),
         )?;
 
-        let mut effective_mounts = Vec::with_capacity(pkg.approved_mounts.len());
-        for mut m in pkg.approved_mounts {
-            m.writable = m.writable && can_write_space;
-            let mp = validate_app_mount_point(&m.mount_point)?;
-            let space_sub = VfsPath::parse(&m.space_subpath)?;
-            let sub: Arc<dyn VfsBackend> = if m.writable {
-                Arc::new(SubtreeBackend::new(space_backend.clone(), space_sub))
-            } else {
-                Arc::new(ReadOnlyBackend::new(Arc::new(SubtreeBackend::new(
-                    space_backend.clone(),
-                    space_sub,
-                ))))
-            };
-            ns.bind(mp, sub, m.writable, format!("grant:{}", m.space_subpath))?;
-            effective_mounts.push(m);
+        if let Some(default_space) = space {
+            let space_backend = Arc::new(SpaceBackend::new(self.runtime.clone(), default_space));
+            for mut m in pkg.approved_mounts {
+                m.writable = m.writable && can_write_space;
+                let mp = validate_app_mount_point(&m.mount_point)?;
+                let space_sub = VfsPath::parse(&m.space_subpath)?;
+                let sub: Arc<dyn VfsBackend> = if m.writable {
+                    Arc::new(SubtreeBackend::new(space_backend.clone(), space_sub))
+                } else {
+                    Arc::new(ReadOnlyBackend::new(Arc::new(SubtreeBackend::new(
+                        space_backend.clone(),
+                        space_sub,
+                    ))))
+                };
+                ns.bind(mp, sub, m.writable, format!("grant:{}", m.space_subpath))?;
+                effective_mounts.push(BoundSpaceMount {
+                    backend: Arc::clone(&space_backend),
+                    mount_point: m.mount_point,
+                    space_subpath: m.space_subpath,
+                    writable: m.writable,
+                });
+            }
         }
 
         let entry_path = VfsPath::parse("/app")?.join(&pkg.manifest.entry)?;
@@ -1015,7 +1088,7 @@ where
             built_in: pkg.built_in,
             safe_mode,
             namespace: ns,
-            space_backend,
+            runtime: self.runtime.clone(),
             space_mounts: RwLock::new(effective_mounts),
             open_handles: RwLock::new(Vec::new()),
             capabilities: granted_caps,
@@ -1127,13 +1200,34 @@ where
         drop(_guard);
         let (_, launched) = self
             .build_and_register_process(
-                space,
+                Some(space),
                 None,
                 ProcessKind::Gui,
                 resolved,
                 can_write,
                 rescue_mode,
             )
+            .await?;
+        Ok(launched)
+    }
+
+    /// Spawn a standalone Plan 9 user-session system application (e.g. `com.noosalt.agent`)
+    /// with `space: None` and zero ambient collaborative Space mounts. All Space context
+    /// must be explicitly bound into its namespace via `grant_space_mount`.
+    pub async fn spawn_standalone_app(&self, app_id: &str) -> Result<LaunchedProcess, VfsError> {
+        validate_package_id(app_id)?;
+        if app_id == PKG_DESKTOP || !is_reserved_system_package(app_id) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let resolved = resolve_builtin_package(&self.sys, app_id).await?;
+        if resolved
+            .manifest
+            .provides_contract(CONTRACT_SURFACE_DESKTOP)
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+        let (_, launched) = self
+            .build_and_register_process(None, None, ProcessKind::Gui, resolved, false, false)
             .await?;
         Ok(launched)
     }
@@ -1153,11 +1247,12 @@ where
         app_id: &str,
     ) -> Result<LaunchedProcess, VfsError> {
         validate_package_id(app_id)?;
-        if app_id == PKG_DESKTOP {
+        if app_id == PKG_DESKTOP || app_id == PKG_AGENT {
             return Err(VfsError::PermissionDenied);
         }
         let desktop = self.ensure_wm(desktop_pid)?;
-        let can_write = self.space_is_writable(desktop.space).await?;
+        let desktop_space = desktop.require_space()?;
+        let can_write = self.space_is_writable(desktop_space).await?;
         let _guard = self.registry_lock.lock().await;
         if !desktop.safe_mode {
             self.reconcile_personal_cached().await?;
@@ -1167,7 +1262,7 @@ where
             &self.sys,
             &self.local_fs,
             &self.catalog_cache,
-            desktop.space,
+            desktop_space,
             source_space_hex,
             app_id,
             desktop.safe_mode,
@@ -1182,7 +1277,7 @@ where
         }
         let (_, launched) = self
             .build_and_register_process(
-                desktop.space,
+                Some(desktop_space),
                 Some(desktop_pid),
                 ProcessKind::Gui,
                 resolved,
@@ -1195,7 +1290,7 @@ where
 
     pub fn list_processes_for_pid(&self, pid: u64) -> Result<Vec<ProcessSummary>, VfsError> {
         let proc_ref = self.ensure_wm(pid)?;
-        self.list_processes(proc_ref.space)
+        self.list_processes(proc_ref.require_space()?)
     }
 
     async fn list_installed_unlocked(
@@ -1219,7 +1314,8 @@ where
         pid: u64,
     ) -> Result<Vec<PackageSummary>, VfsError> {
         let proc_ref = self.ensure_pkg_read(pid)?;
-        self.list_installed_packages(proc_ref.space).await
+        self.list_installed_packages(proc_ref.require_space()?)
+            .await
     }
 
     pub async fn list_catalog_packages(
@@ -1243,7 +1339,7 @@ where
         pid: u64,
     ) -> Result<Vec<PackageSummary>, VfsError> {
         let proc_ref = self.ensure_pkg_read(pid)?;
-        self.list_catalog_packages(proc_ref.space).await
+        self.list_catalog_packages(proc_ref.require_space()?).await
     }
 
     pub async fn inspect_catalog_package(
@@ -1273,7 +1369,7 @@ where
         app_id: &str,
     ) -> Result<PackageSummary, VfsError> {
         let proc_ref = self.ensure_pkg_read(pid)?;
-        self.inspect_catalog_package(proc_ref.space, source_space_hex, app_id)
+        self.inspect_catalog_package(proc_ref.require_space()?, source_space_hex, app_id)
             .await
     }
 
@@ -1331,12 +1427,13 @@ where
         installed_at_ms: u64,
     ) -> Result<PackageInstallOutcome, VfsError> {
         let proc_ref = self.ensure_pkg_manage(pid)?;
+        let target_space = proc_ref.require_space()?;
         let source_space = match source_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => Some(parse_space_id_hex(raw)?),
             None => None,
         };
         self.install_or_update_package(
-            proc_ref.space,
+            target_space,
             source_space,
             app_id,
             approved_mounts,
@@ -1394,7 +1491,7 @@ where
         let proc_ref = self.ensure_pkg_manage(pid)?;
         let source_space = match source_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => parse_space_id_hex(raw)?,
-            None => proc_ref.space,
+            None => proc_ref.require_space()?,
         };
         self.uninstall_package(source_space, app_id).await
     }
@@ -1435,7 +1532,7 @@ where
         if !(proc_ref.has_capability(CAP_BINDINGS_MANAGE) || proc_ref.has_capability(CAP_WM)) {
             return Err(VfsError::PermissionDenied);
         }
-        self.list_bindings(proc_ref.space).await
+        self.list_bindings(proc_ref.require_space()?).await
     }
 
     #[allow(
@@ -1453,9 +1550,10 @@ where
         target_unit_id: Option<String>,
     ) -> Result<(), VfsError> {
         let proc_ref = self.ensure_bindings_manage(pid)?;
+        let proc_space = proc_ref.require_space()?;
         validate_package_id(target_package_id)?;
         let _guard = self.registry_lock.lock().await;
-        let installed = self.list_installed_unlocked(proc_ref.space).await?;
+        let installed = self.list_installed_unlocked(proc_space).await?;
         let req_src = target_source_space_hex
             .as_deref()
             .map(str::trim)
@@ -1472,7 +1570,7 @@ where
         } else if req_src.is_some() || matches.len() == 1 {
             matches[0]
         } else {
-            let cur_hex = hex::encode(proc_ref.space.as_bytes());
+            let cur_hex = hex::encode(proc_space.as_bytes());
             if let Some(pref) = matches
                 .iter()
                 .find(|p| p.built_in || p.source_space_hex.as_deref() == Some(cur_hex.as_str()))
@@ -1504,7 +1602,7 @@ where
         set_binding(
             &self.runtime,
             &self.local_fs,
-            proc_ref.space,
+            proc_space,
             scope,
             match_kind,
             key,
@@ -1534,8 +1632,78 @@ where
         key: &str,
     ) -> Result<(), VfsError> {
         let proc_ref = self.ensure_bindings_manage(pid)?;
-        self.clear_binding(proc_ref.space, scope, match_kind, key)
+        self.clear_binding(proc_ref.require_space()?, scope, match_kind, key)
             .await
+    }
+
+    /// Bind a Space subtree into `pid`'s Plan 9 namespace.
+    /// Processes tied to a single Space Desktop (`space == Some(own)`) may only
+    /// mount from `own`; standalone processes (`space == None`) may mount any
+    /// Space the user is authorized to access, with writability clamped by role.
+    pub async fn grant_space_mount(
+        &self,
+        pid: u64,
+        target_space: SpaceId,
+        mount_point: &str,
+        space_subpath: &str,
+        writable: bool,
+    ) -> Result<Vec<MountInfo>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if let Some(own_space) = proc_ref.space
+            && own_space != target_space
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+        // Personal Space holds Host-managed E2EE secrets (such as `/etc/noosalt/llm/providers.json`).
+        // Standalone processes receive only their jailed `/home` subtree and must never mount
+        // the user's Personal Space root via dynamic context grants.
+        if proc_ref.space != Some(target_space)
+            && let Ok(status) = self.runtime.status()
+            && let Some(subject) = status.subject
+            && target_space == SpaceId::personal(subject.user)
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+        let can_write = self.space_is_writable(target_space).await?;
+        let effective_writable = writable && can_write;
+        let mp = validate_app_mount_point(mount_point)?;
+        let sub_path = VfsPath::parse(space_subpath)?;
+        let target_backend = Arc::new(SpaceBackend::new(self.runtime.clone(), target_space));
+        let backend: Arc<dyn VfsBackend> = if effective_writable {
+            Arc::new(SubtreeBackend::new(
+                target_backend.clone(),
+                sub_path.clone(),
+            ))
+        } else {
+            Arc::new(ReadOnlyBackend::new(Arc::new(SubtreeBackend::new(
+                target_backend.clone(),
+                sub_path.clone(),
+            ))))
+        };
+        let space_hex = hex::encode(target_space.as_bytes());
+        let norm_mp = mp.as_str().to_owned();
+        let norm_sub = sub_path.as_str().to_owned();
+        proc_ref.namespace.bind(
+            mp,
+            backend,
+            effective_writable,
+            format!("space:{space_hex}:{norm_sub}"),
+        )?;
+
+        {
+            let mut sm = proc_ref
+                .space_mounts
+                .write()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            sm.retain(|m| m.mount_point != norm_mp);
+            sm.push(BoundSpaceMount {
+                backend: target_backend,
+                mount_point: norm_mp,
+                space_subpath: norm_sub,
+                writable: effective_writable,
+            });
+        }
+        proc_ref.namespace.mounts()
     }
 
     pub async fn grant_process_mount(
@@ -1546,41 +1714,9 @@ where
         writable: bool,
     ) -> Result<Vec<MountInfo>, VfsError> {
         let proc_ref = self.process(pid)?;
-        let can_write = self.space_is_writable(proc_ref.space).await?;
-        let effective_writable = writable && can_write;
-        let mp = validate_app_mount_point(mount_point)?;
-        let sub_path = VfsPath::parse(space_subpath)?;
-        let backend: Arc<dyn VfsBackend> = if effective_writable {
-            Arc::new(SubtreeBackend::new(
-                proc_ref.space_backend.clone(),
-                sub_path,
-            ))
-        } else {
-            Arc::new(ReadOnlyBackend::new(Arc::new(SubtreeBackend::new(
-                proc_ref.space_backend.clone(),
-                sub_path,
-            ))))
-        };
-        proc_ref.namespace.bind(
-            mp,
-            backend,
-            effective_writable,
-            format!("grant:{space_subpath}"),
-        )?;
-
-        {
-            let mut sm = proc_ref
-                .space_mounts
-                .write()
-                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
-            sm.retain(|m| m.mount_point != mount_point);
-            sm.push(ApprovedMount {
-                mount_point: mount_point.to_owned(),
-                space_subpath: space_subpath.to_owned(),
-                writable: effective_writable,
-            });
-        }
-        proc_ref.namespace.mounts()
+        let space = proc_ref.require_space()?;
+        self.grant_space_mount(pid, space, mount_point, space_subpath, writable)
+            .await
     }
 
     /// Revoke an active dynamically granted mount point on `pid`, evicting any
@@ -1592,6 +1728,7 @@ where
     ) -> Result<Vec<MountInfo>, VfsError> {
         let proc_ref = self.process(pid)?;
         let mp = validate_app_mount_point(mount_point)?;
+        let norm_mp = mp.as_str().to_owned();
         let removed = proc_ref.namespace.unbind(&mp)?;
         if !removed {
             return Err(VfsError::NotFound);
@@ -1601,7 +1738,7 @@ where
                 .space_mounts
                 .write()
                 .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
-            sm.retain(|m| m.mount_point != mount_point);
+            sm.retain(|m| m.mount_point != norm_mp);
         }
         proc_ref.namespace.mounts()
     }
@@ -1633,7 +1770,8 @@ where
         }
         let file_name = vfs_path.file_name().ok_or(VfsError::InvalidPath)?;
         let source = caller.resolve_caller_source(&vfs_path)?;
-        let space_writable = self.space_is_writable(caller.space).await?;
+        let caller_space = caller.require_space()?;
+        let space_writable = self.space_is_writable(caller_space).await?;
         let source_writable = match &source {
             ResolvedCallerSource::Space { writable, .. } => *writable && space_writable,
             ResolvedCallerSource::NonSpace { writable, .. } => *writable,
@@ -1651,8 +1789,8 @@ where
             };
             sniff_content_type(file_name, &prefix_bytes)
         };
-        let installed = self.list_installed_unlocked(caller.space).await?;
-        let bindings = list_bindings(&self.runtime, &self.local_fs, caller.space).await?;
+        let installed = self.list_installed_unlocked(caller_space).await?;
+        let bindings = list_bindings(&self.runtime, &self.local_fs, caller_space).await?;
 
         let resolution = resolve_open_candidates(
             &installed,
@@ -1703,7 +1841,9 @@ where
         if !caller.has_capability(CAP_INTENT_OPEN) || !desktop.has_capability(CAP_WM) {
             return Err(VfsError::PermissionDenied);
         }
-        if caller.space != desktop.space {
+        let caller_space = caller.require_space()?;
+        let desktop_space = desktop.require_space()?;
+        if caller_space != desktop_space {
             return Err(VfsError::PermissionDenied);
         }
         if save_binding.is_some()
@@ -1736,7 +1876,7 @@ where
         } else if req_src.is_some() || matching_cands.len() == 1 {
             matching_cands[0].clone()
         } else {
-            let cur_hex = hex::encode(caller.space.as_bytes());
+            let cur_hex = hex::encode(caller_space.as_bytes());
             if let Some(pref) = matching_cands
                 .iter()
                 .find(|c| c.built_in || c.source_space_hex.as_deref() == Some(cur_hex.as_str()))
@@ -1778,7 +1918,7 @@ where
             set_binding(
                 &self.runtime,
                 &self.local_fs,
-                caller.space,
+                caller_space,
                 scope,
                 actual_kind,
                 &key,
@@ -1796,7 +1936,7 @@ where
             &self.sys,
             &self.local_fs,
             &self.catalog_cache,
-            desktop.space,
+            desktop_space,
             chosen_cand.source_space_hex.as_deref(),
             target_app_id,
             desktop.safe_mode,
@@ -1816,14 +1956,14 @@ where
         // or if target app is SingleInstance.
         if let ResolvedCallerSource::Space {
             ref space_path,
+            ref space_backend,
             ref source_resource,
             ..
         } = source
         {
             let target_ref = match source_resource {
                 Some(res) => Some(res.resource_ref()),
-                None => caller
-                    .space_backend
+                None => space_backend
                     .resolve_resource_ref(space_path)
                     .await
                     .ok()
@@ -1869,7 +2009,7 @@ where
 
         let (target_proc, mut launched) = self
             .build_and_register_process(
-                desktop.space,
+                Some(desktop_space),
                 Some(desktop_pid),
                 ProcessKind::Gui,
                 resolved_pkg,
@@ -1907,22 +2047,23 @@ where
         if !caller.has_capability(CAP_INTENT_SAVE_AS) {
             return Err(VfsError::PermissionDenied);
         }
-        if !self.space_is_writable(caller.space).await? {
+        let caller_space = caller.require_space()?;
+        if !self.space_is_writable(caller_space).await? {
             return Err(VfsError::ReadOnly);
         }
+        let space_backend = Arc::new(SpaceBackend::new(self.runtime.clone(), caller_space));
         let dir_path = VfsPath::parse(dir_subpath)?;
-        let dir_stat = caller.space_backend.stat(&dir_path).await?;
+        let dir_stat = space_backend.stat(&dir_path).await?;
         if dir_stat.kind != VfsNodeKind::Directory {
             return Err(VfsError::NotADirectory);
         }
         let target_space_path = dir_path.join_segment(file_name)?;
-        caller.space_backend.write(&target_space_path, data).await?;
-        let (target_ref, node_kind, _) = caller
-            .space_backend
+        space_backend.write(&target_space_path, data).await?;
+        let (target_ref, node_kind, _) = space_backend
             .resolve_resource_ref(&target_space_path)
             .await?;
         let res_backend = Arc::new(SpaceResourceBackend::new(
-            caller.space_backend.runtime().clone(),
+            self.runtime.clone(),
             target_ref,
             node_kind,
         ));
@@ -1933,6 +2074,7 @@ where
             backend: res_backend.clone(),
             backend_path: VfsPath::root(),
             source_space_path: Some(target_space_path),
+            source_space_backend: Some(space_backend),
             source_resource: Some(res_backend),
             display_path,
             file_name,
@@ -2069,6 +2211,7 @@ where
     match source {
         ResolvedCallerSource::Space {
             space_path,
+            space_backend,
             source_resource,
             display_path,
             ..
@@ -2076,12 +2219,10 @@ where
             let res_backend = match source_resource {
                 Some(existing) => existing,
                 None => {
-                    let (target_ref, node_kind, _) = target
-                        .space_backend
-                        .resolve_resource_ref(&space_path)
-                        .await?;
+                    let (target_ref, node_kind, _) =
+                        space_backend.resolve_resource_ref(&space_path).await?;
                     Arc::new(SpaceResourceBackend::new(
-                        target.space_backend.runtime().clone(),
+                        space_backend.runtime().clone(),
                         target_ref,
                         node_kind,
                     ))
@@ -2091,6 +2232,7 @@ where
                 backend: res_backend.clone(),
                 backend_path: VfsPath::root(),
                 source_space_path: Some(space_path),
+                source_space_backend: Some(space_backend),
                 source_resource: Some(res_backend),
                 display_path,
                 file_name,
@@ -2108,6 +2250,7 @@ where
             backend,
             backend_path,
             source_space_path: None,
+            source_space_backend: None,
             source_resource: None,
             display_path,
             file_name,
@@ -3609,7 +3752,7 @@ mod tests {
             .await
             .unwrap();
         let viewer_proc = pm.process(committed.pid).unwrap();
-        assert_eq!(viewer_proc.space, space_b);
+        assert_eq!(viewer_proc.space, Some(space_b));
         assert_eq!(viewer_proc.source_space, Some(space_a));
 
         // Reads & writes opened Space B file via /open/h* handle.
@@ -4664,6 +4807,257 @@ mod tests {
             cand.icon_data_url
                 .as_deref()
                 .is_some_and(|u| u.starts_with("data:image/svg+xml;base64,"))
+        );
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standalone_agent_plan9_namespace_cross_space_mounts_and_shell_fork() {
+        use crate::manifest::PKG_AGENT;
+
+        let (_dir, rt, space_a) = spawn_rt("standalone-agent-plan9").await;
+        let user = rt.status().unwrap().subject.unwrap().user;
+        let personal_id = SpaceId::personal(user);
+        rt.create_space(
+            OperationId::for_personal_space(user),
+            personal_id,
+            EntryName::new("Personal").unwrap(),
+        )
+        .unwrap();
+        let mut entropy = OsEntropy::open().unwrap();
+        let space_b = SpaceId::from_bytes(rand_32(&mut entropy));
+        rt.create_space(
+            OperationId::from_bytes(rand_32(&mut entropy)),
+            space_b,
+            EntryName::new("Beta Space").unwrap(),
+        )
+        .unwrap();
+
+        let assets: Vec<(&str, &[u8])> = vec![
+            ("/sdk/noosalt.js", b"globalThis.noosalt={};"),
+            ("/sdk/ui.css", b":root{}"),
+            (
+                "/apps/com.noosalt.desktop/manifest.json",
+                br#"{"schema_version":1,"id":"com.noosalt.desktop","name":"Desktop","version":"1","units":[{"id":"main","kind":"surface","entry":"index.html","ui_kit":true,"launch_mode":"single_instance","provides":["com.noosalt.surface.desktop@1"],"capabilities":["com.noosalt.wm@1","com.noosalt.pkg@1:read","com.noosalt.intent@1:open","com.noosalt.bindings@1"]}]}"#,
+            ),
+            ("/apps/com.noosalt.desktop/index.html", b"<h1>Desktop</h1>"),
+            (
+                "/apps/com.noosalt.files/manifest.json",
+                br#"{"schema_version":1,"id":"com.noosalt.files","name":"Files","version":"1","entry":"index.html","ui_kit":true,"launch_mode":"single_instance","capabilities":["com.noosalt.intent@1:open"],"requested_mounts":[{"mount_point":"/space","space_subpath":"/","writable":true}]}"#,
+            ),
+            ("/apps/com.noosalt.files/index.html", b"<h1>Files</h1>"),
+            (
+                "/apps/com.noosalt.agent/manifest.json",
+                br#"{"schema_version":1,"id":"com.noosalt.agent","name":"Agent","version":"1","entry":"index.html","ui_kit":true,"launch_mode":"single_instance","capabilities":["com.noosalt.net@1:http","com.noosalt.home@1:agent","com.noosalt.shell@1"],"requested_mounts":[]}"#,
+            ),
+            ("/apps/com.noosalt.agent/index.html", b"<h1>Agent</h1>"),
+        ];
+        let sys = Arc::new(StaticTreeBackend::from_assets(&assets).unwrap());
+        let pm = ProcessManager::new(rt.clone(), sys);
+
+        // Seed files in Space A and Space B.
+        let sb_a = SpaceBackend::new(rt.clone(), space_a);
+        sb_a.write(&VfsPath::parse("/alpha.txt").unwrap(), b"hello alpha")
+            .await
+            .unwrap();
+        let sb_b = SpaceBackend::new(rt.clone(), space_b);
+        sb_b.write(&VfsPath::parse("/beta.txt").unwrap(), b"hello beta")
+            .await
+            .unwrap();
+
+        // Spawn standalone Agent process (no Space, zero collaborative mounts).
+        let agent = pm.spawn_standalone_app(PKG_AGENT).await.unwrap();
+        let agent_proc = pm.process(agent.pid).unwrap();
+        assert_eq!(agent_proc.space, None);
+        assert!(agent_proc.require_space().is_err());
+        assert!(
+            agent_proc
+                .namespace
+                .read(&VfsPath::parse("/space/alpha.txt").unwrap())
+                .await
+                .is_err()
+        );
+
+        // /var works via space-independent LocalFsBackend::for_app_local, and /home mounts Personal Space /agent.
+        agent_proc
+            .namespace
+            .write(&VfsPath::parse("/var/draft.txt").unwrap(), b"local-draft")
+            .await
+            .unwrap();
+        assert_eq!(
+            agent_proc
+                .namespace
+                .read(&VfsPath::parse("/var/draft.txt").unwrap())
+                .await
+                .unwrap(),
+            b"local-draft"
+        );
+        agent_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/home/sessions/s1.jsonl").unwrap(),
+                b"{\"type\":\"session\"}\n",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            agent_proc
+                .namespace
+                .read(&VfsPath::parse("/home/sessions/s1.jsonl").unwrap())
+                .await
+                .unwrap(),
+            b"{\"type\":\"session\"}\n"
+        );
+
+        // Personal Space root MUST NOT be mountable via grant_space_mount (jails /etc/noosalt/llm/providers.json).
+        let personal = ready_personal_space(&rt).await.unwrap().unwrap();
+        assert_eq!(
+            pm.grant_space_mount(agent.pid, personal, "/ctx/personal", "/", false)
+                .await
+                .err(),
+            Some(VfsError::PermissionDenied)
+        );
+
+        // Mount Space A (RW) and Space B (RO) into the standalone Agent namespace simultaneously.
+        let mounts = pm
+            .grant_space_mount(agent.pid, space_a, "/ctx/alpha", "/", true)
+            .await
+            .unwrap();
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m.mount_point.as_str() == "/ctx/alpha" && m.writable)
+        );
+        let mounts = pm
+            .grant_space_mount(agent.pid, space_b, "/ctx/beta", "/", false)
+            .await
+            .unwrap();
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m.mount_point.as_str() == "/ctx/beta" && !m.writable)
+        );
+
+        assert_eq!(
+            agent_proc
+                .namespace
+                .read(&VfsPath::parse("/ctx/alpha/alpha.txt").unwrap())
+                .await
+                .unwrap(),
+            b"hello alpha"
+        );
+        agent_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/ctx/alpha/alpha.txt").unwrap(),
+                b"updated alpha",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sb_a.read(&VfsPath::parse("/alpha.txt").unwrap())
+                .await
+                .unwrap(),
+            b"updated alpha"
+        );
+        assert_eq!(
+            agent_proc
+                .namespace
+                .read(&VfsPath::parse("/ctx/beta/beta.txt").unwrap())
+                .await
+                .unwrap(),
+            b"hello beta"
+        );
+        assert_eq!(
+            agent_proc
+                .namespace
+                .write(&VfsPath::parse("/ctx/beta/beta.txt").unwrap(), b"blocked")
+                .await
+                .err(),
+            Some(VfsError::ReadOnly)
+        );
+
+        // Versioned reads & merge_write work transparently through Namespace on mounted paths.
+        let tips = agent_proc
+            .read_tips(&VfsPath::parse("/ctx/alpha/alpha.txt").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(tips.len(), 1);
+        let tip_bytes = agent_proc
+            .read_version(
+                &VfsPath::parse("/ctx/alpha/alpha.txt").unwrap(),
+                &tips[0].version_hex,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tip_bytes, b"updated alpha");
+
+        // Plan 9 rfork for shell: hides /var and /home while preserving /ctx/*.
+        let shell_ns = agent_proc.fork_shell_namespace().unwrap();
+        assert_eq!(
+            shell_ns
+                .read(&VfsPath::parse("/ctx/alpha/alpha.txt").unwrap())
+                .await
+                .unwrap(),
+            b"updated alpha"
+        );
+        assert_eq!(
+            shell_ns
+                .read(&VfsPath::parse("/var/draft.txt").unwrap())
+                .await
+                .err(),
+            Some(VfsError::NotFound)
+        );
+        assert_eq!(
+            shell_ns
+                .read(&VfsPath::parse("/home/sessions/s1.jsonl").unwrap())
+                .await
+                .err(),
+            Some(VfsError::NotFound)
+        );
+
+        // Revoking /ctx/beta immediately removes visibility from BOTH main namespace and live shell_ns.
+        pm.revoke_process_mount(agent.pid, "/ctx/beta").unwrap();
+        assert_eq!(
+            agent_proc
+                .namespace
+                .read(&VfsPath::parse("/ctx/beta/beta.txt").unwrap())
+                .await
+                .err(),
+            Some(VfsError::NotFound)
+        );
+        assert_eq!(
+            shell_ns
+                .read(&VfsPath::parse("/ctx/beta/beta.txt").unwrap())
+                .await
+                .err(),
+            Some(VfsError::NotFound)
+        );
+
+        // Newly granted mount becomes immediately visible through already-held shell_ns.
+        pm.grant_space_mount(agent.pid, space_b, "/ctx/gamma", "/", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            shell_ns
+                .read(&VfsPath::parse("/ctx/gamma/beta.txt").unwrap())
+                .await
+                .unwrap(),
+            b"hello beta"
+        );
+
+        // Space-scoped app still cannot mount another Space via grant_space_mount.
+        let desk = pm
+            .spawn_desktop(space_a, TargetKind::SpaceGraphical)
+            .await
+            .unwrap();
+        let files = pm.spawn_app(desk.pid, PKG_FILES).await.unwrap();
+        assert_eq!(
+            pm.grant_space_mount(files.pid, space_b, "/ctx/beta", "/", false)
+                .await
+                .err(),
+            Some(VfsError::PermissionDenied)
         );
 
         rt.shutdown().await;

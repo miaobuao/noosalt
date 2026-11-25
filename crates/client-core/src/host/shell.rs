@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use space_apps::CAP_SHELL_EXEC;
 #[cfg(not(target_arch = "wasm32"))]
-use space_shell::{ShellSession, TerminalSession, TerminalStatusKind};
+use space_shell::{ShellFsPolicy, ShellSession, TerminalSession, TerminalStatusKind};
 #[cfg(not(target_arch = "wasm32"))]
 use space_vfs::{VfsNodeKind as CoreVfsNodeKind, VfsPath};
 
@@ -29,6 +29,7 @@ pub async fn shell_exec(
     pid: u64,
     cwd: Option<String>,
     command: String,
+    read_only: bool,
 ) -> Result<ShellExecInfo, ClientError> {
     run_on_runtime(async move {
         let (dir, handle, pm) = get_node_vfs(node_id)?;
@@ -41,7 +42,7 @@ pub async fn shell_exec(
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (&dir, &handle, &cwd, &command);
+            let _ = (&dir, &handle, &cwd, &command, read_only);
             Err(ClientError::new(
                 ClientErrorCode::Unsupported,
                 "shell runs in lazy web wasm module",
@@ -50,14 +51,27 @@ pub async fn shell_exec(
         #[cfg(not(target_arch = "wasm32"))]
         {
             let shell_state = get_node_shell_state(node_id)?;
+            let existing_shell = { shell_state.shells.lock().await.get(&pid).cloned() };
+            let shell_arc = match existing_shell {
+                Some(arc) => arc,
+                None => {
+                    let shell_ns = proc_ref
+                        .fork_shell_namespace()
+                        .map_err(|e| map_vfs_error("shell fork namespace", e))?;
+                    let mut guard = shell_state.shells.lock().await;
+                    Arc::clone(guard.entry(pid).or_insert_with(|| {
+                        Arc::new(tokio::sync::Mutex::new(ShellSession::new(shell_ns)))
+                    }))
+                }
+            };
             let cwd_path = match cwd {
                 Some(raw_cwd) => {
                     let p = VfsPath::parse(&raw_cwd).map_err(|e| map_vfs_error("shell cwd", e))?;
-                    let stat = proc_ref
-                        .namespace
-                        .stat(&p)
-                        .await
-                        .map_err(|e| map_vfs_error("shell cwd", e))?;
+                    let stat = {
+                        let shell = shell_arc.lock().await;
+                        shell.namespace().stat(&p).await
+                    }
+                    .map_err(|e| map_vfs_error("shell cwd", e))?;
                     if stat.kind != CoreVfsNodeKind::Directory {
                         return Err(ClientError::new(
                             ClientErrorCode::NotADirectory,
@@ -68,17 +82,16 @@ pub async fn shell_exec(
                 }
                 None => None,
             };
-            let shell_arc = {
-                let mut guard = shell_state.shells.lock().await;
-                Arc::clone(guard.entry(pid).or_insert_with(|| {
-                    Arc::new(tokio::sync::Mutex::new(ShellSession::new(Arc::clone(
-                        &proc_ref.namespace,
-                    ))))
-                }))
+            let policy = if read_only {
+                ShellFsPolicy::read_only()
+            } else {
+                ShellFsPolicy::read_write()
             };
             let out = {
                 let mut shell = shell_arc.lock().await;
-                shell.execute(cwd_path.as_ref(), &command).await
+                shell
+                    .execute_with_policy(cwd_path.as_ref(), &command, policy)
+                    .await
             };
             flush_if_web_for_handle(&dir, &handle).await?;
             Ok(ShellExecInfo {
@@ -121,12 +134,14 @@ pub async fn shell_pty_open(
         #[cfg(not(target_arch = "wasm32"))]
         {
             let shell_state = get_node_shell_state(node_id)?;
+            let shell_ns = proc_ref
+                .fork_shell_namespace()
+                .map_err(|e| map_vfs_error("shell pty fork namespace", e))?;
             let cwd_path = match initial_cwd {
                 Some(raw_cwd) => {
                     let p =
                         VfsPath::parse(&raw_cwd).map_err(|e| map_vfs_error("shell pty cwd", e))?;
-                    let stat = proc_ref
-                        .namespace
+                    let stat = shell_ns
                         .stat(&p)
                         .await
                         .map_err(|e| map_vfs_error("shell pty cwd", e))?;
@@ -140,12 +155,8 @@ pub async fn shell_pty_open(
                 }
                 None => None,
             };
-            let mut term = TerminalSession::new(
-                Arc::clone(&proc_ref.namespace),
-                cwd_path.as_ref(),
-                rows.max(1),
-                cols.max(1),
-            );
+            let mut term =
+                TerminalSession::new(shell_ns, cwd_path.as_ref(), rows.max(1), cols.max(1));
             let poll = term.run_until_idle().await;
             let pty_id = shell_state.next_pty_id.fetch_add(1, Ordering::Relaxed);
             shell_state
@@ -365,6 +376,29 @@ pub async fn shell_pty_close(node_id: u64, pid: u64, pty_id: u64) -> Result<(), 
             guard.remove(&pty_id);
             Ok(())
         }
+    })
+    .await
+}
+
+pub async fn shell_reset(node_id: u64, pid: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("shell reset pid", e))?;
+        if !proc_ref.has_capability(CAP_SHELL_EXEC) {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "process lacks com.noosalt.shell@1 capability",
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Ok(shell_state) = get_node_shell_state(node_id) {
+                shell_state.remove_pids(&[pid]).await;
+            }
+        }
+        Ok(())
     })
     .await
 }
