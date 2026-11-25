@@ -2143,6 +2143,108 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'This app belongs to another Space and can only access this single file.'**
   String get openWithCrossSpaceWarning;
+
+  /// No description provided for @appNameAgent.
+  ///
+  /// In en, this message translates to:
+  /// **'Agent'**
+  String get appNameAgent;
+
+  /// No description provided for @toggleAgentDrawer.
+  ///
+  /// In en, this message translates to:
+  /// **'Toggle Agent (Ctrl+J)'**
+  String get toggleAgentDrawer;
+
+  /// No description provided for @standaloneExpandDrawer.
+  ///
+  /// In en, this message translates to:
+  /// **'Expand {app}'**
+  String standaloneExpandDrawer(String app);
+
+  /// No description provided for @standaloneCollapseDrawer.
+  ///
+  /// In en, this message translates to:
+  /// **'Restore side panel'**
+  String get standaloneCollapseDrawer;
+
+  /// No description provided for @standaloneCloseDrawer.
+  ///
+  /// In en, this message translates to:
+  /// **'Hide {app}'**
+  String standaloneCloseDrawer(String app);
+
+  /// No description provided for @standaloneDetachMountTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Detach {mount}'**
+  String standaloneDetachMountTooltip(String mount);
+
+  /// No description provided for @standaloneMountDialogTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Mount Space into {app}'**
+  String standaloneMountDialogTitle(String app);
+
+  /// No description provided for @standaloneMountDialogSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose a collaborative Space and access mode. Personal Space data always remains isolated.'**
+  String get standaloneMountDialogSubtitle;
+
+  /// No description provided for @standaloneSelectSpaceLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Space'**
+  String get standaloneSelectSpaceLabel;
+
+  /// No description provided for @standaloneNoMountableSpaces.
+  ///
+  /// In en, this message translates to:
+  /// **'Create or join a collaborative Space first.'**
+  String get standaloneNoMountableSpaces;
+
+  /// No description provided for @capNetHttp.
+  ///
+  /// In en, this message translates to:
+  /// **'Send outbound HTTP requests via Host proxy'**
+  String get capNetHttp;
+
+  /// No description provided for @capHomeAgent.
+  ///
+  /// In en, this message translates to:
+  /// **'Sync encrypted Agent data in Personal Space'**
+  String get capHomeAgent;
+
+  /// No description provided for @standaloneContextCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =0{Context} =1{1 Space} other{{count} Spaces}}'**
+  String standaloneContextCount(int count);
+
+  /// No description provided for @standaloneContextPopoverTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Workspace Context'**
+  String get standaloneContextPopoverTitle;
+
+  /// No description provided for @standaloneContextPopoverSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Mounted under /ctx/* · Personal Space stays isolated'**
+  String get standaloneContextPopoverSubtitle;
+
+  /// No description provided for @standaloneMountCustomFolder.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom folder subpath…'**
+  String get standaloneMountCustomFolder;
+
+  /// No description provided for @standaloneSpaceCurrentBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Current'**
+  String get standaloneSpaceCurrentBadge;
 }
 
 class _AppLocalizationsDelegate

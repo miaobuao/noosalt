@@ -368,6 +368,7 @@ class _MultiAccountFakeGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
     required String path,
+    bool shellScoped = false,
   }) async =>
       const [];
 

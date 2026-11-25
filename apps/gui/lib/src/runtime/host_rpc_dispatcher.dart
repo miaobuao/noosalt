@@ -7,6 +7,7 @@ import '../rust/api/dto.dart';
 import '../state/workspace_controller.dart';
 import '../ui/screens/app_modals.dart';
 import '../ui/screens/file_import.dart';
+import 'host_http_proxy.dart';
 
 const String capWm = 'com.noosalt.wm@1';
 const String capPkgRead = 'com.noosalt.pkg@1:read';
@@ -18,6 +19,8 @@ const String capIntentPickFiles = 'com.noosalt.intent@1:pick_files';
 const String capShellExec = 'com.noosalt.shell@1';
 const String capMembersRead = 'com.noosalt.members@1:read';
 const String capMembersManage = 'com.noosalt.members@1:manage';
+const String capNetHttp = 'com.noosalt.net@1:http';
+const String capHomeAgent = 'com.noosalt.home@1:agent';
 
 class HostRpcException implements Exception {
   final ClientErrorCodeDto code;
@@ -87,13 +90,31 @@ abstract interface class HostProcessTransportDelegate {
 class HostRpcDispatcher {
   final WorkspaceController controller;
   final BigInt nodeId;
-  SpaceSummaryDto _space;
+  SpaceSummaryDto? _space;
   final HostUiDelegate uiDelegate;
   final HostProcessTransportDelegate transportDelegate;
   final bool useWebShell;
   final void Function()? onDesktopKilled;
+  final Future<
+    ({
+      String spaceHex,
+      String mountPoint,
+      String spaceSubpath,
+      bool writable,
+    })?
+  >
+  Function({
+    required String appName,
+    required String spaceHex,
+    required String mountPoint,
+    required String spaceSubpath,
+    required bool writable,
+  })?
+  onRequestSpaceMount;
+  final void Function(List<VfsMountDto> mounts)? onRootMountsChanged;
 
   final WebShellService _webShell = WebShellService();
+  final HostHttpStreamClient _httpStreams = HostHttpStreamClient();
   LaunchedProcessDto? _desktopProc;
   final Map<BigInt, LaunchedProcessDto> _childProcs = {};
   final Map<BigInt, OpenTargetDto> _initialTargets = {};
@@ -107,14 +128,16 @@ class HostRpcDispatcher {
   HostRpcDispatcher({
     required this.controller,
     required this.nodeId,
-    required this._space,
+    SpaceSummaryDto? space,
     required this.uiDelegate,
     required this.transportDelegate,
     required this.useWebShell,
     this.onDesktopKilled,
-  });
+    this.onRequestSpaceMount,
+    this.onRootMountsChanged,
+  }) : _space = space; // ignore: prefer_initializing_formals
 
-  SpaceSummaryDto get space => _space;
+  SpaceSummaryDto? get space => _space;
   LaunchedProcessDto? get desktopProc => _desktopProc;
   BigInt? get activeWindowPid => _activeWindowPid;
   Map<String, String> get tokens => _tokens;
@@ -142,8 +165,23 @@ class HostRpcDispatcher {
     _lastHostUpdateJson = null;
   }
 
-  void updateSpace(SpaceSummaryDto space) {
+  void updateSpace(SpaceSummaryDto? space) {
     _space = space;
+  }
+
+  /// Apply an updated root mount table (triggered by trusted Host UI or RPC),
+  /// invalidating any cached WebShell instance so shell commands re-bind fresh
+  /// Plan 9 mounts and pushing `host-update` to the running process.
+  void applyRootMounts(List<VfsMountDto> updated) {
+    final desk = _desktopProc;
+    if (desk == null || _disposed) return;
+    _desktopProc = _withUpdatedMounts(desk, updated);
+    _webShell.invalidatePid(desk.pid);
+    final mountsWire = mountsToList(updated);
+    transportDelegate.pushEvent(desk.pid, 'host-update', <String, Object?>{
+      'meta': <String, Object?>{'mounts': mountsWire},
+    });
+    onRootMountsChanged?.call(updated);
   }
 
   void updateDesignState({
@@ -269,6 +307,7 @@ class HostRpcDispatcher {
   Future<void> dispose() async {
     _disposed = true;
     _webShell.disposeAll();
+    _httpStreams.disposeAll();
     final pidsToTeardown = List<BigInt>.of(allLivePids);
     _childProcs.clear();
     _initialTargets.clear();
@@ -571,6 +610,7 @@ class HostRpcDispatcher {
       _childProcs.remove(k);
       _initialTargets.remove(k);
       _webShell.invalidatePid(k);
+      _httpStreams.abortAllForPid(k);
       if (_activeWindowPid == k) {
         _activeWindowPid = null;
       }
@@ -587,19 +627,49 @@ class HostRpcDispatcher {
     }
   }
 
-  WebShellVfsBridge _webShellVfsBridge(BigInt pid) => WebShellVfsBridge(
-    stat: (path) => controller.vfsStat(pid, path, nodeId: nodeId),
-    readdir: (path) => controller.vfsReaddir(pid, path, nodeId: nodeId),
-    read: (path) => controller.vfsRead(pid, path, nodeId: nodeId),
-    write: (path, data) => controller.vfsWrite(pid, path, data, nodeId: nodeId),
-    mkdir: (path) => controller.vfsMkdir(pid, path, nodeId: nodeId),
-    mkdirWithPolicy: (path, policy) =>
-        controller.vfsMkdir(pid, path, writePolicy: policy, nodeId: nodeId),
-    writeWithPolicy: (path, data, policy) =>
-        controller.vfsWriteWithPolicy(pid, path, data, policy, nodeId: nodeId),
-    remove: (path) => controller.vfsRemove(pid, path, nodeId: nodeId),
-    rename: (from, to) => controller.vfsRename(pid, from, to, nodeId: nodeId),
-  );
+  WebShellVfsBridge _webShellVfsBridge(BigInt pid) {
+    return WebShellVfsBridge(
+      stat: (path) =>
+          controller.vfsStat(pid, path, nodeId: nodeId, shellScoped: true),
+      readdir: (path) =>
+          controller.vfsReaddir(pid, path, nodeId: nodeId, shellScoped: true),
+      read: (path) =>
+          controller.vfsRead(pid, path, nodeId: nodeId, shellScoped: true),
+      write: (path, data) => controller.vfsWrite(
+        pid,
+        path,
+        data,
+        nodeId: nodeId,
+        shellScoped: true,
+      ),
+      mkdir: (path) =>
+          controller.vfsMkdir(pid, path, nodeId: nodeId, shellScoped: true),
+      mkdirWithPolicy: (path, policy) => controller.vfsMkdir(
+        pid,
+        path,
+        writePolicy: policy,
+        nodeId: nodeId,
+        shellScoped: true,
+      ),
+      writeWithPolicy: (path, data, policy) => controller.vfsWriteWithPolicy(
+        pid,
+        path,
+        data,
+        policy,
+        nodeId: nodeId,
+        shellScoped: true,
+      ),
+      remove: (path) =>
+          controller.vfsRemove(pid, path, nodeId: nodeId, shellScoped: true),
+      rename: (from, to) => controller.vfsRename(
+        pid,
+        from,
+        to,
+        nodeId: nodeId,
+        shellScoped: true,
+      ),
+    );
+  }
 
   /// Dispatch an authenticated RPC directly on behalf of [callerPid].
   /// Caller identity is bound to the per-process transport (never proxied).
@@ -1000,8 +1070,10 @@ class HostRpcDispatcher {
           writable: spec.writable,
           nodeId: nodeId,
         );
+        _webShell.invalidatePid(pid);
         if (pid == desk.pid) {
           _desktopProc = _withUpdatedMounts(desk, updated);
+          onRootMountsChanged?.call(updated);
         } else {
           final existing = _childProcs[pid];
           if (existing != null) {
@@ -1022,6 +1094,78 @@ class HostRpcDispatcher {
           });
         }
         return mountsWire;
+
+      case 'sys.requestSpaceMount':
+        final requester = onRequestSpaceMount;
+        if (requester == null) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.unsupported,
+            'cross-space mount prompt is unavailable in this host surface',
+          );
+        }
+        final reqSpaceHex = params['spaceHex']?.toString().trim() ?? '';
+        final reqMp = params['mountPoint']?.toString().trim() ?? '/ctx/space';
+        final reqSub = params['spaceSubpath']?.toString().trim() ?? '/';
+        final reqWritable = params['writable'] == true;
+        final approved = await requester(
+          appName: targetApp.name,
+          spaceHex: reqSpaceHex,
+          mountPoint: reqMp,
+          spaceSubpath: reqSub.isEmpty ? '/' : reqSub,
+          writable: reqWritable,
+        );
+        if (approved == null) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.cancelled,
+            'cancelled',
+          );
+        }
+        final updatedSpaceMounts = await controller.procGrantSpaceMount(
+          pid: pid,
+          spaceHex: approved.spaceHex,
+          mountPoint: approved.mountPoint,
+          spaceSubpath: approved.spaceSubpath,
+          writable: approved.writable,
+          nodeId: nodeId,
+        );
+        _webShell.invalidatePid(pid);
+        if (pid == desk.pid) {
+          _desktopProc = _withUpdatedMounts(desk, updatedSpaceMounts);
+          onRootMountsChanged?.call(updatedSpaceMounts);
+        } else {
+          final existing = _childProcs[pid];
+          if (existing != null) {
+            _childProcs[pid] = _withUpdatedMounts(existing, updatedSpaceMounts);
+          }
+        }
+        final spaceMountsWire = mountsToList(updatedSpaceMounts);
+        transportDelegate.pushEvent(pid, 'host-update', <String, Object?>{
+          'meta': <String, Object?>{'mounts': spaceMountsWire},
+        });
+        return spaceMountsWire;
+
+      case 'sys.revokeMount':
+        final revokeMp = _requirePathParam(params, 'mountPoint');
+        final remainingMounts = await controller.procRevokeMount(
+          pid: pid,
+          mountPoint: revokeMp,
+          nodeId: nodeId,
+        );
+        _webShell.invalidatePid(pid);
+        if (pid == desk.pid) {
+          _desktopProc = _withUpdatedMounts(desk, remainingMounts);
+          onRootMountsChanged?.call(remainingMounts);
+        } else {
+          final existing = _childProcs[pid];
+          if (existing != null) {
+            _childProcs[pid] = _withUpdatedMounts(existing, remainingMounts);
+          }
+        }
+        final remainingWire = mountsToList(remainingMounts);
+        transportDelegate.pushEvent(pid, 'host-update', <String, Object?>{
+          'meta': <String, Object?>{'mounts': remainingWire},
+        });
+        return remainingWire;
 
       case 'sys.pickFiles':
         _requireCapability(targetApp, capIntentPickFiles);
@@ -1168,6 +1312,24 @@ class HostRpcDispatcher {
             )
             .toList();
 
+      case 'vfs.readVersion':
+        final versionBytes = await controller.vfsReadVersion(
+          pid,
+          _requirePathParam(params),
+          _requirePathParam(params, 'versionHex'),
+          nodeId: nodeId,
+        );
+        final verEncoding = params['encoding']?.toString();
+        if (verEncoding == 'bytes') {
+          return <String, Object?>{'bytes': versionBytes};
+        }
+        if (verEncoding == 'base64') {
+          return <String, Object?>{'base64': base64Encode(versionBytes)};
+        }
+        return <String, Object?>{
+          'text': utf8.decode(versionBytes, allowMalformed: true),
+        };
+
       case 'vfs.mergeWrite':
         final path = _requirePathParam(params);
         final rawParents = params['parentVersionHexes'];
@@ -1289,12 +1451,14 @@ class HostRpcDispatcher {
 
       case 'shell.exec':
         _requireCapability(targetApp, capShellExec);
+        final readOnly = params['readOnly'] == true;
         if (useWebShell) {
           final res = await _webShell.exec(
             pid,
             _webShellVfsBridge(pid),
             cwd: params['cwd']?.toString(),
             command: params['command']?.toString() ?? '',
+            readOnly: readOnly,
           );
           return <String, Object?>{
             'stdout': res.stdout,
@@ -1307,6 +1471,7 @@ class HostRpcDispatcher {
           pid,
           params['command']?.toString() ?? '',
           cwd: params['cwd']?.toString(),
+          readOnly: readOnly,
           nodeId: nodeId,
         );
         return <String, Object?>{
@@ -1444,6 +1609,86 @@ class HostRpcDispatcher {
         await controller.shellPtyClose(pid, ptyId, nodeId: nodeId);
         return null;
 
+      case 'shell.reset':
+        _requireCapability(targetApp, capShellExec);
+        _webShell.invalidatePid(pid);
+        if (!useWebShell) {
+          await controller.shellReset(pid, nodeId: nodeId);
+        }
+        return null;
+
+      case 'http.streamStart':
+        _requireCapability(targetApp, capNetHttp);
+        final streamId = _requirePathParam(params, 'streamId');
+        final rawUrl = _requirePathParam(params, 'url');
+        final reqMethod = params['method']?.toString() ?? 'GET';
+        final rawHeaders = params['headers'];
+        final extraHeaders = <String, String>{};
+        if (rawHeaders is Map) {
+          for (final e in rawHeaders.entries) {
+            if (e.key != null && e.value != null) {
+              extraHeaders[e.key.toString()] = e.value.toString();
+            }
+          }
+        }
+        final HostHttpRequest prepared;
+        try {
+          prepared = parseSafeHttpRequest(
+            url: rawUrl,
+            method: reqMethod,
+            headers: extraHeaders,
+          );
+        } catch (err) {
+          throw HostRpcException(
+            ClientErrorCodeDto.invalidInput,
+            err.toString(),
+          );
+        }
+        await _httpStreams.startStream(
+          pid: pid,
+          streamId: streamId,
+          request: prepared,
+          body: params['body'],
+          onMeta: (status, contentType) {
+            transportDelegate.pushEvent(pid, 'http-stream', <String, Object?>{
+              'streamId': streamId,
+              'kind': 'meta',
+              'status': status,
+              'contentType': contentType,
+            });
+          },
+          onChunk: (chunk) {
+            transportDelegate.pushEvent(pid, 'http-stream', <String, Object?>{
+              'streamId': streamId,
+              'kind': 'chunk',
+              'bytes': chunk,
+            });
+          },
+          onDone: () {
+            transportDelegate.pushEvent(pid, 'http-stream', <String, Object?>{
+              'streamId': streamId,
+              'kind': 'done',
+            });
+          },
+          onError: (code, msg) {
+            transportDelegate.pushEvent(pid, 'http-stream', <String, Object?>{
+              'streamId': streamId,
+              'kind': 'error',
+              'errorCode': code,
+              'errorMessage': msg,
+            });
+          },
+        );
+        return <String, Object?>{'started': true};
+
+      case 'http.streamAbort':
+        _requireCapability(targetApp, capNetHttp);
+        final abortStreamId = params['streamId']?.toString() ?? '';
+        if (abortStreamId.isNotEmpty) {
+          _httpStreams.abortStream(pid, abortStreamId);
+        }
+        return null;
+
       case 'members.list':
         if (!(targetApp.capabilities.contains(capMembersRead) ||
             targetApp.capabilities.contains(capMembersManage))) {
@@ -1465,16 +1710,17 @@ class HostRpcDispatcher {
 
       case 'members.createInvite':
         _requireCapability(targetApp, capMembersManage);
-        if (_space.isPersonal) {
+        final space = _space;
+        if (space == null || space.isPersonal) {
           throw const HostRpcException(
             ClientErrorCodeDto.permissionDenied,
-            'personal space cannot invite external members',
+            'personal or standalone process cannot invite external members',
           );
         }
         final requestedRole = _parseInviteRole(
           params['role']?.toString() ?? 'Editor',
         );
-        final allowed = invitableRolesForRole(_space.role);
+        final allowed = invitableRolesForRole(space.role);
         if (!allowed.contains(requestedRole)) {
           throw HostRpcException(
             ClientErrorCodeDto.permissionDenied,
@@ -1500,7 +1746,7 @@ class HostRpcDispatcher {
                     ? BigInt.tryParse(rawExpiry.toString())
                     : null));
         final res = await uiDelegate.showTrustedInvite(
-          spaceName: _space.name,
+          spaceName: space.name,
           requestedRole: requestedRole,
           expectedUserHex: expectedUserHex,
           maxUses: maxUses,

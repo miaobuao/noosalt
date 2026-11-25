@@ -47,7 +47,7 @@ class AppWebSurfaceTransport implements HostProcessTransportDelegate {
     final dispatcher = _dispatcher!;
     final server = await LocalOriginServer.start(
       process: desktopProc,
-      isDesktop: true,
+      isDesktop: desktopProc.capabilities.contains(capWm),
       sdkJsBytes: sdkJsBytes,
       uiKitCssBytes: uiKitCssBytes,
       tokens: dispatcher.tokens,

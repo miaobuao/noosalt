@@ -483,5 +483,57 @@
       }
     }
   },
-  "openWithCrossSpaceWarning": "此应用来自其他空间，仅可访问当前打开的这一个文件。"
+  "openWithCrossSpaceWarning": "此应用来自其他空间，仅可访问当前打开的这一个文件。",
+  "appNameAgent": "智能体",
+  "toggleAgentDrawer": "展开/收起智能体 (Ctrl+J)",
+  "standaloneExpandDrawer": "全屏展开{app}",
+  "@standaloneExpandDrawer": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      }
+    }
+  },
+  "standaloneCollapseDrawer": "恢复侧栏",
+  "standaloneCloseDrawer": "收起{app}",
+  "@standaloneCloseDrawer": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      }
+    }
+  },
+  "standaloneDetachMountTooltip": "卸载 {mount}",
+  "@standaloneDetachMountTooltip": {
+    "placeholders": {
+      "mount": {
+        "type": "String"
+      }
+    }
+  },
+  "standaloneMountDialogTitle": "挂载空间到{app}",
+  "@standaloneMountDialogTitle": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      }
+    }
+  },
+  "standaloneMountDialogSubtitle": "选择需要授权的协作空间与读写权限。个人空间数据始终保持隔离。",
+  "standaloneSelectSpaceLabel": "目标空间",
+  "standaloneNoMountableSpaces": "请先创建或加入一个协作空间。",
+  "capNetHttp": "通过宿主代理发起外部 HTTP 请求",
+  "capHomeAgent": "在个人空间中端到端加密同步智能体数据",
+  "standaloneContextCount": "{count, plural, =0{上下文} other{{count} 个空间}}",
+  "@standaloneContextCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "standaloneContextPopoverTitle": "工作区上下文",
+  "standaloneContextPopoverSubtitle": "挂载至 /ctx/* · 个人空间始终隔离",
+  "standaloneMountCustomFolder": "挂载自定义子目录…",
+  "standaloneSpaceCurrentBadge": "当前"
 }

@@ -304,7 +304,7 @@ String assembleWebSandboxedHtml({
       ? '(function(__NOOSALT_WEB_ATTACH_NONCE__){\n$sdkJs\n})(${jsonEncode(webAttachNonce)});'
       : sdkJs;
   final sdkScript = '<script>\n${_escapeInlineScript(wrappedSdkJs)}\n</script>';
-  final injected = '$_webSandboxCspMeta$tokensStyle$kitStyle$sdkScript';
+  final injected = '$_webSandboxCspMeta$kitStyle$tokensStyle$sdkScript';
   final headInsertOffset = _findSafeHeadInsertionOffset(html);
   if (headInsertOffset != null) {
     html = html.replaceRange(headInsertOffset, headInsertOffset, injected);
@@ -795,11 +795,19 @@ class _AppWebSurfaceWebState extends State<AppWebSurface> {
         'sandbox'.toJS,
         'allow-scripts'.toJS,
       );
-      iframe.callMethod<JSAny?>(
-        'setAttribute'.toJS,
-        'data-space-hex'.toJS,
-        widget.spaceHex.toJS,
-      );
+      if (widget.spaceHex.isNotEmpty) {
+        iframe.callMethod<JSAny?>(
+          'setAttribute'.toJS,
+          'data-space-hex'.toJS,
+          widget.spaceHex.toJS,
+        );
+      } else {
+        iframe.callMethod<JSAny?>(
+          'setAttribute'.toJS,
+          'data-standalone'.toJS,
+          'true'.toJS,
+        );
+      }
       iframe.callMethod<JSAny?>(
         'setAttribute'.toJS,
         'data-app-id'.toJS,

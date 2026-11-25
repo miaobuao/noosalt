@@ -216,6 +216,7 @@ class _BrowserWebShellService implements WebShellService {
     WebShellVfsBridge bridge, {
     String? cwd,
     required String command,
+    bool readOnly = false,
   }) async {
     final mod = await _loadModule();
     var session = _shellSessions[pid];
@@ -229,6 +230,7 @@ class _BrowserWebShellService implements WebShellService {
           'exec'.toJS,
           cwd?.toJS,
           command.toJS,
+          readOnly.toJS,
         )
         .toDart;
     return WebShellExecResult(

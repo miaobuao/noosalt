@@ -483,5 +483,57 @@
       }
     }
   },
-  "openWithCrossSpaceWarning": "This app belongs to another Space and can only access this single file."
+  "openWithCrossSpaceWarning": "This app belongs to another Space and can only access this single file.",
+  "appNameAgent": "Agent",
+  "toggleAgentDrawer": "Toggle Agent (Ctrl+J)",
+  "standaloneExpandDrawer": "Expand {app}",
+  "@standaloneExpandDrawer": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      }
+    }
+  },
+  "standaloneCollapseDrawer": "Restore side panel",
+  "standaloneCloseDrawer": "Hide {app}",
+  "@standaloneCloseDrawer": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      }
+    }
+  },
+  "standaloneDetachMountTooltip": "Detach {mount}",
+  "@standaloneDetachMountTooltip": {
+    "placeholders": {
+      "mount": {
+        "type": "String"
+      }
+    }
+  },
+  "standaloneMountDialogTitle": "Mount Space into {app}",
+  "@standaloneMountDialogTitle": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      }
+    }
+  },
+  "standaloneMountDialogSubtitle": "Choose a collaborative Space and access mode. Personal Space data always remains isolated.",
+  "standaloneSelectSpaceLabel": "Space",
+  "standaloneNoMountableSpaces": "Create or join a collaborative Space first.",
+  "capNetHttp": "Send outbound HTTP requests via Host proxy",
+  "capHomeAgent": "Sync encrypted Agent data in Personal Space",
+  "standaloneContextCount": "{count, plural, =0{Context} =1{1 Space} other{{count} Spaces}}",
+  "@standaloneContextCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "standaloneContextPopoverTitle": "Workspace Context",
+  "standaloneContextPopoverSubtitle": "Mounted under /ctx/* · Personal Space stays isolated",
+  "standaloneMountCustomFolder": "Custom folder subpath…",
+  "standaloneSpaceCurrentBadge": "Current"
 }

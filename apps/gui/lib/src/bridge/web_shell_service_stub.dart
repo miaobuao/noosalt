@@ -12,6 +12,7 @@ class _StubWebShellService implements WebShellService {
     WebShellVfsBridge bridge, {
     String? cwd,
     required String command,
+    bool readOnly = false,
   }) => Future.error(
     const WebShellRpcException(
       ClientErrorCodeDto.unsupported,

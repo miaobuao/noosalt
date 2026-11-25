@@ -5,47 +5,51 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
     BigInt pid,
     String path, {
     BigInt? nodeId,
-  }) =>
-      gateway.vfsStat(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        path: path,
-      );
+    bool shellScoped = false,
+  }) => gateway.vfsStat(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    path: path,
+    shellScoped: shellScoped,
+  );
 
   Future<List<VfsDirEntryDto>> vfsReaddir(
     BigInt pid,
     String path, {
     BigInt? nodeId,
-  }) =>
-      gateway.vfsReaddir(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        path: path,
-      );
+    bool shellScoped = false,
+  }) => gateway.vfsReaddir(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    path: path,
+    shellScoped: shellScoped,
+  );
 
   Future<Uint8List> vfsRead(
     BigInt pid,
     String path, {
     BigInt? nodeId,
-  }) =>
-      gateway.vfsRead(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        path: path,
-      );
+    bool shellScoped = false,
+  }) => gateway.vfsRead(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    path: path,
+    shellScoped: shellScoped,
+  );
 
   Future<void> vfsWrite(
     BigInt pid,
     String path,
     List<int> data, {
     BigInt? nodeId,
-  }) =>
-      gateway.vfsWrite(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        path: path,
-        data: data,
-      );
+    bool shellScoped = false,
+  }) => gateway.vfsWrite(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    path: path,
+    data: data,
+    shellScoped: shellScoped,
+  );
 
   Future<void> vfsWriteWithPolicy(
     BigInt pid,
@@ -53,51 +57,55 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
     List<int> data,
     VfsWritePolicyDto writePolicy, {
     BigInt? nodeId,
-  }) =>
-      gateway.vfsWriteWithPolicy(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        path: path,
-        data: data,
-        writePolicy: writePolicy,
-      );
+    bool shellScoped = false,
+  }) => gateway.vfsWriteWithPolicy(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    path: path,
+    data: data,
+    writePolicy: writePolicy,
+    shellScoped: shellScoped,
+  );
 
   Future<void> vfsMkdir(
     BigInt pid,
     String path, {
     VfsWritePolicyDto? writePolicy,
     BigInt? nodeId,
-  }) =>
-      gateway.vfsMkdir(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        path: path,
-        writePolicy: writePolicy,
-      );
+    bool shellScoped = false,
+  }) => gateway.vfsMkdir(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    path: path,
+    writePolicy: writePolicy,
+    shellScoped: shellScoped,
+  );
 
   Future<void> vfsRemove(
     BigInt pid,
     String path, {
     BigInt? nodeId,
-  }) =>
-      gateway.vfsRemove(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        path: path,
-      );
+    bool shellScoped = false,
+  }) => gateway.vfsRemove(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    path: path,
+    shellScoped: shellScoped,
+  );
 
   Future<void> vfsRename(
     BigInt pid,
     String from,
     String to, {
     BigInt? nodeId,
-  }) =>
-      gateway.vfsRename(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        from: from,
-        to: to,
-      );
+    bool shellScoped = false,
+  }) => gateway.vfsRename(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    from: from,
+    to: to,
+    shellScoped: shellScoped,
+  );
 
   Future<BigInt> vfsOpen(
     BigInt pid,
@@ -162,6 +170,19 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         path: path,
+      );
+
+  Future<Uint8List> vfsReadVersion(
+    BigInt pid,
+    String path,
+    String versionHex, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsReadVersion(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        versionHex: versionHex,
       );
 
   Future<String?> vfsMergeWrite(
@@ -253,6 +274,7 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
     BigInt pid,
     String command, {
     String? cwd,
+    bool readOnly = false,
     BigInt? nodeId,
   }) =>
       gateway.shellExec(
@@ -260,6 +282,7 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         pid: pid,
         cwd: cwd,
         command: command,
+        readOnly: readOnly,
       );
 
   Future<ShellPtyOpenDto> shellPtyOpen(
@@ -325,5 +348,14 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         ptyId: ptyId,
+      );
+
+  Future<void> shellReset(
+    BigInt pid, {
+    BigInt? nodeId,
+  }) =>
+      gateway.shellReset(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
       );
 }

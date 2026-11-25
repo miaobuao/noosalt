@@ -239,6 +239,7 @@ class _RpcTestGateway implements ClientGateway {
     required BigInt pid,
     required String path,
     required List<int> data,
+    bool shellScoped = false,
   }) async {
     files[path] = Uint8List.fromList(data);
   }
@@ -248,6 +249,7 @@ class _RpcTestGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
     required String path,
+    bool shellScoped = false,
   }) async => files[path] ?? Uint8List(0);
 
   @override
@@ -298,6 +300,7 @@ class _RpcTestGateway implements ClientGateway {
     required BigInt pid,
     required String path,
     VfsWritePolicyDto? writePolicy,
+    bool shellScoped = false,
   }) async {
     mkdirCalls.add((path, writePolicy));
   }
@@ -307,6 +310,7 @@ class _RpcTestGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
     required String path,
+    bool shellScoped = false,
   }) async => VfsStatDto(
     path: path,
     kind: VfsNodeKindDto.directory,
@@ -330,6 +334,7 @@ class _RpcTestGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
     required String path,
+    bool shellScoped = false,
   }) async => [
     VfsDirEntryDto(
       name: 'apps',
@@ -600,21 +605,53 @@ void main() {
       final filesServer = transport.serverForPid(filesPid)!;
       expect(filesServer.port, isNot(desktopServer.port));
       expect(filesServer.bootSecret, isNot(desktopServer.bootSecret));
+      expect(filesServer.sdkBootSecret, isNot(desktopServer.sdkBootSecret));
       expect(filesServer.rpcToken, isNot(desktopServer.rpcToken));
       expect(
         filesServer.cspHeaderValue,
         contains('frame-ancestors http://localhost:${desktopServer.port};'),
       );
 
-      // /_noosalt/noosalt.js wraps rpcToken in private IIFE parameter (never window global).
-      final sdkReq = await client.getUrl(
+      // Stage-2 SDK bootstrap URL rejects pre-boot fetches, wrong secrets, legacy path, and replays.
+      final unbootedSdkReq = await client.getUrl(
+        Uri.parse('${filesServer.origin}/s/${filesServer.sdkBootSecret}/noosalt.js'),
+      );
+      final unbootedSdkResp = await unbootedSdkReq.close();
+      expect(unbootedSdkResp.statusCode, HttpStatus.forbidden);
+      await unbootedSdkResp.drain<void>();
+
+      final legacySdkReq = await client.getUrl(
         Uri.parse('${filesServer.origin}/_noosalt/noosalt.js'),
+      );
+      final legacySdkResp = await legacySdkReq.close();
+      expect(legacySdkResp.statusCode, HttpStatus.notFound);
+      await legacySdkResp.drain<void>();
+
+      final filesBootReq = await client.getUrl(Uri.parse(filesServer.launchUrl));
+      final filesBootResp = await filesBootReq.close();
+      final filesBootHtml = await utf8.decodeStream(filesBootResp);
+      expect(filesBootResp.statusCode, HttpStatus.ok);
+      expect(
+        filesBootHtml,
+        contains('/s/${filesServer.sdkBootSecret}/noosalt.js'),
+      );
+
+      // /s/<sdkBootSecret>/noosalt.js wraps rpcToken in private IIFE parameter (never window global).
+      final sdkReq = await client.getUrl(
+        Uri.parse('${filesServer.origin}/s/${filesServer.sdkBootSecret}/noosalt.js'),
       );
       final sdkResp = await sdkReq.close();
       final sdkBody = await utf8.decodeStream(sdkResp);
       expect(sdkResp.statusCode, HttpStatus.ok);
       expect(sdkBody, contains('(function(__NOOSALT_BOOT__){'));
       expect(sdkBody, contains(filesServer.rpcToken));
+
+      final sdkReplayReq = await client.getUrl(
+        Uri.parse('${filesServer.origin}/s/${filesServer.sdkBootSecret}/noosalt.js'),
+      );
+      final sdkReplayResp = await sdkReplayReq.close();
+      expect(sdkReplayResp.statusCode, HttpStatus.forbidden);
+      await sdkReplayResp.drain<void>();
 
       // 3. RPC auth rejections: missing token, wrong token, cross-origin, OPTIONS preflight.
       final noTok = await _postRpcRaw(

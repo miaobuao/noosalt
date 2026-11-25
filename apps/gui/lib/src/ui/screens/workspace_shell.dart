@@ -1,8 +1,8 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../../l10n/app_localizations.dart';
 import '../../rust/api/dto.dart';
@@ -13,8 +13,11 @@ import 'desktop_surface.dart';
 import 'file_import.dart';
 import 'modals.dart';
 import 'settings_screen.dart';
+import 'standalone_app_surface.dart';
 
 export 'file_import.dart';
+
+const String kPkgAgent = 'com.noosalt.agent';
 
 enum _SpaceMenuAction {
   setIcon,
@@ -42,6 +45,30 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   final Set<String> _safeModeSpaces = <String>{};
   bool _sidebarExpanded = false;
   bool _autoSelectScheduled = false;
+  bool _agentOpen = false;
+  bool _agentEverOpened = false;
+  bool _agentExpanded = false;
+  double _agentWidth = 420;
+
+  void _toggleAgentDrawer() {
+    if (widget.controller.nodeId == null) return;
+    setState(() {
+      _agentOpen = !_agentOpen;
+      if (_agentOpen) {
+        _agentEverOpened = true;
+      } else {
+        _agentExpanded = false;
+      }
+    });
+  }
+
+  void _closeAgentDrawer() {
+    if (!_agentOpen) return;
+    setState(() {
+      _agentOpen = false;
+      _agentExpanded = false;
+    });
+  }
 
   String _safeModeKey(String spaceHex) =>
       '${widget.controller.activeAccountId ?? ''}:$spaceHex';
@@ -320,6 +347,160 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
         final Widget body;
         if (!isCompact) {
+          final showAgentSplit = _agentOpen && ctrl.nodeId != null;
+          final showAgentFullscreen = showAgentSplit && _agentExpanded;
+          final isDarkShell = Theme.of(context).brightness == Brightness.dark;
+          final stageShadows = isDarkShell
+              ? [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.34),
+                    blurRadius: 12,
+                    offset: const Offset(0, 3),
+                  ),
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.22),
+                    blurRadius: 3,
+                    offset: const Offset(0, 1),
+                  ),
+                ]
+              : [
+                  BoxShadow(
+                    color: const Color(0xFF0F172A).withValues(alpha: 0.06),
+                    blurRadius: 12,
+                    offset: const Offset(0, 3),
+                  ),
+                  BoxShadow(
+                    color: const Color(0xFF0F172A).withValues(alpha: 0.035),
+                    blurRadius: 3,
+                    offset: const Offset(0, 1),
+                  ),
+                ];
+          final agentShadows = isDarkShell
+              ? [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.40),
+                    blurRadius: 14,
+                    offset: const Offset(0, 4),
+                  ),
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.24),
+                    blurRadius: 3,
+                    offset: const Offset(0, 1),
+                  ),
+                ]
+              : [
+                  BoxShadow(
+                    color: const Color(0xFF0F172A).withValues(alpha: 0.08),
+                    blurRadius: 14,
+                    offset: const Offset(0, 4),
+                  ),
+                  BoxShadow(
+                    color: const Color(0xFF0F172A).withValues(alpha: 0.04),
+                    blurRadius: 3,
+                    offset: const Offset(0, 1),
+                  ),
+                ];
+          final Widget spaceStage = Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (ctrl.selectedSpace == null)
+                Expanded(child: _buildEmptyWorkspaceStage(context))
+              else
+                Expanded(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(18),
+                      boxShadow: stageShadows,
+                    ),
+                    child: Material(
+                      key: ValueKey(
+                        'desktop_surface_stage_${ctrl.selectedSpace!.spaceHex}',
+                      ),
+                      color: cs.surface,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(18),
+                        side: BorderSide(
+                          color: isDarkShell
+                              ? Colors.white.withValues(alpha: 0.08)
+                              : cs.outlineVariant.withValues(alpha: 0.55),
+                          width: 1,
+                        ),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (_safeModeSpaces.contains(
+                            _safeModeKey(ctrl.selectedSpace!.spaceHex),
+                          ))
+                            _buildSafeModeBanner(
+                              context,
+                              ctrl.selectedSpace!.spaceHex,
+                            ),
+                          Expanded(
+                            child: DesktopSurface(
+                              key: ValueKey(
+                                'desktop_surface_${ctrl.activeAccountId}_${ctrl.selectedSpace!.spaceHex}',
+                              ),
+                              controller: ctrl,
+                              nodeId: ctrl.nodeId!,
+                              space: ctrl.selectedSpace!,
+                              forceBuiltin: _safeModeSpaces.contains(
+                                _safeModeKey(
+                                  ctrl.selectedSpace!.spaceHex,
+                                ),
+                              ),
+                              hidden: showAgentFullscreen,
+                              onImportFiles: widget.onImportFiles,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+
+          final Widget? agentCard = (_agentEverOpened && ctrl.nodeId != null)
+              ? DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(18),
+                    boxShadow: agentShadows,
+                  ),
+                  child: Material(
+                    key: const ValueKey('desktop_agent_drawer_card'),
+                    color: cs.surface,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(18),
+                      side: BorderSide(
+                        color: isDarkShell
+                            ? Colors.white.withValues(alpha: 0.10)
+                            : cs.outlineVariant.withValues(alpha: 0.60),
+                        width: 1,
+                      ),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: StandaloneAppSurface(
+                      key: ValueKey(
+                        'standalone_app_surface_${kPkgAgent}_${ctrl.activeAccountId}_${ctrl.nodeId}',
+                      ),
+                      controller: ctrl,
+                      nodeId: ctrl.nodeId!,
+                      appId: kPkgAgent,
+                      title: l10n.appNameAgent,
+                      icon: Icons.auto_awesome_rounded,
+                      hidden: !_agentOpen,
+                      expanded: _agentExpanded,
+                      onToggleExpand: () =>
+                          setState(() => _agentExpanded = !_agentExpanded),
+                      onClose: _closeAgentDrawer,
+                      onImportFiles: widget.onImportFiles,
+                    ),
+                  ),
+                )
+              : null;
+
           body = Row(
             children: [
               AnimatedContainer(
@@ -336,57 +517,136 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
               ),
               const SizedBox(width: 4),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (ctrl.selectedSpace == null)
-                      Expanded(child: _buildEmptyWorkspaceStage(context))
-                    else
-                      Expanded(
-                        child: Material(
-                          key: ValueKey(
-                            'desktop_surface_stage_${ctrl.selectedSpace!.spaceHex}',
-                          ),
-                          color: cs.surface,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(18),
-                            side: BorderSide(
-                              color: cs.outlineVariant.withValues(alpha: 0.45),
-                              width: 1,
+                child: LayoutBuilder(
+                  builder: (context, mainConstraints) {
+                    final mainWidth = mainConstraints.maxWidth;
+                    final mainHeight = mainConstraints.maxHeight;
+                    final handleWidth =
+                        (agentCard != null &&
+                            showAgentSplit &&
+                            !showAgentFullscreen)
+                        ? 8.0
+                        : 0.0;
+                    final maxDrawerWidth =
+                        (mainWidth - 340.0).clamp(300.0, 680.0);
+                    final effectiveAgentWidth =
+                        _agentWidth.clamp(300.0, maxDrawerWidth);
+                    final double spaceSlotWidth;
+                    final double agentSlotWidth;
+                    if (agentCard != null && showAgentFullscreen) {
+                      spaceSlotWidth = 0.0;
+                      agentSlotWidth = mainWidth;
+                    } else if (agentCard != null && showAgentSplit) {
+                      agentSlotWidth = effectiveAgentWidth.clamp(
+                        0.0,
+                        (mainWidth - handleWidth).clamp(0.0, mainWidth),
+                      );
+                      spaceSlotWidth =
+                          (mainWidth - handleWidth - agentSlotWidth).clamp(
+                            0.0,
+                            mainWidth,
+                          );
+                    } else {
+                      spaceSlotWidth = mainWidth;
+                      agentSlotWidth = 0.0;
+                    }
+
+                    // Keep identical widget ancestry across closed/split/fullscreen
+                    // transitions so neither DesktopSurface nor StandaloneAppSurface
+                    // (and their underlying iframes) ever unmounts or reloads.
+                    return Row(
+                      children: [
+                        SizedBox(
+                          key: const ValueKey('desktop_space_stage_slot'),
+                          width: spaceSlotWidth,
+                          height: mainHeight,
+                          child: ClipRect(
+                            clipBehavior: spaceSlotWidth > 0
+                                ? Clip.none
+                                : Clip.hardEdge,
+                            child: IgnorePointer(
+                              ignoring: showAgentFullscreen,
+                              child: OverflowBox(
+                                alignment: Alignment.topLeft,
+                                minWidth: spaceSlotWidth > 0
+                                    ? spaceSlotWidth
+                                    : 480.0,
+                                maxWidth: spaceSlotWidth > 0
+                                    ? spaceSlotWidth
+                                    : 480.0,
+                                minHeight: mainHeight,
+                                maxHeight: mainHeight,
+                                child: spaceStage,
+                              ),
                             ),
                           ),
-                          clipBehavior: Clip.antiAlias,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              if (_safeModeSpaces.contains(
-                                _safeModeKey(ctrl.selectedSpace!.spaceHex),
-                              ))
-                                _buildSafeModeBanner(
-                                  context,
-                                  ctrl.selectedSpace!.spaceHex,
-                                ),
-                              Expanded(
-                                child: DesktopSurface(
-                                  key: ValueKey(
-                                    'desktop_surface_${ctrl.activeAccountId}_${ctrl.selectedSpace!.spaceHex}',
-                                  ),
-                                  controller: ctrl,
-                                  nodeId: ctrl.nodeId!,
-                                  space: ctrl.selectedSpace!,
-                                  forceBuiltin: _safeModeSpaces.contains(
-                                    _safeModeKey(
-                                      ctrl.selectedSpace!.spaceHex,
+                        ),
+                        SizedBox(
+                          key: const ValueKey('desktop_agent_resize_slot'),
+                          width: handleWidth,
+                          height: mainHeight,
+                          child: handleWidth > 0
+                              ? MouseRegion(
+                                  cursor: SystemMouseCursors.resizeColumn,
+                                  child: GestureDetector(
+                                    key: const ValueKey(
+                                      'desktop_agent_resize_handle',
+                                    ),
+                                    behavior: HitTestBehavior.translucent,
+                                    onHorizontalDragUpdate: (details) {
+                                      setState(() {
+                                        _agentWidth =
+                                            (_agentWidth - details.delta.dx)
+                                                .clamp(300.0, maxDrawerWidth);
+                                      });
+                                    },
+                                    child: Center(
+                                      child: Container(
+                                        width: 3,
+                                        height: 36,
+                                        decoration: BoxDecoration(
+                                          color: cs.outlineVariant.withValues(
+                                            alpha: 0.55,
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            999,
+                                          ),
+                                        ),
+                                      ),
                                     ),
                                   ),
-                                  onImportFiles: widget.onImportFiles,
+                                )
+                              : const SizedBox.shrink(),
+                        ),
+                        if (agentCard != null)
+                          SizedBox(
+                            key: const ValueKey('desktop_agent_stage_slot'),
+                            width: agentSlotWidth,
+                            height: mainHeight,
+                            child: ClipRect(
+                              clipBehavior: agentSlotWidth > 0
+                                  ? Clip.none
+                                  : Clip.hardEdge,
+                              child: IgnorePointer(
+                                ignoring: !showAgentSplit,
+                                child: OverflowBox(
+                                  alignment: Alignment.topLeft,
+                                  minWidth: agentSlotWidth > 0
+                                      ? agentSlotWidth
+                                      : effectiveAgentWidth,
+                                  maxWidth: agentSlotWidth > 0
+                                      ? agentSlotWidth
+                                      : effectiveAgentWidth,
+                                  minHeight: mainHeight,
+                                  maxHeight: mainHeight,
+                                  child: agentCard,
                                 ),
                               ),
-                            ],
+                            ),
                           ),
-                        ),
-                      ),
-                  ],
+                      ],
+                    );
+                  },
                 ),
               ),
             ],
@@ -399,6 +659,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
               onDidRemovePage: (page) {
                 final key = page.key;
                 if (key is ValueKey<String> &&
+                    key.value == 'compact_agent_page' &&
+                    _agentOpen) {
+                  setState(() {
+                    _agentOpen = false;
+                    _agentExpanded = false;
+                  });
+                } else if (key is ValueKey<String> &&
                     key.value.startsWith('compact_space_') &&
                     ctrl.selectedSpace != null) {
                   ctrl.clearSelectedSpace();
@@ -461,6 +728,23 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                                   ),
                                 ),
                                 IconButton(
+                                  key: const ValueKey(
+                                    'mobile_space_agent_toggle_button',
+                                  ),
+                                  onPressed: ctrl.nodeId == null
+                                      ? null
+                                      : _toggleAgentDrawer,
+                                  tooltip: l10n.toggleAgentDrawer,
+                                  icon: Icon(
+                                    _agentOpen
+                                        ? Icons.auto_awesome_rounded
+                                        : Icons.auto_awesome_outlined,
+                                    color: _agentOpen
+                                        ? cs.primary
+                                        : cs.onSurfaceVariant,
+                                  ),
+                                ),
+                                IconButton(
                                   onPressed:
                                       ctrl.busy ? null : ctrl.triggerSync,
                                   tooltip: l10n.syncNow,
@@ -487,10 +771,32 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                               forceBuiltin: _safeModeSpaces.contains(
                                 _safeModeKey(ctrl.selectedSpace!.spaceHex),
                               ),
+                              hidden: _agentOpen,
                               onImportFiles: widget.onImportFiles,
                             ),
                           ),
                         ],
+                      ),
+                    ),
+                  ),
+                if (_agentOpen && ctrl.nodeId != null)
+                  MaterialPage<void>(
+                    key: const ValueKey('compact_agent_page'),
+                    child: Material(
+                      color: cs.surface,
+                      child: StandaloneAppSurface(
+                        key: ValueKey(
+                          'standalone_app_surface_mobile_${kPkgAgent}_${ctrl.activeAccountId}_${ctrl.nodeId}',
+                        ),
+                        controller: ctrl,
+                        nodeId: ctrl.nodeId!,
+                        appId: kPkgAgent,
+                        title: l10n.appNameAgent,
+                        icon: Icons.auto_awesome_rounded,
+                        hidden: false,
+                        expanded: true,
+                        onClose: _closeAgentDrawer,
+                        onImportFiles: widget.onImportFiles,
                       ),
                     ),
                   ),
@@ -499,7 +805,14 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
           );
         }
 
-        return Scaffold(
+        return CallbackShortcuts(
+          bindings: <ShortcutActivator, VoidCallback>{
+            const SingleActivator(LogicalKeyboardKey.keyJ, control: true):
+                _toggleAgentDrawer,
+            const SingleActivator(LogicalKeyboardKey.keyJ, meta: true):
+                _toggleAgentDrawer,
+          },
+          child: Scaffold(
           backgroundColor: isCompact ? cs.surface : cs.surfaceContainer,
           body: SafeArea(
             child: Padding(
@@ -557,6 +870,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
               ),
             ),
           ),
+        ),
         );
       },
     );
@@ -889,6 +1203,29 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                     ),
                     const SizedBox(width: 6),
                     IconButton(
+                      key: const ValueKey('desktop_agent_toggle_button'),
+                      style: _agentOpen
+                          ? footerIconStyle.copyWith(
+                              backgroundColor: WidgetStatePropertyAll(
+                                cs.primaryContainer,
+                              ),
+                              foregroundColor: WidgetStatePropertyAll(
+                                cs.onPrimaryContainer,
+                              ),
+                            )
+                          : footerIconStyle,
+                      onPressed:
+                          ctrl.nodeId == null ? null : _toggleAgentDrawer,
+                      tooltip: l10n.toggleAgentDrawer,
+                      iconSize: 18,
+                      icon: Icon(
+                        _agentOpen
+                            ? Icons.auto_awesome_rounded
+                            : Icons.auto_awesome_outlined,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    IconButton(
                       key: const ValueKey('desktop_sync_button'),
                       style: footerIconStyle,
                       onPressed: ctrl.busy ? null : ctrl.triggerSync,
@@ -1051,6 +1388,23 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                IconButton(
+                  key: const ValueKey('desktop_agent_toggle_button'),
+                  style: _agentOpen
+                      ? IconButton.styleFrom(
+                          backgroundColor: cs.primaryContainer,
+                          foregroundColor: cs.onPrimaryContainer,
+                        )
+                      : null,
+                  onPressed: ctrl.nodeId == null ? null : _toggleAgentDrawer,
+                  tooltip: l10n.toggleAgentDrawer,
+                  icon: Icon(
+                    _agentOpen
+                        ? Icons.auto_awesome_rounded
+                        : Icons.auto_awesome_outlined,
+                    size: 20,
+                  ),
+                ),
                 Badge.count(
                   isLabelVisible: ctrl.pendingPairingsCount > 0,
                   count: ctrl.pendingPairingsCount,
@@ -1113,6 +1467,30 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                   ),
                 ),
                 const SizedBox(width: 4),
+                IconButton(
+                  key: const ValueKey('mobile_agent_toggle_button'),
+                  style: IconButton.styleFrom(
+                    fixedSize: const Size(38, 38),
+                    minimumSize: const Size(38, 38),
+                    maximumSize: const Size(38, 38),
+                    padding: EdgeInsets.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    backgroundColor:
+                        _agentOpen ? cs.primaryContainer : Colors.transparent,
+                    foregroundColor: _agentOpen
+                        ? cs.onPrimaryContainer
+                        : cs.onSurfaceVariant,
+                  ),
+                  iconSize: 21,
+                  onPressed: ctrl.nodeId == null ? null : _toggleAgentDrawer,
+                  tooltip: l10n.toggleAgentDrawer,
+                  icon: Icon(
+                    _agentOpen
+                        ? Icons.auto_awesome_rounded
+                        : Icons.auto_awesome_outlined,
+                  ),
+                ),
+                const SizedBox(width: 2),
                 Badge.count(
                   isLabelVisible: ctrl.pendingPairingsCount > 0,
                   count: ctrl.pendingPairingsCount,

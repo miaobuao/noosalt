@@ -184,6 +184,7 @@ abstract interface class WebShellService {
     WebShellVfsBridge bridge, {
     String? cwd,
     required String command,
+    bool readOnly = false,
   });
 
   Future<WebShellPtyOpenResult> ptyOpen(

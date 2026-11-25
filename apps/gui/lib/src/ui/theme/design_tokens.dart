@@ -42,6 +42,27 @@ Map<String, String> buildDesignTokens(BuildContext context) {
     '--ns-surface-container': _colorToCss(cs.surfaceContainer),
     '--ns-surface-high': _colorToCss(cs.surfaceContainerHigh),
     '--ns-surface-highest': _colorToCss(cs.surfaceContainerHighest),
+    '--ns-surface-recessed': isDark ? '#0f1016' : '#f1f2f7',
+    '--ns-surface-elevated': isDark ? '#1e202b' : '#ffffff',
+    '--ns-surface-floating': isDark ? '#242736' : '#ffffff',
+    '--ns-highlight-top': isDark
+        ? 'inset 0 1px 0 rgba(255, 255, 255, 0.08)'
+        : 'inset 0 1px 0 rgba(255, 255, 255, 0.92)',
+    '--ns-shadow-inset': isDark
+        ? 'inset 0 1px 2px rgba(0, 0, 0, 0.45)'
+        : 'inset 0 1px 2px rgba(15, 23, 42, 0.07)',
+    '--ns-shadow-xs': isDark
+        ? '0 1px 2px rgba(0, 0, 0, 0.38)'
+        : '0 1px 2px rgba(15, 23, 42, 0.06)',
+    '--ns-shadow-sm': isDark
+        ? '0 1px 2px rgba(0, 0, 0, 0.45), 0 4px 12px -2px rgba(0, 0, 0, 0.42)'
+        : '0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 12px -2px rgba(15, 23, 42, 0.07)',
+    '--ns-shadow-md': isDark
+        ? '0 2px 6px rgba(0, 0, 0, 0.50), 0 10px 28px -6px rgba(0, 0, 0, 0.62)'
+        : '0 2px 6px -1px rgba(15, 23, 42, 0.06), 0 10px 28px -6px rgba(15, 23, 42, 0.12)',
+    '--ns-shadow-lg': isDark
+        ? '0 8px 22px -6px rgba(0, 0, 0, 0.65), 0 24px 60px -12px rgba(0, 0, 0, 0.78)'
+        : '0 8px 20px -6px rgba(15, 23, 42, 0.10), 0 24px 60px -12px rgba(15, 23, 42, 0.22)',
     '--ns-ink': _colorToCss(cs.onSurface),
     '--ns-muted': _colorToCss(cs.onSurfaceVariant),
     '--ns-primary': _colorToCss(cs.primary),
@@ -112,6 +133,44 @@ Map<String, Object?> buildAppEnv(
     'isPersonalSpace': space.isPersonal,
     'memberCount': space.memberCount.toInt(),
     'userHex': userHex,
+  };
+}
+
+Map<String, Object?> buildStandaloneAppEnv(
+  BuildContext context, {
+  SpaceSummaryDto? activeSpace,
+  List<SpaceSummaryDto> availableSpaces = const [],
+  String? userHex,
+}) {
+  final theme = Theme.of(context);
+  final locale = Localizations.localeOf(context).languageCode;
+  final isDark = theme.brightness == Brightness.dark;
+  final coarse = _isCoarsePointer(defaultTargetPlatform);
+
+  Map<String, Object?> encodeSpace(SpaceSummaryDto s) => <String, Object?>{
+    'spaceHex': s.spaceHex,
+    'name': s.name,
+    'role': _roleWire(s.role),
+    'canWrite': s.role != MemberRoleDto.viewer,
+    'isPersonal': s.isPersonal,
+  };
+
+  return <String, Object?>{
+    'locale': locale,
+    'isDark': isDark,
+    'pointer': coarse ? 'coarse' : 'fine',
+    'spaceHex': activeSpace?.spaceHex ?? '',
+    'spaceName': activeSpace?.name ?? '',
+    'spaceRole': activeSpace != null ? _roleWire(activeSpace.role) : 'Viewer',
+    'canWriteSpace':
+        activeSpace != null && activeSpace.role != MemberRoleDto.viewer,
+    'isPersonalSpace': activeSpace?.isPersonal ?? false,
+    'userHex': userHex,
+    'activeSpace': activeSpace != null ? encodeSpace(activeSpace) : null,
+    'availableSpaces': [
+      for (final s in availableSpaces)
+        if (!s.isPersonal) encodeSpace(s),
+    ],
   };
 }
 

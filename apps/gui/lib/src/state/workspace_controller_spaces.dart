@@ -173,6 +173,15 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
         sourceSpaceHex: sourceSpaceHex,
       );
 
+  Future<LaunchedProcessDto> procSpawnStandaloneApp(
+    String appId, {
+    BigInt? nodeId,
+  }) =>
+      gateway.procSpawnStandaloneApp(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        appId: appId,
+      );
+
   Future<List<ProcessSummaryDto>> procList(
     BigInt pid, {
     BigInt? nodeId,
@@ -200,6 +209,34 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
         mountPoint: mountPoint,
         spaceSubpath: spaceSubpath,
         writable: writable,
+      );
+
+  Future<List<VfsMountDto>> procGrantSpaceMount({
+    required BigInt pid,
+    required String spaceHex,
+    required String mountPoint,
+    required String spaceSubpath,
+    required bool writable,
+    BigInt? nodeId,
+  }) =>
+      gateway.procGrantSpaceMount(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        spaceHex: spaceHex,
+        mountPoint: mountPoint,
+        spaceSubpath: spaceSubpath,
+        writable: writable,
+      );
+
+  Future<List<VfsMountDto>> procRevokeMount({
+    required BigInt pid,
+    required String mountPoint,
+    BigInt? nodeId,
+  }) =>
+      gateway.procRevokeMount(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        mountPoint: mountPoint,
       );
 
   Future<List<PackageSummaryDto>> pkgListInstalled(

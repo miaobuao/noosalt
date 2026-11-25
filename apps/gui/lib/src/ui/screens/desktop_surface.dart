@@ -20,6 +20,7 @@ class DesktopSurface extends StatefulWidget {
   final BigInt nodeId;
   final SpaceSummaryDto space;
   final bool forceBuiltin;
+  final bool hidden;
   final FileImportHandler? onImportFiles;
   final AppWebSurfaceDriver? driver;
 
@@ -29,6 +30,7 @@ class DesktopSurface extends StatefulWidget {
     required this.nodeId,
     required this.space,
     this.forceBuiltin = false,
+    this.hidden = false,
     this.onImportFiles,
     this.driver,
   });
@@ -59,6 +61,7 @@ class DesktopSurfaceState extends State<DesktopSurface>
   HostRpcDispatcher? get dispatcher => _dispatcher;
   AppWebSurfaceTransport? get transport => _transport;
   bool get isCovered =>
+      widget.hidden ||
       _modalDepth > 0 ||
       _routeCovered ||
       widget.controller.rootModalDepth.value > 0;

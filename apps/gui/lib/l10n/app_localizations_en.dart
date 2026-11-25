@@ -1130,4 +1130,75 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get openWithCrossSpaceWarning =>
       'This app belongs to another Space and can only access this single file.';
+
+  @override
+  String get appNameAgent => 'Agent';
+
+  @override
+  String get toggleAgentDrawer => 'Toggle Agent (Ctrl+J)';
+
+  @override
+  String standaloneExpandDrawer(String app) {
+    return 'Expand $app';
+  }
+
+  @override
+  String get standaloneCollapseDrawer => 'Restore side panel';
+
+  @override
+  String standaloneCloseDrawer(String app) {
+    return 'Hide $app';
+  }
+
+  @override
+  String standaloneDetachMountTooltip(String mount) {
+    return 'Detach $mount';
+  }
+
+  @override
+  String standaloneMountDialogTitle(String app) {
+    return 'Mount Space into $app';
+  }
+
+  @override
+  String get standaloneMountDialogSubtitle =>
+      'Choose a collaborative Space and access mode. Personal Space data always remains isolated.';
+
+  @override
+  String get standaloneSelectSpaceLabel => 'Space';
+
+  @override
+  String get standaloneNoMountableSpaces =>
+      'Create or join a collaborative Space first.';
+
+  @override
+  String get capNetHttp => 'Send outbound HTTP requests via Host proxy';
+
+  @override
+  String get capHomeAgent => 'Sync encrypted Agent data in Personal Space';
+
+  @override
+  String standaloneContextCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count Spaces',
+      one: '1 Space',
+      zero: 'Context',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get standaloneContextPopoverTitle => 'Workspace Context';
+
+  @override
+  String get standaloneContextPopoverSubtitle =>
+      'Mounted under /ctx/* · Personal Space stays isolated';
+
+  @override
+  String get standaloneMountCustomFolder => 'Custom folder subpath…';
+
+  @override
+  String get standaloneSpaceCurrentBadge => 'Current';
 }

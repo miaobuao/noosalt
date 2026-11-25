@@ -268,8 +268,8 @@ void main() {
         expect(resp.headers.value('x-content-type-options'), 'nosniff');
         expect(resp.headers[HttpHeaders.setCookieHeader], isNull);
 
-        // Minimal bootstrap tags precede malicious content.
-        final sdkIdx = body.indexOf('/_noosalt/noosalt.js');
+        // Minimal bootstrap tags precede malicious content via single-use stage-2 SDK secret.
+        final sdkIdx = body.indexOf('/s/${server.sdkBootSecret}/noosalt.js');
         final pwnIdx = body.indexOf('window.pwned');
         expect(sdkIdx, greaterThan(-1));
         expect(sdkIdx, lessThan(pwnIdx));

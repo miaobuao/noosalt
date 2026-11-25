@@ -1075,4 +1075,71 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get openWithCrossSpaceWarning => '此应用来自其他空间，仅可访问当前打开的这一个文件。';
+
+  @override
+  String get appNameAgent => '智能体';
+
+  @override
+  String get toggleAgentDrawer => '展开/收起智能体 (Ctrl+J)';
+
+  @override
+  String standaloneExpandDrawer(String app) {
+    return '全屏展开$app';
+  }
+
+  @override
+  String get standaloneCollapseDrawer => '恢复侧栏';
+
+  @override
+  String standaloneCloseDrawer(String app) {
+    return '收起$app';
+  }
+
+  @override
+  String standaloneDetachMountTooltip(String mount) {
+    return '卸载 $mount';
+  }
+
+  @override
+  String standaloneMountDialogTitle(String app) {
+    return '挂载空间到$app';
+  }
+
+  @override
+  String get standaloneMountDialogSubtitle => '选择需要授权的协作空间与读写权限。个人空间数据始终保持隔离。';
+
+  @override
+  String get standaloneSelectSpaceLabel => '目标空间';
+
+  @override
+  String get standaloneNoMountableSpaces => '请先创建或加入一个协作空间。';
+
+  @override
+  String get capNetHttp => '通过宿主代理发起外部 HTTP 请求';
+
+  @override
+  String get capHomeAgent => '在个人空间中端到端加密同步智能体数据';
+
+  @override
+  String standaloneContextCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count 个空间',
+      zero: '上下文',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get standaloneContextPopoverTitle => '工作区上下文';
+
+  @override
+  String get standaloneContextPopoverSubtitle => '挂载至 /ctx/* · 个人空间始终隔离';
+
+  @override
+  String get standaloneMountCustomFolder => '挂载自定义子目录…';
+
+  @override
+  String get standaloneSpaceCurrentBadge => '当前';
 }

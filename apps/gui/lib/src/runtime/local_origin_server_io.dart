@@ -6,8 +6,11 @@ import 'dart:typed_data';
 
 import '../rust/api/dto.dart';
 import '../ui/theme/design_tokens.dart';
+import 'host_http_proxy.dart';
+import 'host_http_proxy_stub.dart';
 
 const String noosaltFrameMime = 'application/x-noosalt-frame';
+const String _capNetHttp = 'com.noosalt.net@1:http';
 
 typedef LocalOriginRpcHandler = Future<Object?> Function(
   BigInt pid,
@@ -94,21 +97,22 @@ int? _findHeadCloseAfterOpen(String html, int openStart) {
 bool _isAsciiWs(int u) =>
     u == 0x20 || u == 0x09 || u == 0x0A || u == 0x0D || u == 0x0C;
 
-/// Inserts minimal `<head>` bootstrap tags (`/_noosalt/noosalt.js`,
+/// Inserts minimal `<head>` bootstrap tags (`/s/<sdkBootSecret>/noosalt.js`,
 /// `/_noosalt/tokens.css`, optional `/_noosalt/ui.css`) without rewriting
 /// application scripts/styles/images. CSP is enforced authoritatively via HTTP.
 String _injectMinimalOriginHead(
   String rawHtml, {
+  required String sdkBootSecret,
   required bool includeUiKit,
 }) {
   final bootstrap = StringBuffer()
-    ..write('<script src="/_noosalt/noosalt.js"></script>')
-    ..write(
-      '<link id="noosalt-tokens-link" rel="stylesheet" href="/_noosalt/tokens.css">',
-    );
+    ..write('<script src="/s/$sdkBootSecret/noosalt.js"></script>');
   if (includeUiKit) {
     bootstrap.write('<link rel="stylesheet" href="/_noosalt/ui.css">');
   }
+  bootstrap.write(
+    '<link id="noosalt-tokens-link" rel="stylesheet" href="/_noosalt/tokens.css">',
+  );
   final tags = bootstrap.toString();
 
   final len = rawHtml.length;
@@ -171,12 +175,17 @@ String _injectMinimalOriginHead(
 /// authoritative HTTP CSP, single-use boot route, closure-scoped RPC token,
 /// raw binary framing, and authenticated WebSocket push events.
 class LocalOriginServer {
+  static final Set<int> _activePorts = <int>{};
+
+  static bool isActiveServerPort(int port) => _activePorts.contains(port);
+
   final BigInt pid;
   final LaunchedProcessDto process;
   final bool isDesktop;
   final int? desktopPort;
   final int port;
   final String bootSecret;
+  final String sdkBootSecret;
   final String rpcToken;
   final HttpServer _v4Server;
   final HttpServer? _v6Server;
@@ -192,6 +201,7 @@ class LocalOriginServer {
   Map<String, String> _tokens;
   bool _isDark;
   bool _bootSecretConsumed = false;
+  bool _sdkSecretConsumed = false;
   bool _closed = false;
 
   late final Set<String> _allowedHosts;
@@ -205,6 +215,7 @@ class LocalOriginServer {
     required this.desktopPort,
     required this.port,
     required this.bootSecret,
+    required this.sdkBootSecret,
     required this.rpcToken,
     required this._v4Server,
     required this._v6Server,
@@ -216,6 +227,7 @@ class LocalOriginServer {
     required this._onRpc,
     required this._encodeError,
   }) {
+    _activePorts.add(port);
     _allowedHosts = <String>{
       'localhost:$port',
       '127.0.0.1:$port',
@@ -302,6 +314,7 @@ class LocalOriginServer {
       desktopPort: desktopPort,
       port: port,
       bootSecret: _mintRandom256BitHex(),
+      sdkBootSecret: _mintRandom256BitHex(),
       rpcToken: _mintRandom256BitHex(),
       v4Server: v4,
       v6Server: v6,
@@ -346,20 +359,24 @@ class LocalOriginServer {
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
-    final sockets = List<WebSocket>.of(_allSockets);
-    _authenticatedSockets.clear();
-    _allSockets.clear();
-    for (final ws in sockets) {
+    try {
+      final sockets = List<WebSocket>.of(_allSockets);
+      _authenticatedSockets.clear();
+      _allSockets.clear();
+      for (final ws in sockets) {
+        try {
+          await ws.close(WebSocketStatus.goingAway, 'process terminated');
+        } catch (_) {}
+      }
       try {
-        await ws.close(WebSocketStatus.goingAway, 'process terminated');
+        await _v4Server.close(force: true);
       } catch (_) {}
+      try {
+        await _v6Server?.close(force: true);
+      } catch (_) {}
+    } finally {
+      _activePorts.remove(port);
     }
-    try {
-      await _v4Server.close(force: true);
-    } catch (_) {}
-    try {
-      await _v6Server?.close(force: true);
-    } catch (_) {}
   }
 
   static String _normalizeRel(String raw) {
@@ -436,6 +453,11 @@ class LocalOriginServer {
         return;
       }
 
+      if (path == '/_noosalt/http/proxy') {
+        await _handleHttpProxy(req);
+        return;
+      }
+
       if (path == '/_noosalt/events') {
         await _handleEventsWs(req);
         return;
@@ -447,11 +469,6 @@ class LocalOriginServer {
           HttpStatus.methodNotAllowed,
           'method not allowed',
         );
-        return;
-      }
-
-      if (path == '/_noosalt/noosalt.js') {
-        await _handleSdkBootstrap(req);
         return;
       }
 
@@ -499,12 +516,31 @@ class LocalOriginServer {
   }
 
   Future<void> _handleBootEntry(HttpRequest req, String path) async {
+    if (req.method != 'GET') {
+      await _sendStatus(
+        req.response,
+        HttpStatus.methodNotAllowed,
+        'method not allowed',
+      );
+      return;
+    }
     final segments = path.split('/').where((s) => s.isNotEmpty).toList();
     if (segments.length < 2 || segments[0] != 's') {
       await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden');
       return;
     }
     final providedSecret = segments[1];
+    if (segments.length == 3 && segments[2] == 'noosalt.js') {
+      if (!_bootSecretConsumed ||
+          _sdkSecretConsumed ||
+          !_constantTimeEquals(providedSecret, sdkBootSecret)) {
+        await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden');
+        return;
+      }
+      _sdkSecretConsumed = true;
+      await _handleSdkBootstrap(req);
+      return;
+    }
     final validSuffix =
         segments.length == 2 ||
         (segments.length == 3 && segments[2] == 'index.html');
@@ -517,6 +553,7 @@ class LocalOriginServer {
     _bootSecretConsumed = true;
     final html = _injectMinimalOriginHead(
       process.entryHtml,
+      sdkBootSecret: sdkBootSecret,
       includeUiKit: process.uiKit && _uiKitCssBytes != null,
     );
     _applySecurityHeaders(req.response);
@@ -532,6 +569,8 @@ class LocalOriginServer {
   Future<void> _handleSdkBootstrap(HttpRequest req) async {
     final bootConfig = <String, Object?>{
       'rpcUrl': '/_noosalt/rpc',
+      if (process.capabilities.contains(_capNetHttp))
+        'httpProxyUrl': '/_noosalt/http/proxy',
       'eventsUrl': 'ws://localhost:$port/_noosalt/events',
       'rpcToken': rpcToken,
       'meta': _sessionMetaBuilder(),
@@ -568,6 +607,133 @@ class LocalOriginServer {
     );
     req.response.add(file.bytes);
     await req.response.close();
+  }
+
+  Future<void> _handleHttpProxy(HttpRequest req) async {
+    if (req.method != 'POST') {
+      await _sendStatus(
+        req.response,
+        HttpStatus.methodNotAllowed,
+        'method not allowed',
+      );
+      return;
+    }
+    if (!_isAllowedOrigin(req)) {
+      await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden origin');
+      return;
+    }
+    final providedToken = req.headers.value('x-noosalt-token');
+    if (providedToken == null || !_constantTimeEquals(providedToken, rpcToken)) {
+      await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden token');
+      return;
+    }
+    if (!process.capabilities.contains(_capNetHttp)) {
+      await _sendStatus(
+        req.response,
+        HttpStatus.forbidden,
+        'permission denied: $_capNetHttp required',
+      );
+      return;
+    }
+
+    final bodyBuilder = BytesBuilder(copy: false);
+    await for (final chunk in req) {
+      bodyBuilder.add(chunk);
+    }
+    final Map<String, dynamic> envelope;
+    try {
+      final decoded = jsonDecode(utf8.decode(bodyBuilder.takeBytes()));
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('HTTP proxy payload must be a JSON object');
+      }
+      envelope = decoded;
+    } catch (err) {
+      await _sendStatus(req.response, HttpStatus.badRequest, err.toString());
+      return;
+    }
+
+    final rawUrl = envelope['url']?.toString() ?? '';
+    final method = envelope['method']?.toString() ?? 'GET';
+    final rawHeaders = envelope['headers'];
+    final extraHeaders = <String, String>{};
+    if (rawHeaders is Map) {
+      for (final e in rawHeaders.entries) {
+        if (e.key != null && e.value != null) {
+          extraHeaders[e.key.toString()] = e.value.toString();
+        }
+      }
+    }
+
+    final HostHttpRequest prepared;
+    try {
+      prepared = parseSafeHttpRequest(
+        url: rawUrl,
+        method: method,
+        headers: extraHeaders,
+      );
+    } catch (err) {
+      await _sendStatus(req.response, HttpStatus.badRequest, err.toString());
+      return;
+    }
+
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 30);
+    try {
+      final upstreamRes = await sendSafeIoHttpRequest(
+        client: client,
+        request: prepared,
+        body: envelope.containsKey('body') ? envelope['body'] : null,
+        isCancelled: () => _closed,
+      );
+      if (_closed) return;
+
+      _applySecurityHeaders(req.response);
+      req.response.statusCode = upstreamRes.statusCode;
+      req.response.bufferOutput = false;
+      final upstreamCt = upstreamRes.headers.value(HttpHeaders.contentTypeHeader);
+      if (upstreamCt != null && upstreamCt.isNotEmpty) {
+        req.response.headers.set(HttpHeaders.contentTypeHeader, upstreamCt);
+      }
+      await for (final chunk in upstreamRes) {
+        if (_closed) break;
+        if (chunk.isNotEmpty) {
+          req.response.add(chunk);
+          await req.response.flush();
+        }
+      }
+      await req.response.close();
+    } on HostHttpProxyBlockedException catch (err) {
+      if (!_closed) {
+        try {
+          await _sendStatus(
+            req.response,
+            HttpStatus.forbidden,
+            err.message,
+          );
+        } catch (_) {}
+      }
+    } on FormatException catch (err) {
+      if (!_closed) {
+        try {
+          await _sendStatus(
+            req.response,
+            HttpStatus.badRequest,
+            err.toString(),
+          );
+        } catch (_) {}
+      }
+    } catch (err) {
+      if (!_closed) {
+        try {
+          await _sendStatus(
+            req.response,
+            HttpStatus.badGateway,
+            err.toString(),
+          );
+        } catch (_) {}
+      }
+    } finally {
+      client.close(force: true);
+    }
   }
 
   Future<void> _handleRpc(HttpRequest req) async {

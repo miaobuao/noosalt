@@ -52,6 +52,8 @@ String localizeAppCapability(AppLocalizations l10n, String capability) {
     'members.manage' =>
       l10n.capMembersManage,
     'com.noosalt.realtime@1' => l10n.capRealtime,
+    'com.noosalt.net@1:http' => l10n.capNetHttp,
+    'com.noosalt.home@1:agent' => l10n.capHomeAgent,
     _ => capability,
   };
 }
