@@ -59,28 +59,32 @@ pub struct ProcessNamespace {
 }
 
 impl ProcessNamespace {
-    fn check_epoch_and_cap(&self, cap: VfsCapability) -> Result<(), VfsError> {
+    fn check_epoch_and_cap(&self, path: &VfsPath, cap: VfsCapability) -> Result<(), VfsError> {
         if self.vfs.current_revocation_epoch() != self.bound_epoch {
             return Err(VfsError::SessionInvalidated);
         }
         if !self.allowed_caps.contains(&cap) {
             return Err(VfsError::PermissionDenied);
         }
+        let (mount, _) = self.vfs.resolve_mount(path)?;
+        if !mount.capabilities.contains(&cap) {
+            return Err(VfsError::PermissionDenied);
+        }
         Ok(())
     }
 
     pub async fn stat(&self, path: &VfsPath) -> Result<VfsNodeStat, VfsError> {
-        self.check_epoch_and_cap(VfsCapability::Read)?;
+        self.check_epoch_and_cap(path, VfsCapability::Read)?;
         self.vfs.stat(path).await
     }
 
     pub async fn readdir(&self, path: &VfsPath) -> Result<Vec<DirEntryView>, VfsError> {
-        self.check_epoch_and_cap(VfsCapability::List)?;
+        self.check_epoch_and_cap(path, VfsCapability::List)?;
         self.vfs.readdir(path).await
     }
 
     pub async fn mkdir(&self, path: &VfsPath, flags: NodeFlags) -> Result<ObjectId, VfsError> {
-        self.check_epoch_and_cap(VfsCapability::Create)?;
+        self.check_epoch_and_cap(path, VfsCapability::Create)?;
         self.vfs.mkdir(path, flags).await
     }
 
@@ -91,12 +95,12 @@ impl ProcessNamespace {
         compression: BlobCompressionPolicy,
         flags: NodeFlags,
     ) -> Result<(ObjectId, RecordId), VfsError> {
-        self.check_epoch_and_cap(VfsCapability::Write)?;
+        self.check_epoch_and_cap(path, VfsCapability::Write)?;
         self.vfs.write_file(path, data, compression, flags).await
     }
 
     pub async fn read_file(&self, path: &VfsPath) -> Result<Vec<u8>, VfsError> {
-        self.check_epoch_and_cap(VfsCapability::Read)?;
+        self.check_epoch_and_cap(path, VfsCapability::Read)?;
         self.vfs.read_file(path).await
     }
 
@@ -106,7 +110,7 @@ impl ProcessNamespace {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, VfsError> {
-        self.check_epoch_and_cap(VfsCapability::Read)?;
+        self.check_epoch_and_cap(path, VfsCapability::Read)?;
         self.vfs.read_file_range(path, offset, len).await
     }
 
@@ -116,7 +120,7 @@ impl ProcessNamespace {
         cursor: Option<RecordId>,
         limit: u16,
     ) -> Result<RecordSummaryPage, VfsError> {
-        self.check_epoch_and_cap(VfsCapability::Read)?;
+        self.check_epoch_and_cap(path, VfsCapability::Read)?;
         self.vfs.read_file_tips(path, cursor, limit).await
     }
 
@@ -126,22 +130,22 @@ impl ProcessNamespace {
         data: &[u8],
         compression: BlobCompressionPolicy,
     ) -> Result<RecordId, VfsError> {
-        self.check_epoch_and_cap(VfsCapability::Write)?;
+        self.check_epoch_and_cap(path, VfsCapability::Write)?;
         self.vfs.merge_file(path, data, compression).await
     }
 
     pub async fn rename(&self, from: &VfsPath, new_name: &str) -> Result<RecordId, VfsError> {
-        self.check_epoch_and_cap(VfsCapability::Write)?;
+        self.check_epoch_and_cap(from, VfsCapability::Write)?;
         self.vfs.rename_entry(from, new_name).await
     }
 
     pub async fn remove(&self, path: &VfsPath) -> Result<RecordId, VfsError> {
-        self.check_epoch_and_cap(VfsCapability::Delete)?;
+        self.check_epoch_and_cap(path, VfsCapability::Delete)?;
         self.vfs.remove_entry(path).await
     }
 
     pub async fn create_log(&self, path: &VfsPath, flags: NodeFlags) -> Result<ObjectId, VfsError> {
-        self.check_epoch_and_cap(VfsCapability::Create)?;
+        self.check_epoch_and_cap(path, VfsCapability::Create)?;
         self.vfs.create_log(path, flags).await
     }
 
@@ -151,7 +155,7 @@ impl ProcessNamespace {
         body: Vec<u8>,
         attachments: Vec<RetentionRef>,
     ) -> Result<(SubkeyClaimV1, RecordId), VfsError> {
-        self.check_epoch_and_cap(VfsCapability::Write)?;
+        self.check_epoch_and_cap(path, VfsCapability::Write)?;
         self.vfs.append_log(path, body, attachments).await
     }
 
@@ -163,14 +167,14 @@ impl ProcessNamespace {
         op: LogMutationOp,
         attachments: Vec<RetentionRef>,
     ) -> Result<RecordId, VfsError> {
-        self.check_epoch_and_cap(VfsCapability::Write)?;
+        self.check_epoch_and_cap(path, VfsCapability::Write)?;
         self.vfs
             .mutate_log(path, target_subkey, target_parents, op, attachments)
             .await
     }
 
     pub async fn read_log(&self, path: &VfsPath) -> Result<Vec<LogEventView>, VfsError> {
-        self.check_epoch_and_cap(VfsCapability::Read)?;
+        self.check_epoch_and_cap(path, VfsCapability::Read)?;
         self.vfs.read_log(path).await
     }
 }
@@ -310,6 +314,9 @@ impl SpaceVfs {
                 return Err(VfsError::Conflict);
             }
             let entry = matches[0].clone();
+            if entry.target_domain != mount.domain {
+                return Err(VfsError::PermissionDenied);
+            }
             parent_info = Some((cur_domain, cur_obj, entry.clone()));
             cur_domain = entry.target_domain;
             cur_obj = entry.target_object;

@@ -416,6 +416,7 @@ pub async fn pkg_install_or_update(
     approved_capabilities: Vec<String>,
     availability: PackageAvailabilityDto,
     installed_at_ms: u64,
+    expected_source_hash_hex: Option<String>,
 ) -> Result<PackageInstallOutcomeDto, ClientErrorDto> {
     let mounts = approved_mounts.into_iter().map(Into::into).collect();
     host::pkg_install_or_update(
@@ -427,6 +428,7 @@ pub async fn pkg_install_or_update(
         approved_capabilities,
         availability.into(),
         installed_at_ms,
+        expected_source_hash_hex,
     )
     .await
     .map(Into::into)

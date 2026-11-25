@@ -204,12 +204,16 @@ export function sortMessagesChronologically(
   const deduped = new Map<string, ConversationMessage>();
   for (const item of items) {
     if (item && typeof item.messageId === "string" && item.messageId.length > 0) {
-      deduped.set(item.messageId, item);
+      const authorKey = (item.authorUserHex || "").trim().toLowerCase();
+      deduped.set(`${authorKey}:${item.messageId}`, item);
     }
   }
   return Array.from(deduped.values()).sort((a, b) => {
     if (a.sentAtMs !== b.sentAtMs) return a.sentAtMs - b.sentAtMs;
-    return a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0;
+    if (a.messageId !== b.messageId) return a.messageId < b.messageId ? -1 : 1;
+    const aAuth = (a.authorUserHex || "").trim().toLowerCase();
+    const bAuth = (b.authorUserHex || "").trim().toLowerCase();
+    return aAuth < bAuth ? -1 : aAuth > bAuth ? 1 : 0;
   });
 }
 

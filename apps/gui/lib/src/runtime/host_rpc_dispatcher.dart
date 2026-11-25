@@ -1088,6 +1088,7 @@ class HostRpcDispatcher {
           approvedCapabilities: approval.capabilities,
           availability: approval.availability,
           installedAtMs: DateTime.now().millisecondsSinceEpoch,
+          expectedSourceHashHex: summary.sourceHashHex,
           nodeId: nodeId,
         );
         await _handleKilledPids(outcome.killedPids);

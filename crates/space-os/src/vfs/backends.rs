@@ -813,6 +813,15 @@ impl SpaceVfsBackend {
 
         let path = target.target_path.as_ref().ok_or(VfsError::InvalidPath)?;
         let (parent, name) = self.resolve_parent(path).await?;
+        let parent_recs = self
+            .fabric
+            .list_object_records(parent.domain, parent.object)
+            .await
+            .map_err(map_fabric_err)?;
+        let parent_proj = project_dir(parent.domain, parent.object, &parent_recs);
+        if parent_proj.entries.iter().any(|e| e.name == name) {
+            return Err(VfsError::AlreadyExists);
+        }
         let (_, _, parent_policy, _) = self
             .object_meta(parent.domain, parent.object, NodeKind::Dir)
             .await?;
@@ -1843,9 +1852,22 @@ impl VfsBackend for SpaceResourceBackend {
             for h in parent_version_hexes {
                 parents.push(RecordId::from_bytes(parse_hex_32(h)?));
             }
+            let recs = self
+                .fabric
+                .list_object_records(self.domain, self.object)
+                .await
+                .map_err(map_fabric_err)?;
+            let flags = extract_object_genesis(&recs)
+                .map(|g| NodeFlags(g.flags.0))
+                .unwrap_or(NodeFlags::NONE);
+            let compression = if flags.is_no_compress() {
+                BlobCompressionPolicy::Off
+            } else {
+                BlobCompressionPolicy::default()
+            };
             let (payload, retained) = self
                 .helper_backend()
-                .encode_file_payload(self.domain, data, BlobCompressionPolicy::default())
+                .encode_file_payload(self.domain, data, compression)
                 .await?;
             let rid = self
                 .fabric

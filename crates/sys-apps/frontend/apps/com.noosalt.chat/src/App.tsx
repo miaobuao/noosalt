@@ -544,12 +544,21 @@ export function App() {
         }
         const convId =
           typeof parsed.conversationId === "string" ? parsed.conversationId : "";
+        const evDomainHex =
+          typeof ev.raw?.domainHex === "string" ? ev.raw.domainHex.trim().toLowerCase() : "";
         const rawAuthor =
           typeof ev.raw?.authorUserHex === "string"
             ? ev.raw.authorUserHex
             : ev.senderUserHex ?? "";
         const sender = rawAuthor.trim().toLowerCase();
-        if (convId && sender && sender !== selfHex()) {
+        const targetConv = convId
+          ? conversations().find((c) => c.conversationId === convId)
+          : undefined;
+        const domainMatches =
+          Boolean(targetConv) &&
+          Boolean(evDomainHex) &&
+          targetConv!.domainHex.trim().toLowerCase() === evDomainHex;
+        if (convId && domainMatches && sender && sender !== selfHex()) {
           setTypingByConv((prev) => ({
             ...prev,
             [convId]: {

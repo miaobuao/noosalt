@@ -4,7 +4,7 @@ use peer_fabric::{FabricFacade, SpaceId};
 use serde::{Deserialize, Serialize};
 use space_vfs::{VfsBackend, VfsError, VfsPath};
 
-use super::manifest::validate_package_id;
+use super::manifest::{CONTRACT_SURFACE_DESKTOP, validate_package_id};
 use super::personal::{
     PERSONAL_GLOBAL_BINDINGS_PATH, PERSONAL_SPACE_BINDINGS_DIR, read_personal_bindings_doc,
     ready_personal_space, write_personal_bindings_doc,
@@ -181,6 +181,11 @@ pub fn normalize_binding_key(kind: BindingMatchKind, raw: &str) -> String {
     }
 }
 
+fn is_local_only_binding(match_kind: BindingMatchKind, key: &str) -> bool {
+    match_kind == BindingMatchKind::Contract
+        && normalize_binding_key(match_kind, key) == CONTRACT_SURFACE_DESKTOP
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit API/protocol parameters match bridge or workflow call contract"
@@ -209,7 +214,13 @@ pub async fn set_binding(
     let src_hex = target_source_space_hex
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let personal = ready_personal_space(fabric).await?;
+    // A2: Desktop surface bindings control which app receives CAP_WM; keep them strictly
+    // device-local so an editable Personal Space document can never hijack the desktop surface.
+    let personal = if is_local_only_binding(match_kind, &norm_key) {
+        None
+    } else {
+        ready_personal_space(fabric).await?
+    };
     let mut doc = read_scoped_doc(fabric, local_fs, personal, scope, space).await?;
     let prev_ts = doc
         .bindings
@@ -246,7 +257,11 @@ pub async fn clear_binding(
     key: &str,
 ) -> Result<(), VfsError> {
     let norm_key = normalize_binding_key(match_kind, key);
-    let personal = ready_personal_space(fabric).await?;
+    let personal = if is_local_only_binding(match_kind, &norm_key) {
+        None
+    } else {
+        ready_personal_space(fabric).await?
+    };
     let mut doc = read_scoped_doc(fabric, local_fs, personal, scope, space).await?;
     let doc_max_ts = doc
         .bindings
@@ -279,7 +294,7 @@ pub async fn list_bindings(
         read_scoped_doc(fabric, local_fs, personal, BindingScope::Global, space).await?;
     let mut out = Vec::new();
     for a in space_doc.bindings {
-        if a.removed {
+        if a.removed || (personal.is_some() && is_local_only_binding(a.match_kind, &a.key)) {
             continue;
         }
         out.push(BindingEntry {
@@ -292,7 +307,7 @@ pub async fn list_bindings(
         });
     }
     for a in global_doc.bindings {
-        if a.removed {
+        if a.removed || (personal.is_some() && is_local_only_binding(a.match_kind, &a.key)) {
             continue;
         }
         out.push(BindingEntry {
@@ -303,6 +318,38 @@ pub async fn list_bindings(
             target_source_space_hex: a.target_source_space_hex,
             target_unit_id: a.target_unit_id,
         });
+    }
+    if personal.is_some() {
+        let local_space_doc =
+            read_scoped_doc(fabric, local_fs, None, BindingScope::Space, space).await?;
+        let local_global_doc =
+            read_scoped_doc(fabric, local_fs, None, BindingScope::Global, space).await?;
+        for a in local_space_doc.bindings {
+            if a.removed || !is_local_only_binding(a.match_kind, &a.key) {
+                continue;
+            }
+            out.push(BindingEntry {
+                scope: BindingScope::Space,
+                match_kind: a.match_kind,
+                key: a.key,
+                target_package_id: a.target_package_id,
+                target_source_space_hex: a.target_source_space_hex,
+                target_unit_id: a.target_unit_id,
+            });
+        }
+        for a in local_global_doc.bindings {
+            if a.removed || !is_local_only_binding(a.match_kind, &a.key) {
+                continue;
+            }
+            out.push(BindingEntry {
+                scope: BindingScope::Global,
+                match_kind: a.match_kind,
+                key: a.key,
+                target_package_id: a.target_package_id,
+                target_source_space_hex: a.target_source_space_hex,
+                target_unit_id: a.target_unit_id,
+            });
+        }
     }
     Ok(out)
 }
@@ -375,6 +422,13 @@ pub async fn purge_global_bindings_for_package(
         )
         .await?;
     }
+    if personal.is_some() {
+        let local_path = local_global_bindings_path()?;
+        let mut local_doc = read_local_doc(local_fs, &local_path).await?;
+        if mark_matching_tombstones(&mut local_doc, package_id, source_space_hex) {
+            write_local_doc(local_fs, &local_path, &local_doc).await?;
+        }
+    }
     Ok(())
 }
 
@@ -385,42 +439,39 @@ pub(crate) async fn purge_all_space_bindings_for_package(
     source_space_hex: Option<&str>,
 ) -> Result<(), VfsError> {
     let personal = ready_personal_space(fabric).await?;
-    match personal {
-        Some(personal_space) => {
-            let dir = VfsPath::parse(PERSONAL_SPACE_BINDINGS_DIR)?;
-            let backend = SpaceVfsBackend::for_space(Arc::clone(fabric), personal_space);
-            let entries = match backend.readdir(&dir).await {
-                Ok(entries) => entries,
-                Err(VfsError::NotFound) => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            for entry in entries {
-                if !entry.name.ends_with(".json") {
-                    continue;
-                }
-                let path = dir.join_segment(&entry.name)?;
-                let mut doc = read_personal_bindings_doc(fabric, personal_space, &path).await?;
-                if mark_matching_tombstones(&mut doc, package_id, source_space_hex) {
-                    write_personal_bindings_doc(fabric, personal_space, &path, &doc).await?;
+    if let Some(personal_space) = personal {
+        let dir = VfsPath::parse(PERSONAL_SPACE_BINDINGS_DIR)?;
+        let backend = SpaceVfsBackend::for_space(Arc::clone(fabric), personal_space);
+        match backend.readdir(&dir).await {
+            Ok(entries) => {
+                for entry in entries {
+                    if !entry.name.ends_with(".json") {
+                        continue;
+                    }
+                    let path = dir.join_segment(&entry.name)?;
+                    let mut doc = read_personal_bindings_doc(fabric, personal_space, &path).await?;
+                    if mark_matching_tombstones(&mut doc, package_id, source_space_hex) {
+                        write_personal_bindings_doc(fabric, personal_space, &path, &doc).await?;
+                    }
                 }
             }
+            Err(VfsError::NotFound) => {}
+            Err(e) => return Err(e),
         }
-        None => {
-            let spaces_dir = VfsPath::parse("/etc/spaces")?;
-            let entries = match local_fs.readdir(&spaces_dir).await {
-                Ok(entries) => entries,
-                Err(VfsError::NotFound) => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            for entry in entries {
-                let path = spaces_dir
-                    .join_segment(&entry.name)?
-                    .join_segment("bindings.json")?;
-                let mut doc = read_local_doc(local_fs, &path).await?;
-                if mark_matching_tombstones(&mut doc, package_id, source_space_hex) {
-                    write_local_doc(local_fs, &path, &doc).await?;
-                }
-            }
+    }
+    let spaces_dir = VfsPath::parse("/etc/spaces")?;
+    let entries = match local_fs.readdir(&spaces_dir).await {
+        Ok(entries) => entries,
+        Err(VfsError::NotFound) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let path = spaces_dir
+            .join_segment(&entry.name)?
+            .join_segment("bindings.json")?;
+        let mut doc = read_local_doc(local_fs, &path).await?;
+        if mark_matching_tombstones(&mut doc, package_id, source_space_hex) {
+            write_local_doc(local_fs, &path, &doc).await?;
         }
     }
     Ok(())

@@ -2441,6 +2441,7 @@ pub async fn pkg_install_or_update(
     approved_capabilities: Vec<String>,
     availability: PackageAvailabilityKind,
     installed_at_ms: u64,
+    expected_source_hash_hex: Option<String>,
 ) -> Result<PackageInstallOutcomeInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
@@ -2461,6 +2462,7 @@ pub async fn pkg_install_or_update(
                 approved_capabilities,
                 unmap_package_availability(availability),
                 installed_at_ms,
+                expected_source_hash_hex.as_deref(),
             )
             .await
             .map_err(|e| ClientError::from_vfs("install package", &e))?;

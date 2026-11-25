@@ -278,6 +278,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     List<String> approvedCapabilities = const [],
     PackageAvailabilityDto availability = PackageAvailabilityDto.spaceScoped,
     required int installedAtMs,
+    String? expectedSourceHashHex,
     BigInt? nodeId,
   }) async {
     final resolvedNodeId = nodeId ?? _requireActiveNodeId();
@@ -290,6 +291,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
       approvedCapabilities: approvedCapabilities,
       availability: availability,
       installedAtMs: BigInt.from(installedAtMs),
+      expectedSourceHashHex: expectedSourceHashHex,
     );
     sessionForNode(resolvedNodeId)?.packagesEventSeq++;
     _safeNotify();

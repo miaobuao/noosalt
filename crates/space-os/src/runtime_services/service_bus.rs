@@ -22,7 +22,7 @@ use super::manifest::{
 use super::model::{ServiceCallResponse, ServiceConnectionInfo, ServiceEvent};
 use super::process::{AppProcess, EphemeralObjectBinding, ProcessManager};
 use super::streaming::StreamingSessionRegistry;
-use crate::projectors::{DirOpV1, TYPE_CORE_DIR};
+use crate::projectors::{DirOpV1, TYPE_CORE_DIR, extract_object_genesis};
 
 const MAX_CONNECTIONS_PER_PID: usize = 64;
 const MAX_SUBS_PER_CONN: usize = 64;
@@ -232,19 +232,22 @@ impl ServiceBusState {
         };
         for conn_id in conn_ids {
             if let Some(list) = subs.get_mut(&conn_id) {
-                list.retain(|sub| match (&sub.path, &sub.binding) {
+                list.retain_mut(|sub| match (&sub.path, &mut sub.binding) {
                     (Some(raw_path), Some(b)) => {
                         let Ok(vfs_path) = VfsPath::parse(raw_path) else {
                             return false;
                         };
-                        proc_ref
-                            .verify_ephemeral_binding_with_epoch(
-                                &vfs_path,
-                                b.expected_space_path.as_ref(),
-                                b.domain,
-                                b.object,
-                            )
-                            .is_some()
+                        if let Some(new_epoch) = proc_ref.verify_ephemeral_binding_with_epoch(
+                            &vfs_path,
+                            b.expected_space_path.as_ref(),
+                            b.domain,
+                            b.object,
+                        ) {
+                            b.mount_revocation_epoch = new_epoch;
+                            true
+                        } else {
+                            false
+                        }
                     }
                     _ => {
                         let is_parent = proc_ref
@@ -1349,17 +1352,70 @@ async fn handle_pubsub_call(
                         .resolve_ephemeral_binding(&vfs_path, req_write)
                         .await
                         .map_err(|e| ClientError::from_vfs("pubsub.publish bind", &e))?;
+                    if req_write {
+                        let info = fabric
+                            .domain_info(b.domain)
+                            .await
+                            .map_err(|e| ClientError::from_fabric("pubsub domain_info", &e))?
+                            .ok_or_else(|| ClientError::not_found("unknown domain"))?;
+                        let Some(role) = info.local_role else {
+                            return Err(ClientError::new(
+                                ClientErrorCode::PermissionDenied,
+                                "local user is not an active member of this domain",
+                            ));
+                        };
+                        if info.frozen || info.parent_access_blocked || !role.can_edit() {
+                            return Err(ClientError::new(
+                                ClientErrorCode::PermissionDenied,
+                                "domain is read-only or frozen",
+                            ));
+                        }
+                        let recs = fabric
+                            .list_object_records(b.domain, b.object)
+                            .await
+                            .map_err(|e| ClientError::from_fabric("pubsub object records", &e))?;
+                        if let Some(genesis) = extract_object_genesis(&recs) {
+                            let base_policy = match genesis.write_policy {
+                                WritePolicy::Direct(base)
+                                | WritePolicy::SubkeyAuthorOnly { base } => base,
+                            };
+                            let allowed = match base_policy {
+                                BaseWritePolicy::ManagersOnly | BaseWritePolicy::Group(_) => {
+                                    role.is_manager_or_owner()
+                                }
+                                BaseWritePolicy::AuthorOnly => {
+                                    let local_user = fabric
+                                        .local_user()
+                                        .await
+                                        .map_err(|e| ClientError::from_fabric("local_user", &e))?;
+                                    local_user == genesis.creator_user
+                                }
+                                BaseWritePolicy::DomainEditors => role.can_edit(),
+                            };
+                            if !allowed {
+                                return Err(ClientError::new(
+                                    ClientErrorCode::PermissionDenied,
+                                    "object write policy forbids EditDelta publish",
+                                ));
+                            }
+                        }
+                    }
                     (b.domain, Some(b.object))
                 }
                 None => {
+                    if matches!(class, EphemeralClass::EditDelta) {
+                        return Err(ClientError::new(
+                            ClientErrorCode::PermissionDenied,
+                            "EditDelta publish requires an explicit mounted object path",
+                        ));
+                    }
                     let dh = opt_str(params, "domainHex")?;
-                    let req_write = matches!(class, EphemeralClass::EditDelta);
                     let d = validate_authorized_domain(
                         fabric,
                         &proc_ref,
                         conn.space,
                         dh.as_deref(),
-                        req_write,
+                        false,
                     )
                     .await?;
                     (d, None)
@@ -1721,5 +1777,268 @@ mod tests {
                 .is_empty(),
             "revoking mount must immediately halt object-bound ephemeral delivery"
         );
+    }
+
+    #[tokio::test]
+    async fn edit_delta_enforces_object_path_write_policy_and_prune_refreshes_epoch() {
+        let hub = InMemoryNetHub::new();
+        let env = Arc::new(DeterministicEnv::new(19, 1_760_000_000_000));
+        let user = UserIdentity::from_seed([19; 32]);
+        let device = DeviceIdentity::from_seed(user.user_id, [119; 32]);
+        let endpoint = EndpointId::from_bytes([19; 32]);
+        let local = LocalNode::boot_from_store(
+            device.clone(),
+            hub.register_endpoint(endpoint),
+            Arc::new(InMemoryRawStore::new()),
+            Arc::new(InMemoryKey::from_seed([129; 32])),
+            env as Arc<dyn node_substrate::EnvPort>,
+        )
+        .await
+        .expect("boot local");
+        local
+            .apply_user_control(UserControlRecordV1::sign(
+                &user,
+                0,
+                UserControlOp::AuthorizeDevice {
+                    device: device.device_id,
+                    hpke_pubkey: device.hpke_public_key(),
+                },
+            ))
+            .await
+            .expect("auth own device");
+        let fabric = FabricNode::boot(
+            Arc::clone(&local),
+            PeerCaps {
+                storage_class: StorageClass::Durable,
+                max_frame_bytes: 48 * 1024,
+                protocol_flags: 1,
+            },
+        )
+        .await
+        .expect("boot fabric");
+        let _tasks = fabric.spawn_handlers();
+        let facade: Arc<dyn FabricFacade> = Arc::clone(&fabric) as Arc<dyn FabricFacade>;
+
+        let space = SpaceId::from_bytes([0x66; 32]);
+        let os = crate::SpaceOs::new(Arc::clone(&facade));
+        let _space_handle = os
+            .create_space(
+                space.default_domain(),
+                "EditDeltaWave4D",
+                "/space",
+                vec![],
+                [19; 32],
+            )
+            .await
+            .expect("create space");
+
+        let sys_mem = Arc::new(MemoryBackend::new());
+        sys_mem
+            .mkdir(&VfsPath::parse("/apps").expect("p"))
+            .await
+            .expect("mkdir");
+        sys_mem
+            .mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}")).expect("p"))
+            .await
+            .expect("mkdir");
+        sys_mem
+            .write(
+                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/manifest.json")).expect("p"),
+                serde_json::json!({
+                    "schema_version": 1,
+                    "id": PKG_DESKTOP,
+                    "name": "Desktop",
+                    "version": "1.0.0",
+                    "entry": "index.html",
+                    "provides": [CONTRACT_SURFACE_DESKTOP],
+                    "capabilities": [CAP_WM]
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .await
+            .expect("desktop manifest");
+        sys_mem
+            .write(
+                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/index.html")).expect("p"),
+                b"<html>desktop</html>",
+            )
+            .await
+            .expect("desktop html");
+        let pm = Arc::new(ProcessManager::with_sys_tree(
+            Arc::clone(&facade),
+            Arc::new(SysTree::new(sys_mem, BTreeMap::new())),
+        ));
+
+        let space_backend = SpaceVfsBackend::for_space(Arc::clone(&facade), space);
+        space_backend
+            .mkdir(&VfsPath::parse("/docs").expect("p"))
+            .await
+            .expect("mkdir docs");
+        space_backend
+            .mkdir(&VfsPath::parse("/extra").expect("p"))
+            .await
+            .expect("mkdir extra");
+        space_backend
+            .write(&VfsPath::parse("/docs/note.md").expect("p"), b"hello")
+            .await
+            .expect("write note");
+        let note_ref = space_backend
+            .resolve_object_ref(&VfsPath::parse("/docs/note.md").expect("p"))
+            .await
+            .expect("resolve note");
+
+        let app_id = "org.example.ephem";
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "id": app_id,
+            "name": "Wave4DEphem",
+            "version": "1.0.0",
+            "entry": "index.html",
+            "capabilities": [CAP_PUBSUB_EPHEMERAL],
+            "requested_mounts": [
+                { "mount_point": "/docs", "space_subpath": "/docs", "writable": true },
+                { "mount_point": "/extra", "space_subpath": "/extra", "writable": true }
+            ]
+        });
+        space_backend
+            .mkdir_with_policy(
+                &VfsPath::parse("/apps").expect("p"),
+                VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .expect("mkdir apps");
+        let app_dir = VfsPath::parse(&format!("/apps/{app_id}")).expect("p");
+        space_backend
+            .mkdir_with_policy(&app_dir, VfsWritePolicy::ManagersOnly)
+            .await
+            .expect("mkdir app");
+        space_backend
+            .write(
+                &app_dir.join_segment("manifest.json").expect("p"),
+                manifest.to_string().as_bytes(),
+            )
+            .await
+            .expect("write manifest");
+        space_backend
+            .write(
+                &app_dir.join_segment("index.html").expect("p"),
+                b"<html></html>",
+            )
+            .await
+            .expect("write html");
+
+        let desktop = pm
+            .spawn_desktop(space, TargetKind::SpaceGraphical)
+            .await
+            .expect("desktop");
+        pm.install_or_update_package(
+            space,
+            Some(space),
+            app_id,
+            vec![
+                ApprovedMount {
+                    mount_point: "/docs".into(),
+                    space_subpath: "/docs".into(),
+                    writable: true,
+                },
+                ApprovedMount {
+                    mount_point: "/extra".into(),
+                    space_subpath: "/extra".into(),
+                    writable: true,
+                },
+            ],
+            vec![CAP_PUBSUB_EPHEMERAL.to_owned()],
+            PackageAvailabilityScope::SpaceScoped,
+            1_000,
+        )
+        .await
+        .expect("install app");
+        let proc_launched = pm
+            .spawn_app_from(desktop.pid, None, app_id)
+            .await
+            .expect("spawn app");
+
+        let bus = Arc::new(ServiceBusState::new());
+        let conn = bus
+            .insert(
+                &facade,
+                proc_launched.pid,
+                space,
+                app_id.to_owned(),
+                SRV_PUBSUB.to_owned(),
+            )
+            .expect("conn");
+
+        // 1. Unbound EditDelta publish (no `path`) MUST be rejected!
+        let mut unbound_edit = Map::new();
+        unbound_edit.insert("channel".to_owned(), Value::String("collab".to_owned()));
+        unbound_edit.insert("class".to_owned(), Value::String("EditDelta".to_owned()));
+        let err = handle_pubsub_call(
+            &facade,
+            &pm,
+            &bus,
+            &conn,
+            "publish",
+            &unbound_edit,
+            Some(b"delta".to_vec()),
+        )
+        .await
+        .expect_err("unbound EditDelta publish must be rejected");
+        assert_eq!(err.code, ClientErrorCode::PermissionDenied);
+
+        // 2. Object-bound EditDelta publish on writable /docs/note.md succeeds.
+        let mut bound_edit = Map::new();
+        bound_edit.insert("channel".to_owned(), Value::String("collab".to_owned()));
+        bound_edit.insert("class".to_owned(), Value::String("EditDelta".to_owned()));
+        bound_edit.insert("path".to_owned(), Value::String("/docs/note.md".to_owned()));
+        handle_pubsub_call(
+            &facade,
+            &pm,
+            &bus,
+            &conn,
+            "publish",
+            &bound_edit,
+            Some(b"delta".to_vec()),
+        )
+        .await
+        .expect("bound EditDelta publish on writable object succeeds");
+
+        // 3. Subscribe to `/docs/note.md`, revoke UNRELATED mount `/extra` (bumps revocation epoch),
+        //    call `prune_for_pid`, and verify `/docs/note.md` subscription survives with refreshed epoch!
+        let mut sub_params = Map::new();
+        sub_params.insert("channel".to_owned(), Value::String("collab".to_owned()));
+        sub_params.insert("path".to_owned(), Value::String("/docs/note.md".to_owned()));
+        handle_pubsub_call(&facade, &pm, &bus, &conn, "subscribe", &sub_params, None)
+            .await
+            .expect("subscribe /docs/note.md");
+
+        pm.revoke_process_mount(proc_launched.pid, "/extra")
+            .expect("revoke unrelated /extra mount");
+        bus.prune_for_pid(proc_launched.pid, &pm);
+
+        let edit_ev = FabricEvent::EphemeralReceived(EphemeralMessage {
+            domain: space.default_domain(),
+            channel: "collab".to_owned(),
+            class: EphemeralClass::EditDelta,
+            object: Some(note_ref.object),
+            author: DeviceRef {
+                user: user.user_id,
+                device: device.device_id,
+            },
+            payload: b"still-alive".to_vec(),
+        });
+        let delivered = bus.dispatch_fabric_event(&edit_ev, &pm);
+        assert_eq!(
+            delivered.len(),
+            1,
+            "prune_for_pid must refresh mount_revocation_epoch for still-valid bindings"
+        );
+        assert_eq!(
+            delivered[0].binary_payload.as_deref(),
+            Some(b"still-alive".as_slice())
+        );
+
+        let _ = (endpoint, &local, &fabric);
     }
 }

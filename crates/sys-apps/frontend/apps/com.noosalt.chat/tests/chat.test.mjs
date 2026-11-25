@@ -875,3 +875,166 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
   const receipts = await readConversationReceipts(vfs, dm);
   assert.equal(receipts.read.length, 0);
 });
+
+test("Wave 4D P1-5: messageId author-scoping, sentAtMs clamp, receipt creator check, and group kind integrity", async () => {
+  const alice = "aa".repeat(32);
+  const bob = "bb".repeat(32);
+  const carol = "cc".repeat(32);
+  const spaceHex = "11".repeat(32);
+  const groupHex = "dd".repeat(32);
+  const dmHex = "ee".repeat(32);
+
+  // 1. Colliding messageId from two different authors MUST keep both messages
+  const sorted = sortMessagesChronologically([
+    {
+      messageId: "dup_id",
+      recordHex: "01".repeat(32),
+      authorUserHex: alice,
+      body: "Alice original",
+      sentAtMs: 1000,
+      attachments: [],
+      deliveryStatus: "Delivered",
+    },
+    {
+      messageId: "dup_id",
+      recordHex: "02".repeat(32),
+      authorUserHex: bob,
+      body: "Bob spoof",
+      sentAtMs: 1000,
+      attachments: [],
+      deliveryStatus: "Delivered",
+    },
+  ]);
+  assert.equal(sorted.length, 2, "User B must not overwrite User A's message with colliding messageId");
+
+  // 2. Far-future sentAtMs is clamped to now + 5 min
+  const vfs = createMemoryChatVfs(bob);
+  const dmMount = `/domains/${dmHex}`;
+  const groupMount = `/domains/${groupHex}`;
+  vfs.dirs.add(dmMount);
+  vfs.dirs.add(groupMount);
+  const dmConv = {
+    conversationId: `priv:${dmHex}`,
+    kind: "Dm",
+    domainHex: dmHex,
+    parentSpaceHex: spaceHex,
+    rootPath: dmMount,
+    title: "DM",
+    participantUserHexes: [alice, bob],
+    createdAtMs: 1,
+    parentAccessBlocked: false,
+    removedParticipantHexes: [],
+  };
+  await vfs.createLog(`${dmMount}/messages`);
+  const farFuture = Date.now() + 365 * 24 * 60 * 60 * 1000;
+  await vfs.appendLog(
+    `${dmMount}/messages`,
+    JSON.stringify({
+      schema_version: 1,
+      messageId: "m_future",
+      body: "future clock attack",
+      sentAtMs: farFuture,
+    }),
+  );
+  const msgs = await listConversationMessages(vfs, dmConv, 50, alice);
+  assert.equal(msgs.length, 1);
+  assert.ok(
+    msgs[0].sentAtMs <= Date.now() + 6 * 60 * 1000,
+    `far-future sentAtMs must be clamped, got ${msgs[0].sentAtMs}`,
+  );
+
+  // 3. Receipt with mismatched creatorUserHex is rejected even if filename == userHex
+  const origReaddir = vfs.readdir.bind(vfs);
+  vfs.readdir = async (path) => {
+    const entries = await origReaddir(path);
+    if (path === `${dmMount}/receipts`) {
+      return entries.map((e) =>
+        e.name === `${bob}.json` ? { ...e, creatorUserHex: alice } : e,
+      );
+    }
+    if (path === dmMount) {
+      return entries.map((e) =>
+        e.name === "meta.json" ? { ...e, creatorUserHex: bob } : e,
+      );
+    }
+    return entries;
+  };
+  await vfs.mkdir(`${dmMount}/receipts`);
+  await vfs.writeText(
+    `${dmMount}/receipts/${bob}.json`,
+    JSON.stringify({
+      schema_version: 1,
+      userHex: bob,
+      upToMessageId: "m_future",
+      upToSentAtMs: 1000,
+      updatedAtMs: 1001,
+    }),
+  );
+  const spoofedReceipts = await readConversationReceipts(vfs, dmConv);
+  assert.equal(
+    spoofedReceipts.read.length,
+    0,
+    "receipt created by Alice under Bob's filename must be rejected",
+  );
+
+  // 4. Group (>2 participants) with spoofed meta.kind="Dm" stays "PrivateGroup",
+  //    and 2-person DM with non-owner meta.json creator ignores spoofed meta.kind="PrivateGroup"
+  await vfs.writeText(
+    `${groupMount}/meta.json`,
+    JSON.stringify({ schema_version: 1, conversationId: `priv:${groupHex}`, kind: "Dm", title: "Team", createdAtMs: 10 }),
+  );
+  await vfs.writeText(
+    `${dmMount}/meta.json`,
+    JSON.stringify({ schema_version: 1, conversationId: `priv:${dmHex}`, kind: "PrivateGroup", title: "DM", createdAtMs: 10 }),
+  );
+  const domainsConn = {
+    serviceId: "com.noosalt.domains@1",
+    connectionId: "dom-w4d",
+    onEvent: () => () => {},
+    close: async () => {},
+    async call(method, params) {
+      if (method === "listChildren") {
+        return {
+          domains: [
+            {
+              domainHex: groupHex,
+              parentDomainHex: spaceHex,
+              ownerHex: alice,
+              label: "Team",
+              appTag: "com.noosalt.chat",
+              members: [
+                { userHex: alice, role: "owner" },
+                { userHex: bob, role: "editor" },
+                { userHex: carol, role: "editor" },
+              ],
+            },
+            {
+              domainHex: dmHex,
+              parentDomainHex: spaceHex,
+              ownerHex: alice,
+              label: "Direct Message",
+              appTag: "com.noosalt.chat",
+              members: [
+                { userHex: alice, role: "owner" },
+                { userHex: bob, role: "editor" },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === "mountChild") {
+        return { domainHex: params.domainHex, mountPoint: `/domains/${params.domainHex}`, writable: true };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const convs = await listAllConversations({
+    vfs,
+    domainsConn,
+    spaceHex,
+    canWriteSpace: false,
+    members: [],
+  });
+  assert.equal(convs.find((c) => c.domainHex === groupHex)?.kind, "PrivateGroup");
+  assert.equal(convs.find((c) => c.domainHex === dmHex)?.kind, "Dm");
+});

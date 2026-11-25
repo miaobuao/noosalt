@@ -207,6 +207,7 @@ abstract interface class ClientGateway {
     required List<String> approvedCapabilities,
     required PackageAvailabilityDto availability,
     required BigInt installedAtMs,
+    String? expectedSourceHashHex,
   });
 
   Future<PackageUninstallOutcomeDto> pkgUninstall({
@@ -957,6 +958,7 @@ class FrbClientGateway implements ClientGateway {
     required List<String> approvedCapabilities,
     required PackageAvailabilityDto availability,
     required BigInt installedAtMs,
+    String? expectedSourceHashHex,
   }) =>
       frb.pkgInstallOrUpdate(
         nodeId: nodeId,
@@ -967,6 +969,7 @@ class FrbClientGateway implements ClientGateway {
         approvedCapabilities: approvedCapabilities,
         availability: availability,
         installedAtMs: installedAtMs,
+        expectedSourceHashHex: expectedSourceHashHex,
       );
 
   @override

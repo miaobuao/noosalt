@@ -269,6 +269,7 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required List<String> approvedCapabilities,
     required PackageAvailabilityDto availability,
     required BigInt installedAtMs,
+    String? expectedSourceHashHex,
   });
 
   Future<List<PackageSummaryDto>> crateApiPkgListCatalog({
@@ -2058,6 +2059,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     required List<String> approvedCapabilities,
     required PackageAvailabilityDto availability,
     required BigInt installedAtMs,
+    String? expectedSourceHashHex,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -2071,6 +2073,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           sse_encode_list_String(approvedCapabilities, serializer);
           sse_encode_package_availability_dto(availability, serializer);
           sse_encode_u_64(installedAtMs, serializer);
+          sse_encode_opt_String(expectedSourceHashHex, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -2092,6 +2095,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           approvedCapabilities,
           availability,
           installedAtMs,
+          expectedSourceHashHex,
         ],
         apiImpl: this,
       ),
@@ -2109,6 +2113,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       "approvedCapabilities",
       "availability",
       "installedAtMs",
+      "expectedSourceHashHex",
     ],
   );
 

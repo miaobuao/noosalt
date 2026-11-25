@@ -19,6 +19,7 @@ import {
 
 export const CHAT_APP_TAG = "com.noosalt.chat";
 export const SPACE_CHANNELS_ROOT = "/space/chat/channels";
+const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const textDecoder = new TextDecoder();
 const HEX_64_RE = /^[0-9a-f]{64}$/;
 
@@ -132,10 +133,18 @@ async function ensureLog(vfs: Pick<ChatVfs, "createLog">, path: string): Promise
   }
 }
 
+function clampSentAtMs(raw: unknown, nowMs: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  const maxAllowed = nowMs + MAX_FUTURE_CLOCK_SKEW_MS;
+  return n > maxAllowed ? maxAllowed : n;
+}
+
 function parseLogEventToMessage(
   ev: VfsLogEvent,
   conversationRootPath: string,
   selfUserHex?: string,
+  nowMs = Date.now(),
 ): ConversationMessage | null {
   if (ev.redacted || !ev.body || ev.body.byteLength === 0) {
     return null;
@@ -168,7 +177,7 @@ function parseLogEventToMessage(
       recordHex: ev.latestRecordHex,
       authorUserHex: ev.authorUserHex,
       body: typeof parsed.body === "string" ? parsed.body : "",
-      sentAtMs: Number(parsed.sentAtMs) || 0,
+      sentAtMs: clampSentAtMs(parsed.sentAtMs, nowMs),
       attachments,
       deliveryStatus: isSelfAuthor ? "Pending" : "Delivered",
     };
@@ -309,7 +318,25 @@ export async function listAllConversations(params: {
     try {
       const raw = await vfs.readText(`${mountPoint}/meta.json`);
       const meta = JSON.parse(raw) as Partial<ChannelMetaV1>;
-      if (meta.kind === "Dm" || meta.kind === "PrivateGroup") {
+      let metaCreatorTrusted = true;
+      const ownerHex = (child.ownerHex || "").trim().toLowerCase();
+      if (ownerHex) {
+        try {
+          const rootEntries = await vfs.readdir(mountPoint);
+          const metaEntry = rootEntries.find((e) => e.name === "meta.json");
+          const creator = (metaEntry?.creatorUserHex || "").trim().toLowerCase();
+          if (creator && creator !== ownerHex) {
+            metaCreatorTrusted = false;
+          }
+        } catch {
+          // Ignore readdir error; keep default participant-count kind.
+        }
+      }
+      if (
+        participants.length <= 2 &&
+        metaCreatorTrusted &&
+        (meta.kind === "Dm" || meta.kind === "PrivateGroup")
+      ) {
         kind = meta.kind;
       }
       if (typeof meta.title === "string" && meta.title.trim()) {
@@ -531,11 +558,13 @@ export async function readConversationReceipts(
         const parsed = JSON.parse(raw) as Partial<ReceiptFileV1>;
         const userHex =
           typeof parsed?.userHex === "string" ? parsed.userHex.trim().toLowerCase() : "";
+        const entryCreator = (entry.creatorUserHex ?? "").trim().toLowerCase();
         if (
           parsed &&
           parsed.schema_version === 1 &&
           HEX_64_RE.test(userHex) &&
           entry.name.toLowerCase() === `${userHex}.json` &&
+          (!entryCreator || entryCreator === userHex) &&
           typeof parsed.upToMessageId === "string"
         ) {
           read.push({
