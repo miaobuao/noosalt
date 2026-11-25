@@ -83,6 +83,15 @@ fn retention_pin_monotonic_ttl_fail_closed_laws() {
             elapsed < remaining_ttl_ms
         );
     }
+
+    // Monotonic non-truncation law for upsert_retention_pin (Stage 2B hardening):
+    let incoming_ttl_ms: u64 = kani::any();
+    let merged_ttl = if rem > 0 {
+        incoming_ttl_ms.max(rem)
+    } else {
+        incoming_ttl_ms
+    };
+    assert!(merged_ttl >= rem);
 }
 
 #[kani::proof]

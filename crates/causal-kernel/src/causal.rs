@@ -798,13 +798,22 @@ impl Kernel {
         self.users.entry(record.user).or_default().apply(record)
     }
 
+    /// Write-once registration of `(domain, phase) -> PhaseSecret`.
+    /// Idempotent for identical secret; rejects overwriting an existing phase secret with a different key!
     pub fn register_phase_secret(
         &mut self,
         domain: AccessDomainId,
         phase: DomainControlId,
         secret: PhaseSecret,
-    ) {
+    ) -> Result<(), KernelError> {
+        if let Some(existing) = self.phase_secrets.get(&(domain, phase)) {
+            if existing.as_key() == secret.as_key() {
+                return Ok(());
+            }
+            return Err(KernelError::Unauthorized);
+        }
         self.phase_secrets.insert((domain, phase), secret);
+        Ok(())
     }
 
     pub fn apply_domain_control(
@@ -947,8 +956,8 @@ impl Kernel {
         }
 
         let Some(domain) = self.domains.get(&record.context.domain).cloned() else {
-            self.record_states
-                .insert(record_id, InboundState::PendingDependency);
+            // Do NOT pollute `record_states` for unknown domains (prevents cross-domain GC paralysis);
+            // L3 stages out-of-order records in its bounded durable PendingDependency queue.
             return AcceptOutcome::PendingDependency {
                 record_id,
                 missing_parents: Vec::new(),
@@ -1452,6 +1461,31 @@ impl Kernel {
     pub fn register_retention_pin(&mut self, pin: RetentionPin) -> u64 {
         self.retention_pins.insert(pin.pin_id, pin);
         self.bump_retention_gen()
+    }
+
+    /// Registers or monotonically extends a `RetentionPin`: NEVER truncates an active pin's
+    /// remaining TTL and unions protected chunk sets (prevents TTL truncation / early eviction).
+    pub fn upsert_retention_pin(
+        &mut self,
+        mut incoming: RetentionPin,
+        current_boot_epoch: u64,
+        current_mono_ms: u64,
+    ) -> (RetentionPin, u64) {
+        if let Some(existing) = self.retention_pins.get(&incoming.pin_id) {
+            let existing_rem = existing.remaining_at(current_boot_epoch, current_mono_ms);
+            if existing_rem > 0 {
+                incoming.remaining_ttl_ms = incoming.remaining_ttl_ms.max(existing_rem);
+                for &cid in &existing.protected_chunks {
+                    incoming.protected_chunks.insert(cid);
+                }
+            }
+        }
+        incoming.checkpoint_boot_epoch = current_boot_epoch;
+        incoming.checkpoint_mono_ms = current_mono_ms;
+        self.retention_pins
+            .insert(incoming.pin_id, incoming.clone());
+        let generation = self.bump_retention_gen();
+        (incoming, generation)
     }
 
     pub fn release_retention_pin(&mut self, pin_id: RecordId) -> bool {

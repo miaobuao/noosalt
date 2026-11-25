@@ -48,8 +48,9 @@ pub use protocol_core::{
     AccessDomainId, AeadBox, BlobChunkId, BlobCompressionPolicy, BlobCompressionPreset,
     BlobCompressionV1, CanonicalSet, ChunkFingerprint, ContentHash, CoreError, DecodeError,
     Decoder, DeviceId, DeviceRef, DomainControlId, DomainIndexKey, Ed25519Signature, Encoder,
-    EndpointId, FastCdcSplit, GroupId, MAX_CHUNK_BYTES, ObjectId, ObjectNonce, PhaseSecret,
-    RecordId, SchemaVersion, SigningKeyPair, StorageEpoch, SubkeyId, SymmetricKey, TopicId, TypeId,
-    UserId, WireValue, WriteGrantId, aead_decrypt, aead_encrypt, derive_content_hash,
-    derive_topic_keys, split_fastcdc, verify_ed25519,
+    EndpointId, FastCdcSplit, GroupId, HpkeBox, HpkeKeyPair, HpkePublicKey, MAX_CHUNK_BYTES,
+    ObjectId, ObjectNonce, PhaseSecret, RecordId, SchemaVersion, SigningKeyPair, StorageEpoch,
+    SubkeyId, SymmetricKey, TopicId, TypeId, UserId, WireValue, WriteGrantId, aead_decrypt,
+    aead_encrypt, derive_content_hash, derive_topic_keys, domain_separated_hash, hpke_seal,
+    split_fastcdc, verify_ed25519,
 };
