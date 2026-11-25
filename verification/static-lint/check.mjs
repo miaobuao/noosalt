@@ -529,10 +529,14 @@ export function checkRustPurity(rustFiles) {
     if ((crateName === 'protocol-core' || crateName === 'causal-kernel') && /\basync\s+fn\b/.test(clean)) {
       errors.push(`${relPath}: async fn is forbidden in pure synchronous L0/L1 crate ${crateName}`);
     }
-    // 3. L2/L3 zero vendor leakage (iroh / rusqlite / web_sys)
+    // 3. L2/L3 zero vendor leakage (iroh / rusqlite / web_sys) & L2 zero L3 distributed protocol concepts
     if ((crateName === 'node-substrate' || crateName === 'peer-fabric')
       && /\b(?:iroh|rusqlite|web_sys)\b/.test(clean)) {
       errors.push(`${relPath}: vendor driver dependency (iroh/rusqlite/web_sys) is forbidden in ${crateName}`);
+    }
+    if (crateName === 'node-substrate'
+      && /\b(?:SyncObligation|StateDigest|DropBucket|CustodyManifest)\b/.test(clean)) {
+      errors.push(`${relPath}: L3 distributed protocol concept is forbidden in domain-agnostic L2 node-substrate`);
     }
     // 4. L4 space-os strict internal unidirectional isolation: projectors -> vfs -> runtime_services
     if (relPath === 'crates/space-os/src/projectors.rs' && /\bcrate::(?:vfs|runtime_services)\b/.test(clean)) {

@@ -20,8 +20,9 @@ use node_substrate::{
     SchemaVersion, SignedRecordV1, StorageEpoch, TakeoverProof, TipsQuery, TopicId, UserId,
     WireValue, aead_decrypt, aead_encrypt, derive_content_hash, derive_topic_keys,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
+use crate::drop::DropSubsystemState;
 use crate::facade::{
     AppendRecordRequest, AreaOfInterest, DomainGenesisSpec, EphemeralMessage,
     EphemeralPublishRequest, FabricEvent, FabricFacade, FabricFuture, OpenedRecord,
@@ -134,15 +135,18 @@ struct FabricRuntimeState {
 }
 
 pub struct FabricNode {
-    node: Arc<LocalNode>,
-    caps: PeerCaps,
+    pub(crate) node: Arc<LocalNode>,
+    pub(crate) caps: PeerCaps,
     state: Mutex<FabricRuntimeState>,
-    events_tx: broadcast::Sender<FabricEvent>,
+    pub(crate) drop: Mutex<DropSubsystemState>,
+    pub(crate) drop_write_gate: AsyncMutex<()>,
+    pub(crate) drop_recv_gate: AsyncMutex<()>,
+    pub(crate) events_tx: broadcast::Sender<FabricEvent>,
 }
 
 impl FabricNode {
     /// Boots L3 `FabricNode` over an L2 `LocalNode`, automatically recovering all durable
-    /// `SyncObligation` entries from `FabricKv` after crash/restart (`INV-17`).
+    /// `SyncObligation` entries and isolated `Drop` subsystem state from `FabricKv` after crash/restart (`INV-17` / `INV-25`).
     pub async fn boot(node: Arc<LocalNode>, caps: PeerCaps) -> Result<Arc<Self>, FabricError> {
         let (events_tx, _) = broadcast::channel(512);
         let mut st = FabricRuntimeState::default();
@@ -169,14 +173,27 @@ impl FabricNode {
             node,
             caps,
             state: Mutex::new(st),
+            drop: Mutex::new(DropSubsystemState::with_default_quota()),
+            drop_write_gate: AsyncMutex::new(()),
+            drop_recv_gate: AsyncMutex::new(()),
             events_tx,
         });
+
+        // Recover isolated Drop custodian items, cursors, PendingDependency queue, and OfflineDeliveryObligations
+        fabric.boot_drop_subsystem().await?;
 
         // Rejoin gossip topics for all recovered domains
         for domain in fabric.node.list_domains()? {
             fabric.join_domain_topic(domain).await?;
         }
         Ok(fabric)
+    }
+
+    pub(crate) fn known_peers_snapshot(&self) -> Vec<EndpointId> {
+        self.state
+            .lock()
+            .map(|st| st.known_peers.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     pub fn local_node(&self) -> &Arc<LocalNode> {
@@ -450,7 +467,7 @@ impl FabricNode {
             .node
             .finish_responder_handshake(responder, &client_sig)?;
 
-        // Step 2: Receive authenticated PeerLinkReq (`Sync` or `FetchChunks`)
+        // Step 2: Receive authenticated PeerLinkReq (`Sync`, `FetchChunks`, `DropPut`, or `DropSubscribe`)
         let Some(req_bytes) = inbound
             .stream
             .recv_frame()
@@ -460,6 +477,20 @@ impl FabricNode {
             return Ok(());
         };
         let req = PeerLinkReq::from_canonical_bytes(&req_bytes).map_err(KernelError::from)?;
+        if let PeerLinkReq::DropSubscribe {
+            parent_domain,
+            subscriptions,
+        } = req
+        {
+            return self
+                .handle_drop_subscribe_stream(
+                    verified.peer,
+                    inbound.stream,
+                    parent_domain,
+                    subscriptions,
+                )
+                .await;
+        }
         let resp = self.process_peer_request(verified.peer, req).await?;
         inbound
             .stream
@@ -666,6 +697,16 @@ impl FabricNode {
                 }
                 Ok(PeerLinkResp::FetchChunks { chunks })
             }
+            PeerLinkReq::DropPut {
+                parent_domain,
+                bucket,
+                envelope,
+                ttl_ms,
+            } => {
+                self.handle_drop_put_request(peer, parent_domain, bucket, *envelope, ttl_ms)
+                    .await
+            }
+            PeerLinkReq::DropSubscribe { .. } => Ok(PeerLinkResp::DropRejected),
         }
     }
 
@@ -683,11 +724,16 @@ impl FabricNode {
         Ok((present.into_iter().all(|b| b), needed))
     }
 
-    async fn send_peer_request(
+    pub(crate) async fn open_authenticated_peer_stream(
         &self,
         peer: EndpointId,
-        req: PeerLinkReq,
-    ) -> Result<PeerLinkResp, FabricError> {
+    ) -> Result<
+        (
+            node_substrate::VerifiedPeerLink,
+            Box<dyn node_substrate::ByteStream>,
+        ),
+        FabricError,
+    > {
         let stream = self
             .node
             .raw_net()
@@ -708,14 +754,22 @@ impl FabricNode {
             .ok_or_else(|| FabricError::Transport("handshake closed".into()))?;
         let server_auth =
             HandshakeAuth::from_canonical_bytes(&server_auth_bytes).map_err(KernelError::from)?;
-        let (_verified, client_sig) = self
+        let (verified, client_sig) = self
             .node
             .finish_initiator_handshake(initiator, &server_auth)?;
         stream
             .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?;
+        Ok((verified, stream))
+    }
 
+    pub(crate) async fn send_peer_request_verified(
+        &self,
+        peer: EndpointId,
+        req: PeerLinkReq,
+    ) -> Result<(node_substrate::VerifiedPeerLink, PeerLinkResp), FabricError> {
+        let (verified, stream) = self.open_authenticated_peer_stream(peer).await?;
         // Send request & receive response
         stream
             .send_frame(Bytes::from(req.to_canonical_bytes()))
@@ -727,7 +781,17 @@ impl FabricNode {
             .map_err(|e| FabricError::Transport(e.to_string()))?
             .ok_or_else(|| FabricError::Transport("stream closed before response".into()))?;
         stream.close().await;
-        Ok(PeerLinkResp::from_canonical_bytes(&resp_bytes).map_err(KernelError::from)?)
+        let resp = PeerLinkResp::from_canonical_bytes(&resp_bytes).map_err(KernelError::from)?;
+        Ok((verified, resp))
+    }
+
+    async fn send_peer_request(
+        &self,
+        peer: EndpointId,
+        req: PeerLinkReq,
+    ) -> Result<PeerLinkResp, FabricError> {
+        let (_, resp) = self.send_peer_request_verified(peer, req).await?;
+        Ok(resp)
     }
 
     /// Executes an authenticated `Sync` (+ on-demand `Fetch` for missing Blob chunks) with `peer`
@@ -771,7 +835,7 @@ impl FabricNode {
             offered_domain_controls,
             offered_user_controls: self.node.all_user_controls()?,
         };
-        let resp = self.send_peer_request(peer, req).await?;
+        let (verified, resp) = self.send_peer_request_verified(peer, req).await?;
         let PeerLinkResp::Sync(sync_payload) = resp else {
             return Err(FabricError::Unauthorized);
         };
@@ -875,14 +939,18 @@ impl FabricNode {
         // Update Shared AOI intersection $S$ convergence cache ONLY when root_A(S) == root_B(S)!
         let (_, local_shared_root_after) =
             self.compute_scoped_root(domain, shared_objects.as_ref())?;
+        let converged_in_shared = local_shared_root_after == shared_scope_root;
+        let shared_objects_for_obl = shared_objects.clone();
 
         // Check DurableAckV1 honesty (Assertion #3 / #13 & P1-4.2 monotonic TTL):
-        // RecordsOnly ack NEVER discharges a FullClosureWithBlobs obligation; zero-TTL ack ignored!
+        // RecordsOnly ack NEVER discharges a FullClosureWithBlobs obligation; signer & frontier bound!
         let mut satisfied_ops = Vec::new();
         if let Ok(mut st) = self.state.lock() {
             if let Some(ref ack) = durable_ack
+                && ack.ack_node == verified.peer
                 && ack.verify()
                 && ack.domain == domain
+                && ack.frontier_root == shared_scope_root
                 && ack.ttl_ms > 0
             {
                 st.peer_acks.insert((peer, domain), ack.clone());
@@ -904,7 +972,7 @@ impl FabricNode {
             }
 
             if let Some(remote_head) = remote_control_head
-                && local_shared_root_after == shared_scope_root
+                && converged_in_shared
             {
                 st.converged_shared.insert(
                     (peer, domain),
@@ -923,6 +991,17 @@ impl FabricNode {
         if !satisfied_ops.is_empty() {
             self.node.fabric_kv().commit(satisfied_ops).await?;
         }
+        let _ = self.drain_pending_dependencies().await?;
+        self.on_peer_sync_completed(
+            peer,
+            verified,
+            domain,
+            shared_objects_for_obl.as_ref(),
+            converged_in_shared,
+            shared_scope_root,
+            durable_ack.as_ref(),
+        )
+        .await?;
         Ok(())
     }
 
@@ -1029,6 +1108,11 @@ impl FabricNode {
                                             .await;
                                     }
                                 }
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "best-effort drain of staged Drop pending dependencies after gossip admission"
+                                )]
+                                let _ = self.drain_pending_dependencies().await;
                                 #[expect(
                                     clippy::let_underscore_must_use,
                                     reason = "watch channel may have no subscribers"
@@ -1577,6 +1661,11 @@ impl FabricFacade for FabricNode {
                 .register_phase_secret(domain, new_head, next_secret)
                 .await?;
             self.join_domain_topic(domain).await?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort drain of staged Drop pending dependencies after domain control update"
+            )]
+            let _ = self.drain_pending_dependencies().await;
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "watch channel may have no subscribers"

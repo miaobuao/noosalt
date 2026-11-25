@@ -12,6 +12,7 @@ use node_substrate::{
 };
 use tokio::sync::broadcast;
 
+use crate::drop::{DropBucketId, OfflineDeliveryState, UserDropPayloadV1};
 use crate::engine::FabricError;
 use crate::wire::EphemeralClass;
 
@@ -82,6 +83,23 @@ pub enum FabricEvent {
         record_id: RecordId,
     },
     EphemeralReceived(EphemeralMessage),
+    DropGapDetected {
+        custodian: node_substrate::EndpointId,
+        bucket: DropBucketId,
+        prev_boot_epoch: u64,
+        new_boot_epoch: u64,
+        expected_seq: u64,
+        observed_seq: u64,
+    },
+    DropUserPayloadReceived {
+        parent_domain: AccessDomainId,
+        uploader: node_substrate::DeviceRef,
+        payload: Box<UserDropPayloadV1>,
+    },
+    OfflineDeliveryStateChanged {
+        obligation_id: RecordId,
+        state: OfflineDeliveryState,
+    },
 }
 
 /// Sole L3 -> L4 contract (6 orthogonal primitive groups: Identity, Domain, Object, Blob, PubSub, Replica).

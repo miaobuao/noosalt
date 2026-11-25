@@ -26,14 +26,14 @@ pub use blob_compression::{
 };
 pub use cbor::{Decoder, Encoder, SchemaVersion, WireValue};
 pub use crypto::{
-    AeadBox, DomainIndexKey, FastCdcSplit, PhaseSecret, SigningKeyPair, SymmetricKey, aead_decrypt,
-    aead_encrypt, derive_chunk_fingerprint, derive_content_hash, derive_object_id,
-    derive_record_aad, derive_record_id, derive_record_sig_msg, derive_subkey_id,
-    derive_topic_keys, split_fastcdc, verify_ed25519,
+    AeadBox, DomainIndexKey, FastCdcSplit, HpkeBox, HpkeKeyPair, PhaseSecret, SigningKeyPair,
+    SymmetricKey, aead_decrypt, aead_encrypt, derive_chunk_fingerprint, derive_content_hash,
+    derive_object_id, derive_record_aad, derive_record_id, derive_record_sig_msg, derive_subkey_id,
+    derive_topic_keys, domain_separated_hash, hpke_seal, split_fastcdc, verify_ed25519,
 };
 pub use error::{CoreError, DecodeError};
 pub use ids::{
     AccessDomainId, BlobChunkId, ByteOrderedId, CanonicalSet, ChunkFingerprint, ContentHash,
-    DeviceId, DeviceRef, DomainControlId, Ed25519Signature, EndpointId, GroupId, ObjectId,
-    ObjectNonce, RecordId, StorageEpoch, SubkeyId, TopicId, TypeId, UserId, WriteGrantId,
+    DeviceId, DeviceRef, DomainControlId, Ed25519Signature, EndpointId, GroupId, HpkePublicKey,
+    ObjectId, ObjectNonce, RecordId, StorageEpoch, SubkeyId, TopicId, TypeId, UserId, WriteGrantId,
 };

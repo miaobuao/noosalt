@@ -1,17 +1,23 @@
 //! Pure Rust domain-separated cryptographic primitives.
 
+use chacha20::ChaCha20Rng;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
+use hpke::aead::ChaCha20Poly1305 as HpkeChaCha20Poly1305;
+use hpke::kdf::HkdfSha256 as HpkeHkdfSha256;
+use hpke::kem::X25519HkdfSha256;
+use hpke::rand_core::SeedableRng;
+use hpke::{Deserializable, Kem, OpModeR, OpModeS, Serializable};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::cbor::{Decoder, Encoder, WireValue};
 use crate::error::{CoreError, DecodeError};
 use crate::ids::{
-    AccessDomainId, ChunkFingerprint, ContentHash, Ed25519Signature, ObjectId, ObjectNonce,
-    RecordId, SubkeyId, TopicId, UserId,
+    AccessDomainId, ChunkFingerprint, ContentHash, Ed25519Signature, HpkePublicKey, ObjectId,
+    ObjectNonce, RecordId, SubkeyId, TopicId, UserId,
 };
 
 #[derive(Clone)]
@@ -183,6 +189,112 @@ pub fn aead_decrypt(
         )
         .map_err(|_| CoreError::AeadDecryptFailed)?;
     Ok(Zeroizing::new(plain))
+}
+
+// ==================== RFC 9180 HPKE (X25519 + HKDF-SHA256 + ChaCha20Poly1305) ====================
+
+#[derive(Clone)]
+pub struct HpkeKeyPair {
+    seed: Zeroizing<[u8; 32]>,
+    public_key: HpkePublicKey,
+}
+
+impl HpkeKeyPair {
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        let (_sk, pk) = X25519HkdfSha256::derive_keypair(&seed);
+        let mut pk_bytes = [0u8; 32];
+        pk_bytes.copy_from_slice(&pk.to_bytes());
+        Self {
+            seed: Zeroizing::new(seed),
+            public_key: HpkePublicKey::from_bytes(pk_bytes),
+        }
+    }
+
+    pub const fn public_key(&self) -> HpkePublicKey {
+        self.public_key
+    }
+
+    pub fn open(
+        &self,
+        boxed: &HpkeBox,
+        info: &[u8],
+        aad: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        let (sk, _) = X25519HkdfSha256::derive_keypair(&*self.seed);
+        let encapped = <X25519HkdfSha256 as Kem>::EncappedKey::from_bytes(&boxed.encapsulated)
+            .map_err(|_| CoreError::AeadDecryptFailed)?;
+        let plain =
+            hpke::single_shot_open::<HpkeChaCha20Poly1305, HpkeHkdfSha256, X25519HkdfSha256>(
+                &OpModeR::Base,
+                &sk,
+                &encapped,
+                info,
+                &boxed.ciphertext,
+                aad,
+            )
+            .map_err(|_| CoreError::AeadDecryptFailed)?;
+        Ok(Zeroizing::new(plain))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HpkeBox {
+    pub encapsulated: [u8; 32],
+    pub ciphertext: Vec<u8>,
+}
+
+impl WireValue for HpkeBox {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        encoder.bytes(&self.encapsulated);
+        encoder.bytes(&self.ciphertext);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let encapsulated = decoder.fixed_bytes()?;
+        let ciphertext = decoder.bounded_bytes(4 * 1024 * 1024 + 64)?;
+        Ok(Self {
+            encapsulated,
+            ciphertext,
+        })
+    }
+}
+
+/// Deterministic single-shot RFC 9180 HPKE seal (caller supplies 32B ephemeral seed from `EnvPort`).
+pub fn hpke_seal(
+    recipient_pk: &HpkePublicKey,
+    info: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    ephemeral_seed: [u8; 32],
+) -> Result<HpkeBox, CoreError> {
+    let pk = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(recipient_pk.as_bytes())
+        .map_err(|_| CoreError::InvalidKeyMaterial)?;
+    let mut rng = ChaCha20Rng::from_seed(ephemeral_seed);
+    let (encapped, ciphertext) = hpke::single_shot_seal_with_rng::<
+        HpkeChaCha20Poly1305,
+        HpkeHkdfSha256,
+        X25519HkdfSha256,
+    >(&OpModeS::Base, &pk, info, plaintext, aad, &mut rng)
+    .map_err(|_| CoreError::AeadEncryptFailed)?;
+    let mut encapsulated = [0u8; 32];
+    encapsulated.copy_from_slice(&encapped.to_bytes());
+    Ok(HpkeBox {
+        encapsulated,
+        ciphertext,
+    })
+}
+
+/// Pure domain-separated BLAKE3 digest over length-prefixed slices.
+pub fn domain_separated_hash(purpose: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(purpose);
+    for p in parts {
+        h.update(&(p.len() as u64).to_be_bytes());
+        h.update(p);
+    }
+    *h.finalize().as_bytes()
 }
 
 // ==================== LayeredKernel Domain-Separated Hash Formulas ====================

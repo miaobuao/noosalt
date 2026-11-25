@@ -9,6 +9,7 @@ license.workspace = true
 bytes.workspace = true
 node-substrate.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "time"] }
+zeroize.workspace = true
 
 [lints]
 workspace = true

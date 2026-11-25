@@ -63,6 +63,7 @@ async fn boot_test_node(
         0,
         UserControlOp::AuthorizeDevice {
             device: device.device_id,
+            hpke_pubkey: device.hpke_public_key(),
         },
     );
     local.apply_user_control(uc).await.expect("auth own device");
@@ -192,6 +193,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         1,
         UserControlOp::AuthorizeDevice {
             device: alice_dev2.device_id,
+            hpke_pubkey: alice_dev2.hpke_public_key(),
         },
     );
     alice
@@ -1925,6 +1927,7 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         1,
         UserControlOp::AuthorizeDevice {
             device: alice_dev2.device_id,
+            hpke_pubkey: alice_dev2.hpke_public_key(),
         },
     );
     alice

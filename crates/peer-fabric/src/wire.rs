@@ -8,6 +8,8 @@ use node_substrate::{
     RecordId, SchemaVersion, SignedRecordV1, UserControlRecordV1, WireValue, verify_ed25519,
 };
 
+use crate::drop::{DropBucketId, DropEnvelopeV1, DropSubscribeCursor};
+
 pub const PEER_LINK_ALPN: &[u8] = b"noosalt/replication/1";
 const PURPOSE_EPHEMERAL: &[u8] = b"noosalt/ephemeral/v1";
 const PURPOSE_DURABLE_ACK: &[u8] = b"noosalt/durable-ack/v1";
@@ -335,6 +337,16 @@ pub enum PeerLinkReq {
         domain: AccessDomainId,
         chunk_ids: Vec<BlobChunkId>,
     },
+    DropPut {
+        parent_domain: AccessDomainId,
+        bucket: DropBucketId,
+        envelope: Box<DropEnvelopeV1>,
+        ttl_ms: u64,
+    },
+    DropSubscribe {
+        parent_domain: AccessDomainId,
+        subscriptions: Vec<DropSubscribeCursor>,
+    },
 }
 
 impl WireValue for PeerLinkReq {
@@ -375,6 +387,33 @@ impl WireValue for PeerLinkReq {
                 encoder.array(chunk_ids.len() as u64);
                 for id in chunk_ids {
                     id.encode(encoder);
+                }
+            }
+            Self::DropPut {
+                parent_domain,
+                bucket,
+                envelope,
+                ttl_ms,
+            } => {
+                encoder.array(6);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(2);
+                parent_domain.encode(encoder);
+                bucket.encode(encoder);
+                envelope.encode(encoder);
+                encoder.unsigned(*ttl_ms);
+            }
+            Self::DropSubscribe {
+                parent_domain,
+                subscriptions,
+            } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(3);
+                parent_domain.encode(encoder);
+                encoder.array(subscriptions.len() as u64);
+                for sub in subscriptions {
+                    sub.encode(encoder);
                 }
             }
         }
@@ -422,6 +461,24 @@ impl WireValue for PeerLinkReq {
                 }
                 Ok(Self::FetchChunks { domain, chunk_ids })
             }
+            (2, 6) => Ok(Self::DropPut {
+                parent_domain: AccessDomainId::decode(decoder)?,
+                bucket: DropBucketId::decode(decoder)?,
+                envelope: Box::new(DropEnvelopeV1::decode(decoder)?),
+                ttl_ms: decoder.unsigned()?,
+            }),
+            (3, 4) => {
+                let parent_domain = AccessDomainId::decode(decoder)?;
+                let n = decoder.bounded_array_len_max(256)?;
+                let mut subscriptions = Vec::new();
+                for _ in 0..n {
+                    subscriptions.push(DropSubscribeCursor::decode(decoder)?);
+                }
+                Ok(Self::DropSubscribe {
+                    parent_domain,
+                    subscriptions,
+                })
+            }
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -444,8 +501,17 @@ pub struct SyncResponsePayload {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PeerLinkResp {
     Sync(Box<SyncResponsePayload>),
-    FetchChunks { chunks: Vec<(BlobChunkId, Vec<u8>)> },
+    FetchChunks {
+        chunks: Vec<(BlobChunkId, Vec<u8>)>,
+    },
     Unauthorized,
+    DropPutOk {
+        ack: Box<DurableAckV1>,
+        seq: u64,
+        custodian_boot_epoch: u64,
+    },
+    DropQuotaExceeded,
+    DropRejected,
 }
 
 impl WireValue for PeerLinkResp {
@@ -490,6 +556,28 @@ impl WireValue for PeerLinkResp {
                 encoder.array(2);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(2);
+            }
+            Self::DropPutOk {
+                ack,
+                seq,
+                custodian_boot_epoch,
+            } => {
+                encoder.array(5);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(3);
+                ack.encode(encoder);
+                encoder.unsigned(*seq);
+                encoder.unsigned(*custodian_boot_epoch);
+            }
+            Self::DropQuotaExceeded => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(4);
+            }
+            Self::DropRejected => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(5);
             }
         }
     }
@@ -547,6 +635,13 @@ impl WireValue for PeerLinkResp {
                 Ok(Self::FetchChunks { chunks })
             }
             (2, 2) => Ok(Self::Unauthorized),
+            (3, 5) => Ok(Self::DropPutOk {
+                ack: Box::new(DurableAckV1::decode(decoder)?),
+                seq: decoder.unsigned()?,
+                custodian_boot_epoch: decoder.unsigned()?,
+            }),
+            (4, 2) => Ok(Self::DropQuotaExceeded),
+            (5, 2) => Ok(Self::DropRejected),
             _ => Err(DecodeError::InvalidValue),
         }
     }

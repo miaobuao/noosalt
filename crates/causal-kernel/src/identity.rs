@@ -3,9 +3,11 @@
 use std::collections::BTreeMap;
 
 use protocol_core::{
-    DecodeError, Decoder, DeviceId, DeviceRef, Ed25519Signature, Encoder, SchemaVersion,
-    SigningKeyPair, UserId, WireValue, verify_ed25519,
+    DecodeError, Decoder, DeviceId, DeviceRef, Ed25519Signature, Encoder, HpkeKeyPair,
+    HpkePublicKey, SchemaVersion, SigningKeyPair, UserId, WireValue, domain_separated_hash,
+    verify_ed25519,
 };
+use zeroize::Zeroizing;
 
 use crate::error::KernelError;
 
@@ -31,16 +33,23 @@ pub struct DeviceIdentity {
     pub user_id: UserId,
     pub device_id: DeviceId,
     pub signing_key: SigningKeyPair,
+    pub hpke_key: HpkeKeyPair,
 }
 
 impl DeviceIdentity {
     pub fn from_seed(user_id: UserId, seed: [u8; 32]) -> Self {
         let signing_key = SigningKeyPair::from_seed(seed);
         let device_id = DeviceId::from_bytes(signing_key.verifying_bytes());
+        let hpke_seed = Zeroizing::new(domain_separated_hash(
+            b"noosalt/device-hpke-seed/v1",
+            &[&seed],
+        ));
+        let hpke_key = HpkeKeyPair::from_seed(*hpke_seed);
         Self {
             user_id,
             device_id,
             signing_key,
+            hpke_key,
         }
     }
 
@@ -50,21 +59,34 @@ impl DeviceIdentity {
             device: self.device_id,
         }
     }
+
+    pub const fn hpke_public_key(&self) -> HpkePublicKey {
+        self.hpke_key.public_key()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UserControlOp {
-    AuthorizeDevice { device: DeviceId },
-    RetireDevice { device: DeviceId },
+    AuthorizeDevice {
+        device: DeviceId,
+        hpke_pubkey: HpkePublicKey,
+    },
+    RetireDevice {
+        device: DeviceId,
+    },
 }
 
 impl WireValue for UserControlOp {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
-            Self::AuthorizeDevice { device } => {
-                encoder.array(2);
+            Self::AuthorizeDevice {
+                device,
+                hpke_pubkey,
+            } => {
+                encoder.array(3);
                 encoder.unsigned(0);
                 device.encode(encoder);
+                hpke_pubkey.encode(encoder);
             }
             Self::RetireDevice { device } => {
                 encoder.array(2);
@@ -75,12 +97,13 @@ impl WireValue for UserControlOp {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(2)?;
-        match decoder.unsigned()? {
-            0 => Ok(Self::AuthorizeDevice {
+        let len = decoder.bounded_array_len_max(3)?;
+        match (decoder.unsigned()?, len) {
+            (0, 3) => Ok(Self::AuthorizeDevice {
                 device: DeviceId::decode(decoder)?,
+                hpke_pubkey: HpkePublicKey::decode(decoder)?,
             }),
-            1 => Ok(Self::RetireDevice {
+            (1, 2) => Ok(Self::RetireDevice {
                 device: DeviceId::decode(decoder)?,
             }),
             _ => Err(DecodeError::InvalidValue),
@@ -156,6 +179,7 @@ impl WireValue for UserControlRecordV1 {
 pub struct UserControlState {
     pub records: Vec<UserControlRecordV1>,
     pub active_devices: BTreeMap<DeviceId, bool>,
+    pub device_hpke_keys: BTreeMap<DeviceId, HpkePublicKey>,
 }
 
 impl UserControlState {
@@ -174,15 +198,20 @@ impl UserControlState {
             return Err(KernelError::InvalidControlChain);
         }
         match record.op {
-            UserControlOp::AuthorizeDevice { device } => {
+            UserControlOp::AuthorizeDevice {
+                device,
+                hpke_pubkey,
+            } => {
                 // Once retired, a device key can never be re-authorized.
                 if self.active_devices.get(&device) == Some(&false) {
                     return Err(KernelError::DeviceRetired);
                 }
                 self.active_devices.insert(device, true);
+                self.device_hpke_keys.insert(device, hpke_pubkey);
             }
             UserControlOp::RetireDevice { device } => {
                 self.active_devices.insert(device, false);
+                self.device_hpke_keys.remove(&device);
             }
         }
         self.records.push(record);
@@ -191,6 +220,19 @@ impl UserControlState {
 
     pub fn is_device_active(&self, device: DeviceId) -> bool {
         self.active_devices.get(&device).copied().unwrap_or(false)
+    }
+
+    pub fn active_device_hpke_keys(&self) -> Vec<(DeviceId, HpkePublicKey)> {
+        self.active_devices
+            .iter()
+            .filter_map(|(dev, active)| {
+                if *active {
+                    self.device_hpke_keys.get(dev).map(|pk| (*dev, *pk))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 }
 

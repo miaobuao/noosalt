@@ -16,13 +16,13 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use causal_kernel::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BlobChunkId, BlobCompressionPolicy, BlobRef,
-    CanonicalSet, ChunkDescriptor, ChunkFingerprint, CipherObjectV1, Decoder, DeviceIdentity,
-    DomainControlId, DomainControlRecordV1, DomainIndexKey, DomainState, Encoder, GcStepOutcome,
-    HandshakeAuth, HandshakeHello, Kernel, KernelError, LeaseId, LocalWorkEntry, ObjectId,
-    ObjectLease, ObjectNonce, PeerCaps, PeerHandshakeInitiator, PeerHandshakeResponder,
-    PhaseSecret, RecordId, RecordPlaintextV1, RefScope, RetentionPin, Role, SchemaVersion,
-    SignedRecordV1, UserControlRecordV1, UserId, VerifiedPeerLink, WireValue, read_blob_range,
-    seal_chunk,
+    CanonicalSet, ChunkDescriptor, ChunkFingerprint, CipherObjectV1, Decoder, DeviceId,
+    DeviceIdentity, DomainControlId, DomainControlRecordV1, DomainIndexKey, DomainState, Encoder,
+    GcStepOutcome, HandshakeAuth, HandshakeHello, HpkePublicKey, Kernel, KernelError, LeaseId,
+    LocalWorkEntry, ObjectId, ObjectLease, ObjectNonce, PeerCaps, PeerHandshakeInitiator,
+    PeerHandshakeResponder, PhaseSecret, RecordId, RecordPlaintextV1, RefScope, RetentionPin, Role,
+    SchemaVersion, SignedRecordV1, UserControlRecordV1, UserId, VerifiedPeerLink, WireValue,
+    derive_content_hash, read_blob_range, seal_chunk,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
@@ -452,7 +452,7 @@ impl LocalNode {
                     phase,
                     secret,
                 } => {
-                    kernel.register_phase_secret(domain, phase, secret);
+                    kernel.register_phase_secret(domain, phase, secret)?;
                 }
                 KernelLogEntryV1::AdmittedRecord(r) => {
                     let _ = kernel.accept_record(r, AdmissionOrigin::Remote);
@@ -717,6 +717,15 @@ impl LocalNode {
         &self,
         record: DomainControlRecordV1,
     ) -> Result<DomainControlId, NodeError> {
+        self.apply_domain_control_with_fabric_ops(record, Vec::new())
+            .await
+    }
+
+    pub async fn apply_domain_control_with_fabric_ops(
+        &self,
+        record: DomainControlRecordV1,
+        fabric_ops: Vec<FabricKvOp>,
+    ) -> Result<DomainControlId, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         let (mut staged, seq) = {
             let guard = self
@@ -728,13 +737,14 @@ impl LocalNode {
         let cid = staged.apply_domain_control(record.clone())?;
 
         let value = Bytes::from(KernelLogEntryV1::DomainControl(record).encode_bytes());
-        self.store
-            .commit_batch(vec![KvWriteOp::Put {
-                ns: NS_KERNEL_LOG,
-                key: seq.to_be_bytes().to_vec(),
-                value,
-            }])
-            .await?;
+        let mut kv_ops: Vec<KvWriteOp> =
+            fabric_ops.into_iter().map(FabricKvOp::into_kv_op).collect();
+        kv_ops.push(KvWriteOp::Put {
+            ns: NS_KERNEL_LOG,
+            key: seq.to_be_bytes().to_vec(),
+            value,
+        });
+        self.store.commit_batch(kv_ops).await?;
         self.store.flush_durable().await?;
 
         let mut guard = self
@@ -747,11 +757,53 @@ impl LocalNode {
         Ok(cid)
     }
 
+    /// Pure read-only dry-run applying `controls` against a cloned kernel snapshot without
+    /// mutating `LocalNode` or `RawStorePort`, returning `user`'s resulting effective role in `domain`.
+    pub fn preview_domain_controls_effective_role(
+        &self,
+        domain: AccessDomainId,
+        controls: &[DomainControlRecordV1],
+        user: UserId,
+    ) -> Result<Option<Role>, NodeError> {
+        let mut staged = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            if !guard.unlocked {
+                return Err(NodeError::Locked);
+            }
+            guard.kernel.clone()
+        };
+        for dc in controls {
+            let _ = staged.apply_domain_control(dc.clone())?;
+        }
+        let Some(dom) = staged.domains.get(&domain) else {
+            return Ok(None);
+        };
+        let parent = dom
+            .genesis
+            .parent_domain
+            .and_then(|pid| staged.domains.get(&pid));
+        Ok(dom.effective_role(user, parent))
+    }
+
     pub async fn register_phase_secret(
         &self,
         domain: AccessDomainId,
         phase: DomainControlId,
         secret: PhaseSecret,
+    ) -> Result<(), NodeError> {
+        self.register_phase_secret_with_fabric_ops(domain, phase, secret, Vec::new())
+            .await
+    }
+
+    pub async fn register_phase_secret_with_fabric_ops(
+        &self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+        secret: PhaseSecret,
+        fabric_ops: Vec<FabricKvOp>,
     ) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         let (mut staged, seq) = {
@@ -761,7 +813,7 @@ impl LocalNode {
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
             (guard.kernel.clone(), guard.next_commit_seq)
         };
-        staged.register_phase_secret(domain, phase, secret.clone());
+        staged.register_phase_secret(domain, phase, secret.clone())?;
 
         let value = Bytes::from(
             KernelLogEntryV1::PhaseSecret {
@@ -771,13 +823,14 @@ impl LocalNode {
             }
             .encode_bytes(),
         );
-        self.store
-            .commit_batch(vec![KvWriteOp::Put {
-                ns: NS_KERNEL_LOG,
-                key: seq.to_be_bytes().to_vec(),
-                value,
-            }])
-            .await?;
+        let mut kv_ops: Vec<KvWriteOp> =
+            fabric_ops.into_iter().map(FabricKvOp::into_kv_op).collect();
+        kv_ops.push(KvWriteOp::Put {
+            ns: NS_KERNEL_LOG,
+            key: seq.to_be_bytes().to_vec(),
+            value,
+        });
+        self.store.commit_batch(kv_ops).await?;
         self.store.flush_durable().await?;
 
         let mut guard = self
@@ -797,6 +850,25 @@ impl LocalNode {
         origin: AdmissionOrigin,
         fabric_ops_on_admit: Vec<FabricKvOp>,
     ) -> Result<AcceptOutcome, NodeError> {
+        self.admit_record_with_outcome_ops(record, origin, |outcome| {
+            if matches!(outcome, AcceptOutcome::Admitted { .. }) {
+                fabric_ops_on_admit
+            } else {
+                Vec::new()
+            }
+        })
+        .await
+    }
+
+    /// Generalized single ACID Persist-Before-Commit admission allowing L3 to bind outcome-dependent
+    /// `FabricKvOp`s (e.g. atomic cursor advance + durable pending-dependency staging) to any
+    /// `AcceptOutcome` inside the exact same `commit_batch` + `flush_durable` transaction.
+    pub async fn admit_record_with_outcome_ops(
+        &self,
+        record: SignedRecordV1,
+        origin: AdmissionOrigin,
+        ops_for_outcome: impl FnOnce(&AcceptOutcome) -> Vec<FabricKvOp>,
+    ) -> Result<AcceptOutcome, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         let (mut staged, seq) = {
             let guard = self
@@ -810,12 +882,14 @@ impl LocalNode {
         };
 
         let outcome = staged.accept_record(record.clone(), origin);
-        let mut kv_ops: Vec<KvWriteOp> = Vec::new();
+        let mut kv_ops: Vec<KvWriteOp> = ops_for_outcome(&outcome)
+            .into_iter()
+            .map(FabricKvOp::into_kv_op)
+            .collect();
         let mut advance_seq = false;
 
         match &outcome {
             AcceptOutcome::Admitted { .. } => {
-                kv_ops.extend(fabric_ops_on_admit.into_iter().map(FabricKvOp::into_kv_op));
                 kv_ops.push(KvWriteOp::Put {
                     ns: NS_KERNEL_LOG,
                     key: seq.to_be_bytes().to_vec(),
@@ -895,15 +969,16 @@ impl LocalNode {
             (guard.kernel.clone(), guard.boot_epoch)
         };
 
-        let pin = RetentionPin {
+        let now_mono = self.env.monotonic_ms();
+        let incoming = RetentionPin {
             pin_id: req.pin_id,
             protected_chunks: req.protected_chunks,
             remaining_ttl_ms: req.ttl_ms,
             checkpoint_boot_epoch: boot_epoch,
-            checkpoint_mono_ms: self.env.monotonic_ms(),
+            checkpoint_mono_ms: now_mono,
         };
-        let encoded = Bytes::from(encode_retention_pin(&pin));
-        let generation = staged.register_retention_pin(pin);
+        let (merged_pin, generation) = staged.upsert_retention_pin(incoming, boot_epoch, now_mono);
+        let encoded = Bytes::from(encode_retention_pin(&merged_pin));
 
         let mut kv_ops: Vec<KvWriteOp> =
             fabric_ops.into_iter().map(FabricKvOp::into_kv_op).collect();
@@ -925,7 +1000,7 @@ impl LocalNode {
         Ok(RetentionPinReceipt {
             pin_id: req.pin_id,
             generation,
-            remaining_ttl_ms: req.ttl_ms,
+            remaining_ttl_ms: merged_pin.remaining_ttl_ms,
         })
     }
 
@@ -963,6 +1038,58 @@ impl LocalNode {
         Ok(())
     }
 
+    /// Releases ONLY provably expired `RetentionPin`s from both `NS_RETENTION_PIN` and in-memory
+    /// `RetentionPinRoot` alongside caller `fabric_ops` (Persist-Before-Commit; NEVER deletes
+    /// active pins, prevents unbounded pin leaks and reboot resurrection).
+    pub async fn release_expired_retention_pins(
+        &self,
+        pin_ids: &[RecordId],
+        fabric_ops: Vec<FabricKvOp>,
+    ) -> Result<usize, NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        let now_mono = self.env.monotonic_ms();
+        let (mut staged, boot_epoch) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            (guard.kernel.clone(), guard.boot_epoch)
+        };
+
+        let mut kv_ops: Vec<KvWriteOp> =
+            fabric_ops.into_iter().map(FabricKvOp::into_kv_op).collect();
+        let mut released_count: usize = 0;
+        for &pin_id in pin_ids {
+            let is_expired = staged
+                .retention_pins
+                .get(&pin_id)
+                .is_some_and(|p| !p.is_active(boot_epoch, now_mono));
+            if is_expired {
+                staged.release_retention_pin(pin_id);
+                kv_ops.push(KvWriteOp::Delete {
+                    ns: NS_RETENTION_PIN,
+                    key: pin_id.as_bytes().to_vec(),
+                });
+                released_count = released_count.saturating_add(1);
+            }
+        }
+
+        if !kv_ops.is_empty() {
+            self.store.commit_batch(kv_ops).await?;
+            self.store.flush_durable().await?;
+        }
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        guard.kernel = staged;
+        if released_count > 0 {
+            guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        }
+        Ok(released_count)
+    }
+
     /// Periodically persists monotonically elapsed TTL checkpoints for active `RetentionPin`s.
     pub async fn checkpoint_retention_pins(&self) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
@@ -993,6 +1120,177 @@ impl LocalNode {
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         guard.kernel = staged;
         Ok(())
+    }
+
+    /// Atomically persists a content-addressed opaque chunk alongside a fail-closed monotonic
+    /// `RetentionPin` (monotonically extended if already active; NEVER truncated) and caller
+    /// `FabricKvOp`s inside the Async Write/Sweep Gate (Persist-Before-Commit).
+    /// Rejects with `NodeError::QuotaExceeded` without evicting any active `RetentionPin`.
+    pub async fn put_pinned_opaque_chunk(
+        &self,
+        bytes: Bytes,
+        pin_id: RecordId,
+        ttl_ms: u64,
+        fabric_ops: Vec<FabricKvOp>,
+    ) -> Result<(BlobChunkId, RetentionPinReceipt), NodeError> {
+        if ttl_ms == 0 {
+            return Err(KernelError::InvalidRetentionPin.into());
+        }
+        let _gate = self.write_sweep_gate.lock().await;
+        let chunk_id = BlobChunkId::from_bytes(*derive_content_hash(&bytes).as_bytes());
+        let added_physical = bytes.len() as u64;
+
+        let (mut staged, boot_epoch, is_new_chunk) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            if !guard.unlocked {
+                return Err(NodeError::Locked);
+            }
+            let is_new = !guard.chunk_physical_sizes.contains_key(&chunk_id);
+            let projected = if is_new {
+                guard
+                    .storage_stats
+                    .physical_bytes
+                    .saturating_add(added_physical)
+            } else {
+                guard.storage_stats.physical_bytes
+            };
+            if let Some(quota) = guard.physical_quota_bytes
+                && projected > quota
+            {
+                return Err(NodeError::QuotaExceeded);
+            }
+            (guard.kernel.clone(), guard.boot_epoch, is_new)
+        };
+
+        let now_mono = self.env.monotonic_ms();
+        let mut protected_chunks = BTreeSet::new();
+        protected_chunks.insert(chunk_id);
+        let incoming = RetentionPin {
+            pin_id,
+            protected_chunks,
+            remaining_ttl_ms: ttl_ms,
+            checkpoint_boot_epoch: boot_epoch,
+            checkpoint_mono_ms: now_mono,
+        };
+        let (merged_pin, generation) = staged.upsert_retention_pin(incoming, boot_epoch, now_mono);
+        let encoded_pin = Bytes::from(encode_retention_pin(&merged_pin));
+
+        let mut kv_ops: Vec<KvWriteOp> =
+            fabric_ops.into_iter().map(FabricKvOp::into_kv_op).collect();
+        kv_ops.push(KvWriteOp::Put {
+            ns: NS_RETENTION_PIN,
+            key: pin_id.as_bytes().to_vec(),
+            value: encoded_pin,
+        });
+
+        // Persist opaque chunk + RetentionPin + FabricKv + flush_durable FIRST; rollback new chunk on error!
+        if is_new_chunk {
+            self.store.put_blob_chunk(chunk_id, bytes).await?;
+        }
+        if let Err(err) = self.store.commit_batch(kv_ops).await {
+            if is_new_chunk {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort rollback of unreferenced new chunk on failed commit_batch"
+                )]
+                let _ = self.store.delete_blob_chunks(&[chunk_id]).await;
+            }
+            return Err(err.into());
+        }
+        if let Err(err) = self.store.flush_durable().await {
+            if is_new_chunk {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort rollback of unreferenced new chunk on failed flush_durable"
+                )]
+                let _ = self.store.delete_blob_chunks(&[chunk_id]).await;
+            }
+            return Err(err.into());
+        }
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        guard.kernel = staged;
+        if is_new_chunk {
+            guard.chunk_physical_sizes.insert(chunk_id, added_physical);
+            guard.storage_stats.physical_bytes = guard
+                .storage_stats
+                .physical_bytes
+                .saturating_add(added_physical);
+        }
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+
+        Ok((
+            chunk_id,
+            RetentionPinReceipt {
+                pin_id,
+                generation,
+                remaining_ttl_ms: merged_pin.remaining_ttl_ms,
+            },
+        ))
+    }
+
+    /// Returns whether `pin_id` is currently active under the Fail-Closed Monotonic Clock TTL.
+    pub fn is_retention_pin_active(&self, pin_id: RecordId) -> Result<bool, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        let now_mono = self.env.monotonic_ms();
+        Ok(guard
+            .kernel
+            .retention_pins
+            .get(&pin_id)
+            .is_some_and(|p| p.is_active(guard.boot_epoch, now_mono)))
+    }
+
+    /// Returns remaining monotonic TTL in ms for `pin_id` (0 if absent or expired).
+    pub fn retention_pin_remaining_ms(&self, pin_id: RecordId) -> Result<u64, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        let now_mono = self.env.monotonic_ms();
+        Ok(guard
+            .kernel
+            .retention_pins
+            .get(&pin_id)
+            .map_or(0, |p| p.remaining_at(guard.boot_epoch, now_mono)))
+    }
+
+    /// Returns whether `device` is currently authorized and active (non-retired) in `UserControl`.
+    pub fn is_device_active(&self, device: causal_kernel::DeviceRef) -> Result<bool, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        Ok(guard
+            .kernel
+            .users
+            .get(&device.user)
+            .is_some_and(|u| u.is_device_active(device.device)))
+    }
+
+    /// Returns all currently active device HPKE receiving public keys for `user`.
+    pub fn user_active_device_hpke_keys(
+        &self,
+        user: UserId,
+    ) -> Result<Vec<(DeviceId, HpkePublicKey)>, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        Ok(guard
+            .kernel
+            .users
+            .get(&user)
+            .map(|u| u.active_device_hpke_keys())
+            .unwrap_or_default())
     }
 
     // ==================== Runtime Object Leases (P0-1) ====================
