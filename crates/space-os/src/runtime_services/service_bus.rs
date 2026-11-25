@@ -332,9 +332,8 @@ impl ServiceBusState {
                     let Ok(proc_ref) = pm.process(conn.pid) else {
                         continue;
                     };
-                    if pm.ensure_pubsub_ephemeral(conn.pid).is_err()
-                        && pm.ensure_pubsub_watch(conn.pid).is_err()
-                    {
+                    // A5: Ephemeral delivery strictly requires CAP_PUBSUB_EPHEMERAL (watch-only PIDs excluded!).
+                    if pm.ensure_pubsub_ephemeral(conn.pid).is_err() {
                         continue;
                     }
                     let current_epoch = proc_ref.namespace.mount_revocation_epoch();
@@ -351,10 +350,17 @@ impl ServiceBusState {
                             {
                                 continue;
                             }
-                        } else if sub.domain != conn.space.default_domain()
-                            && !proc_ref.has_domain_mount(sub.domain, false)
-                        {
-                            continue;
+                        } else {
+                            // A5: Object-scoped payloads & EditDelta MUST NEVER be delivered to
+                            // domain-wide unbound subscriptions; require active object read binding!
+                            if msg.object.is_some() || msg.class == EphemeralClass::EditDelta {
+                                continue;
+                            }
+                            if sub.domain != conn.space.default_domain()
+                                && !proc_ref.has_domain_mount(sub.domain, false)
+                            {
+                                continue;
+                            }
                         }
                         let event_json = format_ephemeral_event_json(msg, sub.path.as_deref());
                         out.push(ServiceEvent {
@@ -1207,17 +1213,10 @@ async fn handle_pubsub_call(
             Ok(ok_json(serde_json::json!({ "unwatched": true })))
         }
         "subscribe" => {
+            // A5: Subscribing to ephemeral channels (Presence/EditDelta) requires CAP_PUBSUB_EPHEMERAL!
             let proc_ref = pm
-                .process(conn.pid)
+                .ensure_pubsub_ephemeral(conn.pid)
                 .map_err(|e| ClientError::from_vfs("pubsub.subscribe", &e))?;
-            if !(proc_ref.has_capability(CAP_PUBSUB_EPHEMERAL)
-                || proc_ref.has_capability(CAP_PUBSUB_WATCH))
-            {
-                return Err(ClientError::new(
-                    ClientErrorCode::PermissionDenied,
-                    "process lacks com.noosalt.pubsub@1 capability",
-                ));
-            }
             let channel = req_str(params, "channel")?;
             if channel.trim().is_empty() || channel.len() > 128 {
                 return Err(ClientError::invalid_input("invalid ephemeral channel name"));
@@ -1392,5 +1391,335 @@ async fn handle_pubsub_call(
         other => Err(ClientError::not_found(format!(
             "unknown com.noosalt.pubsub@1 method '{other}'"
         ))),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::runtime_services::manifest::{
+        ApprovedMount, CAP_WM, CONTRACT_SURFACE_DESKTOP, PKG_DESKTOP,
+    };
+    use crate::runtime_services::package::PackageAvailabilityScope;
+    use crate::runtime_services::process::TargetKind;
+    use crate::runtime_services::sys_tree::SysTree;
+    use crate::vfs::SpaceVfsBackend;
+    use node_substrate::mem_hal::{
+        DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore,
+    };
+    use node_substrate::{
+        DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
+    };
+    use peer_fabric::{DeviceRef, FabricNode, PeerCaps, StorageClass};
+    use space_vfs::{MemoryBackend, VfsBackend, VfsWritePolicy};
+
+    /// A5: Watch-only PIDs (`CAP_PUBSUB_WATCH` without `CAP_PUBSUB_EPHEMERAL`) MUST be rejected on
+    /// `pubsub.subscribe` and NEVER receive `EphemeralReceived`. Domain-wide unbound subscriptions
+    /// with `CAP_PUBSUB_EPHEMERAL` MUST receive domain-wide `Presence` (`object: None`) ONLY and
+    /// NEVER `EditDelta` or object-bound payloads; object-bound subscriptions MUST stop receiving
+    /// immediately once the mount is revoked (epoch bumps).
+    #[tokio::test]
+    async fn a5_ephemeral_subscribe_and_dispatch_enforce_capability_and_object_binding() {
+        let hub = InMemoryNetHub::new();
+        let env = Arc::new(DeterministicEnv::new(9, 1_760_000_000_000));
+        let user = UserIdentity::from_seed([9; 32]);
+        let device = DeviceIdentity::from_seed(user.user_id, [99; 32]);
+        let endpoint = EndpointId::from_bytes([9; 32]);
+        let local = LocalNode::boot_from_store(
+            device.clone(),
+            hub.register_endpoint(endpoint),
+            Arc::new(InMemoryRawStore::new()),
+            Arc::new(InMemoryKey::from_seed([109; 32])),
+            env as Arc<dyn node_substrate::EnvPort>,
+        )
+        .await
+        .expect("boot local");
+        local
+            .apply_user_control(UserControlRecordV1::sign(
+                &user,
+                0,
+                UserControlOp::AuthorizeDevice {
+                    device: device.device_id,
+                    hpke_pubkey: device.hpke_public_key(),
+                },
+            ))
+            .await
+            .expect("auth own device");
+        let fabric = FabricNode::boot(
+            Arc::clone(&local),
+            PeerCaps {
+                storage_class: StorageClass::Durable,
+                max_frame_bytes: 48 * 1024,
+                protocol_flags: 1,
+            },
+        )
+        .await
+        .expect("boot fabric");
+        let _tasks = fabric.spawn_handlers();
+        let facade: Arc<dyn FabricFacade> = Arc::clone(&fabric) as Arc<dyn FabricFacade>;
+
+        let space = SpaceId::from_bytes([0x55; 32]);
+        let os = crate::SpaceOs::new(Arc::clone(&facade));
+        let _space_handle = os
+            .create_space(
+                space.default_domain(),
+                "PubSub Space",
+                "/space",
+                vec![],
+                [9; 32],
+            )
+            .await
+            .expect("create space");
+
+        let sys_mem = Arc::new(MemoryBackend::new());
+        sys_mem
+            .mkdir(&VfsPath::parse("/apps").expect("p"))
+            .await
+            .expect("mkdir");
+        sys_mem
+            .mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}")).expect("p"))
+            .await
+            .expect("mkdir");
+        sys_mem
+            .write(
+                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/manifest.json")).expect("p"),
+                serde_json::json!({
+                    "schema_version": 1,
+                    "id": PKG_DESKTOP,
+                    "name": "Desktop",
+                    "version": "1.0.0",
+                    "entry": "index.html",
+                    "provides": [CONTRACT_SURFACE_DESKTOP],
+                    "capabilities": [CAP_WM]
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .await
+            .expect("desktop manifest");
+        sys_mem
+            .write(
+                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/index.html")).expect("p"),
+                b"<html>desktop</html>",
+            )
+            .await
+            .expect("desktop html");
+        let pm = Arc::new(ProcessManager::with_sys_tree(
+            Arc::clone(&facade),
+            Arc::new(SysTree::new(sys_mem, BTreeMap::new())),
+        ));
+
+        let space_backend = SpaceVfsBackend::for_space(Arc::clone(&facade), space);
+        space_backend
+            .mkdir(&VfsPath::parse("/docs").expect("p"))
+            .await
+            .expect("mkdir docs");
+        space_backend
+            .write(&VfsPath::parse("/docs/note.md").expect("p"), b"hello")
+            .await
+            .expect("write note");
+        let note_ref = space_backend
+            .resolve_object_ref(&VfsPath::parse("/docs/note.md").expect("p"))
+            .await
+            .expect("resolve note");
+
+        space_backend
+            .mkdir_with_policy(
+                &VfsPath::parse("/apps").expect("p"),
+                VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .expect("mkdir apps");
+        for (app_id, caps) in [
+            ("org.example.watchonly", vec![CAP_PUBSUB_WATCH]),
+            ("org.example.ephemeral", vec![CAP_PUBSUB_EPHEMERAL]),
+        ] {
+            let root = VfsPath::parse(&format!("/apps/{app_id}")).expect("p");
+            space_backend
+                .mkdir_with_policy(&root, VfsWritePolicy::ManagersOnly)
+                .await
+                .expect("mkdir app");
+            space_backend
+                .write(
+                    &root.join_segment("manifest.json").expect("p"),
+                    serde_json::json!({
+                        "schema_version": 1,
+                        "id": app_id,
+                        "name": app_id,
+                        "version": "1.0.0",
+                        "entry": "index.html",
+                        "capabilities": caps,
+                        "requested_mounts": [
+                            { "mount_point": "/docs", "space_subpath": "/docs", "writable": false }
+                        ]
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .await
+                .expect("write manifest");
+            space_backend
+                .write(
+                    &root.join_segment("index.html").expect("p"),
+                    b"<html>app</html>",
+                )
+                .await
+                .expect("write html");
+            pm.install_or_update_package(
+                space,
+                Some(space),
+                app_id,
+                vec![ApprovedMount {
+                    mount_point: "/docs".to_owned(),
+                    space_subpath: "/docs".to_owned(),
+                    writable: false,
+                }],
+                caps.into_iter().map(str::to_owned).collect(),
+                PackageAvailabilityScope::SpaceScoped,
+                1_000,
+            )
+            .await
+            .expect("install app");
+        }
+
+        let desktop = pm
+            .spawn_desktop(space, TargetKind::SpaceGraphical)
+            .await
+            .expect("desktop");
+        let watch_proc = pm
+            .spawn_app_from(desktop.pid, None, "org.example.watchonly")
+            .await
+            .expect("watch proc");
+        let eph_proc = pm
+            .spawn_app_from(desktop.pid, None, "org.example.ephemeral")
+            .await
+            .expect("ephemeral proc");
+
+        let bus = Arc::new(ServiceBusState::new());
+        let watch_conn = bus
+            .insert(
+                &facade,
+                watch_proc.pid,
+                space,
+                "org.example.watchonly".to_owned(),
+                SRV_PUBSUB.to_owned(),
+            )
+            .expect("watch conn");
+        let eph_conn = bus
+            .insert(
+                &facade,
+                eph_proc.pid,
+                space,
+                "org.example.ephemeral".to_owned(),
+                SRV_PUBSUB.to_owned(),
+            )
+            .expect("eph conn");
+
+        // 1. Watch-only PID calling `subscribe` MUST be rejected with PermissionDenied!
+        let mut sub_params = Map::new();
+        sub_params.insert("channel".to_owned(), Value::String("collab".to_owned()));
+        let err = handle_pubsub_call(
+            &facade,
+            &pm,
+            &bus,
+            &watch_conn,
+            "subscribe",
+            &sub_params,
+            None,
+        )
+        .await
+        .expect_err("watch-only PID must not subscribe to ephemeral channel");
+        assert_eq!(err.code, ClientErrorCode::PermissionDenied);
+
+        // 2. Ephemeral PID subscribes domain-wide (no `path`).
+        handle_pubsub_call(
+            &facade,
+            &pm,
+            &bus,
+            &eph_conn,
+            "subscribe",
+            &sub_params,
+            None,
+        )
+        .await
+        .expect("domain-wide subscribe");
+
+        let author = DeviceRef {
+            user: user.user_id,
+            device: device.device_id,
+        };
+        let presence_domain_wide = FabricEvent::EphemeralReceived(EphemeralMessage {
+            domain: space.default_domain(),
+            channel: "collab".to_owned(),
+            class: EphemeralClass::Presence,
+            object: None,
+            author,
+            payload: b"online".to_vec(),
+        });
+        let edit_delta_object = FabricEvent::EphemeralReceived(EphemeralMessage {
+            domain: space.default_domain(),
+            channel: "collab".to_owned(),
+            class: EphemeralClass::EditDelta,
+            object: Some(note_ref.object),
+            author,
+            payload: b"secret-delta".to_vec(),
+        });
+        let presence_object_scoped = FabricEvent::EphemeralReceived(EphemeralMessage {
+            domain: space.default_domain(),
+            channel: "collab".to_owned(),
+            class: EphemeralClass::Presence,
+            object: Some(note_ref.object),
+            author,
+            payload: b"cursor-in-secret-doc".to_vec(),
+        });
+
+        // Domain-wide unbound sub receives domain-wide Presence ONLY!
+        let ev_presence = bus.dispatch_fabric_event(&presence_domain_wide, &pm);
+        assert_eq!(ev_presence.len(), 1);
+        assert_eq!(ev_presence[0].pid, eph_proc.pid);
+
+        // Domain-wide unbound sub receives ZERO EditDelta or object-scoped Presence!
+        assert!(
+            bus.dispatch_fabric_event(&edit_delta_object, &pm)
+                .is_empty(),
+            "unbound subscription must NEVER receive EditDelta"
+        );
+        assert!(
+            bus.dispatch_fabric_event(&presence_object_scoped, &pm)
+                .is_empty(),
+            "unbound subscription must NEVER receive object-scoped payload"
+        );
+
+        // 3. Now subscribe with an explicit readable path `/docs/note.md` -> receives EditDelta!
+        let mut bound_params = Map::new();
+        bound_params.insert("channel".to_owned(), Value::String("collab".to_owned()));
+        bound_params.insert("path".to_owned(), Value::String("/docs/note.md".to_owned()));
+        handle_pubsub_call(
+            &facade,
+            &pm,
+            &bus,
+            &eph_conn,
+            "subscribe",
+            &bound_params,
+            None,
+        )
+        .await
+        .expect("object-bound subscribe");
+
+        let ev_bound = bus.dispatch_fabric_event(&edit_delta_object, &pm);
+        assert_eq!(ev_bound.len(), 1);
+        assert_eq!(
+            ev_bound[0].binary_payload.as_deref(),
+            Some(b"secret-delta".as_slice())
+        );
+
+        // 4. Revoke `/docs` mount -> mount revocation epoch bumps -> EditDelta immediately stops!
+        pm.revoke_process_mount(eph_proc.pid, "/docs")
+            .expect("revoke mount");
+        assert!(
+            bus.dispatch_fabric_event(&edit_delta_object, &pm)
+                .is_empty(),
+            "revoking mount must immediately halt object-bound ephemeral delivery"
+        );
     }
 }

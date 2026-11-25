@@ -276,6 +276,37 @@ fn narrow_unit_mounts(
     Ok(narrowed)
 }
 
+/// A3: Narrow a GUI Surface process strictly to its target `Surface` Unit's declared
+/// capabilities and requested mounts so a Surface never inherits Service/Oneshot unit privileges.
+fn narrow_package_to_surface_unit(
+    pkg: &mut ResolvedRunnablePackage,
+    target_unit_id: Option<&str>,
+) -> Result<String, VfsError> {
+    let unit = match target_unit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(uid) => pkg
+            .manifest
+            .unit(uid)
+            .filter(|u| u.kind == UnitKind::Surface)
+            .cloned()
+            .ok_or(VfsError::PermissionDenied)?,
+        None => pkg
+            .manifest
+            .units
+            .iter()
+            .find(|u| u.kind == UnitKind::Surface)
+            .cloned()
+            .ok_or(VfsError::PermissionDenied)?,
+    };
+    let allowed_unit_caps: BTreeSet<&str> = unit.capabilities.iter().map(String::as_str).collect();
+    pkg.approved_capabilities
+        .retain(|cap| allowed_unit_caps.contains(cap.as_str()));
+    pkg.approved_mounts = narrow_unit_mounts(&pkg.approved_mounts, &unit.requested_mounts)?;
+    pkg.manifest.entry = unit.entry;
+    pkg.manifest.ui_kit = unit.ui_kit;
+    pkg.manifest.launch_mode = unit.launch_mode;
+    Ok(unit.id)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProcessSummary {
     pub pid: u64,
@@ -1402,18 +1433,21 @@ impl ProcessManager {
         if !rescue_mode {
             self.reconcile_personal_cached().await?;
         }
-        let resolved = if rescue_mode {
-            resolve_runnable_package(
-                &self.fabric,
-                &self.sys,
-                &self.local_fs,
-                &self.catalog_cache,
-                space,
+        let (mut resolved, target_unit_id) = if rescue_mode {
+            (
+                resolve_runnable_package(
+                    &self.fabric,
+                    &self.sys,
+                    &self.local_fs,
+                    &self.catalog_cache,
+                    space,
+                    None,
+                    PKG_DESKTOP,
+                    true,
+                )
+                .await?,
                 None,
-                PKG_DESKTOP,
-                true,
             )
-            .await?
         } else {
             let bindings = list_bindings(&self.fabric, &self.local_fs, space).await?;
             if let Some(binding) = resolve_contract_binding(&bindings, CONTRACT_SURFACE_DESKTOP) {
@@ -1429,8 +1463,10 @@ impl ProcessManager {
                 )
                 .await
                 {
-                    Ok(pkg) if pkg.manifest.provides_contract(CONTRACT_SURFACE_DESKTOP) => pkg,
-                    _ => {
+                    Ok(pkg) if pkg.manifest.provides_contract(CONTRACT_SURFACE_DESKTOP) => {
+                        (pkg, binding.target_unit_id.clone())
+                    }
+                    _ => (
                         resolve_runnable_package(
                             &self.fabric,
                             &self.sys,
@@ -1441,24 +1477,29 @@ impl ProcessManager {
                             PKG_DESKTOP,
                             false,
                         )
-                        .await?
-                    }
+                        .await?,
+                        None,
+                    ),
                 }
             } else {
-                resolve_runnable_package(
-                    &self.fabric,
-                    &self.sys,
-                    &self.local_fs,
-                    &self.catalog_cache,
-                    space,
+                (
+                    resolve_runnable_package(
+                        &self.fabric,
+                        &self.sys,
+                        &self.local_fs,
+                        &self.catalog_cache,
+                        space,
+                        None,
+                        PKG_DESKTOP,
+                        false,
+                    )
+                    .await?,
                     None,
-                    PKG_DESKTOP,
-                    false,
                 )
-                .await?
             }
         };
         drop(_guard);
+        let unit_id = narrow_package_to_surface_unit(&mut resolved, target_unit_id.as_deref())?;
         let (_, launched) = self
             .build_and_register_process(
                 Some(space),
@@ -1466,7 +1507,7 @@ impl ProcessManager {
                 SpawnProcessOptions {
                     ppid: None,
                     kind: ProcessKind::Gui,
-                    unit_id: None,
+                    unit_id: Some(unit_id),
                     can_write_space: can_write,
                     safe_mode: rescue_mode,
                 },
@@ -1480,13 +1521,14 @@ impl ProcessManager {
         if app_id == PKG_DESKTOP || !is_reserved_system_package(app_id) {
             return Err(VfsError::PermissionDenied);
         }
-        let resolved = resolve_builtin_package(&self.sys, app_id).await?;
+        let mut resolved = resolve_builtin_package(&self.sys, app_id).await?;
         if resolved
             .manifest
             .provides_contract(CONTRACT_SURFACE_DESKTOP)
         {
             return Err(VfsError::PermissionDenied);
         }
+        let unit_id = narrow_package_to_surface_unit(&mut resolved, None)?;
         let (_, launched) = self
             .build_and_register_process(
                 None,
@@ -1494,7 +1536,7 @@ impl ProcessManager {
                 SpawnProcessOptions {
                     ppid: None,
                     kind: ProcessKind::Gui,
-                    unit_id: None,
+                    unit_id: Some(unit_id),
                     can_write_space: false,
                     safe_mode: false,
                 },
@@ -1520,7 +1562,7 @@ impl ProcessManager {
         if !desktop.safe_mode {
             self.reconcile_personal_cached().await?;
         }
-        let resolved = resolve_runnable_package(
+        let mut resolved = resolve_runnable_package(
             &self.fabric,
             &self.sys,
             &self.local_fs,
@@ -1538,6 +1580,7 @@ impl ProcessManager {
         {
             return Err(VfsError::PermissionDenied);
         }
+        let unit_id = narrow_package_to_surface_unit(&mut resolved, None)?;
         let (_, launched) = self
             .build_and_register_process(
                 Some(desktop_space),
@@ -1545,7 +1588,7 @@ impl ProcessManager {
                 SpawnProcessOptions {
                     ppid: Some(desktop_pid),
                     kind: ProcessKind::Gui,
-                    unit_id: None,
+                    unit_id: Some(unit_id),
                     can_write_space: can_write,
                     safe_mode: desktop.safe_mode,
                 },
@@ -1653,6 +1696,34 @@ impl ProcessManager {
         availability: PackageAvailabilityScope,
         installed_at_ms: u64,
     ) -> Result<PackageInstallOutcome, VfsError> {
+        Box::pin(self.install_or_update_package_checked(
+            target_space,
+            source_space,
+            app_id,
+            approved_mounts,
+            approved_capabilities,
+            availability,
+            installed_at_ms,
+            None,
+        ))
+        .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    )]
+    pub async fn install_or_update_package_checked(
+        &self,
+        target_space: SpaceId,
+        source_space: Option<SpaceId>,
+        app_id: &str,
+        approved_mounts: Vec<ApprovedMount>,
+        approved_capabilities: Vec<String>,
+        availability: PackageAvailabilityScope,
+        installed_at_ms: u64,
+        expected_source_hash_hex: Option<&str>,
+    ) -> Result<PackageInstallOutcome, VfsError> {
         let src_space = source_space.unwrap_or(target_space);
         let _guard = self.registry_lock.lock().await;
         self.reconcile_personal_cached().await?;
@@ -1668,6 +1739,7 @@ impl ProcessManager {
             approved_capabilities,
             availability,
             installed_at_ms,
+            expected_source_hash_hex,
         ))
         .await?;
         self.registry_generation.fetch_add(1, Ordering::AcqRel);
@@ -2039,7 +2111,10 @@ impl ProcessManager {
         let can_write = !info.frozen
             && !info.parent_access_blocked
             && matches!(info.local_role, Some(role) if role.can_edit());
-        let effective_writable = writable && can_write;
+        // A1: Mounting a child domain writable requires explicit PID CAP_DOMAINS_MANAGE,
+        // never CAP_DOMAINS_READ alone!
+        let pid_can_write_domains = proc_ref.has_capability(CAP_DOMAINS_MANAGE);
+        let effective_writable = writable && can_write && pid_can_write_domains;
         let norm_mp = mp.as_str().to_owned();
         {
             let sm = proc_ref
@@ -2304,7 +2379,7 @@ impl ProcessManager {
 
         let file_name = vfs_path.file_name().ok_or(VfsError::InvalidPath)?;
 
-        let resolved_pkg = Box::pin(resolve_runnable_package(
+        let mut resolved_pkg = Box::pin(resolve_runnable_package(
             &self.fabric,
             &self.sys,
             &self.local_fs,
@@ -2322,6 +2397,7 @@ impl ProcessManager {
         {
             return Err(VfsError::PermissionDenied);
         }
+        let unit_id = narrow_package_to_surface_unit(&mut resolved_pkg, None)?;
         let launch_mode = resolved_pkg.manifest.launch_mode;
         let resolved_source_space = resolved_pkg.source_space;
 
@@ -2384,7 +2460,7 @@ impl ProcessManager {
             SpawnProcessOptions {
                 ppid: Some(desktop_pid),
                 kind: ProcessKind::Gui,
-                unit_id: None,
+                unit_id: Some(unit_id),
                 can_write_space: can_write,
                 safe_mode: desktop.safe_mode,
             },

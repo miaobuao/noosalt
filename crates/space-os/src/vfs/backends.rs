@@ -252,6 +252,10 @@ impl SpaceVfsBackend {
                 return Err(VfsError::Conflict);
             }
             let entry = matches[0].clone();
+            // A4: Never silently hop into a foreign AccessDomain without explicit PID domain mount authorization!
+            if entry.target_domain != self.domain {
+                return Err(VfsError::PermissionDenied);
+            }
             parent_info = Some((cur_domain, cur_obj, entry.clone()));
             cur_domain = entry.target_domain;
             cur_obj = entry.target_object;
@@ -536,12 +540,6 @@ impl SpaceVfsBackend {
                     }
                 }
                 let proj = project_file(&recs);
-                if let Some(exp_hex) = expected_version_hex {
-                    let cur_hex = proj.current_record.map(|r| hex::encode(r.as_bytes()));
-                    if cur_hex.as_deref() != Some(exp_hex) {
-                        return Err(VfsError::Conflict);
-                    }
-                }
                 let parents = match explicit_parents {
                     Some(list) => {
                         let mut rids = Vec::with_capacity(list.len());
@@ -550,7 +548,21 @@ impl SpaceVfsBackend {
                         }
                         CanonicalSet::new(rids)
                     }
-                    None => CanonicalSet::new(proj.tips),
+                    None => match expected_version_hex {
+                        Some(exp_hex) => {
+                            // D4: Strict CAS MUST reject unresolved concurrent branches (`tips.len() != 1`)
+                            // and ONLY consume the explicitly observed parent tip!
+                            if proj.tips.len() != 1 {
+                                return Err(VfsError::Conflict);
+                            }
+                            let observed_tip = proj.tips[0];
+                            if hex::encode(observed_tip.as_bytes()) != exp_hex {
+                                return Err(VfsError::Conflict);
+                            }
+                            CanonicalSet::singleton(observed_tip)
+                        }
+                        None => CanonicalSet::new(proj.tips),
+                    },
                 };
                 let compression = if existing.flags.is_no_compress() {
                     BlobCompressionPolicy::Off
@@ -694,10 +706,15 @@ impl SpaceVfsBackend {
                     return Err(VfsError::Unsupported);
                 }
                 if let Some(ref exp_hex) = expected_version_hex {
-                    let (_, cur_ver, _, _) = self
-                        .object_meta(existing.domain, existing.object, NodeKind::File)
-                        .await?;
-                    if cur_ver.as_deref() != Some(exp_hex.as_str()) {
+                    let recs = self
+                        .fabric
+                        .list_object_records(existing.domain, existing.object)
+                        .await
+                        .map_err(map_fabric_err)?;
+                    let proj = project_file(&recs);
+                    if proj.tips.len() != 1
+                        || hex::encode(proj.tips[0].as_bytes()) != exp_hex.as_str()
+                    {
                         return Err(VfsError::Conflict);
                     }
                 }
@@ -766,18 +783,25 @@ impl SpaceVfsBackend {
                 .await
                 .map_err(map_fabric_err)?;
             let proj = project_file(&recs);
-            if let Some(ref exp_hex) = target.expected_version_hex {
-                let cur_hex = proj.current_record.map(|r| hex::encode(r.as_bytes()));
-                if cur_hex.as_deref() != Some(exp_hex.as_str()) {
-                    return Err(VfsError::Conflict);
+            let parents = match target.expected_version_hex.as_deref() {
+                Some(exp_hex) => {
+                    if proj.tips.len() != 1 {
+                        return Err(VfsError::Conflict);
+                    }
+                    let observed_tip = proj.tips[0];
+                    if hex::encode(observed_tip.as_bytes()) != exp_hex {
+                        return Err(VfsError::Conflict);
+                    }
+                    CanonicalSet::singleton(observed_tip)
                 }
-            }
+                None => CanonicalSet::new(proj.tips),
+            };
             let rid = self
                 .fabric
                 .append_record(AppendRecordRequest {
                     domain: target.domain,
                     object: obj,
-                    parents: CanonicalSet::new(proj.tips),
+                    parents,
                     subkey: None,
                     payload,
                     retained_refs: retained,
@@ -878,11 +902,18 @@ impl VfsBackend for SpaceVfsBackend {
             let proj = project_dir(node.domain, node.object, &recs);
             let mut out = Vec::with_capacity(proj.entries.len());
             for entry in proj.entries {
-                let (size, version_hex, write_policy, creator_user_hex) = self
-                    .object_meta(entry.target_domain, entry.target_object, entry.kind)
-                    .await
-                    .unwrap_or((0, None, None, None));
-                let readonly = self.is_domain_readonly(entry.target_domain).await;
+                // A4: Do not dereference or query metadata of cross-domain entries!
+                let (size, version_hex, write_policy, creator_user_hex, readonly) =
+                    if entry.target_domain != self.domain {
+                        (0, None, None, None, true)
+                    } else {
+                        let (sz, vh, wp, cr) = self
+                            .object_meta(entry.target_domain, entry.target_object, entry.kind)
+                            .await
+                            .unwrap_or((0, None, None, None));
+                        let ro = self.is_domain_readonly(entry.target_domain).await;
+                        (sz, vh, wp, cr, ro)
+                    };
                 out.push(VfsDirEntry {
                     name: entry.name,
                     kind: node_kind_to_vfs(entry.kind),
@@ -1485,11 +1516,10 @@ impl SpaceResourceBackend {
             .await
             .map_err(map_fabric_err)?;
         let proj = project_file(&recs);
-        if let Some(ref exp_hex) = expected_version_hex {
-            let cur_hex = proj.current_record.map(|r| hex::encode(r.as_bytes()));
-            if cur_hex.as_deref() != Some(exp_hex.as_str()) {
-                return Err(VfsError::Conflict);
-            }
+        if let Some(ref exp_hex) = expected_version_hex
+            && (proj.tips.len() != 1 || hex::encode(proj.tips[0].as_bytes()) != exp_hex.as_str())
+        {
+            return Err(VfsError::Conflict);
         }
         let flags = extract_object_genesis(&recs)
             .map(|g| NodeFlags(g.flags.0))
@@ -1658,12 +1688,19 @@ impl VfsBackend for SpaceResourceBackend {
                 .await
                 .map_err(map_fabric_err)?;
             let proj = project_file(&recs);
-            if let Some(exp_hex) = expected_version_hex {
-                let cur_hex = proj.current_record.map(|r| hex::encode(r.as_bytes()));
-                if cur_hex.as_deref() != Some(exp_hex) {
-                    return Err(VfsError::Conflict);
+            let parents = match expected_version_hex {
+                Some(exp_hex) => {
+                    if proj.tips.len() != 1 {
+                        return Err(VfsError::Conflict);
+                    }
+                    let observed_tip = proj.tips[0];
+                    if hex::encode(observed_tip.as_bytes()) != exp_hex {
+                        return Err(VfsError::Conflict);
+                    }
+                    CanonicalSet::singleton(observed_tip)
                 }
-            }
+                None => CanonicalSet::new(proj.tips),
+            };
             let flags = extract_object_genesis(&recs)
                 .map(|g| NodeFlags(g.flags.0))
                 .unwrap_or(NodeFlags::NONE);
@@ -1681,7 +1718,7 @@ impl VfsBackend for SpaceResourceBackend {
                 .append_record(AppendRecordRequest {
                     domain: self.domain,
                     object: self.object,
-                    parents: CanonicalSet::new(proj.tips),
+                    parents,
                     subkey: None,
                     payload,
                     retained_refs: retained,
