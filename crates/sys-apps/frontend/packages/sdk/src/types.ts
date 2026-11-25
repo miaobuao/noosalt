@@ -253,6 +253,22 @@ export interface VfsFileTip {
   size: number;
 }
 
+export interface VfsBeginWriteOptions extends CallOptions {
+  expectedVersionHex?: string | null;
+  totalSize?: number | null;
+}
+
+export interface VfsWriteSession {
+  sessionId: string;
+  maxChunkBytes: number;
+  chunkBytesHint: number;
+}
+
+export interface VfsWriteChunkAck {
+  sessionId: string;
+  receivedBytes: number;
+}
+
 export interface FileVersion {
   versionHex: string;
   authorUserHex: string;
@@ -285,6 +301,16 @@ export interface SysOpenResult {
   status: "opened" | "no_handler" | "cancelled";
   mime?: string | null;
   targetName?: string | null;
+}
+
+export interface BeginSaveAsOptions extends CallOptions {
+  totalSize?: number | null;
+}
+
+export interface SaveAsStreamSession {
+  sessionId: string;
+  maxChunkBytes: number;
+  chunkBytesHint: number;
 }
 
 export interface CrdtDocState {
@@ -365,13 +391,168 @@ export interface InviteCreateResult {
   restricted?: boolean;
 }
 
+export type ConversationKind = "SpaceChannel" | "Dm" | "PrivateGroup";
+export type ConversationDeliveryStatus = "Pending" | "CustodianStored" | "Delivered";
+export type EffectiveMessageDeliveryStatus = ConversationDeliveryStatus | "Read";
+
+export interface ConversationReceiptWatermark {
+  userHex: string;
+  upToMessageId: string;
+  upToSentAtMs: number;
+}
+
+export interface ConversationReceiptsResult {
+  delivered: ConversationReceiptWatermark[];
+  read: ConversationReceiptWatermark[];
+}
+
+export interface ConversationMarkReadResult {
+  conversationId: string;
+  upToMessageId: string;
+  upToSentAtMs: number;
+  deliveredDirect: number;
+  storedCustodians: number;
+  broadcast: boolean;
+}
+
+export interface RealtimeEventPayload {
+  kind: "delta" | "presence";
+  path: string;
+  domainHex: string;
+  resourceHex: string;
+  senderUserHex: string;
+  senderDeviceHex: string;
+  cursor?: number;
+  selectionEnd?: number;
+  status?: string;
+}
+
+export interface EventBusEventPayload {
+  topic: string;
+  senderAppId: string;
+  senderPid: number;
+  spaceHex: string;
+  publishedAtMs: number;
+  payload: unknown;
+}
+
+export interface UnitTriggerMatchInfo {
+  appId: string;
+  sourceSpaceHex?: string | null;
+  unitId: string;
+  unitKind: UnitKind;
+  activation: UnitActivation;
+  trigger: Record<string, unknown>;
+}
+
+export interface ConversationSummary {
+  conversationId: string;
+  kind: ConversationKind;
+  domainHex: string;
+  parentSpaceHex: string;
+  title: string;
+  participantUserHexes: string[];
+  createdAtMs: number;
+  parentAccessBlocked: boolean;
+  removedParticipantHexes: string[];
+  inviteDeliveryStatus?: ConversationDeliveryStatus;
+}
+
+export interface ConversationAttachmentRef {
+  name: string;
+  resourceHex: string;
+  size: number;
+}
+
+export interface ConversationAttachmentInput {
+  resourceHex: string;
+  name?: string | null;
+}
+
+export interface ConversationAttachmentUploadBeginParams {
+  conversationId: string;
+  name?: string | null;
+  totalSize?: number | null;
+}
+
+export interface ConversationAttachmentUploadSession {
+  uploadId: string;
+  maxChunkBytes: number;
+  chunkBytesHint: number;
+}
+
+export interface ConversationAttachmentUploadChunkParams {
+  uploadId: string;
+  offset: number;
+  bytes: Uint8Array;
+}
+
+export interface ConversationAttachmentUploadChunkAck {
+  uploadId: string;
+  receivedBytes: number;
+}
+
+export interface ConversationAttachmentRangeParams {
+  conversationId: string;
+  resourceHex: string;
+  offset: number;
+  len: number;
+}
+
+export interface ConversationAttachmentRangeChunk {
+  offset: number;
+  totalSize: number;
+  eof: boolean;
+  data: Uint8Array;
+}
+
+export interface ListConversationMessagesParams {
+  conversationId: string;
+  limit?: number;
+}
+
+export interface ConversationMessage {
+  messageId: string;
+  resourceHex: string;
+  authorUserHex: string;
+  authorDeviceHex: string;
+  body: string;
+  sentAtMs: number;
+  attachments: ConversationAttachmentRef[];
+  deliveryStatus: ConversationDeliveryStatus;
+}
+
+export interface CreatePrivateConversationResult {
+  conversation: ConversationSummary;
+  inviteFilePath: string;
+  inviteDeliveryStatus?: ConversationDeliveryStatus;
+}
+
+export interface SendConversationMessageResult {
+  message: ConversationMessage;
+  deduplicated: boolean;
+}
+
+export interface ServiceEvent {
+  connectionId: string;
+  serviceId: string;
+  appId?: string;
+  channel?: string;
+  senderUserHex?: string;
+  senderDeviceHex?: string;
+  payload: Uint8Array;
+  raw: Record<string, unknown>;
+}
+
 export interface NoosaltServiceConnection {
   readonly serviceId: string;
+  readonly connectionId: string;
   call<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
     opts?: CallOptions,
   ): Promise<T>;
+  onEvent(fn: (ev: ServiceEvent) => void): () => void;
   close(): Promise<void>;
 }
 
@@ -446,6 +627,15 @@ export interface NoosaltApi {
       expectedVersionHex: string | null,
       opts?: CallOptions,
     ) => Promise<string | null>;
+    beginWrite: (path: string, opts?: VfsBeginWriteOptions) => Promise<VfsWriteSession>;
+    writeChunk: (
+      sessionId: string,
+      offset: number,
+      data: Uint8Array,
+      opts?: CallOptions,
+    ) => Promise<VfsWriteChunkAck>;
+    commitWrite: (sessionId: string, opts?: CallOptions) => Promise<string | null>;
+    abortWrite: (sessionId: string, opts?: CallOptions) => Promise<void>;
     close: (handleId: number, opts?: CallOptions) => Promise<void>;
     readTips: (path: string, opts?: CallOptions) => Promise<VfsFileTip[]>;
     readVersionBytes: (
@@ -494,6 +684,18 @@ export interface NoosaltApi {
       content: string | Uint8Array | { text?: string; bytes?: Uint8Array },
       opts?: Record<string, unknown> & CallOptions,
     ) => Promise<OpenTarget | null>;
+    beginSaveAs: (
+      suggestedName: string,
+      opts?: BeginSaveAsOptions,
+    ) => Promise<SaveAsStreamSession | null>;
+    writeSaveAsChunk: (
+      sessionId: string,
+      offset: number,
+      data: Uint8Array,
+      opts?: CallOptions,
+    ) => Promise<VfsWriteChunkAck>;
+    commitSaveAsStream: (sessionId: string, opts?: CallOptions) => Promise<OpenTarget>;
+    abortSaveAs: (sessionId: string, opts?: CallOptions) => Promise<void>;
     requestMount: (
       mountPointOrOpts:
         | string

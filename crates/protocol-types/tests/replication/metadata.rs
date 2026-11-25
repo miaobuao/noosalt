@@ -185,6 +185,14 @@ fn metadata_scope_has_independent_fixed_width_schema_one_bytes() {
                 kind: ResourceKind::Directory,
             },
         ),
+        (
+            0,
+            2,
+            ReplicaMetadataScope::Inventory {
+                target,
+                kind: ResourceKind::AppendLog,
+            },
+        ),
         (1, 0xf6, ReplicaMetadataScope::Facts { target }),
     ] {
         let mut bytes = vec![0x84, 1, tag, 0x82];
@@ -194,7 +202,7 @@ fn metadata_scope_has_independent_fixed_width_schema_one_bytes() {
         strict(&scope, &bytes);
         assert_eq!(bytes.len(), ReplicaMetadataScope::ENCODED_LEN);
         assert_eq!(scope.target(), target);
-        for (offset, bad) in [(0, 0x83), (1, 0), (1, 2), (2, 2), (72, 2)] {
+        for (offset, bad) in [(0, 0x83), (1, 0), (1, 2), (2, 2), (72, 3)] {
             let mut corrupt = bytes.clone();
             corrupt[offset] = bad;
             assert!(ReplicaMetadataScope::from_canonical_bytes(&corrupt).is_err());

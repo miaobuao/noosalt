@@ -40,8 +40,10 @@ impl<R: Repository> ResourceSession<R> {
             {
                 return Err(IntentError::OutboxOperationConflict);
             }
-            return match existing.phase {
-                OutboxPhase::FailedClosed => Err(IntentError::OutboxRejected),
+            return match &existing.phase {
+                OutboxPhase::FailedClosed | OutboxPhase::Rejected(_) => {
+                    Err(IntentError::OutboxRejected)
+                }
                 _ => Ok(OutboxExecution::Queued(existing.status())),
             };
         }
@@ -120,8 +122,10 @@ impl<R: Repository> ResourceSession<R> {
             {
                 return Err(IntentError::OutboxOperationConflict);
             }
-            return match existing.phase {
-                OutboxPhase::FailedClosed => Err(IntentError::OutboxRejected),
+            return match &existing.phase {
+                OutboxPhase::FailedClosed | OutboxPhase::Rejected(_) => {
+                    Err(IntentError::OutboxRejected)
+                }
                 _ => Ok(OutboxExecution::Queued(existing.status())),
             };
         }
@@ -275,8 +279,10 @@ impl<R: Repository> ResourceSession<R> {
             {
                 return Err(IntentError::OutboxOperationConflict);
             }
-            return match existing.phase {
-                OutboxPhase::FailedClosed => Err(IntentError::OutboxRejected),
+            return match &existing.phase {
+                OutboxPhase::FailedClosed | OutboxPhase::Rejected(_) => {
+                    Err(IntentError::OutboxRejected)
+                }
                 _ => Ok(OutboxExecution::Queued(existing.status())),
             };
         }
@@ -388,8 +394,10 @@ impl<R: Repository> ResourceSession<R> {
             {
                 return Err(IntentError::OutboxOperationConflict);
             }
-            return match existing.phase {
-                OutboxPhase::FailedClosed => Err(IntentError::OutboxRejected),
+            return match &existing.phase {
+                OutboxPhase::FailedClosed | OutboxPhase::Rejected(_) => {
+                    Err(IntentError::OutboxRejected)
+                }
                 _ => Ok(OutboxExecution::Queued(existing.status())),
             };
         }
@@ -522,8 +530,10 @@ impl<R: Repository> ResourceSession<R> {
             {
                 return Err(IntentError::OutboxOperationConflict);
             }
-            return match existing.phase {
-                OutboxPhase::FailedClosed => Err(IntentError::OutboxRejected),
+            return match &existing.phase {
+                OutboxPhase::FailedClosed | OutboxPhase::Rejected(_) => {
+                    Err(IntentError::OutboxRejected)
+                }
                 _ => Ok(OutboxExecution::Queued(existing.status())),
             };
         }
@@ -623,8 +633,10 @@ impl<R: Repository> ResourceSession<R> {
             {
                 return Err(IntentError::OutboxOperationConflict);
             }
-            return match existing.phase {
-                OutboxPhase::FailedClosed => Err(IntentError::OutboxRejected),
+            return match &existing.phase {
+                OutboxPhase::FailedClosed | OutboxPhase::Rejected(_) => {
+                    Err(IntentError::OutboxRejected)
+                }
                 _ => Ok(OutboxExecution::Queued(existing.status())),
             };
         }
@@ -720,8 +732,10 @@ impl<R: Repository> ResourceSession<R> {
             {
                 return Err(IntentError::OutboxOperationConflict);
             }
-            return match existing.phase {
-                OutboxPhase::FailedClosed => Err(IntentError::OutboxRejected),
+            return match &existing.phase {
+                OutboxPhase::FailedClosed | OutboxPhase::Rejected(_) => {
+                    Err(IntentError::OutboxRejected)
+                }
                 _ => Ok(OutboxExecution::Queued(existing.status())),
             };
         }

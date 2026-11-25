@@ -1,11 +1,10 @@
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use iroh::{EndpointAddr, PublicKey, TransportAddr};
+use n0_future::task::AbortOnDropHandle;
 use n0_future::time::{Instant, sleep};
 use peer_workflows::{ClaimerInvitationPhase, EnrolleePairingPhase};
 use protocol_types::{AccessDomainId, EndpointId, InvitationId};
@@ -18,7 +17,7 @@ mod control;
 mod custody;
 mod domain;
 mod onboarding;
-mod peer;
+pub(crate) mod peer;
 mod resources;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -199,12 +198,9 @@ pub(crate) async fn run_sync_loop<
     inner: Arc<RuntimeInner<R, O>>,
 ) {
     let mut shutdown_rx = inner.subscribe_shutdown();
-    #[cfg(not(target_arch = "wasm32"))]
-    type SyncFuture =
-        Pin<Box<dyn Future<Output = (u64, EndpointId, Result<bool, RuntimeError>)> + Send>>;
-    #[cfg(target_arch = "wasm32")]
-    type SyncFuture = Pin<Box<dyn Future<Output = (u64, EndpointId, Result<bool, RuntimeError>)>>>;
-    let mut in_flight: FuturesUnordered<SyncFuture> = FuturesUnordered::new();
+    type SyncTaskHandle = AbortOnDropHandle<(u64, EndpointId, Result<bool, RuntimeError>)>;
+    let mut in_flight: FuturesUnordered<SyncTaskHandle> = FuturesUnordered::new();
+    let mut aux_tasks: FuturesUnordered<AbortOnDropHandle<()>> = FuturesUnordered::new();
     let mut enrollee_backoff: Option<(u32, Instant)> = None;
     let mut inv_backoff: BTreeMap<InvitationId, (u32, Instant)> = BTreeMap::new();
     let mut last_wake_seq: u64 = 0;
@@ -231,10 +227,10 @@ pub(crate) async fn run_sync_loop<
         // Evict stale-epoch or already-closed pooled connections without nesting locks.
         {
             let stale: Vec<_> = {
-                let mut conns = inner.peer_conns.lock().await;
+                let mut conns = inner.lock_peer_conns();
                 let keys: Vec<_> = conns
                     .iter()
-                    .filter(|(_, pooled)| pooled.epoch != current_epoch || pooled.conn.is_closed())
+                    .filter(|(_, pooled)| pooled.epoch != current_epoch || pooled.is_closed())
                     .map(|(ep, _)| *ep)
                     .collect();
                 keys.into_iter()
@@ -242,7 +238,7 @@ pub(crate) async fn run_sync_loop<
                     .collect()
             };
             for pooled in stale {
-                pooled.close();
+                pooled.try_close_or_spawn();
             }
         }
 
@@ -366,10 +362,15 @@ pub(crate) async fn run_sync_loop<
                 break;
             };
             let task_inner = Arc::clone(&inner);
-            in_flight.push(Box::pin(async move {
-                let res = Box::pin(peer::sync_one_peer(&task_inner, epoch, peer_ep)).await;
+            in_flight.push(AbortOnDropHandle::new(n0_future::task::spawn(async move {
+                let mut sd = task_inner.subscribe_shutdown();
+                let res = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut sd) => Err(RuntimeError::Shutdown),
+                    res = Box::pin(peer::sync_one_peer(&task_inner, epoch, peer_ep)) => res,
+                };
                 (epoch, peer_ep, res)
-            }));
+            })));
         }
 
         if *shutdown_rx.borrow() || inner.is_shutdown() {
@@ -388,61 +389,143 @@ pub(crate) async fn run_sync_loop<
         tokio::select! {
             biased;
             _ = wait_for_shutdown(&mut shutdown_rx) => break,
-            Some((epoch, peer_ep, res)) = in_flight.next(), if !in_flight.is_empty() => {
-                inner.update_state_if_active(|state| {
-                    let poll_interval = state.poll_interval;
-                    let completion = state.sync_state.complete_sync(epoch, peer_ep);
-                    if completion == SyncCompletion::Completed {
-                        match res {
-                            Ok(changed) => {
-                                state.peer_backoff.remove(&peer_ep);
-                                if changed {
+            Some(join_res) = in_flight.next(), if !in_flight.is_empty() => {
+                if let Ok((epoch, peer_ep, res)) = join_res {
+                    inner.update_state_if_active(|state| {
+                        let poll_interval = state.poll_interval;
+                        let completion = state.sync_state.complete_sync(epoch, peer_ep);
+                        if completion == SyncCompletion::Completed {
+                            match res {
+                                Ok(changed) => {
+                                    state.peer_backoff.remove(&peer_ep);
+                                    if changed
+                                        || state.sync_state.pending().contains(&peer_ep)
+                                        || state.peer_hints.contains_key(&peer_ep)
+                                    {
+                                        state.peer_idle.remove(&peer_ep);
+                                    } else {
+                                        let streak = state
+                                            .peer_idle
+                                            .get(&peer_ep)
+                                            .map(|(n, _)| *n)
+                                            .unwrap_or(0)
+                                            .saturating_add(1);
+                                        let delay = if state.pending_invitation_domains.is_empty() {
+                                            next_idle_delay(poll_interval, streak)
+                                        } else {
+                                            next_idle_delay(
+                                                poll_interval.min(PENDING_INVITATION_IDLE_CAP),
+                                                streak,
+                                            )
+                                            .min(PENDING_INVITATION_IDLE_CAP)
+                                        };
+                                        state
+                                            .peer_idle
+                                            .insert(peer_ep, (streak, Instant::now() + delay));
+                                    }
+                                }
+                                Err(_) => {
                                     state.peer_idle.remove(&peer_ep);
-                                } else {
-                                    let streak = state
-                                        .peer_idle
+                                    let failures = state
+                                        .peer_backoff
                                         .get(&peer_ep)
                                         .map(|(n, _)| *n)
                                         .unwrap_or(0)
                                         .saturating_add(1);
-                                    let delay = if state.pending_invitation_domains.is_empty() {
-                                        next_idle_delay(poll_interval, streak)
-                                    } else {
-                                        next_idle_delay(
-                                            poll_interval.min(PENDING_INVITATION_IDLE_CAP),
-                                            streak,
-                                        )
-                                        .min(PENDING_INVITATION_IDLE_CAP)
-                                    };
+                                    let delay = next_backoff_delay(state.backoff_base, failures);
                                     state
-                                        .peer_idle
-                                        .insert(peer_ep, (streak, Instant::now() + delay));
+                                        .peer_backoff
+                                        .insert(peer_ep, (failures, Instant::now() + delay));
+                                    if has_unrelayed_domain_outbox_for_endpoint(state, peer_ep) {
+                                        let task_inner = Arc::clone(&inner);
+                                        aux_tasks.push(AbortOnDropHandle::new(n0_future::task::spawn(async move {
+                                            let mut sd = task_inner.subscribe_shutdown();
+                                            tokio::select! {
+                                                biased;
+                                                _ = wait_for_shutdown(&mut sd) => {}
+                                                res = Box::pin(
+                                                    crate::actor::depot::outbox::relay_pending_outbox_via_blind_mailbox_inner(
+                                                        &task_inner,
+                                                    ),
+                                                ) => {
+                                                    #[expect(
+                                                        clippy::let_underscore_must_use,
+                                                        reason = "best-effort offline outbox relay on peer sync failure"
+                                                    )]
+                                                    let _ = res;
+                                                }
+                                            }
+                                        })));
+                                    }
                                 }
                             }
-                            Err(_) => {
-                                state.peer_idle.remove(&peer_ep);
-                                let failures = state
-                                    .peer_backoff
-                                    .get(&peer_ep)
-                                    .map(|(n, _)| *n)
-                                    .unwrap_or(0)
-                                    .saturating_add(1);
-                                let delay = next_backoff_delay(state.backoff_base, failures);
-                                state
-                                    .peer_backoff
-                                    .insert(peer_ep, (failures, Instant::now() + delay));
-                            }
                         }
-                    }
-                });
+                    });
+                }
             }
+            Some(_) = aux_tasks.next(), if !aux_tasks.is_empty() => {}
             () = inner.work_notify.notified() => {}
             () = sleep(next_sleep) => {}
         }
     }
 
-    drop(in_flight);
+    for task in &in_flight {
+        task.abort();
+    }
+    while in_flight.next().await.is_some() {}
+    for task in &aux_tasks {
+        task.abort();
+    }
+    while aux_tasks.next().await.is_some() {}
     inner.close_all_peer_connections().await;
+}
+
+fn has_unrelayed_domain_outbox_for_endpoint<R: InstallationRepository, O: ObjectRepository>(
+    state: &mut crate::actor::RuntimeState<R, O>,
+    peer_ep: EndpointId,
+) -> bool {
+    state.hydrate_blind_cursor_state();
+    let crate::actor::RuntimeState {
+        host,
+        blind_cursor_state,
+        ..
+    } = state;
+    let Some(host) = host.as_mut() else {
+        return false;
+    };
+    let Ok(ops) = host.pending_outbox_operations(None) else {
+        return false;
+    };
+    for op in ops {
+        if blind_cursor_state.blind_relayed_outbox.contains_key(&op) {
+            continue;
+        }
+        let Ok(status) = host.outbox_status(op) else {
+            continue;
+        };
+        if status.phase != peer_workflows::OutboxPhase::Prepared {
+            continue;
+        }
+        let protocol_types::control::ControlScope::Domain(domain) = status.scope else {
+            continue;
+        };
+        let Ok(session) = host.host().session() else {
+            continue;
+        };
+        let Ok(kernel) = session.kernel() else {
+            continue;
+        };
+        if let Ok(manager) = kernel.authority(domain).and_then(|auth| auth.manager())
+            && kernel
+                .identity(manager.host.user)
+                .ok()
+                .and_then(|id| id.current_device(manager.host.device).ok())
+                .is_some_and(|dev| dev.registration().endpoint == peer_ep)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn pending_enrollee_approver<R: InstallationRepository, O: ObjectRepository>(

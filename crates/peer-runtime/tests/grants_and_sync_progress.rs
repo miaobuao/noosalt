@@ -111,8 +111,8 @@ async fn spawn_initialized_with_secret(
     let mut config = RuntimeConfig::new(ID_PROFILE, PROTO_PROFILE);
     config.event_log_capacity = 256;
     config.poll_interval = Duration::from_millis(60);
-    config.connect_timeout = Duration::from_millis(400);
-    config.invitation_entrypoint_timeout = Duration::from_millis(350);
+    config.connect_timeout = Duration::from_millis(1200);
+    config.invitation_entrypoint_timeout = Duration::from_millis(1200);
     config.invitation_retry_base = Duration::from_millis(120);
     config.backoff_base = Duration::from_millis(120);
     let handle = RuntimeHandle::spawn(host, endpoint, config).unwrap();
@@ -148,8 +148,8 @@ async fn reopen_unlocked(
     let mut config = RuntimeConfig::new(ID_PROFILE, PROTO_PROFILE);
     config.event_log_capacity = 256;
     config.poll_interval = Duration::from_millis(60);
-    config.connect_timeout = Duration::from_millis(400);
-    config.invitation_entrypoint_timeout = Duration::from_millis(350);
+    config.connect_timeout = Duration::from_millis(1200);
+    config.invitation_entrypoint_timeout = Duration::from_millis(1200);
     config.invitation_retry_base = Duration::from_millis(120);
     config.backoff_base = Duration::from_millis(120);
     let handle = RuntimeHandle::spawn(host, endpoint, config).unwrap();

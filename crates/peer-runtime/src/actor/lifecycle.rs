@@ -23,11 +23,12 @@ use super::RuntimeHandle;
 use super::incoming::run_accept_loop;
 use super::state::{RuntimeInner, RuntimeState, wait_for_shutdown};
 use super::types::{
-    BodySyncPolicy, BoundedBodyCache, DomainAreaSubscription, GcPolicy, MAX_ACTIVE_REALTIME_CONNS,
-    MAX_CONCURRENT_HANDSHAKES, RuntimeConfig, RuntimeError, SyncPolicy,
+    BodySyncPolicy, BoundedBodyCache, DomainAreaSubscription, GcPolicy, MAX_ACTIVE_PEER_CONNS,
+    MAX_CONCURRENT_HANDSHAKES, RuntimeConfig, RuntimeError, SyncPolicy, current_unix_secs,
 };
 #[cfg(target_arch = "wasm32")]
 use super::web_storage::watch_storage_failure;
+use crate::blind_mailbox::BlindMailboxStore;
 use crate::cursor::{
     EventLog, ObservationBatch, ObserveScope, ProductEvent, RuntimeCursor, SyncCoordinatorState,
 };
@@ -60,6 +61,11 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             .as_deref()
             .map(local_repository::wasm::namespace_generation)
             .transpose()?;
+        let local_storage_class = config.blind_mailbox.local_storage_class();
+        let blind_mailbox = tokio::sync::Mutex::new(BlindMailboxStore::open(
+            config.blind_mailbox,
+            current_unix_secs().saturating_mul(1000),
+        )?);
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let inner = Arc::new(RuntimeInner {
             state: Mutex::new(RuntimeState {
@@ -86,6 +92,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 cached_authoritative_peers: None,
                 anti_entropy_cursor: None,
                 domain_anchors: BTreeMap::new(),
+                replicated_resources: BTreeMap::new(),
                 identity_profile: config.identity_profile,
                 protocol_profile: config.protocol_profile,
                 max_frame_bytes: config.max_frame_bytes,
@@ -98,6 +105,12 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 storage_namespace: config.storage_namespace,
                 #[cfg(target_arch = "wasm32")]
                 storage_generation,
+                local_storage_class,
+                peer_caps: BTreeMap::new(),
+                blind_cursor_state: Default::default(),
+                blind_cursor_hydrated: false,
+                active_streaming_imports: BTreeMap::new(),
+                aborted_streaming_imports: BTreeSet::new(),
                 storage_fault: None,
                 shutdown: false,
             }),
@@ -108,10 +121,14 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             work_notify: Notify::new(),
             shutdown_tx,
             handshake_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
-            realtime_incoming_permits: Arc::new(Semaphore::new(MAX_ACTIVE_REALTIME_CONNS)),
-            realtime_incoming_cancels: tokio::sync::Mutex::new(BTreeMap::new()),
-            peer_conns: tokio::sync::Mutex::new(BTreeMap::new()),
-            realtime_conns: tokio::sync::Mutex::new(BTreeMap::new()),
+            peer_incoming_permits: Arc::new(Semaphore::new(MAX_ACTIVE_PEER_CONNS)),
+            peer_incoming_cancels: Mutex::new(BTreeMap::new()),
+            peer_conns: Mutex::new(BTreeMap::new()),
+            peer_dial_locks: Mutex::new(BTreeMap::new()),
+            gossip_topic_neighbors: Mutex::new(BTreeMap::new()),
+            depot_hint_in_flight: Mutex::new(BTreeMap::new()),
+            blind_mailbox,
+            blind_outbox_flush_lock: tokio::sync::Mutex::new(()),
             enrollee_conn: tokio::sync::Mutex::new(None),
         });
 
@@ -137,6 +154,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 }
             };
             if unlocked {
+                state.hydrate_blind_cursor_state();
                 state.collect_sync_peers(local_ep);
             }
         });
@@ -513,6 +531,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 subject: Some(authed),
             });
             state.hydrate_pending_invitations();
+            state.hydrate_blind_cursor_state();
             state.collect_sync_peers(local_ep);
             Ok(authed)
         });
@@ -565,6 +584,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 domain: personal_summary.default_domain,
             });
             state.hydrate_pending_invitations();
+            state.hydrate_blind_cursor_state();
             state.collect_sync_peers(local_ep);
             Ok((store, subject))
         })?;
@@ -577,6 +597,11 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let (out, new_epoch) = self.inner.with_state(|state| {
             state.invalidate_authoritative_peers();
             state.domain_sync_index_cache.clear();
+            state.peer_caps.clear();
+            state.blind_cursor_state = Default::default();
+            state.blind_cursor_hydrated = false;
+            state.active_streaming_imports.clear();
+            state.aborted_streaming_imports.clear();
             let RuntimeState {
                 host,
                 entropy,
@@ -597,10 +622,13 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             Ok((lock_state, new_epoch))
         })?;
         self.inner.reset_gossip_topics();
+        self.inner.clear_all_gossip_neighbors();
         if !self.inner.try_clear_peer_conns() {
-            let inner = Arc::clone(&self.inner);
+            let inner = Arc::downgrade(&self.inner);
             spawn(async move {
-                inner.close_peer_connections_before_epoch(new_epoch).await;
+                if let Some(inner) = inner.upgrade() {
+                    inner.close_peer_connections_before_epoch(new_epoch).await;
+                }
             });
         }
         self.inner.work_notify.notify_waiters();
@@ -649,7 +677,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 OutboxExecution::Queued(status) => {
                     state.events.append(ProductEvent::OutboxUpdated {
                         operation: status.id,
-                        phase: status.phase,
+                        phase: status.phase.clone(),
                     });
                 }
             }
@@ -699,7 +727,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 OutboxExecution::Queued(status) => {
                     state.events.append(ProductEvent::OutboxUpdated {
                         operation: status.id,
-                        phase: status.phase,
+                        phase: status.phase.clone(),
                     });
                 }
             }
@@ -751,18 +779,17 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         // each join handle in the list until it finishes, even if this waiter
         // is cancelled and another clone has to complete shutdown.
         let mut tasks = self.tasks.lock().await;
-        self.inner.close_all_peer_connections().await;
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "gossip shutdown during runtime teardown is best-effort"
-        )]
-        let _ = self.inner.gossip.shutdown().await;
-        self.inner.endpoint.close().await;
+        let drained_conns = self.inner.drain_and_cancel_peer_connections();
         if let Some((_, mut conn, watch)) = self.inner.enrollee_conn.lock().await.take() {
             conn.close();
             drop(conn);
             tasks.push(watch);
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "gossip shutdown during runtime teardown is best-effort"
+        )]
+        let _ = self.inner.gossip.shutdown().await;
         while let Some(task) = tasks.last_mut() {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -771,6 +798,14 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             let _ = task.await;
             tasks.pop();
         }
+        for conn in drained_conns {
+            conn.close().await;
+        }
+        self.inner.close_all_peer_connections().await;
+        // iroh::Endpoint::close() is not cancel-safe: cancelling mid-drain leaves
+        // is_closing()==true && is_closed()==false so later close()/Drop::abort()
+        // early-return and permanently leak the bound UDP socket.
+        self.inner.endpoint.close().await;
         if let Ok(mut guard) = self.inner.state.lock() {
             guard.host = None;
             guard.invalidate_authoritative_peers();

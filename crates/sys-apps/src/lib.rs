@@ -52,17 +52,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundles_sdk_and_eight_multifile_system_apps() {
+    fn bundles_sdk_and_nine_multifile_system_apps() {
         let index = system_asset_index();
         assert!(index.iter().any(|m| m.path == "/sdk/noosalt.js"));
         assert!(index.iter().any(|m| m.path == "/sdk/loader.js"));
         assert!(index.iter().any(|m| m.path == "/sdk/ui.css"));
 
         let app_index = system_app_index();
-        assert_eq!(app_index.len(), 8);
+        assert_eq!(app_index.len(), 9);
         for app in [
             "com.noosalt.desktop",
             "com.noosalt.files",
+            "com.noosalt.chat",
             "com.noosalt.markdown",
             "com.noosalt.text-editor",
             "com.noosalt.members",

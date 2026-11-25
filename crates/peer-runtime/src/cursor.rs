@@ -83,6 +83,13 @@ pub enum ProductEvent {
         selection_end: u64,
         status: String,
     },
+    MemberChannelMessageReceived {
+        parent_domain: AccessDomainId,
+        app_id: String,
+        channel: String,
+        sender_subject: Subject,
+        payload: Vec<u8>,
+    },
     LocalRetired {
         subject: Subject,
     },
@@ -113,6 +120,7 @@ impl ProductEvent {
                 Self::ResourceUpdated { target, .. }
                 | Self::RealtimeDeltaReceived { target, .. }
                 | Self::RealtimePresenceReceived { target, .. } => target.domain == dom,
+                Self::MemberChannelMessageReceived { parent_domain, .. } => *parent_domain == dom,
                 Self::OperationUpdated {
                     domain, resource, ..
                 } => *domain == Some(dom) || resource.is_some_and(|r| r.domain == dom),
@@ -134,6 +142,9 @@ impl ProductEvent {
                 | Self::RealtimeDeltaReceived { target, .. }
                 | Self::RealtimePresenceReceived { target, .. } => {
                     target.domain == sp.default_domain()
+                }
+                Self::MemberChannelMessageReceived { parent_domain, .. } => {
+                    *parent_domain == sp.default_domain()
                 }
                 Self::OperationUpdated {
                     space,
@@ -164,6 +175,7 @@ impl ProductEvent {
                 | Self::PairingUpdated { .. }
                 | Self::InvitationUpdated { .. }
                 | Self::PeerSynced { .. }
+                | Self::MemberChannelMessageReceived { .. }
                 | Self::LocalRetired { .. } => false,
             },
         }

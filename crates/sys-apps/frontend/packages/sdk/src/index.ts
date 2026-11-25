@@ -1,9 +1,10 @@
-import type { NoosaltApi, NoosaltErrorCode } from "./types";
+import type { NoosaltApi, NoosaltErrorCode } from "./types.ts";
 
-export * from "./types";
-export * from "./pathUtil";
-export * from "./transferables";
-export * from "./prefs";
+export type * from "./types.ts";
+export * from "./pathUtil.ts";
+export * from "./transferables.ts";
+export * from "./prefs.ts";
+export * from "./conversations.ts";
 
 export const PKG_DESKTOP = "com.noosalt.desktop" as const;
 export const PKG_FILES = "com.noosalt.files" as const;
@@ -13,6 +14,7 @@ export const PKG_MEMBERS = "com.noosalt.members" as const;
 export const PKG_APP_STORE = "com.noosalt.app-store" as const;
 export const PKG_TERMINAL = "com.noosalt.terminal" as const;
 export const PKG_AGENT = "com.noosalt.agent" as const;
+export const PKG_CHAT = "com.noosalt.chat" as const;
 
 export const CONTRACT_SURFACE_DESKTOP = "com.noosalt.surface.desktop@1" as const;
 export const CONTRACT_BUILDER_STATIC = "com.noosalt.builder.static@1" as const;
@@ -32,6 +34,9 @@ export const CAP_MEMBERS_MANAGE = "com.noosalt.members@1:manage" as const;
 export const CAP_REALTIME = "com.noosalt.realtime@1" as const;
 export const CAP_NET_HTTP = "com.noosalt.net@1:http" as const;
 export const CAP_HOME_AGENT = "com.noosalt.home@1:agent" as const;
+export const CAP_CONVERSATIONS = "com.noosalt.conversations@1" as const;
+export const CAP_MEMBER_CHANNEL = "com.noosalt.member-channel@1" as const;
+export const CAP_EVENT_BUS = "com.noosalt.event-bus@1" as const;
 
 export class NoosaltError extends Error {
   readonly code: NoosaltErrorCode;

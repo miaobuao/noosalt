@@ -325,6 +325,14 @@ class HostRpcDispatcher {
     return (s == null || s.isEmpty) ? null : s;
   }
 
+  String _requireNonEmptyString(Map<String, dynamic> params, String key) {
+    final value = _optionalTrimmedString(params[key]);
+    if (value == null) {
+      throw ArgumentError('$key is required');
+    }
+    return value;
+  }
+
   BigInt? _parseOptionalBigInt(Object? raw) {
     if (raw is BigInt) return raw;
     if (raw is int) return BigInt.from(raw);
@@ -333,11 +341,61 @@ class HostRpcDispatcher {
     return null;
   }
 
+  BigInt? _parseOptionalNonNegativeBigInt(Object? raw, String key) {
+    if (raw == null) return null;
+    final BigInt? parsed;
+    if (raw is BigInt) {
+      parsed = raw;
+    } else if (raw is int) {
+      parsed = BigInt.from(raw);
+    } else if (raw is num) {
+      if (!raw.isFinite || raw != raw.truncateToDouble()) {
+        throw HostRpcException(
+          ClientErrorCodeDto.invalidInput,
+          '$key must be a non-negative integer',
+        );
+      }
+      parsed = BigInt.from(raw.toInt());
+    } else if (raw is String) {
+      parsed = BigInt.tryParse(raw.trim());
+    } else {
+      parsed = null;
+    }
+    if (parsed == null || parsed < BigInt.zero) {
+      throw HostRpcException(
+        ClientErrorCodeDto.invalidInput,
+        '$key must be a non-negative integer',
+      );
+    }
+    return parsed;
+  }
+
+  Uint8List _extractStreamingChunkParam(Map<String, dynamic> params) {
+    if (params.containsKey('base64') && params['base64'] != null) {
+      throw const HostRpcException(
+        ClientErrorCodeDto.invalidInput,
+        'base64 chunks are not supported; use raw binary framing',
+      );
+    }
+    final raw = params['data'] ?? params['bytes'];
+    if (raw == null) return Uint8List(0);
+    if (raw is Uint8List) return raw;
+    if (raw is List<int>) return Uint8List.fromList(raw);
+    if (raw is List) {
+      return Uint8List.fromList(raw.map((e) => (e as num).toInt()).toList());
+    }
+    throw const HostRpcException(
+      ClientErrorCodeDto.invalidInput,
+      'chunk data must be binary bytes',
+    );
+  }
+
   Uint8List _extractBytesParam(
     Map<String, dynamic> params, {
     String primaryKey = 'bytes',
   }) {
-    final primary = params[primaryKey];
+    final primary =
+        params[primaryKey] ?? (primaryKey == 'bytes' ? params['data'] : null);
     if (primary is Uint8List) return primary;
     if (primary is List<int>) return Uint8List.fromList(primary);
     if (primary is List) {
@@ -350,6 +408,24 @@ class HostRpcDispatcher {
       return Uint8List.fromList(utf8.encode(params['text'].toString()));
     }
     return Uint8List(0);
+  }
+
+  Map<String, Object?> _finishSaveAsTarget(
+    BigInt desktopPid,
+    BigInt callerPid,
+    OpenTargetDto target,
+  ) {
+    final targetWire = openTargetToMap(target);
+    if (callerPid != desktopPid) {
+      transportDelegate.pushEvent(desktopPid, 'wm-event', <String, Object?>{
+        'payload': <String, Object?>{
+          'kind': 'target-updated',
+          'pid': callerPid.toInt(),
+          'target': targetWire,
+        },
+      });
+    }
+    return targetWire;
   }
 
   String _launchModeWire(LaunchModeDto m) => switch (m) {
@@ -671,6 +747,24 @@ class HostRpcDispatcher {
     );
   }
 
+  void dispatchServiceEvent(ServiceEventDto ev) {
+    if (_disposed) return;
+    if (processForPid(ev.pid) == null) return;
+    Object? data;
+    try {
+      data = jsonDecode(ev.eventJson);
+    } catch (_) {
+      data = <String, Object?>{};
+    }
+    transportDelegate.pushEvent(ev.pid, 'srv-event', <String, Object?>{
+      'connectionId': ev.connectionId,
+      'serviceId': ev.serviceId,
+      'data': data,
+      if (ev.binaryPayload != null)
+        'payloadBase64': base64Encode(ev.binaryPayload!),
+    });
+  }
+
   /// Dispatch an authenticated RPC directly on behalf of [callerPid].
   /// Caller identity is bound to the per-process transport (never proxied).
   Future<Object?> dispatch(
@@ -695,6 +789,80 @@ class HostRpcDispatcher {
     }
     final pid = targetApp.pid;
     final desktopCanManageProcs = desk.capabilities.contains(capWm);
+
+    final rawConnId = params['__connectionId']?.toString().trim();
+    if (rawConnId != null &&
+        rawConnId.isNotEmpty &&
+        method != 'sys.connect' &&
+        method != 'sys.disconnect') {
+      final forwardedParams = Map<String, dynamic>.from(params)
+        ..remove('__connectionId');
+      Uint8List? binaryPayload;
+      for (final key in const ['bytes', 'payload', 'data', 'input']) {
+        if (forwardedParams.containsKey(key)) {
+          final raw = forwardedParams[key];
+          if (raw == null) {
+            forwardedParams.remove(key);
+            continue;
+          }
+          if (raw is Uint8List) {
+            binaryPayload = raw;
+            forwardedParams.remove(key);
+            break;
+          }
+          if (raw is List<int>) {
+            binaryPayload = Uint8List.fromList(raw);
+            forwardedParams.remove(key);
+            break;
+          }
+          if (raw is List) {
+            binaryPayload = Uint8List.fromList(
+              raw.map((e) => (e as num).toInt()).toList(),
+            );
+            forwardedParams.remove(key);
+            break;
+          }
+        }
+      }
+      if (binaryPayload == null && forwardedParams['payload'] is Map) {
+        final nested = Map<String, dynamic>.from(
+          forwardedParams['payload'] as Map,
+        );
+        for (final key in const ['bytes', 'data', 'input']) {
+          final raw = nested[key];
+          if (raw is Uint8List) {
+            binaryPayload = raw;
+            nested.remove(key);
+            break;
+          }
+        }
+        if (binaryPayload != null) {
+          if (nested.isEmpty) {
+            forwardedParams.remove('payload');
+          } else {
+            forwardedParams['payload'] = nested;
+          }
+        }
+      }
+      final resp = await controller.srvCall(
+        pid,
+        rawConnId,
+        method,
+        jsonEncode(forwardedParams),
+        binaryPayload: binaryPayload,
+        nodeId: nodeId,
+      );
+      final decodedResult =
+          resp.resultJson.trim().isEmpty ? null : jsonDecode(resp.resultJson);
+      if (resp.binaryPayload != null) {
+        final out = decodedResult is Map
+            ? Map<String, Object?>.from(decodedResult)
+            : <String, Object?>{};
+        out[resp.binaryKey ?? 'bytes'] = resp.binaryPayload!;
+        return out;
+      }
+      return decodedResult;
+    }
 
     switch (method) {
       case 'proc.spawn':
@@ -1035,17 +1203,70 @@ class HostRpcDispatcher {
           data: data,
           nodeId: nodeId,
         );
-        final targetWire = openTargetToMap(target);
-        if (pid != desk.pid) {
-          transportDelegate.pushEvent(desk.pid, 'wm-event', <String, Object?>{
-            'payload': <String, Object?>{
-              'kind': 'target-updated',
-              'pid': pid.toInt(),
-              'target': targetWire,
-            },
-          });
+        return _finishSaveAsTarget(desk.pid, pid, target);
+
+      case 'sys.beginSaveAs':
+        _requireCapability(targetApp, capIntentSaveAs);
+        final rawSuggested = params['suggestedName']?.toString().trim();
+        final picked = await uiDelegate.showSaveAs(suggestedName: rawSuggested);
+        if (picked == null) {
+          return null;
         }
-        return targetWire;
+        final totalSize = _parseOptionalNonNegativeBigInt(
+          params['totalSize'],
+          'totalSize',
+        );
+        final session = await controller.sysBeginSaveAs(
+          callerPid: pid,
+          dirSubpath: picked.dirSubpath,
+          fileName: picked.fileName,
+          totalSize: totalSize,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'sessionId': session.sessionId,
+          'maxChunkBytes': session.maxChunkBytes.toInt(),
+          'chunkBytesHint': session.chunkBytesHint.toInt(),
+        };
+
+      case 'sys.writeSaveAsChunk':
+        _requireCapability(targetApp, capIntentSaveAs);
+        final sessionId = _requireNonEmptyString(params, 'sessionId');
+        final offset =
+            _parseOptionalNonNegativeBigInt(params['offset'], 'offset') ??
+            BigInt.zero;
+        final data = _extractStreamingChunkParam(params);
+        final ack = await controller.sysWriteSaveAsChunk(
+          callerPid: pid,
+          sessionId: sessionId,
+          offset: offset,
+          data: data,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'sessionId': ack.sessionId,
+          'receivedBytes': ack.receivedBytes.toInt(),
+        };
+
+      case 'sys.commitSaveAsStream':
+        _requireCapability(targetApp, capIntentSaveAs);
+        final sessionId = _requireNonEmptyString(params, 'sessionId');
+        final target = await controller.sysCommitSaveAsStream(
+          callerPid: pid,
+          sessionId: sessionId,
+          nodeId: nodeId,
+        );
+        return _finishSaveAsTarget(desk.pid, pid, target);
+
+      case 'sys.abortSaveAs':
+        _requireCapability(targetApp, capIntentSaveAs);
+        final sessionId = _requireNonEmptyString(params, 'sessionId');
+        await controller.sysAbortSaveAs(
+          callerPid: pid,
+          sessionId: sessionId,
+          nodeId: nodeId,
+        );
+        return null;
 
       case 'sys.requestMount':
         final mp = params['mountPoint']?.toString() ?? '/space/shared';
@@ -1180,11 +1401,35 @@ class HostRpcDispatcher {
             .toList();
 
       case 'sys.connect':
-      case 'sys.disconnect':
-        throw const HostRpcException(
-          ClientErrorCodeDto.unsupported,
-          'service connection bus is not yet active',
+        final serviceId = params['serviceId']?.toString().trim() ?? '';
+        if (serviceId.isEmpty) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.invalidInput,
+            'serviceId is required',
+          );
+        }
+        final versionRange = _optionalTrimmedString(params['versionRange']);
+        final conn = await controller.srvConnect(
+          pid,
+          serviceId,
+          versionRange: versionRange,
+          nodeId: nodeId,
         );
+        return <String, Object?>{
+          'connectionId': conn.connectionId,
+          'serviceId': conn.serviceId,
+        };
+
+      case 'sys.disconnect':
+        final connectionId = params['connectionId']?.toString().trim() ?? '';
+        if (connectionId.isEmpty) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.invalidInput,
+            'connectionId is required',
+          );
+        }
+        await controller.srvDisconnect(pid, connectionId, nodeId: nodeId);
+        return null;
 
       case 'vfs.stat':
         final st = await controller.vfsStat(
@@ -1288,6 +1533,53 @@ class HostRpcDispatcher {
           expectedVersionHex: expectedVer,
           nodeId: nodeId,
         );
+
+      case 'vfs.beginWrite':
+        final path = _requirePathParam(params);
+        final expectedVer = params['expectedVersionHex']?.toString();
+        final totalSize = _parseOptionalNonNegativeBigInt(
+          params['totalSize'],
+          'totalSize',
+        );
+        final session = await controller.vfsBeginWrite(
+          pid,
+          path,
+          expectedVersionHex: expectedVer,
+          totalSize: totalSize,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'sessionId': session.sessionId,
+          'maxChunkBytes': session.maxChunkBytes.toInt(),
+          'chunkBytesHint': session.chunkBytesHint.toInt(),
+        };
+
+      case 'vfs.writeChunk':
+        final sessionId = _requireNonEmptyString(params, 'sessionId');
+        final offset =
+            _parseOptionalNonNegativeBigInt(params['offset'], 'offset') ??
+            BigInt.zero;
+        final data = _extractStreamingChunkParam(params);
+        final ack = await controller.vfsWriteChunk(
+          pid,
+          sessionId,
+          offset,
+          data,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'sessionId': ack.sessionId,
+          'receivedBytes': ack.receivedBytes.toInt(),
+        };
+
+      case 'vfs.commitWrite':
+        final sessionId = _requireNonEmptyString(params, 'sessionId');
+        return controller.vfsCommitWrite(pid, sessionId, nodeId: nodeId);
+
+      case 'vfs.abortWrite':
+        final sessionId = _requireNonEmptyString(params, 'sessionId');
+        await controller.vfsAbortWrite(pid, sessionId, nodeId: nodeId);
+        return null;
 
       case 'vfs.close':
         final handleId = _parseOptionalBigInt(params['handleId']);

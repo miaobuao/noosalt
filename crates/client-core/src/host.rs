@@ -1,27 +1,35 @@
 mod apps;
+mod conversations;
+mod event_bus;
 mod files;
 mod helpers;
 mod lifecycle;
+mod member_channel;
+mod realtime;
 mod recovery;
+mod service_bus;
 mod shell;
 mod spaces;
 mod state;
+mod streaming;
 
 pub use apps::{
     bindings_clear, bindings_list, bindings_set, pkg_inspect_catalog, pkg_install_or_update,
     pkg_list_catalog, pkg_list_installed, pkg_uninstall, proc_grant_mount, proc_grant_space_mount,
     proc_kill, proc_list, proc_revoke_mount, proc_spawn_app, proc_spawn_desktop,
-    proc_spawn_standalone_app, read_sys_asset, sync_personal_state, sys_commit_open,
-    sys_commit_save_as, sys_resolve_open,
+    proc_spawn_standalone_app, read_sys_asset, sync_personal_state, sys_abort_save_as,
+    sys_begin_save_as, sys_commit_open, sys_commit_save_as, sys_commit_save_as_stream,
+    sys_resolve_open, sys_write_save_as_chunk,
 };
 pub use files::{
     crdt_apply_edit, crdt_export_clean_snapshot, crdt_export_shallow_snapshot, crdt_open,
     create_directory, create_directory_in, file_history, list_directory, list_directory_by_ref,
     put_file_bytes, read_file_bytes, remove_entry, remove_entry_in, rename_entry, rename_entry_in,
-    save_file_bytes, vfs_close, vfs_file_history, vfs_list_mounts, vfs_merge_write, vfs_mkdir,
-    vfs_mkdir_scoped, vfs_open, vfs_read, vfs_read_range, vfs_read_scoped, vfs_read_tips,
-    vfs_read_version, vfs_readdir, vfs_readdir_scoped, vfs_remove, vfs_remove_scoped, vfs_rename,
-    vfs_rename_scoped, vfs_stat, vfs_stat_scoped, vfs_write, vfs_write_cas, vfs_write_scoped,
+    save_file_bytes, vfs_abort_write, vfs_begin_write, vfs_close, vfs_commit_write,
+    vfs_file_history, vfs_list_mounts, vfs_merge_write, vfs_mkdir, vfs_mkdir_scoped, vfs_open,
+    vfs_read, vfs_read_range, vfs_read_scoped, vfs_read_tips, vfs_read_version, vfs_readdir,
+    vfs_readdir_scoped, vfs_remove, vfs_remove_scoped, vfs_rename, vfs_rename_scoped, vfs_stat,
+    vfs_stat_scoped, vfs_write, vfs_write_cas, vfs_write_chunk, vfs_write_scoped,
     vfs_write_with_policy, vfs_write_with_policy_scoped, write_file_in,
 };
 pub(crate) use lifecycle::open_node_with_binding;
@@ -37,6 +45,7 @@ pub use recovery::{
     prepare_encrypted_recovery_card, prepare_recovery_card, recover_node_identity, reject_pairing,
     request_management_handover, reset_enrollee_pairing, retire_device,
 };
+pub use service_bus::{srv_call, srv_connect, srv_disconnect};
 pub use shell::{
     shell_exec, shell_pty_close, shell_pty_open, shell_pty_resize, shell_pty_transcript,
     shell_pty_write, shell_reset,

@@ -10,7 +10,7 @@ use protocol_types::{
 use replica_kernel::authority::{DomainChange, DomainGenesis, DomainProposal, Role};
 use replica_kernel::repository::{InstallationRepository, ObjectRepository, Repository};
 use replica_kernel::{
-    Appointment, Caller, ControlRecord, ControlStatus, Request, RuleError, SignedRequest,
+    Appointment, Caller, ControlRecord, ControlStatus, Request, RuleError, SignedRequest, Subject,
 };
 
 use crate::directories::DirectoryWriteIntent;
@@ -659,6 +659,50 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
+    pub fn prepare_realtime_broadcast(
+        &mut self,
+        domain: AccessDomainId,
+    ) -> Result<
+        (
+            protocol_types::envelope::PhaseSecretCommitment,
+            protocol_crypto::PhaseSecret,
+        ),
+        ProductError,
+    > {
+        self.prepare_realtime_broadcast_with_mode(domain, true)
+    }
+
+    pub fn prepare_realtime_broadcast_with_mode(
+        &mut self,
+        domain: AccessDomainId,
+        require_write: bool,
+    ) -> Result<
+        (
+            protocol_types::envelope::PhaseSecretCommitment,
+            protocol_crypto::PhaseSecret,
+        ),
+        ProductError,
+    > {
+        self.with_session_and_objects(|session, _, caller| {
+            let kernel = session.kernel()?;
+            let local = kernel.caller_subject(caller)?;
+            let authority = kernel.authority(domain)?;
+            authority.can_read_content(local.user)?;
+            if require_write {
+                let role = authority
+                    .member_role(local.user)?
+                    .ok_or(RuleError::NotAuthorized)?;
+                if role == Role::Viewer {
+                    return Err(RuleError::NotAuthorized.into());
+                }
+            }
+            let handle = kernel.open_phase_secret_handle(caller, domain)?;
+            let commitment = kernel.phase_secret_binding(&handle)?.commitment;
+            let secret = session.load_phase_secret(caller, &handle)?;
+            Ok((commitment, secret))
+        })
+    }
+
     pub fn authorize_realtime_peer(
         &mut self,
         peer: replica_kernel::Subject,
@@ -716,6 +760,30 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                 }
             }
             Ok(out)
+        })
+    }
+
+    pub fn receive_domain_management_request_from_verified_peer(
+        &mut self,
+        peer: Subject,
+        expected_identity_profile: protocol_types::IdentityProfileId,
+        default_protocol_profile: ProtocolProfileId,
+        request: replica_kernel::replication::ManagementSubmitRequest,
+        now_unix_secs: u64,
+        entropy: &mut impl EntropySource,
+    ) -> Result<replica_kernel::replication::ManagementSubmitResponse, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            Ok(
+                session.receive_domain_management_request_from_verified_peer(
+                    caller,
+                    peer,
+                    expected_identity_profile,
+                    default_protocol_profile,
+                    request,
+                    now_unix_secs,
+                    entropy,
+                )?,
+            )
         })
     }
 }

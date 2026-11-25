@@ -774,8 +774,16 @@ class LocalOriginServer {
         params = rawParams is Map
             ? Map<String, dynamic>.from(rawParams)
             : <String, dynamic>{};
+        params.remove('__connectionId');
+        final rawConnId = decoded.header['connectionId'];
+        if (rawConnId != null) {
+          params['__connectionId'] = rawConnId.toString();
+        }
         final binaryKey =
             decoded.header['binaryKey']?.toString() ?? 'bytes';
+        if (!const {'bytes', 'data', 'input', 'payload'}.contains(binaryKey)) {
+          throw FormatException('invalid binaryKey: $binaryKey');
+        }
         params[binaryKey] = decoded.payload;
       } else if (contentType.startsWith('application/json') ||
           contentType.isEmpty) {
@@ -788,6 +796,11 @@ class LocalOriginServer {
         params = rawParams is Map
             ? Map<String, dynamic>.from(rawParams)
             : <String, dynamic>{};
+        params.remove('__connectionId');
+        final rawConnId = decoded['connectionId'];
+        if (rawConnId != null) {
+          params['__connectionId'] = rawConnId.toString();
+        }
       } else {
         await _sendStatus(
           req.response,

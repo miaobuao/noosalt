@@ -25,6 +25,8 @@ pub(crate) use keys::envelope_for as envelope_for_slice;
 pub use keys::{DomainIndexHandle, KeyPublication, PhaseSecretHandle, PreparedKeyDistribution};
 mod files;
 pub use files::{DirectoryWritePlan, FileReadHandle, FileReadRequest, FileWritePlan};
+mod logs;
+pub use logs::LogWritePlan;
 mod reading;
 pub use reading::ReadHandle;
 mod work;

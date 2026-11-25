@@ -20,6 +20,8 @@ pub enum DeviceSigningPurpose {
     DomainInvitation,
     InvitationClaim,
     SignedGrant,
+    BlindEnvelope,
+    GossipRealtime,
 }
 
 impl DeviceSigningPurpose {
@@ -37,6 +39,8 @@ impl DeviceSigningPurpose {
             Self::DomainInvitation => SigningDomain::DomainInvitation,
             Self::InvitationClaim => SigningDomain::InvitationClaim,
             Self::SignedGrant => SigningDomain::SignedGrant,
+            Self::BlindEnvelope => SigningDomain::BlindEnvelope,
+            Self::GossipRealtime => SigningDomain::GossipRealtime,
         }
     }
 }

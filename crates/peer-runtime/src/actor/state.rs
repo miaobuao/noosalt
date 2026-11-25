@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::poll_fn;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -11,27 +11,32 @@ use iroh_gossip::Gossip;
 use n0_future::task::JoinHandle;
 use n0_future::time::Instant;
 use peer_transport::{PairingEnrolleeConnection, TransportEndpoint, TransportError};
-use peer_workflows::{ClaimerInvitationPhase, Host, ProductError, ResourceSession};
+use peer_workflows::{
+    BlindDepotCursorStateV1, ClaimerInvitationPhase, Host, ProductError, ResourceSession,
+};
 use protocol_crypto::EntropySource;
+use protocol_types::blind_mailbox::{PeerCapsV1, StorageClass};
 use protocol_types::recovery::CustodyActor;
 use protocol_types::{
-    AccessDomainId, DomainControlId, EndpointId, IdentityProfileId, IntentNonce, ObjectId,
-    ProtocolProfileId, ResourceId, ResourceKind, ResourceRef, UserId,
+    AccessDomainId, DomainControlId, EndpointId, FileImportId, IdentityProfileId, IntentNonce,
+    ObjectId, ProtocolProfileId, ResourceId, ResourceKind, ResourceRef, UserId,
 };
 use replica_kernel::repository::{InstallationRepository, ObjectRepository, RepositoryError};
-use replica_kernel::{Caller, RuleError};
+use replica_kernel::{Caller, RuleError, Subject};
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 
 use super::types::{
     BodySyncPolicy, BoundedBodyCache, CachedDomainSyncIndex, DomainAreaSubscription,
     DomainSyncIndexVersion, GcPolicy, MAX_ADDRS_PER_PEER, MAX_ANTI_ENTROPY_QUEUE_BATCH,
-    MAX_CACHED_SYNC_INDICES, MAX_UNLISTED_PEER_HINTS, PooledPeerConnection,
-    PooledRealtimeConnection, RuntimeError, SyncPolicy, product_to_transport, runtime_to_transport,
+    MAX_CACHED_SYNC_INDICES, MAX_UNLISTED_PEER_HINTS, PooledPeerConnection, RuntimeError,
+    SyncPolicy, product_to_transport, runtime_to_transport,
 };
 use crate::cursor::{EventLog, ProductEvent, RuntimeCursor, SyncCoordinatorState};
 use crate::entropy::OsEntropy;
 use crate::gossip::{OutboundGossipEvent, PeerSyncHints, SyncHintKind};
 use crate::sync::{self, DomainSyncProgress};
+
+const MAX_CACHED_PEER_CAPS: usize = 4096;
 
 pub(crate) struct RuntimeState<R: InstallationRepository, O: ObjectRepository> {
     pub host: Option<Host<R, O>>,
@@ -47,6 +52,8 @@ pub(crate) struct RuntimeState<R: InstallationRepository, O: ObjectRepository> {
     pub peer_backoff: BTreeMap<EndpointId, (u32, Instant)>,
     pub peer_idle: BTreeMap<EndpointId, (u32, Instant)>,
     pub peer_hints: BTreeMap<EndpointId, PeerSyncHints>,
+    pub local_storage_class: StorageClass,
+    pub peer_caps: BTreeMap<EndpointId, PeerCapsV1>,
     pub pending_space_roots: BTreeMap<AccessDomainId, ResourceId>,
     pub pending_invitation_domains: BTreeSet<AccessDomainId>,
     pub domain_sync_progress: BTreeMap<AccessDomainId, DomainSyncProgress>,
@@ -57,6 +64,7 @@ pub(crate) struct RuntimeState<R: InstallationRepository, O: ObjectRepository> {
     pub(crate) cached_authoritative_peers: Option<Arc<BTreeSet<EndpointId>>>,
     pub(crate) anti_entropy_cursor: Option<EndpointId>,
     pub domain_anchors: BTreeMap<AccessDomainId, DomainControlId>,
+    pub replicated_resources: BTreeMap<(AccessDomainId, ResourceId), BTreeSet<UserId>>,
     pub identity_profile: IdentityProfileId,
     pub protocol_profile: ProtocolProfileId,
     pub max_frame_bytes: usize,
@@ -73,6 +81,10 @@ pub(crate) struct RuntimeState<R: InstallationRepository, O: ObjectRepository> {
     pub storage_namespace: Option<String>,
     #[cfg(target_arch = "wasm32")]
     pub storage_generation: Option<local_repository::wasm::NamespaceGeneration>,
+    pub blind_cursor_state: BlindDepotCursorStateV1,
+    pub blind_cursor_hydrated: bool,
+    pub active_streaming_imports: BTreeMap<FileImportId, ResourceRef>,
+    pub aborted_streaming_imports: BTreeSet<FileImportId>,
     pub storage_fault: Option<RepositoryError>,
     pub shutdown: bool,
 }
@@ -107,6 +119,49 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
 
     pub(crate) fn invalidate_authoritative_peers(&mut self) {
         self.cached_authoritative_peers = None;
+    }
+
+    pub(crate) fn local_peer_caps(&self) -> PeerCapsV1 {
+        PeerCapsV1 {
+            storage_class: self.local_storage_class,
+        }
+    }
+
+    pub(crate) fn record_peer_caps(&mut self, endpoint: EndpointId, caps: PeerCapsV1) {
+        if !self.peer_caps.contains_key(&endpoint) && self.peer_caps.len() >= MAX_CACHED_PEER_CAPS {
+            let auth = self.authoritative_peer_endpoints();
+            let victim = self
+                .peer_caps
+                .keys()
+                .copied()
+                .find(|ep| !auth.contains(ep))
+                .or_else(|| self.peer_caps.keys().next().copied());
+            if let Some(victim) = victim {
+                self.peer_caps.remove(&victim);
+            }
+        }
+        self.peer_caps.insert(endpoint, caps);
+    }
+
+    pub(crate) fn mark_peer_not_custodian(&mut self, endpoint: EndpointId) {
+        self.record_peer_caps(
+            endpoint,
+            PeerCapsV1 {
+                storage_class: StorageClass::Ephemeral,
+            },
+        );
+    }
+
+    pub(crate) fn record_replicated_resource(
+        &mut self,
+        domain: AccessDomainId,
+        resource: ResourceId,
+        user: UserId,
+    ) {
+        self.replicated_resources
+            .entry((domain, resource))
+            .or_default()
+            .insert(user);
     }
 
     pub(crate) fn effective_domain_area(&self, domain: AccessDomainId) -> DomainAreaSubscription {
@@ -191,7 +246,7 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
                             continue;
                         }
                         match entry.kind {
-                            Some(ResourceKind::File) => {
+                            Some(ResourceKind::File | ResourceKind::AppendLog) => {
                                 resolved_files.insert(entry.target.resource);
                             }
                             Some(ResourceKind::Directory)
@@ -346,7 +401,7 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
         }
         deque.push_back(addr);
         if let Ok(pk) = iroh::PublicKey::from_bytes(endpoint.as_bytes()) {
-            let addrs: Vec<TransportAddr> = deque.iter().cloned().collect();
+            let addrs: Vec<TransportAddr> = deque.iter().rev().cloned().collect();
             self.memory_lookup
                 .set_endpoint_info(iroh::EndpointAddr::from_parts(pk, addrs));
         }
@@ -484,6 +539,22 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
         self.insert_peer_addr(endpoint, addr);
     }
 
+    pub(crate) fn hydrate_blind_cursor_state(&mut self) {
+        if self.blind_cursor_hydrated {
+            return;
+        }
+        let Some(host) = self.host.as_mut() else {
+            return;
+        };
+        if host.caller().is_err() {
+            return;
+        }
+        if let Ok(state) = host.load_blind_depot_cursor_state() {
+            self.blind_cursor_state = state;
+            self.blind_cursor_hydrated = true;
+        }
+    }
+
     pub(crate) fn hydrate_pending_invitations(&mut self) {
         let Some(host) = self.host.as_mut() else {
             return;
@@ -536,6 +607,8 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
     }
 }
 
+type PeerIncomingCancelMap = BTreeMap<EndpointId, (Subject, u64, watch::Sender<bool>)>;
+
 pub(crate) struct RuntimeInner<R: InstallationRepository, O: ObjectRepository> {
     pub state: Mutex<RuntimeState<R, O>>,
     pub endpoint: TransportEndpoint,
@@ -545,15 +618,36 @@ pub(crate) struct RuntimeInner<R: InstallationRepository, O: ObjectRepository> {
     pub work_notify: Notify,
     pub shutdown_tx: watch::Sender<bool>,
     pub handshake_permits: Arc<Semaphore>,
-    pub realtime_incoming_permits: Arc<Semaphore>,
-    pub realtime_incoming_cancels: tokio::sync::Mutex<BTreeMap<EndpointId, watch::Sender<bool>>>,
-    pub peer_conns: tokio::sync::Mutex<BTreeMap<EndpointId, PooledPeerConnection>>,
-    pub realtime_conns: tokio::sync::Mutex<BTreeMap<EndpointId, PooledRealtimeConnection>>,
+    pub peer_incoming_permits: Arc<Semaphore>,
+    pub peer_incoming_cancels: Mutex<PeerIncomingCancelMap>,
+    pub peer_conns: Mutex<BTreeMap<EndpointId, Arc<PooledPeerConnection>>>,
+    pub peer_dial_locks: Mutex<BTreeMap<EndpointId, Weak<tokio::sync::Mutex<()>>>>,
+    pub gossip_topic_neighbors: Mutex<BTreeMap<AccessDomainId, BTreeSet<EndpointId>>>,
+    pub depot_hint_in_flight: Mutex<BTreeMap<(EndpointId, AccessDomainId), bool>>,
+    pub blind_mailbox: tokio::sync::Mutex<crate::blind_mailbox::BlindMailboxStore>,
+    pub blind_outbox_flush_lock: tokio::sync::Mutex<()>,
     pub enrollee_conn:
         tokio::sync::Mutex<Option<(EndpointId, PairingEnrolleeConnection, JoinHandle<()>)>>,
 }
 
 impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
+    pub(crate) fn peer_dial_lock(&self, peer_ep: EndpointId) -> Arc<tokio::sync::Mutex<()>> {
+        match self.peer_dial_locks.lock() {
+            Ok(mut map) => {
+                if let Some(existing) = map.get(&peer_ep).and_then(Weak::upgrade) {
+                    return existing;
+                }
+                if map.len() >= 256 {
+                    map.retain(|_, weak| weak.strong_count() > 0);
+                }
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(peer_ep, Arc::downgrade(&lock));
+                lock
+            }
+            Err(_) => Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
     pub(crate) fn connect_timeout(&self) -> Duration {
         self.state
             .lock()
@@ -589,6 +683,39 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
             .unwrap_or(super::types::DEFAULT_REALTIME_IDLE_TIMEOUT)
     }
 
+    pub(crate) fn gossip_neighbor_count(&self, domain: AccessDomainId) -> usize {
+        self.gossip_topic_neighbors
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&domain).map(BTreeSet::len))
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn set_gossip_neighbor(&self, domain: AccessDomainId, peer: EndpointId, up: bool) {
+        if let Ok(mut map) = self.gossip_topic_neighbors.lock() {
+            if up {
+                map.entry(domain).or_default().insert(peer);
+            } else if let Some(set) = map.get_mut(&domain) {
+                set.remove(&peer);
+                if set.is_empty() {
+                    map.remove(&domain);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear_gossip_domain_neighbors(&self, domain: AccessDomainId) {
+        if let Ok(mut map) = self.gossip_topic_neighbors.lock() {
+            map.remove(&domain);
+        }
+    }
+
+    pub(crate) fn clear_all_gossip_neighbors(&self) {
+        if let Ok(mut map) = self.gossip_topic_neighbors.lock() {
+            map.clear();
+        }
+    }
+
     pub(crate) fn with_state<T>(
         &self,
         f: impl FnOnce(&mut RuntimeState<R, O>) -> Result<T, RuntimeError>,
@@ -619,9 +746,6 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
         })
     }
 
-    /// Polls a synchronous use of the current host view only when every
-    /// preceding Web mutation has committed. The state mutex is held through
-    /// the use, and no browser task can interleave until this poll returns.
     fn poll_committed_state<T>(
         &self,
         cx: &mut Context<'_>,
@@ -701,8 +825,6 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
         .await
     }
 
-    /// A transition may write even when it returns an error. Keep its outcome
-    /// private until those writes, including any concurrent writes, settle.
     pub(crate) async fn with_durable_transition<T>(
         &self,
         f: impl FnOnce(&mut RuntimeState<R, O>) -> Result<T, RuntimeError>,
@@ -884,6 +1006,13 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
             .unwrap_or(true)
     }
 
+    pub(crate) fn current_epoch(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|guard| guard.sync_state.epoch())
+            .unwrap_or(0)
+    }
+
     pub(crate) fn is_current_epoch(&self, epoch: u64) -> bool {
         self.state
             .lock()
@@ -970,6 +1099,59 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
         self.send_gossip(OutboundGossipEvent::DomainHint { domain, hint });
     }
 
+    pub(crate) fn notify_depot_hint(
+        &self,
+        parent_domain: AccessDomainId,
+        custodian_endpoint: EndpointId,
+        boot_epoch: u64,
+        depot_seq: u64,
+        storage_class: StorageClass,
+    ) {
+        self.send_gossip(OutboundGossipEvent::DepotHint {
+            parent_domain,
+            custodian_endpoint,
+            boot_epoch,
+            depot_seq,
+            storage_class,
+        });
+    }
+
+    pub(crate) async fn publish_blind_broadcast(
+        &self,
+        topic_domain: AccessDomainId,
+        envelope: protocol_types::blind_mailbox::BlindEnvelopeV1,
+    ) -> usize {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.send_gossip(OutboundGossipEvent::BlindBroadcast(Box::new(
+            crate::gossip::OutboundBlindBroadcast {
+                topic_domain,
+                envelope,
+                reply,
+            },
+        )));
+        rx.await.unwrap_or(0)
+    }
+
+    pub(crate) async fn broadcast_domain_realtime_gossip(
+        &self,
+        domain: AccessDomainId,
+        sender_subject: Subject,
+        envelope: crdt_doc::RealtimeEnvelope,
+        signature: protocol_types::Ed25519Signature,
+    ) -> usize {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.send_gossip(OutboundGossipEvent::DomainRealtime(Box::new(
+            crate::gossip::OutboundDomainRealtime {
+                domain,
+                sender_subject,
+                envelope,
+                signature,
+                reply,
+            },
+        )));
+        rx.await.unwrap_or(0)
+    }
+
     pub(crate) fn notify_user_gossip(&self) {
         self.send_gossip(OutboundGossipEvent::UserHint);
     }
@@ -1011,31 +1193,61 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
                 guard
                     .peer_addrs
                     .get(&endpoint)
-                    .map(|s| s.iter().cloned().collect())
+                    .map(|s| s.iter().rev().cloned().collect())
             })
             .unwrap_or_default()
     }
 
-    pub(crate) async fn close_all_peer_connections(&self) {
-        let drained = {
-            let mut guard = self.peer_conns.lock().await;
-            std::mem::take(&mut *guard)
-        };
-        for (_, conn) in drained {
-            conn.close();
+    pub(crate) fn lock_peer_conns(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<EndpointId, Arc<PooledPeerConnection>>> {
+        match self.peer_conns.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
         }
-        let drained_rt = {
-            let mut guard = self.realtime_conns.lock().await;
+    }
+
+    pub(crate) fn lock_peer_incoming_cancels(
+        &self,
+    ) -> std::sync::MutexGuard<'_, PeerIncomingCancelMap> {
+        match self.peer_incoming_cancels.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    pub(crate) fn drain_and_cancel_peer_connections(&self) -> Vec<Arc<PooledPeerConnection>> {
+        let drained = {
+            let mut guard = self.lock_peer_conns();
             std::mem::take(&mut *guard)
         };
-        for (_, conn) in drained_rt {
-            conn.close();
+        let drained_in = {
+            let mut guard = self.lock_peer_incoming_cancels();
+            std::mem::take(&mut *guard)
+        };
+        for conn in drained.values() {
+            conn.signal_cancel();
+        }
+        for (_, (_, _, tx)) in drained_in {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "inbound PeerLink loop may have already exited"
+            )]
+            let _ = tx.send(true);
+        }
+        drained.into_values().collect()
+    }
+
+    pub(crate) async fn close_all_peer_connections(&self) {
+        let drained = self.drain_and_cancel_peer_connections();
+        for conn in drained {
+            conn.close().await;
         }
     }
 
     pub(crate) async fn close_peer_connections_before_epoch(&self, min_epoch: u64) {
         let stale: Vec<_> = {
-            let mut guard = self.peer_conns.lock().await;
+            let mut guard = self.lock_peer_conns();
             let keys: Vec<_> = guard
                 .iter()
                 .filter(|(_, pooled)| pooled.epoch < min_epoch)
@@ -1045,22 +1257,29 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
                 .filter_map(|ep| guard.remove(&ep))
                 .collect()
         };
-        for conn in stale {
-            conn.close();
+        let stale_in: Vec<_> = {
+            let mut guard = self.lock_peer_incoming_cancels();
+            let keys: Vec<_> = guard
+                .iter()
+                .filter(|(_, (_, epoch, _))| *epoch < min_epoch)
+                .map(|(ep, _)| *ep)
+                .collect();
+            keys.into_iter()
+                .filter_map(|ep| guard.remove(&ep))
+                .collect()
+        };
+        for conn in &stale {
+            conn.signal_cancel();
         }
-        let stale_rt: Vec<_> = {
-            let mut guard = self.realtime_conns.lock().await;
-            let keys: Vec<_> = guard
-                .iter()
-                .filter(|(_, pooled)| pooled.epoch < min_epoch)
-                .map(|(ep, _)| *ep)
-                .collect();
-            keys.into_iter()
-                .filter_map(|ep| guard.remove(&ep))
-                .collect()
-        };
-        for conn in stale_rt {
-            conn.close();
+        for (_, _, tx) in stale_in {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "inbound PeerLink loop may have already exited"
+            )]
+            let _ = tx.send(true);
+        }
+        for conn in stale {
+            conn.close().await;
         }
     }
 
@@ -1070,21 +1289,104 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
             let drained = std::mem::take(&mut *guard);
             drop(guard);
             for (_, conn) in drained {
-                conn.close();
+                conn.try_close_or_spawn();
             }
         } else {
             cleared_all = false;
         }
-        if let Ok(mut guard) = self.realtime_conns.try_lock() {
+        if let Ok(mut guard) = self.peer_incoming_cancels.try_lock() {
             let drained = std::mem::take(&mut *guard);
             drop(guard);
-            for (_, conn) in drained {
-                conn.close();
+            for (_, (_, _, tx)) in drained {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "inbound PeerLink loop may have already exited"
+                )]
+                let _ = tx.send(true);
             }
         } else {
             cleared_all = false;
         }
         cleared_all
+    }
+
+    pub(crate) fn is_peer_domain_authorized(
+        &self,
+        domain: AccessDomainId,
+        peer_subject: Subject,
+    ) -> bool {
+        let Ok(guard) = self.state.lock() else {
+            return false;
+        };
+        let Ok(host) = guard.host() else {
+            return false;
+        };
+        let Ok(caller) = host.caller() else {
+            return false;
+        };
+        let Ok(session) = host.host().session() else {
+            return false;
+        };
+        let Ok(kernel) = session.kernel() else {
+            return false;
+        };
+        let Ok(local) = kernel.caller_subject(caller) else {
+            return false;
+        };
+        let Ok(auth) = kernel.authority(domain) else {
+            return false;
+        };
+        kernel
+            .identity(peer_subject.user)
+            .and_then(|id| id.current_device(peer_subject.device))
+            .is_ok()
+            && auth.can_read_content(local.user).is_ok()
+            && auth.can_read_content(peer_subject.user).is_ok()
+    }
+
+    pub(crate) fn evict_unauthorized_peers(&self, domain: AccessDomainId) {
+        let candidates: Vec<(EndpointId, Subject)> = {
+            let guard = self.lock_peer_conns();
+            guard
+                .iter()
+                .map(|(ep, pooled)| (*ep, pooled.peer_subject))
+                .collect()
+        };
+        let evict_eps: Vec<EndpointId> = candidates
+            .into_iter()
+            .filter_map(|(ep, peer_subject)| {
+                (!self.is_peer_domain_authorized(domain, peer_subject)).then_some(ep)
+            })
+            .collect();
+        if !evict_eps.is_empty() {
+            let removed: Vec<_> = {
+                let mut guard = self.lock_peer_conns();
+                evict_eps
+                    .into_iter()
+                    .filter_map(|ep| guard.remove(&ep))
+                    .collect()
+            };
+            for conn in removed {
+                conn.try_close_or_spawn();
+            }
+        }
+
+        let inbound_candidates: Vec<(EndpointId, Subject, watch::Sender<bool>)> = {
+            let guard = self.lock_peer_incoming_cancels();
+            guard
+                .iter()
+                .map(|(ep, (peer_subject, _, tx))| (*ep, *peer_subject, tx.clone()))
+                .collect()
+        };
+        for (_ep, peer_subject, tx) in inbound_candidates {
+            if !self.is_peer_domain_authorized(domain, peer_subject) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "inbound PeerLink loop may have already exited"
+                )]
+                let _ = tx.send(true);
+            }
+        }
     }
 
     pub(crate) async fn record_storage_fault(&self, error: RepositoryError) {
@@ -1105,9 +1407,9 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
         let _ = self.shutdown_tx.send(true);
         self.work_notify.notify_waiters();
         self.event_notify.notify_waiters();
-        // Stop already-open streams as well as new work. Bytes queued before
-        // the fault cannot be recalled; the host remains owned until close.
-        self.close_all_peer_connections().await;
+        for conn in self.drain_and_cancel_peer_connections() {
+            conn.try_close_or_spawn();
+        }
         #[expect(
             clippy::let_underscore_must_use,
             reason = "gossip shutdown during storage fault teardown is best-effort"
@@ -1146,12 +1448,16 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     }
 }
 
-pub(crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_for_watch_flag(rx: &mut watch::Receiver<bool>) {
     while !*rx.borrow() {
         if rx.changed().await.is_err() {
             break;
         }
     }
+}
+
+pub(crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    wait_for_watch_flag(rx).await;
 }
 
 pub(super) async fn with_session_caller_entropy<

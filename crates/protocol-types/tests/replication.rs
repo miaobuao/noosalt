@@ -154,15 +154,25 @@ fn management_request_scope_and_ceremony_operations_are_strict_and_disjoint() {
         ReplicaBodyScope, ReplicaCustodyScope, ReplicaMetadataScope, ReplicaResourceSealScope,
         ReplicaStreamScope,
     };
-    use protocol_types::{AccessDomainId, InvitationId, OperationId, PairingCeremonyId};
+    use protocol_types::{
+        AccessDomainId, InvitationId, OperationId, PairingCeremonyId, ResourceId, ResourceRef,
+    };
 
     let user = UserId::from_bytes([0x12; 32]);
     let domain = AccessDomainId::from_bytes([0x34; 32]);
+    let resource = ResourceRef {
+        domain,
+        resource: ResourceId::from_bytes([0x56; 32]),
+    };
     for scope in [
         ReplicaStreamScope::ManagementRequest(ControlScope::User(user)),
         ReplicaStreamScope::ManagementRequest(ControlScope::Domain(domain)),
         ReplicaStreamScope::UserCatalog(user),
         ReplicaStreamScope::DomainCatalog(domain),
+        ReplicaStreamScope::BlindDepot,
+        ReplicaStreamScope::MemberChannel,
+        ReplicaStreamScope::RealtimeCrdt(resource),
+        ReplicaStreamScope::PeerCaps,
     ] {
         let bytes = scope.to_canonical_bytes();
         assert!(bytes.len() <= ReplicaStreamScope::MAX_ENCODED_LEN);
@@ -171,6 +181,17 @@ fn management_request_scope_and_ceremony_operations_are_strict_and_disjoint() {
         assert!(ReplicaBodyScope::from_canonical_bytes(&bytes).is_err());
         assert!(ReplicaResourceSealScope::from_canonical_bytes(&bytes).is_err());
         assert!(ReplicaCustodyScope::from_canonical_bytes(&bytes).is_err());
+    }
+    // Malformed non-null tail on new unit/single-arg multiplexed scopes must fail closed.
+    for mut bad in [
+        ReplicaStreamScope::BlindDepot.to_canonical_bytes(),
+        ReplicaStreamScope::MemberChannel.to_canonical_bytes(),
+        ReplicaStreamScope::RealtimeCrdt(resource).to_canonical_bytes(),
+        ReplicaStreamScope::PeerCaps.to_canonical_bytes(),
+    ] {
+        let last = bad.len() - 1;
+        bad[last] = 0;
+        assert!(ReplicaStreamScope::from_canonical_bytes(&bad).is_err());
     }
 
     let raw = [0x91; 32];

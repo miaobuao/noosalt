@@ -8,11 +8,11 @@ use protocol_types::local::{LocalRecordPurpose, RecordRevision};
 use protocol_types::seal::HistorySealIndex;
 use protocol_types::{
     AccessDomainId, CanonicalSet, EntryId, EntryName, FactId, FileImportId, FileVersionId,
-    IntentNonce, OperationId, ProtocolProfileId, ResourceId, ResourceRef, ResourceWritePolicy,
-    UserId,
+    IntentNonce, OperationId, ProtocolProfileId, ResourceId, ResourceKind, ResourceRef,
+    ResourceWritePolicy, UserId,
 };
 use replica_kernel::authority::Role;
-use replica_kernel::files::{FileContentRef, ResourceMetadata};
+use replica_kernel::files::{FileContentRef, LogFact, ResourceMetadata};
 use replica_kernel::objects::{
     FileChunker, FileRangeReader, ManifestBuilder, ManifestDescriptor, ObjectError, seal_chunk,
     seal_manifest,
@@ -898,43 +898,61 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                     let Ok(handle) = kernel.open_read(caller, domain, resource, &proofs) else {
                         continue;
                     };
-                    let Ok(history) = kernel.file_history(&handle) else {
-                        continue;
-                    };
-                    let versions = history.versions();
-                    if versions.is_empty() {
-                        continue;
-                    }
-                    let mut has_child = BTreeSet::new();
-                    let mut root_by_fact = BTreeMap::new();
-                    for &fact_id in versions {
-                        if let Ok(fact) = kernel.read_fact(&handle, fact_id)
-                            && let ResourceMetadata::File(fv) = &fact.body().metadata
-                        {
-                            for &parent in fact.body().parents.as_slice() {
-                                has_child.insert(parent);
-                            }
-                            root_by_fact.insert(fact_id, fv.content.root_id());
-                        }
-                    }
-                    let mut need_fallback = false;
-                    for (&fact_id, &root_id) in &root_by_fact {
-                        if !has_child.contains(&fact_id) {
-                            keep_roots.insert(root_id);
-                            if !retention.has_complete_closure(root_id) {
-                                need_fallback = true;
+                    match kernel.resource_kind(&handle) {
+                        Ok(Some(ResourceKind::AppendLog)) => {
+                            let Ok(history) = kernel.log_history(&handle) else {
+                                continue;
+                            };
+                            for &fact_id in history.segments() {
+                                if let Ok(LogFact::AppendSegment(seg)) =
+                                    kernel.read_log_fact(&handle, fact_id)
+                                    && let Some(content) = seg.body.external_content()
+                                {
+                                    keep_roots.insert(content.root_id());
+                                }
                             }
                         }
-                    }
-                    if need_fallback {
-                        for &fact_id in versions.iter().rev() {
-                            if let Some(&root_id) = root_by_fact.get(&fact_id)
-                                && retention.has_complete_closure(root_id)
-                            {
-                                keep_roots.insert(root_id);
-                                break;
+                        Ok(Some(ResourceKind::File)) => {
+                            let Ok(history) = kernel.file_history(&handle) else {
+                                continue;
+                            };
+                            let versions = history.versions();
+                            if versions.is_empty() {
+                                continue;
+                            }
+                            let mut has_child = BTreeSet::new();
+                            let mut root_by_fact = BTreeMap::new();
+                            for &fact_id in versions {
+                                if let Ok(fact) = kernel.read_fact(&handle, fact_id)
+                                    && let ResourceMetadata::File(fv) = &fact.body().metadata
+                                {
+                                    for &parent in fact.body().parents.as_slice() {
+                                        has_child.insert(parent);
+                                    }
+                                    root_by_fact.insert(fact_id, fv.content.root_id());
+                                }
+                            }
+                            let mut need_fallback = false;
+                            for (&fact_id, &root_id) in &root_by_fact {
+                                if !has_child.contains(&fact_id) {
+                                    keep_roots.insert(root_id);
+                                    if !retention.has_complete_closure(root_id) {
+                                        need_fallback = true;
+                                    }
+                                }
+                            }
+                            if need_fallback {
+                                for &fact_id in versions.iter().rev() {
+                                    if let Some(&root_id) = root_by_fact.get(&fact_id)
+                                        && retention.has_complete_closure(root_id)
+                                    {
+                                        keep_roots.insert(root_id);
+                                        break;
+                                    }
+                                }
                             }
                         }
+                        Ok(Some(ResourceKind::Directory) | None) | Err(_) => continue,
                     }
                 }
             }
@@ -1428,7 +1446,7 @@ fn share_file_isolated_inner<R: Repository>(
     })
 }
 
-fn set_domain_member_only<R: Repository>(
+pub(super) fn set_domain_member_only<R: Repository>(
     session: &mut ResourceSession<R>,
     caller: &Caller,
     domain: AccessDomainId,
@@ -1781,7 +1799,7 @@ struct MountSpec<'a> {
     name: EntryName,
 }
 
-fn seal_whole_file_in_memory(
+pub(super) fn seal_whole_file_in_memory(
     domain: AccessDomainId,
     index: &DomainIndexKey,
     bytes: &[u8],

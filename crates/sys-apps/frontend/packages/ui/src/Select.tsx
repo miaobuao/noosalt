@@ -1,3 +1,4 @@
+import { createSignal } from "solid-js";
 import * as KobalteSelect from "@kobalte/core/select";
 import { Check, ChevronDown } from "lucide-solid";
 import { cn } from "./cn";
@@ -25,6 +26,9 @@ export interface NsSelectProps<T extends string = string> {
 }
 
 export function NsSelect<T extends string = string>(props: NsSelectProps<T>) {
+  const [portalMount, setPortalMount] = createSignal<Node | undefined>(
+    undefined,
+  );
   const selectedOption = () =>
     props.options.find((o) => o.value === props.value) ?? null;
 
@@ -57,6 +61,11 @@ export function NsSelect<T extends string = string>(props: NsSelectProps<T>) {
       )}
     >
       <KobalteSelect.Trigger
+        ref={(el: HTMLButtonElement) => {
+          // Mount the select dropdown inside any enclosing modal dialog so the dialog's
+          // `aria-hidden` and focus/pointer isolation do not hide the listbox options.
+          setPortalMount(el.closest('[role="dialog"]') ?? undefined);
+        }}
         id={props.id}
         aria-label={props["aria-label"]}
         data-testid={props["data-testid"]}
@@ -72,10 +81,10 @@ export function NsSelect<T extends string = string>(props: NsSelectProps<T>) {
           <ChevronDown size={14} aria-hidden="true" />
         </KobalteSelect.Icon>
       </KobalteSelect.Trigger>
-      <KobalteSelect.Portal>
+      <KobalteSelect.Portal mount={portalMount()}>
         <KobalteSelect.Content
           class={cn(
-            "z-1020 max-h-72 min-w-[var(--kb-popper-anchor-width)] overflow-y-auto rounded-ns-md border border-ns-border bg-ns-surface-high p-1 text-ns-ink shadow-[0_12px_32px_rgba(0,0,0,0.24)] outline-none",
+            "pointer-events-auto z-1020 max-h-72 min-w-[var(--kb-popper-anchor-width)] overflow-y-auto rounded-ns-md border border-ns-border bg-ns-surface-high p-1 text-ns-ink shadow-[0_12px_32px_rgba(0,0,0,0.24)] outline-none",
             props.contentClass,
           )}
         >

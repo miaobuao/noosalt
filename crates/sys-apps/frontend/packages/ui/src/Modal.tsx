@@ -20,6 +20,7 @@ export interface PromptModalProps {
 
 export function PromptModal(props: PromptModalProps) {
   const [val, setVal] = createSignal("");
+  let contentRef: HTMLDivElement | undefined;
   let inputRef: HTMLInputElement | undefined;
   let confirmRef: HTMLButtonElement | undefined;
 
@@ -41,10 +42,21 @@ export function PromptModal(props: PromptModalProps) {
         <Dialog.Overlay class="ns-modal-backdrop fixed inset-0 z-999 bg-ns-scrim" />
         <div class="pointer-events-none fixed inset-0 z-1000 flex items-center justify-center p-4">
           <Dialog.Content
+            ref={contentRef}
             class="ns-modal pointer-events-auto flex w-full max-w-[400px] flex-col gap-4 rounded-ns-xl bg-ns-surface-high p-6 text-ns-ink shadow-[0_12px_36px_rgba(0,0,0,0.22)] outline-none"
             onOpenAutoFocus={(e) => {
               e.preventDefault();
               requestAnimationFrame(() => {
+                // Do not steal focus if the user already moved focus to another control inside the modal.
+                const active = document.activeElement;
+                if (
+                  contentRef &&
+                  active instanceof Node &&
+                  contentRef.contains(active) &&
+                  active !== contentRef
+                ) {
+                  return;
+                }
                 if (props.hasInput && inputRef) {
                   inputRef.focus();
                   if (props.selectStem && inputRef.value) {

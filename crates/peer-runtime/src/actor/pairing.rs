@@ -541,7 +541,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 OutboxExecution::Queued(status) => {
                     events.append(ProductEvent::OutboxUpdated {
                         operation: status.id,
-                        phase: status.phase,
+                        phase: status.phase.clone(),
                     });
                 }
             }
@@ -555,6 +555,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         })?;
         self.inner.reconcile_gossip_topics();
         if matches!(out, OutboxExecution::Executed(_)) {
+            self.inner.evict_unauthorized_peers(domain);
             self.inner
                 .notify_domain_gossip(domain, SyncHintKind::DomainControlUpdated);
         }

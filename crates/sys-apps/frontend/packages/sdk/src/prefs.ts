@@ -1,4 +1,4 @@
-import type { NoosaltApi } from "./types";
+import type { NoosaltApi } from "./types.ts";
 
 export interface JsonPrefsStoreOptions<T> {
   path: string;

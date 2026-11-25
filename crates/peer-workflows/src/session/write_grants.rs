@@ -316,6 +316,21 @@ impl<R: Repository> ResourceSession<R> {
                             true
                         }
                     }
+                    Some(ResourceKind::AppendLog) => {
+                        if let Some((policy, creator)) = kernel.resource_write_policy(&handle)? {
+                            match policy {
+                                ResourceWritePolicy::DomainEditors => true,
+                                ResourceWritePolicy::ManagersOnly => false,
+                                ResourceWritePolicy::AuthorOnly => creator == subject.user,
+                                ResourceWritePolicy::Group(group) => authority
+                                    .groups()?
+                                    .get(&group)
+                                    .is_some_and(|members| members.contains(&subject.user)),
+                            }
+                        } else {
+                            true
+                        }
+                    }
                     None => true,
                 }
             } else {

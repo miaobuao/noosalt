@@ -5,13 +5,14 @@ use hkdf::Hkdf;
 use protocol_crypto::PhaseSecret;
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::envelope::PhaseSecretCommitment;
+use protocol_types::replication::ReplicaStreamScope;
 use protocol_types::{ResourceRef, Subject};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::CrdtError;
 
-pub const REALTIME_CRDT_ALPN: &[u8] = b"noosalt/realtime-crdt/1";
+pub const REALTIME_CRDT_HKDF_SALT: &[u8] = b"noosalt/realtime-crdt/1";
 pub const MAX_REALTIME_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -147,7 +148,7 @@ fn derive_realtime_key(
     target.domain.encode(&mut info);
     target.resource.encode(&mut info);
     phase_commitment.encode(&mut info);
-    let hkdf = Hkdf::<Sha256>::new(Some(REALTIME_CRDT_ALPN), phase_secret.expose_secret());
+    let hkdf = Hkdf::<Sha256>::new(Some(REALTIME_CRDT_HKDF_SALT), phase_secret.expose_secret());
     let mut key = Zeroizing::new([0_u8; 32]);
     hkdf.expand(&info.into_bytes(), &mut *key)
         .map_err(|_| CrdtError::Crypto)?;
@@ -210,12 +211,24 @@ pub fn open_realtime_payload(
     Ok(decoded)
 }
 
+pub fn decode_realtime_envelope_for_target(
+    target: ResourceRef,
+    frame: &[u8],
+) -> Result<RealtimeEnvelope, CrdtError> {
+    let envelope = RealtimeEnvelope::from_canonical_bytes(frame)?;
+    if envelope.target != target {
+        return Err(CrdtError::Unauthorized);
+    }
+    Ok(envelope)
+}
+
 pub async fn send_realtime_envelope(
     connection: &DeviceConnection,
     envelope: &RealtimeEnvelope,
 ) -> Result<(), CrdtError> {
+    let scope = ReplicaStreamScope::RealtimeCrdt(envelope.target).to_canonical_bytes();
     let mut stream = connection
-        .open_framed_stream(&envelope.target.to_canonical_bytes())
+        .open_framed_stream(&scope)
         .await
         .map_err(|e| CrdtError::Transport(e.to_string()))?;
     stream
@@ -239,10 +252,14 @@ pub async fn recv_realtime_envelope(
     connection: &DeviceConnection,
 ) -> Result<(ResourceRef, RealtimeEnvelope), CrdtError> {
     let (scope_bytes, mut stream) = connection
-        .accept_framed_stream(256)
+        .accept_framed_stream(ReplicaStreamScope::MAX_ENCODED_LEN)
         .await
         .map_err(|e| CrdtError::Transport(e.to_string()))?;
-    let target = ResourceRef::from_canonical_bytes(&scope_bytes)?;
+    let ReplicaStreamScope::RealtimeCrdt(target) =
+        ReplicaStreamScope::from_canonical_bytes(&scope_bytes)?
+    else {
+        return Err(CrdtError::Unauthorized);
+    };
     let Some(frame) = stream
         .recv_frame(MAX_REALTIME_FRAME_BYTES, std::future::pending())
         .await
@@ -252,10 +269,7 @@ pub async fn recv_realtime_envelope(
             "unexpected empty realtime stream".into(),
         ));
     };
-    let envelope = RealtimeEnvelope::from_canonical_bytes(&frame)?;
-    if envelope.target != target {
-        return Err(CrdtError::Unauthorized);
-    }
+    let envelope = decode_realtime_envelope_for_target(target, &frame)?;
     #[expect(
         clippy::let_underscore_must_use,
         reason = "best-effort FIN acknowledgement after valid envelope was already decoded"
@@ -344,10 +358,11 @@ mod tests {
         let id_profile = IdentityProfileId::from_bytes([0xd0; 32]);
 
         tokio::time::timeout(Duration::from_secs(10), async {
-            let ep_a = NetEndpoint::bind_alpns(loopback(), vec![REALTIME_CRDT_ALPN.to_vec()])
+            const PEER_LINK_ALPN: &[u8] = b"noosalt/replication/1";
+            let ep_a = NetEndpoint::bind_alpns(loopback(), vec![PEER_LINK_ALPN.to_vec()])
                 .await
                 .unwrap();
-            let ep_b = NetEndpoint::bind_alpns(loopback(), vec![REALTIME_CRDT_ALPN.to_vec()])
+            let ep_b = NetEndpoint::bind_alpns(loopback(), vec![PEER_LINK_ALPN.to_vec()])
                 .await
                 .unwrap();
             let peer_a = PeerFixture::new(11, ep_a.id());
@@ -365,7 +380,7 @@ mod tests {
             }
 
             let (conn_a, conn_b) = tokio::join!(
-                ep_a.connect_alpn(ep_b.addr(), REALTIME_CRDT_ALPN),
+                ep_a.connect_alpn(ep_b.addr(), PEER_LINK_ALPN),
                 ep_b.accept(),
             );
             let (obs_a, wa) = ObservedConnection::observe(conn_a.unwrap());
@@ -381,7 +396,7 @@ mod tests {
                     &caller_a,
                     profile,
                     peer_b.subject,
-                    REALTIME_CRDT_ALPN,
+                    PEER_LINK_ALPN,
                     &mut TestEntropy(0x91),
                 )
                 .unwrap();
@@ -391,7 +406,7 @@ mod tests {
                     &caller_b,
                     profile,
                     peer_a.subject,
-                    REALTIME_CRDT_ALPN,
+                    PEER_LINK_ALPN,
                     &mut TestEntropy(0x92),
                 )
                 .unwrap();

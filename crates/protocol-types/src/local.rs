@@ -86,6 +86,14 @@ pub enum LocalRecordPurpose {
     KeyDistributionShard,
     /// Encrypted local store of off-chain single-resource write delegation grants.
     WriteResourceGrant,
+    /// Encrypted local binding between a parent collaborative Space and a private conversation domain.
+    ConversationLink,
+    /// Encrypted local monotonic delivery and read watermark state per private conversation.
+    ConversationReceiptState,
+    /// Durable local blind-depot delivery outbox and persisted custodian delivery state.
+    BlindOutbox,
+    /// Persisted incremental pull cursors, TTL dedup set, and management outbox relay index per `(custodian, parent_domain)`.
+    BlindDepotCursor,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -118,6 +126,10 @@ impl WireValue for LocalRecordPurpose {
             Self::SessionSnapshot => 24,
             Self::KeyDistributionShard => 25,
             Self::WriteResourceGrant => 26,
+            Self::ConversationLink => 27,
+            Self::ConversationReceiptState => 28,
+            Self::BlindOutbox => 29,
+            Self::BlindDepotCursor => 30,
         });
     }
 
@@ -150,6 +162,10 @@ impl WireValue for LocalRecordPurpose {
             24 => Ok(Self::SessionSnapshot),
             25 => Ok(Self::KeyDistributionShard),
             26 => Ok(Self::WriteResourceGrant),
+            27 => Ok(Self::ConversationLink),
+            28 => Ok(Self::ConversationReceiptState),
+            29 => Ok(Self::BlindOutbox),
+            30 => Ok(Self::BlindDepotCursor),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -334,6 +350,43 @@ mod tests {
             LocalRecordPurpose::from_canonical_bytes(&[0x18, 26]),
             Ok(LocalRecordPurpose::WriteResourceGrant)
         );
-        assert!(LocalRecordPurpose::from_canonical_bytes(&[0x18, 27]).is_err());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn conversation_link_purpose_has_canonical_tag_27() {
+        assert_eq!(
+            LocalRecordPurpose::ConversationLink.to_canonical_bytes(),
+            [0x18, 27]
+        );
+        assert_eq!(
+            LocalRecordPurpose::from_canonical_bytes(&[0x18, 27]),
+            Ok(LocalRecordPurpose::ConversationLink)
+        );
+        assert_eq!(
+            LocalRecordPurpose::ConversationReceiptState.to_canonical_bytes(),
+            [0x18, 28]
+        );
+        assert_eq!(
+            LocalRecordPurpose::from_canonical_bytes(&[0x18, 28]),
+            Ok(LocalRecordPurpose::ConversationReceiptState)
+        );
+        assert_eq!(
+            LocalRecordPurpose::BlindOutbox.to_canonical_bytes(),
+            [0x18, 29]
+        );
+        assert_eq!(
+            LocalRecordPurpose::from_canonical_bytes(&[0x18, 29]),
+            Ok(LocalRecordPurpose::BlindOutbox)
+        );
+        assert_eq!(
+            LocalRecordPurpose::BlindDepotCursor.to_canonical_bytes(),
+            [0x18, 30]
+        );
+        assert_eq!(
+            LocalRecordPurpose::from_canonical_bytes(&[0x18, 30]),
+            Ok(LocalRecordPurpose::BlindDepotCursor)
+        );
+        assert!(LocalRecordPurpose::from_canonical_bytes(&[0x18, 31]).is_err());
     }
 }

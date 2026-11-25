@@ -682,14 +682,21 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       .evaluateAll((els) => els.map((e) => e.getAttribute("data-app-launch")));
     assert(
       channelLaunchIds.join(",") ===
-        "com.noosalt.files,com.noosalt.members,com.noosalt.app-store,com.noosalt.terminal,com.noosalt.markdown,com.noosalt.text-editor",
-      `Expected Space-First sidebar channels [com.noosalt.files,com.noosalt.members,com.noosalt.app-store,com.noosalt.terminal,com.noosalt.markdown,com.noosalt.text-editor], got ${JSON.stringify(channelLaunchIds)}`,
+        "com.noosalt.files,com.noosalt.chat,com.noosalt.members,com.noosalt.app-store,com.noosalt.terminal,com.noosalt.markdown,com.noosalt.text-editor",
+      `Expected Space-First sidebar channels [com.noosalt.files,com.noosalt.chat,com.noosalt.members,com.noosalt.app-store,com.noosalt.terminal,com.noosalt.markdown,com.noosalt.text-editor], got ${JSON.stringify(channelLaunchIds)}`,
     );
     const channelGlyphsOk = await desktopFrame
-      .locator("#spaceSidebar [data-app-launch] svg")
-      .evaluateAll((svgs) => svgs.length === 6);
-    assert(channelGlyphsOk, "Expected all 6 built-in Space sidebar channels to render crisp SVG glyphs");
+      .locator("#spaceSidebar [data-app-launch] img")
+      .evaluateAll(
+        (imgs) =>
+          imgs.length === 7 &&
+          imgs.every((img) =>
+            (img.getAttribute("src") || "").startsWith("data:image/svg+xml;base64,"),
+          ),
+      );
+    assert(channelGlyphsOk, "Expected all 7 built-in Space sidebar channels to render SVG data-URL icons");
     for (const lazyApp of [
+      "com.noosalt.chat",
       "com.noosalt.terminal",
       "com.noosalt.members",
       "com.noosalt.markdown",
@@ -812,7 +819,15 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       await dirInput.waitFor({ timeout: 15000 });
       await dirInput.fill(dirName);
       if (writePolicy) {
-        await filesFrame.locator("#folderWritePolicySelect").selectOption(writePolicy);
+        const policyLabels = {
+          domain_editors: "All members (default)",
+          author_only: "Author only",
+          managers_only: "Managers only",
+        };
+        await filesFrame.locator("#folderWritePolicySelect").click();
+        await filesFrame
+          .getByRole("option", { name: policyLabels[writePolicy] || writePolicy, exact: true })
+          .click();
       }
       await filesFrame.locator(".ns-modal").getByRole("button", { name: "Create", exact: true }).click();
       const dirBtn = filesFrame.locator("#entries").getByRole("button", { name: dirName, exact: true }).first();
@@ -939,7 +954,9 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       .first();
     const customCard = storeFrame.locator('[data-pkg-id="org.example.custom-editor"]');
     await customCard.waitFor({ timeout: 20000 });
-    await customCard.getByText("Not Installed", { exact: true }).waitFor({ timeout: 15000 });
+    await customCard
+      .locator('[data-pkg-install="org.example.custom-editor"]')
+      .waitFor({ timeout: 15000 });
     const storeIconSrc = await customCard.locator("img").first().getAttribute("src");
     assert(
       (storeIconSrc || "").startsWith("data:image/svg+xml;base64,"),
@@ -954,7 +971,9 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await page.getByText("File Handlers").waitFor({ timeout: 10000 });
     await page.getByRole("button", { name: "Install", exact: true }).click();
 
-    await customCard.getByText("Installed", { exact: true }).waitFor({ timeout: 20000 });
+    await customCard
+      .locator('[data-pkg-uninstall="org.example.custom-editor"]')
+      .waitFor({ timeout: 20000 });
     const customDockBtn = desktopFrame.locator('[data-app-launch="org.example.custom-editor"]');
     await customDockBtn.waitFor({ timeout: 20000 });
     const customDockIcon = await customDockBtn.locator("img").first().getAttribute("src");
@@ -1013,7 +1032,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       .locator('#appDrawer [data-window-app="org.example.custom-editor"] [data-window-close]')
       .first()
       .click();
-    await page.keyboard.press("Escape");
+    await desktopFrame.locator("#appDrawerCloseBtn").click();
     await desktopFrame.locator("#appDrawer").waitFor({ state: "detached", timeout: 5000 });
     await desktopFrame.locator('[data-app-launch="org.example.custom-editor"]').click();
     await customFrame.locator("#snap").getByText("SNAP_V1").waitFor({ timeout: 20000 });
@@ -1023,9 +1042,11 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     );
 
     await desktopFrame.locator('[data-app-launch="com.noosalt.app-store"]').click();
-    await customCard.getByText("Update Available", { exact: true }).waitFor({ timeout: 20000 });
+    await customCard
+      .locator('[data-pkg-update="org.example.custom-editor"]')
+      .waitFor({ timeout: 20000 });
 
-    // 10. Reset Default Bindings + Uninstall org.example.custom-editor -> disappears from Space Apps & recommended banner surfaces it.
+    // 10. Reset Default Bindings + Uninstall org.example.custom-editor -> disappears from Space Apps & App Store sidebar badge surfaces it.
     await storeFrame.locator("#tabDefaultsBtn").click();
     const clearBtn = storeFrame.locator('[data-clear-pref*=".md"]').first();
     await clearBtn.waitFor({ timeout: 15000 });
@@ -1033,13 +1054,17 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await storeFrame.locator("#tabPackagesBtn").click();
     await storeFrame.locator('[data-pkg-uninstall="org.example.custom-editor"]').click();
 
-    await customCard.getByText("Not Installed", { exact: true }).waitFor({ timeout: 20000 });
+    await customCard
+      .locator('[data-pkg-install="org.example.custom-editor"]')
+      .waitFor({ timeout: 20000 });
     await sleep(250);
     assert(
       (await desktopFrame.locator('[data-app-launch="org.example.custom-editor"]').count()) === 0,
       "Uninstalled app must disappear from Space Apps sidebar",
     );
-    await desktopFrame.locator("#spaceRecommendBanner").waitFor({ state: "visible", timeout: 10000 });
+    await desktopFrame
+      .locator('#spaceSidebar [data-app-launch="com.noosalt.app-store"] [aria-label="1"]')
+      .waitFor({ state: "visible", timeout: 10000 });
 
     await desktopFrame.locator('[data-app-launch="com.noosalt.files"]').click();
     await filesFrame.locator("#breadcrumbs button").first().click();
@@ -1065,7 +1090,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     if ((await membersClose.count()) > 0) {
       await membersClose.first().click();
     }
-    await page.keyboard.press("Escape");
+    await desktopFrame.locator("#appDrawerCloseBtn").click();
     await desktopFrame.locator("#appDrawer").waitFor({ state: "detached", timeout: 10000 });
 
     // Open Documents section lists open Text Editor document tabs directly in the sidebar.
@@ -1117,18 +1142,18 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await desktopFrame.locator("#permPopover").waitFor({ state: "detached", timeout: 10000 });
 
     await filesFrame.locator("#viewListBtn").click();
-    await filesFrame.locator("#entries.view-list").waitFor({ timeout: 10000 });
+    await filesFrame.locator('#viewListBtn[aria-pressed="true"]').waitFor({ timeout: 10000 });
     await filesFrame.locator("#viewGridBtn").click();
-    await filesFrame.locator("#entries.view-grid").waitFor({ timeout: 10000 });
+    await filesFrame.locator('#viewGridBtn[aria-pressed="true"]').waitFor({ timeout: 10000 });
     const notesTile = filesFrame
       .locator(".entry-tile")
       .filter({ has: filesFrame.getByRole("button", { name: "notes.md", exact: true }) })
       .first();
     await notesTile.hover();
     await notesTile.getByRole("button", { name: "Quick Look", exact: true }).click();
-    await filesFrame.locator(".ql-modal .ql-text").getByText("hello-os-kernel").waitFor({ timeout: 10000 });
+    await filesFrame.getByRole("dialog").locator("pre").getByText("hello-os-kernel").waitFor({ timeout: 10000 });
     await page.keyboard.press("Escape");
-    await filesFrame.locator(".ql-modal").waitFor({ state: "detached", timeout: 10000 });
+    await filesFrame.getByRole("dialog").waitFor({ state: "detached", timeout: 10000 });
 
     // Sidebar collapse -> mini-rail -> expand.
     await desktopFrame.locator("#sidebarToggleBtn").click();
@@ -1138,8 +1163,8 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
 
     // Split View with 2+ open panes -> 2 visible panes + draggable divider.
     await desktopFrame.locator("#layoutSplitBtn").click();
-    await desktopFrame.locator(".windows-host.mode-split").waitFor({ timeout: 10000 });
-    await desktopFrame.locator(".split-divider").waitFor({ timeout: 10000 });
+    await desktopFrame.locator("#windowsHost.flex-row").waitFor({ timeout: 10000 });
+    await desktopFrame.locator("#windowsHost .cursor-col-resize").waitFor({ timeout: 10000 });
     assert(
       (await desktopFrame.locator(".ws-pane:not(.hidden)").count()) === 2,
       "Expected Split View to display exactly 2 panes side-by-side",
@@ -1147,7 +1172,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
 
     // Back to Single View -> 1 visible pane, and all background panes stay alive when switched back.
     await desktopFrame.locator("#layoutSingleBtn").click();
-    await desktopFrame.locator(".windows-host.mode-single").waitFor({ timeout: 10000 });
+    await desktopFrame.locator("#windowsHost.flex-col").waitFor({ timeout: 10000 });
     assert(
       (await desktopFrame.locator(".ws-pane:not(.hidden)").count()) === 1,
       "Expected Single View to show 1 visible pane",
@@ -1172,7 +1197,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
 
     // Resize to mobile (390x844) -> compact shell + single-pane + M3 bottom nav + slide-over Space drawer + Quick Switcher.
     await page.setViewportSize({ width: 390, height: 844 });
-    await desktopFrame.locator(".windows-host.mode-single").waitFor({ timeout: 15000 });
+    await desktopFrame.locator("#windowsHost.flex-col").waitFor({ timeout: 15000 });
     await desktopFrame.locator("#mobileNavBar").waitFor({ state: "visible", timeout: 10000 });
     const mobileBarBox = await desktopFrame.locator("#mobileNavBar").boundingBox();
     assert(

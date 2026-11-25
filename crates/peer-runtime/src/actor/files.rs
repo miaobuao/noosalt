@@ -4,10 +4,13 @@ use peer_workflows::product::{
     BatchFileMetaEntry, DirectoryListing, DomainSummary, FileHistoryListing, FileReadResult,
     FileSaveReceipt, SealedWholeFile, SpaceSummary, execute_leased_file_read, seal_whole_file,
 };
-use peer_workflows::{IntentError, ProductError};
+use peer_workflows::{
+    FileImportOrigin, FileImportStatus, IntentError, LogSegmentSummary, ProductError,
+};
 use protocol_types::{
-    AccessDomainId, EntryId, EntryName, FactId, FileImportId, FileVersionId, OperationId,
-    ResourceKind, ResourceRef, ResourceWritePolicy, SpaceId, UserId,
+    AccessDomainId, EntryId, EntryName, FactId, FileImportId, FileVersionId, LogEventRoot,
+    OperationId, ResourceId, ResourceKind, ResourceRef, ResourceWritePolicy, SpaceId, StorageEpoch,
+    UserId,
 };
 use replica_kernel::RuleError;
 use replica_kernel::authority::Role;
@@ -24,6 +27,7 @@ use crate::entropy::OsEntropy;
 use crate::gossip::SyncHintKind;
 
 const PRESEAL_MIN_BYTES: usize = 16 * 1024;
+pub const MAX_STREAMING_FILE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 'static>
     RuntimeHandle<R, O>
@@ -1054,6 +1058,404 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         }
     }
 
+    pub async fn read_file_range_on_demand(
+        &self,
+        target: ResourceRef,
+        version: FileVersionId,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, RuntimeError> {
+        let end = offset
+            .checked_add(len)
+            .ok_or(RuntimeError::Product(ProductError::InvalidInput))?;
+        self.read_file_range_committed(target, version, offset..end)
+            .await
+    }
+
+    pub fn create_append_log(
+        &self,
+        target: ResourceRef,
+        write_policy: ResourceWritePolicy,
+    ) -> Result<FactId, RuntimeError> {
+        let out = self.inner.with_state(|state| {
+            let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
+            let RuntimeState {
+                host,
+                entropy,
+                events,
+                ..
+            } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let fact = host.create_append_log(target, profile, write_policy, entropy)?;
+            events.append(ProductEvent::ResourceUpdated {
+                target,
+                version: Some(fact),
+            });
+            Ok(fact)
+        })?;
+        self.inner.notify_domain_gossip(
+            target.domain,
+            SyncHintKind::ResourcesUpdated(vec![(target.resource, ResourceKind::AppendLog)]),
+        );
+        Ok(out)
+    }
+
+    pub fn create_mounted_append_log(
+        &self,
+        operation: OperationId,
+        parent_directory: ResourceRef,
+        name: EntryName,
+        log_resource: ResourceId,
+        write_policy: ResourceWritePolicy,
+    ) -> Result<FactId, RuntimeError> {
+        let target = ResourceRef {
+            domain: parent_directory.domain,
+            resource: log_resource,
+        };
+        let out = self.inner.with_state(|state| {
+            let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
+            let RuntimeState {
+                host,
+                entropy,
+                events,
+                ..
+            } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let fact = host.create_mounted_append_log(
+                operation,
+                parent_directory,
+                name,
+                log_resource,
+                profile,
+                write_policy,
+                entropy,
+            )?;
+            events.append(ProductEvent::OperationUpdated {
+                operation,
+                domain: Some(parent_directory.domain),
+                space: None,
+                resource: Some(target),
+            });
+            events.append(ProductEvent::ResourceUpdated {
+                target,
+                version: Some(fact),
+            });
+            events.append(ProductEvent::ResourceUpdated {
+                target: parent_directory,
+                version: None,
+            });
+            Ok(fact)
+        })?;
+        self.inner.notify_domain_gossip(
+            parent_directory.domain,
+            SyncHintKind::ResourcesUpdated(vec![
+                (log_resource, ResourceKind::AppendLog),
+                (parent_directory.resource, ResourceKind::Directory),
+            ]),
+        );
+        Ok(out)
+    }
+
+    pub fn append_log_segment(
+        &self,
+        target: ResourceRef,
+        storage_epoch: StorageEpoch,
+        event_count: u32,
+        event_root: LogEventRoot,
+        payload: &[u8],
+        extra_parents: &[FactId],
+    ) -> Result<FactId, RuntimeError> {
+        let out = self.inner.with_state(|state| {
+            let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
+            let RuntimeState {
+                host,
+                entropy,
+                events,
+                ..
+            } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let fact = host.append_log_segment(
+                target,
+                profile,
+                storage_epoch,
+                event_count,
+                event_root,
+                payload,
+                extra_parents,
+                entropy,
+            )?;
+            events.append(ProductEvent::ResourceUpdated {
+                target,
+                version: Some(fact),
+            });
+            Ok(fact)
+        })?;
+        self.inner.notify_domain_gossip(
+            target.domain,
+            SyncHintKind::ResourcesUpdated(vec![(target.resource, ResourceKind::AppendLog)]),
+        );
+        Ok(out)
+    }
+
+    pub async fn append_log_segment_committed(
+        &self,
+        target: ResourceRef,
+        storage_epoch: StorageEpoch,
+        event_count: u32,
+        event_root: LogEventRoot,
+        payload: Vec<u8>,
+        extra_parents: Vec<FactId>,
+    ) -> Result<FactId, RuntimeError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let fact = self
+            .inner
+            .with_committed_state_blocking(move |state| {
+                let profile = state.protocol_profile;
+                state.invalidate_authoritative_peers();
+                let RuntimeState {
+                    host,
+                    entropy,
+                    events,
+                    ..
+                } = state;
+                let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                let fact = host.append_log_segment(
+                    target,
+                    profile,
+                    storage_epoch,
+                    event_count,
+                    event_root,
+                    &payload,
+                    &extra_parents,
+                    entropy,
+                )?;
+                events.append(ProductEvent::ResourceUpdated {
+                    target,
+                    version: Some(fact),
+                });
+                Ok(fact)
+            })
+            .await?;
+        #[cfg(target_arch = "wasm32")]
+        let fact = with_web_object_prefetch(&self.inner, |state| {
+            let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
+            let RuntimeState {
+                host,
+                entropy,
+                events,
+                ..
+            } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let fact = host.append_log_segment(
+                target,
+                profile,
+                storage_epoch,
+                event_count,
+                event_root,
+                &payload,
+                &extra_parents,
+                entropy,
+            )?;
+            events.append(ProductEvent::ResourceUpdated {
+                target,
+                version: Some(fact),
+            });
+            Ok(fact)
+        })
+        .await?;
+        self.inner.notify_domain_gossip(
+            target.domain,
+            SyncHintKind::ResourcesUpdated(vec![(target.resource, ResourceKind::AppendLog)]),
+        );
+        Ok(fact)
+    }
+
+    pub fn list_log_segments(
+        &self,
+        target: ResourceRef,
+    ) -> Result<Vec<LogSegmentSummary>, RuntimeError> {
+        self.inner
+            .with_committed_state_now(|state| Ok(state.host_mut()?.list_log_segments(target)?))
+    }
+
+    pub async fn list_log_segments_committed(
+        &self,
+        target: ResourceRef,
+    ) -> Result<Vec<LogSegmentSummary>, RuntimeError> {
+        self.inner
+            .with_committed_state_blocking(move |state| {
+                Ok(state.host_mut()?.list_log_segments(target)?)
+            })
+            .await
+    }
+
+    pub fn read_log_segment_bytes(
+        &self,
+        target: ResourceRef,
+        fact_id: FactId,
+    ) -> Result<Vec<u8>, RuntimeError> {
+        self.inner.with_committed_state_now(|state| {
+            Ok(state.host_mut()?.read_log_segment_bytes(target, fact_id)?)
+        })
+    }
+
+    pub async fn read_log_segment_bytes_committed(
+        &self,
+        target: ResourceRef,
+        fact_id: FactId,
+    ) -> Result<Vec<u8>, RuntimeError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let first = self
+                .inner
+                .with_committed_state_blocking(move |state| {
+                    Ok(state.host_mut()?.read_log_segment_bytes(target, fact_id)?)
+                })
+                .await;
+            match first {
+                Ok(bytes) => Ok(bytes),
+                Err(err) if is_missing_body_error(&err) => {
+                    if matches!(
+                        crate::sync::fetch_specific_file_body(&self.inner, target, fact_id).await,
+                        Ok(true)
+                    ) {
+                        self.inner
+                            .with_committed_state_blocking(move |state| {
+                                Ok(state.host_mut()?.read_log_segment_bytes(target, fact_id)?)
+                            })
+                            .await
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let first = with_web_object_prefetch(&self.inner, |state| {
+                Ok(state.host_mut()?.read_log_segment_bytes(target, fact_id)?)
+            })
+            .await;
+            match first {
+                Ok(bytes) => Ok(bytes),
+                Err(err) if is_missing_body_error(&err) => {
+                    if matches!(
+                        crate::sync::fetch_specific_file_body(&self.inner, target, fact_id).await,
+                        Ok(true)
+                    ) {
+                        with_web_object_prefetch(&self.inner, |state| {
+                            Ok(state.host_mut()?.read_log_segment_bytes(target, fact_id)?)
+                        })
+                        .await
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    pub async fn begin_streaming_file_import_committed(
+        &self,
+        import: FileImportId,
+        target: ResourceRef,
+        origin: FileImportOrigin,
+    ) -> Result<FileImportStatus, RuntimeError> {
+        self.inner
+            .with_committed_state_blocking(move |state| {
+                if state.aborted_streaming_imports.contains(&import) {
+                    return Err(RuntimeError::Intent(IntentError::InvalidFileImport));
+                }
+                if state.active_streaming_imports.contains_key(&import) {
+                    return Err(RuntimeError::Intent(IntentError::FileImportConflict));
+                }
+                state.invalidate_authoritative_peers();
+                let status = {
+                    let RuntimeState { host, entropy, .. } = state;
+                    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                    host.begin_file_import(import, target, origin, entropy)?
+                };
+                state.active_streaming_imports.insert(import, target);
+                Ok(status)
+            })
+            .await
+    }
+
+    pub async fn feed_streaming_file_chunk_committed(
+        &self,
+        import: FileImportId,
+        offset: u64,
+        chunk: &[u8],
+    ) -> Result<FileImportStatus, RuntimeError> {
+        if chunk.is_empty() || chunk.len() > MAX_STREAMING_FILE_CHUNK_BYTES {
+            return Err(RuntimeError::Product(ProductError::InvalidInput));
+        }
+        let owned = chunk.to_vec();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner
+                .with_committed_state_blocking(move |state| {
+                    feed_streaming_chunk_in_state(state, import, offset, &owned)
+                })
+                .await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            with_web_object_prefetch(&self.inner, |state| {
+                feed_streaming_chunk_in_state(state, import, offset, &owned)
+            })
+            .await
+        }
+    }
+
+    pub async fn commit_streaming_file_import_committed(
+        &self,
+        import: FileImportId,
+        base: Option<FileVersionId>,
+    ) -> Result<FileSaveReceipt, RuntimeError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let receipt = self
+            .inner
+            .with_committed_state_blocking(move |state| {
+                commit_streaming_import_in_state(state, import, base)
+            })
+            .await?;
+        #[cfg(target_arch = "wasm32")]
+        let receipt = with_web_object_prefetch(&self.inner, |state| {
+            commit_streaming_import_in_state(state, import, base)
+        })
+        .await?;
+        self.inner.notify_domain_gossip(
+            receipt.target.domain,
+            SyncHintKind::ResourcesUpdated(vec![(receipt.target.resource, ResourceKind::File)]),
+        );
+        Ok(receipt)
+    }
+
+    pub async fn abort_streaming_file_import_committed(
+        &self,
+        import: FileImportId,
+    ) -> Result<(), RuntimeError> {
+        self.inner
+            .with_committed_state_blocking(move |state| {
+                if state.aborted_streaming_imports.contains(&import) {
+                    return Ok(());
+                }
+                if state.active_streaming_imports.remove(&import).is_none() {
+                    return Err(RuntimeError::Intent(IntentError::UnknownFileImport));
+                }
+                state.aborted_streaming_imports.insert(import);
+                Ok(())
+            })
+            .await
+    }
+
     pub async fn batch_file_current_meta_committed(
         &self,
         targets: Vec<ResourceRef>,
@@ -1157,6 +1559,26 @@ fn is_missing_body_error(err: &RuntimeError) -> bool {
     )
 }
 
+const MAX_STALE_LEASE_RETRIES: u8 = 3;
+
+fn is_stale_lease_error(err: &RuntimeError) -> bool {
+    matches!(
+        err,
+        RuntimeError::Intent(IntentError::Retention(RetentionError::StaleLease))
+            | RuntimeError::Product(ProductError::Intent(IntentError::Retention(
+                RetentionError::StaleLease
+            )))
+    )
+}
+
+fn is_locked_error(err: &RuntimeError) -> bool {
+    matches!(
+        err,
+        RuntimeError::Host(peer_workflows::HostError::Locked)
+            | RuntimeError::Product(ProductError::Host(peer_workflows::HostError::Locked))
+    )
+}
+
 async fn resolve_current_file_version<
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
@@ -1205,36 +1627,73 @@ fn preseal_outside_lock<R: InstallationRepository, O: ObjectRepository>(
     Ok(Some(seal_whole_file(domain, &index, bytes, &mut entropy)?))
 }
 
+fn run_leased_file_read<R: InstallationRepository, O: ObjectRepository, T>(
+    inner: &RuntimeInner<R, O>,
+    target: ResourceRef,
+    version: Option<FileVersionId>,
+    range: Option<std::ops::Range<u64>>,
+    sync_fallback: impl Fn(&mut peer_workflows::product::Host<R, O>) -> Result<T, ProductError>,
+    build_output: impl Fn(FileVersionId, u64, Vec<u8>) -> T,
+) -> Result<T, RuntimeError> {
+    for attempt in 0..MAX_STALE_LEASE_RETRIES {
+        let leased = inner.with_committed_state_now(|state| {
+            Ok(state
+                .host_mut()?
+                .begin_leased_file_read(target, version, range.clone())?)
+        })?;
+        let Some((plan, reader)) = leased else {
+            return inner.with_committed_state_now(|state| Ok(sync_fallback(state.host_mut()?)?));
+        };
+        let resolved_version = plan.version;
+        let total_length = plan.total_length;
+        let bytes_res = execute_leased_file_read(&plan, reader.as_ref());
+        drop(reader);
+        let finish_res = inner.with_committed_state_now(|state| {
+            Ok(state.host_mut()?.finish_leased_file_read(plan)?)
+        });
+        match finish_res {
+            Err(err) if is_stale_lease_error(&err) => {
+                drop(bytes_res);
+                if attempt + 1 < MAX_STALE_LEASE_RETRIES {
+                    continue;
+                }
+                return Err(RuntimeError::Host(peer_workflows::HostError::Locked));
+            }
+            Err(err) if is_locked_error(&err) => {
+                drop(bytes_res);
+                return Err(err);
+            }
+            finish_res => {
+                let bytes = bytes_res?;
+                finish_res?;
+                return Ok(build_output(resolved_version, total_length, bytes));
+            }
+        }
+    }
+    Err(RuntimeError::Host(peer_workflows::HostError::Locked))
+}
+
 fn read_file_leased_or_sync<R: InstallationRepository, O: ObjectRepository>(
     inner: &RuntimeInner<R, O>,
     target: ResourceRef,
     version: Option<FileVersionId>,
 ) -> Result<FileReadResult, RuntimeError> {
-    let leased = inner.with_committed_state_now(|state| {
-        Ok(state
-            .host_mut()?
-            .begin_leased_file_read(target, version, None)?)
-    })?;
-    let Some((plan, reader)) = leased else {
-        return inner.with_committed_state_now(|state| match version {
-            Some(v) => Ok(state.host_mut()?.read_file_version(target, v)?),
-            None => Ok(state.host_mut()?.read_file(target)?),
-        });
-    };
-    let resolved_version = plan.version;
-    let total_length = plan.total_length;
-    let bytes_res = execute_leased_file_read(&plan, reader.as_ref());
-    drop(reader);
-    let finish_res = inner
-        .with_committed_state_now(|state| Ok(state.host_mut()?.finish_leased_file_read(plan)?));
-    let bytes = bytes_res?;
-    finish_res?;
-    Ok(FileReadResult {
+    run_leased_file_read(
+        inner,
         target,
-        version: resolved_version,
-        total_length,
-        bytes,
-    })
+        version,
+        None,
+        |host| match version {
+            Some(v) => host.read_file_version(target, v),
+            None => host.read_file(target),
+        },
+        |resolved_version, total_length, bytes| FileReadResult {
+            target,
+            version: resolved_version,
+            total_length,
+            bytes,
+        },
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1270,26 +1729,14 @@ async fn read_file_range_leased_blocking<
 ) -> Result<Vec<u8>, RuntimeError> {
     let inner = std::sync::Arc::clone(inner);
     tokio::task::spawn_blocking(move || {
-        let leased = inner.with_committed_state_now(|state| {
-            Ok(state.host_mut()?.begin_leased_file_read(
-                target,
-                Some(version),
-                Some(range.clone()),
-            )?)
-        })?;
-        let Some((plan, reader)) = leased else {
-            return inner.with_committed_state_now(|state| {
-                Ok(state.host_mut()?.read_file_range(target, version, range)?)
-            });
-        };
-        let bytes_res = execute_leased_file_read(&plan, reader.as_ref());
-        drop(reader);
-        let finish_res = inner.with_committed_state_now(|state| {
-            Ok(state.host_mut()?.finish_leased_file_read(plan)?)
-        });
-        let bytes = bytes_res?;
-        finish_res?;
-        Ok(bytes)
+        run_leased_file_read(
+            &inner,
+            target,
+            Some(version),
+            Some(range.clone()),
+            |host| host.read_file_range(target, version, range.clone()),
+            |_, _, bytes| bytes,
+        )
     })
     .await
     .map_err(|err| {
@@ -1425,5 +1872,95 @@ fn apply_merge_file_cas_state<R: InstallationRepository, O: ObjectRepository>(
         target,
         version: Some(receipt.version.fact_id()),
     });
+    Ok(receipt)
+}
+
+fn feed_streaming_chunk_in_state<R: InstallationRepository, O: ObjectRepository>(
+    state: &mut RuntimeState<R, O>,
+    import: FileImportId,
+    offset: u64,
+    chunk: &[u8],
+) -> Result<FileImportStatus, RuntimeError> {
+    if state.aborted_streaming_imports.contains(&import) {
+        return Err(RuntimeError::Intent(IntentError::InvalidFileImport));
+    }
+    if !state.active_streaming_imports.contains_key(&import) {
+        return Err(RuntimeError::Intent(IntentError::UnknownFileImport));
+    }
+    state.invalidate_authoritative_peers();
+    let RuntimeState { host, entropy, .. } = state;
+    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+
+    let mut consumed = 0_usize;
+    let mut last_status = None;
+    while consumed < chunk.len() {
+        let step_offset = offset
+            .checked_add(consumed as u64)
+            .ok_or(RuntimeError::Product(ProductError::InvalidInput))?;
+        let step = host.feed_file_import_step(import, step_offset, &chunk[consumed..], entropy)?;
+        consumed = consumed.saturating_add(step.accepted);
+        last_status = Some(step.status);
+        while let Some(next_status) = host.advance_file_import_step(import, entropy)? {
+            last_status = Some(next_status);
+        }
+        if step.accepted == 0
+            && let Some(st) = &last_status
+            && !st.ready
+        {
+            return Err(RuntimeError::Intent(IntentError::InvalidFileImport));
+        }
+    }
+    while let Some(next_status) = host.advance_file_import_step(import, entropy)? {
+        last_status = Some(next_status);
+    }
+    last_status.ok_or(RuntimeError::Intent(IntentError::InvalidFileImport))
+}
+
+fn commit_streaming_import_in_state<R: InstallationRepository, O: ObjectRepository>(
+    state: &mut RuntimeState<R, O>,
+    import: FileImportId,
+    base: Option<FileVersionId>,
+) -> Result<FileSaveReceipt, RuntimeError> {
+    if state.aborted_streaming_imports.contains(&import) {
+        return Err(RuntimeError::Intent(IntentError::InvalidFileImport));
+    }
+    let Some(target) = state.active_streaming_imports.get(&import).copied() else {
+        return Err(RuntimeError::Intent(IntentError::UnknownFileImport));
+    };
+    state.invalidate_authoritative_peers();
+    let protocol_profile = state.protocol_profile;
+    let receipt = {
+        let RuntimeState {
+            host,
+            entropy,
+            events,
+            ..
+        } = state;
+        let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+        let origin = host.with_session_and_objects(|session, _, caller| {
+            let work = session.kernel()?.open_local_work(caller)?;
+            Ok(session.file_import_status(&work, import)?.origin)
+        })?;
+        let profile = match origin {
+            FileImportOrigin::Whole { base: None } => Some(protocol_profile),
+            FileImportOrigin::Whole { base: Some(_) } | FileImportOrigin::WholeMerge { .. } => None,
+            FileImportOrigin::ByteRange { .. } => {
+                return Err(RuntimeError::Product(ProductError::InvalidInput));
+            }
+        };
+        let receipt = host.commit_imported_file(import, profile, base, entropy)?;
+        events.append(ProductEvent::OperationUpdated {
+            operation: receipt.operation,
+            domain: Some(target.domain),
+            space: None,
+            resource: Some(target),
+        });
+        events.append(ProductEvent::ResourceUpdated {
+            target,
+            version: Some(receipt.version.fact_id()),
+        });
+        receipt
+    };
+    state.active_streaming_imports.remove(&import);
     Ok(receipt)
 }

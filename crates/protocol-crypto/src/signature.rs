@@ -27,6 +27,8 @@ pub enum SigningDomain {
     InvitationClaim,
     SignedGrant,
     GrantTicketClaim,
+    BlindEnvelope,
+    GossipRealtime,
 }
 
 impl SigningDomain {
@@ -53,6 +55,8 @@ impl SigningDomain {
             Self::InvitationClaim => b"resource-invitation-claim-v1",
             Self::SignedGrant => b"noosalt:signed-grant:v1",
             Self::GrantTicketClaim => b"noosalt:grant-ticket-claim:v1",
+            Self::BlindEnvelope => b"noosalt:blind-envelope-sig:v1",
+            Self::GossipRealtime => b"noosalt:gossip-realtime:v1",
         };
         let mut message = Vec::with_capacity(domain.len() + 32);
         message.extend_from_slice(domain);

@@ -1,25 +1,29 @@
-use std::sync::Arc;
-
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use iroh::TransportAddr;
-use n0_future::task::{AbortOnDropHandle, spawn};
 use n0_future::time::sleep;
-use peer_transport::{TransportConnection, TransportError};
-use peer_workflows::ProductError;
-use protocol_crypto::EntropySource;
+use peer_transport::{RealtimeCrdtIncoming, TransportError, send_realtime_crdt_frame};
+use peer_workflows::{IntentError, ProductError};
+use protocol_crypto::{DeviceSigner, DeviceSigningPurpose, EntropySource};
+use protocol_types::codec::WireValue;
 use protocol_types::{EndpointId, ResourceRef};
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
 use replica_kernel::{RuleError, Subject};
-use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::sync::watch;
 
 use super::RuntimeHandle;
-use super::state::{RuntimeInner, RuntimeState, wait_for_shutdown};
-use super::types::{
-    HANDSHAKE_TIMEOUT, MAX_REALTIME_FANOUT_CONCURRENCY, PooledRealtimeConnection,
-    REALTIME_SEND_TIMEOUT, RuntimeError, runtime_to_transport,
-};
+use super::state::{RuntimeInner, RuntimeState, wait_for_shutdown, wait_for_watch_flag};
+use super::types::{MAX_REALTIME_FANOUT_CONCURRENCY, REALTIME_SEND_TIMEOUT, RuntimeError};
 use crate::cursor::ProductEvent;
+use crate::gossip::{REALTIME_GOSSIP_MAX_PAYLOAD_BYTES, gossip_realtime_sign_body};
 use crate::sync;
+
+enum RealtimeBroadcastInput {
+    Delta(Vec<u8>),
+    Presence {
+        cursor: u64,
+        selection_end: u64,
+        status: String,
+    },
+}
 
 impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 'static>
     RuntimeHandle<R, O>
@@ -29,13 +33,65 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         target: ResourceRef,
         update: Vec<u8>,
     ) -> Result<usize, RuntimeError> {
-        let (envelope, peers) = self
+        Box::pin(self.broadcast_realtime_plaintext(
+            target,
+            RealtimeBroadcastInput::Delta(update),
+            true,
+        ))
+        .await
+    }
+
+    pub async fn broadcast_crdt_presence(
+        &self,
+        target: ResourceRef,
+        cursor: u64,
+        selection_end: u64,
+        status: String,
+    ) -> Result<usize, RuntimeError> {
+        Box::pin(self.broadcast_realtime_plaintext(
+            target,
+            RealtimeBroadcastInput::Presence {
+                cursor,
+                selection_end,
+                status,
+            },
+            false,
+        ))
+        .await
+    }
+
+    async fn broadcast_realtime_plaintext(
+        &self,
+        target: ResourceRef,
+        input: RealtimeBroadcastInput,
+        require_write: bool,
+    ) -> Result<usize, RuntimeError> {
+        let (local_subject, envelope, signature, peers) = self
             .inner
             .with_committed_state(|state| {
                 state.invalidate_authoritative_peers();
                 let RuntimeState { host, entropy, .. } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                let (commitment, secret) = host.load_domain_phase_secret(target.domain)?;
+                let (commitment, secret) =
+                    host.prepare_realtime_broadcast_with_mode(target.domain, require_write)?;
+                let local_subject = host.with_session_and_objects(|session, _, caller| {
+                    Ok(session.kernel()?.caller_subject(caller)?)
+                })?;
+                let plaintext = match input {
+                    RealtimeBroadcastInput::Delta(update) => {
+                        crdt_doc::RealtimePlaintext::Delta { update }
+                    }
+                    RealtimeBroadcastInput::Presence {
+                        cursor,
+                        selection_end,
+                        status,
+                    } => crdt_doc::RealtimePlaintext::Presence {
+                        author: local_subject,
+                        cursor,
+                        selection_end,
+                        status,
+                    },
+                };
                 let mut rand = [0_u8; 32];
                 entropy.fill_256_bits(&mut rand).map_err(|_| {
                     RuntimeError::Product(ProductError::Crypto(
@@ -45,16 +101,35 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 let mut nonce = [0_u8; 24];
                 nonce.copy_from_slice(&rand[..24]);
                 let envelope = crdt_doc::seal_realtime_payload(
-                    target,
-                    commitment,
-                    &secret,
-                    nonce,
-                    &crdt_doc::RealtimePlaintext::Delta { update },
+                    target, commitment, &secret, nonce, &plaintext,
                 )?;
+                let sign_body = gossip_realtime_sign_body(target.domain, local_subject, &envelope);
+                let signature = host.with_local_device_ref(|_, _, signer| {
+                    signer
+                        .sign_device(DeviceSigningPurpose::GossipRealtime, &sign_body)
+                        .map_err(IntentError::from)
+                })?;
                 let peers = host.domain_peer_endpoints(target.domain)?;
-                Ok((envelope, peers))
+                Ok((local_subject, envelope, signature, peers))
             })
             .await?;
+
+        if envelope.ciphertext.len() <= REALTIME_GOSSIP_MAX_PAYLOAD_BYTES
+            && envelope.to_canonical_bytes().len() <= REALTIME_GOSSIP_MAX_PAYLOAD_BYTES
+        {
+            let gossip_sent = self
+                .inner
+                .broadcast_domain_realtime_gossip(
+                    target.domain,
+                    local_subject,
+                    envelope.clone(),
+                    signature,
+                )
+                .await;
+            if gossip_sent > 0 {
+                return Ok(gossip_sent);
+            }
+        }
 
         if peers.is_empty() {
             return Ok(0);
@@ -105,73 +180,6 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     }
 }
 
-pub(super) async fn dial_realtime_connection<
-    R: InstallationRepository + Send + 'static,
-    O: ObjectRepository + Send + 'static,
->(
-    inner: &RuntimeInner<R, O>,
-    epoch: u64,
-    peer_subject: Subject,
-    peer_ep: EndpointId,
-) -> Result<PooledRealtimeConnection, RuntimeError> {
-    let addr = sync::peer_addr_for(inner, peer_ep)?;
-    let (transport, watcher) = inner.endpoint.connect_realtime_crdt(addr).await?;
-    let watch_task = AbortOnDropHandle::new(spawn(watcher));
-    let handshake = inner
-        .with_committed_state(|state| {
-            let profile = state.protocol_profile;
-            let RuntimeState { host, entropy, .. } = state;
-            let host = host.as_ref().ok_or(RuntimeError::NoHost)?;
-            let handshake = host.with_local_device_ref(|session, caller, _signer| {
-                Ok(transport.into_observed().begin_device_session_for_alpn(
-                    session.kernel()?,
-                    caller,
-                    profile,
-                    peer_subject,
-                    crdt_doc::REALTIME_CRDT_ALPN,
-                    entropy,
-                ))
-            })??;
-            Ok(handshake)
-        })
-        .await?;
-    let hello = inner
-        .committed_transport(None, async {
-            handshake
-                .exchange_hello()
-                .await
-                .map_err(TransportError::from)
-        })
-        .await?;
-    let proving = inner
-        .with_committed_state(|state| {
-            let host = state.host()?;
-            let proving = host.with_local_device_ref(|session, _, signer| {
-                Ok(hello.prove(session.kernel()?, signer))
-            })??;
-            Ok(proving)
-        })
-        .await?;
-    let proof = inner
-        .committed_transport(None, async {
-            proving.exchange_proof().await.map_err(TransportError::from)
-        })
-        .await?;
-    let conn = inner
-        .with_committed_session(|session| {
-            proof
-                .finish(session.kernel()?)
-                .map_err(TransportError::from)
-        })
-        .await?;
-    Ok(PooledRealtimeConnection {
-        epoch,
-        peer_subject,
-        conn,
-        watch_task,
-    })
-}
-
 async fn send_realtime_to_peer<
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
@@ -181,205 +189,77 @@ async fn send_realtime_to_peer<
     peer_ep: EndpointId,
     envelope: &crdt_doc::RealtimeEnvelope,
 ) -> Result<(), RuntimeError> {
-    let current_epoch = inner
-        .state
-        .lock()
-        .map_err(|_| RuntimeError::LockPoisoned)?
-        .sync_state
-        .epoch();
-
+    let current_epoch = inner.current_epoch();
     let mut shutdown_rx = inner.subscribe_shutdown();
     let deadline = sleep(REALTIME_SEND_TIMEOUT);
     futures_util::pin_mut!(deadline);
 
-    // Try reusing a pooled realtime connection first when still open and current-epoch.
-    let cached = {
-        let mut guard = inner.realtime_conns.lock().await;
-        match guard.remove(&peer_ep) {
-            Some(pooled)
-                if pooled.epoch == current_epoch
-                    && pooled.peer_subject == peer_subject
-                    && !pooled.conn.is_closed() =>
-            {
-                Some(pooled)
-            }
-            Some(stale) => {
-                stale.close();
-                None
-            }
-            None => None,
-        }
-    };
-
-    if let Some(pooled) = cached {
-        let send_res = tokio::select! {
-            biased;
-            _ = wait_for_shutdown(&mut shutdown_rx) => {
-                pooled.close();
-                return Err(RuntimeError::Shutdown);
-            }
-            () = &mut deadline => {
-                pooled.close();
-                return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut));
-            }
-            res = crdt_doc::send_realtime_envelope(&pooled.conn, envelope) => res,
-        };
-        if send_res.is_ok() {
-            if !pooled.conn.is_closed() {
-                let mut guard = inner.realtime_conns.lock().await;
-                if let Some(prev) = guard.insert(peer_ep, pooled) {
-                    prev.close();
-                }
-            } else {
-                pooled.close();
-            }
-            return Ok(());
-        }
-        pooled.close();
-    }
-
-    let pooled = tokio::select! {
+    let link = tokio::select! {
         biased;
         _ = wait_for_shutdown(&mut shutdown_rx) => return Err(RuntimeError::Shutdown),
         () = &mut deadline => return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut)),
-        res = dial_realtime_connection(inner, current_epoch, peer_subject, peer_ep) => res?,
+        res = sync::peer::get_or_connect_peer_link(inner, current_epoch, peer_ep, peer_subject) => res?,
     };
 
+    let encoded = envelope.to_canonical_bytes();
+    let mut cancel_rx = link.subscribe_cancel();
     let send_res = tokio::select! {
         biased;
         _ = wait_for_shutdown(&mut shutdown_rx) => {
-            pooled.close();
+            sync::peer::evict_peer_link_if_same(inner, peer_ep, &link).await;
             return Err(RuntimeError::Shutdown);
         }
         () = &mut deadline => {
-            pooled.close();
+            sync::peer::evict_peer_link_if_same(inner, peer_ep, &link).await;
             return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut));
         }
-        res = crdt_doc::send_realtime_envelope(&pooled.conn, envelope) => res,
+        _ = wait_for_watch_flag(&mut cancel_rx) => {
+            Err(TransportError::UnexpectedEnd)
+        }
+        conn_guard = link.read_conn() => {
+            let Some(conn) = conn_guard.as_ref() else {
+                drop(conn_guard);
+                sync::peer::evict_peer_link_if_same(inner, peer_ep, &link).await;
+                return Err(RuntimeError::Transport(TransportError::UnexpectedEnd));
+            };
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    drop(conn_guard);
+                    sync::peer::evict_peer_link_if_same(inner, peer_ep, &link).await;
+                    return Err(RuntimeError::Shutdown);
+                }
+                () = &mut deadline => {
+                    drop(conn_guard);
+                    sync::peer::evict_peer_link_if_same(inner, peer_ep, &link).await;
+                    return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut));
+                }
+                _ = wait_for_watch_flag(&mut cancel_rx) => Err(TransportError::UnexpectedEnd),
+                res = send_realtime_crdt_frame(conn, envelope.target, &encoded) => res,
+            }
+        }
     };
 
     match send_res {
-        Ok(()) => {
-            if !pooled.conn.is_closed() {
-                let mut guard = inner.realtime_conns.lock().await;
-                if let Some(prev) = guard.insert(peer_ep, pooled) {
-                    prev.close();
-                }
-            } else {
-                pooled.close();
-            }
-            Ok(())
-        }
+        Ok(()) => Ok(()),
         Err(err) => {
-            pooled.close();
+            sync::peer::evict_peer_link_if_same(inner, peer_ep, &link).await;
             Err(err.into())
         }
     }
 }
 
-pub(super) async fn handle_incoming_realtime_crdt<
+pub(super) async fn handle_incoming_realtime_stream<
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
 >(
     inner: &RuntimeInner<R, O>,
-    remotes: &[TransportAddr],
-    transport: TransportConnection,
-    permit: OwnedSemaphorePermit,
+    peer_subject: Subject,
+    mut cancel_rx: watch::Receiver<bool>,
+    mut incoming: RealtimeCrdtIncoming<'_>,
 ) -> Result<(), TransportError> {
-    let peer_ep = transport.peer_endpoint();
-    let observed = transport.into_observed();
+    let target = incoming.target();
     let mut shutdown_rx = inner.subscribe_shutdown();
-    let auth_res: Result<(device_session::DeviceConnection, Subject), TransportError> = tokio::select! {
-        biased;
-        _ = wait_for_shutdown(&mut shutdown_rx) => return Ok(()),
-        () = sleep(HANDSHAKE_TIMEOUT) => return Err(TransportError::UnexpectedEnd),
-        res = async {
-            let (handshake, peer_subject) = inner
-                .with_committed_state(|state| {
-                    let profile = state.protocol_profile;
-                    let RuntimeState { host, entropy, .. } = state;
-                    let host = host.as_ref().ok_or(RuntimeError::NoHost)?;
-                    let peer_subject = host
-                        .host()
-                        .session()?
-                        .kernel()?
-                        .subject_for_endpoint(peer_ep)?;
-                    let handshake = host.with_local_device_ref(|session, caller, _signer| {
-                        Ok(observed.begin_device_session_for_alpn(
-                            session.kernel()?,
-                            caller,
-                            profile,
-                            peer_subject,
-                            crdt_doc::REALTIME_CRDT_ALPN,
-                            entropy,
-                        ))
-                    })??;
-                    Ok((handshake, peer_subject))
-                })
-                .await
-                .map_err(runtime_to_transport)?;
-
-            let hello = inner
-                .committed_transport(None, async {
-                    handshake.exchange_hello().await.map_err(TransportError::from)
-                })
-                .await?;
-            let proving = inner
-                .with_committed_state(|state| {
-                    let host = state.host()?;
-                    let proving = host.with_local_device_ref(|session, _, signer| {
-                        Ok(hello.prove(session.kernel()?, signer))
-                    })??;
-                    Ok(proving)
-                })
-                .await
-                .map_err(runtime_to_transport)?;
-            let proof = inner
-                .committed_transport(None, async {
-                    proving.exchange_proof().await.map_err(TransportError::from)
-                })
-                .await?;
-            let conn = inner
-                .with_committed_session(|session| {
-                    proof.finish(session.kernel()?).map_err(TransportError::from)
-                })
-                .await?;
-            Ok((conn, peer_subject))
-        } => res,
-    };
-    drop(permit);
-    let (mut connection, peer_subject) = auth_res?;
-    // Bound concurrent active realtime connections and allow at most one active
-    // inbound realtime loop per peer endpoint (newer connection evicts older).
-    let (cancel_tx, mut cancel_rx) = watch::channel(false);
-    {
-        let mut cancels = inner.realtime_incoming_cancels.lock().await;
-        if let Some(prev) = cancels.insert(peer_ep, cancel_tx.clone()) {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "previous inbound realtime loop may already have exited and dropped its watch receiver"
-            )]
-            let _ = prev.send(true);
-        }
-    }
-    let Ok(active_permit) = Arc::clone(&inner.realtime_incoming_permits).try_acquire_owned() else {
-        let mut cancels = inner.realtime_incoming_cancels.lock().await;
-        if cancels
-            .get(&peer_ep)
-            .is_some_and(|cur| cur.same_channel(&cancel_tx))
-        {
-            cancels.remove(&peer_ep);
-        }
-        connection.close();
-        return Err(TransportError::UnexpectedEnd);
-    };
-
-    inner.update_state_if_active(|state| {
-        for addr in remotes {
-            state.record_peer_hint(peer_ep, addr.clone());
-        }
-    });
-
     let idle_timeout = inner.realtime_idle_timeout();
     while !*shutdown_rx.borrow() && !inner.is_shutdown() && !*cancel_rx.borrow() {
         let recv = tokio::select! {
@@ -392,9 +272,12 @@ pub(super) async fn handle_incoming_realtime_crdt<
                 continue;
             }
             () = sleep(idle_timeout) => break,
-            res = crdt_doc::recv_realtime_envelope(&connection) => res,
+            res = incoming.receive_frame(crdt_doc::MAX_REALTIME_FRAME_BYTES) => res,
         };
-        let Ok((target, envelope)) = recv else {
+        let Ok(Some(bytes)) = recv else {
+            break;
+        };
+        let Ok(envelope) = crdt_doc::decode_realtime_envelope_for_target(target, &bytes) else {
             break;
         };
         let require_write = envelope.kind == 0;
@@ -436,18 +319,14 @@ pub(super) async fn handle_incoming_realtime_crdt<
                     }
                 }
             });
+        } else {
+            break;
         }
     }
-    connection.close();
-    drop(active_permit);
-    {
-        let mut cancels = inner.realtime_incoming_cancels.lock().await;
-        if cancels
-            .get(&peer_ep)
-            .is_some_and(|cur| cur.same_channel(&cancel_tx))
-        {
-            cancels.remove(&peer_ep);
-        }
-    }
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort FIN on realtime stream teardown"
+    )]
+    let _ = incoming.finish();
     Ok(())
 }

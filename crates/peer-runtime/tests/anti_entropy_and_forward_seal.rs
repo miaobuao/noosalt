@@ -853,3 +853,244 @@ async fn realtime_crdt_delta_authenticates_peers_and_rejects_non_members() {
     bob.shutdown().await;
     alice.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn realtime_gossip_signs_frames_blocks_viewer_deltas_and_falls_back_for_large_updates() {
+    let (_d_a, _alice_subj, alice, alice_addrs) =
+        spawn_initialized_node("rt-gossip-alice", 128).await;
+    let (_d_b, bob_subj, bob, bob_addrs) = spawn_initialized_node("rt-gossip-bob", 128).await;
+    let (_d_c, carol_subj, carol, carol_addrs) =
+        spawn_initialized_node("rt-gossip-carol", 128).await;
+    let (_d_e, _eve_subj, eve, _eve_addrs) = spawn_initialized_node("rt-gossip-eve", 64).await;
+    let mut entropy = OsEntropy::open().unwrap();
+
+    let domain = AccessDomainId::from_bytes(rand_32(&mut entropy));
+    alice
+        .create_domain(OperationId::from_bytes(rand_32(&mut entropy)), domain)
+        .unwrap();
+
+    let bob_inv = alice
+        .create_domain_invitation(
+            domain,
+            Role::Editor,
+            false,
+            GrantAudience::Targeted(bob_subj.user),
+            None,
+        )
+        .unwrap();
+    let carol_inv = alice
+        .create_domain_invitation(
+            domain,
+            Role::Viewer,
+            false,
+            GrantAudience::Targeted(carol_subj.user),
+            None,
+        )
+        .unwrap();
+
+    alice
+        .register_peer_addr(bob.endpoint_id(), bob_addrs.clone())
+        .unwrap();
+    alice
+        .register_peer_addr(carol.endpoint_id(), carol_addrs.clone())
+        .unwrap();
+    bob.register_peer_addr(alice.endpoint_id(), alice_addrs.clone())
+        .unwrap();
+    bob.register_peer_addr(carol.endpoint_id(), carol_addrs)
+        .unwrap();
+    carol
+        .register_peer_addr(alice.endpoint_id(), alice_addrs.clone())
+        .unwrap();
+    carol
+        .register_peer_addr(bob.endpoint_id(), bob_addrs)
+        .unwrap();
+    eve.register_peer_addr(alice.endpoint_id(), alice_addrs.clone())
+        .unwrap();
+
+    bob.claim_invitation(
+        bob_inv,
+        vec![(alice.endpoint_id(), alice_addrs.clone())],
+        None,
+    )
+    .await
+    .unwrap();
+    carol
+        .claim_invitation(carol_inv, vec![(alice.endpoint_id(), alice_addrs)], None)
+        .await
+        .unwrap();
+
+    poll_until(
+        "all domain members crypto_ready",
+        Duration::from_secs(15),
+        || {
+            let a = alice.domain_summary(domain).ok()?;
+            let b = bob.domain_summary(domain).ok()?;
+            let c = carol.domain_summary(domain).ok()?;
+            (a.crypto_ready
+                && b.crypto_ready
+                && c.crypto_ready
+                && a.members.contains_key(&bob_subj.user)
+                && a.members.contains_key(&carol_subj.user))
+            .then_some(())
+        },
+    )
+    .await;
+
+    let doc_ref = ResourceRef {
+        domain,
+        resource: ResourceId::from_bytes(rand_32(&mut entropy)),
+    };
+
+    // 1. Small delta reaches both Editor (Bob) and Viewer (Carol).
+    let mut doc_a = crdt_doc::CrdtDoc::new();
+    let small_delta = doc_a.edit_text_insert(0, "small-gossip-sync").unwrap();
+    let bob_cursor_1 = bob.latest_cursor();
+    let carol_cursor_1 = carol.latest_cursor();
+    let deadline_1 = tokio::time::Instant::now() + Duration::from_secs(15);
+    let (bob_small, carol_small) = loop {
+        let _ = alice
+            .broadcast_crdt_delta(doc_ref, small_delta.clone())
+            .await;
+        let b_upd = bob
+            .observe(ObserveScope::Resource(doc_ref), bob_cursor_1)
+            .ok()
+            .and_then(|batch| match batch {
+                ObservationBatch::Events { events, .. } => {
+                    events.into_iter().find_map(|entry| match entry.event {
+                        ProductEvent::RealtimeDeltaReceived { target, update, .. }
+                            if target == doc_ref =>
+                        {
+                            Some(update)
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            });
+        let c_upd = carol
+            .observe(ObserveScope::Resource(doc_ref), carol_cursor_1)
+            .ok()
+            .and_then(|batch| match batch {
+                ObservationBatch::Events { events, .. } => {
+                    events.into_iter().find_map(|entry| match entry.event {
+                        ProductEvent::RealtimeDeltaReceived { target, update, .. }
+                            if target == doc_ref =>
+                        {
+                            Some(update)
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            });
+        if let (Some(bu), Some(cu)) = (b_upd, c_upd) {
+            break (bu, cu);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline_1,
+            "timed out waiting for bob and carol to receive small realtime delta"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(bob_small, small_delta);
+    assert_eq!(carol_small, small_delta);
+
+    // 2. Role::Viewer cannot broadcast Deltas (even locally), but CAN broadcast Presence.
+    assert!(
+        carol
+            .broadcast_crdt_delta(doc_ref, small_delta.clone())
+            .await
+            .is_err()
+    );
+    let bob_cursor_2 = bob.latest_cursor();
+    let deadline_2 = tokio::time::Instant::now() + Duration::from_secs(15);
+    let (p_author, p_cursor, p_sel, p_status) = loop {
+        let _ = carol
+            .broadcast_crdt_presence(doc_ref, 42, 48, "reading".to_owned())
+            .await;
+        let found = bob
+            .observe(ObserveScope::Resource(doc_ref), bob_cursor_2)
+            .ok()
+            .and_then(|batch| match batch {
+                ObservationBatch::Events { events, .. } => {
+                    events.into_iter().find_map(|entry| match entry.event {
+                        ProductEvent::RealtimePresenceReceived {
+                            target,
+                            author,
+                            cursor,
+                            selection_end,
+                            status,
+                        } if target == doc_ref => Some((author, cursor, selection_end, status)),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            });
+        if let Some(pres) = found {
+            break pres;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline_2,
+            "timed out waiting for bob to receive viewer presence"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(p_author, carol_subj);
+    assert_eq!(p_cursor, 42);
+    assert_eq!(p_sel, 48);
+    assert_eq!(p_status, "reading");
+
+    // 3. Large CRDT delta (> 48 KiB) seamlessly bypasses gossip limit via direct QUIC fallback.
+    let large_text = "L".repeat(56 * 1024);
+    let large_delta = doc_a.edit_text_insert(0, &large_text).unwrap();
+    assert!(large_delta.len() > 48 * 1024);
+    let bob_cursor_3 = bob.latest_cursor();
+    let deadline_3 = tokio::time::Instant::now() + Duration::from_secs(15);
+    let bob_large = loop {
+        let _ = alice
+            .broadcast_crdt_delta(doc_ref, large_delta.clone())
+            .await;
+        let found = bob
+            .observe(ObserveScope::Resource(doc_ref), bob_cursor_3)
+            .ok()
+            .and_then(|batch| match batch {
+                ObservationBatch::Events { events, .. } => {
+                    events.into_iter().find_map(|entry| match entry.event {
+                        ProductEvent::RealtimeDeltaReceived { target, update, .. }
+                            if target == doc_ref && update.len() > 48 * 1024 =>
+                        {
+                            Some(update)
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            });
+        if let Some(upd) = found {
+            break upd;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline_3,
+            "timed out waiting for bob to receive large (>48KiB) direct-fallback CRDT delta"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let mut doc_b = crdt_doc::CrdtDoc::new();
+    doc_b.apply_update(&bob_small).unwrap();
+    doc_b.apply_update(&bob_large).unwrap();
+    assert!(doc_b.text().contains("small-gossip-sync"));
+    assert!(doc_b.text().contains(&large_text));
+
+    // Non-member cannot broadcast Delta or Presence.
+    assert!(eve.broadcast_crdt_delta(doc_ref, bob_small).await.is_err());
+    assert!(
+        eve.broadcast_crdt_presence(doc_ref, 0, 0, "spoof".to_owned())
+            .await
+            .is_err()
+    );
+
+    eve.shutdown().await;
+    carol.shutdown().await;
+    bob.shutdown().await;
+    alice.shutdown().await;
+}

@@ -1877,3 +1877,1992 @@ fn local_app_records_offload_large_and_pkg_payloads_to_object_repository() {
         None
     );
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn blind_outbox_enforces_batch_limits_and_sticky_custody() {
+    use peer_workflows::{
+        LocalBlindOutboxEntryV1, LocalBlindOutboxPayloadV1, LocalInviteDeliveryStateV1,
+        MAX_LOCAL_BLIND_OUTBOX_RECIPIENTS, blind_outbox_invite_batch_entry_id,
+    };
+    use protocol_types::conversation::{ConversationInvitePayloadV1, ConversationKind};
+    use protocol_types::{DomainControlId, ObjectId, UserId};
+
+    let (mut host, _, _, _) = new_in_memory_host(81);
+    let mut entropy = CounterEntropy::new(8100);
+    let local = host.status().subject.unwrap();
+    let space = SpaceId::from_bytes([0x81; 32]);
+    let parent_summary = host
+        .create_space(
+            op(1),
+            space,
+            PROFILE,
+            EntryName::new("OutboxSpace").unwrap(),
+            &mut entropy,
+        )
+        .unwrap();
+    let parent_domain = parent_summary.default_domain;
+    let (bob_host, _, _, _) = new_in_memory_host(80);
+    let peer = bob_host.status().subject.unwrap().user;
+    let bob_genesis = match bob_host
+        .host()
+        .session()
+        .unwrap()
+        .local_control_evidence(replica_kernel::ControlEvidenceKey::User(
+            peer,
+            bob_host
+                .host()
+                .session()
+                .unwrap()
+                .kernel()
+                .unwrap()
+                .identity(peer)
+                .unwrap()
+                .current_control()
+                .unwrap(),
+        ))
+        .unwrap()
+        .unwrap()
+    {
+        ControlEvidence::UserGenesis(genesis) => genesis,
+        other => panic!("unexpected evidence: {other:?}"),
+    };
+    host.host_mut()
+        .session_mut()
+        .unwrap()
+        .apply_control(
+            ControlTransition::InitializeUser {
+                genesis: bob_genesis,
+                expected_user: peer,
+                expected_profile: IDENTITY_PROFILE,
+            },
+            &mut entropy,
+        )
+        .unwrap();
+    host.reauthenticate_caller().unwrap();
+    host.set_domain_member(
+        op(2),
+        parent_domain,
+        PROFILE,
+        peer,
+        Some(Role::Editor),
+        IntentNonce::from_bytes([0x11; 32]),
+        IntentNonce::from_bytes([0x12; 32]),
+        &mut entropy,
+    )
+    .unwrap();
+    let conv_domain = AccessDomainId::from_bytes([0x82; 32]);
+    let (_link, _) = host
+        .create_private_conversation_payload(
+            op(3),
+            space,
+            ConversationKind::Dm,
+            None,
+            vec![peer],
+            conv_domain,
+            ResourceId::from_bytes([0x85; 32]),
+            ResourceId::from_bytes([0x86; 32]),
+            ResourceId::from_bytes([0x87; 32]),
+            PROFILE,
+            Vec::new(),
+            1000,
+            &mut entropy,
+        )
+        .unwrap();
+
+    let make_invite = || ConversationInvitePayloadV1 {
+        parent_space: space,
+        parent_domain,
+        conversation_domain: conv_domain,
+        conversation_genesis: DomainControlId::from_object_id(ObjectId::from_bytes([0x84; 32])),
+        root_directory: ResourceId::from_bytes([0x85; 32]),
+        messages_log: ResourceId::from_bytes([0x86; 32]),
+        attachments_directory: ResourceId::from_bytes([0x87; 32]),
+        kind: ConversationKind::PrivateGroup,
+        title: Some("Large Group".to_owned()),
+        dm_peer: None,
+        bootstrap_bucket_key: [0x88; 32],
+        bootstrap_key_epoch: 1,
+        inviter: local,
+        entrypoints: Vec::new(),
+    };
+
+    // F5: An oversized (>256) recipient list in a single outbox entry must fail BEFORE commit.
+    let oversized_recipients: Vec<UserId> = (0..=(MAX_LOCAL_BLIND_OUTBOX_RECIPIENTS))
+        .map(|i| {
+            let mut b = [0_u8; 32];
+            b[..4].copy_from_slice(&(u32::try_from(i).unwrap() + 1).to_be_bytes());
+            UserId::from_bytes(b)
+        })
+        .collect();
+    let bad_entry = LocalBlindOutboxEntryV1 {
+        entry_id: blind_outbox_invite_batch_entry_id(conv_domain, 0),
+        parent_domain,
+        target_domain: conv_domain,
+        payload: LocalBlindOutboxPayloadV1::PrivateInvite {
+            invite: Box::new(make_invite()),
+            pending_recipients: oversized_recipients,
+        },
+        created_at_ms: 1000,
+    };
+    assert!(matches!(
+        host.upsert_blind_outbox_entry(bad_entry, &mut entropy),
+        Err(ProductError::InvalidInput)
+    ));
+    assert!(host.list_blind_outbox_entries().unwrap().is_empty());
+
+    // Splitting 300 recipients into 2 bounded batches commits cleanly and tracks sticky custody.
+    let recipients_300: Vec<UserId> = (0..300_u32)
+        .map(|i| {
+            let mut b = [0_u8; 32];
+            b[..4].copy_from_slice(&(i + 1).to_be_bytes());
+            UserId::from_bytes(b)
+        })
+        .collect();
+    let batch0_id = blind_outbox_invite_batch_entry_id(conv_domain, 0);
+    let batch1_id = blind_outbox_invite_batch_entry_id(conv_domain, 1);
+    host.upsert_blind_outbox_entry(
+        LocalBlindOutboxEntryV1 {
+            entry_id: batch0_id.clone(),
+            parent_domain,
+            target_domain: conv_domain,
+            payload: LocalBlindOutboxPayloadV1::PrivateInvite {
+                invite: Box::new(make_invite()),
+                pending_recipients: recipients_300[..MAX_LOCAL_BLIND_OUTBOX_RECIPIENTS].to_vec(),
+            },
+            created_at_ms: 1000,
+        },
+        &mut entropy,
+    )
+    .unwrap();
+    host.upsert_blind_outbox_entry(
+        LocalBlindOutboxEntryV1 {
+            entry_id: batch1_id.clone(),
+            parent_domain,
+            target_domain: conv_domain,
+            payload: LocalBlindOutboxPayloadV1::PrivateInvite {
+                invite: Box::new(make_invite()),
+                pending_recipients: recipients_300[MAX_LOCAL_BLIND_OUTBOX_RECIPIENTS..].to_vec(),
+            },
+            created_at_ms: 1000,
+        },
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(host.list_blind_outbox_entries().unwrap().len(), 2);
+    assert_eq!(
+        host.blind_invite_delivery_status(conv_domain).unwrap(),
+        Some(LocalInviteDeliveryStateV1::Pending)
+    );
+
+    // Batch 0 completes via CustodianStored while Batch 1 is still Pending.
+    let batch0_custody: Vec<UserId> = recipients_300[..MAX_LOCAL_BLIND_OUTBOX_RECIPIENTS].to_vec();
+    let batch1_direct: Vec<UserId> = recipients_300[MAX_LOCAL_BLIND_OUTBOX_RECIPIENTS..].to_vec();
+    host.complete_blind_outbox_invite_batch(
+        &batch0_id,
+        conv_domain,
+        None,
+        LocalInviteDeliveryStateV1::CustodianStored,
+        &[],
+        &batch0_custody,
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(
+        host.blind_invite_delivery_status(conv_domain).unwrap(),
+        Some(LocalInviteDeliveryStateV1::Pending)
+    );
+
+    // Batch 1 completes via Delivered -> overall status MUST stay CustodianStored (sticky!)
+    // and custody_only_users MUST still retain Batch 0 recipients.
+    host.complete_blind_outbox_invite_batch(
+        &batch1_id,
+        conv_domain,
+        None,
+        LocalInviteDeliveryStateV1::Delivered,
+        &batch1_direct,
+        &[],
+        &mut entropy,
+    )
+    .unwrap();
+    assert!(!host.has_pending_blind_invite(conv_domain).unwrap());
+    let (status, custody_only) = host.blind_invite_delivery_details(conv_domain).unwrap();
+    assert_eq!(status, Some(LocalInviteDeliveryStateV1::CustodianStored));
+    assert_eq!(custody_only.len(), MAX_LOCAL_BLIND_OUTBOX_RECIPIENTS);
+    assert!(custody_only.contains(&recipients_300[0]));
+    assert!(!custody_only.contains(&recipients_300[MAX_LOCAL_BLIND_OUTBOX_RECIPIENTS]));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn waiting_seal_allows_unrotated_bootstrap_phase_but_blocks_post_rotation_downgrade() {
+    use protocol_types::conversation::ConversationKind;
+    use replica_kernel::ControlStatus;
+
+    let (mut alice, _, _, _) = new_in_memory_host(83);
+    let mut alice_entropy = CounterEntropy::new(8300);
+    let (mut bob, _, _, _) = new_in_memory_host(84);
+    let mut bob_entropy = CounterEntropy::new(8400);
+    let alice_subject = alice.status().subject.unwrap();
+    let bob_user = bob.status().subject.unwrap().user;
+
+    let space = SpaceId::from_bytes([0x83; 32]);
+    let parent_domain = space.default_domain();
+    alice
+        .create_domain(op(1), parent_domain, PROFILE, &mut alice_entropy)
+        .unwrap();
+
+    let bob_genesis = match bob
+        .host()
+        .session()
+        .unwrap()
+        .local_control_evidence(replica_kernel::ControlEvidenceKey::User(
+            bob_user,
+            bob.host()
+                .session()
+                .unwrap()
+                .kernel()
+                .unwrap()
+                .identity(bob_user)
+                .unwrap()
+                .current_control()
+                .unwrap(),
+        ))
+        .unwrap()
+        .unwrap()
+    {
+        ControlEvidence::UserGenesis(genesis) => genesis,
+        other => panic!("unexpected evidence: {other:?}"),
+    };
+    alice
+        .host_mut()
+        .session_mut()
+        .unwrap()
+        .apply_control(
+            ControlTransition::InitializeUser {
+                genesis: bob_genesis,
+                expected_user: bob_user,
+                expected_profile: IDENTITY_PROFILE,
+            },
+            &mut alice_entropy,
+        )
+        .unwrap();
+    alice.reauthenticate_caller().unwrap();
+    // Helper: observe domain controls on receiver in order, optionally leaving the final
+    // WaitingSeal control unfinished so we can test WaitingSeal behavior directly.
+    let observe_domain_controls = |sender: &Host<_, _>,
+                                   receiver: &mut Host<_, _>,
+                                   domain: AccessDomainId,
+                                   leave_last_unsealed: bool,
+                                   entropy: &mut CounterEntropy| {
+        let s_session = sender.host().session().unwrap();
+        let s_kernel = s_session.kernel().unwrap();
+        let s_caller = sender.caller().unwrap();
+        let head = s_kernel
+            .authority(domain)
+            .unwrap()
+            .current_control()
+            .unwrap();
+        let evidence = s_session
+            .local_control_evidence_closure([replica_kernel::ControlEvidenceKey::Domain(
+                domain, head,
+            )])
+            .unwrap()
+            .unwrap();
+        let last_ctrl_idx = evidence
+            .iter()
+            .rposition(|e| matches!(e, ControlEvidence::DomainControl(_)))
+            .unwrap();
+        for (idx, item) in evidence.into_iter().enumerate() {
+            match item {
+                ControlEvidence::UserGenesis(genesis) => {
+                    let r_session = receiver.host_mut().session_mut().unwrap();
+                    if r_session.kernel().unwrap().identity(genesis.user).is_err() {
+                        let expected_user = genesis.user;
+                        r_session
+                            .apply_control(
+                                ControlTransition::InitializeUser {
+                                    genesis,
+                                    expected_user,
+                                    expected_profile: IDENTITY_PROFILE,
+                                },
+                                entropy,
+                            )
+                            .unwrap();
+                    }
+                }
+                ControlEvidence::DomainGenesis(genesis) => {
+                    let r_session = receiver.host_mut().session_mut().unwrap();
+                    if r_session
+                        .kernel()
+                        .unwrap()
+                        .authority(genesis.domain)
+                        .is_err()
+                    {
+                        r_session
+                            .apply_control(ControlTransition::CreateDomain(genesis), entropy)
+                            .unwrap();
+                    }
+                }
+                ControlEvidence::DomainControl(record) => {
+                    let id = protocol_types::DomainControlId::from_object_id(record.object_id());
+                    let r_session = receiver.host_mut().session_mut().unwrap();
+                    if r_session
+                        .local_control_evidence(replica_kernel::ControlEvidenceKey::Domain(
+                            domain, id,
+                        ))
+                        .unwrap()
+                        .is_none()
+                    {
+                        r_session
+                            .apply_control(ControlTransition::ObserveDomain(record), entropy)
+                            .unwrap();
+                        receiver.reauthenticate_caller().unwrap();
+                        let _ = receiver.with_session_and_objects(|session, _, caller| {
+                            Ok(session.reconcile_domain_materials(caller, domain, entropy)?)
+                        });
+                    }
+                    let should_finish = !leave_last_unsealed || idx < last_ctrl_idx;
+                    let r_session = receiver.host_mut().session_mut().unwrap();
+                    if should_finish
+                        && r_session
+                            .kernel()
+                            .unwrap()
+                            .authority(domain)
+                            .unwrap()
+                            .status()
+                            == ControlStatus::WaitingSeal
+                    {
+                        let seal_idx = s_session
+                            .local_history_seal_index(domain, id)
+                            .unwrap()
+                            .unwrap();
+                        for (&resource, fact_ids) in seal_idx.claims() {
+                            let facts = s_kernel
+                                .read_disclosable_resource_facts(
+                                    s_caller,
+                                    ResourceRef { domain, resource },
+                                    id,
+                                    head,
+                                    fact_ids,
+                                )
+                                .unwrap();
+                            let mut pending_facts = facts;
+                            while !pending_facts.is_empty() {
+                                let before = pending_facts.len();
+                                let mut next = Vec::new();
+                                for fact in pending_facts {
+                                    if r_session.retain_history_candidate(&fact, entropy).is_err() {
+                                        next.push(fact);
+                                    }
+                                }
+                                assert!(
+                                    next.len() < before,
+                                    "unable to make progress retaining seal facts"
+                                );
+                                pending_facts = next;
+                            }
+                        }
+                        r_session
+                            .finish_domain(domain, id, &seal_idx, entropy)
+                            .unwrap();
+                    }
+                }
+                ControlEvidence::UserControl(_)
+                | ControlEvidence::UserRecovery(_)
+                | ControlEvidence::DomainRecovery(_) => {}
+            }
+        }
+        receiver.reauthenticate_caller().unwrap();
+        if !leave_last_unsealed {
+            let _ = receiver.with_session_and_objects(|session, _, caller| {
+                Ok(session.reconcile_domain_materials(caller, domain, entropy)?)
+            });
+        }
+    };
+
+    alice
+        .set_domain_member(
+            op(2),
+            parent_domain,
+            PROFILE,
+            bob_user,
+            Some(Role::Editor),
+            IntentNonce::from_bytes([0x21; 32]),
+            IntentNonce::from_bytes([0x22; 32]),
+            &mut alice_entropy,
+        )
+        .unwrap();
+    observe_domain_controls(&alice, &mut bob, parent_domain, false, &mut bob_entropy);
+
+    let conv_domain = AccessDomainId::from_bytes([0x85; 32]);
+    let (link, invite_payload) = alice
+        .create_private_conversation_payload(
+            op(3),
+            space,
+            ConversationKind::Dm,
+            None,
+            vec![bob_user],
+            conv_domain,
+            ResourceId::from_bytes([0x86; 32]),
+            ResourceId::from_bytes([0x87; 32]),
+            ResourceId::from_bytes([0x88; 32]),
+            PROFILE,
+            Vec::new(),
+            1000,
+            &mut alice_entropy,
+        )
+        .unwrap();
+    let initial_epoch = link.bootstrap_key_epoch;
+    assert!(initial_epoch >= 1);
+
+    bob.accept_verified_conversation_invite(alice_subject, invite_payload, 1000, &mut bob_entropy)
+        .unwrap();
+
+    // Case 1: Bob observes unrotated initial conv_domain in WaitingSeal (qualified_phase == initial_epoch)
+    // -> must resolve to bootstrap_bucket_key rather than failing dead on current_phase() == Err(WaitingSeal).
+    observe_domain_controls(&alice, &mut bob, conv_domain, true, &mut bob_entropy);
+    let (status_1, qphase_1) = bob
+        .with_session_and_objects(|session, _, _| {
+            let auth = session.kernel()?.authority(conv_domain)?;
+            Ok((auth.status(), auth.qualified_phase()?))
+        })
+        .unwrap();
+    assert_eq!(status_1, ControlStatus::WaitingSeal);
+    assert_eq!(qphase_1, initial_epoch);
+    let (got_parent, got_key, got_epoch) =
+        bob.current_conversation_bucket_key(conv_domain).unwrap();
+    assert_eq!(got_parent, parent_domain);
+    assert_eq!(got_key, link.bootstrap_bucket_key);
+    assert_eq!(got_epoch, initial_epoch);
+
+    // Finish initial controls on Bob, then Alice rotates conv_domain to a newer phase.
+    observe_domain_controls(&alice, &mut bob, conv_domain, false, &mut bob_entropy);
+    alice
+        .set_domain_member(
+            op(4),
+            conv_domain,
+            PROFILE,
+            bob_user,
+            Some(Role::Viewer),
+            IntentNonce::from_bytes([0x32; 32]),
+            IntentNonce::from_bytes([0x33; 32]),
+            &mut alice_entropy,
+        )
+        .unwrap();
+    let (_, _, epoch_after_rot) = alice.current_conversation_bucket_key(conv_domain).unwrap();
+    assert!(epoch_after_rot > initial_epoch);
+
+    // Case 2: Bob observes rotated conv_domain in WaitingSeal (qualified_phase > initial_epoch)
+    // -> MUST fail closed with WaitingSeal and NEVER downgrade to bootstrap_bucket_key!
+    observe_domain_controls(&alice, &mut bob, conv_domain, true, &mut bob_entropy);
+    let (status_2, qphase_2) = bob
+        .with_session_and_objects(|session, _, _| {
+            let auth = session.kernel()?.authority(conv_domain)?;
+            Ok((auth.status(), auth.qualified_phase()?))
+        })
+        .unwrap();
+    assert_eq!(status_2, ControlStatus::WaitingSeal);
+    assert!(qphase_2 > initial_epoch);
+    let res = bob.current_conversation_bucket_key(conv_domain);
+    assert!(
+        matches!(res, Err(ProductError::Rule(RuleError::WaitingSeal))),
+        "post-rotation WaitingSeal must fail closed without downgrading to bootstrap key, got {res:?}"
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[test]
+fn private_conversation_invariants_immutable_link_and_reconcile_interrupted_rekey() {
+    use protocol_types::control::ControlScope;
+    use protocol_types::conversation::{ConversationInvitePayloadV1, ConversationKind};
+    use replica_kernel::authority::{DomainChange, DomainProposal};
+    use replica_kernel::{Request, SignedRequest};
+
+    let (mut alice, _, _, _) = new_in_memory_host(91);
+    let mut alice_entropy = CounterEntropy::new(9100);
+    let (mut bob, _, _, _) = new_in_memory_host(92);
+    let mut bob_entropy = CounterEntropy::new(9200);
+    let (mut charlie, _, _, _) = new_in_memory_host(93);
+    let mut charlie_entropy = CounterEntropy::new(9300);
+
+    let alice_subject = alice.status().subject.unwrap();
+    let bob_subject = bob.status().subject.unwrap();
+    let bob_user = bob_subject.user;
+    let charlie_user = charlie.status().subject.unwrap().user;
+
+    let space = SpaceId::from_bytes([0x91; 32]);
+    let parent_domain = space.default_domain();
+    alice
+        .create_domain(op(1), parent_domain, PROFILE, &mut alice_entropy)
+        .unwrap();
+
+    // Register Bob & Charlie user geneses on Alice and add both to parent_domain.
+    for (peer_host, peer_user) in [(&bob, bob_user), (&charlie, charlie_user)] {
+        let genesis = match peer_host
+            .host()
+            .session()
+            .unwrap()
+            .local_control_evidence(replica_kernel::ControlEvidenceKey::User(
+                peer_user,
+                peer_host
+                    .host()
+                    .session()
+                    .unwrap()
+                    .kernel()
+                    .unwrap()
+                    .identity(peer_user)
+                    .unwrap()
+                    .current_control()
+                    .unwrap(),
+            ))
+            .unwrap()
+            .unwrap()
+        {
+            ControlEvidence::UserGenesis(g) => g,
+            other => panic!("unexpected evidence: {other:?}"),
+        };
+        alice
+            .host_mut()
+            .session_mut()
+            .unwrap()
+            .apply_control(
+                ControlTransition::InitializeUser {
+                    genesis,
+                    expected_user: peer_user,
+                    expected_profile: IDENTITY_PROFILE,
+                },
+                &mut alice_entropy,
+            )
+            .unwrap();
+        alice.reauthenticate_caller().unwrap();
+    }
+    alice
+        .set_domain_member(
+            op(2),
+            parent_domain,
+            PROFILE,
+            bob_user,
+            Some(Role::Editor),
+            IntentNonce::from_bytes([0x21; 32]),
+            IntentNonce::from_bytes([0x22; 32]),
+            &mut alice_entropy,
+        )
+        .unwrap();
+    alice
+        .set_domain_member(
+            op(3),
+            parent_domain,
+            PROFILE,
+            charlie_user,
+            Some(Role::Editor),
+            IntentNonce::from_bytes([0x23; 32]),
+            IntentNonce::from_bytes([0x24; 32]),
+            &mut alice_entropy,
+        )
+        .unwrap();
+
+    // Sync parent_domain controls onto Bob.
+    let sync_domain = |sender: &Host<_, _>,
+                       receiver: &mut Host<_, _>,
+                       domain: AccessDomainId,
+                       entropy: &mut CounterEntropy| {
+        let s_session = sender.host().session().unwrap();
+        let s_kernel = s_session.kernel().unwrap();
+        let s_caller = sender.caller().unwrap();
+        let head = s_kernel
+            .authority(domain)
+            .unwrap()
+            .current_control()
+            .unwrap();
+        let evidence = s_session
+            .local_control_evidence_closure([replica_kernel::ControlEvidenceKey::Domain(
+                domain, head,
+            )])
+            .unwrap()
+            .unwrap();
+        for item in evidence {
+            match item {
+                ControlEvidence::UserGenesis(genesis) => {
+                    let r_session = receiver.host_mut().session_mut().unwrap();
+                    if r_session.kernel().unwrap().identity(genesis.user).is_err() {
+                        let expected_user = genesis.user;
+                        r_session
+                            .apply_control(
+                                ControlTransition::InitializeUser {
+                                    genesis,
+                                    expected_user,
+                                    expected_profile: IDENTITY_PROFILE,
+                                },
+                                entropy,
+                            )
+                            .unwrap();
+                    }
+                }
+                ControlEvidence::DomainGenesis(genesis) => {
+                    let r_session = receiver.host_mut().session_mut().unwrap();
+                    if r_session
+                        .kernel()
+                        .unwrap()
+                        .authority(genesis.domain)
+                        .is_err()
+                    {
+                        r_session
+                            .apply_control(ControlTransition::CreateDomain(genesis), entropy)
+                            .unwrap();
+                    }
+                }
+                ControlEvidence::DomainControl(record) => {
+                    let id = protocol_types::DomainControlId::from_object_id(record.object_id());
+                    let r_session = receiver.host_mut().session_mut().unwrap();
+                    if r_session
+                        .local_control_evidence(replica_kernel::ControlEvidenceKey::Domain(
+                            domain, id,
+                        ))
+                        .unwrap()
+                        .is_none()
+                    {
+                        r_session
+                            .apply_control(ControlTransition::ObserveDomain(record), entropy)
+                            .unwrap();
+                        receiver.reauthenticate_caller().unwrap();
+                        let _ = receiver.with_session_and_objects(|session, _, caller| {
+                            Ok(session.reconcile_domain_materials(caller, domain, entropy)?)
+                        });
+                    }
+                    let r_session = receiver.host_mut().session_mut().unwrap();
+                    if r_session
+                        .kernel()
+                        .unwrap()
+                        .authority(domain)
+                        .unwrap()
+                        .status()
+                        == replica_kernel::ControlStatus::WaitingSeal
+                    {
+                        let seal_idx = s_session
+                            .local_history_seal_index(domain, id)
+                            .unwrap()
+                            .unwrap();
+                        for (&resource, fact_ids) in seal_idx.claims() {
+                            let facts = s_kernel
+                                .read_disclosable_resource_facts(
+                                    s_caller,
+                                    ResourceRef { domain, resource },
+                                    id,
+                                    head,
+                                    fact_ids,
+                                )
+                                .unwrap();
+                            let mut pending_facts = facts;
+                            while !pending_facts.is_empty() {
+                                let before = pending_facts.len();
+                                let mut next = Vec::new();
+                                for fact in pending_facts {
+                                    if r_session.retain_history_candidate(&fact, entropy).is_err() {
+                                        next.push(fact);
+                                    }
+                                }
+                                assert!(
+                                    next.len() < before,
+                                    "unable to make progress retaining seal facts"
+                                );
+                                pending_facts = next;
+                            }
+                        }
+                        r_session
+                            .finish_domain(domain, id, &seal_idx, entropy)
+                            .unwrap();
+                    }
+                }
+                ControlEvidence::UserControl(_)
+                | ControlEvidence::UserRecovery(_)
+                | ControlEvidence::DomainRecovery(_) => {}
+            }
+        }
+        receiver.reauthenticate_caller().unwrap();
+        let _ = receiver.with_session_and_objects(|session, _, caller| {
+            Ok(session.reconcile_domain_materials(caller, domain, entropy)?)
+        });
+    };
+
+    sync_domain(&alice, &mut bob, parent_domain, &mut bob_entropy);
+    sync_domain(&alice, &mut charlie, parent_domain, &mut charlie_entropy);
+
+    // 1. Alice creates a 3-person PrivateGroup (Alice, Bob, Charlie).
+    let conv_domain = AccessDomainId::from_bytes([0x95; 32]);
+    let (link, invite_payload) = alice
+        .create_private_conversation_payload(
+            op(4),
+            space,
+            ConversationKind::PrivateGroup,
+            Some("Core".to_owned()),
+            vec![bob_user, charlie_user],
+            conv_domain,
+            ResourceId::from_bytes([0x96; 32]),
+            ResourceId::from_bytes([0x97; 32]),
+            ResourceId::from_bytes([0x98; 32]),
+            PROFILE,
+            Vec::new(),
+            1000,
+            &mut alice_entropy,
+        )
+        .unwrap();
+
+    // R2 (F3): Before Bob syncs `conv_domain` authority, `conversation_membership_complete` is FALSE.
+    bob.accept_verified_conversation_invite(
+        alice_subject,
+        invite_payload.clone(),
+        1000,
+        &mut bob_entropy,
+    )
+    .unwrap();
+    assert!(!bob.conversation_membership_complete(conv_domain).unwrap());
+
+    // R7 (F9): Subsequent invite attempting to overwrite bootstrap_bucket_key / epoch / inviter MUST conflict!
+    let mut tampered_key_invite = invite_payload.clone();
+    tampered_key_invite.bootstrap_bucket_key = [0xee; 32];
+    assert!(
+        bob.accept_verified_conversation_invite(
+            alice_subject,
+            tampered_key_invite,
+            1001,
+            &mut bob_entropy,
+        )
+        .is_err(),
+        "subsequent invite must never overwrite bootstrap_bucket_key"
+    );
+    let mut tampered_epoch_invite = invite_payload.clone();
+    tampered_epoch_invite.bootstrap_key_epoch = link.bootstrap_key_epoch + 1;
+    assert!(
+        bob.accept_verified_conversation_invite(
+            alice_subject,
+            tampered_epoch_invite,
+            1002,
+            &mut bob_entropy,
+        )
+        .is_err(),
+        "subsequent invite must never overwrite bootstrap_key_epoch"
+    );
+    assert!(
+        bob.accept_verified_conversation_invite(
+            bob_subject,
+            invite_payload.clone(),
+            1003,
+            &mut bob_entropy,
+        )
+        .is_err(),
+        "subsequent invite from different inviter must never overwrite existing link"
+    );
+    let stored_bob_link = bob.conversation_link(conv_domain).unwrap().unwrap();
+    assert_eq!(
+        stored_bob_link.bootstrap_bucket_key,
+        link.bootstrap_bucket_key
+    );
+    assert_eq!(
+        stored_bob_link.bootstrap_key_epoch,
+        link.bootstrap_key_epoch
+    );
+    assert_eq!(stored_bob_link.inviter, alice_subject);
+
+    // R7 (Destructive Reconciliation):
+    // a) Invite targeting `parent_domain` itself must be rejected.
+    let mut self_parent_invite = invite_payload.clone();
+    self_parent_invite.conversation_domain = parent_domain;
+    assert!(
+        alice
+            .accept_verified_conversation_invite(
+                bob_subject,
+                self_parent_invite,
+                1004,
+                &mut alice_entropy,
+            )
+            .is_err(),
+        "invite targeting parent_domain itself must be rejected"
+    );
+    // b) Invite from Bob naming an unrelated domain owned by Alice must be rejected on Alice!
+    let unrelated_domain = AccessDomainId::from_bytes([0x99; 32]);
+    alice
+        .create_domain(op(5), unrelated_domain, PROFILE, &mut alice_entropy)
+        .unwrap();
+    let unrelated_genesis = alice
+        .host()
+        .session()
+        .unwrap()
+        .kernel()
+        .unwrap()
+        .authority(unrelated_domain)
+        .unwrap()
+        .domain_index_binding()
+        .genesis;
+    let crafted_unrelated = ConversationInvitePayloadV1 {
+        parent_space: space,
+        parent_domain,
+        conversation_domain: unrelated_domain,
+        conversation_genesis: unrelated_genesis,
+        kind: ConversationKind::PrivateGroup,
+        title: Some("Spoof".to_owned()),
+        dm_peer: None,
+        root_directory: ResourceId::from_bytes([0xa1; 32]),
+        messages_log: ResourceId::from_bytes([0xa2; 32]),
+        attachments_directory: ResourceId::from_bytes([0xa3; 32]),
+        bootstrap_bucket_key: [0xaa; 32],
+        bootstrap_key_epoch: 1,
+        entrypoints: Vec::new(),
+        inviter: bob_subject,
+    };
+    assert!(
+        alice
+            .accept_verified_conversation_invite(
+                bob_subject,
+                crafted_unrelated,
+                1005,
+                &mut alice_entropy,
+            )
+            .is_err(),
+        "invite from non-owner naming an existing locally owned domain must be rejected"
+    );
+
+    // Sync `conv_domain` onto Bob -> now `conversation_membership_complete` is TRUE!
+    sync_domain(&alice, &mut bob, conv_domain, &mut bob_entropy);
+    assert!(bob.conversation_membership_complete(conv_domain).unwrap());
+
+    // R8 (F10): Simulate interrupted post-removal rekey on Alice: commit `SetMember { charlie, None }`
+    // on `conv_domain` WITHOUT running `prepare_domain_rotation_with_stored_key` + `advance_domain_rotation`,
+    // leaving `to_remove.is_empty()` while `key_phase < current_phase`!
+    let phase_before = alice
+        .host()
+        .session()
+        .unwrap()
+        .kernel()
+        .unwrap()
+        .authority(conv_domain)
+        .unwrap()
+        .current_phase()
+        .unwrap();
+    let (removal_request, removal_seal) = alice
+        .with_local_device_ref(|session, caller, signer| {
+            let kernel = session.kernel()?;
+            let authority = kernel.authority(conv_domain)?;
+            let predecessor = authority.current_control()?;
+            let term = authority.manager()?.term;
+            let requester = kernel
+                .identity(alice_subject.user)?
+                .current_device(alice_subject.device)?
+                .reference();
+            let seal = kernel.current_seal_index(caller, conv_domain)?;
+            let request = SignedRequest::sign(
+                Request {
+                    scope: ControlScope::Domain(conv_domain),
+                    predecessor,
+                    term,
+                    requester,
+                    nonce: IntentNonce::from_bytes([0x77; 32]),
+                    action: DomainProposal {
+                        change: DomainChange::SetMember {
+                            user: charlie_user,
+                            role: None,
+                        },
+                        seal: seal.commitment(),
+                    },
+                },
+                signer,
+            )?;
+            Ok((request, seal))
+        })
+        .unwrap();
+    alice
+        .with_session_and_objects(|session, _, caller| {
+            let record = session.issue_domain_control_with_stored_key(
+                caller,
+                removal_request,
+                &mut alice_entropy,
+            )?;
+            let ctrl_id = protocol_types::DomainControlId::from_object_id(record.object_id());
+            session.finish_domain(conv_domain, ctrl_id, &removal_seal, &mut alice_entropy)?;
+            Ok(())
+        })
+        .unwrap();
+    let (phase_after_removal, key_phase_before_repair) = alice
+        .with_session_and_objects(|session, _, caller| {
+            let kernel = session.kernel()?;
+            let cp = kernel.authority(conv_domain)?.current_phase()?;
+            let kp = match kernel.open_phase_secret_handle(caller, conv_domain) {
+                Ok(h) => kernel.phase_secret_binding(&h)?.context.phase,
+                Err(_) => 0,
+            };
+            Ok((cp, kp))
+        })
+        .unwrap();
+    assert!(phase_after_removal > phase_before);
+    assert!(
+        key_phase_before_repair < phase_after_removal,
+        "interrupted post-removal state must have key_phase < current_phase"
+    );
+
+    // Calling `revoke_removed_parent_members` on Alice MUST detect the incomplete rekey
+    // even though `to_remove` is empty (Charlie is already absent from conv_domain), and
+    // finish rotating keys so `key_phase == current_phase`!
+    let removed = alice
+        .revoke_removed_parent_members(conv_domain, PROFILE, &mut alice_entropy)
+        .unwrap();
+    assert!(removed.is_empty());
+    let (phase_after_repair, key_phase_after_repair) = alice
+        .with_session_and_objects(|session, _, caller| {
+            let kernel = session.kernel()?;
+            let cp = kernel.authority(conv_domain)?.current_phase()?;
+            let h = kernel.open_phase_secret_handle(caller, conv_domain)?;
+            let kp = kernel.phase_secret_binding(&h)?.context.phase;
+            Ok((cp, kp))
+        })
+        .unwrap();
+    assert_eq!(key_phase_after_repair, phase_after_repair);
+}
+
+fn incompressible_bytes(len: usize, mut seed: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let take = (len - out.len()).min(8);
+        out.extend_from_slice(&z.to_le_bytes()[..take]);
+    }
+    out
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn append_log_lifecycle_inline_external_and_reopen_with_conversation_message_log() {
+    use protocol_types::conversation::ConversationKind;
+    use protocol_types::{
+        LogEventRoot, MAX_INLINE_LOG_SEGMENT_BYTES, ResourceKind, ResourceWritePolicy, StorageEpoch,
+    };
+
+    let (mut host, model, mut keys, _) = new_in_memory_host(101);
+    let mut entropy = CounterEntropy::new(10_100);
+    let subject = host.status().subject.unwrap();
+    let (bob_host, _, _, _) = new_in_memory_host(100);
+    let bob_user = bob_host.status().subject.unwrap().user;
+    let bob_genesis = match bob_host
+        .host()
+        .session()
+        .unwrap()
+        .local_control_evidence(replica_kernel::ControlEvidenceKey::User(
+            bob_user,
+            bob_host
+                .host()
+                .session()
+                .unwrap()
+                .kernel()
+                .unwrap()
+                .identity(bob_user)
+                .unwrap()
+                .current_control()
+                .unwrap(),
+        ))
+        .unwrap()
+        .unwrap()
+    {
+        ControlEvidence::UserGenesis(g) => g,
+        other => panic!("unexpected evidence: {other:?}"),
+    };
+    host.host_mut()
+        .session_mut()
+        .unwrap()
+        .apply_control(
+            ControlTransition::InitializeUser {
+                genesis: bob_genesis,
+                expected_user: bob_user,
+                expected_profile: IDENTITY_PROFILE,
+            },
+            &mut entropy,
+        )
+        .unwrap();
+    host.reauthenticate_caller().unwrap();
+
+    let space = SpaceId::from_bytes([0xb1; 32]);
+    let summary = host
+        .create_space(
+            op(1),
+            space,
+            PROFILE,
+            EntryName::new("LogSpace").unwrap(),
+            &mut entropy,
+        )
+        .unwrap();
+    let domain = summary.default_domain;
+    host.set_domain_member(
+        op(10),
+        domain,
+        PROFILE,
+        bob_user,
+        Some(Role::Editor),
+        IntentNonce::from_bytes([0xa1; 32]),
+        IntentNonce::from_bytes([0xa2; 32]),
+        &mut entropy,
+    )
+    .unwrap();
+    let root_ref = ResourceRef {
+        domain,
+        resource: summary.root_directory,
+    };
+
+    let mounted_log_id = ResourceId::from_bytes([0xb2; 32]);
+    let mounted_log_ref = ResourceRef {
+        domain,
+        resource: mounted_log_id,
+    };
+    let genesis = host
+        .create_mounted_append_log(
+            op(2),
+            root_ref,
+            EntryName::new("events").unwrap(),
+            mounted_log_id,
+            PROFILE,
+            ResourceWritePolicy::DomainEditors,
+            &mut entropy,
+        )
+        .unwrap();
+
+    let listing = host.list_directory(root_ref).unwrap();
+    assert!(
+        listing
+            .entries
+            .iter()
+            .any(|e| e.target == mounted_log_ref && e.kind == Some(ResourceKind::AppendLog))
+    );
+
+    let inline_payload = b"first-inline-log-segment".to_vec();
+    let seg1 = host
+        .append_log_segment(
+            mounted_log_ref,
+            PROFILE,
+            StorageEpoch::new(1),
+            3,
+            LogEventRoot::from_bytes([0x01; 32]),
+            &inline_payload,
+            &[],
+            &mut entropy,
+        )
+        .unwrap();
+
+    let external_payload =
+        incompressible_bytes(MAX_INLINE_LOG_SEGMENT_BYTES + 4096, 0x6c6f_675f_6578_7431);
+    let seg2 = host
+        .append_log_segment(
+            mounted_log_ref,
+            PROFILE,
+            StorageEpoch::new(2),
+            9,
+            LogEventRoot::from_bytes([0x02; 32]),
+            &external_payload,
+            &[],
+            &mut entropy,
+        )
+        .unwrap();
+
+    let segments = host.list_log_segments(mounted_log_ref).unwrap();
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0].fact_id, seg1);
+    assert_eq!(segments[0].parents.as_slice(), &[genesis]);
+    assert!(segments[0].is_inline);
+    assert_eq!(segments[0].byte_len, inline_payload.len() as u64);
+    assert!(segments[0].body_available);
+    assert_eq!(segments[1].fact_id, seg2);
+    assert_eq!(segments[1].parents.as_slice(), &[seg1]);
+    assert!(!segments[1].is_inline);
+    assert_eq!(segments[1].byte_len, external_payload.len() as u64);
+    assert!(segments[1].body_available);
+    assert_eq!(
+        host.read_log_segment_bytes(mounted_log_ref, seg1).unwrap(),
+        inline_payload
+    );
+    assert_eq!(
+        host.read_log_segment_bytes(mounted_log_ref, seg2).unwrap(),
+        external_payload
+    );
+
+    // Private conversations initialize `messages_log` as `ResourceKind::AppendLog`.
+    let conv_domain = AccessDomainId::from_bytes([0xb3; 32]);
+    let (link, _) = host
+        .create_private_conversation_payload(
+            op(3),
+            space,
+            ConversationKind::PrivateGroup,
+            Some("LogChat".to_owned()),
+            vec![bob_user],
+            conv_domain,
+            ResourceId::from_bytes([0xb4; 32]),
+            ResourceId::from_bytes([0xb5; 32]),
+            ResourceId::from_bytes([0xb6; 32]),
+            PROFILE,
+            Vec::new(),
+            1_000,
+            &mut entropy,
+        )
+        .unwrap();
+    let msg_log_ref = ResourceRef {
+        domain: conv_domain,
+        resource: link.messages_log,
+    };
+    let conv_root_listing = host
+        .list_directory(ResourceRef {
+            domain: conv_domain,
+            resource: link.root_directory,
+        })
+        .unwrap();
+    assert!(
+        conv_root_listing
+            .entries
+            .iter()
+            .any(|e| e.target == msg_log_ref && e.kind == Some(ResourceKind::AppendLog))
+    );
+    let chat_seg = host
+        .append_log_segment(
+            msg_log_ref,
+            PROFILE,
+            StorageEpoch::new(1),
+            1,
+            LogEventRoot::from_bytes([0x03; 32]),
+            b"hello-append-log",
+            &[],
+            &mut entropy,
+        )
+        .unwrap();
+
+    // Lock, reopen from repository + object store, and confirm persistence of segments.
+    host.lock().unwrap();
+    host.finish_lock(&mut entropy).unwrap();
+    let (_, objects, _) = host.into_parts();
+    let mut reopened = Host::open_existing(
+        model.repository(),
+        |_| Ok(objects),
+        &mut keys,
+        USER,
+        &mut entropy,
+    )
+    .unwrap();
+    reopened
+        .unlock(subject, &mut keys, USER, &mut entropy)
+        .unwrap();
+
+    let persisted = reopened.list_log_segments(mounted_log_ref).unwrap();
+    assert_eq!(persisted, segments);
+    assert_eq!(
+        reopened
+            .read_log_segment_bytes(mounted_log_ref, seg1)
+            .unwrap(),
+        inline_payload
+    );
+    assert_eq!(
+        reopened
+            .read_log_segment_bytes(mounted_log_ref, seg2)
+            .unwrap(),
+        external_payload
+    );
+    assert_eq!(
+        reopened
+            .read_log_segment_bytes(msg_log_ref, chat_seg)
+            .unwrap(),
+        b"hello-append-log"
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn domain_delta_capsule_syncs_out_of_order_is_idempotent_and_respects_wire_budget() {
+    use protocol_types::blind_mailbox::MAX_BLIND_ENVELOPE_PAYLOAD_BYTES;
+    use protocol_types::conversation::ConversationKind;
+    use protocol_types::{
+        FactId, LogEventRoot, MAX_INLINE_LOG_SEGMENT_BYTES, ResourceKind, StorageEpoch,
+    };
+
+    let (mut alice, _, _, _) = new_in_memory_host(102);
+    let mut alice_entropy = CounterEntropy::new(10_200);
+    let (mut bob, _, _, _) = new_in_memory_host(103);
+    let mut bob_entropy = CounterEntropy::new(10_300);
+    let (mut carol, _, _, _) = new_in_memory_host(104);
+    let mut carol_entropy = CounterEntropy::new(10_400);
+
+    let bob_user = bob.status().subject.unwrap().user;
+    let carol_user = carol.status().subject.unwrap().user;
+
+    let space = SpaceId::from_bytes([0xc1; 32]);
+    let parent_domain = space.default_domain();
+    alice
+        .create_domain(op(1), parent_domain, PROFILE, &mut alice_entropy)
+        .unwrap();
+
+    for (idx, (peer_host, peer_user)) in [(&bob, bob_user), (&carol, carol_user)]
+        .into_iter()
+        .enumerate()
+    {
+        let genesis = match peer_host
+            .host()
+            .session()
+            .unwrap()
+            .local_control_evidence(replica_kernel::ControlEvidenceKey::User(
+                peer_user,
+                peer_host
+                    .host()
+                    .session()
+                    .unwrap()
+                    .kernel()
+                    .unwrap()
+                    .identity(peer_user)
+                    .unwrap()
+                    .current_control()
+                    .unwrap(),
+            ))
+            .unwrap()
+            .unwrap()
+        {
+            ControlEvidence::UserGenesis(g) => g,
+            other => panic!("unexpected evidence: {other:?}"),
+        };
+        alice
+            .host_mut()
+            .session_mut()
+            .unwrap()
+            .apply_control(
+                ControlTransition::InitializeUser {
+                    genesis,
+                    expected_user: peer_user,
+                    expected_profile: IDENTITY_PROFILE,
+                },
+                &mut alice_entropy,
+            )
+            .unwrap();
+        alice.reauthenticate_caller().unwrap();
+        let tag = u8::try_from(idx + 1).unwrap();
+        alice
+            .set_domain_member(
+                op(10 + tag),
+                parent_domain,
+                PROFILE,
+                peer_user,
+                Some(Role::Editor),
+                IntentNonce::from_bytes([0x10 + tag; 32]),
+                IntentNonce::from_bytes([0x20 + tag; 32]),
+                &mut alice_entropy,
+            )
+            .unwrap();
+    }
+
+    sync_domain_controls_only(&alice, &mut bob, parent_domain, &mut bob_entropy);
+    sync_domain_controls_only(&alice, &mut carol, parent_domain, &mut carol_entropy);
+
+    let conv_domain = AccessDomainId::from_bytes([0xc2; 32]);
+    let (link, _) = alice
+        .create_private_conversation_payload(
+            op(20),
+            space,
+            ConversationKind::PrivateGroup,
+            Some("CapsuleGroup".to_owned()),
+            vec![bob_user, carol_user],
+            conv_domain,
+            ResourceId::from_bytes([0xc3; 32]),
+            ResourceId::from_bytes([0xc4; 32]),
+            ResourceId::from_bytes([0xc5; 32]),
+            PROFILE,
+            Vec::new(),
+            1_000,
+            &mut alice_entropy,
+        )
+        .unwrap();
+    let msg_ref = ResourceRef {
+        domain: conv_domain,
+        resource: link.messages_log,
+    };
+    let inline_bytes = b"capsule-inline-msg".to_vec();
+    let seg_inline = alice
+        .append_log_segment(
+            msg_ref,
+            PROFILE,
+            StorageEpoch::new(1),
+            1,
+            LogEventRoot::from_bytes([0x11; 32]),
+            &inline_bytes,
+            &[],
+            &mut alice_entropy,
+        )
+        .unwrap();
+    let external_bytes =
+        incompressible_bytes(MAX_INLINE_LOG_SEGMENT_BYTES + 8192, 0x6361_7073_756c_6531);
+    let seg_external = alice
+        .append_log_segment(
+            msg_ref,
+            PROFILE,
+            StorageEpoch::new(2),
+            4,
+            LogEventRoot::from_bytes([0x22; 32]),
+            &external_bytes,
+            &[],
+            &mut alice_entropy,
+        )
+        .unwrap();
+
+    let all_conv_facts = alice
+        .with_session_and_objects(|session, _, caller| {
+            let kernel = session.kernel()?;
+            let mut collected: Vec<FactId> = Vec::new();
+            for resource in kernel.domain_resources(caller, conv_domain)? {
+                let target = ResourceRef {
+                    domain: conv_domain,
+                    resource,
+                };
+                let proofs = session.cached_resource_seal_proofs(target)?;
+                let read = kernel.open_read(caller, conv_domain, resource, &proofs)?;
+                match kernel.resource_kind(&read)? {
+                    Some(ResourceKind::File) => {
+                        collected.extend_from_slice(kernel.file_history(&read)?.versions());
+                    }
+                    Some(ResourceKind::AppendLog) => {
+                        collected.extend_from_slice(kernel.log_history(&read)?.facts());
+                    }
+                    Some(ResourceKind::Directory) => {
+                        let tips = kernel.directory_tips(&read)?;
+                        let mut stack: Vec<FactId> = tips.as_slice().to_vec();
+                        let mut seen = BTreeSet::new();
+                        while let Some(id) = stack.pop() {
+                            if seen.insert(id) {
+                                collected.push(id);
+                                let opened = kernel.read_fact(&read, id)?;
+                                stack.extend(opened.body().parents.as_slice().iter().copied());
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Ok(collected)
+        })
+        .unwrap();
+    let expected_fact_count = all_conv_facts.len();
+    assert!(expected_fact_count >= 7);
+
+    let full_capsule = alice
+        .build_domain_delta_capsule(
+            parent_domain,
+            conv_domain,
+            &all_conv_facts,
+            MAX_BLIND_ENVELOPE_PAYLOAD_BYTES,
+        )
+        .unwrap();
+    assert_eq!(full_capsule.facts.len(), expected_fact_count);
+    assert!(!full_capsule.objects.is_empty());
+
+    // Reverse both controls and facts to force dependency deferral + fixpoint resolution.
+    let mut out_of_order = full_capsule.clone();
+    out_of_order.domain_controls.reverse();
+    out_of_order.facts.reverse();
+
+    let bob_report = bob
+        .accept_domain_delta_capsule(&out_of_order, &mut bob_entropy)
+        .unwrap();
+    assert!(bob_report.controls_applied > 0);
+    assert_eq!(bob_report.facts_retained, expected_fact_count);
+    assert!(bob_report.objects_cached > 0);
+    assert_eq!(bob_report.deferred_controls, 0);
+    assert_eq!(bob_report.deferred_facts, 0);
+    assert!(bob_report.missing_objects.is_empty());
+    assert_eq!(
+        bob.read_log_segment_bytes(msg_ref, seg_inline).unwrap(),
+        inline_bytes
+    );
+    assert_eq!(
+        bob.read_log_segment_bytes(msg_ref, seg_external).unwrap(),
+        external_bytes
+    );
+
+    // Idempotent replay applies/retains/caches nothing new.
+    let replay_report = bob
+        .accept_domain_delta_capsule(&full_capsule, &mut bob_entropy)
+        .unwrap();
+    assert_eq!(replay_report.controls_applied, 0);
+    assert_eq!(replay_report.facts_retained, 0);
+    assert_eq!(replay_report.objects_cached, 0);
+    assert_eq!(replay_report.deferred_controls, 0);
+    assert_eq!(replay_report.deferred_facts, 0);
+    assert!(replay_report.missing_objects.is_empty());
+
+    // Tight budget fits controls + metadata facts while omitting >24 KiB external body objects.
+    let tight_capsule = alice
+        .build_domain_delta_capsule(parent_domain, conv_domain, &all_conv_facts, 24 * 1024)
+        .unwrap();
+    assert_eq!(tight_capsule.facts.len(), expected_fact_count);
+    assert!(tight_capsule.objects.is_empty());
+
+    let carol_report = carol
+        .accept_domain_delta_capsule(&tight_capsule, &mut carol_entropy)
+        .unwrap();
+    assert_eq!(carol_report.facts_retained, expected_fact_count);
+    assert_eq!(carol_report.objects_cached, 0);
+    assert_eq!(carol_report.deferred_controls, 0);
+    assert_eq!(carol_report.deferred_facts, 0);
+    assert!(!carol_report.missing_objects.is_empty());
+    assert_eq!(
+        carol.read_log_segment_bytes(msg_ref, seg_inline).unwrap(),
+        inline_bytes
+    );
+    assert!(matches!(
+        carol.read_log_segment_bytes(msg_ref, seg_external),
+        Err(ProductError::Intent(IntentError::MissingFileObject(_)))
+    ));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn management_outbox_decision_enforces_host_authority_reject_terminal_and_resync() {
+    use peer_workflows::{OutboxExecution, OutboxPhase};
+    use protocol_types::blind_mailbox::{ManagementDecisionOutcomeV1, ManagementDecisionPayloadV1};
+
+    let (mut alice, _, _, _) = new_in_memory_host(105);
+    let mut alice_entropy = CounterEntropy::new(10_500);
+    let (mut bob, bob_model, mut bob_keys, _) = new_in_memory_host(106);
+    let mut bob_entropy = CounterEntropy::new(10_600);
+
+    let alice_subject = alice.status().subject.unwrap();
+    let bob_subject = bob.status().subject.unwrap();
+    let bob_user = bob_subject.user;
+
+    let space = SpaceId::from_bytes([0xd1; 32]);
+    let parent_domain = space.default_domain();
+    alice
+        .create_domain(op(1), parent_domain, PROFILE, &mut alice_entropy)
+        .unwrap();
+
+    let bob_genesis = match bob
+        .host()
+        .session()
+        .unwrap()
+        .local_control_evidence(replica_kernel::ControlEvidenceKey::User(
+            bob_user,
+            bob.host()
+                .session()
+                .unwrap()
+                .kernel()
+                .unwrap()
+                .identity(bob_user)
+                .unwrap()
+                .current_control()
+                .unwrap(),
+        ))
+        .unwrap()
+        .unwrap()
+    {
+        ControlEvidence::UserGenesis(g) => g,
+        other => panic!("unexpected evidence: {other:?}"),
+    };
+    alice
+        .host_mut()
+        .session_mut()
+        .unwrap()
+        .apply_control(
+            ControlTransition::InitializeUser {
+                genesis: bob_genesis,
+                expected_user: bob_user,
+                expected_profile: IDENTITY_PROFILE,
+            },
+            &mut alice_entropy,
+        )
+        .unwrap();
+    alice.reauthenticate_caller().unwrap();
+    alice
+        .set_domain_member(
+            op(2),
+            parent_domain,
+            PROFILE,
+            bob_user,
+            Some(Role::Manager {
+                editors: true,
+                viewers: true,
+            }),
+            IntentNonce::from_bytes([0x31; 32]),
+            IntentNonce::from_bytes([0x32; 32]),
+            &mut alice_entropy,
+        )
+        .unwrap();
+
+    sync_domain_controls_only(&alice, &mut bob, parent_domain, &mut bob_entropy);
+
+    bob.create_append_log(
+        ResourceRef {
+            domain: parent_domain,
+            resource: ResourceId::from_bytes([0xd2; 32]),
+        },
+        PROFILE,
+        protocol_types::ResourceWritePolicy::DomainEditors,
+        &mut bob_entropy,
+    )
+    .unwrap();
+
+    let queued1 = bob
+        .with_session_and_objects(|session, _, caller| {
+            Ok(session.execute_or_enqueue_domain_seal(
+                caller,
+                op(10),
+                parent_domain,
+                IntentNonce::from_bytes([0x41; 32]),
+                &mut bob_entropy,
+            )?)
+        })
+        .unwrap();
+    assert!(matches!(queued1, OutboxExecution::Queued(_)));
+
+    let queued2 = bob
+        .with_session_and_objects(|session, _, caller| {
+            Ok(session.execute_or_enqueue_domain_seal(
+                caller,
+                op(11),
+                parent_domain,
+                IntentNonce::from_bytes([0x42; 32]),
+                &mut bob_entropy,
+            )?)
+        })
+        .unwrap();
+    assert!(matches!(queued2, OutboxExecution::Queued(_)));
+
+    let spoofed_decision = ManagementDecisionPayloadV1 {
+        parent_space_domain: parent_domain,
+        target_domain: parent_domain,
+        operation_id: op(10),
+        outcome: ManagementDecisionOutcomeV1::Rejected {
+            reason: "spoofed".to_owned(),
+        },
+        head_hint: None,
+    };
+    assert!(matches!(
+        bob.apply_management_decision(bob_subject, &spoofed_decision, &mut bob_entropy),
+        Err(ProductError::Intent(IntentError::Rule(
+            RuleError::NotAuthorized
+        )))
+    ));
+    assert_eq!(
+        bob.outbox_status(op(10)).unwrap().phase,
+        OutboxPhase::Prepared
+    );
+
+    let stale_decision = ManagementDecisionPayloadV1 {
+        parent_space_domain: parent_domain,
+        target_domain: parent_domain,
+        operation_id: op(10),
+        outcome: ManagementDecisionOutcomeV1::StaleDomain,
+        head_hint: None,
+    };
+    assert_eq!(
+        bob.apply_management_decision(alice_subject, &stale_decision, &mut bob_entropy)
+            .unwrap()
+            .unwrap()
+            .phase,
+        OutboxPhase::NeedsResync
+    );
+
+    let not_host_decision = ManagementDecisionPayloadV1 {
+        parent_space_domain: parent_domain,
+        target_domain: parent_domain,
+        operation_id: op(11),
+        outcome: ManagementDecisionOutcomeV1::NotHost,
+        head_hint: None,
+    };
+    assert_eq!(
+        bob.apply_management_decision(alice_subject, &not_host_decision, &mut bob_entropy)
+            .unwrap()
+            .unwrap()
+            .phase,
+        OutboxPhase::NeedsResync
+    );
+
+    let reject_decision = ManagementDecisionPayloadV1 {
+        parent_space_domain: parent_domain,
+        target_domain: parent_domain,
+        operation_id: op(10),
+        outcome: ManagementDecisionOutcomeV1::Rejected {
+            reason: "policy denied".to_owned(),
+        },
+        head_hint: None,
+    };
+    assert_eq!(
+        bob.apply_management_decision(alice_subject, &reject_decision, &mut bob_entropy)
+            .unwrap()
+            .unwrap()
+            .phase,
+        OutboxPhase::Rejected("policy denied".to_owned())
+    );
+
+    // Reopen Bob and confirm terminal `Rejected` phase survives and blocks re-enqueue.
+    bob.lock().unwrap();
+    bob.finish_lock(&mut bob_entropy).unwrap();
+    let (_, bob_objects, _) = bob.into_parts();
+    let mut reopened = Host::open_existing(
+        bob_model.repository(),
+        |_| Ok(bob_objects),
+        &mut bob_keys,
+        USER,
+        &mut bob_entropy,
+    )
+    .unwrap();
+    reopened
+        .unlock(bob_subject, &mut bob_keys, USER, &mut bob_entropy)
+        .unwrap();
+    assert_eq!(
+        reopened.outbox_status(op(10)).unwrap().phase,
+        OutboxPhase::Rejected("policy denied".to_owned())
+    );
+    assert!(matches!(
+        reopened.with_session_and_objects(|session, _, caller| {
+            Ok(session.execute_or_enqueue_domain_seal(
+                caller,
+                op(10),
+                parent_domain,
+                IntentNonce::from_bytes([0x41; 32]),
+                &mut bob_entropy,
+            )?)
+        }),
+        Err(ProductError::Intent(IntentError::OutboxRejected))
+    ));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn blind_depot_cursor_state_and_conversation_receipt_state_persist_across_reopen() {
+    use peer_workflows::BlindDepotCursorStateV1;
+    use protocol_types::blind_mailbox::BlindEnvelopeId;
+    use protocol_types::conversation::ConversationReceiptKindV1;
+    use protocol_types::{DeviceId, DomainControlId, UserId};
+
+    let (mut host, model, mut keys, _) = new_in_memory_host(107);
+    let mut entropy = CounterEntropy::new(10_700);
+    let subject = host.status().subject.unwrap();
+    let custodian = DeviceId::from_bytes([0xe1; 32]);
+    let parent_domain = AccessDomainId::from_bytes([0xe2; 32]);
+    let conv_domain = AccessDomainId::from_bytes([0xe3; 32]);
+    let peer_user = UserId::from_bytes([0xe4; 32]);
+    let env_expired = BlindEnvelopeId::from_bytes([0xe5; 32]);
+    let env_live = BlindEnvelopeId::from_bytes([0xe6; 32]);
+    let head_ctrl = DomainControlId::from_object_id(ObjectId::from_bytes([0xe7; 32]));
+
+    let mut state = BlindDepotCursorStateV1::default();
+    assert!(
+        state
+            .advance_cursor(custodian, parent_domain, 1, 5)
+            .unwrap()
+    );
+    assert!(
+        !state
+            .advance_cursor(custodian, parent_domain, 1, 4)
+            .unwrap()
+    );
+    assert!(
+        state
+            .advance_cursor(custodian, parent_domain, 2, 1)
+            .unwrap()
+    );
+    assert!(state.mark_seen(env_expired, 100, 10));
+    assert!(state.mark_seen(env_live, 500, 10));
+    assert_eq!(state.prune_seen_envelopes(100), 1);
+    state
+        .record_blind_relayed_outbox(op(20), head_ctrl)
+        .unwrap();
+    host.save_blind_depot_cursor_state(&state, &mut entropy)
+        .unwrap();
+
+    assert!(
+        host.record_conversation_receipt(
+            conv_domain,
+            peer_user,
+            ConversationReceiptKindV1::Read,
+            "seg-1",
+            500,
+            &mut entropy,
+        )
+        .unwrap()
+    );
+
+    host.lock().unwrap();
+    host.finish_lock(&mut entropy).unwrap();
+    let (_, objects, _) = host.into_parts();
+    let mut reopened = Host::open_existing(
+        model.repository(),
+        |_| Ok(objects),
+        &mut keys,
+        USER,
+        &mut entropy,
+    )
+    .unwrap();
+    reopened
+        .unlock(subject, &mut keys, USER, &mut entropy)
+        .unwrap();
+
+    let loaded_cursor = reopened.load_blind_depot_cursor_state().unwrap();
+    assert_eq!(loaded_cursor, state);
+    assert!(!loaded_cursor.is_seen(&env_expired, 150));
+    assert!(loaded_cursor.is_seen(&env_live, 150));
+
+    let loaded_rcpt = reopened.list_conversation_receipts(conv_domain).unwrap();
+    let mark = loaded_rcpt.read.get(&peer_user).unwrap();
+    assert_eq!(mark.up_to_message_id, "seg-1");
+    assert_eq!(mark.up_to_created_at_ms, 500);
+    assert_eq!(loaded_rcpt.delivered.get(&peer_user), Some(mark));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn append_log_compresses_selectively_across_inline_and_external_and_blocks_zip_bombs() {
+    use protocol_types::{
+        LogEventRoot, MAX_INLINE_LOG_SEGMENT_BYTES, MAX_LOG_SEGMENT_UNCOMPRESSED_BYTES,
+        PayloadCompressionV1, ResourceId, ResourceRef, ResourceWritePolicy, StorageEpoch,
+    };
+    use replica_kernel::files::{LogBodyRef, LogSegment};
+
+    let (mut host, _, _, _) = new_in_memory_host(109);
+    let mut entropy = CounterEntropy::new(10_900);
+    let space = SpaceId::from_bytes([0xe1; 32]);
+    let summary = host
+        .create_space(
+            op(1),
+            space,
+            PROFILE,
+            EntryName::new("CompressedLogSpace").unwrap(),
+            &mut entropy,
+        )
+        .unwrap();
+    let domain = summary.default_domain;
+    let peer = Actor::new(111);
+    host.host_mut()
+        .session_mut()
+        .unwrap()
+        .apply_control(
+            ControlTransition::InitializeUser {
+                genesis: Box::new(peer.genesis.clone()),
+                expected_user: peer.subject.user,
+                expected_profile: IDENTITY_PROFILE,
+            },
+            &mut entropy,
+        )
+        .unwrap();
+    host.reauthenticate_caller().unwrap();
+    host.set_domain_member(
+        op(10),
+        domain,
+        PROFILE,
+        peer.subject.user,
+        Some(Role::Editor),
+        IntentNonce::from_bytes([0xb1; 32]),
+        IntentNonce::from_bytes([0xb2; 32]),
+        &mut entropy,
+    )
+    .unwrap();
+    let root_ref = ResourceRef {
+        domain,
+        resource: summary.root_directory,
+    };
+    let log_ref = ResourceRef {
+        domain,
+        resource: ResourceId::from_bytes([0xe2; 32]),
+    };
+    let genesis = host
+        .create_mounted_append_log(
+            op(2),
+            root_ref,
+            EntryName::new("compressed-events").unwrap(),
+            log_ref.resource,
+            PROFILE,
+            ResourceWritePolicy::DomainEditors,
+            &mut entropy,
+        )
+        .unwrap();
+
+    // 1. Small (< 256 B) payload stays uncompressed None + inline.
+    let small_payload = br#"{"msg":"hi"}"#.repeat(8);
+    assert!(small_payload.len() < 256);
+    let seg_small = host
+        .append_log_segment(
+            log_ref,
+            PROFILE,
+            StorageEpoch::new(1),
+            1,
+            LogEventRoot::from_bytes([0x01; 32]),
+            &small_payload,
+            &[],
+            &mut entropy,
+        )
+        .unwrap();
+
+    // 2. Large compressible payload (> 64 KiB raw) compresses to Zstd and fits inline (< 4 KiB).
+    let large_compressible =
+        br#"{"kind":"chat","body":"compressible repeated log entry"}\n"#.repeat(2_000);
+    assert!(large_compressible.len() > MAX_INLINE_LOG_SEGMENT_BYTES);
+    let seg_comp_inline = host
+        .append_log_segment(
+            log_ref,
+            PROFILE,
+            StorageEpoch::new(1),
+            20,
+            LogEventRoot::from_bytes([0x02; 32]),
+            &large_compressible,
+            &[],
+            &mut entropy,
+        )
+        .unwrap();
+
+    // 3. Large incompressible payload (> 64 KiB) falls back to None + External.
+    let incompressible = incompressible_bytes(MAX_INLINE_LOG_SEGMENT_BYTES + 4096, 0xaaaa_bbbb);
+    let seg_incomp_ext = host
+        .append_log_segment(
+            log_ref,
+            PROFILE,
+            StorageEpoch::new(1),
+            1,
+            LogEventRoot::from_bytes([0x03; 32]),
+            &incompressible,
+            &[],
+            &mut entropy,
+        )
+        .unwrap();
+
+    // 4. Hybrid large payload (80 KiB incompressible + 80 KiB compressible) compresses to External (~81 KiB).
+    let mut hybrid = incompressible_bytes(80 * 1024, 0xcccc_dddd);
+    hybrid.extend_from_slice(&b"{\"pad\":\"compressible tail\"}\n".repeat(3_000));
+    let seg_comp_ext = host
+        .append_log_segment(
+            log_ref,
+            PROFILE,
+            StorageEpoch::new(1),
+            5,
+            LogEventRoot::from_bytes([0x04; 32]),
+            &hybrid,
+            &[],
+            &mut entropy,
+        )
+        .unwrap();
+
+    let summaries = host.list_log_segments(log_ref).unwrap();
+    let by_id = |id| summaries.iter().find(|s| s.fact_id == id).unwrap().clone();
+
+    let s1 = by_id(seg_small);
+    assert_eq!(s1.compression, PayloadCompressionV1::None);
+    assert!(s1.is_inline);
+    assert_eq!(
+        host.read_log_segment_bytes(log_ref, seg_small).unwrap(),
+        small_payload
+    );
+
+    let s2 = by_id(seg_comp_inline);
+    assert_eq!(s2.compression, PayloadCompressionV1::Zstd);
+    assert!(s2.is_inline);
+    assert!(s2.byte_len < 4096);
+    assert_eq!(
+        host.read_log_segment_bytes(log_ref, seg_comp_inline)
+            .unwrap(),
+        large_compressible
+    );
+
+    let s3 = by_id(seg_incomp_ext);
+    assert_eq!(s3.compression, PayloadCompressionV1::None);
+    assert!(!s3.is_inline);
+    assert_eq!(s3.byte_len, incompressible.len() as u64);
+    assert_eq!(
+        host.read_log_segment_bytes(log_ref, seg_incomp_ext)
+            .unwrap(),
+        incompressible
+    );
+
+    let s4 = by_id(seg_comp_ext);
+    assert_eq!(s4.compression, PayloadCompressionV1::Zstd);
+    assert!(!s4.is_inline);
+    assert!(s4.byte_len > MAX_INLINE_LOG_SEGMENT_BYTES as u64);
+    assert!(s4.byte_len < 100 * 1024);
+    assert_eq!(
+        host.read_log_segment_bytes(log_ref, seg_comp_ext).unwrap(),
+        hybrid
+    );
+
+    // 5. Over-limit plaintext append is rejected before compression.
+    let oversized = vec![0_u8; MAX_LOG_SEGMENT_UNCOMPRESSED_BYTES + 1];
+    assert!(matches!(
+        host.append_log_segment(
+            log_ref,
+            PROFILE,
+            StorageEpoch::new(1),
+            1,
+            LogEventRoot::from_bytes([0x05; 32]),
+            &oversized,
+            &[],
+            &mut entropy,
+        ),
+        Err(ProductError::InvalidInput)
+    ));
+
+    // 6. Malicious Zstd zip bomb & empty-output Zstd frame committed by an authorized peer fail closed on read.
+    let bomb_plain = vec![0_u8; MAX_LOG_SEGMENT_UNCOMPRESSED_BYTES + 4096];
+    let (bomb_codec, bomb_zstd) =
+        protocol_crypto::try_compress_payload(&bomb_plain, 1, |_, _| true);
+    assert_eq!(bomb_codec, PayloadCompressionV1::Zstd);
+    assert!(bomb_zstd.len() < MAX_INLINE_LOG_SEGMENT_BYTES);
+
+    // RFC 8878 single empty Zstd frame (no content checksum): magic + FHD(0x20) + FCS(0x00) + raw empty last block.
+    const EMPTY_ZSTD_FRAME: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00];
+
+    let mut malicious_facts = Vec::new();
+    for (idx, malicious_body) in [bomb_zstd.as_ref(), EMPTY_ZSTD_FRAME]
+        .into_iter()
+        .enumerate()
+    {
+        let prepared = host
+            .with_session_and_objects(|session, _, host_caller| {
+                let kernel = session.kernel()?;
+                let peer_caller = peer.caller(kernel);
+                let proofs = session.cached_resource_seal_proofs(log_ref)?;
+                let read = kernel.open_read(&peer_caller, domain, log_ref.resource, &proofs)?;
+                let tips = kernel.log_author_tips(&read, peer.subject)?;
+                let mut parent_vec = tips.as_slice().to_vec();
+                if parent_vec.is_empty() {
+                    parent_vec.push(genesis);
+                }
+                let parents = CanonicalSet::new(parent_vec);
+                let plan = kernel.plan_log_append(
+                    &peer_caller,
+                    log_ref,
+                    PROFILE,
+                    parents,
+                    LogSegment {
+                        storage_epoch: StorageEpoch::new(2 + u32::try_from(idx).unwrap()),
+                        event_count: 1,
+                        event_root: LogEventRoot::from_bytes(
+                            [0x10 + u8::try_from(idx).unwrap(); 32],
+                        ),
+                        compression: PayloadCompressionV1::Zstd,
+                        body: LogBodyRef::Inline(malicious_body.to_vec()),
+                    },
+                )?;
+                let phase_handle = kernel.open_phase_secret_handle(host_caller, domain)?;
+                let phase_secret = session.load_phase_secret(host_caller, &phase_handle)?;
+                Ok::<_, ProductError>(kernel.prepare_log_plan_admission(
+                    &peer_caller,
+                    &plan,
+                    &phase_secret,
+                    &peer.device,
+                    &mut entropy,
+                )?)
+            })
+            .unwrap();
+        let fid = host
+            .with_session_and_objects(|session, _, _| {
+                Ok::<_, ProductError>(session.commit_admission(prepared, &mut entropy)?)
+            })
+            .unwrap();
+        malicious_facts.push(fid);
+    }
+
+    assert!(matches!(
+        host.read_log_segment_bytes(log_ref, malicious_facts[0]),
+        Err(ProductError::Crypto(_))
+    ));
+    assert!(matches!(
+        host.read_log_segment_bytes(log_ref, malicious_facts[1]),
+        Err(ProductError::Rule(RuleError::InvalidResourceMetadata))
+    ));
+}

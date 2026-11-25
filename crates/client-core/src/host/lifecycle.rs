@@ -15,8 +15,8 @@ use local_repository::{FileObjectRepository, SqliteRepository};
 #[cfg(target_arch = "wasm32")]
 use local_repository::{WebInstallationRepository, WebObjectRepository};
 use peer_runtime::{
-    ObservationBatch, ObserveScope, OsEntropy, RuntimeConfig, RuntimeCursor, RuntimeError,
-    RuntimeHandle,
+    ObservationBatch, ObserveScope, OsEntropy, ProductEvent, RuntimeConfig, RuntimeCursor,
+    RuntimeError, RuntimeHandle,
 };
 use peer_transport::TransportEndpoint;
 use peer_workflows::{
@@ -31,18 +31,22 @@ use protocol_types::OperationId;
 use protocol_types::{EndpointId, EntryName};
 #[cfg(target_arch = "wasm32")]
 use replica_kernel::repository::InstallationRepository;
-use space_apps::{ProcessManager, SpaceIconCache};
+use space_apps::{CAP_EVENT_BUS, ProcessManager, SpaceIconCache, UnitActivation, UnitKind};
 use zeroize::Zeroizing;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::helpers::rand_32;
-use super::helpers::{collect_endpoint_addrs, map_event, map_lock_state, map_sync_phase};
+use super::helpers::{
+    collect_endpoint_addrs, map_event, map_lock_state, map_sync_phase, now_epoch_ms,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use super::recovery::ensure_path_outside_dir;
 use super::recovery::validate_confirmed_handover;
+use super::service_bus::ServiceBusState;
 use super::state::{
     NEXT_NODE_ID, NodeDirectory, NodeEntry, flush_if_web, flush_if_web_for_handle, get_node,
-    get_node_vfs, has_recorded_subject, mark_recorded_subject, nodes_map, run_on_runtime,
+    get_node_event_parts, get_node_service_bus, get_node_streaming, has_recorded_subject,
+    mark_recorded_subject, nodes_map, run_on_runtime,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::state::{ShellRuntimeState, get_node_shell_state, tokio_rt};
@@ -50,6 +54,7 @@ use super::state::{ShellRuntimeState, get_node_shell_state, tokio_rt};
 use super::state::{
     finish_namespace, map_namespace_open_error, merge_cleanup, provision_web_startup,
 };
+use super::streaming::StreamingSessionRegistry;
 use crate::accounts::{AccountBinding, record_bound_identity};
 use crate::error::{ClientError, ClientErrorCode};
 #[cfg(not(target_arch = "wasm32"))]
@@ -85,6 +90,15 @@ fn cleanup_blank_native_dir(dir: &Path, key_file: Option<&str>) -> Result<(), Cl
             ClientError::new(
                 ClientErrorCode::StorageError,
                 format!("remove blank objects dir: {e}"),
+            )
+        })?;
+    }
+    let mailbox_dir = dir.join("blind_mailbox");
+    if mailbox_dir.exists() {
+        std::fs::remove_dir_all(&mailbox_dir).map_err(|e| {
+            ClientError::new(
+                ClientErrorCode::StorageError,
+                format!("remove blank blind_mailbox dir: {e}"),
             )
         })?;
     }
@@ -779,11 +793,12 @@ pub(crate) async fn open_node_with_binding(
         };
 
         let sys = crate::sys_backend::shared_sys_tree()?;
-        #[cfg_attr(
-            not(target_arch = "wasm32"),
-            expect(unused_mut, reason = "cfg is mutated only in wasm32 builds")
-        )]
         let mut cfg = RuntimeConfig::new(CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            cfg.blind_mailbox.storage_dir =
+                Some(std::path::Path::new(&data_dir).join("blind_mailbox"));
+        }
         #[cfg(target_arch = "wasm32")]
         {
             cfg.storage_namespace = Some(data_dir.clone());
@@ -829,6 +844,8 @@ pub(crate) async fn open_node_with_binding(
                 data_dir: directory,
                 relay_enabled,
                 vfs_apps: Arc::new(ProcessManager::with_sys_tree(handle.clone(), sys)),
+                service_bus: Arc::new(ServiceBusState::new()),
+                streaming: Arc::new(StreamingSessionRegistry::new()),
                 #[cfg(not(target_arch = "wasm32"))]
                 shell_state: Arc::new(ShellRuntimeState::new()),
                 space_icon_cache: Arc::new(SpaceIconCache::default()),
@@ -917,8 +934,10 @@ pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
             Ok(())
         };
         entry.vfs_apps.invalidate_all();
+        entry.service_bus.clear();
         #[cfg(not(target_arch = "wasm32"))]
         entry.shell_state.try_clear();
+        entry.streaming.abort_all(&entry.handle).await;
         entry.handle.begin_shutdown();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1035,18 +1054,266 @@ pub fn subscribe_events(
     cursor: u64,
     mut on_batch: impl FnMut(WatchBatch) -> bool + Send + 'static,
 ) -> Result<(), ClientError> {
-    let (_, _, handle) = get_node(node_id)?;
+    let (handle, pm, service_bus) = get_node_event_parts(node_id)?;
     let task_fut = async move {
         let mut cur = RuntimeCursor(cursor);
+        let mut local_rx = service_bus.subscribe_local_events();
         loop {
-            match handle.wait_for_events(ObserveScope::All, cur).await {
-                Ok(ObservationBatch::Events {
+            enum NextEventPoll {
+                Runtime(Result<ObservationBatch, RuntimeError>),
+                Local(Result<ServiceEvent, tokio::sync::broadcast::error::RecvError>),
+            }
+
+            let next = tokio::select! {
+                res = handle.wait_for_events(ObserveScope::All, cur) => NextEventPoll::Runtime(res),
+                res = local_rx.recv() => NextEventPoll::Local(res),
+            };
+
+            match next {
+                NextEventPoll::Local(Ok(first)) => {
+                    let mut service_events = vec![first];
+                    while service_events.len() < 128 {
+                        match local_rx.try_recv() {
+                            Ok(ev) => service_events.push(ev),
+                            Err(_) => break,
+                        }
+                    }
+                    let batch = WatchBatch {
+                        events: Vec::new(),
+                        service_events,
+                        next_cursor: cur.0,
+                        lagged: false,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
+                }
+                NextEventPoll::Local(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    continue;
+                }
+                NextEventPoll::Local(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    break;
+                }
+                NextEventPoll::Runtime(Ok(ObservationBatch::Events {
                     events,
                     next_cursor,
-                }) => {
+                })) => {
                     cur = next_cursor;
+                    let mut service_events = Vec::new();
+                    let mut vfs_trigger_domains = std::collections::BTreeSet::new();
+                    let mut vfs_trigger_spaces = std::collections::BTreeSet::new();
+
+                    for se in &events {
+                        match &se.event {
+                            ProductEvent::MemberChannelMessageReceived {
+                                parent_domain,
+                                app_id,
+                                channel,
+                                sender_subject,
+                                payload,
+                            } => {
+                                let targets = service_bus.matching_member_channel_targets(
+                                    *parent_domain,
+                                    app_id,
+                                    &pm,
+                                );
+                                if !targets.is_empty() {
+                                    let event_json = serde_json::json!({
+                                        "appId": app_id,
+                                        "channel": channel,
+                                        "senderUserHex": hex::encode(sender_subject.user.as_bytes()),
+                                        "senderDeviceHex": hex::encode(sender_subject.device.as_bytes()),
+                                    })
+                                    .to_string();
+                                    for target in targets {
+                                        service_events.push(ServiceEvent {
+                                            pid: target.pid,
+                                            connection_id: target.connection_id,
+                                            service_id: target.service_id,
+                                            event_json: event_json.clone(),
+                                            binary_payload: Some(payload.clone()),
+                                        });
+                                    }
+                                }
+                            }
+                            ProductEvent::RealtimeDeltaReceived {
+                                target,
+                                author,
+                                update,
+                            } => {
+                                let targets =
+                                    service_bus.matching_realtime_targets(*target, &pm).await;
+                                if !targets.is_empty() {
+                                    let domain_hex = hex::encode(target.domain.as_bytes());
+                                    let resource_hex = hex::encode(target.resource.as_bytes());
+                                    let sender_user_hex = hex::encode(author.user.as_bytes());
+                                    let sender_device_hex = hex::encode(author.device.as_bytes());
+                                    for (conn, path) in targets {
+                                        let event_json = serde_json::json!({
+                                            "kind": "delta",
+                                            "path": path,
+                                            "domainHex": domain_hex,
+                                            "resourceHex": resource_hex,
+                                            "senderUserHex": sender_user_hex,
+                                            "senderDeviceHex": sender_device_hex,
+                                        })
+                                        .to_string();
+                                        service_events.push(ServiceEvent {
+                                            pid: conn.pid,
+                                            connection_id: conn.connection_id,
+                                            service_id: conn.service_id,
+                                            event_json,
+                                            binary_payload: Some(update.clone()),
+                                        });
+                                    }
+                                }
+                            }
+                            ProductEvent::RealtimePresenceReceived {
+                                target,
+                                author,
+                                cursor,
+                                selection_end,
+                                status,
+                            } => {
+                                let targets =
+                                    service_bus.matching_realtime_targets(*target, &pm).await;
+                                if !targets.is_empty() {
+                                    let domain_hex = hex::encode(target.domain.as_bytes());
+                                    let resource_hex = hex::encode(target.resource.as_bytes());
+                                    let sender_user_hex = hex::encode(author.user.as_bytes());
+                                    let sender_device_hex = hex::encode(author.device.as_bytes());
+                                    let bin =
+                                        (!status.is_empty()).then(|| status.as_bytes().to_vec());
+                                    for (conn, path) in targets {
+                                        let event_json = serde_json::json!({
+                                            "kind": "presence",
+                                            "path": path,
+                                            "domainHex": domain_hex,
+                                            "resourceHex": resource_hex,
+                                            "senderUserHex": sender_user_hex,
+                                            "senderDeviceHex": sender_device_hex,
+                                            "cursor": cursor,
+                                            "selectionEnd": selection_end,
+                                            "status": status,
+                                        })
+                                        .to_string();
+                                        service_events.push(ServiceEvent {
+                                            pid: conn.pid,
+                                            connection_id: conn.connection_id,
+                                            service_id: conn.service_id,
+                                            event_json,
+                                            binary_payload: bin.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                            ProductEvent::SpaceChanged { space, domain } => {
+                                vfs_trigger_spaces.insert(*space);
+                                let targets = service_bus.matching_event_bus_targets(
+                                    *space,
+                                    "sys.vfs.changed",
+                                    None,
+                                    &pm,
+                                );
+                                if !targets.is_empty() {
+                                    let event_json = serde_json::json!({
+                                        "topic": "sys.vfs.changed",
+                                        "senderAppId": "kernel",
+                                        "senderPid": 0,
+                                        "spaceHex": hex::encode(space.as_bytes()),
+                                        "publishedAtMs": now_epoch_ms(),
+                                        "payload": {
+                                            "kind": "spaceChanged",
+                                            "domainHex": hex::encode(domain.as_bytes()),
+                                        },
+                                    })
+                                    .to_string();
+                                    for conn in targets {
+                                        service_events.push(ServiceEvent {
+                                            pid: conn.pid,
+                                            connection_id: conn.connection_id,
+                                            service_id: CAP_EVENT_BUS.to_owned(),
+                                            event_json: event_json.clone(),
+                                            binary_payload: None,
+                                        });
+                                    }
+                                }
+                            }
+                            ProductEvent::ResourceUpdated { target, .. } => {
+                                vfs_trigger_domains.insert(target.domain);
+                                let targets = service_bus.matching_event_bus_targets_by_domain(
+                                    target.domain,
+                                    "sys.vfs.changed",
+                                    &pm,
+                                );
+                                if !targets.is_empty() {
+                                    let domain_hex = hex::encode(target.domain.as_bytes());
+                                    let resource_hex = hex::encode(target.resource.as_bytes());
+                                    let ts = now_epoch_ms();
+                                    for conn in targets {
+                                        let event_json = serde_json::json!({
+                                            "topic": "sys.vfs.changed",
+                                            "senderAppId": "kernel",
+                                            "senderPid": 0,
+                                            "spaceHex": hex::encode(conn.space.as_bytes()),
+                                            "publishedAtMs": ts,
+                                            "payload": {
+                                                "kind": "resourceUpdated",
+                                                "domainHex": domain_hex,
+                                                "resourceHex": resource_hex,
+                                            },
+                                        })
+                                        .to_string();
+                                        service_events.push(ServiceEvent {
+                                            pid: conn.pid,
+                                            connection_id: conn.connection_id,
+                                            service_id: CAP_EVENT_BUS.to_owned(),
+                                            event_json,
+                                            binary_payload: None,
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if !vfs_trigger_domains.is_empty()
+                        && let Ok(spaces) = handle.list_spaces_committed().await
+                    {
+                        for sp in spaces {
+                            if vfs_trigger_domains.contains(&sp.default_domain) {
+                                vfs_trigger_spaces.insert(sp.space);
+                            }
+                        }
+                    }
+                    for space in vfs_trigger_spaces {
+                        if let Ok(matches) = pm.resolve_matching_vfs_triggers(space, None).await {
+                            for m in matches {
+                                if matches!(m.unit_kind, UnitKind::Service | UnitKind::Oneshot)
+                                    && m.activation == UnitActivation::OnDemand
+                                {
+                                    #[expect(
+                                        clippy::let_underscore_must_use,
+                                        reason = "background VFS trigger activation is best-effort during event dispatch"
+                                    )]
+                                    let _ = pm
+                                        .ensure_service_unit_running(
+                                            space,
+                                            m.source_space_hex.as_deref(),
+                                            &m.app_id,
+                                            &m.unit_id,
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+
                     let batch = WatchBatch {
                         events: events.iter().map(map_event).collect(),
+                        service_events,
                         next_cursor: next_cursor.0,
                         lagged: false,
                         fault: None,
@@ -1055,10 +1322,11 @@ pub fn subscribe_events(
                         break;
                     }
                 }
-                Ok(ObservationBatch::Lagged { resumed_at, .. }) => {
+                NextEventPoll::Runtime(Ok(ObservationBatch::Lagged { resumed_at, .. })) => {
                     cur = resumed_at;
                     let batch = WatchBatch {
                         events: Vec::new(),
+                        service_events: Vec::new(),
                         next_cursor: resumed_at.0,
                         lagged: true,
                         fault: None,
@@ -1067,10 +1335,11 @@ pub fn subscribe_events(
                         break;
                     }
                 }
-                Err(RuntimeError::Shutdown) => break,
-                Err(err) => {
+                NextEventPoll::Runtime(Err(RuntimeError::Shutdown)) => break,
+                NextEventPoll::Runtime(Err(err)) => {
                     let _ = on_batch(WatchBatch {
                         events: Vec::new(),
+                        service_events: Vec::new(),
                         next_cursor: cur.0,
                         lagged: false,
                         fault: Some(ClientError::from_runtime("event stream", &err)),
@@ -1093,11 +1362,15 @@ pub fn subscribe_events(
 
 pub async fn lock_node(node_id: u64) -> Result<LockState, ClientError> {
     run_on_runtime(async move {
-        let (dir, handle, vfs_apps) = get_node_vfs(node_id)?;
+        let (dir, handle, vfs_apps, streaming) = get_node_streaming(node_id)?;
+        streaming.abort_all(&handle).await;
         let lock_state = handle
             .lock()
             .map_err(|e| ClientError::from_runtime("lock node", &e))?;
         vfs_apps.invalidate_all();
+        if let Ok(service_bus) = get_node_service_bus(node_id) {
+            service_bus.clear();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Ok(shell_state) = get_node_shell_state(node_id) {
             shell_state.clear().await;

@@ -870,6 +870,11 @@ impl<R: Repository> ResourceSession<R> {
                 anchors.entry(entry.domain).or_insert(entry.domain_genesis);
             }
         }
+        for link in crate::conversation::load_conversation_links_for_user(self, subject.user)? {
+            anchors
+                .entry(link.conversation_domain)
+                .or_insert(link.conversation_genesis);
+        }
         Ok(anchors.into_iter().collect())
     }
 

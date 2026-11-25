@@ -658,6 +658,7 @@ void main() {
               detail: 'pairing verified',
             ),
           ],
+          serviceEvents: const [],
           nextCursor: BigInt.one,
           lagged: false,
         ),

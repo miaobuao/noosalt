@@ -535,5 +535,7 @@
   "standaloneContextPopoverTitle": "Workspace Context",
   "standaloneContextPopoverSubtitle": "Mounted under /ctx/* · Personal Space stays isolated",
   "standaloneMountCustomFolder": "Custom folder subpath…",
-  "standaloneSpaceCurrentBadge": "Current"
+  "standaloneSpaceCurrentBadge": "Current",
+  "capConversations": "Access Space channels and private conversations",
+  "capMemberChannel": "Exchange real-time encrypted member signals"
 }

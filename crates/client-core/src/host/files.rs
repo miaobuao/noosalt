@@ -8,11 +8,15 @@ use space_vfs::VfsPath;
 
 use super::helpers::{
     doc_state_info, from_model_write_policy, map_mounts, map_vfs_error, map_vfs_kind,
-    map_vfs_write_policy, parse_hex_32, parse_resource_ref, rand_32,
+    map_vfs_write_policy, now_epoch_ms, parse_hex_32, parse_resource_ref, rand_32,
 };
 use super::state::{
-    HostObjects, HostRepo, NodeDirectory, flush_if_web_for_handle, get_node, get_node_vfs,
-    run_on_runtime,
+    HostObjects, HostRepo, NodeDirectory, flush_if_web_for_handle, get_node, get_node_streaming,
+    get_node_vfs, run_on_runtime,
+};
+use super::streaming::{
+    MAX_NON_SPACE_BUFFERED_WRITE_BYTES, STREAMING_CHUNK_BYTES_HINT, STREAMING_MAX_CHUNK_BYTES,
+    STREAMING_SESSION_IDLE_TIMEOUT_MS, VfsWriteSession,
 };
 use crate::error::{ClientError, ClientErrorCode, is_missing_object};
 use crate::model::*;
@@ -65,7 +69,7 @@ fn map_directory_listing(listing: DirectoryListing) -> Vec<DirectoryEntryInfo> {
         let kind = match entry.kind {
             Some(ResourceKind::Directory) => EntryKind::Directory,
             Some(ResourceKind::File) => EntryKind::File,
-            None => EntryKind::Unknown,
+            Some(ResourceKind::AppendLog) | None => EntryKind::Unknown,
         };
         out.push(DirectoryEntryInfo {
             entry_hex: hex::encode(entry.id.as_bytes()),
@@ -263,6 +267,13 @@ async fn write_file_inner(
                 "a directory named '{}' already exists",
                 entry_name.as_str()
             ))),
+            Some(ResourceKind::AppendLog) => Err(ClientError::new(
+                ClientErrorCode::Conflict,
+                format!(
+                    "an append log named '{}' already exists",
+                    entry_name.as_str()
+                ),
+            )),
             None => Err(ClientError::new(
                 ClientErrorCode::Conflict,
                 format!("entry '{}' metadata is not yet synced", entry_name.as_str()),
@@ -873,6 +884,214 @@ pub async fn vfs_write_cas(
             .map_err(|e| map_vfs_error("vfs write cas", e))?;
         flush_if_web_for_handle(&dir, &handle).await?;
         Ok(version)
+    })
+    .await
+}
+
+pub async fn vfs_begin_write(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    expected_version_hex: Option<String>,
+    total_size: Option<u64>,
+) -> Result<VfsWriteSessionInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, handle, pm, streaming) = get_node_streaming(node_id)?;
+        let now_ms = now_epoch_ms();
+        streaming
+            .sweep_expired(&handle, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .await;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("vfs begin_write pid", e))?;
+        streaming.ensure_pid_quota(pid)?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| map_vfs_error("vfs begin_write path", e))?;
+        let target = proc_ref
+            .begin_streaming_write(&vfs_path, expected_version_hex.as_deref())
+            .await
+            .map_err(|e| map_vfs_error("vfs begin_write", e))?;
+        let session_id = match streaming.mint_id("vfsw") {
+            Ok(id) => id,
+            Err(err) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "rollback streaming import when minting session id fails"
+                )]
+                let _ = target.abort().await;
+                return Err(err);
+            }
+        };
+        let rollback_import = target.import_id();
+        if let Err(err) = streaming.insert_vfs_write(
+            session_id.clone(),
+            VfsWriteSession {
+                node_id,
+                pid,
+                expected_total_size: total_size,
+                received_bytes: 0,
+                last_activity_ms: now_ms,
+                target,
+            },
+        ) {
+            if let Some(import_id) = rollback_import {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "rollback streaming import when registering vfs write session fails"
+                )]
+                let _ = handle
+                    .abort_streaming_file_import_committed(import_id)
+                    .await;
+            }
+            return Err(err);
+        }
+        Ok(VfsWriteSessionInfo {
+            session_id,
+            max_chunk_bytes: STREAMING_MAX_CHUNK_BYTES,
+            chunk_bytes_hint: STREAMING_CHUNK_BYTES_HINT,
+        })
+    })
+    .await
+}
+
+pub async fn vfs_write_chunk(
+    node_id: u64,
+    pid: u64,
+    session_id: String,
+    offset: u64,
+    data: Vec<u8>,
+) -> Result<VfsWriteChunkAckInfo, ClientError> {
+    run_on_runtime(async move {
+        if data.is_empty() || (data.len() as u64) > STREAMING_MAX_CHUNK_BYTES {
+            return Err(ClientError::invalid_input(format!(
+                "chunk length must be between 1 and {STREAMING_MAX_CHUNK_BYTES} bytes"
+            )));
+        }
+        let (_, handle, pm, streaming) = get_node_streaming(node_id)?;
+        let now_ms = now_epoch_ms();
+        streaming
+            .sweep_expired(&handle, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .await;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("vfs write_chunk pid", e))?;
+        let entry = streaming.get_vfs_write(node_id, pid, &session_id).await?;
+        let mut guard = entry.lock().await;
+        if let Err(err) = proc_ref.verify_streaming_epoch(guard.target.mount_revocation_epoch()) {
+            drop(guard);
+            if let Ok(taken) = streaming.take_vfs_write(node_id, pid, &session_id).await {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "abort invalidated streaming write after mount epoch change"
+                )]
+                let _ = taken.lock().await.target.abort().await;
+            }
+            return Err(map_vfs_error("vfs write_chunk epoch", err));
+        }
+        if offset != guard.received_bytes {
+            return Err(ClientError::invalid_input(format!(
+                "offset mismatch: expected {}, got {offset}",
+                guard.received_bytes
+            )));
+        }
+        let Some(next_total) = guard.received_bytes.checked_add(data.len() as u64) else {
+            return Err(ClientError::invalid_input("write offset overflow"));
+        };
+        if guard
+            .expected_total_size
+            .is_some_and(|exp| next_total > exp)
+        {
+            return Err(ClientError::invalid_input(
+                "chunk exceeds declared total_size",
+            ));
+        }
+        guard
+            .target
+            .write_chunk(offset, &data, MAX_NON_SPACE_BUFFERED_WRITE_BYTES)
+            .await
+            .map_err(|e| map_vfs_error("vfs write_chunk", e))?;
+        guard.received_bytes = next_total;
+        guard.last_activity_ms = now_ms;
+        Ok(VfsWriteChunkAckInfo {
+            session_id,
+            received_bytes: guard.received_bytes,
+        })
+    })
+    .await
+}
+
+pub async fn vfs_commit_write(
+    node_id: u64,
+    pid: u64,
+    session_id: String,
+) -> Result<Option<String>, ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm, streaming) = get_node_streaming(node_id)?;
+        let now_ms = now_epoch_ms();
+        streaming
+            .sweep_expired(&handle, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .await;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("vfs commit_write pid", e))?;
+        let entry = streaming.get_vfs_write(node_id, pid, &session_id).await?;
+        {
+            let guard = entry.lock().await;
+            if let Err(err) = proc_ref.verify_streaming_epoch(guard.target.mount_revocation_epoch())
+            {
+                drop(guard);
+                if let Ok(taken) = streaming.take_vfs_write(node_id, pid, &session_id).await {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "abort invalidated streaming write after mount epoch change"
+                    )]
+                    let _ = taken.lock().await.target.abort().await;
+                }
+                return Err(map_vfs_error("vfs commit_write epoch", err));
+            }
+            if let Some(exp) = guard.expected_total_size
+                && guard.received_bytes != exp
+            {
+                return Err(ClientError::invalid_input(format!(
+                    "expected {exp} bytes, received {}",
+                    guard.received_bytes
+                )));
+            }
+        }
+        let taken = streaming.take_vfs_write(node_id, pid, &session_id).await?;
+        let guard = taken.lock().await;
+        let version = match guard.target.commit(&proc_ref).await {
+            Ok(v) => v,
+            Err(err) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "abort streaming import when commit fails"
+                )]
+                let _ = guard.target.abort().await;
+                return Err(map_vfs_error("vfs commit_write", err));
+            }
+        };
+        drop(guard);
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(version)
+    })
+    .await
+}
+
+pub async fn vfs_abort_write(
+    node_id: u64,
+    pid: u64,
+    session_id: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, _, _, streaming) = get_node_streaming(node_id)?;
+        let taken = streaming.take_vfs_write(node_id, pid, &session_id).await?;
+        let guard = taken.lock().await;
+        guard
+            .target
+            .abort()
+            .await
+            .map_err(|e| map_vfs_error("vfs abort_write", e))
     })
     .await
 }

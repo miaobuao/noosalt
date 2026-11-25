@@ -1,6 +1,7 @@
 import {
   PKG_AGENT,
   PKG_APP_STORE,
+  PKG_CHAT,
   PKG_FILES,
   PKG_MARKDOWN,
   PKG_MEMBERS,
@@ -50,6 +51,7 @@ export const desktopEn = {
   recommendedAction: "Review",
   appNames: {
     [PKG_FILES]: "Files",
+    [PKG_CHAT]: "Chat",
     [PKG_MARKDOWN]: "Markdown",
     [PKG_TEXT_EDITOR]: "Text Editor",
     [PKG_TERMINAL]: "Terminal",

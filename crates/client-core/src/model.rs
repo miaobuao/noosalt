@@ -62,6 +62,7 @@ pub enum WatchEventKind {
     LocalRetired,
     RealtimeDelta,
     RealtimePresence,
+    MemberChannelMessage,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -296,8 +297,31 @@ pub struct WatchEvent {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceConnectionInfo {
+    pub connection_id: String,
+    pub service_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceCallResponse {
+    pub result_json: String,
+    pub binary_payload: Option<Vec<u8>>,
+    pub binary_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceEvent {
+    pub pid: u64,
+    pub connection_id: String,
+    pub service_id: String,
+    pub event_json: String,
+    pub binary_payload: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WatchBatch {
     pub events: Vec<WatchEvent>,
+    pub service_events: Vec<ServiceEvent>,
     pub next_cursor: u64,
     pub lagged: bool,
     pub fault: Option<ClientError>,
@@ -628,6 +652,26 @@ pub struct VfsFileTipInfo {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsWriteSessionInfo {
+    pub session_id: String,
+    pub max_chunk_bytes: u64,
+    pub chunk_bytes_hint: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsWriteChunkAckInfo {
+    pub session_id: String,
+    pub received_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SaveAsStreamSessionInfo {
+    pub session_id: String,
+    pub max_chunk_bytes: u64,
+    pub chunk_bytes_hint: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CrdtDocStateInfo {
     pub text: String,
     pub map_json: String,
@@ -721,4 +765,70 @@ pub struct AccountsWorkspace {
     pub active_account_id: String,
     pub accounts: Vec<AccountSessionInfo>,
     pub preferences: ClientPreferences,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+pub enum ConversationKindDto {
+    SpaceChannel,
+    Dm,
+    PrivateGroup,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ConversationDeliveryStatusDto {
+    Pending,
+    CustodianStored,
+    Delivered,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSummary {
+    pub conversation_id: String,
+    pub kind: ConversationKindDto,
+    pub domain_hex: String,
+    pub parent_space_hex: String,
+    pub title: String,
+    pub participant_user_hexes: Vec<String>,
+    pub created_at_ms: u64,
+    pub parent_access_blocked: bool,
+    pub removed_participant_hexes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite_delivery_status: Option<ConversationDeliveryStatusDto>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationAttachmentRef {
+    pub name: String,
+    pub resource_hex: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationMessage {
+    pub message_id: String,
+    pub resource_hex: String,
+    pub author_user_hex: String,
+    pub author_device_hex: String,
+    pub body: String,
+    pub sent_at_ms: u64,
+    pub attachments: Vec<ConversationAttachmentRef>,
+    pub delivery_status: ConversationDeliveryStatusDto,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePrivateConversationResult {
+    pub conversation: ConversationSummary,
+    pub invite_file_path: String,
+    pub invite_delivery_status: ConversationDeliveryStatusDto,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendConversationMessageResult {
+    pub message: ConversationMessage,
+    pub deduplicated: bool,
 }

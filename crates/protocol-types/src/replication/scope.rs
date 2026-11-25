@@ -78,6 +78,10 @@ pub enum ReplicaStreamScope {
     DomainCatalog(AccessDomainId),
     KeyShard(AccessDomainId),
     DomainSync(AccessDomainId),
+    BlindDepot,
+    MemberChannel,
+    RealtimeCrdt(ResourceRef),
+    PeerCaps,
 }
 
 impl ReplicaStreamScope {
@@ -153,6 +157,34 @@ impl WireValue for ReplicaStreamScope {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(13);
                 domain.encode(encoder);
+                encoder.null();
+            }
+            Self::BlindDepot => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(14);
+                encoder.null();
+                encoder.null();
+            }
+            Self::MemberChannel => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(15);
+                encoder.null();
+                encoder.null();
+            }
+            Self::RealtimeCrdt(target) => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(16);
+                target.encode(encoder);
+                encoder.null();
+            }
+            Self::PeerCaps => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(17);
+                encoder.null();
                 encoder.null();
             }
         }
@@ -233,6 +265,26 @@ impl WireValue for ReplicaStreamScope {
                 decoder.null()?;
                 Ok(Self::DomainSync(domain))
             }
+            14 => {
+                decoder.null()?;
+                decoder.null()?;
+                Ok(Self::BlindDepot)
+            }
+            15 => {
+                decoder.null()?;
+                decoder.null()?;
+                Ok(Self::MemberChannel)
+            }
+            16 => {
+                let target = ResourceRef::decode(decoder)?;
+                decoder.null()?;
+                Ok(Self::RealtimeCrdt(target))
+            }
+            17 => {
+                decoder.null()?;
+                decoder.null()?;
+                Ok(Self::PeerCaps)
+            }
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -270,7 +322,11 @@ impl WireValue for ReplicaMetadataScope {
             | ReplicaStreamScope::UserCatalog(_)
             | ReplicaStreamScope::DomainCatalog(_)
             | ReplicaStreamScope::KeyShard(_)
-            | ReplicaStreamScope::DomainSync(_) => Err(DecodeError::UnsupportedProfile),
+            | ReplicaStreamScope::DomainSync(_)
+            | ReplicaStreamScope::BlindDepot
+            | ReplicaStreamScope::MemberChannel
+            | ReplicaStreamScope::RealtimeCrdt(_)
+            | ReplicaStreamScope::PeerCaps => Err(DecodeError::UnsupportedProfile),
         }
     }
 }
@@ -300,7 +356,11 @@ impl WireValue for ReplicaBodyScope {
             | ReplicaStreamScope::UserCatalog(_)
             | ReplicaStreamScope::DomainCatalog(_)
             | ReplicaStreamScope::KeyShard(_)
-            | ReplicaStreamScope::DomainSync(_) => Err(DecodeError::UnsupportedProfile),
+            | ReplicaStreamScope::DomainSync(_)
+            | ReplicaStreamScope::BlindDepot
+            | ReplicaStreamScope::MemberChannel
+            | ReplicaStreamScope::RealtimeCrdt(_)
+            | ReplicaStreamScope::PeerCaps => Err(DecodeError::UnsupportedProfile),
         }
     }
 }

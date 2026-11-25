@@ -1,4 +1,7 @@
 use protocol_crypto::EntropySource;
+use protocol_types::blind_mailbox::{
+    MAX_MANAGEMENT_DECISION_REASON_BYTES, ManagementDecisionOutcomeV1, ManagementDecisionPayloadV1,
+};
 use protocol_types::control::ControlScope;
 use protocol_types::{AccessDomainId, DomainControlId, IntentNonce, OperationId, UserControlId};
 use replica_kernel::authority::{DomainProposal, Role};
@@ -193,7 +196,10 @@ impl<R: Repository> ResourceSession<R> {
         if entry.phase == OutboxPhase::FailedClosed {
             return Ok(entry.status());
         }
-        if entry.phase == OutboxPhase::Completed {
+        if matches!(
+            entry.phase,
+            OutboxPhase::Completed | OutboxPhase::Rejected(_)
+        ) {
             return Err(IntentError::OutboxOperationConflict);
         }
         let event = OutboxEvent::FailClosed { id };
@@ -202,6 +208,62 @@ impl<R: Repository> ResourceSession<R> {
         self.outbox
             .status(id)
             .ok_or(IntentError::InvalidOutboxOperation)
+    }
+
+    /// Applies an authenticated management host decision received via `SYS_TOPIC_MANAGEMENT_DECISION`.
+    ///
+    /// Returns `Ok(None)` if `decision.operation_id` is not tracked in this store's local outbox.
+    pub fn apply_management_decision(
+        &mut self,
+        caller: &Caller,
+        sender: Subject,
+        decision: &ManagementDecisionPayloadV1,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Option<OutboxStatus>, IntentError> {
+        self.check_ready()?;
+        if self.locked {
+            return Err(RuleError::Locked.into());
+        }
+        let subject = self.kernel()?.caller_subject(caller)?;
+        let Some(entry) = self.outbox.get(decision.operation_id).cloned() else {
+            return Ok(None);
+        };
+        if entry.requester != subject {
+            return Err(RuleError::WrongSubject.into());
+        }
+        if entry.intent.scope_for(entry.requester) != ControlScope::Domain(decision.target_domain) {
+            return Err(RuleError::WrongScope.into());
+        }
+        let authority = self.kernel()?.authority(decision.target_domain)?;
+        if authority.manager()?.host != sender {
+            return Err(RuleError::NotAuthorized.into());
+        }
+        if entry.phase.is_terminal() {
+            return Ok(Some(entry.status()));
+        }
+        match &decision.outcome {
+            ManagementDecisionOutcomeV1::Rejected { reason } => {
+                if reason.is_empty() || reason.len() > MAX_MANAGEMENT_DECISION_REASON_BYTES {
+                    return Err(IntentError::InvalidManagementResult);
+                }
+                let event = OutboxEvent::Reject {
+                    id: decision.operation_id,
+                    reason: reason.clone(),
+                };
+                self.outbox.apply(&event, &self.kernel)?;
+                self.persist_event(SessionEvent::ManagementOutbox(event), Vec::new(), entropy)?;
+            }
+            ManagementDecisionOutcomeV1::StaleDomain | ManagementDecisionOutcomeV1::NotHost => {
+                if entry.phase != OutboxPhase::NeedsResync {
+                    let event = OutboxEvent::MarkNeedsResync {
+                        id: decision.operation_id,
+                    };
+                    self.outbox.apply(&event, &self.kernel)?;
+                    self.persist_event(SessionEvent::ManagementOutbox(event), Vec::new(), entropy)?;
+                }
+            }
+        }
+        Ok(self.outbox.status(decision.operation_id))
     }
 
     fn sign_user_changes_request(

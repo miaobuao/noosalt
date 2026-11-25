@@ -39,7 +39,7 @@ fn resource_seal_query_has_one_exact_schema_one_resource_and_control_encoding() 
         ),
         Err(DecodeError::UnsupportedProfile)
     );
-    for (index, value) in [(1, 0), (1, 2), (2, 14)] {
+    for (index, value) in [(1, 0), (1, 2), (2, 18)] {
         let mut changed = bytes.clone();
         changed[index] = value;
         assert_eq!(

@@ -8,22 +8,28 @@ use iroh::TransportAddr;
 use n0_future::task::{AbortOnDropHandle, JoinHandle, spawn};
 use n0_future::time::sleep;
 use peer_transport::{
-    BodyPreparation, PairingPollResponder, RecoveryIncoming, ReplicaIncoming, TransportConnection,
-    TransportError, TransportIncoming, TransportProtocol,
+    BodyPreparation, PairingPollResponder, RecoveryIncoming, ReplicaIncoming, ReplicaStream,
+    TransportConnection, TransportError, TransportIncoming, TransportProtocol,
 };
 use peer_workflows::CustodyReceiptSigner;
 use protocol_crypto::{CustodianSigningKey, DeviceSigningKey, DomainIndexKey};
 use protocol_types::EndpointId;
 #[cfg(target_arch = "wasm32")]
 use protocol_types::ResourceRef;
-use protocol_types::replication::{DomainSyncRequest, DomainSyncResponse, RecoveryPublishResponse};
-use replica_kernel::RuleError;
+use protocol_types::replication::{
+    DomainSyncRangeResolution, DomainSyncRequest, DomainSyncResponse, RecoveryPublishResponse,
+};
+use protocol_types::{ResourceId, UserId};
 use replica_kernel::replication::{InvitationClaimResponse, PairingPollResponse};
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
-use tokio::sync::OwnedSemaphorePermit;
+use replica_kernel::{RuleError, Subject};
+use tokio::sync::{OwnedSemaphorePermit, watch};
 
-use super::realtime::handle_incoming_realtime_crdt;
-use super::state::{RuntimeInner, RuntimeState, wait_for_shutdown, with_session_caller_entropy};
+use super::member_channel::handle_incoming_member_channel_stream;
+use super::realtime::handle_incoming_realtime_stream;
+use super::state::{
+    RuntimeInner, RuntimeState, wait_for_shutdown, wait_for_watch_flag, with_session_caller_entropy,
+};
 use super::types::{HANDSHAKE_TIMEOUT, RuntimeError, current_unix_secs, runtime_to_transport};
 #[cfg(target_arch = "wasm32")]
 use super::web_storage::{prefetch_and_pin_version_objects, prefetch_custody_request_objects};
@@ -89,11 +95,17 @@ async fn handle_incoming_transport<
                 state.record_peer_addr_if_new(peer_ep, addr.clone());
             }
         });
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "per-connection gossip handler failures terminate only that accepted peer connection"
-        )]
-        let _ = inner.gossip.handle_connection(net.into_raw()).await;
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {}
+            res = inner.gossip.handle_connection(net.into_raw()) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "per-connection gossip handler failures terminate only that accepted peer connection"
+                )]
+                let _ = res;
+            }
+        }
         return;
     }
     let Ok((transport, watcher)) = TransportConnection::from_net(net) else {
@@ -124,14 +136,6 @@ async fn handle_incoming_transport<
                 reason = "incoming peer connection errors terminate only this peer session"
             )]
             let _ = handle_incoming_replication(&inner, &remotes, transport, permit).await;
-            None
-        }
-        TransportProtocol::RealtimeCrdt => {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "incoming peer connection errors terminate only this peer session"
-            )]
-            let _ = handle_incoming_realtime_crdt(&inner, &remotes, transport, permit).await;
             None
         }
         TransportProtocol::Recovery => {
@@ -165,11 +169,11 @@ async fn handle_incoming_transport<
             () = sleep(Duration::from_secs(5)) => {}
         }
     } else {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "connection watcher join completes cleanup regardless of cancellation"
-        )]
-        let _ = watch_task.await;
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {}
+            _ = &mut watch_task => {}
+        }
     }
 }
 
@@ -474,21 +478,22 @@ async fn handle_incoming_replication<
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
 >(
-    inner: &RuntimeInner<R, O>,
+    inner: &Arc<RuntimeInner<R, O>>,
     remotes: &[TransportAddr],
     transport: TransportConnection,
     permit: OwnedSemaphorePermit,
 ) -> Result<(), TransportError> {
     let peer_ep = transport.peer_endpoint();
     let mut shutdown_rx = inner.subscribe_shutdown();
-    let auth_res = tokio::select! {
+    let auth_res: Result<_, TransportError> = tokio::select! {
         biased;
         _ = wait_for_shutdown(&mut shutdown_rx) => return Ok(()),
         () = sleep(HANDSHAKE_TIMEOUT) => return Err(TransportError::UnexpectedEnd),
         res = async {
-            let handshake = inner
+            let (handshake, peer_subject, epoch) = inner
                 .with_committed_state(|state| {
                     let profile = state.protocol_profile;
+                    let epoch = state.sync_state.epoch();
                     let RuntimeState { host, entropy, .. } = state;
                     let host = host.as_ref().ok_or(RuntimeError::NoHost)?;
                     let peer_subject = host
@@ -505,7 +510,7 @@ async fn handle_incoming_replication<
                             entropy,
                         ))
                     })??;
-                    Ok(handshake)
+                    Ok((handshake, peer_subject, epoch))
                 })
                 .await
                 .map_err(runtime_to_transport)?;
@@ -526,37 +531,89 @@ async fn handle_incoming_replication<
             let proof = inner
                 .committed_transport(None, proving.exchange_proof())
                 .await?;
-            inner
+            let conn = inner
                 .with_committed_session(|session| proof.finish(session.kernel()?))
-                .await
+                .await?;
+            Ok((conn, peer_subject, epoch))
         } => res,
     };
     drop(permit);
-    let connection = auth_res?;
+    let (mut connection, peer_subject, epoch) = auth_res?;
+
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    {
+        let mut cancels = inner.lock_peer_incoming_cancels();
+        if let Some((_, _, prev)) =
+            cancels.insert(peer_ep, (peer_subject, epoch, cancel_tx.clone()))
+        {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "previous inbound PeerLink loop may already have exited"
+            )]
+            let _ = prev.send(true);
+        }
+    }
+    let Ok(active_permit) = Arc::clone(&inner.peer_incoming_permits).try_acquire_owned() else {
+        let mut cancels = inner.lock_peer_incoming_cancels();
+        if cancels
+            .get(&peer_ep)
+            .is_some_and(|(_, _, cur)| cur.same_channel(&cancel_tx))
+        {
+            cancels.remove(&peer_ep);
+        }
+        connection.close();
+        return Err(TransportError::UnexpectedEnd);
+    };
+
+    let local_ep = inner.endpoint.id();
+    let mut should_wake_sync = false;
     inner.update_state_if_active(|state| {
+        let had_addrs = state
+            .peer_addrs
+            .get(&peer_ep)
+            .is_some_and(|addrs| !addrs.is_empty());
         for addr in remotes {
             state.record_peer_hint(peer_ep, addr.clone());
         }
+        if !had_addrs && !remotes.is_empty() {
+            state.collect_sync_peers_with_backoff(local_ep, true);
+            should_wake_sync = true;
+        }
     });
+    if should_wake_sync {
+        inner.notify_sync_work();
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     type StreamFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>>;
     #[cfg(target_arch = "wasm32")]
     type StreamFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TransportError>> + 'a>>;
     let mut handlers: FuturesUnordered<StreamFuture<'_>> = FuturesUnordered::new();
-    let mut shutdown_rx = inner.subscribe_shutdown();
 
     loop {
-        if *shutdown_rx.borrow() || inner.is_shutdown() {
+        if *shutdown_rx.borrow() || inner.is_shutdown() || *cancel_rx.borrow() {
             break;
         }
+        let idle_timeout = inner.realtime_idle_timeout();
         tokio::select! {
             biased;
             _ = wait_for_shutdown(&mut shutdown_rx) => break,
-            inc = connection.accept_replica() => {
-                match inc {
-                    Ok(incoming) => {
-                        handlers.push(Box::pin(serve_replica_stream(inner, incoming)));
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+            }
+            () = sleep(idle_timeout), if handlers.is_empty() => break,
+            stream = connection.accept_replica_stream() => {
+                match stream {
+                    Ok(stream) => {
+                        handlers.push(Box::pin(serve_replica_stream(
+                            inner,
+                            peer_ep,
+                            peer_subject,
+                            cancel_tx.subscribe(),
+                            stream,
+                        )));
                     }
                     Err(_) => break,
                 }
@@ -564,7 +621,32 @@ async fn handle_incoming_replication<
             Some(_) = handlers.next(), if !handlers.is_empty() => {}
         }
     }
-    while handlers.next().await.is_some() {}
+    if !(*shutdown_rx.borrow() || inner.is_shutdown() || *cancel_rx.borrow()) {
+        loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                _ = wait_for_watch_flag(&mut cancel_rx) => break,
+                next = handlers.next() => {
+                    if next.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    drop(handlers);
+    connection.close();
+    drop(active_permit);
+    {
+        let mut cancels = inner.lock_peer_incoming_cancels();
+        if cancels
+            .get(&peer_ep)
+            .is_some_and(|(_, _, cur)| cur.same_channel(&cancel_tx))
+        {
+            cancels.remove(&peer_ep);
+        }
+    }
     Ok(())
 }
 
@@ -572,10 +654,47 @@ async fn serve_replica_stream<
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
 >(
-    inner: &RuntimeInner<R, O>,
-    incoming: ReplicaIncoming<'_>,
+    inner: &Arc<RuntimeInner<R, O>>,
+    peer_ep: EndpointId,
+    peer_subject: Subject,
+    mut cancel_rx: watch::Receiver<bool>,
+    stream: ReplicaStream<'_>,
 ) -> Result<(), TransportError> {
+    let mut shutdown_rx = inner.subscribe_shutdown();
+    let incoming = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut shutdown_rx) => return Ok(()),
+        _ = wait_for_watch_flag(&mut cancel_rx) => return Ok(()),
+        () = sleep(HANDSHAKE_TIMEOUT) => return Err(TransportError::UnexpectedEnd),
+        res = stream.receive_scope() => res?,
+    };
     match incoming {
+        ReplicaIncoming::PeerCaps(mut inc) => {
+            let remote = inc.receive().await?;
+            let local_caps = inner
+                .with_state(|state| {
+                    state.record_peer_caps(peer_ep, remote);
+                    Ok(state.local_peer_caps())
+                })
+                .map_err(runtime_to_transport)?;
+            inc.reply(&local_caps).await?;
+        }
+        ReplicaIncoming::BlindDepot(inc) => {
+            super::depot::server::handle_incoming_blind_depot_stream(
+                inner,
+                peer_ep,
+                peer_subject,
+                cancel_rx,
+                inc,
+            )
+            .await?;
+        }
+        ReplicaIncoming::MemberChannel(inc) => {
+            handle_incoming_member_channel_stream(inner, peer_subject, cancel_rx, inc).await?;
+        }
+        ReplicaIncoming::RealtimeCrdt(inc) => {
+            handle_incoming_realtime_stream(inner, peer_subject, cancel_rx, inc).await?;
+        }
         ReplicaIncoming::UserControl(inc) => {
             let mut server = inner.with_committed_session(|s| inc.qualify(s)).await?;
             while let Some(req) = server.receive().await? {
@@ -672,9 +791,10 @@ async fn serve_replica_stream<
                 .await?;
             let mut cached_domain_index_key: Option<DomainIndexKey> = None;
             while let Some(req) = server.receive().await? {
+                let mut replicated_bodies: Option<(UserId, Vec<ResourceId>)> = None;
                 let fut = match req.request() {
                     DomainSyncRequest::Reconcile { .. } => {
-                        let (responder, ranges, idx) = inner
+                        let (responder, ranges, idx, peer_user) = inner
                             .with_committed_state(|state| {
                                 let (responder, ranges, peer_user, version) = {
                                     let s = state.session()?;
@@ -714,15 +834,36 @@ async fn serve_replica_stream<
                                     );
                                     built
                                 };
-                                Ok((responder, ranges, idx))
+                                Ok((responder, ranges, idx, peer_user))
                             })
                             .await
                             .map_err(runtime_to_transport)?;
                         let resolutions = idx.resolve_claims(&ranges);
+                        let mut matched_resources = Vec::new();
+                        for resolution in &resolutions {
+                            if let DomainSyncRangeResolution::Match { start, end } = resolution {
+                                let items = idx.items();
+                                let lo =
+                                    start.map_or(0, |s| items.partition_point(|item| item.key < s));
+                                let hi = end.map_or(items.len(), |e| {
+                                    items.partition_point(|item| item.key < e)
+                                });
+                                for item in &items[lo..hi.max(lo)] {
+                                    matched_resources.push(item.key.resource);
+                                }
+                            }
+                        }
                         let resp = DomainSyncResponse::Reconcile { resolutions };
                         inner
-                            .with_committed_session(|s| Ok(responder.respond(s.kernel()?, &resp)))
-                            .await?
+                            .with_committed_state(|state| {
+                                for res in matched_resources {
+                                    state.record_replicated_resource(domain, res, peer_user);
+                                }
+                                let kernel = state.session()?.kernel()?;
+                                Ok(responder.respond(kernel, &resp))
+                            })
+                            .await
+                            .map_err(runtime_to_transport)?
                     }
                     DomainSyncRequest::FetchFacts { .. } => {
                         let fact_budget = (max_frame / 2).clamp(256 * 1024, 2 * 1024 * 1024);
@@ -799,6 +940,11 @@ async fn serve_replica_stream<
                                 let effective_max_bytes = (max_bytes as usize)
                                     .min(max_frame.saturating_sub(4096).max(64 * 1024));
                                 let effective_max_objects = (max_objects as usize).clamp(1, 256);
+                                let peer = kernel.check_replica_domain_sync_scope(
+                                    responder.session(),
+                                    responder.observation(),
+                                    domain,
+                                )?;
                                 let resp = s.replica_domain_sync_body_batch(
                                     obj,
                                     responder.session(),
@@ -809,12 +955,27 @@ async fn serve_replica_stream<
                                     effective_max_bytes,
                                     effective_max_objects,
                                 )?;
+                                if let DomainSyncResponse::Bodies { completed, .. } = &resp
+                                    && !completed.is_empty()
+                                {
+                                    replicated_bodies = Some((
+                                        peer.user,
+                                        completed.iter().map(|k| k.resource).collect(),
+                                    ));
+                                }
                                 Ok(responder.respond(s.kernel()?, &resp))
                             })
                             .await?
                     }
                 };
                 server = inner.committed_transport(None, fut).await?;
+                if let Some((peer_user, res_ids)) = replicated_bodies {
+                    inner.update_state_if_active(|state| {
+                        for res in res_ids {
+                            state.record_replicated_resource(domain, res, peer_user);
+                        }
+                    });
+                }
             }
         }
         ReplicaIncoming::DomainSeal(inc) => {
@@ -989,6 +1150,8 @@ async fn serve_replica_stream<
                 .map_err(runtime_to_transport)?;
             inner.committed_transport(None, fut).await?;
             if let Some(domain) = accepted_domain {
+                inner.evict_unauthorized_peers(domain);
+                Box::pin(inner.reconcile_private_conversations_for_parent(domain)).await;
                 inner.reconcile_gossip_topics();
                 inner.notify_domain_gossip(domain, SyncHintKind::DomainControlUpdated);
             }

@@ -26,8 +26,9 @@ pub use loro::{
 use protocol_types::codec::DecodeError;
 #[cfg(feature = "wire")]
 pub use wire::{
-    MAX_REALTIME_FRAME_BYTES, REALTIME_CRDT_ALPN, RealtimeEnvelope, RealtimePlaintext,
-    open_realtime_payload, recv_realtime_envelope, seal_realtime_payload, send_realtime_envelope,
+    MAX_REALTIME_FRAME_BYTES, REALTIME_CRDT_HKDF_SALT, RealtimeEnvelope, RealtimePlaintext,
+    decode_realtime_envelope_for_target, open_realtime_payload, recv_realtime_envelope,
+    seal_realtime_payload, send_realtime_envelope,
 };
 
 #[derive(Debug, PartialEq)]

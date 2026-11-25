@@ -2,6 +2,7 @@ import { Show, createMemo } from "solid-js";
 import {
   PKG_AGENT,
   PKG_APP_STORE,
+  PKG_CHAT,
   PKG_DESKTOP,
   PKG_FILES,
   PKG_MARKDOWN,
@@ -14,6 +15,7 @@ import {
   FileTextIcon,
   FolderIcon,
   Grid2x2PlusIcon,
+  MessageSquareIcon,
   SparklesIcon,
   SquareTerminalIcon,
   UsersIcon,
@@ -31,6 +33,7 @@ export interface AppIconProps {
 const BUILTIN_ACCENTS: Record<string, string> = {
   [PKG_DESKTOP]: "#3145D2",
   [PKG_FILES]: "#2563EB",
+  [PKG_CHAT]: "#4F46E5",
   [PKG_MEMBERS]: "#10B981",
   [PKG_APP_STORE]: "#7C3AED",
   [PKG_TERMINAL]: "#0F172A",
@@ -67,6 +70,9 @@ function BuiltinFallbackGlyph(props: { appId: string; size: number }) {
 
   if (props.appId === PKG_FILES) {
     return <FolderIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
+  }
+  if (props.appId === PKG_CHAT) {
+    return <MessageSquareIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
   }
   if (props.appId === PKG_MEMBERS) {
     return <UsersIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;

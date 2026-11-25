@@ -142,6 +142,7 @@ pub enum WatchEventKindDto {
     LocalRetired,
     RealtimeDelta,
     RealtimePresence,
+    MemberChannelMessage,
 }
 
 impl From<model::WatchEventKind> for WatchEventKindDto {
@@ -160,6 +161,7 @@ impl From<model::WatchEventKind> for WatchEventKindDto {
             model::WatchEventKind::LocalRetired => Self::LocalRetired,
             model::WatchEventKind::RealtimeDelta => Self::RealtimeDelta,
             model::WatchEventKind::RealtimePresence => Self::RealtimePresence,
+            model::WatchEventKind::MemberChannelMessage => Self::MemberChannelMessage,
         }
     }
 }
@@ -276,6 +278,7 @@ impl From<model::WatchEvent> for WatchEventDto {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WatchBatchDto {
     pub events: Vec<WatchEventDto>,
+    pub service_events: Vec<super::ServiceEventDto>,
     pub next_cursor: u64,
     pub lagged: bool,
     pub fault: Option<ClientErrorDto>,
@@ -285,6 +288,7 @@ impl From<model::WatchBatch> for WatchBatchDto {
     fn from(v: model::WatchBatch) -> Self {
         Self {
             events: v.events.into_iter().map(Into::into).collect(),
+            service_events: v.service_events.into_iter().map(Into::into).collect(),
             next_cursor: v.next_cursor,
             lagged: v.lagged,
             fault: v.fault.map(Into::into),

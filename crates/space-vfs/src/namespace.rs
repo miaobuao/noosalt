@@ -62,6 +62,7 @@ pub struct Namespace {
     backing: NamespaceBacking,
     handles: Mutex<BTreeMap<HandleId, OpenHandle>>,
     next_handle: AtomicU64,
+    mount_revocation_epoch: AtomicU64,
 }
 
 impl Default for Namespace {
@@ -79,6 +80,7 @@ impl Namespace {
             },
             handles: Mutex::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
+            mount_revocation_epoch: AtomicU64::new(1),
         }
     }
 
@@ -99,6 +101,7 @@ impl Namespace {
             },
             handles: Mutex::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
+            mount_revocation_epoch: AtomicU64::new(1),
         })
     }
 
@@ -141,6 +144,7 @@ impl Namespace {
                 invalidated.store(true, Ordering::SeqCst);
             }
         }
+        self.mount_revocation_epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut handles) = self.handles.lock() {
             handles.clear();
         }
@@ -177,7 +181,18 @@ impl Namespace {
             },
             handles: Mutex::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
+            mount_revocation_epoch: AtomicU64::new(1),
         })
+    }
+
+    pub fn mount_revocation_epoch(&self) -> u64 {
+        let local = self.mount_revocation_epoch.load(Ordering::SeqCst);
+        match &self.backing {
+            NamespaceBacking::Owned { .. } => local,
+            NamespaceBacking::MaskedView { parent, .. } => {
+                local.wrapping_add(parent.mount_revocation_epoch())
+            }
+        }
     }
 
     fn ensure_valid(&self) -> Result<(), VfsError> {
@@ -218,6 +233,7 @@ impl Namespace {
             )
             .is_some();
         drop(mounts);
+        self.mount_revocation_epoch.fetch_add(1, Ordering::SeqCst);
         if replaced {
             let mut handles = self
                 .handles
@@ -240,6 +256,7 @@ impl Namespace {
             mounts.remove(mount_point).is_some()
         };
         if removed {
+            self.mount_revocation_epoch.fetch_add(1, Ordering::SeqCst);
             let mut handles = self
                 .handles
                 .lock()

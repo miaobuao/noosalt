@@ -1,5 +1,6 @@
 import type {
   AppEnv,
+  BeginSaveAsOptions,
   CallOptions,
   HttpFetchResponse,
   HttpRequest,
@@ -8,10 +9,15 @@ import type {
   NoosaltErrorCode,
   OpenTarget,
   PickedFilePayload,
+  SaveAsStreamSession,
+  ServiceEvent,
   SessionMeta,
   ShellPtyOpenResult,
   ShellPtyPollResult,
+  VfsBeginWriteOptions,
   VfsReadChunk,
+  VfsWriteChunkAck,
+  VfsWriteSession,
   WmEvent,
 } from "./types.ts";
 import { collectTransferables } from "./transferables.ts";
@@ -81,8 +87,70 @@ export function decodeBinaryRpcFrame(buf: ArrayBuffer): {
     new Uint8Array(buf, 4, metaLen),
   );
   const header = JSON.parse(headerJson) as Record<string, unknown>;
-  const payload = new Uint8Array(buf, 4 + metaLen);
+  const payload = new Uint8Array(buf.slice(4 + metaLen));
   return { header, payload };
+}
+
+function isBinaryLike(val: unknown): val is ArrayBufferView | ArrayBuffer {
+  return val instanceof Uint8Array || ArrayBuffer.isView(val) || val instanceof ArrayBuffer;
+}
+
+function binaryLikeToUint8Array(val: ArrayBufferView | ArrayBuffer): Uint8Array {
+  if (val instanceof Uint8Array) return val;
+  if (val instanceof ArrayBuffer) return new Uint8Array(val);
+  return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+}
+
+export function extractRequestBinaryParam(
+  params: Record<string, unknown>,
+): { binaryKey: string; payload: Uint8Array; scalarParams: Record<string, unknown> } | null {
+  for (const key of ["bytes", "input", "data", "payload"]) {
+    const val = params[key];
+    if (isBinaryLike(val)) {
+      const scalarParams: Record<string, unknown> = {};
+      for (const k of Object.keys(params)) {
+        if (k !== key) scalarParams[k] = params[k];
+      }
+      return {
+        binaryKey: key,
+        payload: binaryLikeToUint8Array(val),
+        scalarParams,
+      };
+    }
+  }
+
+  const nested = params.payload;
+  if (
+    nested !== null &&
+    typeof nested === "object" &&
+    !Array.isArray(nested) &&
+    !isBinaryLike(nested)
+  ) {
+    const nestedObj = nested as Record<string, unknown>;
+    for (const subKey of ["bytes", "data", "input"]) {
+      const subVal = nestedObj[subKey];
+      if (isBinaryLike(subVal)) {
+        const restNested: Record<string, unknown> = {};
+        for (const k of Object.keys(nestedObj)) {
+          if (k !== subKey) restNested[k] = nestedObj[k];
+        }
+        const scalarParams: Record<string, unknown> = {};
+        for (const k of Object.keys(params)) {
+          if (k !== "payload") scalarParams[k] = params[k];
+        }
+        if (Object.keys(restNested).length > 0) {
+          scalarParams.payload = restNested;
+        }
+        return {
+          binaryKey: subKey,
+          payload: binaryLikeToUint8Array(subVal),
+          scalarParams,
+        };
+      }
+    }
+  }
+
+  return null;
 }
 
 export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
@@ -179,6 +247,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       cleanup: () => void;
     }
   >();
+  const serviceEventListeners = new Map<string, Set<(ev: ServiceEvent) => void>>();
   let readyResolve!: (meta: SessionMeta) => void;
   const readyPromise = new Promise<SessionMeta>((resolve) => {
     readyResolve = resolve;
@@ -354,6 +423,44 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       }
       return true;
     }
+    if (msg.event === "srv-event") {
+      const connectionId =
+        typeof msg.connectionId === "string" ? msg.connectionId : "";
+      if (!connectionId) return true;
+      const listeners = serviceEventListeners.get(connectionId);
+      if (!listeners || listeners.size === 0) return true;
+      const serviceId =
+        typeof msg.serviceId === "string" ? msg.serviceId : "";
+      const rawData =
+        msg.data && typeof msg.data === "object"
+          ? (msg.data as Record<string, unknown>)
+          : {};
+      const payload =
+        msg.payload !== undefined
+          ? toUint8Array(msg.payload)
+          : msg.payloadBase64 !== undefined
+            ? toUint8Array(msg.payloadBase64)
+            : new Uint8Array(0);
+      const ev: ServiceEvent = {
+        connectionId,
+        serviceId,
+        appId: typeof rawData.appId === "string" ? rawData.appId : undefined,
+        channel:
+          typeof rawData.channel === "string" ? rawData.channel : undefined,
+        senderUserHex:
+          typeof rawData.senderUserHex === "string"
+            ? rawData.senderUserHex
+            : undefined,
+        senderDeviceHex:
+          typeof rawData.senderDeviceHex === "string"
+            ? rawData.senderDeviceHex
+            : undefined,
+        payload,
+        raw: rawData,
+      };
+      notifySet(listeners, ev);
+      return true;
+    }
     return false;
   }
 
@@ -418,26 +525,6 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     ws.onerror = () => {
       // Handled by onclose reconnect.
     };
-  }
-
-  function extractRequestBinaryParam(
-    params: Record<string, unknown>,
-  ): { binaryKey: string; payload: Uint8Array; scalarParams: Record<string, unknown> } | null {
-    for (const key of ["bytes", "input", "data"]) {
-      const val = params[key];
-      if (val instanceof Uint8Array || ArrayBuffer.isView(val)) {
-        const scalarParams: Record<string, unknown> = {};
-        for (const k of Object.keys(params)) {
-          if (k !== key) scalarParams[k] = params[k];
-        }
-        return {
-          binaryKey: key,
-          payload: toUint8Array(val),
-          scalarParams,
-        };
-      }
-    }
-    return null;
   }
 
   async function callNative<T = unknown>(
@@ -531,11 +618,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           : [];
         return metaFiles.map((f) => ({
           name: f.name,
-          bytes: new Uint8Array(
-            payload.buffer,
-            payload.byteOffset + f.offset,
-            f.length,
-          ),
+          bytes: payload.slice(f.offset, f.offset + f.length),
         })) as unknown as T;
       }
       const binaryKey =
@@ -948,21 +1031,43 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       return () => packagesChangeListeners.delete(fn);
     },
     connect: async (serviceId, versionRange, opts) => {
-      const res = await call<{ connectionId?: string }>(
+      const res = await call<{ connectionId?: string; serviceId?: string }>(
         "sys.connect",
         { serviceId, versionRange },
         undefined,
         opts,
       );
       const connectionId = res?.connectionId || serviceId;
+      const resolvedServiceId = res?.serviceId || serviceId;
       return {
-        serviceId,
+        serviceId: resolvedServiceId,
+        connectionId,
         call: <T = unknown>(
           method: string,
           params?: Record<string, unknown>,
           callOpts?: CallOptions,
         ) => call<T>(method, params, { connectionId }, callOpts),
-        close: () => call<void>("sys.disconnect", { connectionId }),
+        onEvent: (fn) => {
+          if (typeof fn !== "function") return () => {};
+          let set = serviceEventListeners.get(connectionId);
+          if (!set) {
+            set = new Set();
+            serviceEventListeners.set(connectionId, set);
+          }
+          set.add(fn);
+          return () => {
+            const current = serviceEventListeners.get(connectionId);
+            if (!current) return;
+            current.delete(fn);
+            if (current.size === 0) {
+              serviceEventListeners.delete(connectionId);
+            }
+          };
+        },
+        close: async () => {
+          serviceEventListeners.delete(connectionId);
+          await call<void>("sys.disconnect", { connectionId });
+        },
       };
     },
     vfs: {
@@ -1029,6 +1134,51 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           undefined,
           opts,
         ),
+      beginWrite: async (path: string, opts?: VfsBeginWriteOptions) => {
+        const { rest, callOpts } = stripCallOptions(
+          opts as Record<string, unknown> | undefined,
+        );
+        const params: Record<string, unknown> = { path };
+        if (rest.expectedVersionHex !== undefined && rest.expectedVersionHex !== null) {
+          params.expectedVersionHex = rest.expectedVersionHex;
+        }
+        if (rest.totalSize !== undefined && rest.totalSize !== null) {
+          params.totalSize = rest.totalSize;
+        }
+        const res = await call<VfsWriteSession>(
+          "vfs.beginWrite",
+          params,
+          undefined,
+          callOpts,
+        );
+        return {
+          sessionId: String(res.sessionId),
+          maxChunkBytes: Number(res.maxChunkBytes),
+          chunkBytesHint: Number(res.chunkBytesHint),
+        };
+      },
+      writeChunk: async (
+        sessionId: string,
+        offset: number,
+        data: Uint8Array,
+        opts?: CallOptions,
+      ) => {
+        const chunk = toUint8Array(data).slice();
+        const res = await call<VfsWriteChunkAck>(
+          "vfs.writeChunk",
+          { sessionId, offset, data: chunk },
+          undefined,
+          opts,
+        );
+        return {
+          sessionId: String(res.sessionId),
+          receivedBytes: Number(res.receivedBytes ?? 0),
+        };
+      },
+      commitWrite: (sessionId: string, opts?: CallOptions) =>
+        call<string | null>("vfs.commitWrite", { sessionId }, undefined, opts),
+      abortWrite: (sessionId: string, opts?: CallOptions) =>
+        call<void>("vfs.abortWrite", { sessionId }, undefined, opts),
       close: (handleId, opts) => call("vfs.close", { handleId }, undefined, opts),
       readTips: (path, opts) => call("vfs.readTips", { path }, undefined, opts),
       readVersionBytes: async (path, versionHex, opts) => {
@@ -1117,6 +1267,51 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         Object.assign(params, rest);
         return call("sys.saveAs", params, undefined, callOpts);
       },
+      beginSaveAs: async (suggestedName: string, opts?: BeginSaveAsOptions) => {
+        const { rest, callOpts } = stripCallOptions(
+          opts as Record<string, unknown> | undefined,
+        );
+        const params: Record<string, unknown> = {
+          suggestedName: suggestedName || "untitled.txt",
+        };
+        if (rest.totalSize !== undefined && rest.totalSize !== null) {
+          params.totalSize = rest.totalSize;
+        }
+        const res = await call<SaveAsStreamSession | null>(
+          "sys.beginSaveAs",
+          params,
+          undefined,
+          callOpts,
+        );
+        if (!res) return null;
+        return {
+          sessionId: String(res.sessionId),
+          maxChunkBytes: Number(res.maxChunkBytes),
+          chunkBytesHint: Number(res.chunkBytesHint),
+        };
+      },
+      writeSaveAsChunk: async (
+        sessionId: string,
+        offset: number,
+        data: Uint8Array,
+        opts?: CallOptions,
+      ) => {
+        const chunk = toUint8Array(data).slice();
+        const res = await call<VfsWriteChunkAck>(
+          "sys.writeSaveAsChunk",
+          { sessionId, offset, data: chunk },
+          undefined,
+          opts,
+        );
+        return {
+          sessionId: String(res.sessionId),
+          receivedBytes: Number(res.receivedBytes ?? 0),
+        };
+      },
+      commitSaveAsStream: (sessionId: string, opts?: CallOptions) =>
+        call<OpenTarget>("sys.commitSaveAsStream", { sessionId }, undefined, opts),
+      abortSaveAs: (sessionId: string, opts?: CallOptions) =>
+        call<void>("sys.abortSaveAs", { sessionId }, undefined, opts),
       requestMount: (mountPointOrOpts, spaceSubpath, writable, appName, opts) => {
         if (mountPointOrOpts && typeof mountPointOrOpts === "object") {
           const { rest, callOpts } = stripCallOptions(
@@ -1158,10 +1353,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         );
         return (list || []).map((f) => ({
           name: f.name,
-          bytes: toUint8Array(
-            (f as unknown as { bytes?: unknown; base64?: string }).bytes ??
-              (f as unknown as { base64?: string }).base64,
-          ),
+          bytes: toUint8Array((f as unknown as { bytes?: unknown }).bytes),
         }));
       },
       launchTarget: () => sessionMeta.launchTarget || null,

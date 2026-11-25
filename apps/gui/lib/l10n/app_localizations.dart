@@ -2245,6 +2245,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Current'**
   String get standaloneSpaceCurrentBadge;
+
+  /// No description provided for @capConversations.
+  ///
+  /// In en, this message translates to:
+  /// **'Access Space channels and private conversations'**
+  String get capConversations;
+
+  /// No description provided for @capMemberChannel.
+  ///
+  /// In en, this message translates to:
+  /// **'Exchange real-time encrypted member signals'**
+  String get capMemberChannel;
 }
 
 class _AppLocalizationsDelegate

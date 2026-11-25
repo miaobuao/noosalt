@@ -579,7 +579,11 @@ fn spawn_readonly_handler<'a>(
             | ReplicaIncoming::ManagementRequest(_)
             | ReplicaIncoming::UserCatalog(_)
             | ReplicaIncoming::DomainCatalog(_)
-            | ReplicaIncoming::DomainSync(_) => return Err(TransportError::WrongProtocol),
+            | ReplicaIncoming::DomainSync(_)
+            | ReplicaIncoming::BlindDepot(_)
+            | ReplicaIncoming::MemberChannel(_)
+            | ReplicaIncoming::RealtimeCrdt(_)
+            | ReplicaIncoming::PeerCaps(_) => return Err(TransportError::WrongProtocol),
         }
         Ok(())
     })

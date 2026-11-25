@@ -7,6 +7,7 @@ import 'api.dart';
 import 'api/dto/accounts.dart';
 import 'api/dto/common.dart';
 import 'api/dto/runtime.dart';
+import 'api/dto/services.dart';
 import 'api/dto/shell.dart';
 import 'api/dto/space.dart';
 import 'api/dto/vfs.dart';
@@ -75,7 +76,7 @@ class GuiBridgeLib
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 372934015;
+  int get rustContentHash => 1345622208;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -478,7 +479,43 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required BigInt pid,
   });
 
+  Future<ServiceCallResponseDto> crateApiSrvCall({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String connectionId,
+    required String method,
+    required String paramsJson,
+    Uint8List? binaryPayload,
+  });
+
+  Future<ServiceConnectionInfoDto> crateApiSrvConnect({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String serviceId,
+    String? versionRange,
+  });
+
+  Future<void> crateApiSrvDisconnect({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String connectionId,
+  });
+
   Future<void> crateApiSyncPersonalState({required BigInt nodeId});
+
+  Future<void> crateApiSysAbortSaveAs({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+  });
+
+  Future<SaveAsStreamSessionDto> crateApiSysBeginSaveAs({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String dirSubpath,
+    required String fileName,
+    BigInt? totalSize,
+  });
 
   Future<CommittedOpenDto> crateApiSysCommitOpen({
     required BigInt nodeId,
@@ -500,12 +537,26 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required List<int> data,
   });
 
+  Future<OpenTargetDto> crateApiSysCommitSaveAsStream({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+  });
+
   Future<OpenResolutionDto> crateApiSysResolveOpen({
     required BigInt nodeId,
     required BigInt callerPid,
     required String path,
     required String action,
     required bool forceChooser,
+  });
+
+  Future<VfsWriteChunkAckDto> crateApiSysWriteSaveAsChunk({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+    required BigInt offset,
+    required List<int> data,
   });
 
   Future<void> crateApiTriggerSync({required BigInt nodeId});
@@ -515,10 +566,30 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required ClientPreferencesDto preferences,
   });
 
+  Future<void> crateApiVfsAbortWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
+  });
+
+  Future<VfsWriteSessionDto> crateApiVfsBeginWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    String? expectedVersionHex,
+    BigInt? totalSize,
+  });
+
   Future<void> crateApiVfsClose({
     required BigInt nodeId,
     required BigInt pid,
     required BigInt handleId,
+  });
+
+  Future<String?> crateApiVfsCommitWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
   });
 
   Future<List<FileVersionDto>> crateApiVfsFileHistory({
@@ -626,6 +697,14 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required String path,
     required List<int> data,
     String? expectedVersionHex,
+  });
+
+  Future<VfsWriteChunkAckDto> crateApiVfsWriteChunk({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
+    required BigInt offset,
+    required List<int> data,
   });
 
   Future<void> crateApiVfsWriteWithPolicy({
@@ -3272,6 +3351,136 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   );
 
   @override
+  Future<ServiceCallResponseDto> crateApiSrvCall({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String connectionId,
+    required String method,
+    required String paramsJson,
+    Uint8List? binaryPayload,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(pid, serializer);
+          sse_encode_String(connectionId, serializer);
+          sse_encode_String(method, serializer);
+          sse_encode_String(paramsJson, serializer);
+          sse_encode_opt_list_prim_u_8_strict(binaryPayload, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 74,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_service_call_response_dto,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiSrvCallConstMeta,
+        argValues: [
+          nodeId,
+          pid,
+          connectionId,
+          method,
+          paramsJson,
+          binaryPayload,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSrvCallConstMeta => const TaskConstMeta(
+    debugName: "srv_call",
+    argNames: [
+      "nodeId",
+      "pid",
+      "connectionId",
+      "method",
+      "paramsJson",
+      "binaryPayload",
+    ],
+  );
+
+  @override
+  Future<ServiceConnectionInfoDto> crateApiSrvConnect({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String serviceId,
+    String? versionRange,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(pid, serializer);
+          sse_encode_String(serviceId, serializer);
+          sse_encode_opt_String(versionRange, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 75,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_service_connection_info_dto,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiSrvConnectConstMeta,
+        argValues: [nodeId, pid, serviceId, versionRange],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSrvConnectConstMeta => const TaskConstMeta(
+    debugName: "srv_connect",
+    argNames: ["nodeId", "pid", "serviceId", "versionRange"],
+  );
+
+  @override
+  Future<void> crateApiSrvDisconnect({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String connectionId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(pid, serializer);
+          sse_encode_String(connectionId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 76,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiSrvDisconnectConstMeta,
+        argValues: [nodeId, pid, connectionId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSrvDisconnectConstMeta => const TaskConstMeta(
+    debugName: "srv_disconnect",
+    argNames: ["nodeId", "pid", "connectionId"],
+  );
+
+  @override
   Future<void> crateApiSyncPersonalState({required BigInt nodeId}) {
     return handler.executeNormal(
       NormalTask(
@@ -3281,7 +3490,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 74,
+            funcId: 77,
             port: port_,
           );
         },
@@ -3299,6 +3508,82 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   TaskConstMeta get kCrateApiSyncPersonalStateConstMeta => const TaskConstMeta(
     debugName: "sync_personal_state",
     argNames: ["nodeId"],
+  );
+
+  @override
+  Future<void> crateApiSysAbortSaveAs({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(callerPid, serializer);
+          sse_encode_String(sessionId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 78,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiSysAbortSaveAsConstMeta,
+        argValues: [nodeId, callerPid, sessionId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSysAbortSaveAsConstMeta => const TaskConstMeta(
+    debugName: "sys_abort_save_as",
+    argNames: ["nodeId", "callerPid", "sessionId"],
+  );
+
+  @override
+  Future<SaveAsStreamSessionDto> crateApiSysBeginSaveAs({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String dirSubpath,
+    required String fileName,
+    BigInt? totalSize,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(callerPid, serializer);
+          sse_encode_String(dirSubpath, serializer);
+          sse_encode_String(fileName, serializer);
+          sse_encode_opt_box_autoadd_u_64(totalSize, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 79,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_save_as_stream_session_dto,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiSysBeginSaveAsConstMeta,
+        argValues: [nodeId, callerPid, dirSubpath, fileName, totalSize],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSysBeginSaveAsConstMeta => const TaskConstMeta(
+    debugName: "sys_begin_save_as",
+    argNames: ["nodeId", "callerPid", "dirSubpath", "fileName", "totalSize"],
   );
 
   @override
@@ -3335,7 +3620,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 75,
+            funcId: 80,
             port: port_,
           );
         },
@@ -3395,7 +3680,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 76,
+            funcId: 81,
             port: port_,
           );
         },
@@ -3414,6 +3699,43 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     debugName: "sys_commit_save_as",
     argNames: ["nodeId", "callerPid", "dirSubpath", "fileName", "data"],
   );
+
+  @override
+  Future<OpenTargetDto> crateApiSysCommitSaveAsStream({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(callerPid, serializer);
+          sse_encode_String(sessionId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 82,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_open_target_dto,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiSysCommitSaveAsStreamConstMeta,
+        argValues: [nodeId, callerPid, sessionId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSysCommitSaveAsStreamConstMeta =>
+      const TaskConstMeta(
+        debugName: "sys_commit_save_as_stream",
+        argNames: ["nodeId", "callerPid", "sessionId"],
+      );
 
   @override
   Future<OpenResolutionDto> crateApiSysResolveOpen({
@@ -3435,7 +3757,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 77,
+            funcId: 83,
             port: port_,
           );
         },
@@ -3456,6 +3778,47 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   );
 
   @override
+  Future<VfsWriteChunkAckDto> crateApiSysWriteSaveAsChunk({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+    required BigInt offset,
+    required List<int> data,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(callerPid, serializer);
+          sse_encode_String(sessionId, serializer);
+          sse_encode_u_64(offset, serializer);
+          sse_encode_list_prim_u_8_loose(data, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 84,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_vfs_write_chunk_ack_dto,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiSysWriteSaveAsChunkConstMeta,
+        argValues: [nodeId, callerPid, sessionId, offset, data],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSysWriteSaveAsChunkConstMeta =>
+      const TaskConstMeta(
+        debugName: "sys_write_save_as_chunk",
+        argNames: ["nodeId", "callerPid", "sessionId", "offset", "data"],
+      );
+
+  @override
   Future<void> crateApiTriggerSync({required BigInt nodeId}) {
     return handler.executeNormal(
       NormalTask(
@@ -3465,7 +3828,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 78,
+            funcId: 85,
             port: port_,
           );
         },
@@ -3500,7 +3863,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 79,
+            funcId: 86,
             port: port_,
           );
         },
@@ -3522,6 +3885,82 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       );
 
   @override
+  Future<void> crateApiVfsAbortWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(pid, serializer);
+          sse_encode_String(sessionId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 87,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiVfsAbortWriteConstMeta,
+        argValues: [nodeId, pid, sessionId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVfsAbortWriteConstMeta => const TaskConstMeta(
+    debugName: "vfs_abort_write",
+    argNames: ["nodeId", "pid", "sessionId"],
+  );
+
+  @override
+  Future<VfsWriteSessionDto> crateApiVfsBeginWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    String? expectedVersionHex,
+    BigInt? totalSize,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(pid, serializer);
+          sse_encode_String(path, serializer);
+          sse_encode_opt_String(expectedVersionHex, serializer);
+          sse_encode_opt_box_autoadd_u_64(totalSize, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 88,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_vfs_write_session_dto,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiVfsBeginWriteConstMeta,
+        argValues: [nodeId, pid, path, expectedVersionHex, totalSize],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVfsBeginWriteConstMeta => const TaskConstMeta(
+    debugName: "vfs_begin_write",
+    argNames: ["nodeId", "pid", "path", "expectedVersionHex", "totalSize"],
+  );
+
+  @override
   Future<void> crateApiVfsClose({
     required BigInt nodeId,
     required BigInt pid,
@@ -3537,7 +3976,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 80,
+            funcId: 89,
             port: port_,
           );
         },
@@ -3558,6 +3997,42 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   );
 
   @override
+  Future<String?> crateApiVfsCommitWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(pid, serializer);
+          sse_encode_String(sessionId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 90,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiVfsCommitWriteConstMeta,
+        argValues: [nodeId, pid, sessionId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVfsCommitWriteConstMeta => const TaskConstMeta(
+    debugName: "vfs_commit_write",
+    argNames: ["nodeId", "pid", "sessionId"],
+  );
+
+  @override
   Future<List<FileVersionDto>> crateApiVfsFileHistory({
     required BigInt nodeId,
     required BigInt pid,
@@ -3573,7 +4048,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 81,
+            funcId: 91,
             port: port_,
           );
         },
@@ -3607,7 +4082,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 82,
+            funcId: 92,
             port: port_,
           );
         },
@@ -3647,7 +4122,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 83,
+            funcId: 93,
             port: port_,
           );
         },
@@ -3690,7 +4165,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 84,
+            funcId: 94,
             port: port_,
           );
         },
@@ -3728,7 +4203,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 85,
+            funcId: 95,
             port: port_,
           );
         },
@@ -3766,7 +4241,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 86,
+            funcId: 96,
             port: port_,
           );
         },
@@ -3806,7 +4281,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 87,
+            funcId: 97,
             port: port_,
           );
         },
@@ -3842,7 +4317,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 88,
+            funcId: 98,
             port: port_,
           );
         },
@@ -3880,7 +4355,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 89,
+            funcId: 99,
             port: port_,
           );
         },
@@ -3918,7 +4393,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 90,
+            funcId: 100,
             port: port_,
           );
         },
@@ -3956,7 +4431,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 91,
+            funcId: 101,
             port: port_,
           );
         },
@@ -3996,7 +4471,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 92,
+            funcId: 102,
             port: port_,
           );
         },
@@ -4034,7 +4509,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 93,
+            funcId: 103,
             port: port_,
           );
         },
@@ -4074,7 +4549,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 94,
+            funcId: 104,
             port: port_,
           );
         },
@@ -4114,7 +4589,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 95,
+            funcId: 105,
             port: port_,
           );
         },
@@ -4132,6 +4607,46 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   TaskConstMeta get kCrateApiVfsWriteCasConstMeta => const TaskConstMeta(
     debugName: "vfs_write_cas",
     argNames: ["nodeId", "pid", "path", "data", "expectedVersionHex"],
+  );
+
+  @override
+  Future<VfsWriteChunkAckDto> crateApiVfsWriteChunk({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
+    required BigInt offset,
+    required List<int> data,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(pid, serializer);
+          sse_encode_String(sessionId, serializer);
+          sse_encode_u_64(offset, serializer);
+          sse_encode_list_prim_u_8_loose(data, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 106,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_vfs_write_chunk_ack_dto,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiVfsWriteChunkConstMeta,
+        argValues: [nodeId, pid, sessionId, offset, data],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVfsWriteChunkConstMeta => const TaskConstMeta(
+    debugName: "vfs_write_chunk",
+    argNames: ["nodeId", "pid", "sessionId", "offset", "data"],
   );
 
   @override
@@ -4156,7 +4671,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 96,
+            funcId: 107,
             port: port_,
           );
         },
@@ -4193,7 +4708,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 97,
+              funcId: 108,
               port: port_,
             );
           },
@@ -4822,6 +5337,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  List<ServiceEventDto> dco_decode_list_service_event_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_service_event_dto).toList();
+  }
+
+  @protected
   List<ServiceSpecDto> dco_decode_list_service_spec_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_service_spec_dto).toList();
@@ -5121,6 +5642,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_list_prim_u_8_strict(raw);
+  }
+
+  @protected
   PackageAvailabilityDto dco_decode_package_availability_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return PackageAvailabilityDto.values[raw as int];
@@ -5276,6 +5803,59 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       cardType: dco_decode_String(arr[0]),
       userHex: dco_decode_String(arr[1]),
       hint: dco_decode_opt_String(arr[2]),
+    );
+  }
+
+  @protected
+  SaveAsStreamSessionDto dco_decode_save_as_stream_session_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return SaveAsStreamSessionDto(
+      sessionId: dco_decode_String(arr[0]),
+      maxChunkBytes: dco_decode_u_64(arr[1]),
+      chunkBytesHint: dco_decode_u_64(arr[2]),
+    );
+  }
+
+  @protected
+  ServiceCallResponseDto dco_decode_service_call_response_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return ServiceCallResponseDto(
+      resultJson: dco_decode_String(arr[0]),
+      binaryPayload: dco_decode_opt_list_prim_u_8_strict(arr[1]),
+      binaryKey: dco_decode_opt_String(arr[2]),
+    );
+  }
+
+  @protected
+  ServiceConnectionInfoDto dco_decode_service_connection_info_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return ServiceConnectionInfoDto(
+      connectionId: dco_decode_String(arr[0]),
+      serviceId: dco_decode_String(arr[1]),
+    );
+  }
+
+  @protected
+  ServiceEventDto dco_decode_service_event_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    return ServiceEventDto(
+      pid: dco_decode_u_64(arr[0]),
+      connectionId: dco_decode_String(arr[1]),
+      serviceId: dco_decode_String(arr[2]),
+      eventJson: dco_decode_String(arr[3]),
+      binaryPayload: dco_decode_opt_list_prim_u_8_strict(arr[4]),
     );
   }
 
@@ -5542,6 +6122,18 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  VfsWriteChunkAckDto dco_decode_vfs_write_chunk_ack_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return VfsWriteChunkAckDto(
+      sessionId: dco_decode_String(arr[0]),
+      receivedBytes: dco_decode_u_64(arr[1]),
+    );
+  }
+
+  @protected
   VfsWritePolicyDto dco_decode_vfs_write_policy_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -5560,16 +6152,30 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  VfsWriteSessionDto dco_decode_vfs_write_session_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return VfsWriteSessionDto(
+      sessionId: dco_decode_String(arr[0]),
+      maxChunkBytes: dco_decode_u_64(arr[1]),
+      chunkBytesHint: dco_decode_u_64(arr[2]),
+    );
+  }
+
+  @protected
   WatchBatchDto dco_decode_watch_batch_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 4)
-      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
     return WatchBatchDto(
       events: dco_decode_list_watch_event_dto(arr[0]),
-      nextCursor: dco_decode_u_64(arr[1]),
-      lagged: dco_decode_bool(arr[2]),
-      fault: dco_decode_opt_box_autoadd_client_error_dto(arr[3]),
+      serviceEvents: dco_decode_list_service_event_dto(arr[1]),
+      nextCursor: dco_decode_u_64(arr[2]),
+      lagged: dco_decode_bool(arr[3]),
+      fault: dco_decode_opt_box_autoadd_client_error_dto(arr[4]),
     );
   }
 
@@ -6407,6 +7013,20 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  List<ServiceEventDto> sse_decode_list_service_event_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <ServiceEventDto>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_service_event_dto(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
   List<ServiceSpecDto> sse_decode_list_service_spec_dto(
     SseDeserializer deserializer,
   ) {
@@ -6875,6 +7495,17 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_list_prim_u_8_strict(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   PackageAvailabilityDto sse_decode_package_availability_dto(
     SseDeserializer deserializer,
   ) {
@@ -7085,6 +7716,66 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       cardType: var_cardType,
       userHex: var_userHex,
       hint: var_hint,
+    );
+  }
+
+  @protected
+  SaveAsStreamSessionDto sse_decode_save_as_stream_session_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_sessionId = sse_decode_String(deserializer);
+    var var_maxChunkBytes = sse_decode_u_64(deserializer);
+    var var_chunkBytesHint = sse_decode_u_64(deserializer);
+    return SaveAsStreamSessionDto(
+      sessionId: var_sessionId,
+      maxChunkBytes: var_maxChunkBytes,
+      chunkBytesHint: var_chunkBytesHint,
+    );
+  }
+
+  @protected
+  ServiceCallResponseDto sse_decode_service_call_response_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_resultJson = sse_decode_String(deserializer);
+    var var_binaryPayload = sse_decode_opt_list_prim_u_8_strict(deserializer);
+    var var_binaryKey = sse_decode_opt_String(deserializer);
+    return ServiceCallResponseDto(
+      resultJson: var_resultJson,
+      binaryPayload: var_binaryPayload,
+      binaryKey: var_binaryKey,
+    );
+  }
+
+  @protected
+  ServiceConnectionInfoDto sse_decode_service_connection_info_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_connectionId = sse_decode_String(deserializer);
+    var var_serviceId = sse_decode_String(deserializer);
+    return ServiceConnectionInfoDto(
+      connectionId: var_connectionId,
+      serviceId: var_serviceId,
+    );
+  }
+
+  @protected
+  ServiceEventDto sse_decode_service_event_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_pid = sse_decode_u_64(deserializer);
+    var var_connectionId = sse_decode_String(deserializer);
+    var var_serviceId = sse_decode_String(deserializer);
+    var var_eventJson = sse_decode_String(deserializer);
+    var var_binaryPayload = sse_decode_opt_list_prim_u_8_strict(deserializer);
+    return ServiceEventDto(
+      pid: var_pid,
+      connectionId: var_connectionId,
+      serviceId: var_serviceId,
+      eventJson: var_eventJson,
+      binaryPayload: var_binaryPayload,
     );
   }
 
@@ -7391,6 +8082,19 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  VfsWriteChunkAckDto sse_decode_vfs_write_chunk_ack_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_sessionId = sse_decode_String(deserializer);
+    var var_receivedBytes = sse_decode_u_64(deserializer);
+    return VfsWriteChunkAckDto(
+      sessionId: var_sessionId,
+      receivedBytes: var_receivedBytes,
+    );
+  }
+
+  @protected
   VfsWritePolicyDto sse_decode_vfs_write_policy_dto(
     SseDeserializer deserializer,
   ) {
@@ -7410,14 +8114,31 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  VfsWriteSessionDto sse_decode_vfs_write_session_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_sessionId = sse_decode_String(deserializer);
+    var var_maxChunkBytes = sse_decode_u_64(deserializer);
+    var var_chunkBytesHint = sse_decode_u_64(deserializer);
+    return VfsWriteSessionDto(
+      sessionId: var_sessionId,
+      maxChunkBytes: var_maxChunkBytes,
+      chunkBytesHint: var_chunkBytesHint,
+    );
+  }
+
+  @protected
   WatchBatchDto sse_decode_watch_batch_dto(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_events = sse_decode_list_watch_event_dto(deserializer);
+    var var_serviceEvents = sse_decode_list_service_event_dto(deserializer);
     var var_nextCursor = sse_decode_u_64(deserializer);
     var var_lagged = sse_decode_bool(deserializer);
     var var_fault = sse_decode_opt_box_autoadd_client_error_dto(deserializer);
     return WatchBatchDto(
       events: var_events,
+      serviceEvents: var_serviceEvents,
       nextCursor: var_nextCursor,
       lagged: var_lagged,
       fault: var_fault,
@@ -8182,6 +8903,18 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_list_service_event_dto(
+    List<ServiceEventDto> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_service_event_dto(item, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_list_service_spec_dto(
     List<ServiceSpecDto> self,
     SseSerializer serializer,
@@ -8577,6 +9310,19 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_opt_list_prim_u_8_strict(
+    Uint8List? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_list_prim_u_8_strict(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_package_availability_dto(
     PackageAvailabilityDto self,
     SseSerializer serializer,
@@ -8723,6 +9469,51 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_String(self.cardType, serializer);
     sse_encode_String(self.userHex, serializer);
     sse_encode_opt_String(self.hint, serializer);
+  }
+
+  @protected
+  void sse_encode_save_as_stream_session_dto(
+    SaveAsStreamSessionDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.sessionId, serializer);
+    sse_encode_u_64(self.maxChunkBytes, serializer);
+    sse_encode_u_64(self.chunkBytesHint, serializer);
+  }
+
+  @protected
+  void sse_encode_service_call_response_dto(
+    ServiceCallResponseDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.resultJson, serializer);
+    sse_encode_opt_list_prim_u_8_strict(self.binaryPayload, serializer);
+    sse_encode_opt_String(self.binaryKey, serializer);
+  }
+
+  @protected
+  void sse_encode_service_connection_info_dto(
+    ServiceConnectionInfoDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.connectionId, serializer);
+    sse_encode_String(self.serviceId, serializer);
+  }
+
+  @protected
+  void sse_encode_service_event_dto(
+    ServiceEventDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self.pid, serializer);
+    sse_encode_String(self.connectionId, serializer);
+    sse_encode_String(self.serviceId, serializer);
+    sse_encode_String(self.eventJson, serializer);
+    sse_encode_opt_list_prim_u_8_strict(self.binaryPayload, serializer);
   }
 
   @protected
@@ -8970,6 +9761,16 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_vfs_write_chunk_ack_dto(
+    VfsWriteChunkAckDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.sessionId, serializer);
+    sse_encode_u_64(self.receivedBytes, serializer);
+  }
+
+  @protected
   void sse_encode_vfs_write_policy_dto(
     VfsWritePolicyDto self,
     SseSerializer serializer,
@@ -8989,12 +9790,24 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_vfs_write_session_dto(
+    VfsWriteSessionDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.sessionId, serializer);
+    sse_encode_u_64(self.maxChunkBytes, serializer);
+    sse_encode_u_64(self.chunkBytesHint, serializer);
+  }
+
+  @protected
   void sse_encode_watch_batch_dto(
     WatchBatchDto self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_list_watch_event_dto(self.events, serializer);
+    sse_encode_list_service_event_dto(self.serviceEvents, serializer);
     sse_encode_u_64(self.nextCursor, serializer);
     sse_encode_bool(self.lagged, serializer);
     sse_encode_opt_box_autoadd_client_error_dto(self.fault, serializer);

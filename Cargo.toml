@@ -95,6 +95,7 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Security_Cryptography", 
 zeroize = { version = "=1.9.1", features = ["derive"] }
 wasm-bindgen-test = "=0.3.80"
 proptest = "=1.10.0"
+zstd = { version = "=0.14.4", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

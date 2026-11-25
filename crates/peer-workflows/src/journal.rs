@@ -6,7 +6,7 @@ use protocol_types::local::RecordRevision;
 use protocol_types::{
     AccessDomainId, CanonicalSet, LocalRecordId, ObjectId, ResourceKind, RetentionRootId,
 };
-use replica_kernel::files::{OpenedResourceFact, ResourceMetadata, SignedResourceFact};
+use replica_kernel::files::{LogFact, OpenedResourceFact, ResourceMetadata, SignedResourceFact};
 use replica_kernel::repository::{RecordWrite, Repository};
 use replica_kernel::retention::{
     ObjectDescriptor, ProtectionReason, ProtectionRoot, Retention, RetentionTransition,
@@ -134,15 +134,22 @@ impl SessionEvent {
                 | Self::StageObjectWork(_)
                 | Self::FileProtection(FileProtectionEvent::Prepare(_))
                 | Self::Custody(CustodyEvent::AcceptBundle(_))
-        ) || matches!(self, Self::Admit(fact) if fact.encrypted.header.context.kind == ResourceKind::File)
-            || matches!(self, Self::FileEdit(binding) if binding.status.revision == RecordRevision::FIRST)
+        ) || matches!(
+            self,
+            Self::Admit(fact)
+                if matches!(
+                    fact.encrypted.header.context.kind,
+                    ResourceKind::File | ResourceKind::AppendLog
+                )
+        ) || matches!(self, Self::FileEdit(binding) if binding.status.revision == RecordRevision::FIRST)
             || matches!(
                 self,
                 Self::CommitBundle { objects, admitted }
                     if !objects.is_empty()
-                        || admitted
-                            .iter()
-                            .any(|f| f.encrypted.header.context.kind == ResourceKind::File)
+                        || admitted.iter().any(|f| matches!(
+                            f.encrypted.header.context.kind,
+                            ResourceKind::File | ResourceKind::AppendLog
+                        ))
             )
     }
 
@@ -150,11 +157,19 @@ impl SessionEvent {
         fact: &OpenedResourceFact,
         retention: &mut Retention,
     ) -> Result<(), IntentError> {
-        if let ResourceMetadata::File(version) = &fact.body().metadata {
+        let root_id = match &fact.body().metadata {
+            ResourceMetadata::File(version) => Some(version.content.root_id()),
+            ResourceMetadata::AppendLog(LogFact::AppendSegment(segment)) => segment
+                .body
+                .external_content()
+                .map(|content| content.root_id()),
+            _ => None,
+        };
+        if let Some(root_id) = root_id {
             retention.protect(ProtectionRoot {
                 id: RetentionRootId::for_original_fact(fact.id()),
                 reason: ProtectionReason::LocalOriginal,
-                objects: CanonicalSet::new(vec![version.content.root_id()]),
+                objects: CanonicalSet::new(vec![root_id]),
             })?;
         }
         Ok(())

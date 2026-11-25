@@ -338,6 +338,66 @@ pub(crate) struct ResolvedRunnablePackage {
     pub app_backend: Arc<dyn VfsBackend>,
 }
 
+pub(crate) struct InstalledUnitSource {
+    pub app_id: String,
+    pub source_space_hex: Option<String>,
+    pub manifest: AppManifest,
+    pub approved_mounts: Vec<ApprovedMount>,
+    pub approved_capabilities: Vec<String>,
+}
+
+pub(crate) async fn list_installed_unit_sources<R, O>(
+    sys: &SysTree,
+    local_fs: &LocalFsBackend<R, O>,
+    space: SpaceId,
+) -> Result<Vec<InstalledUnitSource>, VfsError>
+where
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+{
+    let space_hex = hex::encode(space.as_bytes());
+    let registry = load_registry(local_fs).await?;
+    let mut out = Vec::new();
+    for rec in registry.packages {
+        if rec.is_visible_in_space(&space_hex) && !is_reserved_system_package(&rec.app_id) {
+            let approved_mounts = rec.approved_mounts_for_space(&space_hex);
+            out.push(InstalledUnitSource {
+                app_id: rec.app_id,
+                source_space_hex: Some(rec.source_space_hex),
+                manifest: rec.manifest,
+                approved_mounts,
+                approved_capabilities: rec.approved_capabilities,
+            });
+        }
+    }
+    let sys_backend = sys.backend();
+    for app_id in discover_builtin_app_ids(sys).await? {
+        let app_root = VfsPath::parse("/apps")?.join_segment(&app_id)?;
+        let manifest_bytes = sys_backend
+            .read(&app_root.join_segment("manifest.json")?)
+            .await?;
+        let manifest = AppManifest::parse_validated(&manifest_bytes, &app_id, true)?;
+        let approved_mounts = manifest
+            .requested_mounts
+            .iter()
+            .map(|m| ApprovedMount {
+                mount_point: m.mount_point.clone(),
+                space_subpath: m.space_subpath.clone(),
+                writable: m.writable,
+            })
+            .collect();
+        let approved_capabilities = manifest.capabilities.clone();
+        out.push(InstalledUnitSource {
+            app_id,
+            source_space_hex: None,
+            manifest,
+            approved_mounts,
+            approved_capabilities,
+        });
+    }
+    Ok(out)
+}
+
 fn registry_path() -> Result<VfsPath, VfsError> {
     VfsPath::parse("/apps/registry.json")
 }

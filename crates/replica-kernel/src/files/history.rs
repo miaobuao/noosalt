@@ -11,7 +11,8 @@ use crate::lifetime::{Lifetime, Revision};
 
 use super::directory::EntryLineage;
 use super::{
-    DirectoryChange, OpenedResourceFact, ResourceHistoryBasis, ResourceMetadata, SettledEpoch,
+    DirectoryChange, LogFact, OpenedResourceFact, ResourceHistoryBasis, ResourceMetadata,
+    SettledEpoch,
 };
 
 mod seal;
@@ -214,6 +215,7 @@ impl ResourceHistory {
             genesis.ok_or(RuleError::InvalidResourceMetadata)?
         };
         let entry = self.validate_directory(fact, genesis)?;
+        self.validate_log(fact, genesis)?;
         let has_valid_write_grant = authorization.has_valid_write_grant(body)?;
         self.authorize_fact_role(
             fact,
@@ -324,9 +326,15 @@ impl ResourceHistory {
                 ResourceMetadata::Directory(
                     DirectoryChange::Initialize { write_policy }
                     | DirectoryChange::InitializeSpace { write_policy, .. },
-                ) => *write_policy,
+                )
+                | ResourceMetadata::AppendLog(LogFact::Initialize { write_policy }) => {
+                    *write_policy
+                }
                 ResourceMetadata::Directory(_) => {
                     return Err(RuleError::InvalidDirectoryMetadata);
+                }
+                ResourceMetadata::AppendLog(_) => {
+                    return Err(RuleError::InvalidResourceMetadata);
                 }
             };
             if !effective_grant {
@@ -416,6 +424,17 @@ impl ResourceHistory {
                 DirectoryChange::Initialize { .. } | DirectoryChange::InitializeSpace { .. } => {
                     Err(RuleError::InvalidDirectoryMetadata)
                 }
+            },
+            ResourceMetadata::AppendLog(log_fact) => match log_fact {
+                LogFact::AppendSegment(_) => authorize_write_target(
+                    genesis_policy,
+                    genesis_creator,
+                    writer,
+                    writer_role,
+                    in_write_group(genesis_policy),
+                    effective_grant,
+                ),
+                LogFact::Initialize { .. } => Err(RuleError::InvalidResourceMetadata),
             },
         }
     }

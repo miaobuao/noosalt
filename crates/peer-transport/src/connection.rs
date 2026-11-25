@@ -10,8 +10,8 @@ use protocol_types::replication::SessionRole;
 use replica_kernel::replication::AuthenticatedConnection;
 
 use crate::{
-    ALPN, GOSSIP_ALPN, INVITATION_ALPN, PAIRING_ALPN, PUBLIC_READ_ALPN, REALTIME_CRDT_ALPN,
-    RECOVERY_ALPN, TransportError,
+    ALPN, GOSSIP_ALPN, INVITATION_ALPN, PAIRING_ALPN, PUBLIC_READ_ALPN, RECOVERY_ALPN,
+    TransportError,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -19,7 +19,6 @@ pub enum TransportProtocol {
     Replication,
     Pairing,
     Invitation,
-    RealtimeCrdt,
     Recovery,
     PublicRead,
     Custom(Vec<u8>),
@@ -33,8 +32,6 @@ impl TransportProtocol {
             Self::Pairing
         } else if alpn == INVITATION_ALPN {
             Self::Invitation
-        } else if alpn == REALTIME_CRDT_ALPN {
-            Self::RealtimeCrdt
         } else if alpn == RECOVERY_ALPN {
             Self::Recovery
         } else if alpn == PUBLIC_READ_ALPN {
@@ -65,7 +62,6 @@ impl TransportEndpoint {
             ALPN.to_vec(),
             PAIRING_ALPN.to_vec(),
             INVITATION_ALPN.to_vec(),
-            REALTIME_CRDT_ALPN.to_vec(),
             RECOVERY_ALPN.to_vec(),
             PUBLIC_READ_ALPN.to_vec(),
             GOSSIP_ALPN.to_vec(),
@@ -113,13 +109,6 @@ impl TransportEndpoint {
         peer: impl Into<EndpointAddr>,
     ) -> Result<(TransportConnection, ConnectionWatcher), TransportError> {
         self.connect_with_alpn(peer, INVITATION_ALPN).await
-    }
-
-    pub async fn connect_realtime_crdt(
-        &self,
-        peer: impl Into<EndpointAddr>,
-    ) -> Result<(TransportConnection, ConnectionWatcher), TransportError> {
-        self.connect_with_alpn(peer, REALTIME_CRDT_ALPN).await
     }
 
     pub async fn connect_recovery(

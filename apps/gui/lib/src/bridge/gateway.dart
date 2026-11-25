@@ -244,6 +244,34 @@ abstract interface class ClientGateway {
     required List<int> data,
   });
 
+  Future<SaveAsStreamSessionDto> sysBeginSaveAs({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String dirSubpath,
+    required String fileName,
+    BigInt? totalSize,
+  });
+
+  Future<VfsWriteChunkAckDto> sysWriteSaveAsChunk({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+    required BigInt offset,
+    required List<int> data,
+  });
+
+  Future<OpenTargetDto> sysCommitSaveAsStream({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+  });
+
+  Future<void> sysAbortSaveAs({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+  });
+
   Future<List<BindingEntryDto>> bindingsList({
     required BigInt nodeId,
     required BigInt pid,
@@ -350,6 +378,34 @@ abstract interface class ClientGateway {
     required String path,
     required List<int> data,
     String? expectedVersionHex,
+  });
+
+  Future<VfsWriteSessionDto> vfsBeginWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    String? expectedVersionHex,
+    BigInt? totalSize,
+  });
+
+  Future<VfsWriteChunkAckDto> vfsWriteChunk({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
+    required BigInt offset,
+    required List<int> data,
+  });
+
+  Future<String?> vfsCommitWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
+  });
+
+  Future<void> vfsAbortWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
   });
 
   Future<void> vfsClose({
@@ -537,6 +593,28 @@ abstract interface class ClientGateway {
   Future<ClientPreferencesDto> updateClientPreferences({
     required String rootDir,
     required ClientPreferencesDto preferences,
+  });
+
+  Future<ServiceConnectionInfoDto> srvConnect({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String serviceId,
+    String? versionRange,
+  });
+
+  Future<ServiceCallResponseDto> srvCall({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String connectionId,
+    required String method,
+    required String paramsJson,
+    Uint8List? binaryPayload,
+  });
+
+  Future<void> srvDisconnect({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String connectionId,
   });
 }
 
@@ -956,6 +1034,62 @@ class FrbClientGateway implements ClientGateway {
       );
 
   @override
+  Future<SaveAsStreamSessionDto> sysBeginSaveAs({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String dirSubpath,
+    required String fileName,
+    BigInt? totalSize,
+  }) =>
+      frb.sysBeginSaveAs(
+        nodeId: nodeId,
+        callerPid: callerPid,
+        dirSubpath: dirSubpath,
+        fileName: fileName,
+        totalSize: totalSize,
+      );
+
+  @override
+  Future<VfsWriteChunkAckDto> sysWriteSaveAsChunk({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+    required BigInt offset,
+    required List<int> data,
+  }) =>
+      frb.sysWriteSaveAsChunk(
+        nodeId: nodeId,
+        callerPid: callerPid,
+        sessionId: sessionId,
+        offset: offset,
+        data: data,
+      );
+
+  @override
+  Future<OpenTargetDto> sysCommitSaveAsStream({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+  }) =>
+      frb.sysCommitSaveAsStream(
+        nodeId: nodeId,
+        callerPid: callerPid,
+        sessionId: sessionId,
+      );
+
+  @override
+  Future<void> sysAbortSaveAs({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+  }) =>
+      frb.sysAbortSaveAs(
+        nodeId: nodeId,
+        callerPid: callerPid,
+        sessionId: sessionId,
+      );
+
+  @override
   Future<List<BindingEntryDto>> bindingsList({
     required BigInt nodeId,
     required BigInt pid,
@@ -1154,6 +1288,54 @@ class FrbClientGateway implements ClientGateway {
         data: data,
         expectedVersionHex: expectedVersionHex,
       );
+
+  @override
+  Future<VfsWriteSessionDto> vfsBeginWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    String? expectedVersionHex,
+    BigInt? totalSize,
+  }) =>
+      frb.vfsBeginWrite(
+        nodeId: nodeId,
+        pid: pid,
+        path: path,
+        expectedVersionHex: expectedVersionHex,
+        totalSize: totalSize,
+      );
+
+  @override
+  Future<VfsWriteChunkAckDto> vfsWriteChunk({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
+    required BigInt offset,
+    required List<int> data,
+  }) =>
+      frb.vfsWriteChunk(
+        nodeId: nodeId,
+        pid: pid,
+        sessionId: sessionId,
+        offset: offset,
+        data: data,
+      );
+
+  @override
+  Future<String?> vfsCommitWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
+  }) =>
+      frb.vfsCommitWrite(nodeId: nodeId, pid: pid, sessionId: sessionId);
+
+  @override
+  Future<void> vfsAbortWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
+  }) =>
+      frb.vfsAbortWrite(nodeId: nodeId, pid: pid, sessionId: sessionId);
 
   @override
   Future<void> vfsClose({
@@ -1488,4 +1670,48 @@ class FrbClientGateway implements ClientGateway {
     required ClientPreferencesDto preferences,
   }) =>
       frb.updateClientPreferences(rootDir: rootDir, preferences: preferences);
+
+  @override
+  Future<ServiceConnectionInfoDto> srvConnect({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String serviceId,
+    String? versionRange,
+  }) =>
+      frb.srvConnect(
+        nodeId: nodeId,
+        pid: pid,
+        serviceId: serviceId,
+        versionRange: versionRange,
+      );
+
+  @override
+  Future<ServiceCallResponseDto> srvCall({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String connectionId,
+    required String method,
+    required String paramsJson,
+    Uint8List? binaryPayload,
+  }) =>
+      frb.srvCall(
+        nodeId: nodeId,
+        pid: pid,
+        connectionId: connectionId,
+        method: method,
+        paramsJson: paramsJson,
+        binaryPayload: binaryPayload,
+      );
+
+  @override
+  Future<void> srvDisconnect({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String connectionId,
+  }) =>
+      frb.srvDisconnect(
+        nodeId: nodeId,
+        pid: pid,
+        connectionId: connectionId,
+      );
 }

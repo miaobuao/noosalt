@@ -18,14 +18,19 @@ pub use cursor::{
 };
 
 pub mod actor;
+pub mod blind_mailbox;
 pub mod entropy;
 pub mod gossip;
 mod sync;
 
 pub use actor::{
-    BodySyncPolicy, DomainAreaSubscription, GcPolicy, RuntimeConfig, RuntimeError, RuntimeHandle,
-    SyncPolicy,
+    BlindDeliveryMode, BlindPublishResult, BodySyncPolicy, ConversationParentAccess,
+    DomainAreaSubscription, DomainDeltaCapsuleApplyReport, FileImportOrigin, FileImportStatus,
+    GcPolicy, LocalConversationLinkV1, LocalConversationReceiptStateV1, LocalReceiptWatermarkV1,
+    LogSegmentSummary, MAX_STREAMING_FILE_CHUNK_BYTES, ResourceDeliveryStatus, RuntimeConfig,
+    RuntimeError, RuntimeHandle, SyncPolicy,
 };
+pub use blind_mailbox::{BlindMailboxConfig, BlindMailboxStats};
 pub use entropy::OsEntropy;
 pub use peer_workflows::GcReport;
 pub use sync::{DomainSyncPhase, DomainSyncProgress};

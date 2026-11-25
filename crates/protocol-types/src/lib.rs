@@ -9,9 +9,12 @@
     )
 )]
 
+pub mod blind_mailbox;
 pub mod cipher;
 pub mod codec;
+pub mod compression;
 pub mod control;
+pub mod conversation;
 pub mod envelope;
 pub mod fact;
 mod identity;
@@ -28,10 +31,14 @@ mod set;
 mod signature;
 mod sparse;
 
+pub use compression::PayloadCompressionV1;
+
 pub use identity::{DeviceRef, Subject};
 pub use ids::*;
 pub use resource::{
-    DomainVisibility, EntryName, InvalidEntryName, ResourceKind, ResourceRef, ResourceWritePolicy,
+    DomainVisibility, EntryName, InvalidEntryName, MAX_INLINE_LOG_SEGMENT_BYTES,
+    MAX_LOG_SEGMENT_PARENTS, MAX_LOG_SEGMENT_UNCOMPRESSED_BYTES, ResourceKind, ResourceRef,
+    ResourceWritePolicy, StorageEpoch,
 };
 pub use set::CanonicalSet;
 pub use signature::Ed25519Signature;

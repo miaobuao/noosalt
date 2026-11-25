@@ -630,7 +630,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
     }
 }
 
-fn execute_dir_with_grant<R: Repository>(
+pub(super) fn execute_dir_with_grant<R: Repository>(
     directories: &DirectoryIntentService,
     session: &mut ResourceSession<R>,
     caller: &Caller,

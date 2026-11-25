@@ -70,7 +70,26 @@ class _StubUiDelegate implements HostUiDelegate {
 
 class _RpcTestGateway implements ClientGateway {
   final Map<String, Uint8List> files = {};
+  final Map<String, ({String path, List<int> buffer})> _vfsWriteSessions = {};
+  final Map<String, ({String fileName, List<int> buffer})> _saveAsSessions = {};
+  final Map<String, ({String name, List<int> buffer})> _attUploadSessions = {};
+  final Map<String, ({String name, Uint8List bytes})> uploadedAttachments = {};
   final List<(String path, VfsWritePolicyDto? policy)> mkdirCalls = [];
+  Stream<WatchBatchDto> Function(BigInt nodeId, BigInt cursor)?
+  watchEventsHandler;
+  final List<
+    ({
+      BigInt pid,
+      String connectionId,
+      String method,
+      String paramsJson,
+      Uint8List? binaryPayload,
+    })
+  >
+  srvCalls = [];
+  final List<({BigInt pid, String connectionId})> srvDisconnects = [];
+  int listSpacesCalls = 0;
+  int _srvSeq = 1;
   BigInt _nextPid = BigInt.from(100);
   BigInt? editorPid;
 
@@ -129,9 +148,10 @@ class _RpcTestGateway implements ClientGateway {
       );
 
   @override
-  Future<List<SpaceSummaryDto>> listSpaces({required BigInt nodeId}) async => [
-    space,
-  ];
+  Future<List<SpaceSummaryDto>> listSpaces({required BigInt nodeId}) async {
+    listSpacesCalls++;
+    return [space];
+  }
 
   @override
   Future<List<ApproverPairingDto>> listPairings({
@@ -159,7 +179,9 @@ class _RpcTestGateway implements ClientGateway {
   Stream<WatchBatchDto> watchEvents({
     required BigInt nodeId,
     required BigInt cursor,
-  }) => const Stream<WatchBatchDto>.empty();
+  }) =>
+      watchEventsHandler?.call(nodeId, cursor) ??
+      const Stream<WatchBatchDto>.empty();
 
   LaunchedProcessDto makeDesktopProc() => LaunchedProcessDto(
     pid: BigInt.from(1),
@@ -283,6 +305,68 @@ class _RpcTestGateway implements ClientGateway {
   }
 
   @override
+  Future<VfsWriteSessionDto> vfsBeginWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    String? expectedVersionHex,
+    BigInt? totalSize,
+  }) async {
+    final sessionId = 'vfsw_${_srvSeq++}';
+    _vfsWriteSessions[sessionId] = (path: path, buffer: <int>[]);
+    return VfsWriteSessionDto(
+      sessionId: sessionId,
+      maxChunkBytes: BigInt.from(4 * 1024 * 1024),
+      chunkBytesHint: BigInt.from(2 * 1024 * 1024),
+    );
+  }
+
+  @override
+  Future<VfsWriteChunkAckDto> vfsWriteChunk({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
+    required BigInt offset,
+    required List<int> data,
+  }) async {
+    final sess = _vfsWriteSessions[sessionId];
+    if (sess == null) {
+      throw StateError('unknown vfs session $sessionId');
+    }
+    if (offset.toInt() != sess.buffer.length) {
+      throw ArgumentError('offset mismatch');
+    }
+    sess.buffer.addAll(data);
+    return VfsWriteChunkAckDto(
+      sessionId: sessionId,
+      receivedBytes: BigInt.from(sess.buffer.length),
+    );
+  }
+
+  @override
+  Future<String?> vfsCommitWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
+  }) async {
+    final sess = _vfsWriteSessions.remove(sessionId);
+    if (sess == null) {
+      throw StateError('unknown vfs session $sessionId');
+    }
+    files[sess.path] = Uint8List.fromList(sess.buffer);
+    return 'ver_stream_1';
+  }
+
+  @override
+  Future<void> vfsAbortWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String sessionId,
+  }) async {
+    _vfsWriteSessions.remove(sessionId);
+  }
+
+  @override
   Future<String?> vfsMergeWrite({
     required BigInt nodeId,
     required BigInt pid,
@@ -376,6 +460,77 @@ class _RpcTestGateway implements ClientGateway {
   }
 
   @override
+  Future<SaveAsStreamSessionDto> sysBeginSaveAs({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String dirSubpath,
+    required String fileName,
+    BigInt? totalSize,
+  }) async {
+    final sessionId = 'saveas_${_srvSeq++}';
+    _saveAsSessions[sessionId] = (fileName: fileName, buffer: <int>[]);
+    return SaveAsStreamSessionDto(
+      sessionId: sessionId,
+      maxChunkBytes: BigInt.from(4 * 1024 * 1024),
+      chunkBytesHint: BigInt.from(2 * 1024 * 1024),
+    );
+  }
+
+  @override
+  Future<VfsWriteChunkAckDto> sysWriteSaveAsChunk({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+    required BigInt offset,
+    required List<int> data,
+  }) async {
+    final sess = _saveAsSessions[sessionId];
+    if (sess == null) {
+      throw StateError('unknown save_as session $sessionId');
+    }
+    if (offset.toInt() != sess.buffer.length) {
+      throw ArgumentError('offset mismatch');
+    }
+    sess.buffer.addAll(data);
+    return VfsWriteChunkAckDto(
+      sessionId: sessionId,
+      receivedBytes: BigInt.from(sess.buffer.length),
+    );
+  }
+
+  @override
+  Future<OpenTargetDto> sysCommitSaveAsStream({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+  }) async {
+    final sess = _saveAsSessions.remove(sessionId);
+    if (sess == null) {
+      throw StateError('unknown save_as session $sessionId');
+    }
+    final path = '/space/${sess.fileName}';
+    files[path] = Uint8List.fromList(sess.buffer);
+    return OpenTargetDto(
+      handleId: 'h_save_stream',
+      path: path,
+      displayPath: '/${sess.fileName}',
+      name: sess.fileName,
+      mime: 'application/octet-stream',
+      action: 'edit',
+      writable: true,
+    );
+  }
+
+  @override
+  Future<void> sysAbortSaveAs({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String sessionId,
+  }) async {
+    _saveAsSessions.remove(sessionId);
+  }
+
+  @override
   Future<OpenResolutionDto> sysResolveOpen({
     required BigInt nodeId,
     required BigInt callerPid,
@@ -459,6 +614,150 @@ class _RpcTestGateway implements ClientGateway {
     status: ShellPtyStatusDto.idle,
     output: Uint8List.fromList([...input, 0xFF, 0x00]),
   );
+
+  @override
+  Future<ServiceConnectionInfoDto> srvConnect({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String serviceId,
+    String? versionRange,
+  }) async => ServiceConnectionInfoDto(
+    connectionId: 'conn_${_srvSeq++}',
+    serviceId: serviceId,
+  );
+
+  @override
+  Future<ServiceCallResponseDto> srvCall({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String connectionId,
+    required String method,
+    required String paramsJson,
+    Uint8List? binaryPayload,
+  }) async {
+    srvCalls.add((
+      pid: pid,
+      connectionId: connectionId,
+      method: method,
+      paramsJson: paramsJson,
+      binaryPayload: binaryPayload,
+    ));
+    if (method == 'uploadAttachmentBegin') {
+      final decoded = jsonDecode(paramsJson) as Map<String, dynamic>;
+      final uploadId = 'attup_${_srvSeq++}';
+      _attUploadSessions[uploadId] = (
+        name: decoded['name']?.toString() ?? 'attachment.bin',
+        buffer: <int>[],
+      );
+      return ServiceCallResponseDto(
+        resultJson: jsonEncode(<String, Object?>{
+          'uploadId': uploadId,
+          'maxChunkBytes': 4 * 1024 * 1024,
+          'chunkBytesHint': 2 * 1024 * 1024,
+        }),
+      );
+    }
+    if (method == 'uploadAttachmentChunk') {
+      final decoded = jsonDecode(paramsJson) as Map<String, dynamic>;
+      final uploadId = decoded['uploadId'] as String;
+      final offset = (decoded['offset'] as num).toInt();
+      final sess = _attUploadSessions[uploadId];
+      if (sess == null) {
+        throw HostRpcException(
+          ClientErrorCodeDto.notFound,
+          'unknown upload session $uploadId',
+        );
+      }
+      if (offset != sess.buffer.length) {
+        throw HostRpcException(
+          ClientErrorCodeDto.invalidInput,
+          'offset mismatch: expected ${sess.buffer.length}, got $offset',
+        );
+      }
+      if (binaryPayload != null) {
+        sess.buffer.addAll(binaryPayload);
+      }
+      return ServiceCallResponseDto(
+        resultJson: jsonEncode(<String, Object?>{
+          'uploadId': uploadId,
+          'receivedBytes': sess.buffer.length,
+        }),
+      );
+    }
+    if (method == 'uploadAttachmentCommit') {
+      final decoded = jsonDecode(paramsJson) as Map<String, dynamic>;
+      final uploadId = decoded['uploadId'] as String;
+      final sess = _attUploadSessions.remove(uploadId);
+      if (sess == null) {
+        throw HostRpcException(
+          ClientErrorCodeDto.notFound,
+          'unknown upload session $uploadId',
+        );
+      }
+      final resHex = (_srvSeq++).toRadixString(16).padLeft(64, 'a');
+      final bytes = Uint8List.fromList(sess.buffer);
+      uploadedAttachments[resHex] = (name: sess.name, bytes: bytes);
+      return ServiceCallResponseDto(
+        resultJson: jsonEncode(<String, Object?>{
+          'name': sess.name,
+          'resourceHex': resHex,
+          'size': bytes.length,
+        }),
+      );
+    }
+    if (method == 'uploadAttachmentAbort') {
+      final decoded = jsonDecode(paramsJson) as Map<String, dynamic>;
+      final uploadId = decoded['uploadId'] as String;
+      _attUploadSessions.remove(uploadId);
+      return const ServiceCallResponseDto(resultJson: '{}');
+    }
+    if (method == 'readAttachmentRange') {
+      final decoded = jsonDecode(paramsJson) as Map<String, dynamic>;
+      final resourceHex = decoded['resourceHex'] as String;
+      final full =
+          uploadedAttachments[resourceHex]?.bytes ??
+          (throw HostRpcException(
+            ClientErrorCodeDto.notFound,
+            'attachment not found: $resourceHex',
+          ));
+      final offset = (decoded['offset'] as num?)?.toInt() ?? 0;
+      final len = (decoded['len'] as num).toInt();
+      if (offset > full.length) {
+        throw const HostRpcException(
+          ClientErrorCodeDto.invalidInput,
+          'offset exceeds size',
+        );
+      }
+      final end = (offset + len) > full.length ? full.length : (offset + len);
+      final slice = Uint8List.fromList(full.sublist(offset, end));
+      return ServiceCallResponseDto(
+        resultJson: jsonEncode(<String, Object?>{
+          'offset': offset,
+          'totalSize': full.length,
+          'eof': end >= full.length,
+        }),
+        binaryPayload: slice,
+        binaryKey: 'data',
+      );
+    }
+    return ServiceCallResponseDto(
+      resultJson: jsonEncode(<String, Object?>{
+        'echoMethod': method,
+        'echoParams': jsonDecode(paramsJson),
+        'hadBinary': binaryPayload != null,
+        'binaryLen': binaryPayload?.length ?? 0,
+      }),
+    );
+  }
+
+  @override
+  Future<void> srvDisconnect({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String connectionId,
+  }) async {
+    srvDisconnects.add((pid: pid, connectionId: connectionId));
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -823,6 +1122,304 @@ void main() {
       );
       expect(saveResp.status, HttpStatus.ok);
       expect(gateway.files['/space/saved.bin'], saveBytes);
+
+      // 5e2. vfs streaming write (beginWrite / writeChunk / commitWrite / abortWrite)
+      final vfsBeginResp = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'vfs.beginWrite',
+              'params': {'path': '/space/stream.bin', 'totalSize': 5},
+            }),
+          ),
+        ),
+      );
+      final vfsSessId =
+          ((jsonDecode(utf8.decode(vfsBeginResp.body)) as Map)['result']
+                  as Map)['sessionId']
+              as String;
+      await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: noosaltFrameMime,
+        body: encodeNoosaltFrame({
+          'method': 'vfs.writeChunk',
+          'params': {'sessionId': vfsSessId, 'offset': 0},
+          'binaryKey': 'data',
+        }, Uint8List.fromList([1, 2, 3])),
+      );
+      await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: noosaltFrameMime,
+        body: encodeNoosaltFrame({
+          'method': 'vfs.writeChunk',
+          'params': {'sessionId': vfsSessId, 'offset': 3},
+          'binaryKey': 'bytes',
+        }, Uint8List.fromList([4, 5])),
+      );
+      final vfsCommitResp = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'vfs.commitWrite',
+              'params': {'sessionId': vfsSessId},
+            }),
+          ),
+        ),
+      );
+      expect(
+        (jsonDecode(utf8.decode(vfsCommitResp.body)) as Map)['result'],
+        'ver_stream_1',
+      );
+      expect(gateway.files['/space/stream.bin'], [1, 2, 3, 4, 5]);
+
+      final vfsAbortBegin = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'vfs.beginWrite',
+              'params': {'path': '/space/aborted_stream.bin'},
+            }),
+          ),
+        ),
+      );
+      final vfsAbortId =
+          ((jsonDecode(utf8.decode(vfsAbortBegin.body)) as Map)['result']
+                  as Map)['sessionId']
+              as String;
+      await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'vfs.abortWrite',
+              'params': {'sessionId': vfsAbortId},
+            }),
+          ),
+        ),
+      );
+      expect(gateway.files.containsKey('/space/aborted_stream.bin'), isFalse);
+
+      // 0-byte VFS streaming write
+      final zeroVfsBegin = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'vfs.beginWrite',
+              'params': {'path': '/space/zero_stream.bin', 'totalSize': 0},
+            }),
+          ),
+        ),
+      );
+      final zeroVfsId =
+          ((jsonDecode(utf8.decode(zeroVfsBegin.body)) as Map)['result']
+                  as Map)['sessionId']
+              as String;
+      final zeroVfsCommit = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'vfs.commitWrite',
+              'params': {'sessionId': zeroVfsId},
+            }),
+          ),
+        ),
+      );
+      expect((jsonDecode(utf8.decode(zeroVfsCommit.body)) as Map)['ok'], isTrue);
+      expect(gateway.files['/space/zero_stream.bin'], isEmpty);
+
+      // vfs.writeChunk rejects base64, negative offset, and invalid binaryKey
+      final vfsBase64Chunk = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'vfs.writeChunk',
+              'params': {
+                'sessionId': 's1',
+                'offset': 0,
+                'base64': base64Encode([1, 2, 3]),
+              },
+            }),
+          ),
+        ),
+      );
+      expect(
+        (jsonDecode(utf8.decode(vfsBase64Chunk.body)) as Map)['errorCode'],
+        'InvalidInput',
+      );
+
+      final vfsNegOffset = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'vfs.writeChunk',
+              'params': {'sessionId': 's1', 'offset': -1},
+            }),
+          ),
+        ),
+      );
+      expect(
+        (jsonDecode(utf8.decode(vfsNegOffset.body)) as Map)['errorCode'],
+        'InvalidInput',
+      );
+
+      final badBinaryKeyResp = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: noosaltFrameMime,
+        body: encodeNoosaltFrame({
+          'method': 'vfs.writeChunk',
+          'params': {'sessionId': 's1', 'offset': 0},
+          'binaryKey': '__connectionId',
+        }, Uint8List.fromList([1])),
+      );
+      expect(
+        (jsonDecode(utf8.decode(badBinaryKeyResp.body)) as Map)['errorCode'],
+        'InvalidInput',
+      );
+
+      // 5e3. sys Save As streaming (beginSaveAs / writeSaveAsChunk / commitSaveAsStream / abortSaveAs / cancel)
+      final savedOrig = uiDelegate.saveAsResult;
+      uiDelegate.saveAsResult = null;
+      final saveCancelResp = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'sys.beginSaveAs',
+              'params': {'suggestedName': 'cancelled.bin', 'totalSize': 4},
+            }),
+          ),
+        ),
+      );
+      final saveCancelJson =
+          jsonDecode(utf8.decode(saveCancelResp.body)) as Map<String, dynamic>;
+      expect(saveCancelJson['ok'], isTrue);
+      expect(saveCancelJson['result'], isNull);
+      uiDelegate.saveAsResult = savedOrig;
+
+      final saveBeginResp = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'sys.beginSaveAs',
+              'params': {'suggestedName': 'stream_saved.bin', 'totalSize': 4},
+            }),
+          ),
+        ),
+      );
+      final saveSessId =
+          ((jsonDecode(utf8.decode(saveBeginResp.body)) as Map)['result']
+                  as Map)['sessionId']
+              as String;
+      await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: noosaltFrameMime,
+        body: encodeNoosaltFrame({
+          'method': 'sys.writeSaveAsChunk',
+          'params': {'sessionId': saveSessId, 'offset': 0},
+          'binaryKey': 'data',
+        }, Uint8List.fromList([9, 8, 7, 6])),
+      );
+      final saveCommitResp = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'sys.commitSaveAsStream',
+              'params': {'sessionId': saveSessId},
+            }),
+          ),
+        ),
+      );
+      expect(saveCommitResp.status, HttpStatus.ok);
+      expect(gateway.files['/space/saved.bin'], [9, 8, 7, 6]);
+
+      final saveAbortBegin = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'sys.beginSaveAs',
+              'params': {'suggestedName': 'aborted_save.bin'},
+            }),
+          ),
+        ),
+      );
+      final saveAbortId =
+          ((jsonDecode(utf8.decode(saveAbortBegin.body)) as Map)['result']
+                  as Map)['sessionId']
+              as String;
+      final saveAbortResp = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'sys.abortSaveAs',
+              'params': {'sessionId': saveAbortId},
+            }),
+          ),
+        ),
+      );
+      expect((jsonDecode(utf8.decode(saveAbortResp.body)) as Map)['ok'], isTrue);
+
+      final saveBase64Resp = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'sys.writeSaveAsChunk',
+              'params': {
+                'sessionId': 's1',
+                'offset': 0,
+                'base64': base64Encode([1, 2]),
+              },
+            }),
+          ),
+        ),
+      );
+      expect(
+        (jsonDecode(utf8.decode(saveBase64Resp.body)) as Map)['errorCode'],
+        'InvalidInput',
+      );
 
       // 5f. sys.pickFiles (multi-file binary response)
       uiDelegate.pickedFiles = [
@@ -1295,6 +1892,448 @@ void main() {
         freshClient.getUrl(Uri.parse('${desktopServer.origin}/assets/main.js')),
         throwsA(isA<SocketException>()),
       );
+    },
+  );
+
+  test(
+    '/srv service bus relay handles connect, JSON+binary call, WebSocket srv-event push, and disconnect without space refresh spam',
+    () async {
+      final gateway = _RpcTestGateway();
+      final watchController = StreamController<WatchBatchDto>.broadcast();
+      gateway.watchEventsHandler = (_, _) => watchController.stream;
+      final controller = WorkspaceController(
+        gateway: gateway,
+        dataDir: '/tmp/noosalt-srv-bus-test',
+      );
+      await controller.bootstrap();
+      final uiDelegate = _StubUiDelegate();
+      final transport = AppWebSurfaceTransport(
+        sdkJsBytes: Uint8List.fromList(utf8.encode('// sdk')),
+        uiKitCssBytes: Uint8List.fromList(utf8.encode(':root{}')),
+      );
+      final dispatcher = HostRpcDispatcher(
+        controller: controller,
+        nodeId: BigInt.one,
+        space: gateway.space,
+        uiDelegate: uiDelegate,
+        transportDelegate: transport,
+        useWebShell: false,
+      );
+      final desktopProc = gateway.makeDesktopProc();
+      dispatcher.registerDesktop(desktopProc);
+      dispatcher.updateDesignState(
+        tokens: const {'--ns-primary': '#3366ff'},
+        env: const {'locale': 'en', 'isDark': false},
+        isDark: false,
+      );
+      transport.bindDispatcher(dispatcher);
+      final desktopServer = await transport.startDesktopOrigin(desktopProc);
+      final client = HttpClient();
+      addTearDown(() async {
+        client.close(force: true);
+        await dispatcher.dispose();
+        await transport.dispose();
+        await watchController.close();
+        controller.dispose();
+      });
+
+      final spawned =
+          await dispatcher.dispatch(desktopProc.pid, 'proc.spawn', {
+                'appId': 'com.noosalt.chat',
+              })
+              as Map<String, Object?>;
+      final chatPid = BigInt.from(spawned['pid']! as int);
+      final chatServer = transport.serverForPid(chatPid)!;
+
+      // 1. sys.connect over HTTP JSON
+      final connectResp = await _postRpcRaw(
+        client: client,
+        server: chatServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'sys.connect',
+              'params': {
+                'serviceId': 'com.noosalt.conversations@1',
+                'versionRange': '^1',
+              },
+            }),
+          ),
+        ),
+      );
+      expect(connectResp.status, HttpStatus.ok);
+      final connectJson =
+          jsonDecode(utf8.decode(connectResp.body)) as Map<String, dynamic>;
+      expect(connectJson['ok'], isTrue);
+      final connId =
+          (connectJson['result'] as Map<String, dynamic>)['connectionId']
+              as String;
+      expect(connId, 'conn_1');
+
+      // 2. Binary request via application/x-noosalt-frame with connectionId in header
+      final sendFrame = encodeNoosaltFrame(<String, Object?>{
+        'method': 'sendMessage',
+        'connectionId': connId,
+        'params': {
+          'conversationId': 'channel:general',
+          'clientMessageId': 'msg-1',
+          'body': 'hello',
+          'attachmentName': 'hi.bin',
+        },
+        'binaryKey': 'bytes',
+      }, Uint8List.fromList([1, 2, 3, 4]));
+      final sendResp = await _postRpcRaw(
+        client: client,
+        server: chatServer,
+        contentType: noosaltFrameMime,
+        body: sendFrame,
+      );
+      expect(sendResp.status, HttpStatus.ok);
+      final sendJson =
+          jsonDecode(utf8.decode(sendResp.body)) as Map<String, dynamic>;
+      expect(sendJson['ok'], isTrue);
+      final sendResult = sendJson['result'] as Map<String, dynamic>;
+      expect(sendResult['echoMethod'], 'sendMessage');
+      expect(sendResult['hadBinary'], isTrue);
+      expect(sendResult['binaryLen'], 4);
+      expect(gateway.srvCalls.last.pid, chatPid);
+      expect(gateway.srvCalls.last.connectionId, connId);
+      expect(gateway.srvCalls.last.binaryPayload, [1, 2, 3, 4]);
+
+      // 3. Streaming conversation attachment upload + range read via application/x-noosalt-frame (ZERO Base64)
+      final attBeginResp = await _postRpcRaw(
+        client: client,
+        server: chatServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'uploadAttachmentBegin',
+              'connectionId': connId,
+              'params': {
+                'conversationId': 'channel:general',
+                'name': 'clip.bin',
+                'totalSize': 5,
+              },
+            }),
+          ),
+        ),
+      );
+      expect(attBeginResp.status, HttpStatus.ok);
+      final attUploadId =
+          ((jsonDecode(utf8.decode(attBeginResp.body)) as Map)['result']
+                  as Map)['uploadId']
+              as String;
+
+      // Chunk 1 via HTTP binary frame (top-level binaryKey: 'bytes')
+      final attChunk1Resp = await _postRpcRaw(
+        client: client,
+        server: chatServer,
+        contentType: noosaltFrameMime,
+        body: encodeNoosaltFrame({
+          'method': 'uploadAttachmentChunk',
+          'connectionId': connId,
+          'params': {'uploadId': attUploadId, 'offset': 0},
+          'binaryKey': 'bytes',
+        }, Uint8List.fromList([10, 20, 30])),
+      );
+      expect(attChunk1Resp.status, HttpStatus.ok);
+      expect(
+        ((jsonDecode(utf8.decode(attChunk1Resp.body)) as Map)['result']
+            as Map)['receivedBytes'],
+        3,
+      );
+
+      // Chunk 2 via Web MessagePort nested payload.bytes dispatch path
+      final attChunk2Res =
+          await dispatcher.dispatch(chatPid, 'uploadAttachmentChunk', {
+                '__connectionId': connId,
+                'uploadId': attUploadId,
+                'offset': 3,
+                'payload': {'bytes': Uint8List.fromList([40, 50])},
+              })
+              as Map<String, dynamic>;
+      expect(attChunk2Res['receivedBytes'], 5);
+      expect(gateway.srvCalls.last.binaryPayload, [40, 50]);
+      expect(
+        (jsonDecode(gateway.srvCalls.last.paramsJson) as Map<String, dynamic>)
+            .containsKey('payload'),
+        isFalse,
+      );
+
+      final attCommitResp = await _postRpcRaw(
+        client: client,
+        server: chatServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'uploadAttachmentCommit',
+              'connectionId': connId,
+              'params': {'uploadId': attUploadId},
+            }),
+          ),
+        ),
+      );
+      final attCommitResult =
+          (jsonDecode(utf8.decode(attCommitResp.body)) as Map)['result']
+              as Map<String, dynamic>;
+      final attResHex = attCommitResult['resourceHex'] as String;
+      expect(attCommitResult['size'], 5);
+      expect(gateway.uploadedAttachments[attResHex]?.bytes, [10, 20, 30, 40, 50]);
+
+      // Send message referencing committed resourceHex
+      final attMsgResp = await _postRpcRaw(
+        client: client,
+        server: chatServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'sendMessage',
+              'connectionId': connId,
+              'params': {
+                'conversationId': 'channel:general',
+                'clientMessageId': 'msg-att-1',
+                'body': 'see clip',
+                'attachments': [
+                  {'resourceHex': attResHex, 'name': 'clip.bin'},
+                ],
+              },
+            }),
+          ),
+        ),
+      );
+      expect((jsonDecode(utf8.decode(attMsgResp.body)) as Map)['ok'], isTrue);
+
+      // Abort flow invalidates upload session
+      final abortAttBegin = await _postRpcRaw(
+        client: client,
+        server: chatServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'uploadAttachmentBegin',
+              'connectionId': connId,
+              'params': {'conversationId': 'channel:general', 'name': 'drop.bin'},
+            }),
+          ),
+        ),
+      );
+      final abortUploadId =
+          ((jsonDecode(utf8.decode(abortAttBegin.body)) as Map)['result']
+                  as Map)['uploadId']
+              as String;
+      await _postRpcRaw(
+        client: client,
+        server: chatServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'uploadAttachmentAbort',
+              'connectionId': connId,
+              'params': {'uploadId': abortUploadId},
+            }),
+          ),
+        ),
+      );
+      final commitAfterAbortResp = await _postRpcRaw(
+        client: client,
+        server: chatServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'uploadAttachmentCommit',
+              'connectionId': connId,
+              'params': {'uploadId': abortUploadId},
+            }),
+          ),
+        ),
+      );
+      expect(
+        (jsonDecode(utf8.decode(commitAfterAbortResp.body)) as Map)['errorCode'],
+        'NotFound',
+      );
+
+      // Multi-chunk readAttachmentRange + 0-byte attachment range read
+      final rangeAttResp = await _postRpcRaw(
+        client: client,
+        server: chatServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'readAttachmentRange',
+              'connectionId': connId,
+              'params': {
+                'conversationId': 'channel:general',
+                'resourceHex': attResHex,
+                'offset': 1,
+                'len': 3,
+              },
+            }),
+          ),
+        ),
+      );
+      expect(rangeAttResp.status, HttpStatus.ok);
+      expect(rangeAttResp.contentType, startsWith(noosaltFrameMime));
+      final rangeAttFrame = decodeNoosaltFrame(rangeAttResp.body);
+      expect(rangeAttFrame.header['binaryKey'], 'data');
+      expect((rangeAttFrame.header['result'] as Map)['totalSize'], 5);
+      expect((rangeAttFrame.header['result'] as Map)['eof'], isFalse);
+      expect(rangeAttFrame.payload, [20, 30, 40]);
+
+      final zeroBeginResp = await _postRpcRaw(
+        client: client,
+        server: chatServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'uploadAttachmentBegin',
+              'connectionId': connId,
+              'params': {
+                'conversationId': 'channel:general',
+                'name': 'empty.txt',
+                'totalSize': 0,
+              },
+            }),
+          ),
+        ),
+      );
+      final zeroUploadId =
+          ((jsonDecode(utf8.decode(zeroBeginResp.body)) as Map)['result']
+                  as Map)['uploadId']
+              as String;
+      final zeroCommitResp = await _postRpcRaw(
+        client: client,
+        server: chatServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'uploadAttachmentCommit',
+              'connectionId': connId,
+              'params': {'uploadId': zeroUploadId},
+            }),
+          ),
+        ),
+      );
+      final zeroResHex =
+          ((jsonDecode(utf8.decode(zeroCommitResp.body)) as Map)['result']
+                  as Map)['resourceHex']
+              as String;
+      final zeroRangeResp = await _postRpcRaw(
+        client: client,
+        server: chatServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'readAttachmentRange',
+              'connectionId': connId,
+              'params': {
+                'conversationId': 'channel:general',
+                'resourceHex': zeroResHex,
+                'offset': 0,
+                'len': 64,
+              },
+            }),
+          ),
+        ),
+      );
+      final zeroRangeFrame = decodeNoosaltFrame(zeroRangeResp.body);
+      expect(zeroRangeFrame.header['binaryKey'], 'data');
+      expect((zeroRangeFrame.header['result'] as Map)['totalSize'], 0);
+      expect((zeroRangeFrame.header['result'] as Map)['eof'], isTrue);
+      expect(zeroRangeFrame.payload, isEmpty);
+
+      // 4. WebSocket srv-event delivery without triggering listSpaces refresh
+      final ws = await WebSocket.connect(
+        'ws://localhost:${chatServer.port}/_noosalt/events',
+        headers: {'Origin': chatServer.origin},
+      );
+      addTearDown(ws.close);
+      final gotEvent = Completer<Map<String, dynamic>>();
+      ws.listen((raw) {
+        if (raw is String && !gotEvent.isCompleted) {
+          final parsed = jsonDecode(raw) as Map<String, dynamic>;
+          if (parsed['event'] == 'srv-event') {
+            gotEvent.complete(parsed);
+          }
+        }
+      });
+      ws.add(jsonEncode({'type': 'auth', 'token': chatServer.rpcToken}));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      final unsub = controller.addServiceEventListener(
+        BigInt.one,
+        dispatcher.dispatchServiceEvent,
+      );
+      addTearDown(unsub);
+      final spacesBefore = gateway.listSpacesCalls;
+      watchController.add(
+        WatchBatchDto(
+          events: [
+            WatchEventDto(
+              cursor: BigInt.one,
+              kind: WatchEventKindDto.memberChannelMessage,
+              domainHex: 'dom_rpc',
+              detail: 'com.noosalt.chat:chat.typing',
+            ),
+          ],
+          serviceEvents: [
+            ServiceEventDto(
+              pid: chatPid,
+              connectionId: connId,
+              serviceId: 'com.noosalt.member-channel@1',
+              eventJson: jsonEncode({
+                'appId': 'com.noosalt.chat',
+                'channel': 'chat.typing',
+                'senderUserHex': 'bb' * 32,
+                'senderDeviceHex': 'cc' * 32,
+              }),
+              binaryPayload: Uint8List.fromList([0xca, 0xfe]),
+            ),
+          ],
+          nextCursor: BigInt.one,
+          lagged: false,
+        ),
+      );
+
+      final pushed = await gotEvent.future.timeout(const Duration(seconds: 3));
+      expect(pushed['connectionId'], connId);
+      expect(pushed['serviceId'], 'com.noosalt.member-channel@1');
+      expect((pushed['data'] as Map<String, dynamic>)['channel'], 'chat.typing');
+      expect(
+        base64Decode(pushed['payloadBase64'] as String),
+        [0xca, 0xfe],
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(gateway.listSpacesCalls, spacesBefore);
+      expect(controller.syncingPulse, isFalse);
+
+      // 5. sys.disconnect
+      final discResp = await _postRpcRaw(
+        client: client,
+        server: chatServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'method': 'sys.disconnect',
+              'params': {'connectionId': connId},
+            }),
+          ),
+        ),
+      );
+      expect(discResp.status, HttpStatus.ok);
+      expect(gateway.srvDisconnects, [(pid: chatPid, connectionId: connId)]);
+      await desktopServer.close();
     },
   );
 }

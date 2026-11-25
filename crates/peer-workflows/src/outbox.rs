@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use protocol_types::blind_mailbox::MAX_MANAGEMENT_DECISION_REASON_BYTES;
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::control::ControlScope;
 use protocol_types::{
@@ -291,30 +292,71 @@ impl WireValue for OutboxIntent {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OutboxPhase {
     Prepared,
     NeedsResync,
     Completed,
     FailedClosed,
+    Rejected(String),
+}
+
+impl OutboxPhase {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::FailedClosed | Self::Rejected(_)
+        )
+    }
 }
 
 impl WireValue for OutboxPhase {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.unsigned(match self {
-            Self::Prepared => 0,
-            Self::NeedsResync => 1,
-            Self::Completed => 2,
-            Self::FailedClosed => 3,
-        });
+        match self {
+            Self::Prepared => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(0);
+            }
+            Self::NeedsResync => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(1);
+            }
+            Self::Completed => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(2);
+            }
+            Self::FailedClosed => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(3);
+            }
+            Self::Rejected(reason) => {
+                encoder.array(3);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(4);
+                encoder.text(reason);
+            }
+        }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        match decoder.unsigned()? {
-            0 => Ok(Self::Prepared),
-            1 => Ok(Self::NeedsResync),
-            2 => Ok(Self::Completed),
-            3 => Ok(Self::FailedClosed),
+        let len = decoder.array_len()?;
+        SchemaVersion::decode(decoder)?;
+        match (len, decoder.unsigned()?) {
+            (2, 0) => Ok(Self::Prepared),
+            (2, 1) => Ok(Self::NeedsResync),
+            (2, 2) => Ok(Self::Completed),
+            (2, 3) => Ok(Self::FailedClosed),
+            (3, 4) => {
+                let reason = decoder.text()?;
+                if reason.is_empty() || reason.len() > MAX_MANAGEMENT_DECISION_REASON_BYTES {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::Rejected(reason.to_owned()))
+            }
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -386,7 +428,7 @@ impl WireValue for OutboxRequest {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OutboxStatus {
     pub id: OperationId,
     pub scope: ControlScope,
@@ -416,7 +458,7 @@ impl OutboxEntry {
         OutboxStatus {
             id: self.id,
             scope: self.intent.scope_for(self.requester),
-            phase: self.phase,
+            phase: self.phase.clone(),
             revisions: self.revisions,
         }
     }
@@ -443,6 +485,10 @@ pub(crate) enum OutboxEvent {
     },
     FailClosed {
         id: OperationId,
+    },
+    Reject {
+        id: OperationId,
+        reason: String,
     },
 }
 
@@ -490,6 +536,13 @@ impl WireValue for OutboxEvent {
                 encoder.unsigned(4);
                 id.encode(encoder);
             }
+            Self::Reject { id, reason } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(5);
+                id.encode(encoder);
+                encoder.text(reason);
+            }
         }
     }
 
@@ -517,6 +570,17 @@ impl WireValue for OutboxEvent {
             (3, 4) => Ok(Self::FailClosed {
                 id: OperationId::decode(decoder)?,
             }),
+            (4, 5) => {
+                let id = OperationId::decode(decoder)?;
+                let reason = decoder.text()?;
+                if reason.is_empty() || reason.len() > MAX_MANAGEMENT_DECISION_REASON_BYTES {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::Reject {
+                    id,
+                    reason: reason.to_owned(),
+                })
+            }
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -568,10 +632,7 @@ impl ManagementOutboxIndex {
                     .entries
                     .get_mut(id)
                     .ok_or(IntentError::UnknownOutboxOperation)?;
-                if matches!(
-                    entry.phase,
-                    OutboxPhase::Completed | OutboxPhase::FailedClosed
-                ) {
+                if entry.phase.is_terminal() {
                     return Err(IntentError::InvalidOutboxOperation);
                 }
                 if request.scope() != entry.intent.scope_for(entry.requester)
@@ -596,10 +657,7 @@ impl ManagementOutboxIndex {
                     .entries
                     .get_mut(id)
                     .ok_or(IntentError::UnknownOutboxOperation)?;
-                if matches!(
-                    entry.phase,
-                    OutboxPhase::Completed | OutboxPhase::FailedClosed
-                ) {
+                if entry.phase.is_terminal() {
                     return Err(IntentError::InvalidOutboxOperation);
                 }
                 entry.phase = OutboxPhase::NeedsResync;
@@ -609,7 +667,10 @@ impl ManagementOutboxIndex {
                     .entries
                     .get_mut(id)
                     .ok_or(IntentError::UnknownOutboxOperation)?;
-                if entry.phase == OutboxPhase::FailedClosed {
+                if matches!(
+                    entry.phase,
+                    OutboxPhase::FailedClosed | OutboxPhase::Rejected(_)
+                ) {
                     return Err(IntentError::InvalidOutboxOperation);
                 }
                 entry.phase = OutboxPhase::Completed;
@@ -619,10 +680,34 @@ impl ManagementOutboxIndex {
                     .entries
                     .get_mut(id)
                     .ok_or(IntentError::UnknownOutboxOperation)?;
-                if entry.phase == OutboxPhase::Completed {
+                if matches!(
+                    entry.phase,
+                    OutboxPhase::Completed | OutboxPhase::Rejected(_)
+                ) {
                     return Err(IntentError::InvalidOutboxOperation);
                 }
                 entry.phase = OutboxPhase::FailedClosed;
+            }
+            OutboxEvent::Reject { id, reason } => {
+                if reason.is_empty() || reason.len() > MAX_MANAGEMENT_DECISION_REASON_BYTES {
+                    return Err(IntentError::InvalidOutboxOperation);
+                }
+                let entry = self
+                    .entries
+                    .get_mut(id)
+                    .ok_or(IntentError::UnknownOutboxOperation)?;
+                match &entry.phase {
+                    OutboxPhase::Completed | OutboxPhase::FailedClosed => {
+                        return Err(IntentError::InvalidOutboxOperation);
+                    }
+                    OutboxPhase::Rejected(existing) if existing != reason => {
+                        return Err(IntentError::OutboxOperationConflict);
+                    }
+                    OutboxPhase::Rejected(_) => {}
+                    OutboxPhase::Prepared | OutboxPhase::NeedsResync => {
+                        entry.phase = OutboxPhase::Rejected(reason.clone());
+                    }
+                }
             }
         }
         Ok(())
@@ -712,11 +797,9 @@ impl ManagementOutboxIndex {
         self.entries
             .values()
             .filter(|entry| {
-                !matches!(
-                    entry.phase,
-                    OutboxPhase::Completed | OutboxPhase::FailedClosed
-                ) && scope
-                    .is_none_or(|expected| expected == entry.intent.scope_for(entry.requester))
+                !entry.phase.is_terminal()
+                    && scope
+                        .is_none_or(|expected| expected == entry.intent.scope_for(entry.requester))
             })
             .map(|entry| entry.id)
             .collect()

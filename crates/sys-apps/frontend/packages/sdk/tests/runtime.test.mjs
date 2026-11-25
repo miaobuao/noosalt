@@ -4,8 +4,16 @@ import {
   NOOSALT_FRAME_MIME,
   decodeBinaryRpcFrame,
   encodeBinaryRpcFrame,
+  extractRequestBinaryParam,
   installNoosaltRuntime,
 } from "../src/runtime.ts";
+import {
+  readAttachmentRange,
+  uploadAttachmentAbort,
+  uploadAttachmentBegin,
+  uploadAttachmentChunk,
+  uploadAttachmentCommit,
+} from "../src/conversations.ts";
 import { collectTransferables } from "../src/transferables.ts";
 
 function createMockRuntimeHarness(extraOpts = {}) {
@@ -641,4 +649,544 @@ test("Web MessagePort http.stream & http.fetch relay meta/chunks/done, support a
     result: { stdout: "", stderr: "", exitCode: 0, cwd: "/ctx/work" },
   });
   await shRwP;
+});
+
+test("connect() routes connectionId calls, binary frames, srv-event isolation, and close() cleanup across Web and Native transports", async () => {
+  // 1. Web MessagePort transport
+  const { api: webApi, win, parentWindow } = createMockRuntimeHarness();
+  const port = createMockPort("srv-web");
+  win.dispatch("message", {
+    source: parentWindow,
+    data: { type: "noosalt:init", meta: { appId: "com.noosalt.chat" } },
+    ports: [port],
+  });
+  await webApi.ready();
+
+  const c1P = webApi.connect("com.noosalt.conversations@1", "^1");
+  await Promise.resolve();
+  assert.equal(port.sent[0].payload.method, "sys.connect");
+  assert.deepEqual(port.sent[0].payload.params, {
+    serviceId: "com.noosalt.conversations@1",
+    versionRange: "^1",
+  });
+  port.respond({
+    id: port.sent[0].payload.id,
+    ok: true,
+    result: { connectionId: "srv-1-a", serviceId: "com.noosalt.conversations@1" },
+  });
+  const c1 = await c1P;
+  assert.equal(c1.connectionId, "srv-1-a");
+
+  const c2P = webApi.connect("com.noosalt.member-channel@1");
+  await Promise.resolve();
+  port.respond({
+    id: port.sent[1].payload.id,
+    ok: true,
+    result: { connectionId: "srv-2-b", serviceId: "com.noosalt.member-channel@1" },
+  });
+  const c2 = await c2P;
+  assert.equal(c2.connectionId, "srv-2-b");
+
+  const attChunk = new Uint8Array([11, 22, 33]);
+  const beginP = uploadAttachmentBegin(c1, {
+    conversationId: "channel:general",
+    name: "clip.bin",
+    totalSize: 3,
+  });
+  await Promise.resolve();
+  assert.equal(port.sent[2].payload.method, "uploadAttachmentBegin");
+  assert.equal(port.sent[2].payload.connectionId, "srv-1-a");
+  assert.deepEqual(port.sent[2].payload.params, {
+    conversationId: "channel:general",
+    name: "clip.bin",
+    totalSize: 3,
+  });
+  port.respond({
+    id: port.sent[2].payload.id,
+    ok: true,
+    result: { uploadId: "attup-1", maxChunkBytes: 4194304, chunkBytesHint: 2097152 },
+  });
+  const beginRes = await beginP;
+  assert.equal(beginRes.uploadId, "attup-1");
+
+  const chunkP = uploadAttachmentChunk(c1, {
+    uploadId: beginRes.uploadId,
+    offset: 0,
+    bytes: attChunk,
+  });
+  await Promise.resolve();
+  assert.equal(port.sent[3].payload.method, "uploadAttachmentChunk");
+  assert.equal(port.sent[3].payload.connectionId, "srv-1-a");
+  assert.equal(port.sent[3].transferables.length, 1);
+  assert.notEqual(
+    port.sent[3].transferables[0],
+    attChunk.buffer,
+    "uploadAttachmentChunk must transfer an independent slice copy",
+  );
+  assert.equal(attChunk.byteLength, 3, "caller buffer must not be detached");
+  port.respond({
+    id: port.sent[3].payload.id,
+    ok: true,
+    result: { uploadId: "attup-1", receivedBytes: 3 },
+  });
+  const chunkAck = await chunkP;
+  assert.equal(chunkAck.receivedBytes, 3);
+
+  const commitP = uploadAttachmentCommit(c1, beginRes.uploadId);
+  await Promise.resolve();
+  assert.equal(port.sent[4].payload.method, "uploadAttachmentCommit");
+  port.respond({
+    id: port.sent[4].payload.id,
+    ok: true,
+    result: { name: "clip.bin", resourceHex: "11".repeat(32), size: 3 },
+  });
+  const committedAtt = await commitP;
+  assert.equal(committedAtt.resourceHex, "11".repeat(32));
+
+  const callP = c1.call("sendMessage", {
+    conversationId: "channel:general",
+    clientMessageId: "m-1",
+    body: "hello",
+    attachments: [{ resourceHex: committedAtt.resourceHex, name: committedAtt.name }],
+  });
+  await Promise.resolve();
+  assert.equal(port.sent[5].payload.method, "sendMessage");
+  assert.equal(port.sent[5].payload.connectionId, "srv-1-a");
+  assert.equal(port.sent[5].transferables, undefined);
+  port.respond({ id: port.sent[5].payload.id, ok: true, result: { deduplicated: false } });
+  const callRes = await callP;
+  assert.equal(callRes.deduplicated, false);
+
+  const ev1 = [];
+  const ev2 = [];
+  const off1 = c1.onEvent((e) => ev1.push(e));
+  c2.onEvent((e) => ev2.push(e));
+
+  port.respond({
+    event: "srv-event",
+    connectionId: "srv-2-b",
+    serviceId: "com.noosalt.member-channel@1",
+    data: {
+      appId: "com.noosalt.chat",
+      channel: "chat.typing",
+      senderUserHex: "aa".repeat(32),
+      senderDeviceHex: "bb".repeat(32),
+    },
+    payloadBase64: btoa("hello"),
+  });
+  assert.equal(ev1.length, 0);
+  assert.equal(ev2.length, 1);
+  assert.equal(ev2[0].channel, "chat.typing");
+  assert.equal(ev2[0].senderUserHex, "aa".repeat(32));
+  assert.deepEqual(Array.from(ev2[0].payload), [104, 101, 108, 108, 111]);
+
+  off1();
+  const closeP = c2.close();
+  await Promise.resolve();
+  assert.equal(port.sent[6].payload.method, "sys.disconnect");
+  assert.deepEqual(port.sent[6].payload.params, { connectionId: "srv-2-b" });
+  port.respond({ id: port.sent[6].payload.id, ok: true, result: null });
+  await closeP;
+
+  port.respond({
+    event: "srv-event",
+    connectionId: "srv-2-b",
+    serviceId: "com.noosalt.member-channel@1",
+    data: { channel: "chat.typing" },
+    payload: new Uint8Array([1, 2]),
+  });
+  assert.equal(ev2.length, 1);
+
+  // 2. Native loopback binary frame transport with connectionId in header
+  const wsSockets = [];
+  const uploadedChunks = [];
+  let abortedUploadId = null;
+  const mockFetch = async (_url, init) => {
+    const ct = init.headers["Content-Type"];
+    if (ct === NOOSALT_FRAME_MIME) {
+      const { header, payload: reqBytes } = decodeBinaryRpcFrame(init.body);
+      if (header.method === "send") {
+        assert.equal(header.connectionId, "srv-native-mc");
+        assert.equal(header.binaryKey, "payload");
+        assert.deepEqual(Array.from(reqBytes), [7, 8, 9]);
+        return new Response(JSON.stringify({ ok: true, result: { sentDevices: 2 } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (header.method === "uploadAttachmentChunk") {
+        assert.equal(header.connectionId, "srv-native-conv");
+        assert.equal(header.binaryKey, "bytes");
+        uploadedChunks.push({ params: header.params, bytes: Array.from(reqBytes) });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              uploadId: header.params.uploadId,
+              receivedBytes: Number(header.params.offset) + reqBytes.byteLength,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+    }
+    const parsed = JSON.parse(init.body);
+    if (parsed.method === "sys.connect") {
+      const cid =
+        parsed.params.serviceId === "com.noosalt.conversations@1"
+          ? "srv-native-conv"
+          : "srv-native-mc";
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          result: { connectionId: cid, serviceId: parsed.params.serviceId },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (parsed.method === "uploadAttachmentBegin") {
+      assert.equal(parsed.connectionId, "srv-native-conv");
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          result: { uploadId: "attup-nat-1", maxChunkBytes: 4194304, chunkBytesHint: 2097152 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (parsed.method === "uploadAttachmentCommit") {
+      assert.equal(parsed.connectionId, "srv-native-conv");
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          result: { name: "stream.bin", resourceHex: "22".repeat(32), size: 3 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (parsed.method === "uploadAttachmentAbort") {
+      abortedUploadId = parsed.params.uploadId;
+      return new Response(JSON.stringify({ ok: true, result: {} }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (parsed.method === "readAttachmentRange") {
+      assert.equal(parsed.connectionId, "srv-native-conv");
+      const full = new Uint8Array([42, 43, 44]);
+      const off = parsed.params.offset;
+      const len = parsed.params.len;
+      const end = Math.min(full.length, off + len);
+      const slice = full.slice(off, end);
+      const frame = encodeBinaryRpcFrame(
+        {
+          ok: true,
+          binaryMode: "field",
+          binaryKey: "data",
+          result: {
+            offset: off,
+            totalSize: full.length,
+            eof: end >= full.length,
+          },
+        },
+        slice,
+      );
+      return new Response(frame, {
+        status: 200,
+        headers: { "Content-Type": NOOSALT_FRAME_MIME },
+      });
+    }
+    if (parsed.method === "sys.disconnect") {
+      return new Response(JSON.stringify({ ok: true, result: null }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    throw new Error(`unexpected method ${parsed.method}`);
+  };
+  const { api: nativeApi } = createMockRuntimeHarness({
+    nativeBoot: {
+      rpcUrl: "/_noosalt/rpc",
+      eventsUrl: "ws://localhost:43211/_noosalt/events",
+      rpcToken: "tok",
+      meta: { pid: 5, appId: "com.noosalt.chat" },
+    },
+    fetchImpl: mockFetch,
+    webSocketFactory: () => {
+      const s = { onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} };
+      wsSockets.push(s);
+      return s;
+    },
+  });
+  await nativeApi.ready();
+  const nc = await nativeApi.connect("com.noosalt.member-channel@1");
+  const nativeEvents = [];
+  nc.onEvent((e) => nativeEvents.push(e));
+  const sendOut = await nc.call("send", {
+    recipientUserHexes: ["cc".repeat(32)],
+    channel: "chat.notify",
+    payload: new Uint8Array([7, 8, 9]),
+  });
+  assert.equal(sendOut.sentDevices, 2);
+
+  const convConn = await nativeApi.connect("com.noosalt.conversations@1");
+  const natBegin = await uploadAttachmentBegin(convConn, {
+    conversationId: "channel:general",
+    name: "stream.bin",
+    totalSize: 3,
+  });
+  const natAck = await uploadAttachmentChunk(convConn, {
+    uploadId: natBegin.uploadId,
+    offset: 0,
+    bytes: new Uint8Array([42, 43, 44]),
+  });
+  assert.equal(natAck.receivedBytes, 3);
+  assert.deepEqual(uploadedChunks, [
+    { params: { uploadId: "attup-nat-1", offset: 0 }, bytes: [42, 43, 44] },
+  ]);
+  const natCommit = await uploadAttachmentCommit(convConn, natBegin.uploadId);
+  assert.equal(natCommit.resourceHex, "22".repeat(32));
+  await uploadAttachmentAbort(convConn, "attup-abort-1");
+  assert.equal(abortedUploadId, "attup-abort-1");
+
+  const range1 = await readAttachmentRange(convConn, {
+    conversationId: "channel:general",
+    resourceHex: natCommit.resourceHex,
+    offset: 0,
+    len: 2,
+  });
+  assert.equal(range1.offset, 0);
+  assert.equal(range1.totalSize, 3);
+  assert.equal(range1.eof, false);
+  assert.deepEqual(Array.from(range1.data), [42, 43]);
+
+  const range2 = await readAttachmentRange(convConn, {
+    conversationId: "channel:general",
+    resourceHex: natCommit.resourceHex,
+    offset: 2,
+    len: 2,
+  });
+  assert.equal(range2.eof, true);
+  assert.deepEqual(Array.from(range2.data), [44]);
+
+  const rangeEof = await readAttachmentRange(convConn, {
+    conversationId: "channel:general",
+    resourceHex: natCommit.resourceHex,
+    offset: 3,
+    len: 2,
+  });
+  assert.equal(rangeEof.eof, true);
+  assert.equal(rangeEof.data.byteLength, 0);
+
+  wsSockets[0].onmessage?.({
+    data: JSON.stringify({
+      event: "srv-event",
+      connectionId: "srv-native-mc",
+      serviceId: "com.noosalt.member-channel@1",
+      data: { channel: "chat.notify" },
+      payload: [99, 100],
+    }),
+  });
+  assert.equal(nativeEvents.length, 1);
+  assert.deepEqual(Array.from(nativeEvents[0].payload), [99, 100]);
+  await convConn.close();
+  await nc.close();
+});
+
+test("extractRequestBinaryParam and decodeBinaryRpcFrame preserve binary boundaries and isolation", async () => {
+  const bytes = new Uint8Array([1, 2, 3]);
+  const top = extractRequestBinaryParam({ path: "/space/a", bytes });
+  assert.equal(top?.binaryKey, "bytes");
+  assert.deepEqual(top?.scalarParams, { path: "/space/a" });
+  assert.deepEqual(Array.from(top?.payload ?? []), [1, 2, 3]);
+
+  const ab = new Uint8Array([9, 8]).buffer;
+  const fromAb = extractRequestBinaryParam({ sessionId: "s1", data: ab });
+  assert.equal(fromAb?.binaryKey, "data");
+  assert.deepEqual(Array.from(fromAb?.payload ?? []), [9, 8]);
+
+  const nestedOnly = extractRequestBinaryParam({
+    uploadId: "u1",
+    offset: 4,
+    payload: { bytes: new Uint8Array([5, 6]) },
+  });
+  assert.equal(nestedOnly?.binaryKey, "bytes");
+  assert.deepEqual(nestedOnly?.scalarParams, { uploadId: "u1", offset: 4 });
+  assert.deepEqual(Array.from(nestedOnly?.payload ?? []), [5, 6]);
+
+  const nestedWithScalar = extractRequestBinaryParam({
+    payload: { data: new Uint8Array([7]), tag: "v1" },
+  });
+  assert.equal(nestedWithScalar?.binaryKey, "data");
+  assert.deepEqual(nestedWithScalar?.scalarParams, { payload: { tag: "v1" } });
+
+  const jsonPayload = extractRequestBinaryParam({
+    topic: "chat.sync",
+    payload: { data: [1, 2, 3], ok: true },
+  });
+  assert.equal(jsonPayload, null, "plain JSON object inside payload must remain JSON");
+
+  const encoded = encodeBinaryRpcFrame({ ok: true, result: {} }, new Uint8Array([10, 20, 30]));
+  const rawBuf = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
+  const decoded = decodeBinaryRpcFrame(rawBuf);
+  assert.equal(decoded.payload.byteOffset, 0);
+  assert.equal(decoded.payload.buffer.byteLength, 3);
+  new Uint8Array(rawBuf).fill(0);
+  assert.deepEqual(Array.from(decoded.payload), [10, 20, 30]);
+});
+
+test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Native HTTP", async () => {
+  // 1. Web MessagePort streaming VFS & Save-As
+  const { api: webApi, win, parentWindow } = createMockRuntimeHarness();
+  const port = createMockPort("stream-web");
+  win.dispatch("message", {
+    source: parentWindow,
+    data: { type: "noosalt:init", meta: { appId: "com.noosalt.files" } },
+    ports: [port],
+  });
+  await webApi.ready();
+
+  const beginP = webApi.vfs.beginWrite("/space/big.bin", { totalSize: 4 });
+  await Promise.resolve();
+  assert.equal(port.sent[0].payload.method, "vfs.beginWrite");
+  assert.deepEqual(port.sent[0].payload.params, {
+    path: "/space/big.bin",
+    totalSize: 4,
+  });
+  port.respond({
+    id: port.sent[0].payload.id,
+    ok: true,
+    result: { sessionId: "vfsw-1", maxChunkBytes: 4194304, chunkBytesHint: 2097152 },
+  });
+  const vfsSess = await beginP;
+  assert.equal(vfsSess.sessionId, "vfsw-1");
+
+  const backing = new Uint8Array([1, 2, 10, 20, 30, 40, 99]);
+  const view = backing.subarray(2, 6);
+  const chunkP = webApi.vfs.writeChunk(vfsSess.sessionId, 0, view);
+  await Promise.resolve();
+  assert.equal(port.sent[1].payload.method, "vfs.writeChunk");
+  assert.equal(port.sent[1].transferables.length, 1);
+  assert.notEqual(port.sent[1].transferables[0], backing.buffer);
+  assert.equal(backing.byteLength, 7, "subarray parent buffer must never detach");
+  assert.deepEqual(Array.from(port.sent[1].payload.params.data), [10, 20, 30, 40]);
+  port.respond({
+    id: port.sent[1].payload.id,
+    ok: true,
+    result: { sessionId: "vfsw-1", receivedBytes: 4 },
+  });
+  const ack = await chunkP;
+  assert.equal(ack.receivedBytes, 4);
+
+  const emptyChunkP = webApi.vfs.writeChunk(vfsSess.sessionId, 4, new Uint8Array(0));
+  await Promise.resolve();
+  assert.equal(port.sent[2].transferables, undefined);
+  port.respond({
+    id: port.sent[2].payload.id,
+    ok: true,
+    result: { sessionId: "vfsw-1", receivedBytes: 4 },
+  });
+  await emptyChunkP;
+
+  const commitP = webApi.vfs.commitWrite(vfsSess.sessionId);
+  await Promise.resolve();
+  port.respond({ id: port.sent[3].payload.id, ok: true, result: "ver_1" });
+  assert.equal(await commitP, "ver_1");
+
+  const saveBeginP = webApi.sys.beginSaveAs("cancelled.bin");
+  await Promise.resolve();
+  assert.equal(port.sent[4].payload.method, "sys.beginSaveAs");
+  port.respond({ id: port.sent[4].payload.id, ok: true, result: null });
+  assert.equal(await saveBeginP, null);
+
+  // 2. Native HTTP streaming VFS & Save-As
+  const seen = [];
+  const { api: nativeApi } = createMockRuntimeHarness({
+    nativeBoot: {
+      rpcUrl: "/_noosalt/rpc",
+      eventsUrl: "ws://localhost:43212/_noosalt/events",
+      rpcToken: "tok",
+      meta: { pid: 8, appId: "com.noosalt.chat" },
+    },
+    fetchImpl: async (_url, init) => {
+      const ct = init.headers["Content-Type"];
+      if (ct === NOOSALT_FRAME_MIME) {
+        const { header, payload } = decodeBinaryRpcFrame(init.body);
+        seen.push({ method: header.method, binaryKey: header.binaryKey, payload: Array.from(payload) });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { sessionId: header.params.sessionId, receivedBytes: payload.byteLength },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      const parsed = JSON.parse(init.body);
+      seen.push({ method: parsed.method, params: parsed.params });
+      if (parsed.method === "vfs.beginWrite" || parsed.method === "sys.beginSaveAs") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { sessionId: "s-nat-1", maxChunkBytes: 4194304, chunkBytesHint: 2097152 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (parsed.method === "sys.commitSaveAsStream") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              handleId: "h-1",
+              path: "/space/out.bin",
+              displayPath: "/out.bin",
+              name: "out.bin",
+              mime: "application/octet-stream",
+              action: "edit",
+              writable: true,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: null }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+    webSocketFactory: () => ({ onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }),
+  });
+  await nativeApi.ready();
+
+  const vfsNat = await nativeApi.vfs.beginWrite("/space/nat.bin", { totalSize: 2 });
+  await nativeApi.vfs.writeChunk(vfsNat.sessionId, 0, new Uint8Array([5, 6]));
+  await nativeApi.vfs.abortWrite(vfsNat.sessionId);
+
+  const saveNat = await nativeApi.sys.beginSaveAs("out.bin", { totalSize: 2 });
+  assert.ok(saveNat);
+  await nativeApi.sys.writeSaveAsChunk(saveNat.sessionId, 0, new Uint8Array([7, 8]));
+  const savedTarget = await nativeApi.sys.commitSaveAsStream(saveNat.sessionId);
+  assert.equal(savedTarget.name, "out.bin");
+
+  const abortSaveNat = await nativeApi.sys.beginSaveAs("abort.bin");
+  assert.ok(abortSaveNat);
+  await nativeApi.sys.abortSaveAs(abortSaveNat.sessionId);
+
+  assert.deepEqual(
+    seen.map((s) => s.method),
+    [
+      "vfs.beginWrite",
+      "vfs.writeChunk",
+      "vfs.abortWrite",
+      "sys.beginSaveAs",
+      "sys.writeSaveAsChunk",
+      "sys.commitSaveAsStream",
+      "sys.beginSaveAs",
+      "sys.abortSaveAs",
+    ],
+  );
+  assert.equal(seen[1].binaryKey, "data");
+  assert.deepEqual(seen[1].payload, [5, 6]);
+  assert.equal(seen[4].binaryKey, "data");
+  assert.deepEqual(seen[4].payload, [7, 8]);
 });

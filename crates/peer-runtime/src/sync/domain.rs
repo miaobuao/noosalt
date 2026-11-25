@@ -8,22 +8,23 @@ use peer_transport::{
 use peer_workflows::{DomainBodyIntake, ProductError};
 use protocol_crypto::DomainIndexKey;
 use protocol_types::replication::{
-    DomainSyncItem, DomainSyncKey, DomainSyncRequest, DomainSyncResponse,
+    DomainSyncItem, DomainSyncKey, DomainSyncRangeResolution, DomainSyncRequest, DomainSyncResponse,
 };
 use protocol_types::{
     AccessDomainId, DomainControlId, FactId, ResourceId, ResourceKind, ResourceRef,
 };
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
 
-use super::peer::connect_device_session;
+use super::peer::{evict_peer_link_if_same, get_or_connect_peer_link};
 use super::resources::{
     ensure_resource_seal_proofs, is_control_stale_err, maybe_handle_directory_meta_event,
     needs_resource_seal_proofs,
 };
 use super::{DomainSyncPhase, DomainSyncProgress};
 use crate::actor::{
-    DomainAreaSubscription, PooledPeerConnection, RuntimeError, RuntimeInner, RuntimeState,
-    SyncPolicy, flush_web_namespace, product_to_transport, with_web_object_prefetch_unflushed,
+    DomainAreaSubscription, RuntimeError, RuntimeInner, RuntimeState, SyncPolicy,
+    flush_web_namespace, product_to_transport, wait_for_watch_flag,
+    with_web_object_prefetch_unflushed,
 };
 use crate::cursor::ProductEvent;
 use crate::gossip::DomainSyncHint;
@@ -277,16 +278,30 @@ async fn sync_domain_with_peer_inner<
 
     let mut domain_changed = before_state != after_state;
     if domain_changed && inner.is_current_epoch(epoch) {
-        inner.with_state(|state| {
+        let conv_parent = inner.with_state(|state| {
+            let parent = state
+                .host_mut()
+                .ok()
+                .and_then(|h| h.conversation_link(domain).ok().flatten())
+                .map(|l| l.parent_domain);
             if state.sync_state.is_current_epoch(epoch) {
                 state.emit(ProductEvent::DomainConverged {
                     domain,
                     deferred_seals: deferred_seals.clone(),
                 });
             }
-            Ok(())
+            Ok(parent)
         })?;
+        if let Some(parent_domain) = conv_parent {
+            let _ = crate::actor::depot::cursor_store::reset_parent_domain_cursors_for_key_update(
+                inner,
+                parent_domain,
+            )
+            .await?;
+        }
+        Box::pin(inner.reconcile_private_conversations_for_parent(domain)).await;
         inner.reconcile_gossip_topics();
+        inner.evict_unauthorized_peers(domain);
     }
 
     let report_meta = is_pending_join || domain_changed || hint.is_some();
@@ -514,6 +529,28 @@ async fn sync_domain_via_rbsr<
             return Err(RuntimeError::Transport(TransportError::WrongProtocol));
         }
         for ((req_claim, depth), resolution) in batch.into_iter().zip(resolutions.iter()) {
+            if let DomainSyncRangeResolution::Match { start, end } = resolution {
+                let items = local_index.items();
+                let lo = start.map_or(0, |s| items.partition_point(|item| item.key < s));
+                let hi = end.map_or(items.len(), |e| items.partition_point(|item| item.key < e));
+                if lo < hi {
+                    let matched_res: Vec<ResourceId> =
+                        items[lo..hi].iter().map(|item| item.key.resource).collect();
+                    inner.with_state(|state| {
+                        if state.sync_state.is_current_epoch(epoch) {
+                            let peer_user = state
+                                .session()?
+                                .kernel()?
+                                .check_device_session(client.session(), client.observation())?
+                                .user;
+                            for res in matched_res {
+                                state.record_replicated_resource(domain, res, peer_user);
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
             let mut child_claims = Vec::new();
             local_index
                 .apply_resolution_for(
@@ -541,7 +578,7 @@ async fn sync_domain_via_rbsr<
         let tier = match item.kind {
             ResourceKind::Directory if known_space_root == Some(item.key.resource) => 0_u8,
             ResourceKind::Directory => 1_u8,
-            ResourceKind::File => 2_u8,
+            ResourceKind::File | ResourceKind::AppendLog => 2_u8,
         };
         (tier, item.key)
     });
@@ -579,6 +616,7 @@ async fn sync_domain_via_rbsr<
     let mut deferred_facts = Vec::new();
     let mut retained_dirs = BTreeSet::new();
     let mut retained_files = BTreeSet::new();
+    let mut retained_logs = BTreeSet::new();
 
     while !fetch_queue.is_empty() && inner.is_current_epoch(epoch) && !conn.is_closed() {
         let mut batch_keys = Vec::with_capacity(DomainSyncRequest::MAX_FACT_KEYS_PER_REQUEST);
@@ -688,6 +726,9 @@ async fn sync_domain_via_rbsr<
                     Some(ResourceKind::File) | None => {
                         retained_files.insert(key.resource);
                     }
+                    Some(ResourceKind::AppendLog) => {
+                        retained_logs.insert(key.resource);
+                    }
                 }
             }
         }
@@ -729,6 +770,7 @@ async fn sync_domain_via_rbsr<
         }
         resources_needing_check.extend(retained_dirs.iter().copied());
         resources_needing_check.extend(retained_files.iter().copied());
+        resources_needing_check.extend(retained_logs.iter().copied());
         for resource in resources_needing_check {
             if !inner.is_current_epoch(epoch) {
                 return Ok((changed, false));
@@ -770,7 +812,7 @@ async fn sync_domain_via_rbsr<
             deferred_dir_events.push(target);
         }
     }
-    if !deferred_dir_events.is_empty() || !retained_files.is_empty() {
+    if !deferred_dir_events.is_empty() || !retained_files.is_empty() || !retained_logs.is_empty() {
         flush_web_namespace(inner).await?;
         inner.with_state(|state| {
             if !state.sync_state.is_current_epoch(epoch) {
@@ -783,6 +825,12 @@ async fn sync_domain_via_rbsr<
                 });
             }
             for &resource in &retained_files {
+                state.emit(ProductEvent::ResourceUpdated {
+                    target: ResourceRef { domain, resource },
+                    version: None,
+                });
+            }
+            for &resource in &retained_logs {
                 state.emit(ProductEvent::ResourceUpdated {
                     target: ResourceRef { domain, resource },
                     version: None,
@@ -1056,7 +1104,7 @@ async fn sync_domain_via_rbsr<
                         if !unavailable.is_empty() {
                             session.drop_domain_body_slots(&mut body_intake, &unavailable)?;
                         }
-                        if res.objects_published == 0
+                        if !res.progressed
                             && res.completed.is_empty()
                             && !res.incomplete_claimed.is_empty()
                         {
@@ -1093,7 +1141,7 @@ async fn sync_domain_via_rbsr<
                     }
                     remaining_targets.retain(|pair| !remove_set.contains(pair));
                 }
-                if outcome.objects_published == 0
+                if !outcome.progressed
                     && outcome.completed.is_empty()
                     && !outcome.incomplete_claimed.is_empty()
                 {
@@ -1119,10 +1167,7 @@ async fn sync_domain_via_rbsr<
                     remaining_targets.is_empty(),
                 );
 
-                if outcome.objects_published == 0
-                    && outcome.completed.is_empty()
-                    && unavailable.is_empty()
-                {
+                if !outcome.progressed && outcome.completed.is_empty() && unavailable.is_empty() {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -1289,64 +1334,62 @@ pub(crate) async fn fetch_specific_file_body<
 
     // Prioritize peers with an already-pooled live DeviceConnection.
     let pooled_eps: BTreeSet<_> = {
-        let conns = inner.peer_conns.lock().await;
+        let conns = inner.lock_peer_conns();
         conns.keys().copied().collect()
     };
     let mut ordered = candidates;
     ordered.sort_by_key(|(_, ep)| (!pooled_eps.contains(ep), *ep));
 
     for (peer_subject, peer_ep) in ordered {
-        if !inner.is_current_epoch(epoch) {
-            return Ok(false);
-        }
-        let pooled = {
-            let mut conns = inner.peer_conns.lock().await;
-            conns.remove(&peer_ep)
-        };
-        let conn_pair = match pooled {
-            Some(p)
-                if p.epoch == epoch && p.peer_subject == peer_subject && !p.conn.is_closed() =>
-            {
-                Ok((p.conn, p.watch_task))
+        for attempt in 0_u8..2 {
+            if !inner.is_current_epoch(epoch) || inner.is_shutdown() {
+                return Ok(false);
             }
-            Some(stale) => {
-                stale.close();
-                connect_device_session(inner, epoch, peer_ep, peer_subject).await
+            let Ok(link) = get_or_connect_peer_link(inner, epoch, peer_ep, peer_subject).await
+            else {
+                if attempt == 0 && inner.is_current_epoch(epoch) && !inner.is_shutdown() {
+                    continue;
+                }
+                break;
+            };
+
+            let mut cancel_rx = link.subscribe_cancel();
+            let fetch_res = tokio::select! {
+                biased;
+                _ = wait_for_watch_flag(&mut cancel_rx) => {
+                    Err(RuntimeError::Transport(TransportError::UnexpectedEnd))
+                }
+                conn_guard = link.read_conn() => {
+                    if let Some(conn) = conn_guard.as_ref() {
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_watch_flag(&mut cancel_rx) => {
+                                Err(RuntimeError::Transport(TransportError::UnexpectedEnd))
+                            }
+                            res = fetch_single_body_on_connection(
+                                inner, epoch, conn, target, version, &index, max_frame,
+                            ) => res,
+                        }
+                    } else {
+                        Err(RuntimeError::Transport(TransportError::UnexpectedEnd))
+                    }
+                }
+            };
+
+            if fetch_res.is_err() || link.is_closed() || !inner.is_current_epoch(epoch) {
+                evict_peer_link_if_same(inner, peer_ep, &link).await;
             }
-            None => connect_device_session(inner, epoch, peer_ep, peer_subject).await,
-        };
-        let Ok((mut conn, watch_task)) = conn_pair else {
-            continue;
-        };
-
-        let fetch_res = fetch_single_body_on_connection(
-            inner, epoch, &conn, target, version, &index, max_frame,
-        )
-        .await;
-
-        if !conn.is_closed() && inner.is_current_epoch(epoch) {
-            let mut conns = inner.peer_conns.lock().await;
-            let prev = conns.insert(
-                peer_ep,
-                PooledPeerConnection {
-                    epoch,
-                    peer_subject,
-                    conn,
-                    watch_task,
-                },
-            );
-            drop(conns);
-            if let Some(old) = prev {
-                old.close();
+            match fetch_res {
+                Ok(true) => {
+                    flush_web_namespace(inner).await?;
+                    return Ok(true);
+                }
+                Ok(false) => break,
+                Err(_) if attempt == 0 && inner.is_current_epoch(epoch) && !inner.is_shutdown() => {
+                    continue;
+                }
+                Err(_) => break,
             }
-        } else {
-            conn.close();
-            drop(watch_task);
-        }
-
-        if let Ok(true) = fetch_res {
-            flush_web_namespace(inner).await?;
-            return Ok(true);
         }
     }
     Ok(false)
@@ -1494,7 +1537,7 @@ async fn fetch_single_body_on_connection<
                 complete = true;
                 break;
             }
-            if outcome.objects_published == 0 {
+            if !outcome.progressed {
                 break;
             }
             tokio::task::yield_now().await;

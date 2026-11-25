@@ -69,6 +69,8 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
 
   int _busyCount = 0;
   bool _disposed = false;
+  final Map<BigInt, Set<void Function(ServiceEventDto)>>
+      _serviceEventListeners = <BigInt, Set<void Function(ServiceEventDto)>>{};
 
   _WorkspaceControllerBase({
     required this.gateway,
@@ -237,6 +239,24 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     if (!_disposed) {
       notifyListeners();
     }
+  }
+
+  VoidCallback addServiceEventListener(
+    BigInt nodeId,
+    void Function(ServiceEventDto) listener,
+  ) {
+    final listeners = _serviceEventListeners.putIfAbsent(
+      nodeId,
+      () => <void Function(ServiceEventDto)>{},
+    );
+    listeners.add(listener);
+    return () {
+      final current = _serviceEventListeners[nodeId];
+      current?.remove(listener);
+      if (current != null && current.isEmpty) {
+        _serviceEventListeners.remove(nodeId);
+      }
+    };
   }
 
   void clearError() {
@@ -429,9 +449,9 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     }
   }
 
-  bool _batchTouchesSpaceData(WatchBatchDto batch) {
-    if (batch.lagged) return true;
-    for (final ev in batch.events) {
+  bool _eventsTouchSpaceData(bool lagged, List<WatchEventDto> events) {
+    if (lagged) return true;
+    for (final ev in events) {
       if (ev.kind == WatchEventKindDto.spaceChanged ||
           ev.kind == WatchEventKindDto.resourceUpdated ||
           ev.kind == WatchEventKindDto.domainConverged ||
@@ -519,10 +539,25 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
           return;
         }
         session.watchReconnectAttempts = 0;
-        if (batch.events.isNotEmpty || batch.lagged) {
+        if (batch.serviceEvents.isNotEmpty) {
+          final listeners = _serviceEventListeners[id];
+          if (listeners != null && listeners.isNotEmpty) {
+            for (final ev in batch.serviceEvents) {
+              for (final listener in List<void Function(ServiceEventDto)>.of(
+                listeners,
+              )) {
+                listener(ev);
+              }
+            }
+          }
+        }
+        final nonEphemeralEvents = batch.events
+            .where((ev) => ev.kind != WatchEventKindDto.memberChannelMessage)
+            .toList(growable: false);
+        if (nonEphemeralEvents.isNotEmpty || batch.lagged) {
           final isActive = _isActiveSession(session);
           final progressOnly = !batch.lagged &&
-              batch.events.every(
+              nonEphemeralEvents.every(
                 (ev) => ev.kind == WatchEventKindDto.domainSyncProgress,
               );
           if (progressOnly) {
@@ -535,7 +570,7 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
             if (isActive) {
               _triggerPulse(session);
             }
-            if (_batchTouchesSpaceData(batch)) {
+            if (_eventsTouchSpaceData(batch.lagged, nonEphemeralEvents)) {
               session.pendingSpaceNotify = true;
             }
             _scheduleWatchRefresh(session, id);
@@ -676,6 +711,7 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _serviceEventListeners.clear();
     for (final session in _sessions) {
       session.dispose();
     }

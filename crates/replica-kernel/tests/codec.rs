@@ -7,8 +7,8 @@ use protocol_types::replication::ReplicaDomainSealRequest;
 use protocol_types::seal::HistorySealIndex;
 use protocol_types::*;
 use replica_kernel::files::{
-    DirectoryChange, FileContentRef, FileVersion, ResourceFact, ResourceMetadata,
-    SignedResourceFact,
+    DirectoryChange, FileContentRef, FileVersion, LogBodyRef, LogFact, LogSegment, ResourceFact,
+    ResourceMetadata, SignedResourceFact,
 };
 use replica_kernel::objects::ManifestDescriptor;
 use replica_kernel::replication::ReplicaDomainSealResponse;
@@ -259,7 +259,8 @@ fn nested_records_reject_unknown_shapes_noncanonical_sets_and_names() {
     );
 
     for (bytes, error) in [
-        (&[0x82, 2, 0][..], DecodeError::InvalidValue),
+        (&[0x82, 3, 0][..], DecodeError::InvalidValue),
+        (&[0x82, 2, 0][..], DecodeError::UnexpectedType),
         (&[0x83, 1, 0, 0][..], DecodeError::UnsupportedProfile),
     ] {
         assert_eq!(ResourceMetadata::from_canonical_bytes(bytes), Err(error));
@@ -306,4 +307,77 @@ fn nested_records_reject_unknown_shapes_noncanonical_sets_and_names() {
         ResourceMetadata::from_canonical_bytes(&create),
         Err(DecodeError::NonCanonical)
     );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn append_log_metadata_and_segment_wire_roundtrip_and_reject_invalid_bounds() {
+    use protocol_types::codec::{Encoder, SchemaVersion};
+
+    let variants = [
+        ResourceMetadata::AppendLog(LogFact::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        }),
+        ResourceMetadata::AppendLog(LogFact::AppendSegment(LogSegment {
+            storage_epoch: StorageEpoch::new(20_000),
+            event_count: 1,
+            event_root: LogEventRoot::from_bytes([0xaa; 32]),
+            compression: PayloadCompressionV1::None,
+            body: LogBodyRef::Inline(vec![1, 2, 3, 4]),
+        })),
+        ResourceMetadata::AppendLog(LogFact::AppendSegment(LogSegment {
+            storage_epoch: StorageEpoch::new(20_001),
+            event_count: 42,
+            event_root: LogEventRoot::from_bytes([0xbb; 32]),
+            compression: PayloadCompressionV1::Zstd,
+            body: LogBodyRef::External(content(1024)),
+        })),
+    ];
+    for metadata in variants {
+        let signed = fact(metadata);
+        let bytes = Zeroizing::new(signed.to_canonical_bytes());
+        let decoded = SignedResourceFact::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(decoded, signed);
+        assert!(Zeroizing::new(decoded.to_canonical_bytes()) == bytes);
+        for end in 0..bytes.len() {
+            assert!(SignedResourceFact::from_canonical_bytes(&bytes[..end]).is_err());
+        }
+    }
+
+    let empty_inline = LogBodyRef::Inline(Vec::new()).to_canonical_bytes();
+    assert_eq!(
+        LogBodyRef::from_canonical_bytes(&empty_inline),
+        Err(DecodeError::InvalidValue)
+    );
+    let oversized_inline =
+        LogBodyRef::Inline(vec![0; MAX_INLINE_LOG_SEGMENT_BYTES + 1]).to_canonical_bytes();
+    assert_eq!(
+        LogBodyRef::from_canonical_bytes(&oversized_inline),
+        Err(DecodeError::InvalidValue)
+    );
+    let zero_events = LogSegment {
+        storage_epoch: StorageEpoch::new(1),
+        event_count: 0,
+        event_root: LogEventRoot::from_bytes([0xcc; 32]),
+        compression: PayloadCompressionV1::None,
+        body: LogBodyRef::Inline(vec![1]),
+    }
+    .to_canonical_bytes();
+    assert_eq!(
+        LogSegment::from_canonical_bytes(&zero_events),
+        Err(DecodeError::InvalidValue)
+    );
+
+    let mut bad_codec = Encoder::default();
+    bad_codec.array(5);
+    StorageEpoch::new(1).encode(&mut bad_codec);
+    bad_codec.unsigned(1);
+    LogEventRoot::from_bytes([0xdd; 32]).encode(&mut bad_codec);
+    bad_codec.unsigned(99);
+    LogBodyRef::Inline(vec![1]).encode(&mut bad_codec);
+    assert_eq!(
+        LogSegment::from_canonical_bytes(&bad_codec.into_bytes()),
+        Err(DecodeError::UnsupportedProfile)
+    );
+    let _ = SchemaVersion;
 }

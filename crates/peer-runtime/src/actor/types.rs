@@ -1,13 +1,16 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use n0_future::task::AbortOnDropHandle;
+use n0_future::task::{AbortOnDropHandle, spawn};
 use peer_transport::{DeviceConnection, TransportError};
 use peer_workflows::{HostError, IntentError, KeyHostError, ProductError};
 use protocol_types::{AccessDomainId, FactId, IdentityProfileId, ProtocolProfileId, ResourceId};
 use replica_kernel::repository::RepositoryError;
 use replica_kernel::{RuleError, Subject};
+use tokio::sync::{RwLock, RwLockReadGuard, watch};
 
 pub(super) const DEFAULT_EVENT_LOG_CAPACITY: usize = 4096;
 pub(super) const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -18,10 +21,11 @@ pub(super) const DEFAULT_INVITATION_RETRY_BASE: Duration = Duration::from_secs(2
 pub(super) const DEFAULT_BACKOFF_BASE: Duration = Duration::from_secs(1);
 pub(super) const DEFAULT_REALTIME_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const MAX_CONCURRENT_HANDSHAKES: usize = 64;
-pub(super) const MAX_ACTIVE_REALTIME_CONNS: usize = 128;
+pub(crate) const MAX_ACTIVE_PEER_CONNS: usize = 256;
 pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const REALTIME_SEND_TIMEOUT: Duration = Duration::from_secs(5);
-pub(super) const MAX_REALTIME_FANOUT_CONCURRENCY: usize = 16;
+pub(super) const MEMBER_CHANNEL_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const MAX_REALTIME_FANOUT_CONCURRENCY: usize = 16;
 pub(super) const MAX_ADDRS_PER_PEER: usize = 16;
 pub(super) const MAX_UNLISTED_PEER_HINTS: usize = 256;
 pub(crate) const MAX_VERIFIED_COMPLETE_BODIES: usize = 16_384;
@@ -111,34 +115,126 @@ pub(crate) fn current_unix_secs() -> u64 {
     }
 }
 
+pub(crate) fn current_unix_ms() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0),
+        )
+        .unwrap_or(u64::MAX)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let millis = js_sys::Date::now();
+        if !millis.is_finite() || millis <= 0.0 {
+            return 0;
+        }
+        let bits = millis.floor().to_bits();
+        let exp = (bits >> 52) & 0x7ff;
+        let Some(shift) = exp.checked_sub(1023) else {
+            return 0;
+        };
+        if shift >= 64 {
+            return u64::MAX;
+        }
+        let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+        if shift >= 52 {
+            mantissa << (shift - 52)
+        } else {
+            mantissa >> (52 - shift)
+        }
+    }
+}
+
+/// Shared multiplexed L1 `PeerLink` wrapping one mutually authenticated `DeviceConnection`.
+///
+/// Multiple control/sync/realtime/member-channel/depot streams execute concurrently via
+/// shared `RwLock::read()` guards while `close()` / revocation signals `cancel_tx` immediately
+/// so in-flight stream readers abort promptly.
 pub(crate) struct PooledPeerConnection {
     pub(crate) epoch: u64,
     pub(crate) peer_subject: Subject,
-    pub(crate) conn: DeviceConnection,
-    pub(crate) watch_task: AbortOnDropHandle<()>,
+    conn: RwLock<Option<DeviceConnection>>,
+    closed: AtomicBool,
+    cancel_tx: watch::Sender<bool>,
+    _watch_task: AbortOnDropHandle<()>,
 }
 
 impl PooledPeerConnection {
-    pub(crate) fn close(mut self) {
-        self.conn.close();
-        drop(self.conn);
-        drop(self.watch_task);
+    pub(crate) fn new(
+        epoch: u64,
+        peer_subject: Subject,
+        conn: DeviceConnection,
+        watch_task: AbortOnDropHandle<()>,
+    ) -> Arc<Self> {
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        Arc::new(Self {
+            epoch,
+            peer_subject,
+            conn: RwLock::new(Some(conn)),
+            closed: AtomicBool::new(false),
+            cancel_tx,
+            _watch_task: watch_task,
+        })
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return true;
+        }
+        match self.conn.try_read() {
+            Ok(guard) => guard.as_ref().is_none_or(DeviceConnection::is_closed),
+            Err(_) => true,
+        }
+    }
+
+    pub(crate) async fn read_conn(&self) -> RwLockReadGuard<'_, Option<DeviceConnection>> {
+        self.conn.read().await
+    }
+
+    pub(crate) fn subscribe_cancel(&self) -> watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
+    }
+
+    pub(crate) fn signal_cancel(&self) {
+        self.closed.store(true, Ordering::Release);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "cancel receivers may have already been dropped during shutdown"
+        )]
+        let _ = self.cancel_tx.send(true);
+    }
+
+    pub(crate) async fn close(&self) {
+        self.signal_cancel();
+        let mut guard = self.conn.write().await;
+        if let Some(mut conn) = guard.take() {
+            conn.close();
+        }
+    }
+
+    pub(crate) fn try_close_or_spawn(self: Arc<Self>) {
+        self.signal_cancel();
+        if let Ok(mut guard) = self.conn.try_write() {
+            if let Some(mut conn) = guard.take() {
+                conn.close();
+            }
+        } else {
+            drop(spawn(async move {
+                self.close().await;
+            }));
+        }
     }
 }
 
-pub(crate) struct PooledRealtimeConnection {
-    pub(crate) epoch: u64,
-    pub(crate) peer_subject: Subject,
-    pub(crate) conn: device_session::DeviceConnection,
-    pub(crate) watch_task: AbortOnDropHandle<()>,
-}
-
-impl PooledRealtimeConnection {
-    pub(crate) fn close(mut self) {
-        self.conn.close();
-        drop(self.conn);
-        drop(self.watch_task);
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResourceDeliveryStatus {
+    Pending,
+    CustodianStored,
+    Delivered,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -222,6 +318,7 @@ pub struct RuntimeConfig {
     pub body_sync_policy: BodySyncPolicy,
     pub gc_policy: GcPolicy,
     pub storage_namespace: Option<String>,
+    pub blind_mailbox: crate::blind_mailbox::BlindMailboxConfig,
 }
 
 impl RuntimeConfig {
@@ -241,6 +338,7 @@ impl RuntimeConfig {
             body_sync_policy: BodySyncPolicy::Eager,
             gc_policy: GcPolicy::default(),
             storage_namespace: None,
+            blind_mailbox: crate::blind_mailbox::BlindMailboxConfig::default(),
         }
     }
 }

@@ -527,6 +527,10 @@ class AppWebSurfaceTransport implements HostProcessTransportDelegate {
     if (jsVal.isA<JSUint8Array>()) {
       return (jsVal as JSUint8Array).toDart;
     }
+    if (jsVal.isA<JSArrayBuffer>()) {
+      final uint8Ctor = globalContext['Uint8Array'] as JSFunction;
+      return uint8Ctor.callAsConstructor<JSUint8Array>(jsVal).toDart;
+    }
     final ab = globalContext['ArrayBuffer'] as JSObject;
     if (ab.callMethod<JSBoolean>('isView'.toJS, jsVal).toDart) {
       final viewObj = jsVal as JSObject;
@@ -633,16 +637,50 @@ class AppWebSurfaceTransport implements HostProcessTransportDelegate {
           .toDart;
       for (final jsKey in keys) {
         final key = jsKey.toDart;
+        if (key == '__connectionId') continue;
         final jsVal = paramsObj[key];
-        if (key == 'bytes' || key == 'input' || key == 'data') {
+        if (key == 'bytes' ||
+            key == 'input' ||
+            key == 'data' ||
+            key == 'payload') {
           final coerced = _coerceJsBytes(jsVal);
           if (coerced != null) {
             params[key] = coerced;
             continue;
           }
         }
+        if (key == 'payload' &&
+            jsVal != null &&
+            !jsVal.isUndefined &&
+            !jsVal.isNull &&
+            jsVal.typeofEquals('object') &&
+            !jsVal.isA<JSArray<JSAny?>>()) {
+          final payloadObj = jsVal as JSObject;
+          final payloadKeys = objectApi
+              .callMethod<JSArray<JSString>>('keys'.toJS, payloadObj)
+              .toDart;
+          final nested = <String, dynamic>{};
+          for (final pJsKey in payloadKeys) {
+            final pKey = pJsKey.toDart;
+            final pVal = payloadObj[pKey];
+            if (pKey == 'bytes' || pKey == 'data' || pKey == 'input') {
+              final coercedNested = _coerceJsBytes(pVal);
+              if (coercedNested != null) {
+                nested[pKey] = coercedNested;
+                continue;
+              }
+            }
+            nested[pKey] = pVal?.dartify();
+          }
+          params[key] = nested;
+          continue;
+        }
         params[key] = jsVal?.dartify();
       }
+    }
+    final rawConnId = dataJs['connectionId']?.dartify();
+    if (rawConnId != null) {
+      params['__connectionId'] = rawConnId.toString();
     }
 
     try {

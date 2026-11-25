@@ -1142,4 +1142,10 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get standaloneSpaceCurrentBadge => '当前';
+
+  @override
+  String get capConversations => '访问空间频道与私密会话';
+
+  @override
+  String get capMemberChannel => '收发成员间端到端加密实时信令';
 }

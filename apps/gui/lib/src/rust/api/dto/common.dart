@@ -7,6 +7,8 @@ import '../../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
+import 'services.dart';
+
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 enum BundleKindDto { pairing, invitation, recoveryAssist }
@@ -144,12 +146,14 @@ enum MemberRoleDto { owner, manager, editor, viewer }
 
 class WatchBatchDto {
   final List<WatchEventDto> events;
+  final List<ServiceEventDto> serviceEvents;
   final BigInt nextCursor;
   final bool lagged;
   final ClientErrorDto? fault;
 
   const WatchBatchDto({
     required this.events,
+    required this.serviceEvents,
     required this.nextCursor,
     required this.lagged,
     this.fault,
@@ -157,7 +161,11 @@ class WatchBatchDto {
 
   @override
   int get hashCode =>
-      events.hashCode ^ nextCursor.hashCode ^ lagged.hashCode ^ fault.hashCode;
+      events.hashCode ^
+      serviceEvents.hashCode ^
+      nextCursor.hashCode ^
+      lagged.hashCode ^
+      fault.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -165,6 +173,7 @@ class WatchBatchDto {
       other is WatchBatchDto &&
           runtimeType == other.runtimeType &&
           events == other.events &&
+          serviceEvents == other.serviceEvents &&
           nextCursor == other.nextCursor &&
           lagged == other.lagged &&
           fault == other.fault;
@@ -223,4 +232,5 @@ enum WatchEventKindDto {
   localRetired,
   realtimeDelta,
   realtimePresence,
+  memberChannelMessage,
 }

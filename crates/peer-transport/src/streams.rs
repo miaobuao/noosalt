@@ -5,6 +5,7 @@ use std::sync::Arc;
 use protocol_types::codec::WireValue;
 use protocol_types::replication::ReplicaStreamScope;
 
+use crate::blind_mailbox::BlindDepotIncoming;
 use crate::body::BodyIncoming;
 use crate::catalog::{DomainCatalogIncoming, UserCatalogIncoming};
 use crate::custody::CustodyIncoming;
@@ -15,7 +16,10 @@ use crate::domain_user_control::DomainUserControlIncoming;
 use crate::framing::{StreamPair, read_frame, write_frame};
 use crate::key_shard::KeyShardIncoming;
 use crate::management::ManagementIncoming;
+use crate::member_channel::MemberChannelIncoming;
 use crate::metadata::MetadataIncoming;
+use crate::peer_caps::PeerCapsIncoming;
+use crate::realtime_crdt::RealtimeCrdtIncoming;
 use crate::resource_seal::ResourceSealIncoming;
 use crate::user_control::UserControlIncoming;
 use crate::{DeviceConnection, TransportError};
@@ -112,6 +116,10 @@ pub enum ReplicaIncoming<'c> {
     DomainCatalog(DomainCatalogIncoming<'c>),
     KeyShard(KeyShardIncoming<'c>),
     DomainSync(DomainSyncIncoming<'c>),
+    BlindDepot(BlindDepotIncoming<'c>),
+    MemberChannel(MemberChannelIncoming<'c>),
+    RealtimeCrdt(RealtimeCrdtIncoming<'c>),
+    PeerCaps(PeerCapsIncoming<'c>),
 }
 
 /// One accepted replication stream awaiting its untrusted selection frame. It
@@ -275,6 +283,37 @@ impl<'c> ReplicaStream<'c> {
                     },
                     domain,
                 )))
+            }
+            ReplicaStreamScope::BlindDepot => Ok(ReplicaIncoming::BlindDepot(
+                BlindDepotIncoming::new(Channel {
+                    owner: self.owner,
+                    scope: ReplicaStreamScope::BlindDepot,
+                    streams: self.streams,
+                }),
+            )),
+            ReplicaStreamScope::MemberChannel => Ok(ReplicaIncoming::MemberChannel(
+                MemberChannelIncoming::new(Channel {
+                    owner: self.owner,
+                    scope: ReplicaStreamScope::MemberChannel,
+                    streams: self.streams,
+                }),
+            )),
+            ReplicaStreamScope::RealtimeCrdt(target) => {
+                Ok(ReplicaIncoming::RealtimeCrdt(RealtimeCrdtIncoming::new(
+                    Channel {
+                        owner: self.owner,
+                        scope: ReplicaStreamScope::RealtimeCrdt(target),
+                        streams: self.streams,
+                    },
+                    target,
+                )))
+            }
+            ReplicaStreamScope::PeerCaps => {
+                Ok(ReplicaIncoming::PeerCaps(PeerCapsIncoming::new(Channel {
+                    owner: self.owner,
+                    scope: ReplicaStreamScope::PeerCaps,
+                    streams: self.streams,
+                })))
             }
         }
     }

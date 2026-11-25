@@ -150,6 +150,58 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         expectedVersionHex: expectedVersionHex,
       );
 
+  Future<VfsWriteSessionDto> vfsBeginWrite(
+    BigInt pid,
+    String path, {
+    String? expectedVersionHex,
+    BigInt? totalSize,
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsBeginWrite(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        expectedVersionHex: expectedVersionHex,
+        totalSize: totalSize,
+      );
+
+  Future<VfsWriteChunkAckDto> vfsWriteChunk(
+    BigInt pid,
+    String sessionId,
+    BigInt offset,
+    List<int> data, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsWriteChunk(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        sessionId: sessionId,
+        offset: offset,
+        data: data,
+      );
+
+  Future<String?> vfsCommitWrite(
+    BigInt pid,
+    String sessionId, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsCommitWrite(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        sessionId: sessionId,
+      );
+
+  Future<void> vfsAbortWrite(
+    BigInt pid,
+    String sessionId, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsAbortWrite(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        sessionId: sessionId,
+      );
+
   Future<void> vfsClose(
     BigInt pid,
     BigInt handleId, {
@@ -357,5 +409,46 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
       gateway.shellReset(
         nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
+      );
+
+  Future<ServiceConnectionInfoDto> srvConnect(
+    BigInt pid,
+    String serviceId, {
+    String? versionRange,
+    BigInt? nodeId,
+  }) =>
+      gateway.srvConnect(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        serviceId: serviceId,
+        versionRange: versionRange,
+      );
+
+  Future<ServiceCallResponseDto> srvCall(
+    BigInt pid,
+    String connectionId,
+    String method,
+    String paramsJson, {
+    Uint8List? binaryPayload,
+    BigInt? nodeId,
+  }) =>
+      gateway.srvCall(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        connectionId: connectionId,
+        method: method,
+        paramsJson: paramsJson,
+        binaryPayload: binaryPayload,
+      );
+
+  Future<void> srvDisconnect(
+    BigInt pid,
+    String connectionId, {
+    BigInt? nodeId,
+  }) =>
+      gateway.srvDisconnect(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        connectionId: connectionId,
       );
 }

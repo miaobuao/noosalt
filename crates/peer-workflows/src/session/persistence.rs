@@ -577,7 +577,10 @@ impl<R: Repository> ResourceSession<R> {
             self.blocked = false;
             return Ok(id);
         }
-        let is_file = fact.original().encrypted.header.context.kind == ResourceKind::File;
+        let is_file = matches!(
+            fact.original().encrypted.header.context.kind,
+            ResourceKind::File | ResourceKind::AppendLog
+        );
         let result = self.persist_event(SessionEvent::Admit(fact.original_arc()), writes, entropy);
         if is_file {
             self.protection_changes.changed_all();
@@ -640,7 +643,10 @@ impl<R: Repository> ResourceSession<R> {
             let fact = prepared.fact().clone();
             let id = self.kernel.commit_admission(prepared)?;
             SessionEvent::protect_original(&fact, &mut self.retention)?;
-            if fact.original().encrypted.header.context.kind == ResourceKind::File {
+            if matches!(
+                fact.original().encrypted.header.context.kind,
+                ResourceKind::File | ResourceKind::AppendLog
+            ) {
                 any_file = true;
             }
             admitted_ids.push(id);

@@ -3,9 +3,12 @@ use std::sync::Arc;
 use n0_future::task::JoinHandle;
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
 
+mod conversations;
+pub(crate) mod depot;
 mod files;
 mod incoming;
 mod lifecycle;
+mod member_channel;
 mod pairing;
 mod public_read;
 mod realtime;
@@ -13,9 +16,17 @@ mod state;
 mod types;
 mod web_storage;
 
-pub(crate) use state::{RuntimeInner, RuntimeState, wait_for_shutdown};
+pub use depot::{BlindDeliveryMode, BlindPublishResult};
+pub use files::MAX_STREAMING_FILE_CHUNK_BYTES;
+pub use peer_workflows::{
+    ConversationParentAccess, DomainDeltaCapsuleApplyReport, FileImportOrigin, FileImportStatus,
+    LocalConversationLinkV1, LocalConversationReceiptStateV1, LocalReceiptWatermarkV1,
+    LogSegmentSummary,
+};
+pub(crate) use state::{RuntimeInner, RuntimeState, wait_for_shutdown, wait_for_watch_flag};
 pub use types::{
-    BodySyncPolicy, DomainAreaSubscription, GcPolicy, RuntimeConfig, RuntimeError, SyncPolicy,
+    BodySyncPolicy, DomainAreaSubscription, GcPolicy, ResourceDeliveryStatus, RuntimeConfig,
+    RuntimeError, SyncPolicy,
 };
 pub(crate) use types::{
     IDLE_BACKOFF_MAX, PooledPeerConnection, current_unix_secs, product_to_transport,
@@ -68,7 +79,7 @@ use crate::entropy::OsEntropy;
 use types::{
     BoundedBodyCache, DEFAULT_BACKOFF_BASE, DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_INVITATION_ENTRYPOINT_TIMEOUT, DEFAULT_INVITATION_RETRY_BASE, DEFAULT_MAX_FRAME_BYTES,
-    DEFAULT_POLL_INTERVAL, DEFAULT_REALTIME_IDLE_TIMEOUT, MAX_ACTIVE_REALTIME_CONNS,
+    DEFAULT_POLL_INTERVAL, DEFAULT_REALTIME_IDLE_TIMEOUT, MAX_ACTIVE_PEER_CONNS,
     MAX_CONCURRENT_HANDSHAKES,
 };
 #[cfg(all(test, target_arch = "wasm32"))]

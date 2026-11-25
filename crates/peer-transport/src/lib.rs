@@ -14,6 +14,7 @@
     )
 )]
 
+mod blind_mailbox;
 mod body;
 mod catalog;
 mod connection;
@@ -31,16 +32,20 @@ mod handshake;
 mod invitation;
 mod key_shard;
 mod management;
+mod member_channel;
 mod metadata;
 mod pairing;
+mod peer_caps;
 mod protection;
 mod public_read;
+mod realtime_crdt;
 mod recovery;
 mod resource_seal;
 mod sources;
 mod streams;
 mod user_control;
 
+pub use blind_mailbox::{BlindDepotIncoming, MAX_BLIND_MAILBOX_FRAME_BYTES, call_blind_mailbox};
 pub use body::{
     BodyClient, BodyFetch, BodyFetchProgress, BodyIncoming, BodyOpening, BodyPreparation,
     BodyReply, BodyRequest, BodyServer, FileBodyFetch,
@@ -95,6 +100,11 @@ pub use management::{
     ManagementClient, ManagementIncoming, ManagementOpening, ManagementRequest,
     ManagementResponder, ManagementServer, UncheckedManagementRequest,
 };
+pub use member_channel::{
+    EncodedMemberChannelFrame, MAX_MEMBER_CHANNEL_FRAME_BYTES, MemberChannelIncoming,
+    decode_member_channel_frame, encode_member_channel_frame, send_encoded_member_channel_frame,
+    send_member_channel_frame,
+};
 pub use metadata::{
     MetadataClient, MetadataFetch, MetadataFetchProgress, MetadataIncoming, MetadataOpening,
     MetadataReply, MetadataRequest, MetadataServer,
@@ -105,12 +115,16 @@ pub use pairing::{
     PairingEnrolleeConnection, PairingEnrolleeProving, PairingEnrolleeVerifying, PairingInitiator,
     PairingPollResponder, PairingResponder,
 };
+pub use peer_caps::{MAX_PEER_CAPS_FRAME_BYTES, PeerCapsIncoming, exchange_peer_caps};
 pub use protection::{
     ProtectionAction, ProtectionAttempt, ProtectionAttempts, ProtectionDispatch, ProtectionDriver,
     ProtectionEvent, ProtectionOutcome, ProtectionProgress, ProtectionReady, ProtectionScan,
     ProtectionSchedule, ProtectionTargets, ProtectionTurn, ProtectionWaits,
 };
 pub use public_read::{PublicReadClient, PublicReadIncoming};
+pub use realtime_crdt::{
+    MAX_REALTIME_CRDT_FRAME_BYTES, RealtimeCrdtIncoming, send_realtime_crdt_frame,
+};
 pub use recovery::{
     RecoveryChallenge, RecoveryControlClient, RecoveryControlFetch, RecoveryControlFetchProgress,
     RecoveryControlIncoming, RecoveryControlOpening, RecoveryControlReply, RecoveryControlRequest,
@@ -136,7 +150,6 @@ pub use user_control::{
 pub const ALPN: &[u8] = b"noosalt/replication/1";
 pub const PAIRING_ALPN: &[u8] = b"noosalt/pairing/1";
 pub const INVITATION_ALPN: &[u8] = b"noosalt/invitation/1";
-pub const REALTIME_CRDT_ALPN: &[u8] = b"noosalt/realtime-crdt/1";
 pub const RECOVERY_ALPN: &[u8] = b"noosalt/recovery/1";
 pub const PUBLIC_READ_ALPN: &[u8] = b"noosalt/public-read/1";
 pub const GOSSIP_ALPN: &[u8] = b"/iroh-gossip/1";

@@ -1,6 +1,7 @@
 import {
   PKG_AGENT,
   PKG_APP_STORE,
+  PKG_CHAT,
   PKG_DESKTOP,
   PKG_FILES,
   PKG_MARKDOWN,
@@ -20,13 +21,15 @@ export { compareDisplayNames };
 /** Primary Space-First channel order inside the Workspace sidebar. */
 const WORKSPACE_CHANNEL_ORDER: Record<string, number> = {
   [PKG_FILES]: 0,
-  [PKG_MEMBERS]: 1,
-  [PKG_APP_STORE]: 2,
-  [PKG_TERMINAL]: 3,
+  [PKG_CHAT]: 1,
+  [PKG_MEMBERS]: 2,
+  [PKG_APP_STORE]: 3,
+  [PKG_TERMINAL]: 4,
 };
 
 const BUILTIN_DEFAULT_NAMES = new Set([
   "Files",
+  "Chat",
   "Markdown",
   "Text Editor",
   "Terminal",

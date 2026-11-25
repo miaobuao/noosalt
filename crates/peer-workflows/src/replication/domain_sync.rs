@@ -32,6 +32,7 @@ pub struct DomainBodyBatchOutcome {
     pub completed: Vec<DomainSyncKey>,
     pub incomplete_claimed: Vec<DomainSyncKey>,
     pub objects_published: usize,
+    pub progressed: bool,
 }
 
 struct DomainBodySlot<'a> {
@@ -570,6 +571,7 @@ impl<R: Repository> ResourceSession<R> {
         self.kernel()?;
         self.check_domain_body_intake(objects, connection, intake)?;
 
+        let mut progressed = !chunks.is_empty();
         let mut verified_objects: Vec<(ObjectDescriptor, CipherObjectV1)> =
             Vec::with_capacity(chunks.len());
 
@@ -614,6 +616,7 @@ impl<R: Repository> ResourceSession<R> {
         let mut remaining_slots = Vec::with_capacity(intake.slots.len());
         let mut old_slots_iter = std::mem::take(&mut intake.slots).into_iter();
         while let Some(mut slot) = old_slots_iter.next() {
+            let ord_before = slot.traversal.ordinal();
             if let Err(err) = self.advance_domain_slot_local(
                 objects,
                 connection,
@@ -625,6 +628,9 @@ impl<R: Repository> ResourceSession<R> {
                 remaining_slots.extend(old_slots_iter);
                 intake.slots = remaining_slots;
                 return Err(err);
+            }
+            if slot.traversal.ordinal() > ord_before {
+                progressed = true;
             }
 
             let key = DomainSyncKey {
@@ -653,6 +659,7 @@ impl<R: Repository> ResourceSession<R> {
                     intake.slots = remaining_slots;
                     return Err(err);
                 }
+                progressed = true;
                 completed.push(key);
             } else {
                 if slot.lease.is_none()
@@ -681,6 +688,7 @@ impl<R: Repository> ResourceSession<R> {
             completed,
             incomplete_claimed,
             objects_published,
+            progressed,
         })
     }
 

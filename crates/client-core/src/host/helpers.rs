@@ -169,6 +169,10 @@ pub(super) fn lock_state_str(state: HostLockState) -> &'static str {
     }
 }
 
+pub(super) fn now_epoch_ms() -> u64 {
+    crate::accounts::now_epoch_ms()
+}
+
 pub(super) fn map_event(entry: &SequencedEvent) -> WatchEvent {
     let (kind, domain_hex, space_hex, resource_hex, detail) = match &entry.event {
         ProductEvent::HostChanged {
@@ -297,6 +301,18 @@ pub(super) fn map_event(entry: &SequencedEvent) -> WatchEvent {
                 "realtime-presence:{}:{cursor}:{selection_end}:{status}",
                 hex::encode(author.device.as_bytes()),
             ),
+        ),
+        ProductEvent::MemberChannelMessageReceived {
+            parent_domain,
+            app_id: ev_app_id,
+            channel: ev_channel,
+            ..
+        } => (
+            WatchEventKind::MemberChannelMessage,
+            Some(hex::encode(parent_domain.as_bytes())),
+            None,
+            None,
+            format!("{ev_app_id}:{ev_channel}"),
         ),
         ProductEvent::LocalRetired { subject } => (
             WatchEventKind::LocalRetired,

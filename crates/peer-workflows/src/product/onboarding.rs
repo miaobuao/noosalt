@@ -476,6 +476,17 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
+    pub fn apply_management_decision(
+        &mut self,
+        sender: Subject,
+        decision: &protocol_types::blind_mailbox::ManagementDecisionPayloadV1,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Option<OutboxStatus>, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            Ok(session.apply_management_decision(caller, sender, decision, entropy)?)
+        })
+    }
+
     pub fn known_domain_anchors(
         &mut self,
     ) -> Result<Vec<(AccessDomainId, DomainControlId)>, ProductError> {

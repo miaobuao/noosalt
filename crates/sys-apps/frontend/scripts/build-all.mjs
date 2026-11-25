@@ -12,6 +12,7 @@ const distRoot = path.resolve(frontendRoot, "..", "dist");
 const SYSTEM_APPS = [
   "com.noosalt.desktop",
   "com.noosalt.files",
+  "com.noosalt.chat",
   "com.noosalt.markdown",
   "com.noosalt.text-editor",
   "com.noosalt.members",

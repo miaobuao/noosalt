@@ -427,7 +427,7 @@ impl Kernel {
         self.check_fact_context_with_grant(caller, context, ResourceKind::File, write_grant)
     }
 
-    fn check_fact_context(
+    pub(super) fn check_fact_context(
         &self,
         caller: &Caller,
         context: &FactContextV1,
@@ -436,7 +436,7 @@ impl Kernel {
         self.check_fact_context_with_grant(caller, context, kind, None)
     }
 
-    fn check_fact_context_with_grant(
+    pub(super) fn check_fact_context_with_grant(
         &self,
         caller: &Caller,
         context: &FactContextV1,

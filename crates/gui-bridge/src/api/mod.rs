@@ -6,13 +6,15 @@ pub use dto::*;
 
 use crate::frb_generated::StreamSink;
 
-pub fn inspect_pairing_bundle(bundle_hex: String) -> Result<BundlePreviewDto, ClientErrorDto> {
+pub async fn inspect_pairing_bundle(
+    bundle_hex: String,
+) -> Result<BundlePreviewDto, ClientErrorDto> {
     client_core::inspect_pairing_bundle(&bundle_hex)
         .map(Into::into)
         .map_err(Into::into)
 }
 
-pub fn inspect_recovery_assist_bundle(
+pub async fn inspect_recovery_assist_bundle(
     bundle_hex: String,
 ) -> Result<BundlePreviewDto, ClientErrorDto> {
     client_core::inspect_recovery_assist_bundle(&bundle_hex)
@@ -20,7 +22,7 @@ pub fn inspect_recovery_assist_bundle(
         .map_err(Into::into)
 }
 
-pub fn inspect_recovery_card(
+pub async fn inspect_recovery_card(
     card_input: Vec<u8>,
 ) -> Result<RecoveryCardPreviewDto, ClientErrorDto> {
     host::inspect_recovery_card(card_input)
@@ -28,7 +30,7 @@ pub fn inspect_recovery_card(
         .map_err(Into::into)
 }
 
-pub fn discard_prepared_recovery_card(preparation_id: String) {
+pub async fn discard_prepared_recovery_card(preparation_id: String) {
     host::discard_prepared_recovery_card(preparation_id);
 }
 
@@ -495,6 +497,53 @@ pub async fn sys_commit_save_as(
         .map_err(Into::into)
 }
 
+pub async fn sys_begin_save_as(
+    node_id: u64,
+    caller_pid: u64,
+    dir_subpath: String,
+    file_name: String,
+    total_size: Option<u64>,
+) -> Result<SaveAsStreamSessionDto, ClientErrorDto> {
+    host::sys_begin_save_as(node_id, caller_pid, dir_subpath, file_name, total_size)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn sys_write_save_as_chunk(
+    node_id: u64,
+    caller_pid: u64,
+    session_id: String,
+    offset: u64,
+    data: Vec<u8>,
+) -> Result<VfsWriteChunkAckDto, ClientErrorDto> {
+    host::sys_write_save_as_chunk(node_id, caller_pid, session_id, offset, data)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn sys_commit_save_as_stream(
+    node_id: u64,
+    caller_pid: u64,
+    session_id: String,
+) -> Result<OpenTargetDto, ClientErrorDto> {
+    host::sys_commit_save_as_stream(node_id, caller_pid, session_id)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn sys_abort_save_as(
+    node_id: u64,
+    caller_pid: u64,
+    session_id: String,
+) -> Result<(), ClientErrorDto> {
+    host::sys_abort_save_as(node_id, caller_pid, session_id)
+        .await
+        .map_err(Into::into)
+}
+
 pub async fn bindings_list(node_id: u64, pid: u64) -> Result<Vec<BindingEntryDto>, ClientErrorDto> {
     host::bindings_list(node_id, pid)
         .await
@@ -682,6 +731,52 @@ pub async fn vfs_write_cas(
     expected_version_hex: Option<String>,
 ) -> Result<Option<String>, ClientErrorDto> {
     host::vfs_write_cas(node_id, pid, path, data, expected_version_hex)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn vfs_begin_write(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    expected_version_hex: Option<String>,
+    total_size: Option<u64>,
+) -> Result<VfsWriteSessionDto, ClientErrorDto> {
+    host::vfs_begin_write(node_id, pid, path, expected_version_hex, total_size)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn vfs_write_chunk(
+    node_id: u64,
+    pid: u64,
+    session_id: String,
+    offset: u64,
+    data: Vec<u8>,
+) -> Result<VfsWriteChunkAckDto, ClientErrorDto> {
+    host::vfs_write_chunk(node_id, pid, session_id, offset, data)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn vfs_commit_write(
+    node_id: u64,
+    pid: u64,
+    session_id: String,
+) -> Result<Option<String>, ClientErrorDto> {
+    host::vfs_commit_write(node_id, pid, session_id)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn vfs_abort_write(
+    node_id: u64,
+    pid: u64,
+    session_id: String,
+) -> Result<(), ClientErrorDto> {
+    host::vfs_abort_write(node_id, pid, session_id)
         .await
         .map_err(Into::into)
 }
@@ -997,15 +1092,70 @@ pub async fn update_client_preferences(
         .map_err(Into::into)
 }
 
+pub async fn srv_connect(
+    node_id: u64,
+    pid: u64,
+    service_id: String,
+    version_range: Option<String>,
+) -> Result<dto::ServiceConnectionInfoDto, ClientErrorDto> {
+    host::srv_connect(node_id, pid, service_id, version_range)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn srv_call(
+    node_id: u64,
+    pid: u64,
+    connection_id: String,
+    method: String,
+    params_json: String,
+    binary_payload: Option<Vec<u8>>,
+) -> Result<dto::ServiceCallResponseDto, ClientErrorDto> {
+    host::srv_call(
+        node_id,
+        pid,
+        connection_id,
+        method,
+        params_json,
+        binary_payload,
+    )
+    .await
+    .map(Into::into)
+    .map_err(Into::into)
+}
+
+pub async fn srv_disconnect(
+    node_id: u64,
+    pid: u64,
+    connection_id: String,
+) -> Result<(), ClientErrorDto> {
+    host::srv_disconnect(node_id, pid, connection_id)
+        .await
+        .map_err(Into::into)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn poll_ready<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => {
+                panic!("sync bridge helper unexpectedly returned Pending")
+            }
+        }
+    }
+
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn bridge_delegates_sync_helpers_on_native_and_wasm() {
-        assert!(inspect_pairing_bundle("zz".to_owned()).is_err());
-        assert!(inspect_recovery_assist_bundle("".to_owned()).is_err());
-        assert!(inspect_recovery_card(Vec::new()).is_err());
+        assert!(poll_ready(inspect_pairing_bundle("zz".to_owned())).is_err());
+        assert!(poll_ready(inspect_recovery_assist_bundle("".to_owned())).is_err());
+        assert!(poll_ready(inspect_recovery_card(Vec::new())).is_err());
+        poll_ready(discard_prepared_recovery_card("nonexistent".to_owned()));
     }
 }

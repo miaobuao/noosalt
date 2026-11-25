@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 
 use crdt_doc::{CrdtDoc, DocEdit};
-use peer_runtime::{OsEntropy, RuntimeError, RuntimeHandle};
+use peer_runtime::{FileImportOrigin, OsEntropy, RuntimeError, RuntimeHandle};
 use peer_workflows::product::{DirectoryEntrySummary, DirectoryListing};
 use peer_workflows::{HostError, IntentError, ProductError};
 use protocol_crypto::EntropySource;
 use protocol_types::{
-    EntryId, EntryName, FactId, FileImportId, FileVersionId, ObjectId, OperationId, ResourceId,
-    ResourceKind, ResourceRef, ResourceWritePolicy, SpaceId, UserId,
+    CanonicalSet, EntryId, EntryName, FactId, FileImportId, FileVersionId, ObjectId, OperationId,
+    ResourceId, ResourceKind, ResourceRef, ResourceWritePolicy, SpaceId, UserId,
 };
 use replica_kernel::RuleError;
 use replica_kernel::repository::{InstallationRepository, ObjectRepository, RepositoryError};
@@ -168,13 +168,70 @@ where
         });
     }
     let data = runtime
-        .read_file_range_committed(target, version, start..end)
+        .read_file_range_on_demand(target, version, start, end - start)
         .await
         .map_err(map_runtime_err)?;
     Ok(VfsReadChunk {
         data,
         total_size,
         eof: end >= total_size,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct SpaceStreamingWriteTarget {
+    pub import_id: FileImportId,
+    pub target: ResourceRef,
+    pub base_version: Option<FileVersionId>,
+    pub mount_parent: Option<(ResourceRef, EntryName)>,
+    pub expected_version: Option<FileVersionId>,
+}
+
+async fn begin_streaming_write_by_ref<R, O>(
+    runtime: &RuntimeHandle<R, O>,
+    target: ResourceRef,
+    expected_version_hex: Option<&str>,
+) -> Result<SpaceStreamingWriteTarget, VfsError>
+where
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+{
+    let expected_version = match expected_version_hex {
+        Some(raw) => Some(parse_version_hex(raw).ok_or(VfsError::Conflict)?),
+        None => None,
+    };
+    let tips = runtime
+        .list_file_tips_committed(target)
+        .await
+        .map_err(map_runtime_err)?;
+    if let Some(expected) = expected_version
+        && (tips.len() != 1 || tips[0] != expected)
+    {
+        return Err(VfsError::Conflict);
+    }
+    let (origin, base_version) = if tips.len() > 1 {
+        (
+            FileImportOrigin::WholeMerge {
+                parents: CanonicalSet::new(tips),
+            },
+            None,
+        )
+    } else if let Some(base) = tips.first().copied() {
+        (FileImportOrigin::Whole { base: Some(base) }, Some(base))
+    } else {
+        (FileImportOrigin::Whole { base: None }, None)
+    };
+    let import_id = FileImportId::from_bytes(random_bytes()?);
+    runtime
+        .begin_streaming_file_import_committed(import_id, target, origin)
+        .await
+        .map_err(map_runtime_err)?;
+    Ok(SpaceStreamingWriteTarget {
+        import_id,
+        target,
+        base_version,
+        mount_parent: None,
+        expected_version,
     })
 }
 
@@ -422,7 +479,7 @@ where
         match raw {
             Some(ResourceKind::Directory) => VfsNodeKind::Directory,
             Some(ResourceKind::File) | None if name.ends_with(".noocrdt") => VfsNodeKind::CrdtDoc,
-            Some(ResourceKind::File) | None => VfsNodeKind::File,
+            Some(ResourceKind::File | ResourceKind::AppendLog) | None => VfsNodeKind::File,
         }
     }
 
@@ -743,6 +800,111 @@ where
             CrdtDoc::from_snapshot(&clean).map_err(|e| VfsError::Backend(e.to_string()))?;
         Ok((clean_doc, clean))
     }
+
+    pub async fn begin_streaming_write(
+        &self,
+        path: &VfsPath,
+        expected_version_hex: Option<&str>,
+    ) -> Result<SpaceStreamingWriteTarget, VfsError> {
+        match self.resolve_target(path).await {
+            Ok(ResolvedTarget::Root(_)) => Err(VfsError::IsADirectory),
+            Ok(ResolvedTarget::Entry { child, .. }) => {
+                if child.kind == VfsNodeKind::Directory {
+                    return Err(VfsError::IsADirectory);
+                }
+                begin_streaming_write_by_ref(&self.runtime, child.target, expected_version_hex)
+                    .await
+            }
+            Err(VfsError::NotFound) => {
+                if expected_version_hex.is_some() {
+                    return Err(VfsError::Conflict);
+                }
+                let (parent_ref, entry_name) = self.resolve_parent_dir(path).await?;
+                let import_id = FileImportId::from_bytes(random_bytes()?);
+                let target = ResourceRef {
+                    domain: self.space.default_domain(),
+                    resource: ResourceId::from_bytes(random_bytes()?),
+                };
+                self.runtime
+                    .begin_streaming_file_import_committed(
+                        import_id,
+                        target,
+                        FileImportOrigin::Whole { base: None },
+                    )
+                    .await
+                    .map_err(map_runtime_err)?;
+                Ok(SpaceStreamingWriteTarget {
+                    import_id,
+                    target,
+                    base_version: None,
+                    mount_parent: Some((parent_ref, entry_name)),
+                    expected_version: None,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn feed_streaming_write_chunk(
+        &self,
+        stream: &SpaceStreamingWriteTarget,
+        offset: u64,
+        chunk: &[u8],
+    ) -> Result<(), VfsError> {
+        self.runtime
+            .feed_streaming_file_chunk_committed(stream.import_id, offset, chunk)
+            .await
+            .map_err(map_runtime_err)?;
+        Ok(())
+    }
+
+    pub async fn commit_streaming_write(
+        &self,
+        stream: &SpaceStreamingWriteTarget,
+    ) -> Result<String, VfsError> {
+        if stream.mount_parent.is_none()
+            && let Some(expected) = stream.expected_version
+        {
+            let tips = self
+                .runtime
+                .list_file_tips_committed(stream.target)
+                .await
+                .map_err(map_runtime_err)?;
+            if tips.len() != 1 || tips[0] != expected {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "abort stale streaming import on CAS conflict"
+                )]
+                let _ = self
+                    .runtime
+                    .abort_streaming_file_import_committed(stream.import_id)
+                    .await;
+                return Err(VfsError::Conflict);
+            }
+        }
+        let receipt = self
+            .runtime
+            .commit_streaming_file_import_committed(stream.import_id, stream.base_version)
+            .await
+            .map_err(map_runtime_err)?;
+        if let Some((parent_ref, ref entry_name)) = stream.mount_parent {
+            let mount_op = OperationId::from_bytes(random_bytes()?);
+            self.runtime
+                .add_directory_entry(mount_op, parent_ref, entry_name.clone(), stream.target)
+                .map_err(map_runtime_err)?;
+        }
+        Ok(version_hex(receipt.version))
+    }
+
+    pub async fn abort_streaming_write(
+        &self,
+        stream: &SpaceStreamingWriteTarget,
+    ) -> Result<(), VfsError> {
+        self.runtime
+            .abort_streaming_file_import_committed(stream.import_id)
+            .await
+            .map_err(map_runtime_err)
+    }
 }
 
 /// Capability-scoped backend bound directly to an immutable `ResourceRef`.
@@ -827,6 +989,16 @@ where
         }
         let opened = self.open_crdt_doc().await?;
         persist_crdt_edit(&self.runtime, opened, edit, None).await
+    }
+
+    pub async fn begin_streaming_write(
+        &self,
+        expected_version_hex: Option<&str>,
+    ) -> Result<SpaceStreamingWriteTarget, VfsError> {
+        if self.kind == VfsNodeKind::Directory {
+            return Err(VfsError::IsADirectory);
+        }
+        begin_streaming_write_by_ref(&self.runtime, self.target, expected_version_hex).await
     }
 }
 
@@ -1793,6 +1965,87 @@ mod tests {
             tip = winners.pop().unwrap();
             assert_eq!(vfs.read_tips(&shared).await.unwrap().len(), 1);
         }
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_write_multi_chunk_zero_byte_cas_abort_and_range_read() {
+        let (_dir, rt) = spawn_rt("vfs-streaming-write").await;
+        let mut entropy = OsEntropy::open().unwrap();
+        let space_op = OperationId::from_bytes(rand_32(&mut entropy));
+        let space = SpaceId::from_bytes(rand_32(&mut entropy));
+        rt.create_space(space_op, space, EntryName::new("StreamVfs").unwrap())
+            .unwrap();
+
+        let vfs = SpaceBackend::new(rt.clone(), space);
+
+        // 1. Create new file via multi-chunk streaming write.
+        let path = VfsPath::parse("/docs/multi.bin").unwrap();
+        vfs.mkdir(&VfsPath::parse("/docs").unwrap()).await.unwrap();
+        let expected: Vec<u8> = (0_usize..250_000)
+            .map(|i| u8::try_from((i * 17 + 3) % 251).unwrap())
+            .collect();
+        let stream = vfs.begin_streaming_write(&path, None).await.unwrap();
+        vfs.feed_streaming_write_chunk(&stream, 0, &expected[..90_000])
+            .await
+            .unwrap();
+        vfs.feed_streaming_write_chunk(&stream, 90_000, &expected[90_000..180_000])
+            .await
+            .unwrap();
+        vfs.feed_streaming_write_chunk(&stream, 180_000, &expected[180_000..])
+            .await
+            .unwrap();
+        let v1 = vfs.commit_streaming_write(&stream).await.unwrap();
+        assert_eq!(vfs.read(&path).await.unwrap(), expected);
+        assert_eq!(
+            vfs.stat(&path).await.unwrap().version_hex.as_deref(),
+            Some(v1.as_str())
+        );
+
+        // Verify read_range uses on-demand range reader accurately.
+        let mid = vfs.read_range(&path, 90_000, 16_384).await.unwrap();
+        assert_eq!(mid.data, &expected[90_000..106_384]);
+        assert_eq!(mid.total_size, expected.len() as u64);
+        assert!(!mid.eof);
+        let tail = vfs
+            .read_range(&path, expected.len() as u64, 1024)
+            .await
+            .unwrap();
+        assert!(tail.data.is_empty());
+        assert!(tail.eof);
+
+        // 2. Overwrite existing file with CAS conflict check + winning CAS streaming overwrite.
+        let stale_ver = "00".repeat(32);
+        assert_eq!(
+            vfs.begin_streaming_write(&path, Some(&stale_ver))
+                .await
+                .unwrap_err(),
+            VfsError::Conflict
+        );
+        let stream2 = vfs.begin_streaming_write(&path, Some(&v1)).await.unwrap();
+        vfs.feed_streaming_write_chunk(&stream2, 0, b"replaced-v2")
+            .await
+            .unwrap();
+        let v2 = vfs.commit_streaming_write(&stream2).await.unwrap();
+        assert_ne!(v1, v2);
+        assert_eq!(vfs.read(&path).await.unwrap(), b"replaced-v2");
+
+        // 3. 0-byte streaming write creates an empty file cleanly.
+        let zero_path = VfsPath::parse("/docs/empty.bin").unwrap();
+        let zero_stream = vfs.begin_streaming_write(&zero_path, None).await.unwrap();
+        let _v0 = vfs.commit_streaming_write(&zero_stream).await.unwrap();
+        assert!(vfs.read(&zero_path).await.unwrap().is_empty());
+
+        // 4. Aborted streaming write leaves no mounted file and rejects commit.
+        let abort_path = VfsPath::parse("/docs/aborted.bin").unwrap();
+        let abort_stream = vfs.begin_streaming_write(&abort_path, None).await.unwrap();
+        vfs.feed_streaming_write_chunk(&abort_stream, 0, b"partial")
+            .await
+            .unwrap();
+        vfs.abort_streaming_write(&abort_stream).await.unwrap();
+        assert!(vfs.commit_streaming_write(&abort_stream).await.is_err());
+        assert_eq!(vfs.stat(&abort_path).await, Err(VfsError::NotFound));
 
         rt.shutdown().await;
     }

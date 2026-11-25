@@ -16,6 +16,7 @@ pub const PKG_MEMBERS: &str = "com.noosalt.members";
 pub const PKG_APP_STORE: &str = "com.noosalt.app-store";
 pub const PKG_TERMINAL: &str = "com.noosalt.terminal";
 pub const PKG_AGENT: &str = "com.noosalt.agent";
+pub const PKG_CHAT: &str = "com.noosalt.chat";
 
 pub const CONTRACT_SURFACE_DESKTOP: &str = "com.noosalt.surface.desktop@1";
 pub const CONTRACT_BUILDER_STATIC: &str = "com.noosalt.builder.static@1";
@@ -35,6 +36,63 @@ pub const CAP_MEMBERS_MANAGE: &str = "com.noosalt.members@1:manage";
 pub const CAP_REALTIME: &str = "com.noosalt.realtime@1";
 pub const CAP_NET_HTTP: &str = "com.noosalt.net@1:http";
 pub const CAP_HOME_AGENT: &str = "com.noosalt.home@1:agent";
+pub const CAP_CONVERSATIONS: &str = "com.noosalt.conversations@1";
+pub const CAP_MEMBER_CHANNEL: &str = "com.noosalt.member-channel@1";
+pub const CAP_EVENT_BUS: &str = "com.noosalt.event-bus@1";
+
+const MAX_EVENT_TOPIC_LEN: usize = 128;
+
+pub fn validate_event_topic(topic: &str, allow_wildcard: bool) -> Result<(), VfsError> {
+    let trimmed = topic.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_EVENT_TOPIC_LEN || trimmed != topic {
+        return Err(VfsError::InvalidInput(format!(
+            "invalid event topic '{topic}'"
+        )));
+    }
+    if trimmed == "*" {
+        if allow_wildcard {
+            return Ok(());
+        }
+        return Err(VfsError::InvalidInput(
+            "wildcard '*' is only allowed when subscribing to topics".into(),
+        ));
+    }
+    if trimmed.starts_with('.') || trimmed.ends_with('.') || trimmed.contains("..") {
+        return Err(VfsError::InvalidInput(format!(
+            "invalid event topic '{topic}'"
+        )));
+    }
+    let body = match trimmed.strip_suffix(".*") {
+        Some(prefix) => {
+            if !allow_wildcard || prefix.is_empty() {
+                return Err(VfsError::InvalidInput(format!(
+                    "wildcard topic suffix '.*' not allowed here: '{topic}'"
+                )));
+            }
+            prefix
+        }
+        None => trimmed,
+    };
+    if !body
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'/'))
+    {
+        return Err(VfsError::InvalidInput(format!(
+            "invalid characters in event topic '{topic}'"
+        )));
+    }
+    Ok(())
+}
+
+pub fn topic_pattern_matches(pattern: &str, topic: &str) -> bool {
+    if pattern == "*" || pattern == topic {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix(".*") {
+        return topic == prefix || topic.starts_with(&format!("{prefix}."));
+    }
+    false
+}
 
 const MAX_PACKAGE_ID_LEN: usize = 128;
 const RESERVED_APP_PREFIXES: &[&str] = &[
@@ -138,6 +196,9 @@ pub enum UnitTrigger {
     },
     Timer {
         interval_secs: u64,
+    },
+    Topic {
+        topic: String,
     },
 }
 
@@ -513,6 +574,11 @@ impl AppManifest {
                             ));
                         }
                     }
+                    UnitTrigger::Topic { topic } => {
+                        let normalized = topic.trim().to_owned();
+                        validate_event_topic(&normalized, true)?;
+                        *topic = normalized;
+                    }
                 }
             }
         }
@@ -634,6 +700,7 @@ impl AppManifest {
                         }
                         UnitTrigger::VfsChange { mount } => format!("vfs_change:{mount}"),
                         UnitTrigger::Timer { interval_secs } => format!("timer:{interval_secs}s"),
+                        UnitTrigger::Topic { topic } => format!("topic:{topic}"),
                     })
                     .collect();
                 if triggers.is_empty()
@@ -965,5 +1032,52 @@ mod tests {
             }
             assert_eq!(actual, *hasher.finalize().as_bytes());
         });
+    }
+
+    #[test]
+    fn unit_trigger_topic_validation_wildcard_matching_and_projection() {
+        assert!(validate_event_topic("orders.created", false).is_ok());
+        assert!(validate_event_topic("orders.*", true).is_ok());
+        assert!(validate_event_topic("*", true).is_ok());
+        assert!(validate_event_topic("orders.*", false).is_err());
+        assert!(validate_event_topic("*", false).is_err());
+        assert!(validate_event_topic("bad..topic", true).is_err());
+        assert!(validate_event_topic(".leading", true).is_err());
+        assert!(validate_event_topic("with space", true).is_err());
+
+        assert!(topic_pattern_matches("*", "orders.created"));
+        assert!(topic_pattern_matches("orders.*", "orders.created"));
+        assert!(topic_pattern_matches("orders.*", "orders"));
+        assert!(topic_pattern_matches("orders.created", "orders.created"));
+        assert!(!topic_pattern_matches("orders.*", "billing.paid"));
+
+        let raw = br#"{
+            "schema_version": 1,
+            "id": "com.example.worker",
+            "name": "Worker",
+            "version": "1.0.0",
+            "units": [
+                {
+                    "id": "main",
+                    "kind": "surface",
+                    "entry": "index.html",
+                    "capabilities": ["com.noosalt.event-bus@1"]
+                },
+                {
+                    "id": "bg",
+                    "kind": "service",
+                    "entry": "worker.js",
+                    "activation": "on_demand",
+                    "capabilities": ["com.noosalt.event-bus@1", "com.noosalt.service@1:background"],
+                    "triggers": [
+                        { "kind": "topic", "topic": "orders.*" }
+                    ]
+                }
+            ]
+        }"#;
+        let parsed = AppManifest::parse_validated(raw, "com.example.worker", false).unwrap();
+        assert_eq!(parsed.services.len(), 1);
+        assert_eq!(parsed.services[0].id, "bg");
+        assert_eq!(parsed.services[0].triggers, vec!["topic:orders.*"]);
     }
 }

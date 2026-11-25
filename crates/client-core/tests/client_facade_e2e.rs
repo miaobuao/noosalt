@@ -822,7 +822,7 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         let installed_init = host::pkg_list_installed(node, desk.pid)
             .await
             .expect("list installed");
-        assert_eq!(installed_init.len(), 8);
+        assert_eq!(installed_init.len(), 9);
 
         let files = host::proc_spawn_app(node, desk.pid, "com.noosalt.files".to_owned(), None)
             .await

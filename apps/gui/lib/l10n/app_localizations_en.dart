@@ -1201,4 +1201,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get standaloneSpaceCurrentBadge => 'Current';
+
+  @override
+  String get capConversations =>
+      'Access Space channels and private conversations';
+
+  @override
+  String get capMemberChannel => 'Exchange real-time encrypted member signals';
 }

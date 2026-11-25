@@ -5,16 +5,18 @@ use std::time::Duration;
 use bytes::Bytes;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-use futures_util::stream::StreamExt;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use hkdf::Hkdf;
 use iroh_gossip::{Event as GossipEvent, GossipReceiver, GossipSender, JoinOptions, TopicId};
 use n0_future::task::{AbortOnDropHandle, spawn};
 use n0_future::time::{Instant, sleep};
-use protocol_crypto::{EntropySource, PhaseSecret};
+use protocol_crypto::{EntropySource, PhaseSecret, SigningDomain, verify_ed25519_signature};
+use protocol_types::blind_mailbox::{BlindEnvelopeV1, PeerCapsV1, StorageClass};
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::envelope::PhaseSecretCommitment;
 use protocol_types::{
-    AccessDomainId, EndpointId, ResourceId, ResourceKind, SpaceId, UserControlId, UserId,
+    AccessDomainId, Ed25519Signature, EndpointId, ResourceId, ResourceKind, SpaceId, Subject,
+    UserControlId, UserId,
 };
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
 use sha2::{Digest, Sha256};
@@ -25,6 +27,7 @@ use crate::actor::{RuntimeInner, RuntimeState};
 
 pub(crate) const MAX_GOSSIP_BOOTSTRAP_PEERS: usize = 8;
 pub(crate) const GOSSIP_MAX_MESSAGE_SIZE: usize = 64 * 1024;
+pub(crate) const REALTIME_GOSSIP_MAX_PAYLOAD_BYTES: usize = 48 * 1024;
 pub(crate) const GOSSIP_MAX_PEER_STREAMS: u32 = 1024;
 
 const GOSSIP_HKDF_SALT: &[u8] = b"noosalt/gossip/v1";
@@ -57,6 +60,7 @@ impl WireValue for SyncHintKind {
                     encoder.unsigned(match kind {
                         ResourceKind::Directory => 0,
                         ResourceKind::File => 1,
+                        ResourceKind::AppendLog => 2,
                     });
                 }
             }
@@ -82,6 +86,7 @@ impl WireValue for SyncHintKind {
                     let kind = match decoder.unsigned()? {
                         0 => ResourceKind::Directory,
                         1 => ResourceKind::File,
+                        2 => ResourceKind::AppendLog,
                         _ => return Err(DecodeError::UnsupportedProfile),
                     };
                     Ok((res, kind))
@@ -108,6 +113,26 @@ enum GossipPlaintextV1 {
         sender: EndpointId,
         seq: u64,
     },
+    DomainRealtime {
+        sender_subject: Subject,
+        envelope: crdt_doc::RealtimeEnvelope,
+        signature: Ed25519Signature,
+    },
+    DepotHint {
+        sender: EndpointId,
+        seq: u64,
+        custodian_endpoint: EndpointId,
+        boot_epoch: u64,
+        depot_seq: u64,
+        storage_class: StorageClass,
+    },
+    BlindBroadcast {
+        envelope: BlindEnvelopeV1,
+    },
+    PeerCapsAnnouncement {
+        sender: EndpointId,
+        caps: PeerCapsV1,
+    },
 }
 
 impl GossipPlaintextV1 {
@@ -115,8 +140,27 @@ impl GossipPlaintextV1 {
         match self {
             Self::DomainHint { .. } => 0,
             Self::UserHint { .. } => 1,
+            Self::DomainRealtime { .. } => 2,
+            Self::DepotHint { .. } => 3,
+            Self::BlindBroadcast { .. } => 4,
+            Self::PeerCapsAnnouncement { .. } => 5,
         }
     }
+}
+
+pub(crate) fn gossip_realtime_sign_body(
+    domain: AccessDomainId,
+    sender: Subject,
+    envelope: &crdt_doc::RealtimeEnvelope,
+) -> Vec<u8> {
+    let mut encoder = Encoder::default();
+    encoder.array(5);
+    SchemaVersion.encode(&mut encoder);
+    encoder.bytes(b"gossip-realtime-v1");
+    domain.encode(&mut encoder);
+    sender.encode(&mut encoder);
+    encoder.bytes(&envelope.to_canonical_bytes());
+    encoder.into_bytes()
 }
 
 impl WireValue for GossipPlaintextV1 {
@@ -137,6 +181,49 @@ impl WireValue for GossipPlaintextV1 {
                 sender.encode(encoder);
                 encoder.unsigned(*seq);
             }
+            Self::DomainRealtime {
+                sender_subject,
+                envelope,
+                signature,
+            } => {
+                encoder.array(5);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(2);
+                sender_subject.encode(encoder);
+                envelope.encode(encoder);
+                signature.encode(encoder);
+            }
+            Self::DepotHint {
+                sender,
+                seq,
+                custodian_endpoint,
+                boot_epoch,
+                depot_seq,
+                storage_class,
+            } => {
+                encoder.array(8);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(3);
+                sender.encode(encoder);
+                encoder.unsigned(*seq);
+                custodian_endpoint.encode(encoder);
+                encoder.unsigned(*boot_epoch);
+                encoder.unsigned(*depot_seq);
+                storage_class.encode(encoder);
+            }
+            Self::BlindBroadcast { envelope } => {
+                encoder.array(3);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(4);
+                envelope.encode(encoder);
+            }
+            Self::PeerCapsAnnouncement { sender, caps } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(5);
+                sender.encode(encoder);
+                caps.encode(encoder);
+            }
         }
     }
 
@@ -153,6 +240,26 @@ impl WireValue for GossipPlaintextV1 {
             (4, 1) => Ok(Self::UserHint {
                 sender: EndpointId::decode(decoder)?,
                 seq: decoder.unsigned()?,
+            }),
+            (5, 2) => Ok(Self::DomainRealtime {
+                sender_subject: Subject::decode(decoder)?,
+                envelope: crdt_doc::RealtimeEnvelope::decode(decoder)?,
+                signature: Ed25519Signature::decode(decoder)?,
+            }),
+            (8, 3) => Ok(Self::DepotHint {
+                sender: EndpointId::decode(decoder)?,
+                seq: decoder.unsigned()?,
+                custodian_endpoint: EndpointId::decode(decoder)?,
+                boot_epoch: decoder.unsigned()?,
+                depot_seq: decoder.unsigned()?,
+                storage_class: StorageClass::decode(decoder)?,
+            }),
+            (3, 4) => Ok(Self::BlindBroadcast {
+                envelope: BlindEnvelopeV1::decode(decoder)?,
+            }),
+            (4, 5) => Ok(Self::PeerCapsAnnouncement {
+                sender: EndpointId::decode(decoder)?,
+                caps: PeerCapsV1::decode(decoder)?,
             }),
             _ => Err(DecodeError::UnsupportedProfile),
         }
@@ -191,7 +298,7 @@ impl WireValue for GossipEnvelopeV1 {
         decoder.array(4)?;
         SchemaVersion::decode(decoder)?;
         let kind = u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
-        if kind > 1 {
+        if kind > 5 {
             return Err(DecodeError::UnsupportedProfile);
         }
         let nonce = decoder.fixed_bytes()?;
@@ -270,13 +377,38 @@ impl PeerSyncHints {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
+pub(crate) struct OutboundDomainRealtime {
+    pub(crate) domain: AccessDomainId,
+    pub(crate) sender_subject: Subject,
+    pub(crate) envelope: crdt_doc::RealtimeEnvelope,
+    pub(crate) signature: Ed25519Signature,
+    pub(crate) reply: tokio::sync::oneshot::Sender<usize>,
+}
+
+#[derive(Debug)]
+pub(crate) struct OutboundBlindBroadcast {
+    pub(crate) topic_domain: AccessDomainId,
+    pub(crate) envelope: BlindEnvelopeV1,
+    pub(crate) reply: tokio::sync::oneshot::Sender<usize>,
+}
+
+#[derive(Debug)]
 pub(crate) enum OutboundGossipEvent {
     ReconcileTopics,
     DomainHint {
         domain: AccessDomainId,
         hint: SyncHintKind,
     },
+    DepotHint {
+        parent_domain: AccessDomainId,
+        custodian_endpoint: EndpointId,
+        boot_epoch: u64,
+        depot_seq: u64,
+        storage_class: StorageClass,
+    },
+    BlindBroadcast(Box<OutboundBlindBroadcast>),
+    DomainRealtime(Box<OutboundDomainRealtime>),
     UserHint,
     ResetAllTopics,
 }
@@ -931,6 +1063,148 @@ async fn broadcast_domain_hint<R, O>(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "broadcasts advisory DepotHint metadata for immediate incremental pull"
+)]
+async fn broadcast_depot_hint<R, O>(
+    inner: &RuntimeInner<R, O>,
+    local_ep: EndpointId,
+    seq: &mut u64,
+    sub: &DomainSub,
+    custodian_endpoint: EndpointId,
+    boot_epoch: u64,
+    depot_seq: u64,
+    storage_class: StorageClass,
+) where
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+{
+    if let Some(nonce) = next_nonce(inner) {
+        let msg_seq = *seq;
+        *seq = seq.saturating_add(1);
+        let plaintext = GossipPlaintextV1::DepotHint {
+            sender: local_ep,
+            seq: msg_seq,
+            custodian_endpoint,
+            boot_epoch,
+            depot_seq,
+            storage_class,
+        };
+        if let Some(bytes) = seal_envelope(
+            sub.topic_id,
+            sub.commitment.as_bytes(),
+            &sub.key,
+            nonce,
+            &plaintext,
+        ) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "gossip DepotHint broadcast is advisory; anti-entropy guarantees convergence"
+            )]
+            let _ = sub.sender.broadcast(bytes).await;
+        }
+    }
+}
+
+async fn broadcast_peer_caps<R, O>(
+    inner: &RuntimeInner<R, O>,
+    local_ep: EndpointId,
+    sub: &DomainSub,
+) where
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+{
+    let Some(nonce) = next_nonce(inner) else {
+        return;
+    };
+    let Ok(caps) = inner.state.lock().map(|s| s.local_peer_caps()) else {
+        return;
+    };
+    let plaintext = GossipPlaintextV1::PeerCapsAnnouncement {
+        sender: local_ep,
+        caps,
+    };
+    if let Some(bytes) = seal_envelope(
+        sub.topic_id,
+        sub.commitment.as_bytes(),
+        &sub.key,
+        nonce,
+        &plaintext,
+    ) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "gossip PeerCaps announcement is advisory; PeerLink also exchanges caps"
+        )]
+        let _ = sub.sender.broadcast(bytes).await;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "broadcasts bounded BlindEnvelopeV1 over an active domain gossip mesh"
+)]
+async fn broadcast_blind_envelope<R, O>(
+    inner: &RuntimeInner<R, O>,
+    local_ep: EndpointId,
+    inbound_tx: &mpsc::UnboundedSender<InboundTopicEvent>,
+    domain_models: &mut BTreeMap<AccessDomainId, GossipTopicModel>,
+    domain_subs: &mut BTreeMap<AccessDomainId, DomainSub>,
+    user_sub: &mut Option<UserSub>,
+    retiring: &mut Vec<RetiringDomainSub>,
+    seq: &mut u64,
+    topic_domain: AccessDomainId,
+    envelope: BlindEnvelopeV1,
+) -> usize
+where
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+{
+    if inner.with_committed_state(|_| Ok(())).await.is_err() {
+        return 0;
+    }
+    if !domain_subs.contains_key(&topic_domain) {
+        reconcile_subscriptions(
+            inner,
+            local_ep,
+            inbound_tx,
+            domain_models,
+            domain_subs,
+            user_sub,
+            retiring,
+            seq,
+        )
+        .await;
+    }
+    let Some(sub) = domain_subs.get(&topic_domain) else {
+        return 0;
+    };
+    if sub.active_neighbors.is_empty() {
+        return 0;
+    }
+    let Some(nonce) = next_nonce(inner) else {
+        return 0;
+    };
+    let plaintext = GossipPlaintextV1::BlindBroadcast { envelope };
+    let Some(bytes) = seal_envelope(
+        sub.topic_id,
+        sub.commitment.as_bytes(),
+        &sub.key,
+        nonce,
+        &plaintext,
+    ) else {
+        return 0;
+    };
+    if bytes.len() > GOSSIP_MAX_MESSAGE_SIZE {
+        return 0;
+    }
+    if sub.sender.broadcast(bytes).await.is_ok() {
+        sub.active_neighbors.len()
+    } else {
+        0
+    }
+}
+
 async fn broadcast_user_hint<R, O>(
     inner: &RuntimeInner<R, O>,
     local_ep: EndpointId,
@@ -985,6 +1259,7 @@ pub(crate) async fn run_gossip_loop<R, O>(
     let mut shutdown_rx = inner.subscribe_shutdown();
     let local_ep = inner.endpoint.id();
     let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
+    let mut aux_tasks: FuturesUnordered<AbortOnDropHandle<()>> = FuturesUnordered::new();
 
     let mut domain_models: BTreeMap<AccessDomainId, GossipTopicModel> = BTreeMap::new();
     let mut domain_subs: BTreeMap<AccessDomainId, DomainSub> = BTreeMap::new();
@@ -1027,6 +1302,7 @@ pub(crate) async fn run_gossip_loop<R, O>(
                         domain_subs.clear();
                         user_sub = None;
                         retiring.clear();
+                        inner.clear_all_gossip_neighbors();
                     }
                     OutboundGossipEvent::ReconcileTopics => {
                         reconcile_subscriptions(
@@ -1064,6 +1340,97 @@ pub(crate) async fn run_gossip_loop<R, O>(
                             }
                             broadcast_domain_hint(&inner, local_ep, &mut seq, sub, &hint).await;
                         }
+                    }
+                    OutboundGossipEvent::DepotHint {
+                        parent_domain,
+                        custodian_endpoint,
+                        boot_epoch,
+                        depot_seq,
+                        storage_class,
+                    } => {
+                        if inner.with_committed_state(|_| Ok(())).await.is_err() {
+                            continue;
+                        }
+                        if !domain_subs.contains_key(&parent_domain) {
+                            reconcile_subscriptions(
+                                &inner,
+                                local_ep,
+                                &inbound_tx,
+                                &mut domain_models,
+                                &mut domain_subs,
+                                &mut user_sub,
+                                &mut retiring,
+                                &mut seq,
+                            )
+                            .await;
+                        }
+                        if let Some(sub) = domain_subs.get(&parent_domain) {
+                            broadcast_depot_hint(
+                                &inner,
+                                local_ep,
+                                &mut seq,
+                                sub,
+                                custodian_endpoint,
+                                boot_epoch,
+                                depot_seq,
+                                storage_class,
+                            )
+                            .await;
+                        }
+                    }
+                    OutboundGossipEvent::BlindBroadcast(payload) => {
+                        let OutboundBlindBroadcast {
+                            topic_domain,
+                            envelope,
+                            reply,
+                        } = *payload;
+                        let sent = broadcast_blind_envelope(
+                            &inner,
+                            local_ep,
+                            &inbound_tx,
+                            &mut domain_models,
+                            &mut domain_subs,
+                            &mut user_sub,
+                            &mut retiring,
+                            &mut seq,
+                            topic_domain,
+                            envelope,
+                        )
+                        .await;
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "caller may cancel blind broadcast future on shutdown or timeout"
+                        )]
+                        let _ = reply.send(sent);
+                    }
+                    OutboundGossipEvent::DomainRealtime(payload) => {
+                        let OutboundDomainRealtime {
+                            domain,
+                            sender_subject,
+                            envelope,
+                            signature,
+                            reply,
+                        } = *payload;
+                        let sent = broadcast_domain_realtime(
+                            &inner,
+                            local_ep,
+                            &inbound_tx,
+                            &mut domain_models,
+                            &mut domain_subs,
+                            &mut user_sub,
+                            &mut retiring,
+                            &mut seq,
+                            domain,
+                            sender_subject,
+                            envelope,
+                            signature,
+                        )
+                        .await;
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "caller may cancel realtime broadcast future on shutdown or timeout"
+                        )]
+                        let _ = reply.send(sent);
                     }
                     OutboundGossipEvent::UserHint => {
                         if inner.with_committed_state(|_| Ok(())).await.is_err() {
@@ -1105,6 +1472,8 @@ pub(crate) async fn run_gossip_loop<R, O>(
                             && sub.commitment == commitment
                         {
                             sub.active_neighbors.insert(peer);
+                            inner.set_gossip_neighbor(domain, peer, true);
+                            broadcast_peer_caps(&inner, local_ep, sub).await;
                             if let Some(hint) = sub.pending_hint.take() {
                                 broadcast_domain_hint(&inner, local_ep, &mut seq, sub, &hint).await;
                             }
@@ -1119,6 +1488,7 @@ pub(crate) async fn run_gossip_loop<R, O>(
                             && sub.commitment == commitment
                         {
                             sub.active_neighbors.remove(&peer);
+                            inner.set_gossip_neighbor(domain, peer, false);
                         }
                     }
                     InboundTopicEvent::UserNeighborUp { user, peer } => {
@@ -1146,13 +1516,19 @@ pub(crate) async fn run_gossip_loop<R, O>(
                             &domain_subs,
                             &retiring,
                             user_sub.as_mut(),
+                            &mut aux_tasks,
                             other,
                         );
                     }
                 }
             }
+            Some(_) = aux_tasks.next(), if !aux_tasks.is_empty() => {}
         }
     }
+    for task in &aux_tasks {
+        task.abort();
+    }
+    while aux_tasks.next().await.is_some() {}
 }
 
 #[allow(
@@ -1236,6 +1612,14 @@ async fn reconcile_subscriptions<R, O>(
 
     // Remove domains no longer accessible or present
     let desired_set: BTreeSet<AccessDomainId> = desired_domains.iter().map(|d| d.domain).collect();
+    let removed_domains: Vec<AccessDomainId> = domain_subs
+        .keys()
+        .copied()
+        .filter(|dom| !desired_set.contains(dom))
+        .collect();
+    for dom in removed_domains {
+        inner.clear_gossip_domain_neighbors(dom);
+    }
     domain_subs.retain(|dom, _| desired_set.contains(dom));
     retiring.retain(|entry| desired_set.contains(&entry.domain));
     domain_models.retain(|dom, model| {
@@ -1352,19 +1736,26 @@ async fn reconcile_subscriptions<R, O>(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "dispatches inbound gossip events with explicit loop state and tracked aux tasks"
+)]
 fn handle_inbound_topic_event<R, O>(
-    inner: &RuntimeInner<R, O>,
+    inner: &Arc<RuntimeInner<R, O>>,
     local_ep: EndpointId,
     domain_models: &mut BTreeMap<AccessDomainId, GossipTopicModel>,
     domain_subs: &BTreeMap<AccessDomainId, DomainSub>,
     retiring: &[RetiringDomainSub],
     mut user_sub: Option<&mut UserSub>,
+    aux_tasks: &mut FuturesUnordered<AbortOnDropHandle<()>>,
     event: InboundTopicEvent,
 ) where
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
 {
     let mut woke = false;
+    let mut pending_hint_pull: Option<(Subject, EndpointId, AccessDomainId)> = None;
+    let mut pending_blind_broadcast: Option<BlindEnvelopeV1> = None;
     inner.update_state_if_active(|state| {
         if state.host.as_ref().is_none_or(|h| h.caller().is_err()) {
             return;
@@ -1395,32 +1786,97 @@ fn handle_inbound_topic_event<R, O>(
                 else {
                     return;
                 };
-                let Some(GossipPlaintextV1::DomainHint { sender, seq, hint }) =
-                    open_envelope(topic_id, commitment.as_bytes(), key, &content)
-                else {
-                    return;
-                };
-                if sender == local_ep {
-                    return;
-                }
-                if !model.deliver_hint(commitment, sender, seq) {
-                    return;
-                }
-                model.clear_dirty();
-                let target_peer =
-                    resolve_domain_hint_target(state, domain, sender, delivered_from, local_ep);
-                if let Some(peer_ep) = target_peer {
-                    state.peer_idle.remove(&peer_ep);
-                    if peer_ep == delivered_from {
-                        state.peer_backoff.remove(&peer_ep);
+                match open_envelope(topic_id, commitment.as_bytes(), key, &content) {
+                    Some(GossipPlaintextV1::DomainHint { sender, seq, hint }) => {
+                        if sender == local_ep {
+                            return;
+                        }
+                        if !model.deliver_hint(commitment, sender, seq) {
+                            return;
+                        }
+                        model.clear_dirty();
+                        let target_peer = resolve_domain_hint_target(
+                            state,
+                            domain,
+                            sender,
+                            delivered_from,
+                            local_ep,
+                        );
+                        if let Some(peer_ep) = target_peer {
+                            state.peer_idle.remove(&peer_ep);
+                            if peer_ep == delivered_from {
+                                state.peer_backoff.remove(&peer_ep);
+                            }
+                            state
+                                .peer_hints
+                                .entry(peer_ep)
+                                .or_default()
+                                .apply_domain_hint(domain, &hint);
+                            state.sync_state.request_sync(peer_ep);
+                            woke = true;
+                        }
                     }
-                    state
-                        .peer_hints
-                        .entry(peer_ep)
-                        .or_default()
-                        .apply_domain_hint(domain, &hint);
-                    state.sync_state.request_sync(peer_ep);
-                    woke = true;
+                    Some(GossipPlaintextV1::DomainRealtime {
+                        sender_subject,
+                        envelope,
+                        signature,
+                    }) => {
+                        apply_inbound_gossip_realtime(
+                            state,
+                            domain,
+                            commitment,
+                            sender_subject,
+                            envelope,
+                            &signature,
+                        );
+                    }
+                    Some(GossipPlaintextV1::DepotHint {
+                        sender,
+                        seq,
+                        custodian_endpoint,
+                        boot_epoch: _,
+                        depot_seq: _,
+                        storage_class,
+                    }) => {
+                        if sender == local_ep || custodian_endpoint == local_ep {
+                            return;
+                        }
+                        if !model.deliver_hint(commitment, sender, seq) {
+                            return;
+                        }
+                        model.clear_dirty();
+                        if !is_domain_authorized_endpoint(state, domain, custodian_endpoint) {
+                            return;
+                        }
+                        state.record_peer_caps(custodian_endpoint, PeerCapsV1 { storage_class });
+                        if let Some(custodian_subject) = state
+                            .session()
+                            .ok()
+                            .and_then(|s| s.kernel().ok())
+                            .and_then(|k| k.subject_for_endpoint(custodian_endpoint).ok())
+                        {
+                            pending_hint_pull =
+                                Some((custodian_subject, custodian_endpoint, domain));
+                        }
+                    }
+                    Some(GossipPlaintextV1::BlindBroadcast { envelope }) => {
+                        let domain_matches = envelope.parent_domain == domain
+                            || state
+                                .host_mut()
+                                .ok()
+                                .and_then(|h| h.conversation_link(domain).ok().flatten())
+                                .is_some_and(|link| link.parent_domain == envelope.parent_domain);
+                        if domain_matches {
+                            pending_blind_broadcast = Some(envelope);
+                        }
+                    }
+                    Some(GossipPlaintextV1::PeerCapsAnnouncement { sender, caps })
+                        if sender != local_ep
+                            && is_domain_authorized_endpoint(state, domain, sender) =>
+                    {
+                        state.record_peer_caps(sender, caps);
+                    }
+                    _ => {}
                 }
             }
             InboundTopicEvent::DomainLagged { domain, commitment } => {
@@ -1513,8 +1969,247 @@ fn handle_inbound_topic_event<R, O>(
             | InboundTopicEvent::UserNeighborDown { .. } => {}
         }
     });
+    if let Some((custodian_subject, custodian_ep, parent_domain)) = pending_hint_pull {
+        let should_spawn = match inner.depot_hint_in_flight.lock() {
+            Ok(mut map) => match map.entry((custodian_ep, parent_domain)) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    *entry.get_mut() = true;
+                    false
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(false);
+                    true
+                }
+            },
+            Err(_) => false,
+        };
+        if should_spawn {
+            let task_inner = Arc::clone(inner);
+            aux_tasks.push(AbortOnDropHandle::new(spawn(async move {
+                let mut sd = task_inner.subscribe_shutdown();
+                tokio::select! {
+                    biased;
+                    _ = crate::actor::wait_for_shutdown(&mut sd) => {}
+                    () = async {
+                        loop {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort immediate pull triggered by advisory DepotHint"
+                            )]
+                            let _ = Box::pin(
+                                crate::actor::depot::inbound::pull_blind_mailbox_for_custodian_domain(
+                                    &task_inner,
+                                    custodian_subject,
+                                    custodian_ep,
+                                    parent_domain,
+                                ),
+                            )
+                            .await;
+                            let rerun = match task_inner.depot_hint_in_flight.lock() {
+                                Ok(mut map) => {
+                                    if map
+                                        .get(&(custodian_ep, parent_domain))
+                                        .copied()
+                                        .unwrap_or(false)
+                                    {
+                                        map.insert((custodian_ep, parent_domain), false);
+                                        true
+                                    } else {
+                                        map.remove(&(custodian_ep, parent_domain));
+                                        false
+                                    }
+                                }
+                                Err(_) => false,
+                            };
+                            if !rerun {
+                                break;
+                            }
+                        }
+                    } => {}
+                }
+            })));
+        }
+    }
+    if let Some(envelope) = pending_blind_broadcast {
+        let task_inner = Arc::clone(inner);
+        aux_tasks.push(AbortOnDropHandle::new(spawn(async move {
+            let mut sd = task_inner.subscribe_shutdown();
+            tokio::select! {
+                biased;
+                _ = crate::actor::wait_for_shutdown(&mut sd) => {}
+                _ = Box::pin(
+                    crate::actor::depot::inbound::ingest_blind_broadcast_envelope(
+                        &task_inner,
+                        envelope,
+                    ),
+                ) => {}
+            }
+        })));
+    }
     if woke {
         inner.work_notify.notify_one();
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "broadcasts small E2EE realtime payloads over an existing domain gossip topic"
+)]
+async fn broadcast_domain_realtime<R, O>(
+    inner: &RuntimeInner<R, O>,
+    local_ep: EndpointId,
+    inbound_tx: &mpsc::UnboundedSender<InboundTopicEvent>,
+    domain_models: &mut BTreeMap<AccessDomainId, GossipTopicModel>,
+    domain_subs: &mut BTreeMap<AccessDomainId, DomainSub>,
+    user_sub: &mut Option<UserSub>,
+    retiring: &mut Vec<RetiringDomainSub>,
+    seq: &mut u64,
+    domain: AccessDomainId,
+    sender_subject: Subject,
+    envelope: crdt_doc::RealtimeEnvelope,
+    signature: Ed25519Signature,
+) -> usize
+where
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+{
+    if inner.with_committed_state(|_| Ok(())).await.is_err() {
+        return 0;
+    }
+    if !domain_subs.contains_key(&domain) {
+        reconcile_subscriptions(
+            inner,
+            local_ep,
+            inbound_tx,
+            domain_models,
+            domain_subs,
+            user_sub,
+            retiring,
+            seq,
+        )
+        .await;
+    }
+    let Some(sub) = domain_subs.get(&domain) else {
+        return 0;
+    };
+    if sub.active_neighbors.is_empty() || sub.commitment != envelope.phase_commitment {
+        return 0;
+    }
+    let Some(nonce) = next_nonce(inner) else {
+        return 0;
+    };
+    let plaintext = GossipPlaintextV1::DomainRealtime {
+        sender_subject,
+        envelope,
+        signature,
+    };
+    let Some(bytes) = seal_envelope(
+        sub.topic_id,
+        sub.commitment.as_bytes(),
+        &sub.key,
+        nonce,
+        &plaintext,
+    ) else {
+        return 0;
+    };
+    if bytes.len() > GOSSIP_MAX_MESSAGE_SIZE {
+        return 0;
+    }
+    if sub.sender.broadcast(bytes).await.is_ok() {
+        sub.active_neighbors.len()
+    } else {
+        0
+    }
+}
+
+fn apply_inbound_gossip_realtime<R, O>(
+    state: &mut RuntimeState<R, O>,
+    domain: AccessDomainId,
+    commitment: PhaseSecretCommitment,
+    sender_subject: Subject,
+    envelope: crdt_doc::RealtimeEnvelope,
+    signature: &Ed25519Signature,
+) where
+    R: InstallationRepository,
+    O: ObjectRepository,
+{
+    if envelope.target.domain != domain || envelope.phase_commitment != commitment {
+        return;
+    }
+    let Some(host) = state.host.as_mut() else {
+        return;
+    };
+    let Ok(is_local) = host.with_session_and_objects(|session, _, caller| {
+        let kernel = session.kernel()?;
+        let local = kernel.caller_subject(caller)?;
+        if sender_subject == local {
+            return Ok(true);
+        }
+        let _ = kernel
+            .identity(sender_subject.user)?
+            .current_device(sender_subject.device)?;
+        Ok(false)
+    }) else {
+        return;
+    };
+    if is_local {
+        return;
+    }
+
+    let sign_body = gossip_realtime_sign_body(domain, sender_subject, &envelope);
+    if verify_ed25519_signature(
+        sender_subject.device.as_bytes(),
+        SigningDomain::GossipRealtime,
+        &sign_body,
+        signature,
+    )
+    .is_err()
+    {
+        return;
+    }
+
+    let Ok((auth_commitment, secret)) = host.authorize_realtime_peer(sender_subject, domain, false)
+    else {
+        return;
+    };
+    if auth_commitment != envelope.phase_commitment {
+        return;
+    }
+    let Ok(plaintext) = crdt_doc::open_realtime_payload(&envelope, &secret) else {
+        return;
+    };
+
+    match plaintext {
+        crdt_doc::RealtimePlaintext::Delta { update } => {
+            if host
+                .authorize_realtime_peer(sender_subject, domain, true)
+                .is_err()
+            {
+                return;
+            }
+            state.emit(crate::cursor::ProductEvent::RealtimeDeltaReceived {
+                target: envelope.target,
+                author: sender_subject,
+                update,
+            });
+        }
+        crdt_doc::RealtimePlaintext::Presence {
+            author,
+            cursor,
+            selection_end,
+            status,
+        } => {
+            if author != sender_subject {
+                return;
+            }
+            state.emit(crate::cursor::ProductEvent::RealtimePresenceReceived {
+                target: envelope.target,
+                author,
+                cursor,
+                selection_end,
+                status,
+            });
+        }
     }
 }
 
@@ -1670,6 +2365,73 @@ mod tests {
     }
 
     #[test]
+    fn wire_roundtrip_depot_hint_blind_broadcast_and_peer_caps() {
+        use protocol_types::UserId;
+        use protocol_types::blind_mailbox::{
+            BlindAudienceV1, BlindEnvelopeAccessV1, BlindEnvelopeId, BlindNamespaceV1,
+        };
+
+        let domain = AccessDomainId::from_bytes([0x19; 32]);
+        let commitment = PhaseSecretCommitment::from_bytes([0x29; 32]);
+        let secret = PhaseSecret::from_bytes([0x49; 32]);
+        let topic = derive_domain_topic_id(domain, commitment, &secret);
+        let key = derive_domain_gossip_key(domain, commitment, &secret);
+        let sender = EndpointId::from_bytes([0x69; 32]);
+        let custodian = EndpointId::from_bytes([0x79; 32]);
+
+        let hint = GossipPlaintextV1::DepotHint {
+            sender,
+            seq: 42,
+            custodian_endpoint: custodian,
+            boot_epoch: 3,
+            depot_seq: 17,
+            storage_class: StorageClass::AlwaysOn,
+        };
+        let sealed_hint =
+            seal_envelope(topic, commitment.as_bytes(), &key, [2; 12], &hint).unwrap();
+        assert_eq!(
+            open_envelope(topic, commitment.as_bytes(), &key, &sealed_hint),
+            Some(hint)
+        );
+
+        let caps = GossipPlaintextV1::PeerCapsAnnouncement {
+            sender,
+            caps: PeerCapsV1 {
+                storage_class: StorageClass::Durable,
+            },
+        };
+        let sealed_caps =
+            seal_envelope(topic, commitment.as_bytes(), &key, [3; 12], &caps).unwrap();
+        assert_eq!(
+            open_envelope(topic, commitment.as_bytes(), &key, &sealed_caps),
+            Some(caps)
+        );
+
+        let env = BlindEnvelopeV1 {
+            envelope_id: BlindEnvelopeId::from_bytes([0x51; 32]),
+            parent_domain: domain,
+            access: BlindEnvelopeAccessV1::Bucket {
+                bucket_tag: protocol_types::blind_mailbox::BlindBucketTag::from_bytes([0x52; 32]),
+                key_epoch: 1,
+            },
+            nonce: [0x53; 24],
+            created_at_ms: 1000,
+            expires_at_ms: 9000,
+            ciphertext: vec![1, 2, 3, 4],
+        };
+        let _keep_unused = (
+            BlindAudienceV1::User(UserId::from_bytes([0x10; 32])),
+            BlindNamespaceV1::System,
+        );
+        let bb = GossipPlaintextV1::BlindBroadcast { envelope: env };
+        let sealed_bb = seal_envelope(topic, commitment.as_bytes(), &key, [4; 12], &bb).unwrap();
+        assert_eq!(
+            open_envelope(topic, commitment.as_bytes(), &key, &sealed_bb),
+            Some(bb)
+        );
+    }
+
+    #[test]
     fn inbound_seq_tracker_rejects_replays_and_stale_hints() {
         let mut last_seen = BTreeMap::new();
         let p1 = EndpointId::from_bytes([0x11; 32]);
@@ -1706,6 +2468,71 @@ mod tests {
         assert!(selected.contains(&n1));
         assert!(selected.contains(&n2));
         assert_eq!(selected.len(), neighbors.len() + MAX_GOSSIP_BOOTSTRAP_PEERS);
+    }
+
+    #[test]
+    fn gossip_realtime_plaintext_roundtrip_and_signature_domain() {
+        use protocol_crypto::{DeviceSigner, DeviceSigningKey, DeviceSigningPurpose};
+
+        let mut entropy = crate::entropy::OsEntropy::open().unwrap();
+        let signer = DeviceSigningKey::generate(&mut entropy).unwrap();
+        let sender_subject = Subject {
+            user: UserId::from_bytes([0x10; 32]),
+            device: signer.device_id(),
+        };
+        let domain = AccessDomainId::from_bytes([0x21; 32]);
+        let commitment = PhaseSecretCommitment::from_bytes([0x22; 32]);
+        let secret = PhaseSecret::from_bytes([0x44; 32]);
+        let target = protocol_types::ResourceRef {
+            domain,
+            resource: ResourceId::from_bytes([0x33; 32]),
+        };
+        let envelope = crdt_doc::seal_realtime_payload(
+            target,
+            commitment,
+            &secret,
+            [9; 24],
+            &crdt_doc::RealtimePlaintext::Presence {
+                author: sender_subject,
+                cursor: 5,
+                selection_end: 9,
+                status: "typing".to_owned(),
+            },
+        )
+        .unwrap();
+        let body = gossip_realtime_sign_body(domain, sender_subject, &envelope);
+        let signature = signer
+            .sign_device(DeviceSigningPurpose::GossipRealtime, &body)
+            .unwrap();
+        verify_ed25519_signature(
+            sender_subject.device.as_bytes(),
+            SigningDomain::GossipRealtime,
+            &body,
+            &signature,
+        )
+        .unwrap();
+
+        let topic_id = derive_domain_topic_id(domain, commitment, &secret);
+        let key = derive_domain_gossip_key(domain, commitment, &secret);
+        let msg = GossipPlaintextV1::DomainRealtime {
+            sender_subject,
+            envelope: envelope.clone(),
+            signature,
+        };
+        let sealed = seal_envelope(topic_id, commitment.as_bytes(), &key, [3; 12], &msg).unwrap();
+        let opened = open_envelope(topic_id, commitment.as_bytes(), &key, &sealed).unwrap();
+        assert_eq!(opened, msg);
+
+        // Wrong signing domain must fail verification even with valid device signature bytes.
+        assert!(
+            verify_ed25519_signature(
+                sender_subject.device.as_bytes(),
+                SigningDomain::BlindEnvelope,
+                &body,
+                &signature,
+            )
+            .is_err()
+        );
     }
 
     #[test]

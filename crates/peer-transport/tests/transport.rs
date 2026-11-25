@@ -402,3 +402,123 @@ fn hello_and_proof_have_fixed_canonical_lengths_for_both_roles() {
         }
     }
 }
+
+#[tokio::test]
+async fn peer_link_multiplexes_peer_caps_blind_depot_member_channel_and_realtime_crdt() {
+    use peer_transport::{
+        MAX_REALTIME_CRDT_FRAME_BYTES, ReplicaIncoming, call_blind_mailbox, exchange_peer_caps,
+        send_member_channel_frame, send_realtime_crdt_frame,
+    };
+    use protocol_types::blind_mailbox::{
+        BlindEnvelopeId, BlindMailboxRequestV1, BlindMailboxResponseV1, BlindRejectReason,
+        PeerCapsV1, StorageClass,
+    };
+    use protocol_types::conversation::MemberChannelFrameV1;
+
+    deadline(async {
+        let pair = Pair::new().await;
+        let [(a, wa), (b, wb)] = pair.connect().await;
+        let wa = tokio::spawn(wa);
+        let wb = tokio::spawn(wb);
+        let [a, b] = pair.authenticate([a, b]).await;
+
+        let target = ResourceRef {
+            domain: AccessDomainId::from_bytes([0x51; 32]),
+            resource: ResourceId::from_bytes([0x52; 32]),
+        };
+        let envelope_id = BlindEnvelopeId::from_bytes([0x61; 32]);
+        let mc_frame = MemberChannelFrameV1 {
+            parent_domain: target.domain,
+            app_id: "com.noosalt.chat".to_owned(),
+            channel: "presence".to_owned(),
+            sender_subject: pair.actors[0].subject,
+            payload: b"hello-channel".to_vec(),
+        };
+        let rt_bytes = b"realtime-crdt-payload".to_vec();
+
+        let client_fut = async {
+            let remote_caps = exchange_peer_caps(
+                &a,
+                &PeerCapsV1 {
+                    storage_class: StorageClass::Durable,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(remote_caps.storage_class, StorageClass::AlwaysOn);
+
+            let resp =
+                call_blind_mailbox(&a, &BlindMailboxRequestV1::FetchEnvelope { envelope_id })
+                    .await
+                    .unwrap();
+            assert_eq!(
+                resp,
+                BlindMailboxResponseV1::Rejected {
+                    reason: BlindRejectReason::NotCustodian,
+                }
+            );
+
+            send_member_channel_frame(&a, &mc_frame).await.unwrap();
+            send_realtime_crdt_frame(&a, target, &rt_bytes)
+                .await
+                .unwrap();
+        };
+
+        let server_fut = async {
+            let ReplicaIncoming::PeerCaps(mut caps_inc) = b.accept_replica().await.unwrap() else {
+                panic!("expected PeerCaps");
+            };
+            assert_eq!(
+                caps_inc.receive().await.unwrap().storage_class,
+                StorageClass::Durable
+            );
+            caps_inc
+                .reply(&PeerCapsV1 {
+                    storage_class: StorageClass::AlwaysOn,
+                })
+                .await
+                .unwrap();
+
+            let ReplicaIncoming::BlindDepot(mut bd_inc) = b.accept_replica().await.unwrap() else {
+                panic!("expected BlindDepot");
+            };
+            assert_eq!(
+                bd_inc.receive().await.unwrap(),
+                Some(BlindMailboxRequestV1::FetchEnvelope { envelope_id })
+            );
+            bd_inc
+                .reply(&BlindMailboxResponseV1::Rejected {
+                    reason: BlindRejectReason::NotCustodian,
+                })
+                .await
+                .unwrap();
+
+            let ReplicaIncoming::MemberChannel(mut mc_inc) = b.accept_replica().await.unwrap()
+            else {
+                panic!("expected MemberChannel");
+            };
+            assert_eq!(mc_inc.receive().await.unwrap(), Some(mc_frame.clone()));
+            mc_inc.finish().unwrap();
+
+            let ReplicaIncoming::RealtimeCrdt(mut rt_inc) = b.accept_replica().await.unwrap()
+            else {
+                panic!("expected RealtimeCrdt");
+            };
+            assert_eq!(rt_inc.target(), target);
+            assert_eq!(
+                rt_inc
+                    .receive_frame(MAX_REALTIME_CRDT_FRAME_BYTES)
+                    .await
+                    .unwrap(),
+                Some(rt_bytes.clone())
+            );
+            rt_inc.finish().unwrap();
+        };
+
+        tokio::join!(client_fut, server_fut);
+        drop((a, b));
+        wa.await.unwrap();
+        wb.await.unwrap();
+    })
+    .await;
+}

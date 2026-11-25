@@ -6,6 +6,7 @@
 import 'api/dto/accounts.dart';
 import 'api/dto/common.dart';
 import 'api/dto/runtime.dart';
+import 'api/dto/services.dart';
 import 'api/dto/shell.dart';
 import 'api/dto/space.dart';
 import 'api/dto/vfs.dart';
@@ -398,6 +399,54 @@ Future<OpenTargetDto> sysCommitSaveAs({
   data: data,
 );
 
+Future<SaveAsStreamSessionDto> sysBeginSaveAs({
+  required BigInt nodeId,
+  required BigInt callerPid,
+  required String dirSubpath,
+  required String fileName,
+  BigInt? totalSize,
+}) => GuiBridgeLib.instance.api.crateApiSysBeginSaveAs(
+  nodeId: nodeId,
+  callerPid: callerPid,
+  dirSubpath: dirSubpath,
+  fileName: fileName,
+  totalSize: totalSize,
+);
+
+Future<VfsWriteChunkAckDto> sysWriteSaveAsChunk({
+  required BigInt nodeId,
+  required BigInt callerPid,
+  required String sessionId,
+  required BigInt offset,
+  required List<int> data,
+}) => GuiBridgeLib.instance.api.crateApiSysWriteSaveAsChunk(
+  nodeId: nodeId,
+  callerPid: callerPid,
+  sessionId: sessionId,
+  offset: offset,
+  data: data,
+);
+
+Future<OpenTargetDto> sysCommitSaveAsStream({
+  required BigInt nodeId,
+  required BigInt callerPid,
+  required String sessionId,
+}) => GuiBridgeLib.instance.api.crateApiSysCommitSaveAsStream(
+  nodeId: nodeId,
+  callerPid: callerPid,
+  sessionId: sessionId,
+);
+
+Future<void> sysAbortSaveAs({
+  required BigInt nodeId,
+  required BigInt callerPid,
+  required String sessionId,
+}) => GuiBridgeLib.instance.api.crateApiSysAbortSaveAs(
+  nodeId: nodeId,
+  callerPid: callerPid,
+  sessionId: sessionId,
+);
+
 Future<List<BindingEntryDto>> bindingsList({
   required BigInt nodeId,
   required BigInt pid,
@@ -581,6 +630,54 @@ Future<String?> vfsWriteCas({
   path: path,
   data: data,
   expectedVersionHex: expectedVersionHex,
+);
+
+Future<VfsWriteSessionDto> vfsBeginWrite({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+  String? expectedVersionHex,
+  BigInt? totalSize,
+}) => GuiBridgeLib.instance.api.crateApiVfsBeginWrite(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+  expectedVersionHex: expectedVersionHex,
+  totalSize: totalSize,
+);
+
+Future<VfsWriteChunkAckDto> vfsWriteChunk({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String sessionId,
+  required BigInt offset,
+  required List<int> data,
+}) => GuiBridgeLib.instance.api.crateApiVfsWriteChunk(
+  nodeId: nodeId,
+  pid: pid,
+  sessionId: sessionId,
+  offset: offset,
+  data: data,
+);
+
+Future<String?> vfsCommitWrite({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String sessionId,
+}) => GuiBridgeLib.instance.api.crateApiVfsCommitWrite(
+  nodeId: nodeId,
+  pid: pid,
+  sessionId: sessionId,
+);
+
+Future<void> vfsAbortWrite({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String sessionId,
+}) => GuiBridgeLib.instance.api.crateApiVfsAbortWrite(
+  nodeId: nodeId,
+  pid: pid,
+  sessionId: sessionId,
 );
 
 Future<void> vfsClose({
@@ -887,4 +984,42 @@ Future<ClientPreferencesDto> updateClientPreferences({
 }) => GuiBridgeLib.instance.api.crateApiUpdateClientPreferences(
   rootDir: rootDir,
   preferences: preferences,
+);
+
+Future<ServiceConnectionInfoDto> srvConnect({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String serviceId,
+  String? versionRange,
+}) => GuiBridgeLib.instance.api.crateApiSrvConnect(
+  nodeId: nodeId,
+  pid: pid,
+  serviceId: serviceId,
+  versionRange: versionRange,
+);
+
+Future<ServiceCallResponseDto> srvCall({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String connectionId,
+  required String method,
+  required String paramsJson,
+  Uint8List? binaryPayload,
+}) => GuiBridgeLib.instance.api.crateApiSrvCall(
+  nodeId: nodeId,
+  pid: pid,
+  connectionId: connectionId,
+  method: method,
+  paramsJson: paramsJson,
+  binaryPayload: binaryPayload,
+);
+
+Future<void> srvDisconnect({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String connectionId,
+}) => GuiBridgeLib.instance.api.crateApiSrvDisconnect(
+  nodeId: nodeId,
+  pid: pid,
+  connectionId: connectionId,
 );

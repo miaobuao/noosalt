@@ -25,14 +25,16 @@ pub use content_type::{
     ContentTypeInfo, has_known_extension, normalize_extension, sniff_content_type,
 };
 pub use manifest::{
-    AppBuildSpec, AppManifest, ApprovedMount, CAP_BINDINGS_MANAGE, CAP_HOME_AGENT, CAP_INTENT_OPEN,
-    CAP_INTENT_PICK_FILES, CAP_INTENT_SAVE_AS, CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ, CAP_NET_HTTP,
-    CAP_PKG_MANAGE, CAP_PKG_READ, CAP_REALTIME, CAP_SERVICE_BACKGROUND, CAP_SHELL_EXEC, CAP_WM,
+    AppBuildSpec, AppManifest, ApprovedMount, CAP_BINDINGS_MANAGE, CAP_CONVERSATIONS,
+    CAP_EVENT_BUS, CAP_HOME_AGENT, CAP_INTENT_OPEN, CAP_INTENT_PICK_FILES, CAP_INTENT_SAVE_AS,
+    CAP_MEMBER_CHANNEL, CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ, CAP_NET_HTTP, CAP_PKG_MANAGE,
+    CAP_PKG_READ, CAP_REALTIME, CAP_SERVICE_BACKGROUND, CAP_SHELL_EXEC, CAP_WM,
     CONTRACT_BUILDER_STATIC, CONTRACT_BUILDER_TSX, CONTRACT_SURFACE_DESKTOP, FileHandlerSpec,
-    LaunchMode, PKG_AGENT, PKG_APP_STORE, PKG_DESKTOP, PKG_FILES, PKG_MARKDOWN, PKG_MEMBERS,
-    PKG_TERMINAL, PKG_TEXT_EDITOR, RequestedMount, ServiceSpec, UnitActivation, UnitKind, UnitSpec,
-    UnitTrigger, build_app_sandboxed, compute_app_tree_hash, is_reserved_system_package,
-    validate_app_mount_point, validate_package_id,
+    LaunchMode, PKG_AGENT, PKG_APP_STORE, PKG_CHAT, PKG_DESKTOP, PKG_FILES, PKG_MARKDOWN,
+    PKG_MEMBERS, PKG_TERMINAL, PKG_TEXT_EDITOR, RequestedMount, ServiceSpec, UnitActivation,
+    UnitKind, UnitSpec, UnitTrigger, build_app_sandboxed, compute_app_tree_hash,
+    is_reserved_system_package, topic_pattern_matches, validate_app_mount_point,
+    validate_event_topic, validate_package_id,
 };
 pub use open::{
     MatchTier, OpenDecisionKind, OpenHandlerCandidate, OpenResolution, OpenResolveRequest,
@@ -47,8 +49,9 @@ pub use personal::{
 };
 pub use process::{
     AppBundleFile, AppProcess, CommittedOpen, LaunchedProcess, OpenTargetInfo,
-    PackageInstallOutcome, PackageUninstallOutcome, ProcessKind, ProcessManager, ProcessSummary,
-    TargetKind,
+    PackageInstallOutcome, PackageUninstallOutcome, ProcessKind, ProcessManager,
+    ProcessStreamingWriteTarget, ProcessSummary, RealtimeResourceBinding,
+    SAVE_AS_HEADER_SNIFF_BYTES, SaveAsStreamTarget, TargetKind, UnitTriggerMatch,
 };
 pub use space_meta::{
     SPACE_ICONS_DIR, SPACE_MANIFEST_PATH, SpaceIconCache, SpaceManifest, clear_space_icon,

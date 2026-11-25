@@ -13,6 +13,7 @@ export function collectTransferables(value: unknown): Transferable[] {
     if (ArrayBuffer.isView(node)) {
       if (
         node.buffer instanceof ArrayBuffer &&
+        node.byteLength > 0 &&
         node.byteOffset === 0 &&
         node.byteLength === node.buffer.byteLength
       ) {

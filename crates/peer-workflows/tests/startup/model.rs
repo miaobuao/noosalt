@@ -83,6 +83,11 @@ impl Repository for ModelRepository {
         self.model.records.clone().commit(transaction)?;
         self.model.fail(Seam::Commit, true)
     }
+    fn prune_obsolete(&mut self, keys: &[LocalRecordId]) -> Result<(), RepositoryError> {
+        self.model.calls.borrow_mut().push("prune");
+        assert_eq!(self.database_state(), InstallationDatabaseState::Open);
+        self.model.records.clone().prune_obsolete(keys)
+    }
 }
 
 impl InstallationRepository for ModelRepository {

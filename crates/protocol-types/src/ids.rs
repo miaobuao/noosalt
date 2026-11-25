@@ -92,6 +92,8 @@ ids!(
     InvitationId,
     /// Public identifier of a scoped roster write group within an access domain.
     GroupId,
+    /// Canonical commitment over the logical events contained in one authored log segment.
+    LogEventRoot,
 );
 
 impl RecoveryCardId {

@@ -10,7 +10,10 @@
     )
 )]
 
+mod blind_mailbox;
 mod ceremony;
+mod compression;
+mod conversation;
 mod custody;
 mod device;
 mod error;
@@ -25,7 +28,18 @@ mod private_keys;
 mod recovery;
 mod signature;
 
+pub use blind_mailbox::{
+    blind_bucket_routing_key, blind_envelope_routing_key, derive_blind_bucket_tag,
+    derive_domain_blind_bucket_key, open_blind_envelope, open_group_blind_envelope,
+    seal_blind_envelope, seal_group_blind_envelope, select_rendezvous_peers,
+    try_open_envelope_key_slots,
+};
 pub use ceremony::CeremonySecret;
+pub use compression::{
+    ZSTD_DEFAULT_LEVEL, ZSTD_MAX_WINDOW_LOG, compress_payload_selective,
+    decompress_payload_bounded, try_compress_payload,
+};
+pub use conversation::{open_conversation_invite, seal_conversation_invite};
 pub use custody::{
     CustodianSigner, CustodianSigningKey, sign_custodian_receipt, sign_device_custody_receipt,
     verify_custody_receipt_signature,

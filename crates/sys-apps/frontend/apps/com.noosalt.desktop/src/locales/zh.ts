@@ -1,6 +1,7 @@
 import {
   PKG_AGENT,
   PKG_APP_STORE,
+  PKG_CHAT,
   PKG_FILES,
   PKG_MARKDOWN,
   PKG_MEMBERS,
@@ -51,6 +52,7 @@ export const desktopZh: DesktopDict = {
   recommendedAction: "查看",
   appNames: {
     [PKG_FILES]: "文件",
+    [PKG_CHAT]: "聊天",
     [PKG_MARKDOWN]: "Markdown",
     [PKG_TEXT_EDITOR]: "文本编辑器",
     [PKG_TERMINAL]: "终端",

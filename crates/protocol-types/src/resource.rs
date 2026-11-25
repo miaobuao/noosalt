@@ -9,6 +9,7 @@ use crate::{AccessDomainId, ResourceId};
 pub enum ResourceKind {
     File,
     Directory,
+    AppendLog,
 }
 
 impl WireValue for ResourceKind {
@@ -16,6 +17,7 @@ impl WireValue for ResourceKind {
         encoder.unsigned(match self {
             Self::File => 0,
             Self::Directory => 1,
+            Self::AppendLog => 2,
         });
     }
 
@@ -23,8 +25,51 @@ impl WireValue for ResourceKind {
         match decoder.unsigned()? {
             0 => Ok(Self::File),
             1 => Ok(Self::Directory),
+            2 => Ok(Self::AppendLog),
             _ => Err(DecodeError::InvalidValue),
         }
+    }
+}
+
+/// Hard upper bound on causal parents carried by one authored log segment fact.
+pub const MAX_LOG_SEGMENT_PARENTS: usize = 8;
+
+/// Maximum inline payload size inside a single authored log segment fact (`64 KiB`).
+pub const MAX_INLINE_LOG_SEGMENT_BYTES: usize = 64 * 1024;
+
+/// Hard upper bound on the uncompressed byte length of one authored log segment (`16 MiB`).
+pub const MAX_LOG_SEGMENT_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Deterministic coarse-grained storage partition index (purely for storage
+/// indexing and range queries, carrying zero authorization semantics).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct StorageEpoch(pub u32);
+
+impl StorageEpoch {
+    pub const UTC_DAY_MS: u64 = 86_400_000;
+
+    pub const fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+
+    pub fn from_unix_ms_utc_day(unix_ms: u64) -> Option<Self> {
+        u32::try_from(unix_ms / Self::UTC_DAY_MS).ok().map(Self)
+    }
+}
+
+impl WireValue for StorageEpoch {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(u64::from(self.0));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        u32::try_from(decoder.unsigned()?)
+            .map(Self)
+            .map_err(|_| DecodeError::IntegerOverflow)
     }
 }
 

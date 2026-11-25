@@ -535,5 +535,7 @@
   "standaloneContextPopoverTitle": "工作区上下文",
   "standaloneContextPopoverSubtitle": "挂载至 /ctx/* · 个人空间始终隔离",
   "standaloneMountCustomFolder": "挂载自定义子目录…",
-  "standaloneSpaceCurrentBadge": "当前"
+  "standaloneSpaceCurrentBadge": "当前",
+  "capConversations": "访问空间频道与私密会话",
+  "capMemberChannel": "收发成员间端到端加密实时信令"
 }

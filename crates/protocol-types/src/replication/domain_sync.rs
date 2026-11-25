@@ -72,6 +72,7 @@ impl DomainSyncFingerprint {
         hasher.update(&[match item.kind {
             ResourceKind::File => 0,
             ResourceKind::Directory => 1,
+            ResourceKind::AppendLog => 2,
         }]);
         Self(*hasher.finalize().as_bytes())
     }

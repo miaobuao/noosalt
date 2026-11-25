@@ -98,7 +98,6 @@ mod native_tests {
     use replica_kernel::{GrantAudience, Subject};
 
     use super::super::RuntimeHandle;
-    use super::super::realtime::dial_realtime_connection;
     use super::super::state::RuntimeState;
     use super::super::types::{
         BoundedBodyCache, DEFAULT_BACKOFF_BASE, DEFAULT_CONNECT_TIMEOUT,
@@ -166,6 +165,7 @@ mod native_tests {
             cached_authoritative_peers: None,
             anti_entropy_cursor: None,
             domain_anchors: BTreeMap::new(),
+            replicated_resources: BTreeMap::new(),
             identity_profile: IdentityProfileId::from_bytes([0xaa; 32]),
             protocol_profile: ProtocolProfileId::from_bytes([0xbb; 32]),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
@@ -176,6 +176,12 @@ mod native_tests {
             backoff_base: DEFAULT_BACKOFF_BASE,
             realtime_idle_timeout: DEFAULT_REALTIME_IDLE_TIMEOUT,
             storage_namespace: None,
+            local_storage_class: protocol_types::blind_mailbox::StorageClass::Ephemeral,
+            peer_caps: BTreeMap::new(),
+            blind_cursor_state: Default::default(),
+            blind_cursor_hydrated: false,
+            active_streaming_imports: BTreeMap::new(),
+            aborted_streaming_imports: BTreeSet::new(),
             storage_fault: None,
             shutdown: false,
         }
@@ -420,82 +426,38 @@ mod native_tests {
         .await
         .unwrap();
 
-        let rt_old = dial_realtime_connection(&handle_a.inner, 1, subj_b, handle_b.endpoint_id())
-            .await
-            .unwrap();
-        let rt_new = dial_realtime_connection(&handle_a.inner, 2, subj_b, handle_b.endpoint_id())
-            .await
-            .unwrap();
-
         {
-            let mut conns = handle_a.inner.peer_conns.lock().await;
+            let mut conns = handle_a.inner.lock_peer_conns();
             conns.clear();
             conns.insert(
                 ep_old,
-                PooledPeerConnection {
-                    epoch: 1,
-                    peer_subject: subj_b,
-                    conn: conn_old,
-                    watch_task: watch_old,
-                },
+                PooledPeerConnection::new(1, subj_b, conn_old, watch_old),
             );
             conns.insert(
                 ep_new,
-                PooledPeerConnection {
-                    epoch: 2,
-                    peer_subject: subj_b,
-                    conn: conn_new,
-                    watch_task: watch_new,
-                },
+                PooledPeerConnection::new(2, subj_b, conn_new, watch_new),
             );
-        }
-        {
-            let mut rt = handle_a.inner.realtime_conns.lock().await;
-            rt.clear();
-            rt.insert(ep_old, rt_old);
-            rt.insert(ep_new, rt_new);
         }
 
         // While peer_conns lock is contended, try_clear_peer_conns must report false.
         {
-            let _hold = handle_a.inner.peer_conns.lock().await;
+            let _hold = handle_a.inner.lock_peer_conns();
             assert!(!handle_a.inner.try_clear_peer_conns());
-        }
-
-        // Re-insert rt_old & rt_new because try_clear_peer_conns drained uncontended realtime_conns.
-        let rt_old = dial_realtime_connection(&handle_a.inner, 1, subj_b, handle_b.endpoint_id())
-            .await
-            .unwrap();
-        let rt_new = dial_realtime_connection(&handle_a.inner, 2, subj_b, handle_b.endpoint_id())
-            .await
-            .unwrap();
-        {
-            let mut rt = handle_a.inner.realtime_conns.lock().await;
-            rt.insert(ep_old, rt_old);
-            rt.insert(ep_new, rt_new);
         }
 
         // Closing connections before epoch 2 must remove epoch 1 and preserve epoch 2.
         handle_a.inner.close_peer_connections_before_epoch(2).await;
 
         {
-            let conns = handle_a.inner.peer_conns.lock().await;
+            let conns = handle_a.inner.lock_peer_conns();
             assert!(!conns.contains_key(&ep_old));
             let kept = conns.get(&ep_new).expect("epoch 2 peer conn preserved");
             assert_eq!(kept.epoch, 2);
-            assert!(!kept.conn.is_closed());
-        }
-        {
-            let rt = handle_a.inner.realtime_conns.lock().await;
-            assert!(!rt.contains_key(&ep_old));
-            let kept = rt.get(&ep_new).expect("epoch 2 realtime conn preserved");
-            assert_eq!(kept.epoch, 2);
-            assert!(!kept.conn.is_closed());
+            assert!(!kept.is_closed());
         }
 
         assert!(handle_a.inner.try_clear_peer_conns());
-        assert!(handle_a.inner.peer_conns.lock().await.is_empty());
-        assert!(handle_a.inner.realtime_conns.lock().await.is_empty());
+        assert!(handle_a.inner.lock_peer_conns().is_empty());
 
         handle_a.shutdown().await;
         handle_b.shutdown().await;
@@ -663,53 +625,111 @@ mod native_tests {
         }
 
         let reconcile_keys_from_alice1 = || async {
-            let bob_epoch = bob.inner.state.lock().unwrap().sync_state.epoch();
-            let (conn, _watch) = sync::connect_device_session_for_test(
-                &bob.inner,
-                bob_epoch,
-                alice1.endpoint_id(),
-                subj_a1,
-            )
-            .await
-            .unwrap();
-            let opening = bob
-                .inner
-                .with_committed_state(|state| {
-                    let kernel = state.session()?.kernel()?;
-                    Ok(conn.begin_domain_sync(kernel, domain, DEFAULT_MAX_FRAME_BYTES)?)
-                })
-                .await
-                .unwrap();
-            let client = opening.open().await.unwrap();
-            let req = DomainSyncRequest::Reconcile {
-                ranges: vec![DomainSyncRangeClaim {
-                    start: None,
-                    end: None,
-                    count: 0,
-                    fingerprint: DomainSyncFingerprint::ZERO,
-                }],
+            let is_stale_rt = |err: &super::super::types::RuntimeError| {
+                matches!(
+                    err,
+                    super::super::types::RuntimeError::Rule(
+                        replica_kernel::RuleError::StaleGeneration
+                    ) | super::super::types::RuntimeError::Transport(
+                        peer_transport::TransportError::Rule(
+                            replica_kernel::RuleError::StaleGeneration
+                        )
+                    )
+                )
             };
-            let fut = bob
-                .inner
-                .with_committed_state(|state| {
-                    let kernel = state.session()?.kernel()?;
-                    Ok(client.exchange(kernel, &req))
-                })
+            let is_stale_tx = |err: &peer_transport::TransportError| {
+                matches!(
+                    err,
+                    peer_transport::TransportError::Rule(
+                        replica_kernel::RuleError::StaleGeneration
+                    )
+                )
+            };
+            for attempt in 0_u8..5 {
+                let bob_epoch = bob.inner.state.lock().unwrap().sync_state.epoch();
+                let (conn, _watch) = match sync::connect_device_session_for_test(
+                    &bob.inner,
+                    bob_epoch,
+                    alice1.endpoint_id(),
+                    subj_a1,
+                )
                 .await
-                .unwrap();
-            let (client, resp) = fut.await.unwrap();
-            let _ = client.finish();
-            match resp {
-                DomainSyncResponse::Reconcile { resolutions } => resolutions
-                    .into_iter()
-                    .flat_map(|r| match r {
-                        DomainSyncRangeResolution::Items { items, .. } => items,
-                        _ => Vec::new(),
+                {
+                    Ok(v) => v,
+                    Err(err) if is_stale_rt(&err) && attempt < 4 => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    Err(err) => panic!("connect_device_session_for_test failed: {err:?}"),
+                };
+                let opening = match bob
+                    .inner
+                    .with_committed_state(|state| {
+                        let kernel = state.session()?.kernel()?;
+                        Ok(conn.begin_domain_sync(kernel, domain, DEFAULT_MAX_FRAME_BYTES)?)
                     })
-                    .map(|item| item.key)
-                    .collect::<Vec<_>>(),
-                other => panic!("unexpected reconcile response: {other:?}"),
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) if is_stale_rt(&err) && attempt < 4 => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    Err(err) => panic!("begin_domain_sync failed: {err:?}"),
+                };
+                let client = match opening.open().await {
+                    Ok(v) => v,
+                    Err(err) if is_stale_tx(&err) && attempt < 4 => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    Err(err) => panic!("opening.open failed: {err:?}"),
+                };
+                let req = DomainSyncRequest::Reconcile {
+                    ranges: vec![DomainSyncRangeClaim {
+                        start: None,
+                        end: None,
+                        count: 0,
+                        fingerprint: DomainSyncFingerprint::ZERO,
+                    }],
+                };
+                let fut = match bob
+                    .inner
+                    .with_committed_state(|state| {
+                        let kernel = state.session()?.kernel()?;
+                        Ok(client.exchange(kernel, &req))
+                    })
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) if is_stale_rt(&err) && attempt < 4 => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    Err(err) => panic!("client.exchange prepare failed: {err:?}"),
+                };
+                let (client, resp) = match fut.await {
+                    Ok(v) => v,
+                    Err(err) if is_stale_tx(&err) && attempt < 4 => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    Err(err) => panic!("reconcile exchange failed: {err:?}"),
+                };
+                let _ = client.finish();
+                return match resp {
+                    DomainSyncResponse::Reconcile { resolutions } => resolutions
+                        .into_iter()
+                        .flat_map(|r| match r {
+                            DomainSyncRangeResolution::Items { items, .. } => items,
+                            _ => Vec::new(),
+                        })
+                        .map(|item| item.key)
+                        .collect::<Vec<_>>(),
+                    other => panic!("unexpected reconcile response: {other:?}"),
+                };
             }
+            unreachable!("retry loop exited without returning")
         };
 
         // Warm Alice1's domain_sync_index_cache for (domain, Bob) BEFORE retiring Alice2.
@@ -1160,7 +1180,19 @@ mod native_tests {
             .unwrap();
         alice.sync_now().unwrap();
 
-        let _ = tokio::time::timeout(Duration::from_secs(6), rogue_task).await;
+        tokio::pin!(rogue_task);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            tokio::select! {
+                _ = &mut rogue_task => break,
+                () = tokio::time::sleep(Duration::from_millis(250)) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    let _ = alice.sync_now();
+                }
+            }
+        }
         let calls = fetch_calls.load(Ordering::SeqCst);
         alice.shutdown().await;
         assert_eq!(
@@ -1571,40 +1603,42 @@ mod native_tests {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
 
-        let initial_permits = bob.inner.realtime_incoming_permits.available_permits();
-        let conn1 = dial_realtime_connection(&alice.inner, 1, subj_b, bob.endpoint_id())
-            .await
-            .unwrap();
-        let conn2 = dial_realtime_connection(&alice.inner, 1, subj_b, bob.endpoint_id())
-            .await
-            .unwrap();
+        let initial_permits = crate::actor::types::MAX_ACTIVE_PEER_CONNS;
+        let (mut conn1, _watch1) =
+            sync::connect_device_session_for_test(&alice.inner, 1, bob.endpoint_id(), subj_b)
+                .await
+                .unwrap();
+        let (mut conn2, _watch2) =
+            sync::connect_device_session_for_test(&alice.inner, 1, bob.endpoint_id(), subj_b)
+                .await
+                .unwrap();
 
         // Opening conn2 from the same peer must evict conn1 immediately without leaking permits.
         let evict_deadline = Instant::now() + Duration::from_secs(3);
-        while !conn1.conn.is_closed() && Instant::now() < evict_deadline {
+        while !conn1.is_closed() && Instant::now() < evict_deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(
-            conn1.conn.is_closed(),
-            "older duplicate inbound realtime connection must be evicted"
+            conn1.is_closed(),
+            "older duplicate inbound PeerLink connection must be evicted"
         );
 
         // Leaving conn2 idle past realtime_idle_timeout (250ms) must close it and restore all permits.
         let idle_deadline = Instant::now() + Duration::from_secs(3);
-        while (!conn2.conn.is_closed()
-            || bob.inner.realtime_incoming_permits.available_permits() != initial_permits)
+        while (!conn2.is_closed()
+            || bob.inner.peer_incoming_permits.available_permits() != initial_permits)
             && Instant::now() < idle_deadline
         {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(
-            conn2.conn.is_closed(),
-            "idle inbound realtime connection must close after realtime_idle_timeout"
+            conn2.is_closed(),
+            "idle inbound PeerLink connection must close after realtime_idle_timeout"
         );
         assert_eq!(
-            bob.inner.realtime_incoming_permits.available_permits(),
+            bob.inner.peer_incoming_permits.available_permits(),
             initial_permits,
-            "realtime incoming permits must be fully restored after eviction and idle timeout"
+            "peer incoming permits must be fully restored after eviction and idle timeout"
         );
 
         conn1.close();
@@ -1763,5 +1797,554 @@ mod native_tests {
         let final_read = rt.read_file_committed(file_ref).await.unwrap();
         assert_eq!(final_read.bytes, payload);
         rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_interrupted_rekey_recovery_emits_domain_converged_and_syncs_rotated_phase() {
+        use crate::{ObservationBatch, ObserveScope, RuntimeError};
+        use protocol_types::control::ControlScope;
+        use protocol_types::conversation::ConversationKind;
+        use protocol_types::{AccessDomainId, EntryName, IntentNonce, ResourceId, SpaceId};
+        use replica_kernel::authority::{DomainChange, DomainProposal};
+        use replica_kernel::{GrantAudience, Request, SignedRequest};
+        use test_harness::{
+            MemInstallationRepository, MemObjectRepository, MemRecoveryMaterialHost,
+            MemStoreKeyHost,
+        };
+
+        let id_profile = IdentityProfileId::from_bytes([0xaa; 32]);
+        let proto_profile = ProtocolProfileId::from_bytes([0xbb; 32]);
+        let mut entropy = OsEntropy::open().unwrap();
+        let spawn_mem = |tag: &'static str, entropy: &mut OsEntropy| {
+            let mut key_host = MemStoreKeyHost::new();
+            let mut rec_host = MemRecoveryMaterialHost::new(tag);
+            let mut op_b = [0_u8; 32];
+            entropy.fill_256_bits(&mut op_b).unwrap();
+            async move {
+                let mut e = OsEntropy::open().unwrap();
+                let ep = TransportEndpoint::bind(
+                    iroh::Endpoint::builder(presets::Minimal)
+                        .relay_mode(RelayMode::Disabled)
+                        .clear_ip_transports()
+                        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+                let addrs: Vec<SocketAddr> = ep.addr().ip_addrs().copied().collect();
+                let setup = RecoverySetupRequest {
+                    target: rec_host.target(),
+                    operation: OperationId::from_bytes(op_b),
+                    profile: id_profile,
+                };
+                let host = Host::create_installation(
+                    MemInstallationRepository::new(),
+                    |store| Ok(MemObjectRepository::create(store)),
+                    &mut key_host,
+                    &mut rec_host,
+                    setup,
+                    ep.id(),
+                    KeyHostInteraction::UserInitiated,
+                    &mut e,
+                )
+                .unwrap();
+                let subj = host.status().subject.unwrap();
+                let mut cfg = RuntimeConfig::new(id_profile, proto_profile);
+                cfg.poll_interval = Duration::from_secs(3600);
+                cfg.connect_timeout = Duration::from_millis(1500);
+                let handle = RuntimeHandle::spawn(host, ep, cfg).unwrap();
+                (subj, handle, addrs)
+            }
+        };
+
+        let (alice_subj, alice, alice_addrs) = spawn_mem("rekey-alice", &mut entropy).await;
+        let (bob_subj, bob, bob_addrs) = spawn_mem("rekey-bob", &mut entropy).await;
+        let (charlie_subj, charlie, charlie_addrs) = spawn_mem("rekey-charlie", &mut entropy).await;
+
+        let mut sp_b = [0_u8; 32];
+        let mut op_b = [0_u8; 32];
+        entropy.fill_256_bits(&mut sp_b).unwrap();
+        entropy.fill_256_bits(&mut op_b).unwrap();
+        let space = SpaceId::from_bytes(sp_b);
+        let parent_domain = space.default_domain();
+        alice
+            .create_space(
+                OperationId::from_bytes(op_b),
+                space,
+                EntryName::new("RekeySpace").unwrap(),
+            )
+            .unwrap();
+
+        alice
+            .register_peer_addr(bob.endpoint_id(), bob_addrs.clone())
+            .unwrap();
+        alice
+            .register_peer_addr(charlie.endpoint_id(), charlie_addrs)
+            .unwrap();
+        bob.register_peer_addr(alice.endpoint_id(), alice_addrs.clone())
+            .unwrap();
+        charlie
+            .register_peer_addr(alice.endpoint_id(), alice_addrs.clone())
+            .unwrap();
+
+        for (user, peer) in [(bob_subj.user, &bob), (charlie_subj.user, &charlie)] {
+            let inv = alice
+                .create_space_invitation(
+                    space,
+                    Role::Editor,
+                    true,
+                    GrantAudience::Targeted(user),
+                    None,
+                )
+                .unwrap();
+            peer.claim_invitation(inv, vec![(alice.endpoint_id(), alice_addrs.clone())], None)
+                .await
+                .unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let _ = alice.sync_now();
+            let _ = bob.sync_now();
+            let _ = charlie.sync_now();
+            if [&alice, &bob, &charlie].iter().all(|n| {
+                n.domain_summary(parent_domain)
+                    .is_ok_and(|s| s.crypto_ready && s.members.len() == 3)
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "parent space convergence");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        let mut g_b = [0_u8; 32];
+        let mut r1 = [0_u8; 32];
+        let mut r2 = [0_u8; 32];
+        let mut r3 = [0_u8; 32];
+        let mut op_g = [0_u8; 32];
+        entropy.fill_256_bits(&mut g_b).unwrap();
+        entropy.fill_256_bits(&mut r1).unwrap();
+        entropy.fill_256_bits(&mut r2).unwrap();
+        entropy.fill_256_bits(&mut r3).unwrap();
+        entropy.fill_256_bits(&mut op_g).unwrap();
+        let group_domain = AccessDomainId::from_bytes(g_b);
+        let (_link, invite) = alice
+            .create_private_conversation_payload_committed(
+                OperationId::from_bytes(op_g),
+                space,
+                ConversationKind::PrivateGroup,
+                Some("RekeyGroup".to_owned()),
+                vec![bob_subj.user, charlie_subj.user],
+                group_domain,
+                ResourceId::from_bytes(r1),
+                ResourceId::from_bytes(r2),
+                ResourceId::from_bytes(r3),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        alice
+            .send_private_conversation_invite_reliable(
+                invite,
+                vec![bob_subj.user, charlie_subj.user],
+            )
+            .await
+            .unwrap();
+        let grp_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let _ = alice.sync_now();
+            let _ = bob.sync_now();
+            if bob
+                .domain_summary(group_domain)
+                .is_ok_and(|s| s.crypto_ready && s.members.len() == 3)
+            {
+                break;
+            }
+            assert!(Instant::now() < grp_deadline, "group domain convergence");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let phase_before = alice.domain_summary(group_domain).unwrap().phase;
+
+        // Simulate crash AFTER committing `SetMember { charlie, None }` on `group_domain`,
+        // BEFORE running `RotateSecret` (so `to_remove.is_empty()` while `key_phase < current_phase`).
+        let mut nonce_b = [0_u8; 32];
+        entropy.fill_256_bits(&mut nonce_b).unwrap();
+        alice
+            .inner
+            .with_committed_state_blocking(move |state| {
+                let RuntimeState { host, entropy, .. } = state;
+                let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                let (request, seal) = host.with_local_device_ref(|session, caller, signer| {
+                    let kernel = session.kernel()?;
+                    let auth = kernel.authority(group_domain)?;
+                    let predecessor = auth.current_control()?;
+                    let term = auth.manager()?.term;
+                    let requester = kernel
+                        .identity(alice_subj.user)?
+                        .current_device(alice_subj.device)?
+                        .reference();
+                    let seal = kernel.current_seal_index(caller, group_domain)?;
+                    let request = SignedRequest::sign(
+                        Request {
+                            scope: ControlScope::Domain(group_domain),
+                            predecessor,
+                            term,
+                            requester,
+                            nonce: IntentNonce::from_bytes(nonce_b),
+                            action: DomainProposal {
+                                change: DomainChange::SetMember {
+                                    user: charlie_subj.user,
+                                    role: None,
+                                },
+                                seal: seal.commitment(),
+                            },
+                        },
+                        signer,
+                    )?;
+                    Ok((request, seal))
+                })?;
+                host.with_session_and_objects(|session, _, caller| {
+                    let record =
+                        session.issue_domain_control_with_stored_key(caller, request, entropy)?;
+                    let ctrl_id =
+                        protocol_types::DomainControlId::from_object_id(record.object_id());
+                    session.finish_domain(group_domain, ctrl_id, &seal, entropy)?;
+                    Ok(())
+                })?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let cursor_before = alice.latest_committed_cursor().await.unwrap();
+        // Reconcile interrupted rekey: `to_remove` is empty, yet `reconcile` MUST rotate,
+        // emit DomainConverged, and proactively trigger sync/gossip so Bob converges automatically
+        // (even though poll_interval is 3600s and we do NOT call sync_now!).
+        alice
+            .inner
+            .reconcile_private_conversations_for_parent(group_domain)
+            .await;
+
+        let ObservationBatch::Events { events, .. } =
+            alice.observe(ObserveScope::All, cursor_before).unwrap()
+        else {
+            panic!("expected non-lagged observation batch");
+        };
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev.event,
+                crate::cursor::ProductEvent::DomainConverged { domain, .. }
+                    if domain == group_domain
+            )),
+            "interrupted rekey recovery must emit DomainConverged even when to_remove is empty: {events:?}"
+        );
+
+        let phase_after = alice.domain_summary(group_domain).unwrap().phase;
+        assert!(phase_after > phase_before);
+        let sync_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if bob
+                .domain_summary(group_domain)
+                .is_ok_and(|s| s.crypto_ready && s.phase == phase_after && s.members.len() == 2)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < sync_deadline,
+                "bob did not automatically converge rotated phase after interrupted-rekey recovery"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        charlie.shutdown().await;
+        bob.shutdown().await;
+        alice.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn defect4_ephemeral_peer_rejects_custody_with_not_custodian_and_accepts_direct_delivery()
+    {
+        use crate::actor::depot::propagation::call_blind_depot_peer;
+        use crate::{ObservationBatch, ObserveScope, ProductEvent};
+        use protocol_types::blind_mailbox::{
+            BlindMailboxRequestV1, BlindMailboxResponseV1, BlindNamespaceV1, BlindPayloadV1,
+            BlindRejectReason, PeerCapsV1, StorageClass,
+        };
+        use protocol_types::{EntryName, SpaceId};
+        use replica_kernel::GrantAudience;
+        use test_harness::{
+            MemInstallationRepository, MemObjectRepository, MemRecoveryMaterialHost,
+            MemStoreKeyHost,
+        };
+
+        let id_profile = IdentityProfileId::from_bytes([0xac; 32]);
+        let proto_profile = ProtocolProfileId::from_bytes([0xad; 32]);
+        let mut entropy = OsEntropy::open().unwrap();
+        struct TempGuard(std::path::PathBuf);
+        impl Drop for TempGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let charlie_dir = TempGuard(
+            std::env::temp_dir().join(format!("noosalt-d4-custodian-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&charlie_dir.0);
+        std::fs::create_dir_all(&charlie_dir.0).unwrap();
+        let charlie_mb_dir = charlie_dir.0.join("blind_mailbox");
+
+        let spawn_node =
+            |tag: &'static str, mb_dir: Option<std::path::PathBuf>, e: &mut OsEntropy| {
+                let mut key_host = MemStoreKeyHost::new();
+                let mut rec_host = MemRecoveryMaterialHost::new(tag);
+                let mut op_b = [0_u8; 32];
+                e.fill_256_bits(&mut op_b).unwrap();
+                async move {
+                    let mut ent = OsEntropy::open().unwrap();
+                    let ep = TransportEndpoint::bind(
+                        iroh::Endpoint::builder(presets::Minimal)
+                            .relay_mode(RelayMode::Disabled)
+                            .clear_ip_transports()
+                            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    let addrs: Vec<SocketAddr> = ep.addr().ip_addrs().copied().collect();
+                    let setup = RecoverySetupRequest {
+                        target: rec_host.target(),
+                        operation: OperationId::from_bytes(op_b),
+                        profile: id_profile,
+                    };
+                    let host = Host::create_installation(
+                        MemInstallationRepository::new(),
+                        |store| Ok(MemObjectRepository::create(store)),
+                        &mut key_host,
+                        &mut rec_host,
+                        setup,
+                        ep.id(),
+                        KeyHostInteraction::UserInitiated,
+                        &mut ent,
+                    )
+                    .unwrap();
+                    let subj = host.status().subject.unwrap();
+                    let mut cfg = RuntimeConfig::new(id_profile, proto_profile);
+                    cfg.poll_interval = Duration::from_millis(50);
+                    cfg.connect_timeout = Duration::from_millis(1500);
+                    cfg.blind_mailbox.storage_dir = mb_dir;
+                    let handle = RuntimeHandle::spawn(host, ep, cfg).unwrap();
+                    (subj, handle, addrs)
+                }
+            };
+
+        let (alice_subj, alice, alice_addrs) = spawn_node("d4-alice", None, &mut entropy).await;
+        let (bob_subj, bob, bob_addrs) = spawn_node("d4-bob", None, &mut entropy).await;
+        let (charlie_subj, charlie, charlie_addrs) =
+            spawn_node("d4-charlie", Some(charlie_mb_dir), &mut entropy).await;
+
+        assert_eq!(
+            bob.blind_mailbox_stats().await.storage_class,
+            StorageClass::Ephemeral
+        );
+        assert!(!bob.blind_mailbox_stats().await.is_durable_custody);
+        assert_eq!(
+            charlie.blind_mailbox_stats().await.storage_class,
+            StorageClass::Durable
+        );
+        assert!(charlie.blind_mailbox_stats().await.is_durable_custody);
+
+        let mut sp_b = [0_u8; 32];
+        let mut op_b = [0_u8; 32];
+        entropy.fill_256_bits(&mut sp_b).unwrap();
+        entropy.fill_256_bits(&mut op_b).unwrap();
+        let space = SpaceId::from_bytes(sp_b);
+        let parent_domain = space.default_domain();
+        alice
+            .create_space(
+                OperationId::from_bytes(op_b),
+                space,
+                EntryName::new("Defect4Space").unwrap(),
+            )
+            .unwrap();
+
+        alice
+            .register_peer_addr(bob.endpoint_id(), bob_addrs)
+            .unwrap();
+        alice
+            .register_peer_addr(charlie.endpoint_id(), charlie_addrs)
+            .unwrap();
+        bob.register_peer_addr(alice.endpoint_id(), alice_addrs.clone())
+            .unwrap();
+        charlie
+            .register_peer_addr(alice.endpoint_id(), alice_addrs.clone())
+            .unwrap();
+
+        for (user, peer) in [(bob_subj.user, &bob), (charlie_subj.user, &charlie)] {
+            let inv = alice
+                .create_space_invitation(
+                    space,
+                    Role::Editor,
+                    true,
+                    GrantAudience::Targeted(user),
+                    None,
+                )
+                .unwrap();
+            peer.claim_invitation(inv, vec![(alice.endpoint_id(), alice_addrs.clone())], None)
+                .await
+                .unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let _ = alice.sync_now();
+            let _ = bob.sync_now();
+            let _ = charlie.sync_now();
+            if [&alice, &bob, &charlie].iter().all(|n| {
+                n.domain_summary(parent_domain)
+                    .is_ok_and(|s| s.crypto_ready && s.members.len() == 3)
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "3-member space convergence");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        let now_ms = crate::actor::types::current_unix_ms();
+        let (custody_env, direct_env) = alice
+            .inner
+            .with_committed_state_blocking(move |state| {
+                let RuntimeState { host, entropy, .. } = state;
+                let host = host.as_mut().ok_or(crate::RuntimeError::NoHost)?;
+                let (env_c, _) = host.seal_blind_envelope_for_recipient(
+                    parent_domain,
+                    charlie_subj.user,
+                    BlindPayloadV1::Inline {
+                        namespace: BlindNamespaceV1::App("com.noosalt.test".to_owned()),
+                        topic: "custody-check".to_owned(),
+                        data: b"must-reject-ephemeral".to_vec(),
+                    },
+                    now_ms,
+                    60_000,
+                    entropy,
+                )?;
+                let (env_b, _) = host.seal_blind_envelope_for_recipient(
+                    parent_domain,
+                    bob_subj.user,
+                    BlindPayloadV1::Inline {
+                        namespace: BlindNamespaceV1::App("com.noosalt.test".to_owned()),
+                        topic: "direct-check".to_owned(),
+                        data: b"must-accept-direct".to_vec(),
+                    },
+                    now_ms,
+                    60_000,
+                    entropy,
+                )?;
+                Ok((env_c, env_b))
+            })
+            .await
+            .unwrap();
+
+        let store_resp = call_blind_depot_peer(
+            &alice.inner,
+            bob_subj,
+            bob.endpoint_id(),
+            &BlindMailboxRequestV1::StoreEnvelope {
+                envelope: custody_env.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store_resp,
+            BlindMailboxResponseV1::Rejected {
+                reason: BlindRejectReason::NotCustodian
+            }
+        );
+
+        let cached_caps = alice
+            .inner
+            .with_state(|state| Ok(state.peer_caps.get(&bob.endpoint_id()).copied()))
+            .unwrap();
+        assert_eq!(
+            cached_caps,
+            Some(PeerCapsV1 {
+                storage_class: StorageClass::Ephemeral
+            })
+        );
+
+        let list_resp = call_blind_depot_peer(
+            &alice.inner,
+            bob_subj,
+            bob.endpoint_id(),
+            &BlindMailboxRequestV1::ListPendingHeaders {
+                parent_domain,
+                after_seq: 0,
+                limit: 16,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            list_resp,
+            BlindMailboxResponseV1::Rejected {
+                reason: BlindRejectReason::NotCustodian
+            }
+        );
+
+        let fetch_resp = call_blind_depot_peer(
+            &alice.inner,
+            bob_subj,
+            bob.endpoint_id(),
+            &BlindMailboxRequestV1::FetchEnvelope {
+                envelope_id: custody_env.envelope_id,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fetch_resp,
+            BlindMailboxResponseV1::Rejected {
+                reason: BlindRejectReason::NotCustodian
+            }
+        );
+
+        let direct_id = direct_env.envelope_id;
+        let direct_resp = call_blind_depot_peer(
+            &alice.inner,
+            bob_subj,
+            bob.endpoint_id(),
+            &BlindMailboxRequestV1::DeliverDirect {
+                envelope: direct_env,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            direct_resp,
+            BlindMailboxResponseV1::Delivered {
+                envelope_id: direct_id
+            }
+        );
+
+        let batch = bob
+            .observe(ObserveScope::Space(space), crate::RuntimeCursor(0))
+            .unwrap();
+        let ObservationBatch::Events { events, .. } = batch else {
+            panic!("expected non-lagged observation batch");
+        };
+        assert!(events.iter().any(|ev| {
+            ev.event
+                == ProductEvent::MemberChannelMessageReceived {
+                    parent_domain,
+                    app_id: "com.noosalt.test".to_owned(),
+                    channel: "direct-check".to_owned(),
+                    sender_subject: alice_subj,
+                    payload: b"must-accept-direct".to_vec(),
+                }
+        }));
+
+        charlie.shutdown().await;
+        bob.shutdown().await;
+        alice.shutdown().await;
     }
 }

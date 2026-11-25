@@ -1230,6 +1230,7 @@ impl Replay {
                 Some(OutboxPhase::NeedsResync) => 2,
                 Some(OutboxPhase::Completed) => 3,
                 Some(OutboxPhase::FailedClosed) => 4,
+                Some(OutboxPhase::Rejected(_)) => 5,
             }
         };
 

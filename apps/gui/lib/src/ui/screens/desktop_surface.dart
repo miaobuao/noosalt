@@ -57,6 +57,7 @@ class DesktopSurfaceState extends State<DesktopSurface>
   Map<String, String> _tokens = const {};
   Map<String, Object?> _env = const {};
   bool _isDark = false;
+  VoidCallback? _unsubServiceEvents;
 
   HostRpcDispatcher? get dispatcher => _dispatcher;
   AppWebSurfaceTransport? get transport => _transport;
@@ -75,6 +76,15 @@ class DesktopSurfaceState extends State<DesktopSurface>
     );
     widget.controller.addListener(_onControllerChanged);
     widget.controller.rootModalDepth.addListener(_onRootModalDepthChanged);
+    _unsubServiceEvents = widget.controller.addServiceEventListener(
+      widget.nodeId,
+      _onServiceEvent,
+    );
+  }
+
+  void _onServiceEvent(ServiceEventDto ev) {
+    if (_disposed) return;
+    _dispatcher?.dispatchServiceEvent(ev);
   }
 
   void _onRootModalDepthChanged() {
@@ -103,8 +113,13 @@ class DesktopSurfaceState extends State<DesktopSurface>
       oldWidget.controller.rootModalDepth.removeListener(
         _onRootModalDepthChanged,
       );
+      _unsubServiceEvents?.call();
       widget.controller.addListener(_onControllerChanged);
       widget.controller.rootModalDepth.addListener(_onRootModalDepthChanged);
+      _unsubServiceEvents = widget.controller.addServiceEventListener(
+        widget.nodeId,
+        _onServiceEvent,
+      );
       _lastSpaceEventSeq = widget.controller.spaceEventSeqForNode(
         widget.nodeId,
       );
@@ -131,6 +146,8 @@ class DesktopSurfaceState extends State<DesktopSurface>
   @override
   void dispose() {
     _disposed = true;
+    _unsubServiceEvents?.call();
+    _unsubServiceEvents = null;
     widget.controller.removeListener(_onControllerChanged);
     widget.controller.rootModalDepth.removeListener(_onRootModalDepthChanged);
     unawaited(_closeAllProcesses(nodeId: widget.nodeId));

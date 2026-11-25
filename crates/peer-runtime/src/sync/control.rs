@@ -383,7 +383,7 @@ pub(super) async fn drain_outbox_over_link<
                 }
                 state.emit(ProductEvent::OutboxUpdated {
                     operation: op,
-                    phase,
+                    phase: phase.clone(),
                 });
                 if retired {
                     if let Some(subject) = retired_subject {
@@ -404,6 +404,7 @@ pub(super) async fn drain_outbox_over_link<
     if !accepted_domains.is_empty() || accepted_user {
         inner.reconcile_gossip_topics();
         for domain in accepted_domains {
+            inner.evict_unauthorized_peers(domain);
             inner.notify_domain_gossip(domain, SyncHintKind::DomainControlUpdated);
         }
         if accepted_user {

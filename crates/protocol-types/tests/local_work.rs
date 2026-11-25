@@ -99,19 +99,27 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
         LocalRecordPurpose::AppPin,
         LocalRecordPurpose::AppVarEntry,
         LocalRecordPurpose::LocalFsEntry,
+        LocalRecordPurpose::SessionSnapshot,
+        LocalRecordPurpose::KeyDistributionShard,
+        LocalRecordPurpose::WriteResourceGrant,
+        LocalRecordPurpose::ConversationLink,
+        LocalRecordPurpose::ConversationReceiptState,
+        LocalRecordPurpose::BlindOutbox,
+        LocalRecordPurpose::BlindDepotCursor,
     ]
     .into_iter()
     .enumerate()
     {
         let tag = u8::try_from(tag).unwrap();
-        assert_eq!(purpose.to_canonical_bytes(), [tag]);
+        let expected = if tag < 24 { vec![tag] } else { vec![0x18, tag] };
+        assert_eq!(purpose.to_canonical_bytes(), expected);
         assert_eq!(
-            LocalRecordPurpose::from_canonical_bytes(&[tag]),
+            LocalRecordPurpose::from_canonical_bytes(&expected),
             Ok(purpose)
         );
     }
-    for unknown in [24, 25, 0x20, 0xf6] {
-        assert!(LocalRecordPurpose::from_canonical_bytes(&[unknown]).is_err());
+    for unknown in [vec![24], vec![25], vec![0x18, 31], vec![0x20], vec![0xf6]] {
+        assert!(LocalRecordPurpose::from_canonical_bytes(&unknown).is_err());
     }
     let raw = [0x91; 32];
     let space = SpaceId::from_bytes(raw);

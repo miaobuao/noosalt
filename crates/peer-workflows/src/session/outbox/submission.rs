@@ -1,7 +1,8 @@
 use protocol_crypto::EntropySource;
 use protocol_types::control::ControlScope;
 use protocol_types::{
-    DomainControlId, IdentityProfileId, OperationId, ProtocolProfileId, UserControlId, UserId,
+    DomainControlId, IdentityProfileId, OperationId, ProtocolProfileId, Subject, UserControlId,
+    UserId,
 };
 use replica_kernel::authority::{DomainChange, DomainProposal, Role};
 use replica_kernel::replication::{ManagementSubmitRequest, ManagementSubmitResponse};
@@ -36,9 +37,11 @@ impl<R: Repository> ResourceSession<R> {
         if entry.requester != subject {
             return Err(RuleError::WrongSubject.into());
         }
-        match entry.phase {
+        match &entry.phase {
             OutboxPhase::Completed => return Ok(None),
-            OutboxPhase::FailedClosed => return Err(IntentError::OutboxRejected),
+            OutboxPhase::FailedClosed | OutboxPhase::Rejected(_) => {
+                return Err(IntentError::OutboxRejected);
+            }
             OutboxPhase::Prepared | OutboxPhase::NeedsResync => {}
         }
 
@@ -550,7 +553,6 @@ impl<R: Repository> ResourceSession<R> {
         if self.locked {
             return Err(RuleError::Locked.into());
         }
-        let caller_subject = self.kernel()?.caller_subject(caller)?;
         let scope = match &request {
             ManagementSubmitRequest::User(req) => req.body.scope,
             ManagementSubmitRequest::Domain { request, .. } => request.body.scope,
@@ -558,6 +560,86 @@ impl<R: Repository> ResourceSession<R> {
         let peer = self
             .kernel()?
             .check_replica_management_scope(session, connection, scope)?;
+
+        self.receive_management_request_for_peer(
+            caller,
+            peer,
+            expected_identity_profile,
+            default_protocol_profile,
+            request,
+            now_unix_secs,
+            entropy,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
+    pub fn receive_domain_management_request_from_verified_peer(
+        &mut self,
+        caller: &Caller,
+        peer: Subject,
+        expected_identity_profile: IdentityProfileId,
+        default_protocol_profile: ProtocolProfileId,
+        request: ManagementSubmitRequest,
+        now_unix_secs: u64,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ManagementSubmitResponse, IntentError> {
+        if self.locked {
+            return Err(RuleError::Locked.into());
+        }
+        let domain = match &request {
+            ManagementSubmitRequest::Domain { request, .. }
+                if request.body.requester.subject == peer =>
+            {
+                let ControlScope::Domain(domain) = request.body.scope else {
+                    return Ok(ManagementSubmitResponse::Rejected);
+                };
+                domain
+            }
+            _ => return Ok(ManagementSubmitResponse::Rejected),
+        };
+        let peer_ok = {
+            let kernel = self.kernel()?;
+            kernel
+                .identity(peer.user)
+                .and_then(|id| id.current_device(peer.device))
+                .is_ok()
+                && kernel
+                    .authority(domain)
+                    .and_then(|auth| auth.can_read_content(peer.user))
+                    .is_ok()
+        };
+        if !peer_ok {
+            return Ok(ManagementSubmitResponse::Rejected);
+        }
+        self.receive_management_request_for_peer(
+            caller,
+            peer,
+            expected_identity_profile,
+            default_protocol_profile,
+            request,
+            now_unix_secs,
+            entropy,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
+    fn receive_management_request_for_peer(
+        &mut self,
+        caller: &Caller,
+        peer: Subject,
+        expected_identity_profile: IdentityProfileId,
+        default_protocol_profile: ProtocolProfileId,
+        request: ManagementSubmitRequest,
+        now_unix_secs: u64,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ManagementSubmitResponse, IntentError> {
+        let caller_subject = self.kernel()?.caller_subject(caller)?;
 
         match request {
             ManagementSubmitRequest::User(req) => {

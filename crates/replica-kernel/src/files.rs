@@ -8,6 +8,7 @@ mod eligibility;
 mod fact;
 mod history;
 mod linear;
+mod log;
 mod proposal;
 
 pub(crate) use basis::{ResourceHistoryBasis, SettledEpoch};
@@ -21,4 +22,5 @@ pub(crate) use history::{
 };
 pub use history::{ValidatedResourceSeal, ValidatedResourceSealChain, ValidatedSeal};
 pub use linear::LinearFileHistory;
+pub use log::{LogBodyRef, LogFact, LogHistory, LogSegment};
 pub use proposal::FileVersionProposal;

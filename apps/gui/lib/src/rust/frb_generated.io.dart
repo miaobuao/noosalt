@@ -7,6 +7,7 @@ import 'api.dart';
 import 'api/dto/accounts.dart';
 import 'api/dto/common.dart';
 import 'api/dto/runtime.dart';
+import 'api/dto/services.dart';
 import 'api/dto/shell.dart';
 import 'api/dto/space.dart';
 import 'api/dto/vfs.dart';
@@ -245,6 +246,9 @@ abstract class GuiBridgeLibApiImplPlatform
   List<ProcessSummaryDto> dco_decode_list_process_summary_dto(dynamic raw);
 
   @protected
+  List<ServiceEventDto> dco_decode_list_service_event_dto(dynamic raw);
+
+  @protected
   List<ServiceSpecDto> dco_decode_list_service_spec_dto(dynamic raw);
 
   @protected
@@ -358,6 +362,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
+
+  @protected
   PackageAvailabilityDto dco_decode_package_availability_dto(dynamic raw);
 
   @protected
@@ -392,6 +399,18 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   RecoveryCardPreviewDto dco_decode_recovery_card_preview_dto(dynamic raw);
+
+  @protected
+  SaveAsStreamSessionDto dco_decode_save_as_stream_session_dto(dynamic raw);
+
+  @protected
+  ServiceCallResponseDto dco_decode_service_call_response_dto(dynamic raw);
+
+  @protected
+  ServiceConnectionInfoDto dco_decode_service_connection_info_dto(dynamic raw);
+
+  @protected
+  ServiceEventDto dco_decode_service_event_dto(dynamic raw);
 
   @protected
   ServiceSpecDto dco_decode_service_spec_dto(dynamic raw);
@@ -463,10 +482,16 @@ abstract class GuiBridgeLibApiImplPlatform
   VfsStatDto dco_decode_vfs_stat_dto(dynamic raw);
 
   @protected
+  VfsWriteChunkAckDto dco_decode_vfs_write_chunk_ack_dto(dynamic raw);
+
+  @protected
   VfsWritePolicyDto dco_decode_vfs_write_policy_dto(dynamic raw);
 
   @protected
   VfsWritePolicyKindDto dco_decode_vfs_write_policy_kind_dto(dynamic raw);
+
+  @protected
+  VfsWriteSessionDto dco_decode_vfs_write_session_dto(dynamic raw);
 
   @protected
   WatchBatchDto dco_decode_watch_batch_dto(dynamic raw);
@@ -762,6 +787,11 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  List<ServiceEventDto> sse_decode_list_service_event_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<ServiceSpecDto> sse_decode_list_service_spec_dto(
     SseDeserializer deserializer,
   );
@@ -901,6 +931,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer);
+
+  @protected
   PackageAvailabilityDto sse_decode_package_availability_dto(
     SseDeserializer deserializer,
   );
@@ -949,6 +982,24 @@ abstract class GuiBridgeLibApiImplPlatform
   RecoveryCardPreviewDto sse_decode_recovery_card_preview_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  SaveAsStreamSessionDto sse_decode_save_as_stream_session_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ServiceCallResponseDto sse_decode_service_call_response_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ServiceConnectionInfoDto sse_decode_service_connection_info_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ServiceEventDto sse_decode_service_event_dto(SseDeserializer deserializer);
 
   @protected
   ServiceSpecDto sse_decode_service_spec_dto(SseDeserializer deserializer);
@@ -1026,12 +1077,22 @@ abstract class GuiBridgeLibApiImplPlatform
   VfsStatDto sse_decode_vfs_stat_dto(SseDeserializer deserializer);
 
   @protected
+  VfsWriteChunkAckDto sse_decode_vfs_write_chunk_ack_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   VfsWritePolicyDto sse_decode_vfs_write_policy_dto(
     SseDeserializer deserializer,
   );
 
   @protected
   VfsWritePolicyKindDto sse_decode_vfs_write_policy_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  VfsWriteSessionDto sse_decode_vfs_write_session_dto(
     SseDeserializer deserializer,
   );
 
@@ -1419,6 +1480,12 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_list_service_event_dto(
+    List<ServiceEventDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_service_spec_dto(
     List<ServiceSpecDto> self,
     SseSerializer serializer,
@@ -1584,6 +1651,12 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_opt_list_prim_u_8_strict(
+    Uint8List? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_package_availability_dto(
     PackageAvailabilityDto self,
     SseSerializer serializer,
@@ -1646,6 +1719,30 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_recovery_card_preview_dto(
     RecoveryCardPreviewDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_save_as_stream_session_dto(
+    SaveAsStreamSessionDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_service_call_response_dto(
+    ServiceCallResponseDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_service_connection_info_dto(
+    ServiceConnectionInfoDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_service_event_dto(
+    ServiceEventDto self,
     SseSerializer serializer,
   );
 
@@ -1755,6 +1852,12 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_encode_vfs_stat_dto(VfsStatDto self, SseSerializer serializer);
 
   @protected
+  void sse_encode_vfs_write_chunk_ack_dto(
+    VfsWriteChunkAckDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_vfs_write_policy_dto(
     VfsWritePolicyDto self,
     SseSerializer serializer,
@@ -1763,6 +1866,12 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_vfs_write_policy_kind_dto(
     VfsWritePolicyKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_vfs_write_session_dto(
+    VfsWriteSessionDto self,
     SseSerializer serializer,
   );
 

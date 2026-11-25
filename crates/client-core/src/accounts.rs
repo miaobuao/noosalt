@@ -296,7 +296,7 @@ fn generate_account_id() -> Result<String, ClientError> {
     Ok(hex::encode(&raw[..ACCOUNT_ID_BYTES]))
 }
 
-fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
         u64::try_from(

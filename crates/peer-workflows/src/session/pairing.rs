@@ -473,10 +473,12 @@ impl<R: Repository> ResourceSession<R> {
         }
         if state.phase == ApproverPairingPhase::Approved {
             if let Some(op) = state.operation
-                && self
-                    .outbox
-                    .get(op)
-                    .is_some_and(|entry| entry.phase == OutboxPhase::FailedClosed)
+                && self.outbox.get(op).is_some_and(|entry| {
+                    matches!(
+                        entry.phase,
+                        OutboxPhase::FailedClosed | OutboxPhase::Rejected(_)
+                    )
+                })
             {
                 return Ok(PairingPollResponse::Rejected);
             }

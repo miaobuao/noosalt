@@ -18,7 +18,7 @@ pub use protocol_types::fact::SignedFactEnvelopeV1 as SignedResourceFact;
 use crate::keys::PhaseSecretBinding;
 use crate::{DeviceRef, RuleError};
 
-use super::{DirectoryChange, FileContentRef};
+use super::{DirectoryChange, FileContentRef, LogFact};
 
 #[cfg(test)]
 #[path = "fact/test_support.rs"]
@@ -56,6 +56,7 @@ impl FileVersion {
 pub enum ResourceMetadata {
     File(FileVersion),
     Directory(DirectoryChange),
+    AppendLog(LogFact),
 }
 
 impl ResourceMetadata {
@@ -63,6 +64,7 @@ impl ResourceMetadata {
         match self {
             Self::File(_) => ResourceKind::File,
             Self::Directory(_) => ResourceKind::Directory,
+            Self::AppendLog(_) => ResourceKind::AppendLog,
         }
     }
 }
@@ -88,6 +90,11 @@ impl WireValue for ResourceMetadata {
                 self.kind().encode(encoder);
                 change.encode(encoder);
             }
+            Self::AppendLog(log_fact) => {
+                encoder.array(2);
+                self.kind().encode(encoder);
+                log_fact.encode(encoder);
+            }
         }
     }
 
@@ -100,6 +107,7 @@ impl WireValue for ResourceMetadata {
                 write_policy: decoder.optional()?,
             })),
             (2, ResourceKind::Directory) => Ok(Self::Directory(DirectoryChange::decode(decoder)?)),
+            (2, ResourceKind::AppendLog) => Ok(Self::AppendLog(LogFact::decode(decoder)?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -142,8 +150,11 @@ impl ResourceFact {
             ResourceMetadata::Directory(
                 DirectoryChange::Initialize { write_policy }
                 | DirectoryChange::InitializeSpace { write_policy, .. },
-            ) => Some(*write_policy),
-            ResourceMetadata::Directory(_) => None,
+            )
+            | ResourceMetadata::AppendLog(LogFact::Initialize { write_policy }) => {
+                Some(*write_policy)
+            }
+            ResourceMetadata::Directory(_) | ResourceMetadata::AppendLog(_) => None,
         }
     }
 }

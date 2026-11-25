@@ -152,7 +152,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 OutboxExecution::Queued(status) => {
                     events.append(ProductEvent::OutboxUpdated {
                         operation: status.id,
-                        phase: status.phase,
+                        phase: status.phase.clone(),
                     });
                 }
             }
@@ -267,7 +267,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 OutboxExecution::Queued(status) => {
                     events.append(ProductEvent::OutboxUpdated {
                         operation: status.id,
-                        phase: status.phase,
+                        phase: status.phase.clone(),
                     });
                 }
             }

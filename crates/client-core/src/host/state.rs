@@ -16,6 +16,8 @@ use space_apps::{ProcessManager, SpaceIconCache};
 #[cfg(not(target_arch = "wasm32"))]
 use space_shell::{ShellSession, TerminalSession};
 
+use super::service_bus::ServiceBusState;
+use super::streaming::StreamingSessionRegistry;
 use crate::accounts::AccountBinding;
 use crate::error::ClientError;
 #[cfg(target_arch = "wasm32")]
@@ -35,6 +37,17 @@ pub(super) type NodeVfsParts = (
     NodeDirectory,
     HostRuntimeHandle,
     Arc<ProcessManager<HostRepo, HostObjects>>,
+);
+pub(super) type NodeEventParts = (
+    HostRuntimeHandle,
+    Arc<ProcessManager<HostRepo, HostObjects>>,
+    Arc<ServiceBusState>,
+);
+pub(super) type NodeStreamingParts = (
+    NodeDirectory,
+    HostRuntimeHandle,
+    Arc<ProcessManager<HostRepo, HostObjects>>,
+    Arc<StreamingSessionRegistry>,
 );
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -180,6 +193,8 @@ pub(super) struct NodeEntry {
     pub(super) relay_enabled: bool,
     pub(super) handle: RuntimeHandle<HostRepo, HostObjects>,
     pub(super) vfs_apps: Arc<ProcessManager<HostRepo, HostObjects>>,
+    pub(super) service_bus: Arc<ServiceBusState>,
+    pub(super) streaming: Arc<StreamingSessionRegistry>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) shell_state: Arc<ShellRuntimeState>,
     pub(super) space_icon_cache: Arc<SpaceIconCache>,
@@ -193,6 +208,8 @@ pub(super) struct NodeEntry {
 impl Drop for NodeEntry {
     fn drop(&mut self) {
         self.vfs_apps.invalidate_all();
+        self.service_bus.clear();
+        self.streaming.clear_sync();
         if let Some(lease) = self.lease.take() {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -412,6 +429,57 @@ pub(super) fn get_node_vfs(node_id: u64) -> Result<NodeVfsParts, ClientError> {
         entry.data_dir.clone(),
         entry.handle.clone(),
         Arc::clone(&entry.vfs_apps),
+    ))
+}
+
+pub(super) fn get_node_service_bus(node_id: u64) -> Result<Arc<ServiceBusState>, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok(Arc::clone(&entry.service_bus))
+}
+
+pub(super) fn get_node_streaming(node_id: u64) -> Result<NodeStreamingParts, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok((
+        entry.data_dir.clone(),
+        entry.handle.clone(),
+        Arc::clone(&entry.vfs_apps),
+        Arc::clone(&entry.streaming),
+    ))
+}
+
+pub(super) fn get_node_streaming_registry(
+    node_id: u64,
+) -> Result<(HostRuntimeHandle, Arc<StreamingSessionRegistry>), ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok((entry.handle.clone(), Arc::clone(&entry.streaming)))
+}
+
+pub(super) fn get_node_event_parts(node_id: u64) -> Result<NodeEventParts, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok((
+        entry.handle.clone(),
+        Arc::clone(&entry.vfs_apps),
+        Arc::clone(&entry.service_bus),
     ))
 }
 

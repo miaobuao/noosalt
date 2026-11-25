@@ -209,6 +209,55 @@ impl From<model::VfsFileTipInfo> for VfsFileTipDto {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsWriteSessionDto {
+    pub session_id: String,
+    pub max_chunk_bytes: u64,
+    pub chunk_bytes_hint: u64,
+}
+
+impl From<model::VfsWriteSessionInfo> for VfsWriteSessionDto {
+    fn from(v: model::VfsWriteSessionInfo) -> Self {
+        Self {
+            session_id: v.session_id,
+            max_chunk_bytes: v.max_chunk_bytes,
+            chunk_bytes_hint: v.chunk_bytes_hint,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsWriteChunkAckDto {
+    pub session_id: String,
+    pub received_bytes: u64,
+}
+
+impl From<model::VfsWriteChunkAckInfo> for VfsWriteChunkAckDto {
+    fn from(v: model::VfsWriteChunkAckInfo) -> Self {
+        Self {
+            session_id: v.session_id,
+            received_bytes: v.received_bytes,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SaveAsStreamSessionDto {
+    pub session_id: String,
+    pub max_chunk_bytes: u64,
+    pub chunk_bytes_hint: u64,
+}
+
+impl From<model::SaveAsStreamSessionInfo> for SaveAsStreamSessionDto {
+    fn from(v: model::SaveAsStreamSessionInfo) -> Self {
+        Self {
+            session_id: v.session_id,
+            max_chunk_bytes: v.max_chunk_bytes,
+            chunk_bytes_hint: v.chunk_bytes_hint,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CrdtDocStateDto {
     pub text: String,
     pub map_json: String,

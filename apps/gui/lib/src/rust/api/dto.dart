@@ -3,6 +3,7 @@
 export 'dto/accounts.dart';
 export 'dto/common.dart';
 export 'dto/runtime.dart';
+export 'dto/services.dart';
 export 'dto/shell.dart';
 export 'dto/space.dart';
 export 'dto/vfs.dart';

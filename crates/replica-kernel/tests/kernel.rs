@@ -13,6 +13,8 @@
 #[path = "model/support.rs"]
 mod support;
 
+#[path = "append_log.rs"]
+mod append_log;
 #[path = "codec.rs"]
 mod codec;
 #[path = "control_codec.rs"]

@@ -21,13 +21,18 @@ use crate::{
     ResourceSession, StartupError, StoreKeyHost,
 };
 
+mod conversations;
 mod directories;
 mod domains;
 mod files;
+mod logs;
 mod onboarding;
 mod protection;
 mod workflow;
 
+pub use conversations::{
+    AcceptedConversationInvite, ConversationParentAccess, VerifiedBlindEnvelope, VerifiedBlindScope,
+};
 pub use directories::{
     DirectoryEntrySummary, DirectoryListing, DirectoryNameVersion, SpaceHeaderSummary,
 };
@@ -37,6 +42,7 @@ pub use files::{
     GcReport, LeasedFileRead, LeasedFileReadPlan, SealedWholeFile, ShareFileReceipt,
     execute_leased_file_read, seal_whole_file,
 };
+pub use logs::{DomainDeltaCapsuleApplyReport, LogSegmentSummary};
 pub use onboarding::DeviceSummary;
 
 #[derive(Debug)]

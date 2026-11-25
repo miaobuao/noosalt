@@ -40,6 +40,26 @@ impl HpkeReceivingKey {
     pub fn public_key(&self) -> [u8; 32] {
         SuiteKem::sk_to_pk(&self.0).to_bytes().into()
     }
+
+    pub(crate) fn open_raw_dek(
+        &self,
+        encapsulated: &[u8; 32],
+        ciphertext: &[u8; 48],
+        info: &[u8],
+        aad: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+        open_secret_bytes(&self.0, encapsulated, ciphertext, info, aad)
+    }
+}
+
+pub(crate) fn seal_raw_dek(
+    public_key: &[u8; 32],
+    info: &[u8],
+    aad: &[u8],
+    dek: &[u8; 32],
+    entropy: &mut impl EntropySource,
+) -> Result<([u8; 32], [u8; 48]), CryptoError> {
+    seal_secret_bytes(public_key, info, aad, dek, entropy)
 }
 
 impl ProtectablePrivateKey for HpkeReceivingKey {

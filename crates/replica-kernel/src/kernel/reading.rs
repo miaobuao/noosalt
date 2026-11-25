@@ -9,8 +9,8 @@ use protocol_types::{
 use super::{Caller, Generations, Kernel};
 use crate::authority::Authority;
 use crate::files::{
-    DirectoryView, LinearFileHistory, OpenedResourceFact, ResourceHistoryBasis, SettledEpoch,
-    ValidatedResourcePath,
+    DirectoryView, LinearFileHistory, LogFact, LogHistory, OpenedResourceFact,
+    ResourceHistoryBasis, ResourceMetadata, SettledEpoch, ValidatedResourcePath,
 };
 use crate::lifetime::{Invalidated, Revision};
 use crate::{RuleError, Subject};
@@ -216,6 +216,63 @@ impl Kernel {
         Ok(LinearFileHistory::new(
             self.readable_history(handle, ResourceKind::File)?,
         ))
+    }
+
+    /// Deterministic causal ordering of eligible `AppendLog` facts for one log stream.
+    pub fn log_history(&self, handle: &ReadHandle) -> Result<LogHistory, RuleError> {
+        let history = self.readable_history(handle, ResourceKind::AppendLog)?;
+        let mut genesis = None;
+        let mut segments = Vec::with_capacity(history.len());
+        for &id in &history {
+            let fact = self.files.fact(id).ok_or(RuleError::MissingFact(id))?;
+            if fact.body().is_genesis() {
+                genesis = Some(id);
+            } else {
+                segments.push(id);
+            }
+        }
+        Ok(LogHistory::new(genesis, history, segments))
+    }
+
+    /// Current unconsumed segment tips authored by `author` in this log, or
+    /// `[genesis]` if `author` has not yet appended any segment.
+    pub fn log_author_tips(
+        &self,
+        handle: &ReadHandle,
+        author: Subject,
+    ) -> Result<CanonicalSet<FactId>, RuleError> {
+        let history = self.readable_history(handle, ResourceKind::AppendLog)?;
+        let mut tips = BTreeSet::new();
+        let mut genesis = None;
+        let mut consumed = Vec::new();
+        for &id in &history {
+            let fact = self.files.fact(id).ok_or(RuleError::MissingFact(id))?;
+            let body = fact.body();
+            if body.is_genesis() {
+                genesis = Some(id);
+            } else if body.author.subject == author {
+                tips.insert(id);
+                consumed.extend_from_slice(body.parents.as_slice());
+            }
+        }
+        for parent in consumed {
+            tips.remove(&parent);
+        }
+        if tips.is_empty()
+            && let Some(gen_id) = genesis
+        {
+            tips.insert(gen_id);
+        }
+        Ok(CanonicalSet::new(tips.into_iter().collect()))
+    }
+
+    /// Read one authenticated `AppendLog` fact payload from a qualified handle.
+    pub fn read_log_fact(&self, handle: &ReadHandle, id: FactId) -> Result<&LogFact, RuleError> {
+        let fact = self.read_fact(handle, id)?;
+        match &fact.body().metadata {
+            ResourceMetadata::AppendLog(log_fact) => Ok(log_fact),
+            _ => Err(RuleError::WrongResourceKind),
+        }
     }
 
     /// Lists one directory without following references or granting access to

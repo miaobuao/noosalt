@@ -1,4 +1,13 @@
-import { isNoosaltError, noosalt, type VfsDirEntry } from "@noosalt/sdk";
+import {
+  isNoosaltError,
+  noosalt,
+  type CallOptions,
+  type VfsBeginWriteOptions,
+  type VfsDirEntry,
+  type VfsStat,
+  type VfsWriteChunkAck,
+  type VfsWriteSession,
+} from "@noosalt/sdk";
 
 export type UploadPhase =
   | "scanning"
@@ -75,6 +84,21 @@ export interface UploadRunnerMessages {
   fileConflictWithDir: string;
 }
 
+export interface UploadVfsAdapter {
+  mkdir(path: string, opts?: CallOptions): Promise<void>;
+  stat(path: string, opts?: CallOptions): Promise<Pick<VfsStat, "kind">>;
+  readdir(path: string, opts?: CallOptions): Promise<VfsDirEntry[]>;
+  beginWrite(path: string, opts?: VfsBeginWriteOptions): Promise<VfsWriteSession>;
+  writeChunk(
+    sessionId: string,
+    offset: number,
+    data: Uint8Array,
+    opts?: CallOptions,
+  ): Promise<VfsWriteChunkAck>;
+  commitWrite(sessionId: string, opts?: CallOptions): Promise<string | null>;
+  abortWrite(sessionId: string, opts?: CallOptions): Promise<void>;
+}
+
 export interface RunUploadBatchParams {
   targetDir: string;
   directories: string[];
@@ -85,6 +109,7 @@ export interface RunUploadBatchParams {
   resolveConflict: (info: UploadConflictInfo) => Promise<ConflictResolution>;
   onProgress: (patch: Partial<UploadProgress>) => void;
   onShouldRefresh?: () => void;
+  vfs?: UploadVfsAdapter;
 }
 
 export function joinVfsPath(base: string, rel: string): string {
@@ -170,48 +195,64 @@ function findEmptyDirectories(
   return orderedDirs.filter((d) => !nonEmpty.has(d));
 }
 
-async function readFileBytesWithProgress(
-  file: File,
+const DEFAULT_UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
+
+function resolveUploadChunkSize(hint: number, max: number): number {
+  const safeMax =
+    Number.isFinite(max) && max >= 1 ? Math.floor(max) : DEFAULT_MAX_UPLOAD_CHUNK_BYTES;
+  const safeHint =
+    Number.isFinite(hint) && hint >= 1 ? Math.floor(hint) : DEFAULT_UPLOAD_CHUNK_BYTES;
+  return Math.max(1, Math.min(safeHint, safeMax));
+}
+
+async function streamUploadItem(
+  vfs: UploadVfsAdapter,
+  destPath: string,
+  item: UploadSource,
   signal: AbortSignal,
-  onReadProgress: (loadedBytes: number) => void,
-): Promise<Uint8Array> {
-  if (file.size < 65536 || typeof file.stream !== "function") {
-    return new Uint8Array(await file.arrayBuffer());
+  onChunkProgress: (uploadedBytes: number, totalBytes: number) => void,
+): Promise<number> {
+  if (signal.aborted) {
+    throw createAbortError();
   }
-  const reader = file.stream().getReader();
-  const chunks: Uint8Array[] = [];
-  let loaded = 0;
-  let lastEmit = 0;
+  const totalSize = item.kind === "file" ? item.file.size : item.bytes.byteLength;
+  const session = await vfs.beginWrite(destPath, { totalSize, signal });
+  const chunkSize = resolveUploadChunkSize(
+    session.chunkBytesHint,
+    session.maxChunkBytes,
+  );
+  let committed = false;
   try {
-    while (true) {
+    let offset = 0;
+    while (offset < totalSize) {
       if (signal.aborted) {
         throw createAbortError();
       }
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        chunks.push(value);
-        loaded += value.byteLength;
-        const now = Date.now();
-        if (now - lastEmit >= 40) {
-          lastEmit = now;
-          onReadProgress(loaded);
-        }
+      const end = Math.min(totalSize, offset + chunkSize);
+      const chunk =
+        item.kind === "file"
+          ? new Uint8Array(await item.file.slice(offset, end).arrayBuffer())
+          : item.bytes.slice(offset, end);
+      if (signal.aborted) {
+        throw createAbortError();
       }
+      await vfs.writeChunk(session.sessionId, offset, chunk, { signal });
+      offset = end;
+      onChunkProgress(offset, totalSize);
     }
-    onReadProgress(loaded);
-  } finally {
     if (signal.aborted) {
-      reader.cancel().catch(() => {});
+      throw createAbortError();
     }
+    await vfs.commitWrite(session.sessionId, { signal });
+    committed = true;
+    return totalSize;
+  } catch (err) {
+    if (!committed) {
+      await vfs.abortWrite(session.sessionId).catch(() => {});
+    }
+    throw err;
   }
-  const out = new Uint8Array(loaded);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
 }
 
 export async function runUploadBatch(
@@ -227,6 +268,7 @@ export async function runUploadBatch(
     onProgress,
     onShouldRefresh,
   } = params;
+  const vfs: UploadVfsAdapter = params.vfs ?? noosalt.vfs;
 
   const orderedDirs = collectOrderedDirectories(params.directories, files);
   const emptyDirs = findEmptyDirectories(orderedDirs, files);
@@ -403,7 +445,7 @@ export async function runUploadBatch(
     }
 
     try {
-      await noosalt.vfs.mkdir(fullDir, { signal });
+      await vfs.mkdir(fullDir, { signal });
       knownDirs.add(fullDir);
       dirEntryCache.set(fullDir, new Map());
       refreshPending = true;
@@ -416,7 +458,7 @@ export async function runUploadBatch(
       if (isCancelledError(err, signal)) throw err;
       if (isNoosaltError(err, "AlreadyExists")) {
         try {
-          const st = await noosalt.vfs.stat(fullDir, { signal });
+          const st = await vfs.stat(fullDir, { signal });
           if (st.kind === "Directory") {
             knownDirs.add(fullDir);
             if (trackedDirTask) {
@@ -448,7 +490,7 @@ export async function runUploadBatch(
     if (cached) return cached;
     const map = new Map<string, VfsDirEntry>();
     try {
-      const list = await noosalt.vfs.readdir(fullParentDir, { signal });
+      const list = await vfs.readdir(fullParentDir, { signal });
       for (const entry of list) {
         map.set(entry.name, entry);
       }
@@ -574,49 +616,37 @@ export async function runUploadBatch(
       emitProgress({ currentName: item.relativePath });
 
       try {
-        const bytes =
-          item.kind === "file"
-            ? await readFileBytesWithProgress(item.file, signal, (loaded) => {
-                const readPct =
-                  itemSize > 0
-                    ? Math.min(55, Math.max(5, Math.round((loaded / itemSize) * 55)))
-                    : 30;
-                task.uploadedBytes = loaded;
-                task.percent = readPct;
-                emitProgress({
-                  currentName: item.relativePath,
-                  uploadedBytes: committedBytes + loaded,
-                  handledBytes: committedHandledBytes + loaded,
-                });
-              })
-            : item.bytes;
-
-        if (signal.aborted) {
-          markRemainingCancelled();
-          return "cancelled";
-        }
-
-        task.percent = Math.max(task.percent, item.kind === "file" ? 60 : 45);
-        task.uploadedBytes = bytes.byteLength;
-        emitProgress({
-          currentName: item.relativePath,
-          uploadedBytes: committedBytes + bytes.byteLength,
-          handledBytes: committedHandledBytes + bytes.byteLength,
-        });
-
-        await noosalt.vfs.writeBytes(destPath, bytes, { signal });
+        const uploadedSize = await streamUploadItem(
+          vfs,
+          destPath,
+          item,
+          signal,
+          (loaded, total) => {
+            const pct =
+              total > 0
+                ? Math.min(98, Math.max(5, Math.round((loaded / total) * 95)))
+                : 50;
+            task.uploadedBytes = loaded;
+            task.percent = pct;
+            emitProgress({
+              currentName: item.relativePath,
+              uploadedBytes: committedBytes + loaded,
+              handledBytes: committedHandledBytes + loaded,
+            });
+          },
+        );
         parentEntries.set(fileName, {
           name: fileName,
           kind: "File",
-          size: bytes.byteLength,
+          size: uploadedSize,
           readonly: false,
         });
         completedFiles++;
-        committedBytes += bytes.byteLength;
+        committedBytes += uploadedSize;
         committedHandledBytes += itemSize;
         task.status = "done";
         task.percent = 100;
-        task.uploadedBytes = bytes.byteLength;
+        task.uploadedBytes = uploadedSize;
         refreshPending = true;
         emitProgress();
         triggerRefresh();

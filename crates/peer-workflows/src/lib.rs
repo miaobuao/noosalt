@@ -14,6 +14,7 @@
 mod app_records;
 mod control_evidence;
 mod control_work;
+mod conversation;
 mod crypto_ready;
 mod custody;
 mod directories;
@@ -55,6 +56,14 @@ mod work;
 mod write_grants;
 
 pub use control_evidence::{ControlEvidence, ControlEvidenceKey};
+pub use conversation::{
+    BlindDepotCursorStateV1, BlindDepotCursorV1, LocalBlindOutboxEntryV1,
+    LocalBlindOutboxPayloadV1, LocalConversationLinkV1, LocalConversationReceiptStateV1,
+    LocalInviteDeliveryStateV1, LocalReceiptWatermarkV1, MAX_BLIND_DEPOT_CURSORS,
+    MAX_BLIND_DEPOT_SEEN_ENVELOPES, MAX_BLIND_RELAYED_OUTBOX_ENTRIES,
+    MAX_LOCAL_BLIND_OUTBOX_RECIPIENTS, blind_outbox_invite_batch_entry_id,
+    blind_outbox_invite_entry_id,
+};
 pub use crypto_ready::{CryptoReady, CryptoReadyBinding};
 pub use custody::{CustodyReceiptSigner, LocalCustodyPhase, LocalCustodySpec, LocalCustodyStatus};
 pub use directories::{
@@ -98,8 +107,10 @@ pub use pairing::{
 };
 pub use private_keys::{PrivateKeyBinding, PrivateKeyStatus};
 pub use product::{
-    DeviceSummary, GcReport, Host, HostStatus, LeasedFileRead, LeasedFileReadPlan, ProductError,
-    SealedWholeFile, execute_leased_file_read, seal_whole_file,
+    AcceptedConversationInvite, ConversationParentAccess, DeviceSummary,
+    DomainDeltaCapsuleApplyReport, GcReport, Host, HostStatus, LeasedFileRead, LeasedFileReadPlan,
+    LogSegmentSummary, ProductError, SealedWholeFile, VerifiedBlindEnvelope, VerifiedBlindScope,
+    execute_leased_file_read, seal_whole_file,
 };
 pub use protection::{
     CustodyReplicaCheck, CustodyReplicaCheckStep, CustodyReplicaPhase, CustodyReplicaStatus,

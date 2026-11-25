@@ -367,6 +367,58 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
         data: data,
       );
 
+  Future<SaveAsStreamSessionDto> sysBeginSaveAs({
+    required BigInt callerPid,
+    required String dirSubpath,
+    required String fileName,
+    BigInt? totalSize,
+    BigInt? nodeId,
+  }) =>
+      gateway.sysBeginSaveAs(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        callerPid: callerPid,
+        dirSubpath: dirSubpath,
+        fileName: fileName,
+        totalSize: totalSize,
+      );
+
+  Future<VfsWriteChunkAckDto> sysWriteSaveAsChunk({
+    required BigInt callerPid,
+    required String sessionId,
+    required BigInt offset,
+    required List<int> data,
+    BigInt? nodeId,
+  }) =>
+      gateway.sysWriteSaveAsChunk(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        callerPid: callerPid,
+        sessionId: sessionId,
+        offset: offset,
+        data: data,
+      );
+
+  Future<OpenTargetDto> sysCommitSaveAsStream({
+    required BigInt callerPid,
+    required String sessionId,
+    BigInt? nodeId,
+  }) =>
+      gateway.sysCommitSaveAsStream(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        callerPid: callerPid,
+        sessionId: sessionId,
+      );
+
+  Future<void> sysAbortSaveAs({
+    required BigInt callerPid,
+    required String sessionId,
+    BigInt? nodeId,
+  }) =>
+      gateway.sysAbortSaveAs(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        callerPid: callerPid,
+        sessionId: sessionId,
+      );
+
   Future<List<BindingEntryDto>> bindingsList(
     BigInt pid, {
     BigInt? nodeId,
