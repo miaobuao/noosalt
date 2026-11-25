@@ -709,7 +709,8 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
         vec![true]
     );
 
-    // Merge branches on Alice, advance monotonic clock past TTL -> superseded + expired pin chunk reclaimed!
+    // Merge branches on Alice, advance monotonic clock past both the explicit pin TTL and the
+    // honest Sync FullClosureWithBlobs RetentionPin TTL (3_600_000ms) -> chunk reclaimed!
     alice
         .os
         .vfs()
@@ -720,7 +721,7 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
         )
         .await
         .expect("merge doc");
-    env.advance_ms(120_000);
+    env.advance_ms(3_660_000);
     let gc_after_expiry = alice
         .fabric
         .step_conservative_gc(100)
@@ -994,7 +995,7 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
         alice.device.clone(),
         hub.register_endpoint(ep_restarted),
         Arc::new(crashed_store),
-        Arc::new(InMemoryKey::from_seed([188; 32])),
+        Arc::new(InMemoryKey::from_seed([108; 32])),
         Arc::clone(&env) as Arc<dyn node_substrate::EnvPort>,
     )
     .await

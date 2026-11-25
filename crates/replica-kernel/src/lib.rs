@@ -39,11 +39,12 @@ pub use ceremony::{
     InvitationEntrypoint, InvitationWireReq, InvitationWireResp, JoinGrantSpec, JoinGrantState,
     PAIRING_ALPN, PUBLIC_READ_ALPN, PairingBundleV1, PairingOfferV1, PairingWireReq,
     PairingWireResp, RECOVERY_ALPN, RecoveryAssistBundleV1, RecoveryWireReq, RecoveryWireResp,
-    phase_secret_to_bytes,
+    open_pairing_bootstrap, phase_secret_to_bytes, seal_pairing_bootstrap,
 };
 pub use domain::{
     ChildTakeoverGrant, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainState,
-    DomainVisibility, Role, TakeoverProof, WriteGrantSpec,
+    DomainVisibility, HistorySealV1, MAX_HISTORY_SEAL_CHUNKS, MAX_INLINE_SEAL_RECORDS, Role,
+    TakeoverProof, WriteGrantSpec, derive_history_seal_root,
 };
 pub use error::KernelError;
 pub use identity::{

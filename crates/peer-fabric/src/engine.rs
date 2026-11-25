@@ -12,15 +12,18 @@ use bytes::Bytes;
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, AeadBox, AlpnId, BlobChunkId,
     BlobCompressionPolicy, BlobRef, BlobWriteSessionId, CanonicalSet, ContentHash, Decoder,
-    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, Ed25519Signature,
-    Encoder, EndpointId, FabricKvOp, GcStepOutcome, HandshakeAuth, HandshakeHello, KernelError,
-    LeaseId, LocalNode, LocalWorkEntry, MeshEvent, NodeError, ObjectGenesisV1, ObjectId,
-    ObjectLease, ObjectNonce, PhaseSecret, RecordBodyV1, RecordContextV1, RecordId,
-    RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage, RetentionPinRequest, RetentionRef, Role,
-    SchemaVersion, SignedRecordV1, StorageEpoch, TakeoverProof, TipsQuery, TopicId, UserId,
-    WireValue, aead_decrypt, aead_encrypt, derive_content_hash, derive_topic_keys,
+    DeviceRef, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
+    Ed25519Signature, Encoder, EndpointId, FabricKvOp, GcStepOutcome, HandshakeAuth,
+    HandshakeHello, HistorySealV1, KernelError, LeaseId, LocalNode, LocalWorkEntry,
+    MAX_INLINE_SEAL_RECORDS, MeshEvent, NodeError, ObjectGenesisV1, ObjectId, ObjectLease,
+    ObjectNonce, PhaseSecret, RecordBodyV1, RecordContextV1, RecordId, RecordPayloadV1,
+    RecordPlaintextV1, RecordSummaryPage, RetentionPinRequest, RetentionRef, Role, SchemaVersion,
+    SignedRecordV1, StorageEpoch, TakeoverProof, TipsQuery, TopicId, UserId, WireValue,
+    aead_decrypt, aead_encrypt, derive_content_hash, derive_history_seal_root, derive_topic_keys,
+    domain_separated_hash, hpke_seal,
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use zeroize::Zeroizing;
 
 use crate::ceremonies::CeremonyRuntimeState;
 use crate::drop::DropSubsystemState;
@@ -32,10 +35,28 @@ use crate::facade::{
 };
 use crate::wire::{
     AckCoverageKind, DurableAckV1, EphemeralClass, GossipFrameV1, PEER_LINK_ALPN, PeerCaps,
-    PeerLinkReq, PeerLinkResp, SyncResponsePayload, VerifiedFabricPeerLink,
+    PeerLinkReq, PeerLinkResp, StorageClass, SyncResponsePayload, VerifiedFabricPeerLink,
 };
 
 const FABRIC_BUCKET_OBLIGATIONS: u8 = 1;
+const PURPOSE_SYNC_PHASE_SECRET_INFO: &[u8] = b"noosalt/sync-phase-secret-info/v1";
+const PURPOSE_SYNC_PHASE_SECRET_AAD: &[u8] = b"noosalt/sync-phase-secret-aad/v1";
+
+fn sync_phase_secret_aad(
+    domain: AccessDomainId,
+    phase: DomainControlId,
+    recipient: DeviceRef,
+) -> [u8; 32] {
+    domain_separated_hash(
+        PURPOSE_SYNC_PHASE_SECRET_AAD,
+        &[
+            domain.as_bytes(),
+            phase.as_bytes(),
+            recipient.user.as_bytes(),
+            recipient.device.as_bytes(),
+        ],
+    )
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FabricError {
@@ -253,10 +274,26 @@ impl FabricNode {
             .lock()
             .map(|st| st.known_peers.iter().copied().collect())
             .unwrap_or_default();
-        if let Ok(mut st) = self.state.lock() {
+        let old_topic = if let Ok(mut st) = self.state.lock() {
+            let prev = st.domain_topic.get(&domain).map(|(t, _)| *t);
+            if let Some(old_t) = prev
+                && old_t != topic_id
+            {
+                st.active_topics.remove(&old_t);
+            }
             st.active_topics
                 .insert(topic_id, (domain, dom_state.head, aead_key.clone()));
             st.domain_topic.insert(domain, (topic_id, aead_key));
+            prev.filter(|&t| t != topic_id)
+        } else {
+            None
+        };
+        if let Some(old_t) = old_topic {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort leave of superseded rotated topic"
+            )]
+            let _ = self.node.raw_net().leave_topic(old_t).await;
         }
         self.node
             .raw_net()
@@ -593,7 +630,6 @@ impl FabricNode {
                 }
 
                 // Admit any offered records in causal order
-                let had_offered = !offered_records.is_empty();
                 let mut pending = offered_records;
                 for _ in 0..8 {
                     if pending.is_empty() {
@@ -660,14 +696,16 @@ impl FabricNode {
                     .collect();
 
                 // Collect LIVE blob chunks referenced in shared_s and verify local residency +
-                // register a domain-agnostic L2 RetentionPin BEFORE issuing FullClosureWithBlobs DurableAckV1 (P0-3)!
+                // register a domain-agnostic L2 RetentionPin BEFORE issuing FullClosureWithBlobs DurableAckV1 (D2)!
                 let (all_blobs_present, shared_chunks) = self
                     .collect_blobs_for_domain(domain, shared_s.as_ref())
                     .await?;
                 let dev = self.node.local_device()?;
                 let default_ttl_ms = 3_600_000u64;
-                let durable_ack = if all_blobs_present {
-                    if had_offered && !shared_chunks.is_empty() {
+                let durable_ack = if self.caps.storage_class == StorageClass::Ephemeral {
+                    None
+                } else if all_blobs_present {
+                    if !shared_chunks.is_empty() {
                         let pin_id = RecordId::from_bytes(*shared_scope_root.as_bytes());
                         match self
                             .node
@@ -717,14 +755,57 @@ impl FabricNode {
 
                 // Also include parent domain control chain if `domain` is a managed child domain
                 let mut domain_controls = Vec::new();
-                if let Some(dom) = self.node.domain_state(domain)? {
-                    if let Some(pid) = dom.genesis.parent_domain {
-                        domain_controls.extend(self.node.domain_control_records(pid)?);
+                let mut phase_secret_envelopes = Vec::new();
+                let dom_opt = self.node.domain_state(domain)?;
+                let remote_control_head = dom_opt.as_ref().map(|d| d.head);
+                if let Some(dom) = dom_opt {
+                    let parent_state = match dom.genesis.parent_domain {
+                        Some(pid) => {
+                            domain_controls.extend(self.node.domain_control_records(pid)?);
+                            self.node.domain_state(pid)?
+                        }
+                        None => None,
+                    };
+                    // S3: HPKE-seal rotated PhaseSecrets for the verified active member device
+                    // ONLY for phases where `peer.user` was genuinely an authorized member!
+                    if let Some(peer_hpke) = self.node.active_device_hpke_key(peer)? {
+                        let mut phases_to_seal = BTreeSet::new();
+                        phases_to_seal.insert(dom.head);
+                        for rec in &missing_records {
+                            phases_to_seal.insert(rec.context.policy_phase);
+                        }
+                        for phase_cid in phases_to_seal.into_iter().take(64) {
+                            let authorized_at_phase = dom
+                                .effective_role_at_phase(
+                                    peer.user,
+                                    phase_cid,
+                                    parent_state.as_ref(),
+                                )
+                                .is_some();
+                            if !authorized_at_phase {
+                                continue;
+                            }
+                            if let Some(secret) =
+                                self.node.domain_phase_secret(domain, phase_cid)?
+                            {
+                                let mut eph_seed = Zeroizing::new([0u8; 32]);
+                                self.node.env().fill_random(&mut *eph_seed);
+                                let aad = sync_phase_secret_aad(domain, phase_cid, peer);
+                                if let Ok(boxed) = hpke_seal(
+                                    &peer_hpke,
+                                    PURPOSE_SYNC_PHASE_SECRET_INFO,
+                                    &aad,
+                                    secret.expose_secret(),
+                                    *eph_seed,
+                                ) {
+                                    phase_secret_envelopes.push((phase_cid, boxed));
+                                }
+                            }
+                        }
                     }
                     domain_controls.extend(dom.control_records);
                 }
 
-                let remote_control_head = self.node.domain_state(domain)?.map(|d| d.head);
                 Ok(PeerLinkResp::Sync(Box::new(SyncResponsePayload {
                     user_controls: self.node.domain_member_user_controls(domain)?,
                     domain_controls,
@@ -736,6 +817,7 @@ impl FabricNode {
                     peer_aoi_digest,
                     remote_aoi_version: local_aoi_version,
                     durable_ack,
+                    phase_secret_envelopes,
                 })))
             }
             PeerLinkReq::FetchChunks { domain, chunk_ids } => {
@@ -859,6 +941,19 @@ impl FabricNode {
         peer: EndpointId,
         domain: AccessDomainId,
     ) -> Result<(), FabricError> {
+        // D1: Authenticate the remote peer FIRST and verify membership BEFORE disclosing any
+        // domain control records, member lists, or ciphertext records!
+        let (verified, stream) = self.open_authenticated_peer_stream(peer).await?;
+        if self.node.domain_state(domain)?.is_some()
+            && self
+                .node
+                .effective_role(domain, verified.peer.user)?
+                .is_none()
+        {
+            stream.close().await;
+            return Err(FabricError::Unauthorized);
+        }
+
         let (local_aoi_version, local_aoi) = self
             .state
             .lock()
@@ -893,7 +988,17 @@ impl FabricNode {
             offered_domain_controls,
             offered_user_controls: self.node.domain_member_user_controls(domain)?,
         };
-        let (verified, resp) = self.send_peer_request_verified(peer, req).await?;
+        stream
+            .send_frame(Bytes::from(req.to_canonical_bytes()))
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        let resp_bytes = stream
+            .recv_frame()
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?
+            .ok_or_else(|| FabricError::Transport("stream closed before response".into()))?;
+        stream.close().await;
+        let resp = PeerLinkResp::from_canonical_bytes(&resp_bytes).map_err(KernelError::from)?;
         let PeerLinkResp::Sync(sync_payload) = resp else {
             return Err(FabricError::Unauthorized);
         };
@@ -908,6 +1013,7 @@ impl FabricNode {
             peer_aoi_digest,
             remote_aoi_version,
             durable_ack,
+            phase_secret_envelopes,
         } = *sync_payload;
 
         for uc in user_controls {
@@ -926,6 +1032,36 @@ impl FabricNode {
                 let _ = self
                     .events_tx
                     .send(FabricEvent::DomainControlUpdated { domain, head });
+            }
+        }
+
+        // S3: Open any HPKE-sealed rotated PhaseSecrets BEFORE admitting missing_records!
+        if !phase_secret_envelopes.is_empty()
+            && let Ok(local_dev) = self.node.local_device()
+        {
+            let mut secrets_updated = false;
+            let local_ref = local_dev.device_ref();
+            for (phase_cid, hpke_box) in phase_secret_envelopes {
+                if self.node.domain_phase_secret(domain, phase_cid)?.is_some() {
+                    continue;
+                }
+                let aad = sync_phase_secret_aad(domain, phase_cid, local_ref);
+                if let Ok(plain) =
+                    local_dev
+                        .hpke_key
+                        .open(&hpke_box, PURPOSE_SYNC_PHASE_SECRET_INFO, &aad)
+                    && let Ok(raw) = <[u8; 32]>::try_from(plain.as_slice())
+                    && self
+                        .node
+                        .register_phase_secret(domain, phase_cid, PhaseSecret::from_bytes(raw))
+                        .await
+                        .is_ok()
+                {
+                    secrets_updated = true;
+                }
+            }
+            if secrets_updated {
+                self.join_domain_topic(domain).await?;
             }
         }
 
@@ -1000,11 +1136,14 @@ impl FabricNode {
         let converged_in_shared = local_shared_root_after == shared_scope_root;
         let shared_objects_for_obl = shared_objects.clone();
 
-        // Check DurableAckV1 honesty (Assertion #3 / #13 & P1-4.2 monotonic TTL):
-        // RecordsOnly ack NEVER discharges a FullClosureWithBlobs obligation; signer & frontier bound!
+        // Check DurableAckV1 honesty (D2 / Assertion #3 / #13 & P1-4.2 monotonic TTL):
+        // Ephemeral peers, unconverged roots, out-of-scope objects, or RecordsOnly acks NEVER
+        // discharge durable / FullClosureWithBlobs obligations!
         let mut satisfied_ops = Vec::new();
         if let Ok(mut st) = self.state.lock() {
-            if let Some(ref ack) = durable_ack
+            if converged_in_shared
+                && verified.caps.storage_class != StorageClass::Ephemeral
+                && let Some(ref ack) = durable_ack
                 && ack.ack_node == verified.peer
                 && ack.verify()
                 && ack.domain == domain
@@ -1014,6 +1153,12 @@ impl FabricNode {
                 st.peer_acks.insert((peer, domain), ack.clone());
                 for obl in st.obligations.values_mut() {
                     if obl.domain != domain || obl.satisfied {
+                        continue;
+                    }
+                    if !shared_objects
+                        .as_ref()
+                        .is_none_or(|set| set.contains(&obl.object))
+                    {
                         continue;
                     }
                     let coverage_ok = !obl.requires_blobs
@@ -1233,6 +1378,9 @@ impl FabricNode {
                         if !GossipFrameV1::verify_ephemeral_sig(
                             domain, class, &channel, object, author, &payload, &signature,
                         ) {
+                            return Ok(());
+                        }
+                        if !self.node.is_device_active(author)? {
                             return Ok(());
                         }
                         let Some(role) = self.node.effective_role(domain, author.user)? else {
@@ -1617,6 +1765,20 @@ impl FabricFacade for FabricNode {
                 )]
                 let _ = self.events_tx.send(FabricEvent::LocalRetired);
             } else {
+                // S3: Immediately rotate PhaseSecret across every owned domain so the retired
+                // device's cached secrets cannot decrypt future records or rejoin the gossip mesh!
+                let owned_domains = self.node.list_domains()?;
+                for domain in owned_domains {
+                    if self.node.effective_role(domain, local_dev.user_id)? == Some(Role::Owner) {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort rotation across owned domains; frozen or parent-blocked domains stay untouched"
+                        )]
+                        let _ = self
+                            .apply_domain_control(domain, DomainControlOp::RotatePhase)
+                            .await;
+                    }
+                }
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "watch channel may have no subscribers"
@@ -1917,63 +2079,173 @@ impl FabricFacade for FabricNode {
                 ),
             };
             let parent_anchor = parent_state.as_ref().map(|p| p.head);
+            let existing_prev_secret = self.node.domain_phase_secret(domain, dom.head)?;
 
-            // Resolve base control, seq, and owner_epoch (handles two-tier ClaimTakeover cleanly!)
-            let (prev_cid, next_seq, owner_epoch, must_rotate_secret) = match &mut op {
-                DomainControlOp::ClaimTakeover {
-                    proof,
-                    sealed_records,
-                } => {
-                    let base_cid = match *proof {
-                        TakeoverProof::DesignatedSuccessor => dom.head,
-                        TakeoverProof::ParentArbitration {
-                            parent_grant_control,
-                        } => {
-                            let target_epoch = dom.owner_epoch.saturating_add(1);
-                            parent_state
-                                .as_ref()
-                                .and_then(|p| p.child_takeover_grants.get(&(domain, target_epoch)))
-                                .filter(|g| g.grant_control_id == parent_grant_control)
-                                .map_or(dom.head, |g| g.base_control)
+            let mut before_members = BTreeSet::new();
+            for &u in dom.members.keys() {
+                if self.node.effective_role(domain, u)?.is_some() {
+                    before_members.insert(u);
+                }
+            }
+            let parent_strips_member = dom.genesis.parent_domain.is_some()
+                && parent_state
+                    .as_ref()
+                    .is_some_and(|p| dom.members.keys().any(|u| !p.members.contains_key(u)));
+            let admit_without_history = matches!(
+                &op,
+                DomainControlOp::AdmitByGrant { grant_id, .. }
+                    if dom
+                        .join_grants
+                        .get(grant_id)
+                        .is_some_and(|g| !g.spec.include_history)
+            );
+
+            // Resolve base control, seq, owner_epoch, sealing & rotation policy (S2/S3/D3).
+            let is_takeover = matches!(&op, DomainControlOp::ClaimTakeover { .. });
+            let (mut prev_cid, mut next_seq, owner_epoch, must_rotate_secret, needs_seal) =
+                match &mut op {
+                    DomainControlOp::ClaimTakeover {
+                        proof,
+                        sealed_records,
+                    } => {
+                        let base_cid = match *proof {
+                            TakeoverProof::DesignatedSuccessor => dom.head,
+                            TakeoverProof::ParentArbitration {
+                                parent_grant_control,
+                            } => {
+                                let target_epoch = dom.owner_epoch.saturating_add(1);
+                                parent_state
+                                    .as_ref()
+                                    .and_then(|p| {
+                                        p.child_takeover_grants.get(&(domain, target_epoch))
+                                    })
+                                    .filter(|g| g.grant_control_id == parent_grant_control)
+                                    .map_or(dom.head, |g| g.base_control)
+                            }
+                        };
+                        *sealed_records = CanonicalSet::default();
+                        let base_idx = dom.seq_by_control.get(&base_cid).copied().unwrap_or(0);
+                        let base_epoch = dom.epoch_by_control.get(&base_cid).copied().unwrap_or(0);
+                        (
+                            Some(base_cid),
+                            (base_idx as u64).saturating_add(1),
+                            base_epoch.saturating_add(1),
+                            true,
+                            true,
+                        )
+                    }
+                    DomainControlOp::RemoveMember {
+                        seal_prev_phase,
+                        sealed_records,
+                        ..
+                    } => {
+                        *seal_prev_phase = true;
+                        *sealed_records = CanonicalSet::default();
+                        (
+                            Some(dom.head),
+                            dom.control_records.len() as u64,
+                            dom.owner_epoch,
+                            true,
+                            true,
+                        )
+                    }
+                    DomainControlOp::AdvanceParentAnchor {
+                        seal_prev_phase,
+                        sealed_records,
+                    } => {
+                        if parent_strips_member {
+                            *seal_prev_phase = true;
                         }
-                    };
-                    if sealed_records.is_empty() {
-                        *sealed_records = self.node.admitted_records_in_phase(domain, base_cid)?;
+                        *sealed_records = CanonicalSet::default();
+                        let do_seal = *seal_prev_phase;
+                        (
+                            Some(dom.head),
+                            dom.control_records.len() as u64,
+                            dom.owner_epoch,
+                            true,
+                            do_seal,
+                        )
                     }
-                    let base_idx = dom.seq_by_control.get(&base_cid).copied().unwrap_or(0);
-                    let base_epoch = dom.epoch_by_control.get(&base_cid).copied().unwrap_or(0);
-                    (
-                        Some(base_cid),
-                        (base_idx as u64).saturating_add(1),
-                        base_epoch.saturating_add(1),
-                        true,
-                    )
-                }
-                DomainControlOp::RemoveMember {
-                    seal_prev_phase,
-                    sealed_records,
-                    ..
-                }
-                | DomainControlOp::AdvanceParentAnchor {
-                    seal_prev_phase,
-                    sealed_records,
-                } => {
-                    if *seal_prev_phase && sealed_records.is_empty() {
-                        *sealed_records = self.node.admitted_records_in_phase(domain, dom.head)?;
-                    }
-                    (
+                    DomainControlOp::RotatePhase => (
                         Some(dom.head),
                         dom.control_records.len() as u64,
                         dom.owner_epoch,
                         true,
-                    )
+                        true,
+                    ),
+                    DomainControlOp::SetMemberRole { user, role } => {
+                        let is_downgrade = dom.members.get(user).is_some_and(|old| *old > *role);
+                        (
+                            Some(dom.head),
+                            dom.control_records.len() as u64,
+                            dom.owner_epoch,
+                            parent_strips_member,
+                            is_downgrade || parent_strips_member,
+                        )
+                    }
+                    DomainControlOp::SetGroupMember { present: false, .. }
+                    | DomainControlOp::RevokeWriteGrant { .. } => (
+                        Some(dom.head),
+                        dom.control_records.len() as u64,
+                        dom.owner_epoch,
+                        parent_strips_member,
+                        true,
+                    ),
+                    _ => (
+                        Some(dom.head),
+                        dom.control_records.len() as u64,
+                        dom.owner_epoch,
+                        parent_strips_member || admit_without_history,
+                        parent_strips_member || admit_without_history,
+                    ),
+                };
+
+            // Build bounded verifiable HistorySealV1 (Inline <= 4096 or Chunked via SealHistoryChunk).
+            let history_seal = if needs_seal {
+                let unsealed = self
+                    .node
+                    .admitted_records_in_unsealed_phases(domain, prev_cid)?;
+                if unsealed.len() <= MAX_INLINE_SEAL_RECORDS || is_takeover {
+                    Some(HistorySealV1::Inline(CanonicalSet::new(unsealed)))
+                } else {
+                    let chunk_vecs: Vec<Vec<RecordId>> = unsealed
+                        .chunks(MAX_INLINE_SEAL_RECORDS)
+                        .map(|slice| {
+                            let set = CanonicalSet::new(slice.to_vec());
+                            set.as_slice().to_vec()
+                        })
+                        .collect();
+                    let seal_root = derive_history_seal_root(&chunk_vecs);
+                    let total_chunks = u32::try_from(chunk_vecs.len())
+                        .map_err(|_| KernelError::InvalidControlChain)?;
+                    for (idx, chunk_records) in chunk_vecs.into_iter().enumerate() {
+                        let chunk_index =
+                            u32::try_from(idx).map_err(|_| KernelError::InvalidControlChain)?;
+                        let chunk_rec = DomainControlRecordV1::sign(
+                            domain,
+                            prev_cid,
+                            next_seq,
+                            owner_epoch,
+                            parent_anchor,
+                            DomainControlOp::SealHistoryChunk {
+                                seal_root,
+                                chunk_index,
+                                total_chunks,
+                                records: CanonicalSet::new(chunk_records),
+                            },
+                            &dev,
+                        );
+                        let chunk_head = self.node.apply_domain_control(chunk_rec).await?;
+                        prev_cid = Some(chunk_head);
+                        next_seq = next_seq.saturating_add(1);
+                    }
+                    Some(HistorySealV1::Chunked {
+                        seal_root,
+                        total_chunks,
+                    })
                 }
-                _ => (
-                    Some(dom.head),
-                    dom.control_records.len() as u64,
-                    dom.owner_epoch,
-                    false,
-                ),
+            } else {
+                None
             };
 
             let anchored_root_obj = match &op {
@@ -1981,13 +2253,14 @@ impl FabricFacade for FabricNode {
                 _ => None,
             };
 
-            let record = DomainControlRecordV1::sign(
+            let record = DomainControlRecordV1::sign_with_seal(
                 domain,
                 prev_cid,
                 next_seq,
                 owner_epoch,
                 parent_anchor,
                 op,
+                history_seal,
                 &dev,
             );
             let new_head = self.node.apply_domain_control(record).await?;
@@ -2008,23 +2281,67 @@ impl FabricFacade for FabricNode {
                 }
             }
 
-            // Generate a brand-new random PhaseSecret on revocation/takeover; carry forward
-            // on non-revoking metadata updates so existing peers remain interoperable.
-            let next_secret = if must_rotate_secret {
-                let mut secret_bytes = [0u8; 32];
-                self.node.env().fill_random(&mut secret_bytes);
-                PhaseSecret::from_bytes(secret_bytes)
-            } else if let Some(existing) = self.node.domain_phase_secret(domain, dom.head)? {
-                existing
+            // S3: Determine actual post-control active member set; rotate PhaseSecret on any
+            // explicit rotation, membership contraction, or include_history=false join!
+            let mut after_members = BTreeSet::new();
+            if let Some(after_dom) = self.node.domain_state(domain)? {
+                for &u in after_dom.members.keys() {
+                    if self.node.effective_role(domain, u)?.is_some() {
+                        after_members.insert(u);
+                    }
+                }
+            }
+            let members_contracted = before_members.iter().any(|u| !after_members.contains(u));
+            let should_rotate = must_rotate_secret || members_contracted || admit_without_history;
+
+            let (next_secret, rotated) = if should_rotate {
+                let mut secret_bytes = Zeroizing::new([0u8; 32]);
+                self.node.env().fill_random(&mut *secret_bytes);
+                (PhaseSecret::from_bytes(*secret_bytes), true)
+            } else if let Some(existing) = existing_prev_secret {
+                (existing, false)
             } else {
-                let mut secret_bytes = [0u8; 32];
-                self.node.env().fill_random(&mut secret_bytes);
-                PhaseSecret::from_bytes(secret_bytes)
+                let mut secret_bytes = Zeroizing::new([0u8; 32]);
+                self.node.env().fill_random(&mut *secret_bytes);
+                (PhaseSecret::from_bytes(*secret_bytes), true)
             };
+            let rotated_raw = *next_secret.expose_secret();
             self.node
                 .register_phase_secret(domain, new_head, next_secret)
                 .await?;
             self.join_domain_topic(domain).await?;
+
+            // S3: Best-effort HPKE Drop(user) distribution of rotated PhaseSecret to remaining
+            // active members so offline/async peers recover without manual intervention!
+            if rotated && !after_members.is_empty() {
+                let custodians = self.known_peers_snapshot();
+                if !custodians.is_empty() {
+                    let drop_parent = dom.genesis.parent_domain.unwrap_or(domain);
+                    let controls = self.node.domain_control_records(domain)?;
+                    let payload = crate::drop::UserDropPayloadV1::PhaseSecretUpdate {
+                        domain,
+                        domain_controls: controls,
+                        phase_secrets: vec![(new_head, rotated_raw)],
+                    };
+                    for &member in &after_members {
+                        for &custodian in &custodians {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort async HPKE phase secret drop fan-out; online Sync also distributes rotated secrets"
+                            )]
+                            let _ = self
+                                .send_user_drop_hpke(
+                                    custodian,
+                                    drop_parent,
+                                    member,
+                                    &payload,
+                                    crate::drop::DEFAULT_DROP_TTL_MS,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort drain of staged Drop pending dependencies after domain control update"

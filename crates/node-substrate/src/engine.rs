@@ -233,13 +233,15 @@ struct NodeKernelState {
 }
 
 /// Chronological kernel WAL entry persisted in `NS_KERNEL_LOG` under BE `commit_seq: u64`.
+/// S1: `PhaseSecret` is NEVER persisted in plaintext; it is AEAD-sealed under the `KeyPort`
+/// master key with AAD bound to `(store_id, purpose, domain, phase)`.
 enum KernelLogEntryV1 {
     UserControl(UserControlRecordV1),
     DomainControl(DomainControlRecordV1),
     PhaseSecret {
         domain: AccessDomainId,
         phase: DomainControlId,
-        secret: PhaseSecret,
+        sealed: replica_kernel::AeadBox,
     },
     AdmittedRecord(SignedRecordV1),
     LocalWork(LocalWorkEntry),
@@ -264,14 +266,14 @@ impl KernelLogEntryV1 {
             Self::PhaseSecret {
                 domain,
                 phase,
-                secret,
+                sealed,
             } => {
                 enc.array(5);
                 SchemaVersion.encode(&mut enc);
                 enc.unsigned(2);
                 domain.encode(&mut enc);
                 phase.encode(&mut enc);
-                enc.bytes(secret.expose_secret());
+                sealed.encode(&mut enc);
             }
             Self::AdmittedRecord(r) => {
                 enc.array(3);
@@ -307,11 +309,12 @@ impl KernelLogEntryV1 {
             (2, 5) => {
                 let domain = AccessDomainId::decode(&mut dec).map_err(KernelError::from)?;
                 let phase = DomainControlId::decode(&mut dec).map_err(KernelError::from)?;
-                let raw: [u8; 32] = dec.fixed_bytes().map_err(KernelError::from)?;
+                let sealed =
+                    replica_kernel::AeadBox::decode(&mut dec).map_err(KernelError::from)?;
                 Self::PhaseSecret {
                     domain,
                     phase,
-                    secret: PhaseSecret::from_bytes(raw),
+                    sealed,
                 }
             }
             (3, 3) => {
@@ -467,6 +470,55 @@ fn unseal_device_identity(
     ))
 }
 
+fn phase_secret_aad(
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    phase: DomainControlId,
+) -> [u8; 32] {
+    replica_kernel::domain_separated_hash(
+        b"noosalt/node-phase-secret/v1",
+        &[store_id, domain.as_bytes(), phase.as_bytes()],
+    )
+}
+
+fn seal_phase_secret(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    phase: DomainControlId,
+    nonce: [u8; 24],
+    secret: &PhaseSecret,
+) -> Result<replica_kernel::AeadBox, NodeError> {
+    let key = replica_kernel::SymmetricKey::from_bytes(*master_key);
+    let aad = phase_secret_aad(store_id, domain, phase);
+    Ok(replica_kernel::aead_encrypt(
+        &key,
+        ObjectNonce::from_bytes(nonce),
+        &aad,
+        secret.expose_secret(),
+    )
+    .map_err(KernelError::from)?)
+}
+
+fn unseal_phase_secret(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    phase: DomainControlId,
+    sealed: &replica_kernel::AeadBox,
+) -> Result<PhaseSecret, NodeError> {
+    let key = replica_kernel::SymmetricKey::from_bytes(*master_key);
+    let aad = phase_secret_aad(store_id, domain, phase);
+    let pt = Zeroizing::new(
+        replica_kernel::aead_decrypt(&key, sealed, &aad).map_err(KernelError::from)?,
+    );
+    let raw: [u8; 32] = pt
+        .as_slice()
+        .try_into()
+        .map_err(|_| KernelError::Decode(replica_kernel::DecodeError::InvalidValue))?;
+    Ok(PhaseSecret::from_bytes(raw))
+}
+
 impl LocalNode {
     /// Boots a single-node durable engine with an explicit `DeviceIdentity` (tests & CLI/DST).
     pub async fn boot_from_store(
@@ -549,9 +601,13 @@ impl LocalNode {
                 KernelLogEntryV1::PhaseSecret {
                     domain,
                     phase,
-                    secret,
+                    sealed,
                 } => {
-                    kernel.register_phase_secret(domain, phase, secret)?;
+                    if unlocked {
+                        let secret =
+                            unseal_phase_secret(&master_key, &store_id, domain, phase, &sealed)?;
+                        kernel.register_phase_secret(domain, phase, secret)?;
+                    }
                 }
                 KernelLogEntryV1::AdmittedRecord(r) => {
                     let _ = kernel.accept_record(r, AdmissionOrigin::Remote);
@@ -883,12 +939,15 @@ impl LocalNode {
         domains: Vec<replica_kernel::DomainBootstrapBundle>,
     ) -> Result<DeviceIdentity, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
-        let master_key = {
+        let (master_key, store_id) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            guard.master_key.clone()
+            if guard.local_device.is_some() {
+                return Err(NodeError::Kernel(KernelError::InvalidControlChain));
+            }
+            (guard.master_key.clone(), guard.store_id)
         };
         let master_key = match master_key {
             Some(k) => k,
@@ -938,6 +997,10 @@ impl LocalNode {
                 for (phase, raw) in secrets {
                     let secret = PhaseSecret::from_bytes(raw);
                     staged.register_phase_secret(domain, phase, secret.clone())?;
+                    let mut p_nonce = [0u8; 24];
+                    self.env.fill_random(&mut p_nonce);
+                    let sealed_phase =
+                        seal_phase_secret(&master_key, &store_id, domain, phase, p_nonce, &secret)?;
                     ops.push(KvWriteOp::Put {
                         ns: NS_KERNEL_LOG,
                         key: seq.to_be_bytes().to_vec(),
@@ -945,7 +1008,7 @@ impl LocalNode {
                             KernelLogEntryV1::PhaseSecret {
                                 domain,
                                 phase,
-                                secret,
+                                sealed: sealed_phase,
                             }
                             .encode_bytes(),
                         ),
@@ -1092,6 +1155,13 @@ impl LocalNode {
     pub async fn unlock(&self) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         let key = self.key_port.load_or_create_master_key().await?;
+        let store_id = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            guard.store_id
+        };
         let sealed = self
             .store
             .get(NS_META, META_KEY_SEALED_DEVICE)
@@ -1104,9 +1174,10 @@ impl LocalNode {
             if let KernelLogEntryV1::PhaseSecret {
                 domain,
                 phase,
-                secret,
+                sealed,
             } = KernelLogEntryV1::decode_bytes(&val)?
             {
+                let secret = unseal_phase_secret(&key, &store_id, domain, phase, &sealed)?;
                 restored_secrets.push((domain, phase, secret));
             }
         }
@@ -1327,20 +1398,32 @@ impl LocalNode {
         fabric_ops: Vec<FabricKvOp>,
     ) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
-        let (mut staged, seq) = {
+        let (mut staged, seq, master_key, store_id) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            (guard.kernel.clone(), guard.next_commit_seq)
+            if !guard.unlocked {
+                return Err(NodeError::Locked);
+            }
+            let mk = guard.master_key.clone().ok_or(NodeError::Locked)?;
+            (
+                guard.kernel.clone(),
+                guard.next_commit_seq,
+                mk,
+                guard.store_id,
+            )
         };
         staged.register_phase_secret(domain, phase, secret.clone())?;
 
+        let mut nonce = [0u8; 24];
+        self.env.fill_random(&mut nonce);
+        let sealed = seal_phase_secret(&master_key, &store_id, domain, phase, nonce, &secret)?;
         let value = Bytes::from(
             KernelLogEntryV1::PhaseSecret {
                 domain,
                 phase,
-                secret,
+                sealed,
             }
             .encode_bytes(),
         );
@@ -1855,6 +1938,7 @@ impl LocalNode {
             .kernel
             .phase_secrets
             .get(&(domain, genesis_cid))
+            .or_else(|| guard.kernel.phase_secrets.get(&(domain, dom.head)))
             .ok_or(KernelError::MissingPhaseSecret)?;
         Ok(DomainIndexKey::from_bytes(domain, *secret.expose_secret()))
     }
@@ -2176,6 +2260,37 @@ impl LocalNode {
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         Ok(guard.kernel.admitted_records_in_phase(domain, phase))
+    }
+
+    pub fn admitted_records_in_unsealed_phases(
+        &self,
+        domain: AccessDomainId,
+        up_to_control: Option<DomainControlId>,
+    ) -> Result<Vec<RecordId>, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        Ok(guard
+            .kernel
+            .admitted_records_in_unsealed_phases(domain, up_to_control))
+    }
+
+    pub fn active_device_hpke_key(
+        &self,
+        dev: replica_kernel::DeviceRef,
+    ) -> Result<Option<replica_kernel::HpkePublicKey>, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        let Some(st) = guard.kernel.users.get(&dev.user) else {
+            return Ok(None);
+        };
+        if !st.is_device_active(dev.device) {
+            return Ok(None);
+        }
+        Ok(st.device_hpke_keys.get(&dev.device).copied())
     }
 
     pub fn all_user_controls(&self) -> Result<Vec<UserControlRecordV1>, NodeError> {

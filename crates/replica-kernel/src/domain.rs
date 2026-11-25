@@ -7,9 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use protocol_core::{
-    AccessDomainId, CanonicalSet, DecodeError, Decoder, DeviceRef, DomainControlId,
+    AccessDomainId, CanonicalSet, ContentHash, DecodeError, Decoder, DeviceRef, DomainControlId,
     Ed25519Signature, Encoder, GroupId, InvitationId, ObjectId, RecordId, SchemaVersion, UserId,
-    WireValue, WriteGrantId, verify_ed25519,
+    WireValue, WriteGrantId, derive_content_hash, domain_separated_hash, verify_ed25519,
 };
 
 use crate::ceremony::{GrantAudience, JoinGrantSpec, JoinGrantState};
@@ -17,6 +17,86 @@ use crate::error::KernelError;
 use crate::identity::{DeviceIdentity, UserControlState};
 
 const PURPOSE_DOMAIN_CONTROL: &[u8] = b"noosalt/domain-control/v1";
+const PURPOSE_HISTORY_SEAL_ROOT: &[u8] = b"noosalt/history-seal-root/v1";
+
+/// Maximum `RecordId` entries encoded inline in a single `DomainControlRecordV1` or
+/// `SealHistoryChunk` frame (matches `CanonicalSet` decode bound so no persisted control
+/// record can ever fail cold-boot replay — D3).
+pub const MAX_INLINE_SEAL_RECORDS: usize = 4096;
+/// Hard bound on number of seal chunks in one sharded `HistorySealV1::Chunked` commitment.
+pub const MAX_HISTORY_SEAL_CHUNKS: u32 = 1024;
+
+/// Computes the deterministic commitment root over ordered `SealHistoryChunk` slices.
+pub fn derive_history_seal_root(chunks: &[Vec<RecordId>]) -> ContentHash {
+    let mut enc = Encoder::default();
+    enc.array(chunks.len() as u64);
+    for chunk in chunks {
+        enc.array(chunk.len() as u64);
+        for rid in chunk {
+            rid.encode(&mut enc);
+        }
+    }
+    let bytes = enc.into_bytes();
+    ContentHash::from_bytes(domain_separated_hash(PURPOSE_HISTORY_SEAL_ROOT, &[&bytes]))
+}
+
+/// Verifiable, strictly bounded historical record seal attached to a `DomainControlRecordV1` (S2/D3).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HistorySealV1 {
+    /// Small-phase fast path (`<= MAX_INLINE_SEAL_RECORDS` inline).
+    Inline(CanonicalSet<RecordId>),
+    /// Large-phase sharded seal (`> MAX_INLINE_SEAL_RECORDS`): commits to `total_chunks`
+    /// preceding `DomainControlOp::SealHistoryChunk` control records whose root equals `seal_root`.
+    Chunked {
+        seal_root: ContentHash,
+        total_chunks: u32,
+    },
+}
+
+impl WireValue for HistorySealV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::Inline(set) => {
+                encoder.array(2);
+                encoder.unsigned(0);
+                set.encode(encoder);
+            }
+            Self::Chunked {
+                seal_root,
+                total_chunks,
+            } => {
+                encoder.array(3);
+                encoder.unsigned(1);
+                seal_root.encode(encoder);
+                encoder.unsigned(u64::from(*total_chunks));
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(3)?;
+        match (decoder.unsigned()?, len) {
+            (0, 2) => Ok(Self::Inline(CanonicalSet::decode_bounded(
+                decoder,
+                MAX_INLINE_SEAL_RECORDS,
+            )?)),
+            (1, 3) => {
+                let seal_root = ContentHash::decode(decoder)?;
+                let raw_chunks = decoder.unsigned()?;
+                let total_chunks =
+                    u32::try_from(raw_chunks).map_err(|_| DecodeError::InvalidValue)?;
+                if total_chunks == 0 || total_chunks > MAX_HISTORY_SEAL_CHUNKS {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::Chunked {
+                    seal_root,
+                    total_chunks,
+                })
+            }
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
@@ -255,6 +335,15 @@ pub enum DomainControlOp {
         label: Option<String>,
         app_tag: Option<String>,
     },
+    /// Bounded shard of a large `HistorySealV1::Chunked` commitment (`<= MAX_INLINE_SEAL_RECORDS`, D3).
+    SealHistoryChunk {
+        seal_root: ContentHash,
+        chunk_index: u32,
+        total_chunks: u32,
+        records: CanonicalSet<RecordId>,
+    },
+    /// Explicit phase rotation & history seal (used on device retirement / manual key rotation, S3).
+    RotatePhase,
 }
 
 impl WireValue for DomainControlOp {
@@ -381,6 +470,23 @@ impl WireValue for DomainControlOp {
                     None => encoder.null(),
                 }
             }
+            Self::SealHistoryChunk {
+                seal_root,
+                chunk_index,
+                total_chunks,
+                records,
+            } => {
+                encoder.array(5);
+                encoder.unsigned(15);
+                seal_root.encode(encoder);
+                encoder.unsigned(u64::from(*chunk_index));
+                encoder.unsigned(u64::from(*total_chunks));
+                records.encode(encoder);
+            }
+            Self::RotatePhase => {
+                encoder.array(1);
+                encoder.unsigned(16);
+            }
         }
     }
 
@@ -410,11 +516,11 @@ impl WireValue for DomainControlOp {
             (2, 4) => Ok(Self::RemoveMember {
                 user: UserId::decode(decoder)?,
                 seal_prev_phase: decoder.boolean()?,
-                sealed_records: CanonicalSet::decode(decoder)?,
+                sealed_records: CanonicalSet::decode_bounded(decoder, MAX_INLINE_SEAL_RECORDS)?,
             }),
             (3, 3) => Ok(Self::AdvanceParentAnchor {
                 seal_prev_phase: decoder.boolean()?,
-                sealed_records: CanonicalSet::decode(decoder)?,
+                sealed_records: CanonicalSet::decode_bounded(decoder, MAX_INLINE_SEAL_RECORDS)?,
             }),
             (4, 4) => Ok(Self::SetGroupMember {
                 group: GroupId::decode(decoder)?,
@@ -438,7 +544,7 @@ impl WireValue for DomainControlOp {
             }),
             (9, 3) => Ok(Self::ClaimTakeover {
                 proof: TakeoverProof::decode(decoder)?,
-                sealed_records: CanonicalSet::decode(decoder)?,
+                sealed_records: CanonicalSet::decode_bounded(decoder, MAX_INLINE_SEAL_RECORDS)?,
             }),
             (10, 2) => Ok(Self::SetDomainRoot {
                 root_object: ObjectId::decode(decoder)?,
@@ -457,6 +563,27 @@ impl WireValue for DomainControlOp {
                 label: decoder.optional_text(256)?,
                 app_tag: decoder.optional_text(128)?,
             }),
+            (15, 5) => {
+                let seal_root = ContentHash::decode(decoder)?;
+                let chunk_index =
+                    u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+                let total_chunks =
+                    u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+                if total_chunks == 0
+                    || total_chunks > MAX_HISTORY_SEAL_CHUNKS
+                    || chunk_index >= total_chunks
+                {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let records = CanonicalSet::decode_bounded(decoder, MAX_INLINE_SEAL_RECORDS)?;
+                Ok(Self::SealHistoryChunk {
+                    seal_root,
+                    chunk_index,
+                    total_chunks,
+                    records,
+                })
+            }
+            (16, 1) => Ok(Self::RotatePhase),
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -470,11 +597,16 @@ pub struct DomainControlRecordV1 {
     pub owner_epoch: u64,
     pub parent_control_anchor: Option<DomainControlId>,
     pub op: DomainControlOp,
+    pub history_seal: Option<HistorySealV1>,
     pub author: DeviceRef,
     pub signature: Ed25519Signature,
 }
 
 impl DomainControlRecordV1 {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "domain control signable payload takes full canonical header"
+    )]
     fn signable_bytes(
         domain: AccessDomainId,
         prev: Option<DomainControlId>,
@@ -482,10 +614,11 @@ impl DomainControlRecordV1 {
         owner_epoch: u64,
         parent_control_anchor: Option<DomainControlId>,
         op: &DomainControlOp,
+        history_seal: Option<&HistorySealV1>,
         author: DeviceRef,
     ) -> Vec<u8> {
         let mut enc = Encoder::default();
-        enc.array(8);
+        enc.array(9);
         SchemaVersion.encode(&mut enc);
         domain.encode(&mut enc);
         enc.option(prev.as_ref());
@@ -493,6 +626,7 @@ impl DomainControlRecordV1 {
         enc.unsigned(owner_epoch);
         enc.option(parent_control_anchor.as_ref());
         op.encode(&mut enc);
+        enc.option(history_seal);
         author.encode(&mut enc);
         enc.into_bytes()
     }
@@ -510,6 +644,32 @@ impl DomainControlRecordV1 {
         op: DomainControlOp,
         signer: &DeviceIdentity,
     ) -> Self {
+        Self::sign_with_seal(
+            domain,
+            prev,
+            seq,
+            owner_epoch,
+            parent_control_anchor,
+            op,
+            None,
+            signer,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "domain control record signing takes full canonical header plus optional HistorySealV1"
+    )]
+    pub fn sign_with_seal(
+        domain: AccessDomainId,
+        prev: Option<DomainControlId>,
+        seq: u64,
+        owner_epoch: u64,
+        parent_control_anchor: Option<DomainControlId>,
+        op: DomainControlOp,
+        history_seal: Option<HistorySealV1>,
+        signer: &DeviceIdentity,
+    ) -> Self {
         let author = signer.device_ref();
         let bytes = Self::signable_bytes(
             domain,
@@ -518,6 +678,7 @@ impl DomainControlRecordV1 {
             owner_epoch,
             parent_control_anchor,
             &op,
+            history_seal.as_ref(),
             author,
         );
         let signature = signer.signing_key.sign(PURPOSE_DOMAIN_CONTROL, &bytes);
@@ -528,6 +689,7 @@ impl DomainControlRecordV1 {
             owner_epoch,
             parent_control_anchor,
             op,
+            history_seal,
             author,
             signature,
         }
@@ -535,7 +697,7 @@ impl DomainControlRecordV1 {
 
     pub fn control_id(&self) -> DomainControlId {
         let bytes = self.to_canonical_bytes();
-        let content = protocol_core::derive_content_hash(&bytes);
+        let content = derive_content_hash(&bytes);
         DomainControlId::from_bytes(*content.as_bytes())
     }
 
@@ -547,6 +709,7 @@ impl DomainControlRecordV1 {
             self.owner_epoch,
             self.parent_control_anchor,
             &self.op,
+            self.history_seal.as_ref(),
             self.author,
         );
         verify_ed25519(
@@ -561,7 +724,7 @@ impl DomainControlRecordV1 {
 
 impl WireValue for DomainControlRecordV1 {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(9);
+        encoder.array(10);
         SchemaVersion.encode(encoder);
         self.domain.encode(encoder);
         encoder.option(self.prev.as_ref());
@@ -569,12 +732,13 @@ impl WireValue for DomainControlRecordV1 {
         encoder.unsigned(self.owner_epoch);
         encoder.option(self.parent_control_anchor.as_ref());
         self.op.encode(encoder);
+        encoder.option(self.history_seal.as_ref());
         self.author.encode(encoder);
         self.signature.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(9)?;
+        decoder.array(10)?;
         SchemaVersion::decode(decoder)?;
         Ok(Self {
             domain: AccessDomainId::decode(decoder)?,
@@ -583,6 +747,7 @@ impl WireValue for DomainControlRecordV1 {
             owner_epoch: decoder.unsigned()?,
             parent_control_anchor: decoder.option()?,
             op: DomainControlOp::decode(decoder)?,
+            history_seal: decoder.option()?,
             author: DeviceRef::decode(decoder)?,
             signature: Ed25519Signature::decode(decoder)?,
         })
@@ -610,6 +775,10 @@ pub struct DomainState {
     pub app_tag: Option<String>,
     /// Explicit `HistorySeal` record sets: `sealed_phase -> allowed historical RecordIds`.
     pub sealed_phases: BTreeMap<DomainControlId, BTreeSet<RecordId>>,
+    /// Staged verifiable `SealHistoryChunk` shards keyed by `seal_root` until consumed by a seal (D3).
+    pub pending_seal_chunks: BTreeMap<ContentHash, BTreeMap<u32, Vec<RecordId>>>,
+    /// Proof type of the takeover that established `owner_epoch` (for deterministic Path B > Path A precedence, D6).
+    pub last_takeover_proof: Option<TakeoverProof>,
     pub control_records: Vec<DomainControlRecordV1>,
     /// Historical member snapshot after each control_id, enabling exact interval checks `(P_old, P_new]`.
     pub members_by_control: BTreeMap<DomainControlId, BTreeMap<UserId, Role>>,
@@ -718,6 +887,8 @@ impl DomainState {
             label: None,
             app_tag: None,
             sealed_phases: BTreeMap::new(),
+            pending_seal_chunks: BTreeMap::new(),
+            last_takeover_proof: None,
             control_records: vec![record],
             members_by_control,
             parent_anchor_by_control,
@@ -814,6 +985,67 @@ impl DomainState {
         }
     }
 
+    fn resolve_history_seal(
+        &mut self,
+        record_seal: Option<&HistorySealV1>,
+        op_sealed: Option<&CanonicalSet<RecordId>>,
+    ) -> Result<BTreeSet<RecordId>, KernelError> {
+        if let Some(seal) = record_seal {
+            match seal {
+                HistorySealV1::Inline(set) => {
+                    if set.len() > MAX_INLINE_SEAL_RECORDS {
+                        return Err(KernelError::InvalidControlChain);
+                    }
+                    return Ok(set.iter().copied().collect());
+                }
+                HistorySealV1::Chunked {
+                    seal_root,
+                    total_chunks,
+                } => {
+                    if *total_chunks == 0 || *total_chunks > MAX_HISTORY_SEAL_CHUNKS {
+                        return Err(KernelError::InvalidControlChain);
+                    }
+                    let Some(map) = self.pending_seal_chunks.get(seal_root) else {
+                        return Err(KernelError::InvalidControlChain);
+                    };
+                    let cap = usize::try_from(*total_chunks).unwrap_or(0);
+                    let mut ordered_chunks = Vec::with_capacity(cap);
+                    for idx in 0..*total_chunks {
+                        let Some(c) = map.get(&idx) else {
+                            return Err(KernelError::InvalidControlChain);
+                        };
+                        ordered_chunks.push(c.clone());
+                    }
+                    if derive_history_seal_root(&ordered_chunks) != *seal_root {
+                        return Err(KernelError::InvalidControlChain);
+                    }
+                    self.pending_seal_chunks.remove(seal_root);
+                    let mut union = BTreeSet::new();
+                    for chunk in ordered_chunks {
+                        union.extend(chunk);
+                    }
+                    return Ok(union);
+                }
+            }
+        }
+        if let Some(set) = op_sealed {
+            if set.len() > MAX_INLINE_SEAL_RECORDS {
+                return Err(KernelError::InvalidControlChain);
+            }
+            return Ok(set.iter().copied().collect());
+        }
+        Ok(BTreeSet::new())
+    }
+
+    fn seal_all_prior_unsealed_phases(&mut self, seal_set: &BTreeSet<RecordId>) {
+        for ctrl in &self.control_records {
+            let old_cid = ctrl.control_id();
+            self.sealed_phases
+                .entry(old_cid)
+                .or_insert_with(|| seal_set.clone());
+        }
+    }
+
     pub fn apply_control(
         &mut self,
         record: DomainControlRecordV1,
@@ -880,7 +1112,7 @@ impl DomainState {
         let mut next_members = self.members.clone();
         let mut next_anchor = self.locked_parent_anchor;
         let mut seal_old = false;
-        let mut seal_record_set: Option<BTreeSet<RecordId>> = None;
+        let mut removed_users: BTreeSet<UserId> = BTreeSet::new();
 
         if self.genesis.parent_domain.is_some() {
             let Some(new_anchor) = record.parent_control_anchor else {
@@ -909,6 +1141,7 @@ impl DomainState {
                         .is_continuously_member_in_interval(u, old_anchor, new_anchor)?
                     {
                         next_members.remove(&u);
+                        removed_users.insert(u);
                         stripped = true;
                     }
                 }
@@ -922,6 +1155,7 @@ impl DomainState {
         }
 
         let mut next_designated = self.designated_successor;
+        let mut op_sealed_ref: Option<CanonicalSet<RecordId>> = None;
         match &record.op {
             DomainControlOp::Genesis { .. } | DomainControlOp::ClaimTakeover { .. } => {
                 return Err(KernelError::InvalidControlChain);
@@ -938,32 +1172,42 @@ impl DomainState {
                         return Err(KernelError::Unauthorized);
                     }
                 }
+                // S2: any role downgrade is a permission tightening and MUST seal all prior unsealed phases!
+                if self.members.get(user).is_some_and(|old| *old > *role) {
+                    seal_old = true;
+                }
                 next_members.insert(*user, *role);
             }
             DomainControlOp::RemoveMember {
                 user,
-                seal_prev_phase,
+                seal_prev_phase: _,
                 sealed_records,
             } => {
                 if *user == self.current_owner {
                     return Err(KernelError::Unauthorized);
                 }
+                if sealed_records.len() > MAX_INLINE_SEAL_RECORDS {
+                    return Err(KernelError::InvalidControlChain);
+                }
                 next_members.remove(user);
+                removed_users.insert(*user);
                 if next_designated.is_some_and(|d| d.user == *user) {
                     next_designated = None;
                 }
-                if *seal_prev_phase {
-                    seal_old = true;
-                    seal_record_set = Some(sealed_records.iter().copied().collect());
-                }
+                // S2: removing a member ALWAYS seals all prior unsealed phases so old-phase writes are closed.
+                seal_old = true;
+                op_sealed_ref = Some(sealed_records.clone());
             }
             DomainControlOp::AdvanceParentAnchor {
                 seal_prev_phase,
                 sealed_records,
             } => {
+                if sealed_records.len() > MAX_INLINE_SEAL_RECORDS {
+                    return Err(KernelError::InvalidControlChain);
+                }
                 if *seal_prev_phase || seal_old {
                     seal_old = true;
-                    seal_record_set = Some(sealed_records.iter().copied().collect());
+                    op_sealed_ref = Some(sealed_records.clone());
                 }
             }
             DomainControlOp::SetGroupMember {
@@ -975,14 +1219,18 @@ impl DomainState {
                 if *present {
                     set.insert(*user);
                 } else {
-                    set.remove(user);
+                    if set.remove(user) {
+                        seal_old = true;
+                    }
                 }
             }
             DomainControlOp::IssueWriteGrant { grant } => {
                 self.write_grants.insert(grant.grant_id, grant.clone());
             }
             DomainControlOp::RevokeWriteGrant { grant_id } => {
-                self.write_grants.remove(grant_id);
+                if self.write_grants.remove(grant_id).is_some() {
+                    seal_old = true;
+                }
             }
             DomainControlOp::SetDesignatedSuccessor { successor } => {
                 if let Some(dev) = successor {
@@ -990,7 +1238,7 @@ impl DomainState {
                         return Err(KernelError::TakeoverUnauthorized);
                     }
                     let succ_user = users.get(&dev.user).ok_or(KernelError::UnknownUser)?;
-                    if !succ_user.is_device_active(dev.device) {
+                    if !succ_user.was_device_ever_authorized(dev.device) {
                         return Err(KernelError::DeviceRetired);
                     }
                 }
@@ -1063,7 +1311,7 @@ impl DomainState {
                     return Err(KernelError::Unauthorized);
                 }
                 match state.spec.audience {
-                    GrantAudience::Targeted(expected) if expected != *user => {
+                    GrantAudience::Targeted(expected) if expected != *user || state.uses >= 1 => {
                         return Err(KernelError::Unauthorized);
                     }
                     GrantAudience::Open {
@@ -1076,6 +1324,9 @@ impl DomainState {
                 if *user == self.current_owner {
                     return Err(KernelError::Unauthorized);
                 }
+                if !state.spec.include_history {
+                    seal_old = true;
+                }
                 state.uses = state.uses.saturating_add(1);
                 next_members.insert(*user, state.spec.role);
             }
@@ -1083,17 +1334,43 @@ impl DomainState {
                 self.label = label.clone();
                 self.app_tag = app_tag.clone();
             }
+            DomainControlOp::SealHistoryChunk {
+                seal_root,
+                chunk_index,
+                total_chunks,
+                records,
+            } => {
+                if *total_chunks == 0
+                    || *total_chunks > MAX_HISTORY_SEAL_CHUNKS
+                    || *chunk_index >= *total_chunks
+                    || records.len() > MAX_INLINE_SEAL_RECORDS
+                {
+                    return Err(KernelError::InvalidControlChain);
+                }
+                self.pending_seal_chunks
+                    .entry(*seal_root)
+                    .or_default()
+                    .insert(*chunk_index, records.as_slice().to_vec());
+            }
+            DomainControlOp::RotatePhase => {
+                seal_old = true;
+            }
         }
 
+        if !removed_users.is_empty() {
+            self.write_grants
+                .retain(|_, g| !removed_users.contains(&g.grantee));
+        }
         if let Some(dev) = next_designated
             && !next_members.contains_key(&dev.user)
         {
             next_designated = None;
         }
 
-        if seal_old {
-            self.sealed_phases
-                .insert(self.head, seal_record_set.unwrap_or_default());
+        if seal_old || record.history_seal.is_some() {
+            let resolved =
+                self.resolve_history_seal(record.history_seal.as_ref(), op_sealed_ref.as_ref())?;
+            self.seal_all_prior_unsealed_phases(&resolved);
         }
         let next_idx = self.control_records.len();
         self.members = next_members;
@@ -1136,9 +1413,19 @@ impl DomainState {
         };
         let base_epoch = self.epoch_by_control.get(&base_cid).copied().unwrap_or(0);
         if record.owner_epoch != base_epoch.saturating_add(1)
-            || record.owner_epoch <= self.owner_epoch
             || record.seq != (base_idx as u64).saturating_add(1)
         {
+            return Err(KernelError::InvalidControlChain);
+        }
+        // D6c: Deterministic exclusivity between Path A (`DesignatedSuccessor`) and Path B
+        // (`ParentArbitration`) for the exact same `owner_epoch`:
+        // - If `record.owner_epoch > self.owner_epoch`: normal epoch advance.
+        // - If `record.owner_epoch == self.owner_epoch`: `ParentArbitration` deterministically
+        //   supersedes `DesignatedSuccessor` regardless of arrival order; never the reverse!
+        let superseding_designated_same_epoch = record.owner_epoch == self.owner_epoch
+            && self.last_takeover_proof == Some(TakeoverProof::DesignatedSuccessor)
+            && matches!(proof, TakeoverProof::ParentArbitration { .. });
+        if record.owner_epoch <= self.owner_epoch && !superseding_designated_same_epoch {
             return Err(KernelError::InvalidControlChain);
         }
         let Some(base_anchor) = self
@@ -1220,6 +1507,10 @@ impl DomainState {
             }
         }
 
+        // Resolve and verify bounded inline or chunked HistorySeal BEFORE mutating state (D3).
+        let seal_set =
+            self.resolve_history_seal(record.history_seal.as_ref(), Some(sealed_records))?;
+
         // Deterministically truncate any unsynced old-epoch orphan suffix after `base_cid`
         // (sealing orphaned phases as empty so orphaned writes are ClosedPhase across all nodes).
         if base_idx + 1 < self.control_records.len() {
@@ -1231,9 +1522,8 @@ impl DomainState {
             self.control_records.truncate(base_idx + 1);
         }
 
-        // Seal `base_cid` with the explicit `HistorySeal` record set.
-        self.sealed_phases
-            .insert(base_cid, sealed_records.iter().copied().collect());
+        // S2: Seal ALL prior unsealed phases `<= base_cid` with the verified HistorySeal set.
+        self.seal_all_prior_unsealed_phases(&seal_set);
 
         // Compute surviving members: strip old owner and anyone not continuously in parent over (base_anchor, new_anchor].
         let mut next_members = BTreeMap::new();
@@ -1254,6 +1544,7 @@ impl DomainState {
         let next_idx = self.control_records.len();
         self.current_owner = record.author.user;
         self.owner_epoch = record.owner_epoch;
+        self.last_takeover_proof = Some(proof);
         self.frozen = false;
         self.designated_successor = None;
         self.locked_parent_anchor = Some(new_anchor);
