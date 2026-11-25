@@ -32,6 +32,7 @@ sources = [
   "crates/sys-apps/frontend/apps/**/*",
   "crates/sys-apps/frontend/packages/**/*",
   "crates/sys-apps/frontend/scripts/**/*",
+  "crates/sys-apps/frontend/skills/**/*",
 ]
 outputs = [
   "crates/sys-apps/dist/**/*",

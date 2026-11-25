@@ -1,0 +1,2040 @@
+import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
+import { createJsonPrefsStore, getNoosalt, type VfsMountInfo } from "@noosalt/sdk";
+import { useNoosaltMeta } from "@noosalt/sdk-solid";
+import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
+import {
+  extractImageContentsFromAttachments,
+  inferMimeType,
+  stageAttachmentToVfs,
+  uint8ArrayToBase64,
+  type StagedAttachment,
+} from "../attachments/attachmentStore";
+import { bootstrapAgentKernel } from "../bootstrap";
+import type {
+  AgentThinkingLevel,
+  AttachmentRef,
+  DelegationRecord,
+  InteractionMode,
+  LlmProviderProfile,
+  McpServerProfile,
+  QueuedInputItem,
+  RuntimeMode,
+  RuntimeRequestRecord,
+  RuntimeRequestResolution,
+  SessionStorageMode,
+  ThreadSearchMatch,
+  ThreadShell,
+  ThreadState,
+  TimelineItem,
+  TurnSpeedMetrics,
+} from "../domain/types";
+import type { Kernel } from "../kernel/kernel";
+import { TOKENS } from "../kernel/tokens";
+import { buildPiModel } from "../llm/modelCatalog";
+import { useMessages } from "../locales";
+import type { CodemodeMode } from "../plugins/features/codemode/codemodePlugin";
+import { TOKEN_SPEED_STATUS_KEY } from "../plugins/features/tokenSpeedPlugin";
+import {
+  createThreadEvents,
+  extractThreadShell,
+  foldThreadEvents,
+} from "../plugins/core/threadStorePlugin";
+import { compileWireTranscript } from "../runtime/wireCompiler";
+import { STATIC_SYSTEM_PROMPT } from "../context/workspaceContext";
+import type { ModelsDevCatalogMap } from "../query/queryClient";
+import { estimateContextTokens } from "../session/compaction";
+import { resolveAgentLayoutTier } from "../threads/threadUiHelpers";
+import {
+  discoverWorkspaceProjectInstructions,
+  type ProjectInstructionFile,
+} from "../context/workspaceContext";
+import { copyTextToClipboard } from "../utils/clipboard";
+import type {
+  PaletteActionId,
+  PaletteOpenThreadOptions,
+} from "../components/CommandPalette";
+import type { RichComposerHandle, ComposerAttachmentInsertion } from "../components/RichComposer";
+import type { ThreadRowItem, ThreadUndoNoticeState } from "../components/ThreadList";
+import type { LiveThreadView } from "../runtime/liveStreamHub";
+
+export interface SlashCommandItem {
+  name: string;
+  usage: string;
+  desc: string;
+}
+
+export interface FeedApiHandle {
+  scrollToBottom: (force?: boolean) => void;
+  remeasureVisible: () => void;
+  jumpToEventId: (eventId: string, highlightQuery?: string) => void;
+  scrollToMainApproval: () => void;
+}
+
+const RUNTIME_MODE_ORDER: RuntimeMode[] = ["read-only", "approval-required", "auto"];
+const THINKING_CYCLE: AgentThinkingLevel[] = ["off", "minimal", "low", "medium", "high"];
+
+function makeInitialDraftState(): ThreadState {
+  const events = createThreadEvents({
+    createdBy: "user",
+    origin: { parentThreadId: null, kind: "root", rootThreadId: "" },
+    policy: { runtimeMode: "approval-required", interactionMode: "default", maxDelegationDepth: 2 },
+  });
+  return foldThreadEvents("draft", events, { storage: "local" });
+}
+
+function emptyLiveView(threadId: string): LiveThreadView {
+  return {
+    threadId,
+    activeRunId: null,
+    streamingMessage: null,
+    pendingToolIds: [],
+    toolLiveOutputs: {},
+    retryStatus: null,
+    isCompacting: false,
+    errorMessage: null,
+    turnSpeed: null,
+    liveMessages: [],
+  };
+}
+
+function fileToFallbackName(f: File): string {
+  if (f.name && f.name.trim().length > 0) return f.name;
+  if (f.type && f.type.startsWith("image/")) {
+    const subtype = f.type.split("/")[1]?.split(";")[0]?.trim() || "png";
+    return `pasted-image.${subtype === "jpeg" ? "jpg" : subtype}`;
+  }
+  if (f.type === "text/plain") return "pasted-text.txt";
+  return "attachment.bin";
+}
+
+function slugify(name: string, fallbackHex: string): string {
+  const s = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return s || `space-${fallbackHex.slice(0, 8)}`;
+}
+
+/**
+ * Three-tier SolidJS state container:
+ * - Tier 1 (`threadShells`): sidebar, badges, search
+ * - Tier 2 (`currentThread` + `currentTimeline`): `Object.is`-stable historical timeline
+ * - Tier 3 (`liveView` / `sideLiveView`): 100ms-throttled ephemeral streaming bypass
+ */
+export function useAgentState() {
+  const api = getNoosalt();
+  const meta = useNoosaltMeta();
+  const t = useMessages();
+
+  const [kernel, setKernel] = createSignal<Kernel | null>(null);
+  const [providers, setProviders] = createSignal<LlmProviderProfile[]>([]);
+  const [mcpServers, setMcpServers] = createSignal<McpServerProfile[]>([]);
+  const [modelsCatalog, setModelsCatalog] = createSignal<ModelsDevCatalogMap>({});
+  const [providerLogos, setProviderLogos] = createSignal<Record<string, string>>({});
+  const [isRefreshingCatalog, setIsRefreshingCatalog] = createSignal(false);
+  const [selectedProviderId, setSelectedProviderId] = createSignal("");
+  const [selectedModelId, setSelectedModelId] = createSignal("");
+  const [thinkingLevel, setThinkingLevel] = createSignal<AgentThinkingLevel>("off");
+  const [storageMode, setStorageMode] = createSignal<SessionStorageMode>("local");
+  const [codemodeMode, setCodemodeMode] = createSignal<CodemodeMode>("on");
+  const [commandsVersion, setCommandsVersion] = createSignal(0);
+
+  // Tier 1: Lightweight ThreadShell store
+  const [threadShells, setThreadShells] = createSignal<ThreadShell[]>([]);
+
+  // Tier 2: Current Thread & strictly Object.is-stable QuietTimeline
+  const initialDraft = makeInitialDraftState();
+  const [currentThread, setCurrentThread] = createSignal<ThreadState>(initialDraft);
+  const [currentTimeline, setCurrentTimeline] = createSignal<TimelineItem[]>(
+    initialDraft.timeline,
+  );
+  const [stagedInteractionMode, setStagedInteractionMode] =
+    createSignal<InteractionMode | null>(null);
+
+  const [sideThreadId, setSideThreadId] = createSignal<string | null>(null);
+  const [sideThread, setSideThread] = createSignal<ThreadState | null>(null);
+
+  // Tier 3: Ephemeral LiveStreamHub state
+  const [liveView, setLiveView] = createSignal<LiveThreadView>(
+    emptyLiveView(initialDraft.id),
+  );
+  const [sideLiveView, setSideLiveView] = createSignal<LiveThreadView | null>(null);
+
+  const [pendingRequests, setPendingRequests] = createSignal<RuntimeRequestRecord[]>([]);
+
+  const [statusMap, setStatusMap] = createSignal<Record<string, string>>({});
+  const [speedVersion, setSpeedVersion] = createSignal(0);
+  const [errorBanner, setErrorBanner] = createSignal<string | null>(null);
+  const [infoNotice, setInfoNotice] = createSignal<string | null>(null);
+
+  const [settingsOpen, setSettingsOpen] = createSignal(false);
+  const [sessionsMenuOpen, setSessionsMenuOpen] = createSignal(false);
+  const [modelMenuOpen, setModelMenuOpen] = createSignal(false);
+  const [paletteOpen, setPaletteOpen] = createSignal(false);
+  const [sidebarPrefOpen, setSidebarPrefOpen] = createSignal(true);
+  const [viewportWidth, setViewportWidth] = createSignal(
+    typeof window !== "undefined" ? window.innerWidth : 1280,
+  );
+  const [nowTickMs, setNowTickMs] = createSignal(Date.now());
+  const [isAtBottom, setIsAtBottom] = createSignal(true);
+  const [composerInsetPx, setComposerInsetPx] = createSignal(124);
+
+  const [threadSearchQuery, setThreadSearchQuery] = createSignal("");
+  const [threadFilterSubagents, setThreadFilterSubagents] = createSignal(false);
+  const [threadFilterArchived, setThreadFilterArchived] = createSignal(false);
+  const [threadSearchMatches, setThreadSearchMatches] = createSignal<
+    ThreadSearchMatch[]
+  >([]);
+  const [pendingDeleteIds, setPendingDeleteIds] = createSignal<Set<string>>(
+    new Set(),
+  );
+  const [undoToast, setUndoToast] = createSignal<{
+    id: number;
+    action: "archive" | "delete";
+    shell: ThreadShell;
+    previousActiveId: string;
+    timer: ReturnType<typeof setTimeout>;
+  } | null>(null);
+
+  const [composerText, setComposerText] = createSignal("");
+  const [mountedFiles, setMountedFiles] = createSignal<string[]>([]);
+  const [projectInstructions, setProjectInstructions] = createSignal<
+    ProjectInstructionFile[]
+  >([]);
+  const [atQuery, setAtQuery] = createSignal<string | null>(null);
+  const [atSelectedIdx, setAtSelectedIdx] = createSignal(0);
+  const [slashSelectedIdx, setSlashSelectedIdx] = createSignal(0);
+
+  const [stagedAttachmentsById, setStagedAttachmentsById] = createSignal<
+    Record<string, StagedAttachment>
+  >({});
+  const [isAttachingFiles, setIsAttachingFiles] = createSignal(false);
+  const [isComposerDragOver, setIsComposerDragOver] = createSignal(false);
+  const [vfsPreviewUrlCache, setVfsPreviewUrlCache] = createSignal<
+    Record<string, string>
+  >({});
+  const [lightboxImage, setLightboxImage] = createSignal<{
+    src: string;
+    alt: string;
+  } | null>(null);
+  const [copiedMsgKey, setCopiedMsgKey] = createSignal<string | null>(null);
+
+  const loadingVfsPreviews = new Set<string>();
+  const uiPrefsStore = createJsonPrefsStore<{ sidebarOpen: boolean }>({
+    path: "/var/agent-ui-prefs.json",
+    defaultValue: () => ({ sidebarOpen: true }),
+    normalize: (raw) => {
+      if (
+        raw &&
+        typeof raw === "object" &&
+        typeof (raw as { sidebarOpen?: unknown }).sidebarOpen === "boolean"
+      ) {
+        return { sidebarOpen: (raw as { sidebarOpen: boolean }).sidebarOpen };
+      }
+      return { sidebarOpen: true };
+    },
+  });
+
+  let userSelectedStorage = false;
+  let copiedMsgTimer: ReturnType<typeof setTimeout> | null = null;
+  let undoSeq = 0;
+  let searchSeq = 0;
+
+  let shellEl: HTMLDivElement | undefined;
+  let composerHandle: RichComposerHandle | undefined;
+  let fileInputEl: HTMLInputElement | undefined;
+  let feedApi: FeedApiHandle | undefined;
+
+  const setActiveThreadProjection = (state: ThreadState) => {
+    setCurrentThread(state);
+    if (!Object.is(untrack(currentTimeline), state.timeline)) {
+      setCurrentTimeline(state.timeline);
+    }
+  };
+
+  const ctxMounts = createMemo<VfsMountInfo[]>(() =>
+    (meta().mounts ?? []).filter((m) => m.mountPoint.startsWith("/ctx/")),
+  );
+  const ctxMountsKey = createMemo(() =>
+    ctxMounts()
+      .map((m) => `${m.mountPoint}:${m.source}:${m.writable ? 1 : 0}`)
+      .join("|"),
+  );
+  const mountsReady = createMemo(() => Array.isArray(meta().mounts));
+  const hasHomeMount = createMemo(() =>
+    (meta().mounts ?? []).some((m) => m.mountPoint === "/home"),
+  );
+  const spaceNamesByHex = createMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const s of meta().env?.availableSpaces ?? []) map[s.spaceHex] = s.name;
+    const active = meta().env?.activeSpace;
+    if (active) map[active.spaceHex] = active.name;
+    return map;
+  });
+  const activeSpaceToAttach = createMemo(() => {
+    const active = meta().env?.activeSpace;
+    if (!active || active.isPersonal) return null;
+    return ctxMounts().some((m) => m.source.startsWith(`space:${active.spaceHex}:`))
+      ? null
+      : active;
+  });
+  const isZhLocale = createMemo(() =>
+    (meta().env?.locale ?? "").toLowerCase().startsWith("zh"),
+  );
+
+  const enabledProviders = createMemo(() => providers().filter((p) => p.enabled));
+  const activeProvider = createMemo<LlmProviderProfile | null>(() => {
+    const list = enabledProviders();
+    return list.find((p) => p.id === selectedProviderId()) ?? list[0] ?? null;
+  });
+  const activeModelId = createMemo(() => {
+    const prov = activeProvider();
+    if (!prov) return "";
+    const cur = selectedModelId();
+    if (cur && prov.models.includes(cur)) return cur;
+    return prov.defaultModel || prov.models[0] || "";
+  });
+  const activePiModel = createMemo(() => {
+    modelsCatalog();
+    const prov = activeProvider();
+    const id = activeModelId();
+    return prov && id ? buildPiModel(prov, id) : null;
+  });
+
+  const runningThreadIds = createMemo<Set<string>>(() => {
+    const set = new Set<string>();
+    for (const sh of threadShells()) {
+      if (sh.status === "running") set.add(sh.id);
+    }
+    const lv = liveView();
+    if (lv.activeRunId) set.add(lv.threadId);
+    return set;
+  });
+
+  const currentRuntimeMode = createMemo<RuntimeMode>(
+    () => currentThread().policy.runtimeMode,
+  );
+  const currentInteractionMode = createMemo<InteractionMode>(
+    () => stagedInteractionMode() ?? currentThread().policy.interactionMode,
+  );
+  const isCurrentThreadLive = () => {
+    const cur = currentThread();
+    return cur.status === "running" || Boolean(liveView().activeRunId);
+  };
+
+  // Derived Tier 3 streaming fields for ChatFeed / Composer compatibility
+  const streamingMsg = createMemo(() => liveView().streamingMessage);
+  const pendingToolIds = createMemo(() => new Set(liveView().pendingToolIds));
+  const toolLiveDetails = createMemo<Record<string, Record<string, unknown>>>(() => {
+    const out: Record<string, Record<string, unknown>> = {};
+    for (const [id, buf] of Object.entries(liveView().toolLiveOutputs)) {
+      if (buf.details) out[id] = buf.details;
+      else if (buf.lines.length > 0) {
+        out[id] = { tail: buf.lines.join("\n"), truncatedLines: buf.truncatedLines };
+      }
+    }
+    return out;
+  });
+  const retryStatus = createMemo(() => liveView().retryStatus);
+  const isCompacting = createMemo(() => liveView().isCompacting);
+  const queuedPrompts = createMemo<QueuedInputItem[]>(() => currentThread().queue.items);
+  const queueHeld = createMemo<boolean>(() => currentThread().queue.held);
+
+  const sideStreamingMsg = createMemo(() => sideLiveView()?.streamingMessage ?? null);
+  const sidePendingTools = createMemo(
+    () => new Set(sideLiveView()?.pendingToolIds ?? []),
+  );
+
+  const contextUsage = createMemo(() => {
+    const prov = activeProvider();
+    const model = activePiModel();
+    const limit = model?.contextWindow ?? 128_000;
+    const th = currentThread();
+    const k = kernel();
+    const compat =
+      prov && k
+        ? k.require(TOKENS.llm).getModelCompat(prov, activeModelId())
+        : {
+            supportsMidConvoSystemMessages: false,
+            requiresNonEmptyTools: false,
+            supportsThinkingSignature: false,
+            supportsStrictJsonSchema: false,
+          };
+    const compiled = compileWireTranscript(th, {
+      systemPrompt: STATIC_SYSTEM_PROMPT,
+      modelCompat: compat,
+    });
+    const est = estimateContextTokens(compiled.messages);
+    const pct = limit > 0 ? Math.min(100, Math.round((est.tokens / limit) * 100)) : 0;
+    return { tokens: est.tokens, limit, pct };
+  });
+
+  // Requests scoped cleanly
+  const approvalRequestsForActive = createMemo<RuntimeRequestRecord[]>(() => {
+    const activeId = currentThread().id;
+    return pendingRequests().filter(
+      (r) => r.threadId === activeId && r.kind === "approval",
+    );
+  });
+  const pendingApproval = createMemo<RuntimeRequestRecord | null>(
+    () => approvalRequestsForActive()[0] ?? null,
+  );
+  const pendingChildApprovals = createMemo<RuntimeRequestRecord[]>(() => {
+    const activeId = currentThread().id;
+    return pendingRequests().filter(
+      (r) => r.threadId !== activeId && r.kind === "approval",
+    );
+  });
+  const pendingUserInputRequest = createMemo<RuntimeRequestRecord | null>(() => {
+    const activeId = currentThread().id;
+    return (
+      pendingRequests().find(
+        (r) => r.threadId === activeId && r.kind === "user_input",
+      ) ?? null
+    );
+  });
+  const pendingPlanApprovalRequest = createMemo<RuntimeRequestRecord | null>(() => {
+    const activeId = currentThread().id;
+    return (
+      pendingRequests().find(
+        (r) => r.threadId === activeId && r.kind === "plan_approval",
+      ) ?? null
+    );
+  });
+
+  const runningSubagents = createMemo<DelegationRecord[]>(() =>
+    currentThread().delegations.filter(
+      (sub) =>
+        sub.status === "running" ||
+        sub.status === "waiting" ||
+        runningThreadIds().has(sub.childThreadId),
+    ),
+  );
+  const currentParentSummary = createMemo(() => {
+    const pid = currentThread().origin.parentThreadId;
+    return pid ? (threadShells().find((s) => s.id === pid) ?? null) : null;
+  });
+
+  const liveSpeedBadge = createMemo(
+    () => statusMap()[TOKEN_SPEED_STATUS_KEY] ?? null,
+  );
+  const extraExtensionStatuses = createMemo(() =>
+    Object.entries(statusMap())
+      .filter(([key]) => key !== TOKEN_SPEED_STATUS_KEY)
+      .map(([key, text]) => ({ key, text })),
+  );
+
+  const slashCommands = createMemo<SlashCommandItem[]>(() => {
+    commandsVersion();
+    const k = kernel();
+    const localizedDesc: Record<string, string> = {
+      "/compact": t().slashCompactDesc,
+      "/new": t().slashNewDesc,
+      "/think": t().slashThinkDesc,
+      "/auto": t().slashAutoDesc,
+      "/codemode": t().slashCodemodeDesc,
+      "/skills": t().slashSkillsDesc,
+      "/reload": t().slashReloadDesc,
+      "/help": t().slashHelpDesc,
+      "/speed": t().slashSpeedDesc,
+      "/mcp": t().slashMcpDesc,
+    };
+    const raw = k ? k.require(TOKENS.tools).listCommands() : [];
+    return raw
+      .filter((c) => c.name !== "/clear")
+      .map((c) => ({
+        name: c.name,
+        usage: c.usage,
+        desc: localizedDesc[c.name] ?? c.description,
+      }));
+  });
+
+  const slashSuggestions = createMemo<SlashCommandItem[]>(() => {
+    const val = composerText();
+    if (!val.startsWith("/") || val.includes("\n") || val.includes(" ")) return [];
+    const needle = val.toLowerCase();
+    return slashCommands().filter((c) => c.name.startsWith(needle));
+  });
+
+  const filteredAtFiles = createMemo(() => {
+    const q = atQuery();
+    if (q === null) return [];
+    const needle = q.toLowerCase();
+    return mountedFiles()
+      .filter((p) => p.toLowerCase().includes(needle))
+      .slice(0, 12);
+  });
+
+  const visibleThreads = createMemo<ThreadRowItem[]>(() => {
+    const q = threadSearchQuery().trim();
+    const deleted = pendingDeleteIds();
+    const list =
+      deleted.size > 0
+        ? threadShells().filter((s) => !deleted.has(s.id))
+        : threadShells();
+    if (q.length > 0) {
+      const byId = new Map(list.map((s) => [s.id, s]));
+      return threadSearchMatches().flatMap((m) => {
+        const s = byId.get(m.threadId);
+        if (!s) return [];
+        return [
+          {
+            ...s,
+            searchSnippet: m.snippet,
+            searchSource: m.source,
+            searchMessageRole: m.messageRole,
+            searchEventId: m.eventId,
+            searchMessageTs: m.messageTs,
+          },
+        ];
+      });
+    }
+    return list;
+  });
+
+  const layoutTier = createMemo(() => resolveAgentLayoutTier(viewportWidth()));
+  const effectiveSidebarOpen = () => {
+    const tier = layoutTier();
+    if (tier === "drawer") return false;
+    if (tier === "medium-wide" && sideThreadId() !== null) return false;
+    return sidebarPrefOpen();
+  };
+
+  const undoNoticeForSidebar = createMemo<ThreadUndoNoticeState | null>(() => {
+    const u = undoToast();
+    if (!u) return null;
+    return {
+      id: u.id,
+      label:
+        u.action === "delete" ? t().threadDeletedToast : t().threadArchivedToast,
+    };
+  });
+
+  const getTurnSpeedMetrics = (msg: AssistantMessage): TurnSpeedMetrics | null => {
+    speedVersion();
+    const k = kernel();
+    return k?.optional(TOKENS.tokenSpeed)?.getMetrics(msg) ?? null;
+  };
+
+  const syncConfigSignals = (k: Kernel) => {
+    const cfg = k.require(TOKENS.config);
+    setProviders([...cfg.getProviders()]);
+    setMcpServers([...cfg.getMcpServers()]);
+    setModelsCatalog({ ...cfg.getCatalog() });
+    setProviderLogos({ ...cfg.getProviderLogos() });
+    setSelectedProviderId(cfg.getActiveProviderId());
+    setSelectedModelId(cfg.getActiveModelId());
+    setThinkingLevel(cfg.getThinkingLevel());
+  };
+
+  const refreshThreads = async (k = kernel()) => {
+    if (!k) return;
+    try {
+      const thr = k.require(TOKENS.threads);
+      const list = await thr.listAll();
+      setThreadShells(list.map(extractThreadShell));
+      setPendingRequests(thr.listPendingRequests());
+    } catch {
+      setThreadShells([]);
+    }
+  };
+
+  const scanMountedFilesAndInstructions = async (k = kernel()) => {
+    const mounts = ctxMounts();
+    const collected: string[] = [];
+    const walk = async (dir: string, depth: number) => {
+      if (depth > 3 || collected.length >= 160) return;
+      try {
+        const items = await api.vfs.readdir(dir);
+        for (const item of items) {
+          if (item.name.startsWith(".")) continue;
+          const full = `${dir}/${item.name}`;
+          if (item.kind === "Directory") {
+            collected.push(`${full}/`);
+            await walk(full, depth + 1);
+          } else {
+            collected.push(full);
+          }
+          if (collected.length >= 160) break;
+        }
+      } catch {
+        // Ignore unreadable subdirectory
+      }
+    };
+    for (const m of mounts) await walk(m.mountPoint, 0);
+    setMountedFiles(collected);
+    const instr = await discoverWorkspaceProjectInstructions(api, mounts);
+    setProjectInstructions(instr);
+    k?.optional(TOKENS.workspace)?.updateSnapshot(
+      {
+        mounts: mounts.map((m) => ({
+          mountPoint: m.mountPoint,
+          writable: m.writable,
+          source: m.source,
+        })),
+        spaceNamesByHex: spaceNamesByHex(),
+        activeSpaceName: meta().env?.activeSpace?.name,
+        projectInstructions: instr,
+      },
+      "ui:workspace_sync",
+    );
+  };
+
+  const closeAllPopovers = () => {
+    setSessionsMenuOpen(false);
+    setModelMenuOpen(false);
+    setPaletteOpen(false);
+  };
+
+  const closeSideThread = () => {
+    setSideThreadId(null);
+    setSideThread(null);
+    setSideLiveView(null);
+  };
+
+  const startNewChat = (k = kernel()) => {
+    const next = k ? k.require(TOKENS.threads).createDraft() : makeInitialDraftState();
+    closeSideThread();
+    setThreadSearchQuery("");
+    setStagedInteractionMode(null);
+    setActiveThreadProjection(next);
+    setLiveView(k ? k.require(TOKENS.liveStream).getThreadView(next.id) : emptyLiveView(next.id));
+    setErrorBanner(null);
+    setInfoNotice(null);
+    closeAllPopovers();
+    feedApi?.remeasureVisible();
+    feedApi?.scrollToBottom(true);
+    composerHandle?.focus();
+  };
+
+  const openSideThread = async (threadId: string) => {
+    const k = kernel();
+    if (!k) return;
+    closeAllPopovers();
+    try {
+      const state = await k.require(TOKENS.threads).get(threadId);
+      setSideThreadId(threadId);
+      setSideThread(state);
+      setSideLiveView(k.require(TOKENS.liveStream).getThreadView(threadId));
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const openSideChat = async (parentThreadId = currentThread().id) => {
+    const k = kernel();
+    if (!k) return;
+    closeAllPopovers();
+    try {
+      const side = await k.require(TOKENS.delegation).createSideChat(
+        {
+          parentThreadId,
+        },
+        { kind: "user" },
+      );
+      await openThreadInContext(side.id);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const openThreadById = async (
+    threadId: string,
+    _preferredStorage?: SessionStorageMode,
+    options?: PaletteOpenThreadOptions,
+  ) => {
+    const k = kernel();
+    if (!k) return;
+    closeAllPopovers();
+    if (sideThreadId() === threadId) closeSideThread();
+    if (threadId === currentThread().id) {
+      if (options?.targetEntryUuid) {
+        feedApi?.jumpToEventId(options.targetEntryUuid, options.highlightQuery);
+      }
+      return;
+    }
+    try {
+      const thr = k.require(TOKENS.threads);
+      const cfg = k.require(TOKENS.config);
+      const state = await thr.get(threadId);
+      if (state.providerId && state.modelId) {
+        const prov = enabledProviders().find((p) => p.id === state.providerId);
+        if (prov) cfg.setActiveSelection(prov.id, state.modelId);
+      }
+      if (
+        state.thinkingLevel === "off" ||
+        state.thinkingLevel === "minimal" ||
+        state.thinkingLevel === "low" ||
+        state.thinkingLevel === "medium" ||
+        state.thinkingLevel === "high"
+      ) {
+        cfg.setThinkingLevel(state.thinkingLevel);
+      }
+      const pendingIntent = k.require(TOKENS.permissions).getPendingPolicyIntent(threadId);
+      setStagedInteractionMode(pendingIntent?.interactionMode ?? null);
+      setActiveThreadProjection(state);
+      setLiveView(k.require(TOKENS.liveStream).getThreadView(threadId));
+      setErrorBanner(null);
+      setInfoNotice(null);
+      if (options?.targetEntryUuid) {
+        requestAnimationFrame(() => {
+          feedApi?.remeasureVisible();
+          feedApi?.jumpToEventId(options.targetEntryUuid!, options.highlightQuery);
+        });
+      } else {
+        setIsAtBottom(true);
+        requestAnimationFrame(() => {
+          feedApi?.remeasureVisible();
+          feedApi?.scrollToBottom(true);
+        });
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const openThreadInContext = async (
+    threadId: string,
+    options?: PaletteOpenThreadOptions & { forceMain?: boolean },
+  ) => {
+    const tier = layoutTier();
+    if (
+      !options?.forceMain &&
+      !options?.targetEntryUuid &&
+      (tier === "medium-wide" || tier === "wide") &&
+      threadId !== currentThread().id
+    ) {
+      await openSideThread(threadId);
+      return;
+    }
+    await openThreadById(threadId, undefined, options);
+  };
+
+  const switchStorageModeInternal = (k: Kernel, next: SessionStorageMode) => {
+    const thr = k.require(TOKENS.threads);
+    thr.setStorageMode(next);
+    setStorageMode(next);
+    const cur = currentThread();
+    if (cur.timeline.length === 0 && cur.runs.length === 0) {
+      startNewChat(k);
+    }
+    void refreshThreads(k);
+  };
+
+  const toggleStorageMode = async () => {
+    const k = kernel();
+    userSelectedStorage = true;
+    const next: SessionStorageMode =
+      storageMode() === "home" ? "local" : hasHomeMount() ? "home" : "local";
+    setStorageMode(next);
+    if (!k) return;
+    k.require(TOKENS.threads).setStorageMode(next);
+    k.require(TOKENS.threads).invalidateCache();
+    startNewChat(k);
+    await refreshThreads(k);
+  };
+
+  const commitPendingDelete = async (id: string, storage: SessionStorageMode) => {
+    const k = kernel();
+    if (!k) return;
+    try {
+      await k.require(TOKENS.threads).delete(id, storage);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPendingDeleteIds((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+      await refreshThreads(k);
+    }
+  };
+
+  const flushPendingUndoDelete = async () => {
+    const cur = undoToast();
+    if (!cur) return;
+    clearTimeout(cur.timer);
+    setUndoToast(null);
+    if (cur.action === "delete") {
+      await commitPendingDelete(cur.shell.id, cur.shell.storage);
+    }
+  };
+
+  const triggerUndo = async () => {
+    const k = kernel();
+    const cur = undoToast();
+    if (!cur || !k) return;
+    clearTimeout(cur.timer);
+    setUndoToast(null);
+    if (cur.action === "delete") {
+      setPendingDeleteIds((prev) => {
+        const next = new Set(prev);
+        next.delete(cur.shell.id);
+        return next;
+      });
+      if (cur.previousActiveId === cur.shell.id) {
+        await openThreadById(cur.shell.id, cur.shell.storage);
+      }
+      return;
+    }
+    if (cur.action === "archive") {
+      try {
+        await k.require(TOKENS.threads).patchMeta(cur.shell.id, { archived: false });
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : String(err));
+      }
+    }
+  };
+
+  const removeThread = async (thread: ThreadShell, ev: MouseEvent) => {
+    ev.stopPropagation();
+    const k = kernel();
+    if (!k) return;
+    await flushPendingUndoDelete();
+    const previousActiveId = currentThread().id;
+    try {
+      if (runningThreadIds().has(thread.id)) {
+        await k.require(TOKENS.delegation).interruptThread(
+          {
+            threadId: thread.id,
+            stop: true,
+            reason: "Thread deleted",
+          },
+          { kind: "user" },
+        );
+      }
+      if (sideThreadId() === thread.id) closeSideThread();
+      setPendingDeleteIds((prev) => new Set(prev).add(thread.id));
+      if (previousActiveId === thread.id) {
+        const remaining = threadShells().find(
+          (s) => s.id !== thread.id && !s.archived && s.origin.kind !== "subagent",
+        );
+        if (remaining) await openThreadById(remaining.id, remaining.storage);
+        else startNewChat(k);
+      }
+      const id = ++undoSeq;
+      const timer = setTimeout(() => {
+        setUndoToast((cur) => (cur?.id === id ? null : cur));
+        void commitPendingDelete(thread.id, thread.storage);
+      }, 5500);
+      setUndoToast({ id, action: "delete", shell: thread, previousActiveId, timer });
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const renameThread = async (threadId: string, nextTitle: string) => {
+    const k = kernel();
+    const clean = nextTitle.trim();
+    if (!k || !clean) return;
+    try {
+      await k.require(TOKENS.threads).patchMeta(threadId, {
+        title: clean,
+        titleSource: "user",
+      });
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const togglePinThread = async (thread: ThreadShell, ev: MouseEvent) => {
+    ev.stopPropagation();
+    const k = kernel();
+    if (!k) return;
+    try {
+      await k.require(TOKENS.threads).patchMeta(thread.id, { pinned: !thread.pinned });
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const toggleArchiveThread = async (thread: ThreadShell, ev: MouseEvent) => {
+    ev.stopPropagation();
+    const k = kernel();
+    if (!k) return;
+    const archiving = !thread.archived;
+    if (archiving) await flushPendingUndoDelete();
+    try {
+      await k.require(TOKENS.threads).patchMeta(thread.id, { archived: archiving });
+      if (archiving) {
+        const id = ++undoSeq;
+        const timer = setTimeout(() => {
+          setUndoToast((cur) => (cur?.id === id ? null : cur));
+        }, 5500);
+        setUndoToast({
+          id,
+          action: "archive",
+          shell: thread,
+          previousActiveId: currentThread().id,
+          timer,
+        });
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const forkFromEntry = async (eventId: string) => {
+    const k = kernel();
+    if (!k || isCurrentThreadLive() || isCompacting()) return;
+    closeAllPopovers();
+    setErrorBanner(null);
+    try {
+      const forked = await k.require(TOKENS.delegation).forkThread(
+        {
+          sourceThreadId: currentThread().id,
+          cutoffEventId: eventId,
+          createdBy: "user",
+        },
+        { kind: "user" },
+      );
+      await openThreadById(forked.id);
+      setInfoNotice(t().forkedNotice);
+      composerHandle?.focus();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const setActiveRuntimeMode = async (mode: RuntimeMode) => {
+    const k = kernel();
+    if (!k) return;
+    try {
+      await k
+        .require(TOKENS.permissions)
+        .stagePolicyChange(currentThread().id, { runtimeMode: mode }, { immediate: true });
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const cycleActiveRuntimeMode = () => {
+    const cur = currentRuntimeMode();
+    const next =
+      RUNTIME_MODE_ORDER[(RUNTIME_MODE_ORDER.indexOf(cur) + 1) % RUNTIME_MODE_ORDER.length]!;
+    void setActiveRuntimeMode(next);
+  };
+
+  const setInteractionMode = async (mode: InteractionMode) => {
+    const k = kernel();
+    if (!k) return;
+    try {
+      await k
+        .require(TOKENS.permissions)
+        .stagePolicyChange(currentThread().id, { interactionMode: mode });
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const togglePlanMode = () => {
+    const next: InteractionMode =
+      currentInteractionMode() === "plan" ? "default" : "plan";
+    void setInteractionMode(next);
+  };
+
+  const resolveRuntimeRequest = async (
+    requestId: string,
+    resolution: RuntimeRequestResolution,
+  ) => {
+    const k = kernel();
+    if (!k) return;
+    try {
+      await k.require(TOKENS.permissions).resolveRequest(requestId, resolution);
+      setPendingRequests(k.require(TOKENS.threads).listPendingRequests());
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const selectModelAndRecord = (providerId: string, modelId: string) => {
+    const k = kernel();
+    if (!k) return;
+    k.require(TOKENS.config).setActiveSelection(providerId, modelId);
+    const cur = currentThread();
+    if (cur.timeline.length > 0 || cur.runs.length > 0) {
+      void k.require(TOKENS.threads).patchMeta(cur.id, { providerId, modelId }).catch(() => {});
+    }
+  };
+
+  const applyThinkingLevelAndRecord = (next: AgentThinkingLevel) => {
+    const k = kernel();
+    if (!k) return;
+    k.require(TOKENS.config).setThinkingLevel(next);
+    const cur = currentThread();
+    if (cur.timeline.length > 0 || cur.runs.length > 0) {
+      void k.require(TOKENS.threads).patchMeta(cur.id, { thinkingLevel: next }).catch(() => {});
+    }
+  };
+
+  const cycleThinkingLevel = () => {
+    const idx = THINKING_CYCLE.indexOf(thinkingLevel());
+    applyThinkingLevelAndRecord(THINKING_CYCLE[(idx + 1) % THINKING_CYCLE.length]!);
+  };
+
+  const thinkingLevelLabel = (level: AgentThinkingLevel): string => {
+    switch (level) {
+      case "minimal":
+        return t().thinkingMinimal;
+      case "low":
+        return t().thinkingLow;
+      case "medium":
+        return t().thinkingMedium;
+      case "high":
+        return t().thinkingHigh;
+      default:
+        return t().thinkingOff;
+    }
+  };
+
+  const abortActiveWork = () => {
+    const k = kernel();
+    if (!k) return;
+    const activeId = currentThread().id;
+    k.require(TOKENS.agentLoop).cancelRetry(activeId);
+    k.require(TOKENS.agentLoop).cancelCompacting(activeId);
+    void k.require(TOKENS.delegation).interruptThread(
+      {
+        threadId: activeId,
+        stop: true,
+        reason: "Aborted by user",
+      },
+      { kind: "user" },
+    );
+  };
+
+  const runManualCompaction = async (customInstructions?: string) => {
+    const k = kernel();
+    if (!k) return;
+    setErrorBanner(null);
+    try {
+      const res = await k
+        .require(TOKENS.agentLoop)
+        .compactThread(currentThread().id, "manual", customInstructions);
+      if (!res.compacted && res.reason === "nothing_to_compact") {
+        setInfoNotice(t().nothingToCompact);
+      } else if (res.compacted) {
+        feedApi?.remeasureVisible();
+        feedApi?.scrollToBottom(true);
+      }
+    } catch (err) {
+      setErrorBanner(
+        `Compaction failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
+  const retryLastErroredTurn = async (failedEventId?: string) => {
+    const k = kernel();
+    if (!k || isCurrentThreadLive() || isCompacting()) return;
+    setErrorBanner(null);
+    try {
+      await k.require(TOKENS.agentLoop).retryErroredMessage(currentThread().id, failedEventId);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const submitPrompt = async (
+    overrideText?: string,
+    queueMode: "steer" | "followUp" = "steer",
+  ) => {
+    const k = kernel();
+    if (!k) return;
+    const rawComposer =
+      overrideText !== undefined
+        ? overrideText
+        : (composerHandle?.getText() ?? composerText());
+    const text = rawComposer.trim();
+    if (!text) return;
+
+    const currentStagedMap = stagedAttachmentsById();
+    const matchedAttachments: StagedAttachment[] = [];
+    const seenIds = new Set<string>();
+    const refIds =
+      overrideText === undefined ? (composerHandle?.getReferencedIds() ?? []) : [];
+    for (const id of refIds) {
+      const att = currentStagedMap[id];
+      if (att && !seenIds.has(att.id)) {
+        seenIds.add(att.id);
+        matchedAttachments.push(att);
+      }
+    }
+    for (const att of Object.values(currentStagedMap)) {
+      if (!seenIds.has(att.id) && text.includes(att.vfsPath)) {
+        seenIds.add(att.id);
+        matchedAttachments.push(att);
+      }
+    }
+
+    setErrorBanner(null);
+    setInfoNotice(null);
+    setAtQuery(null);
+    closeAllPopovers();
+    if (overrideText === undefined) {
+      if (composerHandle) composerHandle.clear();
+      else setComposerText("");
+      if (seenIds.size > 0) {
+        setStagedAttachmentsById((prev) => {
+          const copy = { ...prev };
+          for (const id of seenIds) delete copy[id];
+          return copy;
+        });
+      }
+    }
+
+    const threadId = currentThread().id;
+    const tools = k.require(TOKENS.tools);
+
+    try {
+      if (text.startsWith("/")) {
+        const handled = await tools.executeCommand(text, { threadId });
+        if (handled) return;
+      }
+
+      const prov = activeProvider();
+      const modelId = activeModelId();
+      if (!prov || !modelId) {
+        setErrorBanner(t().noEnabledProvidersHint);
+        return;
+      }
+
+      const attachmentRefs: AttachmentRef[] = matchedAttachments.map((a) => ({
+        id: a.id,
+        name: a.name,
+        vfsPath: a.vfsPath,
+        mimeType: a.mimeType,
+        kind: a.kind,
+        sizeBytes: a.sizeBytes,
+      }));
+      const images = extractImageContentsFromAttachments(matchedAttachments);
+      await k.require(TOKENS.delegation).sendUserMessage(threadId, {
+        text,
+        attachments: attachmentRefs.length > 0 ? attachmentRefs : undefined,
+        images: images.length > 0 ? images : undefined,
+        source: "human",
+        mode: queueMode === "followUp" ? "queue" : "steer",
+        providerId: prov.id,
+        model: modelId,
+        thinkingLevel: thinkingLevel(),
+      });
+      feedApi?.scrollToBottom(true);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const applySlashSuggestion = (cmd: SlashCommandItem) => {
+    const immediate = new Set([
+      "/new",
+      "/plan",
+      "/auto",
+      "/help",
+      "/skills",
+      "/reload",
+      "/speed",
+      "/mcp",
+    ]);
+    if (immediate.has(cmd.name)) {
+      if (composerHandle) composerHandle.clear();
+      else setComposerText("");
+      void submitPrompt(cmd.name);
+      return;
+    }
+    const next = `${cmd.name} `;
+    if (composerHandle) {
+      composerHandle.setPlainText(next);
+      composerHandle.focus();
+    } else {
+      setComposerText(next);
+    }
+  };
+
+  const handleComposerInput = (val: string, beforeCaret?: string) => {
+    setComposerText(val);
+    setSlashSelectedIdx(0);
+    const beforeCursor = beforeCaret ?? val;
+    const match = /(?:^|\s)@([^\s]*)$/.exec(beforeCursor);
+    if (match && mountedFiles().length > 0) {
+      setAtQuery(match[1] ?? "");
+      setAtSelectedIdx(0);
+    } else {
+      setAtQuery(null);
+    }
+  };
+
+  const insertAtCompletion = (path: string) => {
+    setAtQuery(null);
+    composerHandle?.insertAtCompletion(path);
+    composerHandle?.focus();
+  };
+
+  const handleComposerPreKeyDown = (ev: KeyboardEvent): boolean => {
+    const slashes = slashSuggestions();
+    if (slashes.length > 0) {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        setSlashSelectedIdx((i) => (i + 1) % slashes.length);
+        return true;
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        setSlashSelectedIdx((i) => (i - 1 + slashes.length) % slashes.length);
+        return true;
+      }
+      if (ev.key === "Enter" || ev.key === "Tab") {
+        const chosen = slashes[slashSelectedIdx()] ?? slashes[0];
+        if (chosen) {
+          ev.preventDefault();
+          applySlashSuggestion(chosen);
+          return true;
+        }
+      }
+      if (ev.key === "Escape") {
+        if (composerHandle) composerHandle.clear();
+        else setComposerText("");
+        return true;
+      }
+    }
+
+    const matches = filteredAtFiles();
+    if (atQuery() !== null && matches.length > 0) {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        setAtSelectedIdx((i) => (i + 1) % matches.length);
+        return true;
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        setAtSelectedIdx((i) => (i - 1 + matches.length) % matches.length);
+        return true;
+      }
+      if (ev.key === "Enter" || ev.key === "Tab") {
+        ev.preventDefault();
+        const chosen = matches[atSelectedIdx()] ?? matches[0];
+        if (chosen) insertAtCompletion(chosen);
+        return true;
+      }
+      if (ev.key === "Escape") {
+        setAtQuery(null);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const stageAndInsertFiles = async (
+    items: Array<{ name: string; bytes: Uint8Array; mimeType?: string }>,
+    capturedInsertion?: ComposerAttachmentInsertion | null,
+  ) => {
+    if (items.length === 0) {
+      capturedInsertion?.dispose();
+      return;
+    }
+    const insertion = capturedInsertion ?? composerHandle?.captureInsertionPoint() ?? null;
+    setIsAttachingFiles(true);
+    setErrorBanner(null);
+    const mode = storageMode();
+    const sessionId = currentThread().id;
+    const refsToInsert = [];
+    try {
+      for (const item of items) {
+        const staged = await stageAttachmentToVfs(api.vfs, {
+          storageMode: mode,
+          sessionId,
+          name: item.name,
+          bytes: item.bytes,
+          mimeType: item.mimeType,
+        });
+        if (staged.previewUrl) {
+          const preview = staged.previewUrl;
+          setVfsPreviewUrlCache((prev) => ({ ...prev, [staged.vfsPath]: preview }));
+        }
+        setStagedAttachmentsById((prev) => ({ ...prev, [staged.id]: staged }));
+        refsToInsert.push({
+          id: staged.id,
+          kind: staged.kind,
+          label: staged.name,
+          vfsPath: staged.vfsPath,
+          previewUrl: staged.previewUrl,
+          sizeBytes: staged.sizeBytes,
+        });
+      }
+      if (!insertion?.insert(refsToInsert)) {
+        for (const ref of refsToInsert) composerHandle?.insertAttachmentChip(ref);
+      }
+      composerHandle?.focus();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      insertion?.dispose();
+      setIsAttachingFiles(false);
+    }
+  };
+
+  const handleBrowserFiles = async (
+    files: File[],
+    capturedInsertion?: ComposerAttachmentInsertion | null,
+  ) => {
+    try {
+      const payloads: Array<{ name: string; bytes: Uint8Array; mimeType?: string }> = [];
+      for (const f of files) {
+        payloads.push({
+          name: fileToFallbackName(f),
+          bytes: new Uint8Array(await f.arrayBuffer()),
+          mimeType: f.type || undefined,
+        });
+      }
+      await stageAndInsertFiles(payloads, capturedInsertion);
+    } catch (err) {
+      capturedInsertion?.dispose();
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePickAttachments = async () => {
+    const insertion = composerHandle?.captureInsertionPoint() ?? null;
+    if (typeof api.sys?.pickFiles === "function") {
+      try {
+        const picked = await api.sys.pickFiles();
+        if (Array.isArray(picked) && picked.length > 0) {
+          await stageAndInsertFiles(
+            picked.map((p) => ({ name: p.name, bytes: p.bytes })),
+            insertion,
+          );
+        } else {
+          insertion?.dispose();
+        }
+        return;
+      } catch {
+        // Fallback to native file input
+      }
+    }
+    insertion?.dispose();
+    fileInputEl?.click();
+  };
+
+  const ensureVfsImagePreviewUrl = async (vfsPath: string) => {
+    if (!vfsPath || vfsPreviewUrlCache()[vfsPath] || loadingVfsPreviews.has(vfsPath)) {
+      return;
+    }
+    loadingVfsPreviews.add(vfsPath);
+    try {
+      const bytes = await api.vfs.readBytes(vfsPath);
+      const mime = inferMimeType(vfsPath, "image/png");
+      const url = `data:${mime};base64,${uint8ArrayToBase64(bytes)}`;
+      setVfsPreviewUrlCache((prev) => ({ ...prev, [vfsPath]: url }));
+    } catch {
+      // Missing preview falls back cleanly to icon placeholder
+    } finally {
+      loadingVfsPreviews.delete(vfsPath);
+    }
+  };
+
+  const handleAttachActiveSpace = async () => {
+    const active = activeSpaceToAttach();
+    if (!active) return;
+    try {
+      await api.sys.requestSpaceMount({
+        spaceHex: active.spaceHex,
+        mountPoint: `/ctx/${slugify(active.name, active.spaceHex)}`,
+        spaceSubpath: "/",
+        writable: active.canWrite,
+      });
+    } catch {
+      // User cancelled mount dialog
+    }
+  };
+
+  const handleCopyMessage = async (key: string, text: string) => {
+    if (!(await copyTextToClipboard(text))) return;
+    setCopiedMsgKey(key);
+    if (copiedMsgTimer) clearTimeout(copiedMsgTimer);
+    copiedMsgTimer = setTimeout(() => {
+      setCopiedMsgKey((cur) => (cur === key ? null : cur));
+      copiedMsgTimer = null;
+    }, 1600);
+  };
+
+  const toggleSidebar = () => {
+    const tier = layoutTier();
+    if (tier === "drawer") {
+      closeAllPopovers();
+      setSessionsMenuOpen((v) => !v);
+      return;
+    }
+    if (tier === "medium-wide" && sideThreadId() !== null) {
+      closeSideThread();
+      setSidebarPrefOpen(true);
+      void uiPrefsStore.scheduleSave(api, { sidebarOpen: true });
+      return;
+    }
+    const next = !sidebarPrefOpen();
+    setSidebarPrefOpen(next);
+    void uiPrefsStore.scheduleSave(api, { sidebarOpen: next });
+  };
+
+  const handlePaletteAction = (id: PaletteActionId) => {
+    switch (id) {
+      case "new_chat":
+        startNewChat();
+        break;
+      case "open_side_chat":
+        void openSideChat();
+        break;
+      case "toggle_plan":
+        togglePlanMode();
+        break;
+      case "toggle_sidebar":
+        toggleSidebar();
+        break;
+      case "compact_context":
+        void runManualCompaction();
+        break;
+      case "open_settings":
+        closeAllPopovers();
+        setSettingsOpen(true);
+        break;
+      case "cycle_thinking":
+        cycleThinkingLevel();
+        break;
+      case "toggle_auto_approve":
+        cycleActiveRuntimeMode();
+        break;
+    }
+  };
+
+  // Tier 3 live subscription effect scoped cleanly to active + side thread
+  createEffect(() => {
+    const k = kernel();
+    const activeId = currentThread().id;
+    if (!k) return;
+    const hub = k.require(TOKENS.liveStream);
+    setLiveView(hub.getThreadView(activeId));
+    const unsub = hub.subscribeThread(activeId, (view) => {
+      setLiveView(view);
+      feedApi?.scrollToBottom(false);
+    });
+    onCleanup(unsub);
+  });
+
+  createEffect(() => {
+    const k = kernel();
+    const sid = sideThreadId();
+    if (!k || !sid) {
+      setSideLiveView(null);
+      return;
+    }
+    const hub = k.require(TOKENS.liveStream);
+    setSideLiveView(hub.getThreadView(sid));
+    const unsub = hub.subscribeThread(sid, (view) => {
+      setSideLiveView(view);
+    });
+    onCleanup(unsub);
+  });
+
+  onMount(() => {
+    let disposed = false;
+    let bootPromise: Promise<Kernel> | null = null;
+    const unsubs: Array<() => void> = [];
+
+    bootPromise = bootstrapAgentKernel({
+      api,
+      initialStorageMode: "local",
+      initialCodemodeMode: codemodeMode(),
+      onConfigChange: () => {
+        if (bootPromise) {
+          const cur = kernel();
+          if (cur) syncConfigSignals(cur);
+        }
+      },
+      onSkillsChange: () => setCommandsVersion((v) => v + 1),
+      onExtensionsChange: () => setCommandsVersion((v) => v + 1),
+      onCodemodeChange: (m) => setCodemodeMode(m),
+    });
+
+    void (async () => {
+      const k = await bootPromise!;
+      if (disposed) {
+        await k.dispose();
+        return;
+      }
+
+      k.provide(TOKENS.uiBridge, {
+        startNewChat: () => untrack(() => startNewChat(k)),
+        getActiveThreadId: () => untrack(() => currentThread().id),
+      });
+
+      const bus = k.require(TOKENS.eventBus);
+      const thr = k.require(TOKENS.threads);
+
+      unsubs.push(
+        bus.on("threads:list", ({ shells }) => {
+          setThreadShells(shells);
+        }),
+        bus.on("thread:changed", ({ threadId, kind, state }) => {
+          setPendingRequests(thr.listPendingRequests());
+          if (kind === "deleted") {
+            if (threadId === sideThreadId()) closeSideThread();
+            return;
+          }
+          if (state) {
+            if (threadId === currentThread().id) {
+              setActiveThreadProjection(state);
+              if (state.status !== "running") {
+                setStagedInteractionMode(null);
+                void scanMountedFilesAndInstructions(k);
+              }
+            }
+            if (threadId === sideThreadId()) {
+              setSideThread(state);
+            }
+          }
+        }),
+        bus.on("requests:changed", ({ requests }) => {
+          setPendingRequests(requests);
+        }),
+        bus.on("policy:changed", ({ threadId, policy, staged }) => {
+          if (threadId === currentThread().id) {
+            setStagedInteractionMode(staged ? policy.interactionMode : null);
+          }
+        }),
+        bus.on("ui:status", ({ key, text }) => {
+          setStatusMap((prev) => {
+            const next = { ...prev };
+            if (text === null) delete next[key];
+            else next[key] = text;
+            return next;
+          });
+        }),
+        bus.on("ui:notify", ({ message, level }) => {
+          if (level === "error") setErrorBanner(message);
+          else setInfoNotice(message);
+        }),
+        bus.on("agent:message_end", () => {
+          setSpeedVersion((v) => v + 1);
+        }),
+      );
+
+      setKernel(k);
+      setCommandsVersion((v) => v + 1);
+
+      const [prefs, initMeta] = await Promise.all([
+        uiPrefsStore.load(api),
+        api.ready(),
+      ]);
+      if (disposed) return;
+
+      setSidebarPrefOpen(prefs.sidebarOpen);
+      const hasHome = (initMeta.mounts ?? []).some((m) => m.mountPoint === "/home");
+      k.require(TOKENS.config).setHasHomeMount(hasHome);
+      if (!userSelectedStorage) {
+        const target: SessionStorageMode = hasHome ? "home" : "local";
+        k.require(TOKENS.threads).setStorageMode(target);
+        setStorageMode(target);
+      }
+
+      startNewChat(k);
+      await scanMountedFilesAndInstructions(k);
+      await Promise.all([
+        k.require(TOKENS.config).refreshAll().then(() => syncConfigSignals(k)),
+        refreshThreads(k),
+        k.optional(TOKENS.skills)?.refresh(),
+        k.optional(TOKENS.userExtensions)?.refresh(),
+        k
+          .require(TOKENS.config)
+          .refreshCatalogAndLogos(false)
+          .then(() => syncConfigSignals(k)),
+      ]);
+    })();
+
+    const offSpace = api.onSpaceChange(() => {
+      const k = kernel();
+      if (k) {
+        void k
+          .require(TOKENS.threads)
+          .reconcileFromDisk()
+          .then(() => refreshThreads(k));
+      }
+      void scanMountedFilesAndInstructions(k);
+    });
+
+    const shellResizeObserver =
+      typeof ResizeObserver !== "undefined" && shellEl
+        ? new ResizeObserver((entries) => {
+            const w = entries[0]?.contentRect.width;
+            if (w && w > 0) setViewportWidth(Math.round(w));
+          })
+        : null;
+    if (shellEl && shellResizeObserver) {
+      shellResizeObserver.observe(shellEl);
+      if (shellEl.clientWidth > 0) setViewportWidth(Math.round(shellEl.clientWidth));
+    }
+    const onWinResize = () => {
+      const w = shellEl?.clientWidth || window.innerWidth;
+      if (w > 0) setViewportWidth(Math.round(w));
+    };
+    window.addEventListener("resize", onWinResize);
+    const tickId = setInterval(() => setNowTickMs(Date.now()), 60_000);
+
+    const onGlobalKeyDown = (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      const keyLow = ev.key.toLowerCase();
+      if ((ev.metaKey || ev.ctrlKey) && keyLow === "k") {
+        ev.preventDefault();
+        closeAllPopovers();
+        setPaletteOpen((v) => !v);
+        return;
+      }
+      if ((ev.metaKey || ev.ctrlKey) && keyLow === "b") {
+        ev.preventDefault();
+        toggleSidebar();
+        return;
+      }
+      if (ev.altKey && !ev.metaKey && !ev.ctrlKey && keyLow === "n") {
+        ev.preventDefault();
+        startNewChat();
+        return;
+      }
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === ",") {
+        ev.preventDefault();
+        closeAllPopovers();
+        setSettingsOpen((v) => !v);
+        return;
+      }
+      if (ev.key === "Escape") {
+        const active = document.activeElement as HTMLElement | null;
+        if (
+          active &&
+          (active.classList.contains("thread-rename-input") ||
+            active.classList.contains("side-mini-textarea"))
+        ) {
+          return;
+        }
+        if (lightboxImage()) {
+          ev.preventDefault();
+          setLightboxImage(null);
+        } else if (paletteOpen()) {
+          ev.preventDefault();
+          setPaletteOpen(false);
+        } else if (sessionsMenuOpen() || modelMenuOpen()) {
+          ev.preventDefault();
+          closeAllPopovers();
+        } else if (settingsOpen()) {
+          if (document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+            return;
+          }
+          ev.preventDefault();
+          setSettingsOpen(false);
+        } else if (sideThreadId()) {
+          ev.preventDefault();
+          closeSideThread();
+        }
+      }
+    };
+    document.addEventListener("keydown", onGlobalKeyDown, true);
+
+    onCleanup(() => {
+      disposed = true;
+      offSpace();
+      for (const u of unsubs) u();
+      shellResizeObserver?.disconnect();
+      window.removeEventListener("resize", onWinResize);
+      clearInterval(tickId);
+      document.removeEventListener("keydown", onGlobalKeyDown, true);
+      if (copiedMsgTimer) clearTimeout(copiedMsgTimer);
+      const pendingUndo = undoToast();
+      if (pendingUndo) {
+        clearTimeout(pendingUndo.timer);
+        setUndoToast(null);
+        if (pendingUndo.action === "delete") {
+          void commitPendingDelete(pendingUndo.shell.id, pendingUndo.shell.storage);
+        }
+      }
+      uiPrefsStore.dispose();
+      void bootPromise?.then((k) => k.dispose());
+    });
+  });
+
+  let prevHomeMounted: boolean | null = null;
+  createEffect(() => {
+    const ready = mountsReady();
+    const home = hasHomeMount();
+    const k = kernel();
+    if (!ready) return;
+    untrack(() => {
+      const flipped = prevHomeMounted !== null && prevHomeMounted !== home;
+      prevHomeMounted = home;
+      if (!k) {
+        if (!userSelectedStorage) setStorageMode(home ? "home" : "local");
+        return;
+      }
+      const cfg = k.require(TOKENS.config);
+      cfg.setHasHomeMount(home);
+      if (flipped) {
+        void cfg.refreshAll().then(() => syncConfigSignals(k));
+        void k.optional(TOKENS.skills)?.refresh();
+        void k.optional(TOKENS.userExtensions)?.refresh();
+      }
+      if (!userSelectedStorage) {
+        const target: SessionStorageMode = home ? "home" : "local";
+        if (storageMode() !== target) switchStorageModeInternal(k, target);
+      }
+    });
+  });
+
+  createEffect(() => {
+    ctxMountsKey();
+    const k = kernel();
+    untrack(() => {
+      void scanMountedFilesAndInstructions(k);
+      if (k) {
+        void k.optional(TOKENS.skills)?.refresh();
+      }
+    });
+  });
+
+  createEffect(() => {
+    const q = threadSearchQuery().trim();
+    const includeSubagents = threadFilterSubagents();
+    const includeArchived = threadFilterArchived();
+    threadShells();
+    const k = kernel();
+    const seq = ++searchSeq;
+    if (!q || !k) {
+      setThreadSearchMatches([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void k
+        .require(TOKENS.threads)
+        .search(q, { limit: 40, includeSubagents, archived: includeArchived })
+        .then((matches) => {
+          if (seq === searchSeq) setThreadSearchMatches(matches);
+        })
+        .catch(() => {
+          if (seq === searchSeq) setThreadSearchMatches([]);
+        });
+    }, 90);
+    onCleanup(() => clearTimeout(timer));
+  });
+
+  return {
+    api,
+    meta,
+    t,
+    kernel,
+    setShellEl: (el: HTMLDivElement | undefined) => {
+      shellEl = el;
+    },
+    setComposerHandle: (h: RichComposerHandle | undefined) => {
+      composerHandle = h;
+    },
+    getFileInputEl: () => fileInputEl,
+    setFileInputEl: (el: HTMLInputElement | undefined) => {
+      fileInputEl = el;
+    },
+    registerFeedApi: (h: FeedApiHandle) => {
+      feedApi = h;
+    },
+    feedApi: () => feedApi,
+
+    // Config & Models
+    providers,
+    enabledProviders,
+    mcpServers,
+    modelsCatalog,
+    providerLogos,
+    isRefreshingCatalog,
+    activeProvider,
+    activeModelId,
+    activePiModel,
+    thinkingLevel,
+    thinkingLevelLabel,
+    selectModelAndRecord,
+    cycleThinkingLevel,
+    refreshModelsCatalog: async (force = false) => {
+      const k = kernel();
+      if (!k) return;
+      setIsRefreshingCatalog(true);
+      try {
+        await k.require(TOKENS.config).refreshCatalogAndLogos(force);
+        syncConfigSignals(k);
+      } catch {
+        // Keep current catalog state on refresh failure
+      } finally {
+        setIsRefreshingCatalog(false);
+      }
+    },
+    handleSaveProviderProfile: async (profile: LlmProviderProfile) => {
+      const k = kernel();
+      if (!k) return;
+      await k.require(TOKENS.config).upsertProvider(profile);
+      syncConfigSignals(k);
+    },
+    handleDeleteProviderProfile: async (id: string) => {
+      const k = kernel();
+      if (!k) return;
+      await k.require(TOKENS.config).deleteProvider(id);
+      syncConfigSignals(k);
+    },
+    handleSaveMcpProfile: async (server: McpServerProfile) => {
+      const k = kernel();
+      if (!k) return;
+      await k.require(TOKENS.config).upsertMcpServer(server);
+      syncConfigSignals(k);
+    },
+    handleDeleteMcpProfile: async (id: string) => {
+      const k = kernel();
+      if (!k) return;
+      await k.require(TOKENS.config).deleteMcpServer(id);
+      syncConfigSignals(k);
+    },
+    handleTestMcpServer: async (server: McpServerProfile) => {
+      const mcpSvc = kernel()?.optional(TOKENS.mcp);
+      if (!mcpSvc) {
+        return {
+          ok: false,
+          latencyMs: 0,
+          tools: [],
+          error: "MCP plugin is not active.",
+        };
+      }
+      return await mcpSvc.listRemoteTools(server);
+    },
+
+    // Threads & Runtime (3-Tier Store)
+    storageMode,
+    toggleStorageMode,
+    threads: threadShells,
+    threadShells,
+    visibleThreads,
+    currentThread,
+    currentTimeline,
+    currentRuntimeMode,
+    currentInteractionMode,
+    stagedInteractionMode,
+    setInteractionMode,
+    togglePlanMode,
+    cycleActiveRuntimeMode,
+    currentParentSummary,
+    isCurrentThreadLive,
+    runningThreadIds,
+    runningSubagents,
+    pendingDeleteIds,
+    refreshThreads: () => refreshThreads(),
+    startNewChat: () => startNewChat(),
+    openSideChat,
+    openThreadById,
+    openThreadInContext,
+    renameThread,
+    togglePinThread,
+    toggleArchiveThread,
+    removeThread,
+    forkFromEntry,
+    undoToast,
+    undoNoticeForSidebar,
+    triggerUndo,
+
+    // Side Pane
+    sideThreadId,
+    sideThread,
+    sideLiveView,
+    sideStreamingMsg,
+    sidePendingTools,
+    openSideThread,
+    closeSideThread,
+    sendToSideThread: async (text: string, mode: "auto" | "steer" | "queue") => {
+      const k = kernel();
+      const tid = sideThread()?.id;
+      if (!k || !tid) return;
+      await k.require(TOKENS.delegation).sendUserMessage(tid, { text, mode });
+    },
+    stopSideThread: () => {
+      const k = kernel();
+      const tid = sideThread()?.id;
+      if (!k || !tid) return;
+      void k.require(TOKENS.delegation).interruptThread(
+        {
+          threadId: tid,
+          stop: true,
+          reason: "Stopped from side pane",
+        },
+        { kind: "user" },
+      );
+    },
+
+    // Feed / Streaming / Control Requests / Durable Queue
+    liveView,
+    streamingMsg,
+    pendingToolIds,
+    toolLiveDetails,
+    queuedPrompts,
+    queueHeld,
+    retryStatus,
+    isCompacting,
+    pendingRequests,
+    pendingApproval,
+    pendingChildApprovals,
+    pendingUserInputRequest,
+    pendingPlanApprovalRequest,
+    resolveRuntimeRequest,
+    hasHiddenMainApproval: createMemo(
+      () => Boolean(pendingApproval()) && !isAtBottom(),
+    ),
+    isAtBottom,
+    setIsAtBottom,
+    composerInsetPx,
+    setComposerInsetPx,
+    copiedMsgKey,
+    handleCopyMessage,
+    getTurnSpeedMetrics,
+    ensureVfsImagePreviewUrl,
+    vfsPreviewUrlCache,
+    lightboxImage,
+    setLightboxImage,
+    abortActiveWork,
+    cancelRetryOnly: () => kernel()?.require(TOKENS.agentLoop).cancelRetry(currentThread().id),
+    cancelCompactingOnly: () =>
+      kernel()?.require(TOKENS.agentLoop).cancelCompacting(currentThread().id),
+    runManualCompaction,
+    retryLastErroredTurn,
+    toggleQueueKind: (id: string) => {
+      void kernel()?.require(TOKENS.agentLoop).toggleQueueKind(currentThread().id, id);
+    },
+    removeQueuedPrompt: (id: string) => {
+      void kernel()?.require(TOKENS.agentLoop).removeQueuedPrompt(currentThread().id, id);
+    },
+    editQueuedPrompt: async (id: string) => {
+      const k = kernel();
+      if (!k) return;
+      const text = await k.require(TOKENS.agentLoop).popQueuedPromptForEdit(currentThread().id, id);
+      if (text === null || text === undefined) return;
+      if (composerHandle) {
+        composerHandle.setPlainText(text);
+        composerHandle.focus();
+      } else {
+        setComposerText(text);
+      }
+    },
+    moveQueuedPrompt: (id: string, direction: "up" | "down") => {
+      void kernel()?.require(TOKENS.agentLoop).moveQueuedPrompt(currentThread().id, id, direction);
+    },
+    promoteQueuedToSteer: (id: string) => {
+      void kernel()?.require(TOKENS.agentLoop).promoteQueuedToSteer(currentThread().id, id);
+    },
+    resumeHeldQueue: () => {
+      void kernel()?.require(TOKENS.agentLoop).resumeHeldQueue(currentThread().id);
+    },
+    clearQueue: () => {
+      void kernel()?.require(TOKENS.agentLoop).clearQueue(currentThread().id);
+    },
+    cancelSubagent: (taskId: string) => {
+      const k = kernel();
+      if (!k) return;
+      void k
+        .require(TOKENS.delegation)
+        .cancelTask(currentThread().id, taskId, "Cancelled by user");
+    },
+    cancelAllSubagents: () => {
+      const k = kernel();
+      if (!k) return;
+      const tid = currentThread().id;
+      const del = k.require(TOKENS.delegation);
+      for (const sub of runningSubagents()) {
+        void del.cancelTask(tid, sub.taskId, "Cancelled by user");
+      }
+    },
+
+    // Composer / Statuses / Context / UI
+    contextUsage,
+    ctxMounts,
+    projectInstructions,
+    activeSpaceToAttach,
+    handleAttachActiveSpace,
+    liveSpeedBadge,
+    extraExtensionStatuses,
+    composerText,
+    isComposerDragOver,
+    setIsComposerDragOver,
+    isAttachingFiles,
+    handleBrowserFiles,
+    handlePickAttachments,
+    removeStagedAttachment: (id: string) => {
+      setStagedAttachmentsById((prev) => {
+        if (!(id in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      });
+    },
+    slashSuggestions,
+    slashSelectedIdx,
+    applySlashSuggestion,
+    atQuery,
+    filteredAtFiles,
+    atSelectedIdx,
+    insertAtCompletion,
+    handleComposerInput,
+    handleComposerPreKeyDown,
+    submitPrompt,
+    searchThreads: async (input: {
+      query: string;
+      includeSubagents?: boolean;
+      includeArchived?: boolean;
+      limit?: number;
+    }) => {
+      const k = kernel();
+      if (!k) return [];
+      return await k.require(TOKENS.threads).search(input.query, {
+        includeSubagents: input.includeSubagents,
+        archived: input.includeArchived,
+        limit: input.limit,
+      });
+    },
+
+    // Chrome / Layout / Modals
+    isZhLocale,
+    nowTickMs,
+    layoutTier,
+    effectiveSidebarOpen,
+    toggleSidebar,
+    settingsOpen,
+    setSettingsOpen,
+    sessionsMenuOpen,
+    setSessionsMenuOpen,
+    modelMenuOpen,
+    setModelMenuOpen,
+    paletteOpen,
+    setPaletteOpen,
+    closeAllPopovers,
+    handlePaletteAction,
+    threadSearchQuery,
+    setThreadSearchQuery,
+    threadFilterSubagents,
+    setThreadFilterSubagents,
+    threadFilterArchived,
+    setThreadFilterArchived,
+    errorBanner,
+    setErrorBanner,
+    infoNotice,
+    setInfoNotice,
+  };
+}
+
+export type AgentStateContext = ReturnType<typeof useAgentState>;
+
+export function extractUserText(msg: { content: unknown }): string {
+  if (typeof msg.content === "string") return msg.content;
+  if (!Array.isArray(msg.content)) return "";
+  return msg.content
+    .filter(
+      (b): b is TextContent =>
+        Boolean(b && typeof b === "object" && (b as TextContent).type === "text"),
+    )
+    .map((b) => b.text)
+    .join("\n");
+}

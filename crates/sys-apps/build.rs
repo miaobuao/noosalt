@@ -538,7 +538,7 @@ fn main() {
             println!("cargo:rerun-if-changed={}", cfg.display());
         }
     }
-    for sub in ["apps", "packages", "scripts"] {
+    for sub in ["apps", "packages", "scripts", "skills"] {
         emit_rerun_recursive(&frontend_dir.join(sub));
     }
 
@@ -553,6 +553,9 @@ fn main() {
         "sdk/noosalt.js",
         "sdk/loader.js",
         "sdk/ui.css",
+        "skills/noosalt-architecture/SKILL.md",
+        "skills/agent-extensions/SKILL.md",
+        "skills/mcp-usage/SKILL.md",
         "apps/com.noosalt.desktop/manifest.json",
         "apps/com.noosalt.files/manifest.json",
         "apps/com.noosalt.markdown/manifest.json",
@@ -560,6 +563,7 @@ fn main() {
         "apps/com.noosalt.members/manifest.json",
         "apps/com.noosalt.app-store/manifest.json",
         "apps/com.noosalt.terminal/manifest.json",
+        "apps/com.noosalt.agent/manifest.json",
     ];
     for rel in required {
         if !dist_dir.join(rel).is_file() {

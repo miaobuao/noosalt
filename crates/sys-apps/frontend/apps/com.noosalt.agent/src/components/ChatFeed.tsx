@@ -1,0 +1,157 @@
+import { Show } from "solid-js";
+import {
+  ArrowDownIcon,
+  ArrowRightIcon,
+  NsButton,
+  SlidersIcon,
+  SparklesIcon,
+} from "@noosalt/ui";
+import type { AgentStateContext } from "../state/useAgentState";
+import { ConversationFeed } from "./ConversationFeed";
+
+export function ChatFeed(props: { state: AgentStateContext }) {
+  const s = () => props.state;
+  const t = () => s().t();
+
+  return (
+    <ConversationFeed
+      variant="main"
+      timeline={s().currentTimeline}
+      streamingMessage={s().streamingMsg}
+      isRunning={s().isCurrentThreadLive}
+      showStreamingPill={() =>
+        s().isCurrentThreadLive() &&
+        !s().isCompacting() &&
+        !s().retryStatus() &&
+        s().streamingMsg() === null &&
+        s().pendingApproval() === null
+      }
+      pendingToolIds={s().pendingToolIds}
+      toolLiveDetails={s().toolLiveDetails}
+      requests={() => s().currentThread().requests}
+      activePlan={() => s().currentThread().activePlan}
+      delegations={() => s().currentThread().delegations}
+      runningThreadIds={s().runningThreadIds}
+      isDark={() => Boolean(s().meta().env?.isDark)}
+      providerLogos={s().providerLogos}
+      modelsCatalog={s().modelsCatalog}
+      fallbackProviderId={() => s().activeProvider()?.id}
+      fallbackModelId={s().activeModelId}
+      t={t}
+      showTurnHeader
+      showTurnFooter
+      showUserActions
+      includeCompactions
+      copiedMsgKey={s().copiedMsgKey}
+      onCopyMessage={(key, text) => void s().handleCopyMessage(key, text)}
+      canFork={() => !s().isCurrentThreadLive()}
+      onForkFromEntry={(uuid) => void s().forkFromEntry(uuid)}
+      onRetryTurn={(uuid) => void s().retryLastErroredTurn(uuid)}
+      getTurnSpeedMetrics={s().getTurnSpeedMetrics}
+      liveSpeedBadge={s().liveSpeedBadge}
+      vfsPreviewUrlCache={s().vfsPreviewUrlCache}
+      ensureVfsImagePreviewUrl={(path) => void s().ensureVfsImagePreviewUrl(path)}
+      onPreviewImage={(img) => s().setLightboxImage(img)}
+      onResolveRequest={(reqId, res) => void s().resolveRuntimeRequest(reqId, res)}
+      onOpenThread={(tid) => void s().openThreadInContext(tid)}
+      onCancelTask={(taskId) => s().cancelSubagent(taskId)}
+      onCompactedMatchNotice={() => s().setInfoNotice(t().compactedMatchNotice)}
+      composerInsetPx={s().composerInsetPx}
+      isAtBottom={s().isAtBottom}
+      onAtBottomChange={s().setIsAtBottom}
+      onFeedClick={s().closeAllPopovers}
+      onRegisterFeedApi={s().registerFeedApi}
+      emptyFallback={
+        <div
+          class="mx-auto mt-6 flex max-w-[460px] flex-col items-center gap-2.5 px-1.5 py-3 text-center"
+          data-testid="agent-welcome"
+        >
+          <div class="flex h-[46px] w-[46px] items-center justify-center rounded-[14px] bg-ns-primary-container text-ns-on-primary-container">
+            <SparklesIcon size={22} />
+          </div>
+          <h2 class="mt-0.5 mb-0 text-[17px] font-bold tracking-[-0.02em] text-ns-ink">
+            {t().welcomeTitle}
+          </h2>
+          <p class="m-0 max-w-[340px] text-[12.5px] leading-[1.5] text-ns-muted">
+            {t().welcomeSubtitle}
+          </p>
+
+          <Show when={s().enabledProviders().length === 0}>
+            <NsButton
+              size="sm"
+              class="mt-1 rounded-lg px-3"
+              data-testid="welcome-configure-models-btn"
+              onClick={() => s().setSettingsOpen(true)}
+            >
+              <SlidersIcon size={14} />
+              <span>{t().openAiSettingsAction}</span>
+            </NsButton>
+          </Show>
+
+          <Show when={s().ctxMounts().length === 0 && s().activeSpaceToAttach()}>
+            {(activeSpace) => (
+              <button
+                type="button"
+                class="mt-0.5 inline-flex cursor-pointer items-center gap-[5px] rounded-ns-pill border border-ns-primary/35 bg-ns-primary/10 px-3 py-[5px] font-[inherit] text-[12px] font-semibold text-ns-primary transition hover:bg-ns-primary/16"
+                data-testid="welcome-attach-space-btn"
+                onClick={() => void s().handleAttachActiveSpace()}
+              >
+                <span>{t().attachActiveSpaceCta(activeSpace().name)}</span>
+                <ArrowRightIcon size={12} />
+              </button>
+            )}
+          </Show>
+
+          <div class="mt-2 flex flex-wrap justify-center gap-3 text-[11px] text-ns-muted">
+            <span class="inline-flex items-center gap-[5px]">
+              <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[10px]">
+                ⌘K
+              </kbd>{" "}
+              {t().shortcutsSearch}
+            </span>
+            <span class="inline-flex items-center gap-[5px]">
+              <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[10px]">
+                ⌘B
+              </kbd>{" "}
+              {t().shortcutsThreads}
+            </span>
+            <span class="inline-flex items-center gap-[5px]">
+              <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[10px]">
+                @
+              </kbd>{" "}
+              {t().shortcutsFiles}
+            </span>
+            <span class="inline-flex items-center gap-[5px]">
+              <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[10px]">
+                /
+              </kbd>{" "}
+              {t().shortcutsCommands}
+            </span>
+          </div>
+        </div>
+      }
+      renderJumpToLatest={(scrollToBottom) => (
+        <Show
+          when={
+            !s().isAtBottom() &&
+            (s().currentTimeline().length > 0 || s().streamingMsg() !== null) &&
+            !s().modelMenuOpen() &&
+            s().slashSuggestions().length === 0 &&
+            !(s().atQuery() !== null && s().filteredAtFiles().length > 0)
+          }
+        >
+          <button
+            type="button"
+            class="absolute left-1/2 z-[18] inline-flex h-7 -translate-x-1/2 cursor-pointer items-center gap-[5px] rounded-full border border-ag-rim-strong bg-ag-floating px-[11px] font-[inherit] text-[11.5px] font-semibold text-ns-ink shadow-[var(--ag-shadow-md)] transition hover:border-ns-primary/45 hover:text-ns-primary"
+            data-testid="agent-jump-to-latest"
+            style={{ bottom: `${s().composerInsetPx()}px` }}
+            onClick={() => scrollToBottom(true)}
+          >
+            <ArrowDownIcon size={13} />
+            <span>{t().jumpToLatest}</span>
+          </button>
+        </Show>
+      )}
+    />
+  );
+}

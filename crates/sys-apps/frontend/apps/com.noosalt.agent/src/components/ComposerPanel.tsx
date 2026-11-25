@@ -1,0 +1,479 @@
+import { For, onCleanup, onMount, Show } from "solid-js";
+import {
+  ArrowUpIcon,
+  BrainIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  CpuIcon,
+  FileTextIcon,
+  NsPopover,
+  NsPopoverTrigger,
+  PaperclipIcon,
+  Popover,
+  SlidersIcon,
+  StopIcon,
+} from "@noosalt/ui";
+import { resolveModelDisplayName } from "../llm/modelCatalog";
+import { resolveProviderLogoId } from "../query/queryClient";
+import type { AgentStateContext } from "../state/useAgentState";
+import { ComposerBannerStack } from "./ComposerBannerStack";
+import { ProviderLogoMask } from "./ProviderLogoMask";
+import { RichComposer } from "./RichComposer";
+
+function formatTokenCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
+}
+
+export function ComposerPanel(props: { state: AgentStateContext }) {
+  const s = () => props.state;
+  const t = () => s().t();
+
+  let wrapEl: HTMLElement | undefined;
+
+  onMount(() => {
+    if (!wrapEl) return;
+    const applyHeight = (h: number) => {
+      if (h > 0) s().setComposerInsetPx(Math.ceil(h) + 16);
+    };
+    applyHeight(wrapEl.offsetHeight || 108);
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      const boxH = entry?.borderBoxSize?.[0]?.blockSize;
+      const h =
+        typeof boxH === "number" && boxH > 0
+          ? boxH
+          : (entry?.contentRect.height ?? wrapEl?.offsetHeight ?? 108);
+      applyHeight(h);
+    });
+    ro.observe(wrapEl);
+    onCleanup(() => ro.disconnect());
+  });
+
+  return (
+    <footer
+      class="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-transparent px-4 pt-6 pb-3.5 sm:px-7 sm:pt-7 sm:pb-4"
+      ref={wrapEl}
+    >
+      <div class="pointer-events-none relative mx-auto w-full max-w-[680px]">
+        <ComposerBannerStack
+          extensionStatuses={s().extraExtensionStatuses()}
+          runningSubagents={s().runningSubagents()}
+          pendingChildApprovals={s().pendingChildApprovals()}
+          pendingUserInputRequest={s().pendingUserInputRequest()}
+          pendingPlanApprovalRequest={s().pendingPlanApprovalRequest()}
+          retryStatus={s().retryStatus()}
+          isCompacting={s().isCompacting()}
+          isDark={Boolean(s().meta().env?.isDark)}
+          hasHiddenMainApproval={s().hasHiddenMainApproval()}
+          mainPendingApproval={s().pendingApproval()}
+          queuedPrompts={s().queuedPrompts()}
+          queueHeld={s().queueHeld()}
+          t={t}
+          onOpenSubagentThread={(tid) => void s().openThreadInContext(tid)}
+          onCancelSubagent={s().cancelSubagent}
+          onCancelAllSubagents={s().cancelAllSubagents}
+          onCancelRetry={s().cancelRetryOnly}
+          onCancelCompacting={s().cancelCompactingOnly}
+          onScrollToMainApproval={() => s().feedApi()?.scrollToMainApproval()}
+          onResolveRequest={(id, res) => void s().resolveRuntimeRequest(id, res)}
+          onToggleQueueKind={s().toggleQueueKind}
+          onEditQueued={(id) => void s().editQueuedPrompt(id)}
+          onMoveQueued={s().moveQueuedPrompt}
+          onPromoteQueuedToSteer={s().promoteQueuedToSteer}
+          onResumeHeldQueue={s().resumeHeldQueue}
+          onClearQueue={s().clearQueue}
+          onRemoveQueued={s().removeQueuedPrompt}
+        />
+
+        <div class="pointer-events-auto relative w-full">
+          <Show when={s().slashSuggestions().length > 0}>
+            <div
+              class="ag-fade-up pointer-events-auto absolute inset-x-0 bottom-[calc(100%+8px)] z-30 max-h-[190px] overflow-y-auto rounded-[13px] border border-[var(--ag-composer-glass-border)] bg-[var(--ag-popover-glass-bg)] p-[5px] shadow-[var(--ag-composer-glass-highlight),var(--ag-shadow-lg)] backdrop-blur-[14px] backdrop-saturate-130"
+              data-testid="agent-slash-popup"
+            >
+              <For each={s().slashSuggestions()}>
+                {(cmd, idx) => (
+                  <button
+                    type="button"
+                    class={`flex w-full cursor-pointer items-baseline justify-between gap-2.5 rounded-[7px] border-none px-[9px] py-1.5 text-left transition ${
+                      idx() === s().slashSelectedIdx()
+                        ? "bg-ns-secondary-container text-ns-on-secondary-container"
+                        : "bg-transparent text-ns-ink hover:bg-ns-secondary-container hover:text-ns-on-secondary-container"
+                    }`}
+                    onMouseDown={(ev) => {
+                      ev.preventDefault();
+                      s().applySlashSuggestion(cmd);
+                    }}
+                  >
+                    <span class="font-mono text-[12px] font-bold whitespace-nowrap">
+                      {cmd.usage}
+                    </span>
+                    <span class="truncate text-[11.5px] text-ns-muted">
+                      {cmd.desc}
+                    </span>
+                  </button>
+                )}
+              </For>
+            </div>
+          </Show>
+
+          <Show
+            when={s().atQuery() !== null && s().slashSuggestions().length === 0}
+          >
+            <div
+              class="ag-fade-up pointer-events-auto absolute inset-x-0 bottom-[calc(100%+8px)] z-30 max-h-[190px] overflow-y-auto rounded-[13px] border border-[var(--ag-composer-glass-border)] bg-[var(--ag-popover-glass-bg)] p-[5px] shadow-[var(--ag-composer-glass-highlight),var(--ag-shadow-lg)] backdrop-blur-[14px] backdrop-saturate-130"
+              data-testid="agent-at-popup"
+            >
+              <Show
+                when={s().filteredAtFiles().length > 0}
+                fallback={
+                  <div class="p-2.5 text-center text-[12px] text-ns-muted">
+                    {t().filesRefEmpty}
+                  </div>
+                }
+              >
+                <For each={s().filteredAtFiles()}>
+                  {(filePath, idx) => (
+                    <button
+                      type="button"
+                      class={`w-full cursor-pointer rounded-[7px] border-none px-2 py-1.5 text-left font-mono text-[12px] transition ${
+                        idx() === s().atSelectedIdx()
+                          ? "bg-ns-secondary-container text-ns-on-secondary-container"
+                          : "bg-transparent text-ns-ink hover:bg-ns-secondary-container hover:text-ns-on-secondary-container"
+                      }`}
+                      onMouseDown={(ev) => {
+                        ev.preventDefault();
+                        s().insertAtCompletion(filePath);
+                      }}
+                    >
+                      {filePath}
+                    </button>
+                  )}
+                </For>
+              </Show>
+            </div>
+          </Show>
+
+          <div
+            class={`composer-box pointer-events-auto relative flex flex-col gap-2 rounded-[18px] border px-3.5 pt-3 pb-2.5 transition-[background-color,border-color,box-shadow] focus-within:border-ns-primary/65 focus-within:ring-2 focus-within:ring-ns-primary/14${
+              s().isComposerDragOver()
+                ? " is-dragover border-dashed !border-ns-primary !bg-ns-primary/10"
+                : ""
+            }`}
+            data-drop-hint={t().dropFilesHint}
+          >
+            <RichComposer
+              placeholder={
+                s().isCurrentThreadLive()
+                  ? t().composerSteerPlaceholder
+                  : t().composerPlaceholder
+              }
+              disabled={false}
+              removeLabel={t().removeAttachmentTooltip}
+              onRefReady={s().setComposerHandle}
+              onChangeText={s().handleComposerInput}
+              onPreKeyDown={s().handleComposerPreKeyDown}
+              onSubmit={(mode) => void s().submitPrompt(undefined, mode)}
+              onFilesPastedOrDropped={(files, insertion) =>
+                void s().handleBrowserFiles(files, insertion)
+              }
+              onRemoveAttachment={s().removeStagedAttachment}
+              onPreviewImage={(img) => s().setLightboxImage(img)}
+              onDragStateChange={s().setIsComposerDragOver}
+            />
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex min-w-0 flex-1 items-center gap-1">
+                <Show
+                  when={s().enabledProviders().length > 0}
+                  fallback={
+                    <button
+                      type="button"
+                      class="inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-dashed border-ns-primary bg-ns-primary/8 px-2.5 font-[inherit] text-[11.5px] font-semibold text-ns-primary"
+                      data-testid="agent-configure-models-btn"
+                      onClick={() => s().setSettingsOpen(true)}
+                    >
+                      <SlidersIcon size={12} />
+                      <span>{t().noProviders}</span>
+                    </button>
+                  }
+                >
+                  <div class="relative min-w-0">
+                    <NsPopover
+                      open={s().modelMenuOpen()}
+                      onOpenChange={(open) => {
+                        s().setModelMenuOpen(open);
+                        if (open) s().setSessionsMenuOpen(false);
+                      }}
+                      placement="top-start"
+                      gutter={8}
+                    >
+                      <NsPopoverTrigger
+                        type="button"
+                        class="-ml-1.5 inline-flex h-7 max-w-[210px] cursor-pointer items-center gap-[5px] rounded-lg border border-transparent bg-transparent px-1.5 font-sans text-[12px] leading-[1.25] font-medium text-ns-muted transition hover:bg-ns-ink/6 hover:text-ns-ink"
+                        data-testid="agent-model-select"
+                        title={`${s().activeProvider()?.name ?? ""} · ${s().activeModelId()}`}
+                      >
+                        <Show
+                          when={
+                            s().providerLogos()[
+                              resolveProviderLogoId(
+                                s().activeProvider()?.id,
+                                s().activeModelId(),
+                                s().modelsCatalog(),
+                              ) ?? ""
+                            ]
+                          }
+                          fallback={<CpuIcon size={12} />}
+                        >
+                          {(logoUrl) => (
+                            <ProviderLogoMask dataUrl={logoUrl()} size={13} />
+                          )}
+                        </Show>
+                        <span class="inline-block truncate py-[3px] leading-[1.2]">
+                          {resolveModelDisplayName(
+                            s().activeModelId(),
+                            s().activeProvider()?.id,
+                            s().modelsCatalog(),
+                          )}
+                        </span>
+                        <ChevronDownIcon size={11} />
+                      </NsPopoverTrigger>
+
+                      <Popover.Portal>
+                        <Popover.Content
+                          class="ag-fade-up z-40 flex max-h-[290px] w-[248px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[13px] border border-[var(--ag-composer-glass-border)] bg-[var(--ag-popover-glass-bg)] shadow-[var(--ag-composer-glass-highlight),var(--ag-shadow-lg)] backdrop-blur-[14px] backdrop-saturate-130 outline-none"
+                          data-testid="agent-model-popover"
+                        >
+                          <div class="flex-1 overflow-y-auto p-[5px]">
+                            <For each={s().enabledProviders()}>
+                              {(prov, pIdx) => (
+                                <div
+                                  class={
+                                    pIdx() > 0
+                                      ? "mt-[3px] border-t border-ns-border/60 pt-[5px] pb-[3px]"
+                                      : "py-[3px]"
+                                  }
+                                >
+                                  <div class="px-2 py-[3px] text-[10.5px] font-bold tracking-[0.04em] text-ns-muted uppercase">
+                                    {prov.name}
+                                  </div>
+                                  <For
+                                    each={
+                                      prov.models.length > 0
+                                        ? prov.models
+                                        : [prov.defaultModel]
+                                    }
+                                  >
+                                    {(m) => {
+                                      const isActive = () =>
+                                        s().activeProvider()?.id === prov.id &&
+                                        s().activeModelId() === m;
+                                      return (
+                                        <button
+                                          type="button"
+                                          class={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border-none px-2 py-1.5 text-left font-sans text-[12.5px] leading-[1.25] transition hover:bg-ns-ink/7 ${
+                                            isActive()
+                                              ? "bg-ns-primary/15 font-semibold text-ns-ink [&_svg]:text-ns-primary"
+                                              : "bg-transparent text-ns-ink"
+                                          }`}
+                                          onClick={() => {
+                                            s().selectModelAndRecord(prov.id, m);
+                                            s().setModelMenuOpen(false);
+                                          }}
+                                        >
+                                          <span class="truncate">
+                                            {resolveModelDisplayName(
+                                              m,
+                                              prov.id,
+                                              s().modelsCatalog(),
+                                            )}
+                                          </span>
+                                          <Show when={isActive()}>
+                                            <CheckIcon size={12} />
+                                          </Show>
+                                        </button>
+                                      );
+                                    }}
+                                  </For>
+                                </div>
+                              )}
+                            </For>
+                          </div>
+                          <div class="border-t border-ag-rim bg-transparent p-[5px]">
+                            <button
+                              type="button"
+                              class="inline-flex w-full cursor-pointer items-center gap-[7px] rounded-lg border-none bg-transparent px-2 py-1.5 font-[inherit] text-[12px] leading-[1.25] font-medium text-ns-muted transition hover:bg-ns-ink/7 hover:text-ns-ink"
+                              onClick={() => {
+                                s().setModelMenuOpen(false);
+                                s().setSettingsOpen(true);
+                              }}
+                            >
+                              <SlidersIcon size={12} />
+                              <span>{t().manageModels}</span>
+                            </button>
+                          </div>
+                        </Popover.Content>
+                      </Popover.Portal>
+                    </NsPopover>
+                  </div>
+                </Show>
+
+                <button
+                  type="button"
+                  class={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 font-mono text-[11.5px] font-medium transition hover:opacity-100 ${
+                    s().currentInteractionMode() === "plan"
+                      ? "border-ns-primary/45 bg-ns-primary/12 text-ns-primary opacity-100"
+                      : "border-transparent bg-transparent text-ns-muted opacity-88 hover:bg-ns-ink/6 hover:text-ns-ink"
+                  }`}
+                  data-testid="agent-plan-toggle"
+                  onClick={s().togglePlanMode}
+                >
+                  <FileTextIcon size={12} />
+                  <span class="leading-[1.2]">
+                    {s().stagedInteractionMode() === "plan"
+                      ? t().planModeStaged
+                      : t().planModeLabel}
+                  </span>
+                </button>
+
+                <Show when={s().activePiModel()?.reasoning}>
+                  <button
+                    type="button"
+                    class={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 font-mono text-[11.5px] font-medium transition hover:opacity-100 ${
+                      s().thinkingLevel() !== "off"
+                        ? "border-ns-primary/38 bg-ns-primary/10 text-ns-primary opacity-100"
+                        : "border-transparent bg-transparent text-ns-muted opacity-88 hover:bg-ns-ink/6 hover:text-ns-ink"
+                    }`}
+                    data-testid="agent-thinking-btn"
+                    title={t().thinkingLevelTooltip}
+                    onClick={s().cycleThinkingLevel}
+                  >
+                    <BrainIcon size={12} />
+                    <span class="leading-[1.2]">
+                      {s().thinkingLevelLabel(s().thinkingLevel())}
+                    </span>
+                  </button>
+                </Show>
+
+                <Show when={s().contextUsage().tokens > 0}>
+                  <button
+                    type="button"
+                    class={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2 font-mono text-[11.5px] font-medium transition disabled:cursor-default disabled:opacity-50 ${
+                      s().contextUsage().pct >= 75
+                        ? "border-ns-error/50 bg-ns-error/12 text-ns-error opacity-100"
+                        : "cursor-pointer border-transparent bg-transparent text-ns-muted opacity-88 hover:bg-ns-ink/6 hover:text-ns-ink hover:opacity-100"
+                    }`}
+                    data-testid="agent-ctx-meter"
+                    disabled={s().isCurrentThreadLive() || s().isCompacting()}
+                    title={t().contextUsageTooltip(
+                      formatTokenCount(s().contextUsage().tokens),
+                      formatTokenCount(s().contextUsage().limit),
+                      s().contextUsage().pct,
+                    )}
+                    onClick={() => void s().runManualCompaction()}
+                  >
+                    <span class="leading-[1.2]">
+                      {s().contextUsage().pct === 0
+                        ? "<1%"
+                        : `${s().contextUsage().pct}%`}
+                    </span>
+                  </button>
+                </Show>
+
+                <input
+                  ref={s().setFileInputEl}
+                  type="file"
+                  multiple
+                  class="sr-only"
+                  data-testid="agent-file-input"
+                  onChange={(ev) => {
+                    const list = ev.currentTarget.files;
+                    if (list && list.length > 0) {
+                      const files = Array.from(list);
+                      ev.currentTarget.value = "";
+                      void s().handleBrowserFiles(files);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  class={`inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-transparent bg-transparent text-ns-muted transition hover:bg-ns-ink/6 hover:text-ns-ink disabled:cursor-not-allowed disabled:opacity-50${
+                    s().isAttachingFiles() ? " opacity-60" : ""
+                  }`}
+                  title={t().attachFilesTooltip}
+                  aria-label={t().attachFilesTooltip}
+                  data-testid="agent-attach-btn"
+                  disabled={s().isAttachingFiles()}
+                  onClick={() => void s().handlePickAttachments()}
+                >
+                  <PaperclipIcon size={14} />
+                </button>
+              </div>
+
+              <div class="flex shrink-0 items-center gap-1.5">
+                <Show
+                  when={
+                    s().isCurrentThreadLive() ||
+                    s().isCompacting() ||
+                    s().retryStatus()
+                  }
+                >
+                  <button
+                    type="button"
+                    class="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-ns-error/28 bg-ns-error-container text-ns-on-error-container transition hover:brightness-96 active:scale-94"
+                    data-testid="agent-stop-btn"
+                    title={t().stop}
+                    aria-label={t().stop}
+                    onClick={s().abortActiveWork}
+                  >
+                    <StopIcon size={10} />
+                  </button>
+                </Show>
+                <Show
+                  when={
+                    s().isCurrentThreadLive() &&
+                    s().composerText().trim().length > 0
+                  }
+                >
+                  <button
+                    type="button"
+                    class="h-7 cursor-pointer rounded-full border border-ns-border/90 bg-ns-surface px-[9px] font-[inherit] text-[11.5px] font-semibold whitespace-nowrap text-ns-ink transition hover:bg-ns-surface-high disabled:cursor-not-allowed disabled:opacity-40"
+                    data-testid="agent-followup-btn"
+                    onClick={() => void s().submitPrompt(undefined, "followUp")}
+                  >
+                    {t().queueFollowUp}
+                  </button>
+                </Show>
+                <button
+                  type="button"
+                  class={
+                    s().isCurrentThreadLive()
+                      ? "inline-flex h-7 cursor-pointer items-center justify-center gap-[5px] rounded-full border-none bg-ns-primary px-[11px] font-[inherit] text-[12px] font-semibold whitespace-nowrap text-ns-on-primary transition active:not-disabled:scale-97 disabled:cursor-not-allowed disabled:opacity-38"
+                      : "inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-none bg-ns-primary text-ns-on-primary shadow-[inset_0_1px_0_rgba(255,255,255,0.25),0_2px_6px_color-mix(in_srgb,var(--ns-primary)_30%,transparent)] transition hover:brightness-107 active:not-disabled:scale-94 disabled:cursor-not-allowed disabled:opacity-34 disabled:shadow-none"
+                  }
+                  data-testid="agent-send-btn"
+                  title={s().isCurrentThreadLive() ? t().steer : t().send}
+                  aria-label={s().isCurrentThreadLive() ? t().steer : t().send}
+                  disabled={
+                    !s().composerText().trim() ||
+                    s().enabledProviders().length === 0 ||
+                    s().isCompacting()
+                  }
+                  onClick={() => void s().submitPrompt(undefined, "steer")}
+                >
+                  <Show when={s().isCurrentThreadLive()}>
+                    <span>{t().steer}</span>
+                  </Show>
+                  <ArrowUpIcon size={14} />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </footer>
+  );
+}

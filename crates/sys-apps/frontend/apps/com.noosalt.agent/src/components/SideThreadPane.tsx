@@ -1,0 +1,325 @@
+import { createMemo, createSignal, For, Show } from "solid-js";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import {
+  ArrowUpIcon,
+  CheckCircleIcon,
+  Columns2Icon,
+  ExternalLinkIcon,
+  LockIcon,
+  MessageSquareIcon,
+  StopIcon,
+  XIcon,
+} from "@noosalt/ui";
+import type {
+  RuntimeRequestRecord,
+  RuntimeRequestResolution,
+  ThreadState,
+} from "../domain/types";
+import { resolveModelDisplayName } from "../llm/modelCatalog";
+import type { AgentMessages } from "../locales";
+import {
+  resolveProviderLogoId,
+  type ModelsDevCatalogMap,
+} from "../query/queryClient";
+import { ConversationFeed } from "./ConversationFeed";
+import { ProviderLogoMask } from "./ProviderLogoMask";
+import { ApprovalCard } from "./ToolCard";
+
+function formatElapsedCompact(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${m}m ${String(rem).padStart(2, "0")}s`;
+}
+
+export function SideThreadPane(props: {
+  thread: ThreadState;
+  isRunning: boolean;
+  runningThreadIds: Set<string>;
+  streamingMessage: AssistantMessage | null;
+  pendingToolIds: Set<string>;
+  approvals: RuntimeRequestRecord[];
+  onResolveRequest: (
+    requestId: string,
+    resolution: RuntimeRequestResolution,
+  ) => void | Promise<void>;
+  providerLogos: Record<string, string>;
+  modelsCatalog: ModelsDevCatalogMap | null;
+  isDark: boolean;
+  nowMs: number;
+  t: () => AgentMessages;
+  onSend: (text: string, mode: "auto" | "steer" | "queue") => Promise<void>;
+  onStop: () => void;
+  onExpandToMain: () => void;
+  onClose: () => void;
+  onOpenThread: (threadId: string) => void;
+}) {
+  const [replyOpen, setReplyOpen] = createSignal(false);
+  const [replyText, setReplyText] = createSignal("");
+  const [sending, setSending] = createSignal(false);
+  let textareaEl: HTMLTextAreaElement | undefined;
+
+  const isReadOnly = () => props.thread.policy.runtimeMode === "read-only";
+
+  const providerLogo = createMemo(() => {
+    const logoId = resolveProviderLogoId(
+      props.thread.providerId ?? undefined,
+      props.thread.modelId ?? undefined,
+      props.modelsCatalog ?? undefined,
+    );
+    return logoId ? (props.providerLogos[logoId] ?? null) : null;
+  });
+
+  const modelLabel = createMemo(() => {
+    const id = props.thread.modelId;
+    if (!id) return props.t().assistantLabel;
+    return (
+      resolveModelDisplayName(
+        id,
+        props.thread.providerId ?? undefined,
+        props.modelsCatalog ?? undefined,
+      ) || props.t().assistantLabel
+    );
+  });
+
+  const elapsedStr = createMemo(() => {
+    const lastRun = props.thread.runs[props.thread.runs.length - 1];
+    if (!lastRun || !props.isRunning) return "";
+    return formatElapsedCompact(props.nowMs - lastRun.startedAt);
+  });
+
+  const submitReply = async (mode: "auto" | "steer" | "queue") => {
+    const clean = replyText().trim();
+    if (!clean || sending()) return;
+    setSending(true);
+    try {
+      await props.onSend(clean, mode);
+      setReplyText("");
+      setReplyOpen(false);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <aside
+      class="@container/pane z-[25] flex min-h-0 w-[clamp(320px,38%,460px)] shrink-0 flex-col border-l border-ag-rim bg-ag-chat"
+      data-testid="agent-side-thread-pane"
+      aria-label={props.thread.title}
+    >
+      <div class="flex h-[38px] shrink-0 items-center justify-between gap-2 border-b border-ag-rim bg-ag-canvas pr-2.5 pl-3">
+        <div class="flex min-w-0 flex-1 items-center gap-1.5">
+          <Show when={props.isRunning}>
+            <span
+              class="ag-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-ns-primary"
+              title={props.t().threadRunning}
+            />
+          </Show>
+          <Show when={!props.isRunning && props.thread.status === "waiting"}>
+            <span
+              class="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500 shadow-[0_0_0_2px_rgba(245,158,11,0.24)]"
+              title={props.t().waitingBadge}
+            />
+          </Show>
+          <span
+            class="truncate text-[12px] font-semibold text-ns-ink"
+            title={props.thread.title}
+          >
+            {props.thread.title || props.t().untitledSession}
+          </span>
+          <Show when={props.thread.origin.kind === "side_chat"}>
+            <span class="inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-ns-primary/35 bg-ns-primary/10 px-[5px] py-px text-[10px] font-semibold text-ns-primary">
+              <Columns2Icon size={9} />
+              <span>{props.t().openSideChatAction}</span>
+            </span>
+          </Show>
+          <Show when={isReadOnly()}>
+            <span class="inline-flex shrink-0 items-center gap-[5px] rounded-[5px] bg-ns-ink/[0.07] px-[5px] py-px text-[10px] font-semibold text-ns-muted">
+              {props.t().runtimeModeReadOnly}
+            </span>
+          </Show>
+        </div>
+
+        <div class="inline-flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            class="inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-ns-muted opacity-72 transition hover:bg-ns-ink/[0.08] hover:text-ns-ink hover:opacity-100"
+            data-testid="side-pane-expand-btn"
+            title={props.t().expandToFullView}
+            aria-label={props.t().expandToFullView}
+            onClick={props.onExpandToMain}
+          >
+            <ExternalLinkIcon size={13} />
+          </button>
+          <button
+            type="button"
+            class="inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-ns-muted opacity-72 transition hover:bg-ns-ink/[0.08] hover:text-ns-ink hover:opacity-100"
+            data-testid="side-pane-close-btn"
+            title={props.t().closeSidePane}
+            aria-label={props.t().closeSidePane}
+            onClick={props.onClose}
+          >
+            <XIcon size={13} />
+          </button>
+        </div>
+      </div>
+
+      <ConversationFeed
+        variant="side"
+        timeline={() => props.thread.timeline}
+        streamingMessage={() => props.streamingMessage}
+        isRunning={() => props.isRunning}
+        pendingToolIds={() => props.pendingToolIds}
+        requests={() => props.thread.requests}
+        activePlan={() => props.thread.activePlan}
+        delegations={() => props.thread.delegations}
+        runningThreadIds={() => props.runningThreadIds}
+        isDark={() => props.isDark}
+        providerLogos={() => props.providerLogos}
+        modelsCatalog={() => props.modelsCatalog}
+        fallbackProviderId={() => props.thread.providerId ?? undefined}
+        fallbackModelId={() => props.thread.modelId ?? undefined}
+        t={props.t}
+        showTurnHeader={false}
+        showTurnFooter={false}
+        showUserActions={false}
+        includeCompactions={false}
+        onResolveRequest={props.onResolveRequest}
+        onOpenThread={props.onOpenThread}
+      />
+
+      <Show when={props.approvals.length > 0}>
+        <div class="flex max-h-[220px] flex-col gap-1.5 overflow-y-auto border-t border-ag-rim bg-ag-canvas px-3 py-2">
+          <For each={props.approvals}>
+            {(ap) => (
+              <ApprovalCard
+                request={ap}
+                onResolve={(res) => props.onResolveRequest(ap.requestId, res)}
+                compact
+                t={props.t}
+              />
+            )}
+          </For>
+        </div>
+      </Show>
+
+      <div class="flex shrink-0 flex-col gap-2 border-t border-ag-rim bg-ag-canvas px-2.5 py-2">
+        <Show when={replyOpen()}>
+          <div class="flex flex-col gap-1.5 rounded-[10px] border border-ag-rim-strong bg-ag-card px-2.5 py-2">
+            <textarea
+              ref={textareaEl}
+              class="side-mini-textarea w-full resize-none border-none bg-transparent font-[inherit] text-[12.5px] leading-[1.45] text-ns-ink outline-none"
+              rows={2}
+              placeholder={
+                props.isRunning
+                  ? props.t().steerSubagentPlaceholder
+                  : props.t().replyThreadPlaceholder
+              }
+              value={replyText()}
+              onInput={(e) => setReplyText(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.isComposing || e.keyCode === 229) return;
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setReplyOpen(false);
+                } else if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void submitReply(
+                    e.altKey ? "queue" : props.isRunning ? "steer" : "auto",
+                  );
+                }
+              }}
+            />
+            <div class="flex items-center justify-between gap-2">
+              <Show when={isReadOnly()}>
+                <span class="inline-flex items-center gap-1 text-[11px] text-ns-muted">
+                  <LockIcon size={10} />
+                  <span>{props.t().readOnlyToolsHint}</span>
+                </span>
+              </Show>
+              <div class="ml-auto inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  class="inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-ns-muted opacity-72 transition hover:bg-ns-ink/[0.08] hover:text-ns-ink hover:opacity-100"
+                  onClick={() => setReplyOpen(false)}
+                >
+                  <XIcon size={12} />
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-none bg-ns-primary text-ns-on-primary shadow-[inset_0_1px_0_rgba(255,255,255,0.25),0_2px_6px_color-mix(in_srgb,var(--ns-primary)_30%,transparent)] transition hover:brightness-107 active:not-disabled:scale-94 disabled:cursor-not-allowed disabled:opacity-34 disabled:shadow-none"
+                  disabled={!replyText().trim() || sending()}
+                  onClick={() =>
+                    void submitReply(props.isRunning ? "steer" : "auto")
+                  }
+                >
+                  <ArrowUpIcon size={13} />
+                </button>
+              </div>
+            </div>
+          </div>
+        </Show>
+
+        <div
+          class="flex min-h-7 items-center justify-between gap-2"
+          data-testid="side-readonly-composer-bar"
+        >
+          <div class="flex min-w-0 flex-1 items-center gap-1.5 text-[11.5px] text-ns-muted">
+            <Show
+              when={props.isRunning}
+              fallback={<CheckCircleIcon size={12} />}
+            >
+              <span class="ag-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-ns-primary" />
+            </Show>
+            <span class="font-medium whitespace-nowrap text-ns-ink">
+              {props.isRunning
+                ? `${props.t().threadRunning}${elapsedStr() ? ` · ${elapsedStr()}` : ""}`
+                : props.thread.status === "waiting"
+                  ? props.t().waitingBadge
+                  : props.t().toolDone}
+            </span>
+            <Show when={isReadOnly()}>
+              <span class="inline-flex h-[18px] shrink-0 items-center justify-center gap-1 rounded-[5px] bg-ns-ink/[0.07] px-[5px] text-[10px] leading-none font-semibold text-ns-muted">
+                <LockIcon size={9} />
+                <span class="ag-cap-center">{props.t().runtimeModeReadOnly}</span>
+              </span>
+            </Show>
+            <Show when={providerLogo()}>
+              {(logo) => <ProviderLogoMask dataUrl={logo()} size={13} />}
+            </Show>
+            <span class="truncate">{modelLabel()}</span>
+          </div>
+
+          <div class="inline-flex shrink-0 items-center gap-1.5">
+            <Show when={props.isRunning}>
+              <button
+                type="button"
+                class="inline-flex h-[22px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-ns-error/28 bg-ns-error-container text-ns-on-error-container transition hover:brightness-96 active:scale-94"
+                title={props.t().stop}
+                aria-label={props.t().stop}
+                onClick={props.onStop}
+              >
+                <StopIcon size={9} />
+              </button>
+            </Show>
+            <button
+              type="button"
+              class="inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-ns-pill border border-ns-border/80 bg-ns-surface-low px-[7px] text-[11px] font-semibold whitespace-nowrap text-ns-muted transition hover:bg-ns-surface-high hover:text-ns-ink"
+              data-testid="side-steer-toggle-btn"
+              onClick={() => {
+                setReplyOpen((v) => !v);
+                requestAnimationFrame(() => textareaEl?.focus());
+              }}
+            >
+              <MessageSquareIcon size={11} />
+              <span class="leading-[1.2]">
+                {props.isRunning ? props.t().steer : props.t().replyAction}
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </aside>
+  );
+}

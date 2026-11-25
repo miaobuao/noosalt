@@ -592,7 +592,7 @@ mod tests {
     async fn precomputed_system_app_hashes_match_compute_app_tree_hash() {
         let static_tree = StaticTreeBackend::from_assets(sys_apps::system_assets()).unwrap();
         let app_index = sys_apps::system_app_index();
-        assert_eq!(app_index.len(), 7);
+        assert_eq!(app_index.len(), 8);
         for app in app_index {
             let app_root = VfsPath::parse("/apps")
                 .unwrap()
