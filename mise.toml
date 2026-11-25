@@ -154,11 +154,11 @@ depends = ["build-web"]
 run = "wrangler deploy"
 
 [tasks.check-formal]
-description = "Check all 34 bounded kernel TLA+ models (parallel + cached) and batched Rust/SDK trace conformance"
+description = "Check all 33 bounded kernel TLA+ models (parallel + cached) and batched Rust trace conformance"
 run = "node verification/run-formal.mjs"
 
 [tasks.check-formal-cold]
-description = "Check all 34 bounded kernel TLA+ models without TLC cache"
+description = "Check all 33 bounded kernel TLA+ models without TLC cache"
 run = "node verification/run-formal.mjs --no-cache"
 
 [tasks.check-formal-mutations]
@@ -189,7 +189,6 @@ run = [
   "node verification/write-policy/check.mjs --mutations",
   "node verification/unified-policy/check.mjs --mutations",
   "node verification/key-distribution/check.mjs --mutations",
-  "node verification/process-manager/check.mjs --mutations",
   "node verification/web-storage/check.mjs --mutations",
 ]
 

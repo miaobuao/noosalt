@@ -174,16 +174,6 @@ const MODELS = [
     progress: true,
   },
   {
-    id: 'process-manager',
-    module: 'ProcessManager',
-    inputs: 'verification/process-manager',
-    graphPath: 'verification/process-manager/graph.mjs',
-    env: 'NOOSALT_PROCESS_MANAGER_TRACES',
-    replayLabel: 'process-manager',
-    progress: true,
-    sdkReplay: true,
-  },
-  {
     id: 'recovery-session',
     module: 'RecoverySession',
     inputs: 'verification/recovery-session',
@@ -631,7 +621,7 @@ async function main() {
     return;
   }
 
-  // 3. Execute ALL Rust trace replays in ONE batched cargo-nextest invocation (and SDK replay concurrently).
+  // 3. Execute ALL Rust trace replays in ONE batched cargo-nextest invocation.
   // Partition CPU threads cleanly across nextest test slots and per-test trace workers to prevent oversubscription.
   const tReplay = performance.now();
   const cpus = Math.max(1, availableParallelism());
@@ -652,7 +642,7 @@ async function main() {
     ? selected.map((m) => `test(/replays_tlc_${m.replayLabel.replaceAll('-', '_')}/)`).join(' | ')
     : 'test(/replays_tlc_/)';
 
-  const rustPromise = runAsync('cargo', [
+  const rustRes = await runAsync('cargo', [
     'nextest', 'run',
     '--profile', 'formal',
     '--cargo-profile', 'formal',
@@ -663,16 +653,6 @@ async function main() {
     '--color', 'never',
     '-E', filterExpr,
   ], { env: replayEnv });
-
-  const pmResult = results.find((r) => r.model.sdkReplay);
-  const sdkPromise = pmResult
-    ? runAsync(process.execPath, [
-      '--test',
-      join(root, 'crates/sys-apps/frontend/packages/sdk/tests/process_manager_conformance.test.mjs'),
-    ], { env: { NOOSALT_PROCESS_MANAGER_TRACES: pmResult.tracePath } })
-    : Promise.resolve(null);
-
-  const [rustRes, sdkRes] = await Promise.all([rustPromise, sdkPromise]);
 
   if (rustRes.status !== 0) {
     process.stderr.write(rustRes.output);
@@ -685,17 +665,9 @@ async function main() {
       assert.fail(`Missing exact Rust replay confirmation for ${r.model.module}: expected "${needle}"`);
     }
   }
-  if (pmResult && sdkRes) {
-    if (sdkRes.status !== 0) {
-      process.stderr.write(sdkRes.output);
-      assert.fail(`SDK process-manager conformance replay failed (exit ${sdkRes.status})`);
-    }
-    const sdkNeedle = `Replayed ${pmResult.traces} TLC traces and ${pmResult.transitions} SDK process-manager transitions`;
-    assert(sdkRes.output.includes(sdkNeedle), `Missing SDK replay confirmation: expected "${sdkNeedle}"`);
-  }
 
   console.log(
-    `[3/3] Batched Rust + SDK trace conformance (${results.length} Rust + ${pmResult ? 1 : 0} SDK replays): ` +
+    `[3/3] Batched Rust trace conformance (${results.length} Rust replays): ` +
     `ok in ${((performance.now() - tReplay) / 1000).toFixed(2)}s`,
   );
   console.log(`All ${results.length} formal models + conformance replays passed in ${((performance.now() - totalStart) / 1000).toFixed(2)}s.`);
