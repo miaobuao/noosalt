@@ -2645,7 +2645,7 @@ impl FabricFacade for FabricNode {
         session: BlobWriteSessionId,
         chunk: Bytes,
     ) -> FabricFuture<'_, Result<(), FabricError>> {
-        Box::pin(async move { Ok(self.node.write_blob_chunk(session, &chunk)?) })
+        Box::pin(async move { Ok(self.node.write_blob_chunk(session, &chunk).await?) })
     }
 
     fn commit_blob_write(
