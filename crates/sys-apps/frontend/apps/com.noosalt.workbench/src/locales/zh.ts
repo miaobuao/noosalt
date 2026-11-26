@@ -36,4 +36,10 @@ export const zh: WorkbenchDict = {
   safeModeBadge: "安全模式",
   runningTasks: "运行任务",
   noSpaces: "暂无空间",
+  moveSpaceUp: "上移",
+  moveSpaceDown: "下移",
+  renameSpaceAlias: "设置别名",
+  clearSpaceAlias: "恢复原名",
+  spaceAliasPlaceholder: "输入自定义显示名称...",
+  save: "保存",
 };

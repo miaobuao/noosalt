@@ -18,20 +18,14 @@ export interface PackageCardProps {
   dict: StoreDict;
   variant?: "hero" | "row";
   highlightIndices?: number[];
-  currentSpaceHex?: string | null;
+  spaceNames?: Map<string, string>;
+  installedOnAnotherDevice?: boolean;
   activeDesktopPackageId?: string | null;
   activeDesktopSourceSpaceHex?: string | null;
-  hasExplicitDesktopBinding?: boolean;
   onSelect?: (pkg: PackageSummary) => void;
   onInstall: (appId: string, sourceSpaceHex: string | null) => void;
   onUpdate: (appId: string, sourceSpaceHex: string | null) => void;
   onUninstall: (appId: string, sourceSpaceHex: string | null) => void;
-  onSetDesktop?: (
-    appId: string,
-    sourceSpaceHex: string | null,
-    unitId: string | null,
-  ) => void;
-  onResetDesktop?: () => void;
 }
 
 function HighlightedTitle(props: { text: string; indices?: number[] }) {
@@ -65,61 +59,24 @@ export function PackageCard(props: PackageCardProps) {
   const providesDesktop = () =>
     (props.pkg.provides || []).includes(CONTRACT_SURFACE_WORKBENCH) ||
     desktopUnit() !== null;
-  const isReadyDesktop = () =>
-    providesDesktop() &&
-    (props.pkg.installStatus === "BuiltIn" ||
-      props.pkg.installStatus === "Installed" ||
-      props.pkg.installStatus === "UpdateAvailable");
   const isActiveDesktop = () =>
     providesDesktop() &&
     props.activeDesktopPackageId === props.pkg.appId &&
     (!srcSpaceHex() ||
       !props.activeDesktopSourceSpaceHex ||
       props.activeDesktopSourceSpaceHex === srcSpaceHex());
+  const sourceSpaceLabel = () => {
+    const hex = srcSpaceHex();
+    if (!hex || props.pkg.builtIn) return null;
+    const name = props.spaceNames?.get(hex.toLowerCase());
+    return name ? props.dict.fromSpaceName(name) : props.dict.crossSpaceOrigin(hex);
+  };
 
   const renderActions = () => (
     <div
       class="flex shrink-0 items-center gap-1.5"
       onClick={(e) => e.stopPropagation()}
     >
-      <Show when={isReadyDesktop() && !isActiveDesktop() && props.onSetDesktop}>
-        <NsButton
-          variant="tonal"
-          size="sm"
-          class="min-h-[30px] rounded-full px-3 text-[12px] font-semibold"
-          data-pkg-set-desktop={props.pkg.appId}
-          disabled={props.busy}
-          onClick={() =>
-            props.onSetDesktop?.(
-              props.pkg.appId,
-              srcSpaceHex(),
-              desktopUnit()?.id ?? null,
-            )
-          }
-        >
-          {props.dict.useAsDesktop}
-        </NsButton>
-      </Show>
-      <Show
-        when={
-          isReadyDesktop() &&
-          isActiveDesktop() &&
-          props.hasExplicitDesktopBinding &&
-          props.onResetDesktop
-        }
-      >
-        <NsButton
-          variant="outlined"
-          size="sm"
-          class="min-h-[30px] rounded-full px-3 text-[12px] font-semibold"
-          data-pkg-reset-desktop={props.pkg.appId}
-          disabled={props.busy}
-          onClick={() => props.onResetDesktop?.()}
-        >
-          {props.dict.resetDesktop}
-        </NsButton>
-      </Show>
-
       <Show when={props.pkg.installStatus === "NotInstalled"}>
         <NsButton
           variant="primary"
@@ -220,14 +177,27 @@ export function PackageCard(props: PackageCardProps) {
               <Show when={props.pkg.installStatus === "UpdateAvailable"}>
                 <span class="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
               </Show>
+              <Show
+                when={
+                  props.installedOnAnotherDevice &&
+                  props.pkg.installStatus === "NotInstalled"
+                }
+              >
+                <span
+                  data-testid="remote-installed-badge"
+                  class="shrink-0 rounded-full bg-ns-primary-container px-2 py-0.5 text-[10.5px] font-semibold text-ns-on-primary-container"
+                >
+                  {props.dict.installedOnAnotherDevice}
+                </span>
+              </Show>
             </div>
 
-            <Show when={props.pkg.description}>
-              {(desc) => (
-                <div class="ns-truncate text-[12.5px] leading-[1.4] text-ns-muted">
-                  {desc()}
-                </div>
-              )}
+            <Show when={props.pkg.description || sourceSpaceLabel()}>
+              <div class="ns-truncate text-[12.5px] leading-[1.4] text-ns-muted">
+                {[sourceSpaceLabel(), props.pkg.description]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </div>
             </Show>
           </div>
 
@@ -262,12 +232,34 @@ export function PackageCard(props: PackageCardProps) {
         </div>
 
         <div class="flex min-w-0 flex-col gap-1">
-          <div
-            class="ns-truncate text-[18px] leading-tight font-bold tracking-[-0.02em] text-ns-ink"
-            data-pkg-title=""
-          >
-            {displayName()}
+          <div class="flex items-center gap-2">
+            <div
+              class="ns-truncate text-[18px] leading-tight font-bold tracking-[-0.02em] text-ns-ink"
+              data-pkg-title=""
+            >
+              {displayName()}
+            </div>
+            <Show
+              when={
+                props.installedOnAnotherDevice &&
+                props.pkg.installStatus === "NotInstalled"
+              }
+            >
+              <span
+                data-testid="remote-installed-badge"
+                class="shrink-0 rounded-full bg-ns-primary-container px-2 py-0.5 text-[10.5px] font-semibold text-ns-on-primary-container"
+              >
+                {props.dict.installedOnAnotherDevice}
+              </span>
+            </Show>
           </div>
+          <Show when={sourceSpaceLabel()}>
+            {(label) => (
+              <div class="ns-truncate text-[11.5px] font-medium text-ns-primary">
+                {label()}
+              </div>
+            )}
+          </Show>
           <Show when={props.pkg.description}>
             {(desc) => (
               <div class="line-clamp-2 text-[13px] leading-[1.48] text-ns-muted">

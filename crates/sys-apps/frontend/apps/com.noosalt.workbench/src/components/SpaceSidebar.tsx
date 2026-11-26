@@ -1,4 +1,4 @@
-import { For } from "solid-js";
+import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
 import type { HostSecurityAction, SpaceStatusSummary } from "@noosalt/sdk";
 import {
   PlusIcon,
@@ -13,7 +13,12 @@ export interface SpaceSidebarProps {
   dict: WorkbenchDict;
   spaces: SpaceStatusSummary[];
   activeSpaceHex: string | null;
+  aliasedSpaceHexes?: ReadonlySet<string>;
+  menuOpen?: boolean;
   onSelectSpace: (spaceHex: string) => void;
+  onMoveSpace?: (spaceHex: string, delta: -1 | 1) => void;
+  onSetSpaceAlias?: (spaceHex: string, alias: string | null) => void;
+  onMenuOpenChange?: (open: boolean) => void;
   onHostAction: (action: HostSecurityAction) => void;
 }
 
@@ -41,6 +46,58 @@ function spaceMonogram(name: string): string {
  * while keeping Space-scoped apps strictly inside the active Space Frame.
  */
 export function SpaceSidebar(props: SpaceSidebarProps) {
+  const [menuSpaceHex, setMenuSpaceHex] = createSignal<string | null>(null);
+  const [menuY, setMenuY] = createSignal(12);
+  const [editingAlias, setEditingAlias] = createSignal(false);
+  const [aliasDraft, setAliasDraft] = createSignal("");
+
+  function closeMenu() {
+    setMenuSpaceHex(null);
+    setEditingAlias(false);
+    setAliasDraft("");
+    props.onMenuOpenChange?.(false);
+  }
+
+  createEffect(() => {
+    if (props.menuOpen === false && menuSpaceHex() !== null) {
+      setMenuSpaceHex(null);
+      setEditingAlias(false);
+      setAliasDraft("");
+    }
+  });
+
+  createEffect(() => {
+    if (menuSpaceHex() !== null && menuSpace() === null) {
+      closeMenu();
+    }
+  });
+
+  onCleanup(() => {
+    if (menuSpaceHex() !== null) {
+      props.onMenuOpenChange?.(false);
+    }
+  });
+
+  createEffect(() => {
+    const open = menuSpaceHex() !== null;
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeMenu();
+    };
+    window.addEventListener("keydown", onKey);
+    onCleanup(() => window.removeEventListener("keydown", onKey));
+  });
+
+  const menuSpaceIndex = () => {
+    const hex = menuSpaceHex();
+    if (!hex) return -1;
+    return props.spaces.findIndex((s) => s.spaceHex === hex);
+  };
+  const menuSpace = () => {
+    const idx = menuSpaceIndex();
+    return idx >= 0 ? props.spaces[idx]! : null;
+  };
+
   return (
     <aside
       data-testid="workbench-sidebar"
@@ -74,7 +131,21 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
                   )}
                   title={space.name}
                   aria-label={space.name}
+                  onPointerDown={(e) => {
+                    e.currentTarget.focus({ preventScroll: true });
+                  }}
                   onClick={() => props.onSelectSpace(space.spaceHex)}
+                  onContextMenu={(e) => {
+                    if (!props.onMoveSpace && !props.onSetSpaceAlias) return;
+                    e.preventDefault();
+                    e.currentTarget.focus({ preventScroll: true });
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setMenuY(Math.max(12, Math.min(window.innerHeight - 190, Math.round(rect.top))));
+                    setEditingAlias(false);
+                    setAliasDraft(space.name);
+                    setMenuSpaceHex(space.spaceHex);
+                    props.onMenuOpenChange?.(true);
+                  }}
                 >
                   <span>{spaceMonogram(space.name)}</span>
                   <span class="sr-only">{space.name}</span>
@@ -90,6 +161,119 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
           }}
         </For>
       </nav>
+
+      <Show when={menuSpace()}>
+        {(target) => (
+          <>
+            <div
+              class="fixed inset-0 z-40"
+              onClick={() => closeMenu()}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                closeMenu();
+              }}
+            />
+            <div
+              role="menu"
+              data-testid="space-rail-context-menu"
+              style={{ top: `${menuY()}px`, left: "62px" }}
+              class="fixed z-50 w-48 rounded-xl border border-[var(--ns-border)] bg-[var(--ns-surface)] p-1.5 text-[12.5px] text-[var(--ns-ink)] shadow-lg"
+            >
+              <div class="truncate px-2 py-1 text-[11px] font-semibold text-[var(--ns-muted)]">
+                {target().name}
+              </div>
+              <Show when={props.onMoveSpace && menuSpaceIndex() > 0}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-center rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ns-surface-high)]"
+                  onClick={() => {
+                    props.onMoveSpace?.(target().spaceHex, -1);
+                    closeMenu();
+                  }}
+                >
+                  {props.dict.moveSpaceUp}
+                </button>
+              </Show>
+              <Show
+                when={
+                  props.onMoveSpace &&
+                  menuSpaceIndex() >= 0 &&
+                  menuSpaceIndex() < props.spaces.length - 1
+                }
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-center rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ns-surface-high)]"
+                  onClick={() => {
+                    props.onMoveSpace?.(target().spaceHex, 1);
+                    closeMenu();
+                  }}
+                >
+                  {props.dict.moveSpaceDown}
+                </button>
+              </Show>
+              <Show when={props.onSetSpaceAlias && !editingAlias()}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-center rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ns-surface-high)]"
+                  onClick={() => {
+                    setAliasDraft(target().name);
+                    setEditingAlias(true);
+                  }}
+                >
+                  {props.dict.renameSpaceAlias}
+                </button>
+              </Show>
+              <Show
+                when={
+                  props.onSetSpaceAlias &&
+                  props.aliasedSpaceHexes?.has(target().spaceHex.toLowerCase())
+                }
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-[var(--ns-muted)] transition-colors hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]"
+                  onClick={() => {
+                    props.onSetSpaceAlias?.(target().spaceHex, null);
+                    closeMenu();
+                  }}
+                >
+                  {props.dict.clearSpaceAlias}
+                </button>
+              </Show>
+              <Show when={editingAlias()}>
+                <form
+                  class="mt-1 flex flex-col gap-1.5 px-1 pb-1"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    props.onSetSpaceAlias?.(target().spaceHex, aliasDraft().trim() || null);
+                    closeMenu();
+                  }}
+                >
+                  <input
+                    ref={(el) => queueMicrotask(() => el.focus())}
+                    type="text"
+                    value={aliasDraft()}
+                    placeholder={props.dict.spaceAliasPlaceholder}
+                    onInput={(e) => setAliasDraft(e.currentTarget.value)}
+                    class="w-full rounded-lg border border-[var(--ns-border)] bg-[var(--ns-surface-low)] px-2 py-1 text-[12px] text-[var(--ns-ink)] outline-none focus:border-[var(--ns-primary)]"
+                  />
+                  <button
+                    type="submit"
+                    class="rounded-lg bg-[var(--ns-primary)] px-2 py-1 text-[11.5px] font-semibold text-[var(--ns-on-primary,#fff)]"
+                  >
+                    {props.dict.save}
+                  </button>
+                </form>
+              </Show>
+            </div>
+          </>
+        )}
+      </Show>
 
       <div class="mt-2 flex flex-col items-center gap-1 border-t border-[var(--ns-border)] pt-2">
         <button

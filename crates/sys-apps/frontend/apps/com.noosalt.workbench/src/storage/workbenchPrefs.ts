@@ -1,0 +1,439 @@
+import {
+  isNoosaltError,
+  type CallOptions,
+  type SpaceStatusSummary,
+  type VfsFileTip,
+} from "@noosalt/sdk";
+
+export const WORKBENCH_PREFS_PATH = "/data/workbench-prefs.json";
+const SPACE_HEX_RE = /^[0-9a-f]{64}$/;
+const MAX_ALIAS_LEN = 64;
+const MAX_GROUP_LEN = 48;
+const MAX_SAFE_TS = Number.MAX_SAFE_INTEGER - 1;
+
+export interface SpaceOrderPref {
+  order: string[];
+  updatedAtMs: number;
+}
+
+export interface SpaceAliasEntry {
+  spaceHex: string;
+  alias: string;
+  updatedAtMs: number;
+  deleted?: boolean;
+}
+
+export interface SpaceGroupEntry {
+  spaceHex: string;
+  group: string;
+  updatedAtMs: number;
+  deleted?: boolean;
+}
+
+export interface WorkbenchPrefsDocument {
+  schemaVersion: 1;
+  spaceOrder: SpaceOrderPref;
+  aliases: SpaceAliasEntry[];
+  groups: SpaceGroupEntry[];
+}
+
+export interface WorkbenchPrefsVfsAdapter {
+  readTips(path: string, opts?: CallOptions): Promise<VfsFileTip[]>;
+  readVersionText(
+    path: string,
+    versionHex: string,
+    opts?: CallOptions,
+  ): Promise<string>;
+  mergeWrite(
+    path: string,
+    parentVersionHexes: string[],
+    content: Uint8Array | string,
+    opts?: CallOptions,
+  ): Promise<string | null>;
+  writeText(path: string, text: string, opts?: CallOptions): Promise<void>;
+}
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isNotFoundError(err: unknown): boolean {
+  if (isNoosaltError(err, "NotFound")) return true;
+  if (err && typeof err === "object" && "code" in err) {
+    return (err as { code?: unknown }).code === "NotFound";
+  }
+  return false;
+}
+
+export function isValidSpaceHex(raw: string): boolean {
+  return SPACE_HEX_RE.test(raw.toLowerCase());
+}
+
+function normalizeTs(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return 0;
+  return Math.min(MAX_SAFE_TS, Math.max(0, Math.floor(raw)));
+}
+
+function bumpLogicalClock(nowMs: number, prevTs: number | undefined): number {
+  const baseNow = normalizeTs(nowMs);
+  const prev = normalizeTs(prevTs ?? 0);
+  return Math.min(MAX_SAFE_TS, Math.max(baseNow, prev + 1));
+}
+
+function normalizeOrderList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const hex = item.trim().toLowerCase();
+    if (!isValidSpaceHex(hex) || seen.has(hex)) continue;
+    seen.add(hex);
+    out.push(hex);
+  }
+  return out;
+}
+
+export function emptyWorkbenchPrefsDocument(): WorkbenchPrefsDocument {
+  return {
+    schemaVersion: 1,
+    spaceOrder: { order: [], updatedAtMs: 0 },
+    aliases: [],
+    groups: [],
+  };
+}
+
+export function parseWorkbenchPrefsDocument(
+  raw: unknown,
+): WorkbenchPrefsDocument {
+  if (!raw || typeof raw !== "object") return emptyWorkbenchPrefsDocument();
+  const obj = raw as Record<string, unknown>;
+  if (obj.schemaVersion !== 1) return emptyWorkbenchPrefsDocument();
+
+  const rawOrder =
+    obj.spaceOrder && typeof obj.spaceOrder === "object"
+      ? (obj.spaceOrder as Record<string, unknown>)
+      : null;
+  const spaceOrder: SpaceOrderPref = rawOrder
+    ? {
+        order: normalizeOrderList(rawOrder.order),
+        updatedAtMs: normalizeTs(rawOrder.updatedAtMs),
+      }
+    : { order: [], updatedAtMs: 0 };
+
+  const aliases: SpaceAliasEntry[] = [];
+  if (Array.isArray(obj.aliases)) {
+    for (const item of obj.aliases) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const spaceHex =
+        typeof rec.spaceHex === "string" ? rec.spaceHex.trim().toLowerCase() : "";
+      if (!isValidSpaceHex(spaceHex)) continue;
+      const deleted = rec.deleted === true;
+      const alias =
+        typeof rec.alias === "string"
+          ? rec.alias.trim().slice(0, MAX_ALIAS_LEN)
+          : "";
+      if (!deleted && !alias) continue;
+      aliases.push({
+        spaceHex,
+        alias,
+        updatedAtMs: normalizeTs(rec.updatedAtMs),
+        ...(deleted ? { deleted: true } : {}),
+      });
+    }
+  }
+
+  const groups: SpaceGroupEntry[] = [];
+  if (Array.isArray(obj.groups)) {
+    for (const item of obj.groups) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const spaceHex =
+        typeof rec.spaceHex === "string" ? rec.spaceHex.trim().toLowerCase() : "";
+      if (!isValidSpaceHex(spaceHex)) continue;
+      const deleted = rec.deleted === true;
+      const group =
+        typeof rec.group === "string"
+          ? rec.group.trim().slice(0, MAX_GROUP_LEN)
+          : "";
+      if (!deleted && !group) continue;
+      groups.push({
+        spaceHex,
+        group,
+        updatedAtMs: normalizeTs(rec.updatedAtMs),
+        ...(deleted ? { deleted: true } : {}),
+      });
+    }
+  }
+
+  return mergeWorkbenchPrefsDocuments([
+    { schemaVersion: 1, spaceOrder, aliases, groups },
+  ]);
+}
+
+function compareOrderPref(a: SpaceOrderPref, b: SpaceOrderPref): number {
+  if (a.updatedAtMs !== b.updatedAtMs) return a.updatedAtMs - b.updatedAtMs;
+  return compareCodeUnits(a.order.join(","), b.order.join(","));
+}
+
+function compareLwwEntry<T extends { updatedAtMs: number; deleted?: boolean }>(
+  a: T,
+  b: T,
+  tieValue: (entry: T) => string,
+): number {
+  if (a.updatedAtMs !== b.updatedAtMs) return a.updatedAtMs - b.updatedAtMs;
+  const aDel = a.deleted === true ? 1 : 0;
+  const bDel = b.deleted === true ? 1 : 0;
+  if (aDel !== bDel) return aDel - bDel;
+  return compareCodeUnits(tieValue(a), tieValue(b));
+}
+
+/**
+ * Deterministic, locale-independent LWW merge across arbitrary concurrent tips.
+ * Commutative, associative, and idempotent.
+ */
+export function mergeWorkbenchPrefsDocuments(
+  docs: readonly WorkbenchPrefsDocument[],
+): WorkbenchPrefsDocument {
+  let bestOrder: SpaceOrderPref = { order: [], updatedAtMs: 0 };
+  const aliasByHex = new Map<string, SpaceAliasEntry>();
+  const groupByHex = new Map<string, SpaceGroupEntry>();
+
+  for (const doc of docs) {
+    if (compareOrderPref(bestOrder, doc.spaceOrder) < 0) {
+      bestOrder = {
+        order: [...doc.spaceOrder.order],
+        updatedAtMs: doc.spaceOrder.updatedAtMs,
+      };
+    }
+    for (const entry of doc.aliases) {
+      const prev = aliasByHex.get(entry.spaceHex);
+      if (!prev || compareLwwEntry(prev, entry, (e) => e.alias) < 0) {
+        aliasByHex.set(entry.spaceHex, entry);
+      }
+    }
+    for (const entry of doc.groups) {
+      const prev = groupByHex.get(entry.spaceHex);
+      if (!prev || compareLwwEntry(prev, entry, (e) => e.group) < 0) {
+        groupByHex.set(entry.spaceHex, entry);
+      }
+    }
+  }
+
+  return {
+    schemaVersion: 1,
+    spaceOrder: bestOrder,
+    aliases: Array.from(aliasByHex.values()).sort((a, b) =>
+      compareCodeUnits(a.spaceHex, b.spaceHex),
+    ),
+    groups: Array.from(groupByHex.values()).sort((a, b) =>
+      compareCodeUnits(a.spaceHex, b.spaceHex),
+    ),
+  };
+}
+
+export function setSpaceOrderInPrefs(
+  doc: WorkbenchPrefsDocument,
+  order: readonly string[],
+  nowMs = Date.now(),
+): WorkbenchPrefsDocument {
+  const normalized = normalizeOrderList(order);
+  const nextTs = bumpLogicalClock(nowMs, doc.spaceOrder.updatedAtMs);
+  return mergeWorkbenchPrefsDocuments([
+    doc,
+    {
+      schemaVersion: 1,
+      spaceOrder: { order: normalized, updatedAtMs: nextTs },
+      aliases: [],
+      groups: [],
+    },
+  ]);
+}
+
+export function setSpaceAliasInPrefs(
+  doc: WorkbenchPrefsDocument,
+  spaceHex: string,
+  alias: string | null,
+  nowMs = Date.now(),
+): WorkbenchPrefsDocument {
+  const hex = spaceHex.trim().toLowerCase();
+  if (!isValidSpaceHex(hex)) return doc;
+  const prev = doc.aliases.find((e) => e.spaceHex === hex);
+  const nextTs = bumpLogicalClock(nowMs, prev?.updatedAtMs);
+  const trimmed = alias?.trim().slice(0, MAX_ALIAS_LEN) ?? "";
+  const entry: SpaceAliasEntry = trimmed
+    ? { spaceHex: hex, alias: trimmed, updatedAtMs: nextTs }
+    : { spaceHex: hex, alias: "", updatedAtMs: nextTs, deleted: true };
+  return mergeWorkbenchPrefsDocuments([
+    doc,
+    {
+      schemaVersion: 1,
+      spaceOrder: { order: [], updatedAtMs: 0 },
+      aliases: [entry],
+      groups: [],
+    },
+  ]);
+}
+
+export function setSpaceGroupInPrefs(
+  doc: WorkbenchPrefsDocument,
+  spaceHex: string,
+  group: string | null,
+  nowMs = Date.now(),
+): WorkbenchPrefsDocument {
+  const hex = spaceHex.trim().toLowerCase();
+  if (!isValidSpaceHex(hex)) return doc;
+  const prev = doc.groups.find((e) => e.spaceHex === hex);
+  const nextTs = bumpLogicalClock(nowMs, prev?.updatedAtMs);
+  const trimmed = group?.trim().slice(0, MAX_GROUP_LEN) ?? "";
+  const entry: SpaceGroupEntry = trimmed
+    ? { spaceHex: hex, group: trimmed, updatedAtMs: nextTs }
+    : { spaceHex: hex, group: "", updatedAtMs: nextTs, deleted: true };
+  return mergeWorkbenchPrefsDocuments([
+    doc,
+    {
+      schemaVersion: 1,
+      spaceOrder: { order: [], updatedAtMs: 0 },
+      aliases: [],
+      groups: [entry],
+    },
+  ]);
+}
+
+export function applyPrefsToSpaces(
+  spaces: readonly SpaceStatusSummary[],
+  prefs: WorkbenchPrefsDocument,
+): SpaceStatusSummary[] {
+  const aliasMap = new Map<string, string>();
+  for (const a of prefs.aliases) {
+    if (!a.deleted && a.alias) {
+      aliasMap.set(a.spaceHex, a.alias);
+    }
+  }
+  const orderIndex = new Map<string, number>();
+  prefs.spaceOrder.order.forEach((hex, idx) => {
+    orderIndex.set(hex, idx);
+  });
+
+  const decorated = spaces.map((space, originalIdx) => {
+    const hex = space.spaceHex.toLowerCase();
+    const alias = aliasMap.get(hex);
+    return {
+      space: alias ? { ...space, name: alias } : space,
+      originalIdx,
+      explicitOrder: orderIndex.get(hex),
+    };
+  });
+
+  decorated.sort((a, b) => {
+    const aHas = a.explicitOrder !== undefined;
+    const bHas = b.explicitOrder !== undefined;
+    if (aHas && bHas) return a.explicitOrder! - b.explicitOrder!;
+    if (aHas !== bHas) {
+      if (!aHas && a.space.isPersonal) return -1;
+      if (!bHas && b.space.isPersonal) return 1;
+      return aHas ? -1 : 1;
+    }
+    return a.originalIdx - b.originalIdx;
+  });
+
+  return decorated.map((d) => d.space);
+}
+
+export function moveSpaceInOrder(
+  spaces: readonly SpaceStatusSummary[],
+  spaceHex: string,
+  delta: -1 | 1,
+): string[] {
+  const hexes = spaces.map((s) => s.spaceHex.toLowerCase());
+  const idx = hexes.indexOf(spaceHex.toLowerCase());
+  if (idx < 0) return hexes;
+  const target = idx + delta;
+  if (target < 0 || target >= hexes.length) return hexes;
+  const next = [...hexes];
+  const [moved] = next.splice(idx, 1);
+  next.splice(target, 0, moved!);
+  return next;
+}
+
+export interface LoadWorkbenchPrefsResult {
+  doc: WorkbenchPrefsDocument;
+  tips: VfsFileTip[];
+  reconciled: boolean;
+}
+
+async function readAndMergePrefsTips(
+  vfs: WorkbenchPrefsVfsAdapter,
+  opts?: CallOptions,
+): Promise<{ doc: WorkbenchPrefsDocument; tips: VfsFileTip[] }> {
+  let tips: VfsFileTip[];
+  try {
+    tips = await vfs.readTips(WORKBENCH_PREFS_PATH, opts);
+  } catch (err) {
+    if (isNotFoundError(err)) {
+      return { doc: emptyWorkbenchPrefsDocument(), tips: [] };
+    }
+    throw err;
+  }
+  if (!tips || tips.length === 0) {
+    return { doc: emptyWorkbenchPrefsDocument(), tips: [] };
+  }
+
+  const docs: WorkbenchPrefsDocument[] = [];
+  for (const tip of tips) {
+    const rawText = await vfs.readVersionText(
+      WORKBENCH_PREFS_PATH,
+      tip.versionHex,
+      opts,
+    );
+    try {
+      docs.push(parseWorkbenchPrefsDocument(JSON.parse(rawText)));
+    } catch {
+      // Ignore corrupt tip JSON while preserving valid sibling tips.
+    }
+  }
+
+  return { doc: mergeWorkbenchPrefsDocuments(docs), tips };
+}
+
+export async function loadAndReconcileWorkbenchPrefs(
+  vfs: WorkbenchPrefsVfsAdapter,
+  opts?: CallOptions,
+): Promise<LoadWorkbenchPrefsResult> {
+  const { doc: merged, tips } = await readAndMergePrefsTips(vfs, opts);
+  if (tips.length > 1) {
+    const mergedHex = await vfs.mergeWrite(
+      WORKBENCH_PREFS_PATH,
+      tips.map((t) => t.versionHex),
+      JSON.stringify(merged, null, 2),
+      opts,
+    );
+    const nextTips = mergedHex
+      ? [{ ...tips[0]!, versionHex: mergedHex }]
+      : tips;
+    return { doc: merged, tips: nextTips, reconciled: true };
+  }
+  return { doc: merged, tips, reconciled: false };
+}
+
+export async function mutateWorkbenchPrefsDocument(
+  vfs: WorkbenchPrefsVfsAdapter,
+  mutator: (current: WorkbenchPrefsDocument) => WorkbenchPrefsDocument,
+  opts?: CallOptions,
+): Promise<WorkbenchPrefsDocument> {
+  const { doc: current, tips } = await readAndMergePrefsTips(vfs, opts);
+  const next = mutator(current);
+  const serialized = JSON.stringify(next, null, 2);
+  if (tips.length > 0) {
+    await vfs.mergeWrite(
+      WORKBENCH_PREFS_PATH,
+      tips.map((t) => t.versionHex),
+      serialized,
+      opts,
+    );
+  } else {
+    await vfs.writeText(WORKBENCH_PREFS_PATH, serialized, opts);
+  }
+  return next;
+}

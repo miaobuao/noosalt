@@ -8,7 +8,7 @@
     "schemaVersion": 1,
     "displayName": "App Store",
     "icon": "assets/icon.svg",
-    "scope": "space",
+    "scope": "home",
     "units": [
       {
         "id": "main",
@@ -16,6 +16,12 @@
         "entry": "index.html",
         "uiKit": true,
         "launchType": "singleton",
+        "storage": {
+          "domainData": {
+            "writable": true,
+            "reason": "Sync installed application catalog and non-privileged default bindings across devices"
+          }
+        },
         "capabilities": [
           {
             "id": "com.noosalt.spaces@1:mount_apps",

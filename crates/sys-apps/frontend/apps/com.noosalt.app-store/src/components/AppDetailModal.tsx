@@ -17,24 +17,26 @@ import {
 } from "@noosalt/ui";
 import type { StoreDict } from "../locales";
 
+export interface WritableSpaceOption {
+  spaceHex: string;
+  name: string;
+}
+
 export interface AppDetailModalProps {
   pkg: PackageSummary | null;
   busy: boolean;
   dict: StoreDict;
-  currentSpaceHex?: string | null;
+  spaceNames?: Map<string, string>;
+  installedOnAnotherDevice?: boolean;
+  writableSpaces?: WritableSpaceOption[];
+  publishNotice?: string | null;
   activeDesktopPackageId?: string | null;
   activeDesktopSourceSpaceHex?: string | null;
-  hasExplicitDesktopBinding?: boolean;
   onClose: () => void;
   onInstall: (appId: string, sourceSpaceHex: string | null) => void;
   onUpdate: (appId: string, sourceSpaceHex: string | null) => void;
   onUninstall: (appId: string, sourceSpaceHex: string | null) => void;
-  onSetDesktop: (
-    appId: string,
-    sourceSpaceHex: string | null,
-    unitId: string | null,
-  ) => void;
-  onResetDesktop: () => void;
+  onPublishToSpace?: (pkg: PackageSummary, targetSpaceHex: string) => void;
 }
 
 export function AppDetailModal(props: AppDetailModalProps) {
@@ -55,15 +57,6 @@ export function AppDetailModal(props: AppDetailModalProps) {
       desktopUnit() !== null
     );
   });
-  const isReadyDesktop = createMemo(() => {
-    const p = pkg();
-    if (!p || !providesDesktop()) return false;
-    return (
-      p.installStatus === "BuiltIn" ||
-      p.installStatus === "Installed" ||
-      p.installStatus === "UpdateAvailable"
-    );
-  });
   const isActiveDesktop = createMemo(() => {
     const p = pkg();
     if (!p || !providesDesktop()) return false;
@@ -75,17 +68,25 @@ export function AppDetailModal(props: AppDetailModalProps) {
     );
   });
 
+  const publishTargets = createMemo(() => {
+    const p = pkg();
+    if (!p || p.builtIn || !p.sourceSpaceHex) return [];
+    const src = p.sourceSpaceHex.toLowerCase();
+    return (props.writableSpaces ?? []).filter(
+      (s) => s.spaceHex.toLowerCase() !== src,
+    );
+  });
+
   const scopeLabel = createMemo(() => {
     const p = pkg();
     if (!p) return "";
     if (p.builtIn) return props.dict.statusBuiltIn;
     if (p.availability === "Global") return props.dict.availabilityGlobal;
-    if (
-      p.sourceSpaceHex &&
-      props.currentSpaceHex &&
-      p.sourceSpaceHex !== props.currentSpaceHex
-    ) {
-      return props.dict.crossSpaceOrigin(p.sourceSpaceHex);
+    if (p.sourceSpaceHex) {
+      const name = props.spaceNames?.get(p.sourceSpaceHex.toLowerCase());
+      return name
+        ? props.dict.fromSpaceName(name)
+        : props.dict.crossSpaceOrigin(p.sourceSpaceHex);
     }
     return props.dict.availabilitySpaceScoped;
   });
@@ -189,37 +190,15 @@ export function AppDetailModal(props: AppDetailModalProps) {
                           {props.dict.uninstall}
                         </NsButton>
                       </Show>
-                      <Show when={isReadyDesktop() && !isActiveDesktop()}>
-                        <NsButton
-                          variant="tonal"
-                          class="min-h-[32px] rounded-full px-4 text-[12.5px] font-semibold"
-                          disabled={props.busy}
-                          onClick={() =>
-                            props.onSetDesktop(
-                              item().appId,
-                              srcSpaceHex(),
-                              desktopUnit()?.id ?? null,
-                            )
-                          }
-                        >
-                          {props.dict.useAsDesktop}
-                        </NsButton>
-                      </Show>
                       <Show
                         when={
-                          isReadyDesktop() &&
-                          isActiveDesktop() &&
-                          props.hasExplicitDesktopBinding
+                          props.installedOnAnotherDevice &&
+                          item().installStatus === "NotInstalled"
                         }
                       >
-                        <NsButton
-                          variant="outlined"
-                          class="min-h-[32px] rounded-full px-4 text-[12.5px] font-semibold"
-                          disabled={props.busy}
-                          onClick={() => props.onResetDesktop()}
-                        >
-                          {props.dict.resetDesktop}
-                        </NsButton>
+                        <span class="inline-flex items-center rounded-full bg-ns-primary-container px-3 py-1 text-[11.5px] font-semibold text-ns-on-primary-container">
+                          {props.dict.installedOnAnotherDevice}
+                        </span>
                       </Show>
                       <Show when={item().installStatus === "BuiltIn"}>
                         <span
@@ -397,6 +376,37 @@ export function AppDetailModal(props: AppDetailModalProps) {
                             : props.dict.launchSingle}
                         </span>
                       </div>
+                      <Show when={publishTargets().length > 0 && props.onPublishToSpace}>
+                        <div class="flex flex-col gap-1.5 px-3.5 py-2.5">
+                          <div class="flex flex-wrap items-center justify-between gap-2">
+                            <span class="text-ns-muted">{props.dict.publishToSpace}</span>
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <For each={publishTargets()}>
+                                {(target) => (
+                                  <NsButton
+                                    variant="outlined"
+                                    size="sm"
+                                    class="rounded-full px-3 text-[11.5px]"
+                                    disabled={props.busy}
+                                    onClick={() =>
+                                      props.onPublishToSpace?.(item(), target.spaceHex)
+                                    }
+                                  >
+                                    {target.name}
+                                  </NsButton>
+                                )}
+                              </For>
+                            </div>
+                          </div>
+                          <Show when={props.publishNotice}>
+                            {(msg) => (
+                              <div class="text-[11.5px] font-medium text-ns-primary" role="status">
+                                {msg()}
+                              </div>
+                            )}
+                          </Show>
+                        </div>
+                      </Show>
                     </div>
                   </section>
                 </div>

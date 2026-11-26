@@ -6,7 +6,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "oxlint -c .oxlintrc.json --deny-warnings apps packages",
     "build": "node scripts/build-all.mjs",
-    "test": "node --test apps/com.noosalt.workbench/tests/layout.test.mjs apps/com.noosalt.chat/tests/chat.test.mjs apps/com.noosalt.files/tests/uploadRunner.test.mjs apps/com.noosalt.files/tests/crossSpaceFiles.test.mjs packages/ui/tests/fuzzy.test.mjs apps/com.noosalt.agent/tests/agent_core.test.mjs apps/com.noosalt.agent/tests/model_catalog.test.mjs apps/com.noosalt.agent/tests/scroll_follow.test.mjs apps/com.noosalt.agent/tests/worker_sandbox.test.mjs apps/com.noosalt.markdown/tests/markdown.test.mjs apps/com.noosalt.text-editor/tests/document.test.mjs packages/editor-core/tests/pinchZoom.test.mjs packages/sdk/tests/runtime.test.mjs packages/sdk/tests/crdtBundle.test.mjs"
+    "test": "node --test apps/com.noosalt.workbench/tests/layout.test.mjs apps/com.noosalt.workbench/tests/prefs.test.mjs apps/com.noosalt.app-store/tests/storeSync.test.mjs apps/com.noosalt.chat/tests/chat.test.mjs apps/com.noosalt.files/tests/uploadRunner.test.mjs apps/com.noosalt.files/tests/crossSpaceFiles.test.mjs packages/ui/tests/fuzzy.test.mjs apps/com.noosalt.agent/tests/agent_core.test.mjs apps/com.noosalt.agent/tests/model_catalog.test.mjs apps/com.noosalt.agent/tests/scroll_follow.test.mjs apps/com.noosalt.agent/tests/worker_sandbox.test.mjs apps/com.noosalt.markdown/tests/markdown.test.mjs apps/com.noosalt.text-editor/tests/document.test.mjs packages/editor-core/tests/pinchZoom.test.mjs packages/sdk/tests/runtime.test.mjs packages/sdk/tests/crdtBundle.test.mjs"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",

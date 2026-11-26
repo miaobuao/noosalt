@@ -13,6 +13,7 @@ import {
   noosalt,
   type BindingEntry,
   type PackageSummary,
+  type SpaceStatusSummary,
   type VfsDirEntry,
 } from "@noosalt/sdk";
 import { useLocale } from "@noosalt/sdk-solid";
@@ -33,10 +34,25 @@ import {
   cn,
   matchFuzzyFields,
 } from "@noosalt/ui";
-import { AppDetailModal } from "./components/AppDetailModal";
+import {
+  AppDetailModal,
+  type WritableSpaceOption,
+} from "./components/AppDetailModal";
 import { DefaultsList } from "./components/DefaultsList";
 import { PackageCard } from "./components/PackageCard";
 import { getStoreDict } from "./locales";
+import {
+  computeCrossDeviceReconciliation,
+  isPrivilegedContractBinding,
+  loadAndReconcileStoreSync,
+  makeInstalledKey,
+  mutateStoreSyncDocument,
+  publishPackageBetweenSpaces,
+  recordDefaultBindingInDoc,
+  recordDefaultClearedInDoc,
+  recordInstalledInDoc,
+  recordUninstalledInDoc,
+} from "./storage/storeSync";
 
 type StoreFilter = "all" | "updates" | "space" | "installed" | "builtin";
 
@@ -80,12 +96,32 @@ export function App() {
   const [query, setQuery] = createSignal("");
   const [catalog, setCatalog] = createSignal<PackageSummary[]>([]);
   const [bindings, setBindings] = createSignal<BindingEntry[]>([]);
-  const [currentSpaceHex, setCurrentSpaceHex] = createSignal<string>("");
+  const [spaces, setSpaces] = createSignal<SpaceStatusSummary[]>([]);
+  const [writableMountHexes, setWritableMountHexes] = createSignal<string[]>([]);
+  const [remoteOnlyKeys, setRemoteOnlyKeys] = createSignal<Set<string>>(new Set());
   const [busy, setBusy] = createSignal(false);
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+  const [noticeMsg, setNoticeMsg] = createSignal<string | null>(null);
   const [selectedPkgKey, setSelectedPkgKey] = createSignal<string | null>(null);
 
   let searchInputEl: HTMLInputElement | undefined;
+  let reconcilingBindings = false;
+  let refreshGen = 0;
+
+  const spaceNames = createMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of spaces()) {
+      map.set(s.spaceHex.toLowerCase(), s.name);
+    }
+    return map;
+  });
+
+  const writableSpaces = createMemo<WritableSpaceOption[]>(() =>
+    writableMountHexes().map((hex) => ({
+      spaceHex: hex,
+      name: spaceNames().get(hex.toLowerCase()) ?? `${hex.slice(0, 8)}…`,
+    })),
+  );
 
   function reportError(err: unknown) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -175,24 +211,23 @@ export function App() {
   const activeDesktopSourceSpaceHex = createMemo(
     () => desktopBinding()?.targetSourceSpaceHex ?? null,
   );
-  const hasExplicitSpaceDesktopBinding = createMemo(() =>
-    bindings().some(
-      (b) =>
-        b.scope === "Global" &&
-        b.matchKind === "Contract" &&
-        b.key === CONTRACT_SURFACE_WORKBENCH,
-    ),
-  );
 
-  async function discoverSourcePackages(): Promise<PackageSummary[]> {
+  async function discoverSourcePackages(): Promise<{
+    discovered: PackageSummary[];
+    writableHexes: string[];
+  }> {
     const mounts = await noosalt.vfs.mounts();
     const spaceMounts = (mounts || []).filter((m) =>
       m.mountPoint.startsWith("/spaces/"),
     );
     const discovered: PackageSummary[] = [];
+    const writableHexes: string[] = [];
     for (const mount of spaceMounts) {
       const sourceSpaceHex = mount.mountPoint.slice("/spaces/".length);
       if (!sourceSpaceHex || sourceSpaceHex.includes("/")) continue;
+      if (mount.writable) {
+        writableHexes.push(sourceSpaceHex.toLowerCase());
+      }
       let entries: VfsDirEntry[] = [];
       try {
         entries = await noosalt.vfs.readdir(mount.mountPoint);
@@ -211,27 +246,108 @@ export function App() {
         }
       }
     }
-    return discovered;
+    return { discovered, writableHexes };
   }
 
   async function refreshAll() {
+    const gen = ++refreshGen;
     try {
-      const [installed, discovered, bd] = await Promise.all([
+      const [installed, scan, bd, spaceList] = await Promise.all([
         noosalt.pkg.listInstalled(),
         discoverSourcePackages(),
         noosalt.bindings.list(),
+        noosalt.spaces.list().catch(() => [] as SpaceStatusSummary[]),
       ]);
+      if (gen !== refreshGen) return;
+      if (spaceList.length > 0) {
+        setSpaces(spaceList);
+      }
+      setWritableMountHexes(scan.writableHexes);
+
       const byKey = new Map<string, PackageSummary>();
       for (const pkg of installed || []) {
         byKey.set(packageKey(pkg), pkg);
       }
-      for (const pkg of discovered) {
+      for (const pkg of scan.discovered) {
         byKey.set(packageKey(pkg), pkg);
       }
-      setCatalog(Array.from(byKey.values()));
+      const combined = Array.from(byKey.values());
+      setCatalog(combined);
       setBindings(bd || []);
+
+      // Reconcile self-hosted /data/store-sync.json across devices without silent auto-installs
+      // and strictly excluding privileged surface contracts.
+      try {
+        const syncRes = await loadAndReconcileStoreSync(noosalt.vfs);
+        if (gen !== refreshGen) return;
+        const recon = computeCrossDeviceReconciliation({
+          localInstalled: installed || [],
+          localBindings: bd || [],
+          syncDoc: syncRes.doc,
+        });
+        setRemoteOnlyKeys(recon.remoteOnlyKeys);
+        if (recon.localBindingsToExport.length > 0) {
+          await mutateStoreSyncDocument(noosalt.vfs, (doc) => {
+            let next = doc;
+            for (const b of recon.localBindingsToExport) {
+              next = recordDefaultBindingInDoc(next, {
+                matchKind: b.matchKind,
+                matchKey: b.key,
+                targetPackageId: b.targetPackageId,
+                targetSourceSpaceHex: b.targetSourceSpaceHex ?? null,
+                targetUnitId: b.targetUnitId ?? null,
+              });
+            }
+            return next;
+          }).catch(() => {});
+        }
+        if (
+          !reconcilingBindings &&
+          (recon.bindingsToApply.length > 0 || recon.bindingsToClear.length > 0)
+        ) {
+          reconcilingBindings = true;
+          try {
+            let changed = false;
+            for (const b of recon.bindingsToApply) {
+              try {
+                await noosalt.bindings.set({
+                  scope: "Global",
+                  matchKind: b.matchKind,
+                  key: b.matchKey,
+                  targetPackageId: b.targetPackageId,
+                  targetSourceSpaceHex: b.targetSourceSpaceHex,
+                  targetUnitId: b.targetUnitId,
+                });
+                changed = true;
+              } catch {
+                // Skip incompatible bindings without disrupting store view.
+              }
+            }
+            for (const b of recon.bindingsToClear) {
+              try {
+                await noosalt.bindings.clear("Global", b.matchKind, b.key);
+                changed = true;
+              } catch {
+                // Ignore already-cleared bindings.
+              }
+            }
+            if (changed && gen === refreshGen) {
+              const updatedBindings = await noosalt.bindings.list();
+              if (gen === refreshGen) {
+                setBindings(updatedBindings || []);
+              }
+            }
+          } finally {
+            reconcilingBindings = false;
+          }
+        }
+      } catch {
+        // Keep store usable offline or before personal volume sync finishes.
+      }
     } catch (err) {
-      reportError(err);
+      if (gen === refreshGen) {
+        reportError(err);
+      }
     }
   }
 
@@ -239,6 +355,7 @@ export function App() {
     if (busy()) return;
     setBusy(true);
     setErrorMsg(null);
+    setNoticeMsg(null);
     try {
       await fn();
       await refreshAll();
@@ -264,7 +381,10 @@ export function App() {
 
   onMount(() => {
     const offSpace = noosalt.onSpaceChange(() => {
-      setCurrentSpaceHex(noosalt.env().spaceHex || "");
+      refreshAll().catch(() => {});
+    });
+    const offSpaces = noosalt.spaces.subscribe((next) => {
+      setSpaces(next);
       refreshAll().catch(() => {});
     });
     const offPkg = noosalt.onPackagesChange(() => {
@@ -292,30 +412,61 @@ export function App() {
     onCleanup(() => {
       window.removeEventListener("keydown", onKeyDown);
       offSpace();
+      offSpaces();
       offPkg();
     });
 
     noosalt.ready().then(() => {
-      setCurrentSpaceHex(noosalt.env().spaceHex || "");
       refreshAll().catch(() => {});
     });
   });
 
+  async function handlePublishToSpace(
+    pkg: PackageSummary,
+    targetSpaceHex: string,
+  ): Promise<void> {
+    if (!pkg.sourceSpaceHex) return;
+    const segments = (pkg.sourcePath || pkg.appId).split("/").filter(Boolean);
+    const dirName = segments[segments.length - 1] || pkg.appId;
+    await runAction(async () => {
+      setNoticeMsg(null);
+      await publishPackageBetweenSpaces(noosalt.vfs, {
+        sourceSpaceHex: pkg.sourceSpaceHex!,
+        sourceDirName: dirName,
+        targetSpaceHex,
+      });
+      const targetName =
+        spaceNames().get(targetSpaceHex.toLowerCase()) ??
+        `${targetSpaceHex.slice(0, 8)}…`;
+      setNoticeMsg(dict().publishedToSpace(targetName));
+    });
+  }
+
   const makeCardActions = () => ({
     busy: busy(),
     dict: dict(),
-    currentSpaceHex: currentSpaceHex(),
+    spaceNames: spaceNames(),
     activeDesktopPackageId: activeDesktopPackageId(),
     activeDesktopSourceSpaceHex: activeDesktopSourceSpaceHex(),
-    hasExplicitDesktopBinding: hasExplicitSpaceDesktopBinding(),
     onSelect: (pkg: PackageSummary) => setSelectedPkgKey(packageKey(pkg)),
     onInstall: (id: string, sourceSpaceHex: string | null) => {
-      void runAction(() =>
-        noosalt.pkg.installFromSource(
+      void runAction(async () => {
+        const pkg = catalog().find(
+          (p) => p.appId === id && (p.sourceSpaceHex ?? null) === sourceSpaceHex,
+        );
+        await noosalt.pkg.installFromSource(
           id,
           sourceSpaceHex ? { sourceSpaceHex } : undefined,
-        ),
-      );
+        );
+        await mutateStoreSyncDocument(noosalt.vfs, (doc) =>
+          recordInstalledInDoc(doc, {
+            appId: id,
+            sourceSpaceHex,
+            sourcePath: pkg?.sourcePath,
+            displayName: pkg?.name,
+          }),
+        ).catch(() => {});
+      });
     },
     onUpdate: (id: string, sourceSpaceHex: string | null) => {
       void runAction(() =>
@@ -326,37 +477,15 @@ export function App() {
       );
     },
     onUninstall: (id: string, sourceSpaceHex: string | null) => {
-      void runAction(() =>
-        noosalt.pkg.uninstall(
+      void runAction(async () => {
+        await noosalt.pkg.uninstall(
           id,
           sourceSpaceHex ? { sourceSpaceHex } : undefined,
-        ),
-      );
-    },
-    onSetDesktop: (
-      targetPackageId: string,
-      targetSourceSpaceHex: string | null,
-      targetUnitId: string | null,
-    ) => {
-      void runAction(() =>
-        noosalt.bindings.set({
-          scope: "Global",
-          matchKind: "Contract",
-          key: CONTRACT_SURFACE_WORKBENCH,
-          targetPackageId,
-          targetSourceSpaceHex,
-          targetUnitId,
-        }),
-      );
-    },
-    onResetDesktop: () => {
-      void runAction(() =>
-        noosalt.bindings.clear(
-          "Global",
-          "Contract",
-          CONTRACT_SURFACE_WORKBENCH,
-        ),
-      );
+        );
+        await mutateStoreSyncDocument(noosalt.vfs, (doc) =>
+          recordUninstalledInDoc(doc, id, sourceSpaceHex),
+        ).catch(() => {});
+      });
     },
   });
 
@@ -370,6 +499,9 @@ export function App() {
             variant="row"
             pkg={entry.pkg}
             highlightIndices={entry.highlightIndices}
+            installedOnAnotherDevice={remoteOnlyKeys().has(
+              makeInstalledKey(entry.pkg.appId, entry.pkg.sourceSpaceHex ?? null),
+            )}
             {...makeCardActions()}
           />
         )}
@@ -491,6 +623,13 @@ export function App() {
       <Show when={errorMsg()}>
         {(msg) => (
           <div class="ns-banner warn" id="storeErrorBanner" role="alert">
+            <span>{msg()}</span>
+          </div>
+        )}
+      </Show>
+      <Show when={noticeMsg()}>
+        {(msg) => (
+          <div class="ns-banner" id="storeNoticeBanner" role="status">
             <span>{msg()}</span>
           </div>
         )}
@@ -653,6 +792,9 @@ export function App() {
                         <PackageCard
                           variant="hero"
                           pkg={pkg}
+                          installedOnAnotherDevice={remoteOnlyKeys().has(
+                            makeInstalledKey(pkg.appId, pkg.sourceSpaceHex ?? null),
+                          )}
                           {...makeCardActions()}
                         />
                       )}
@@ -691,12 +833,19 @@ export function App() {
         <DefaultsList
           bindings={bindings()}
           catalog={catalog()}
+          spaceNames={spaceNames()}
           busy={busy()}
           dict={dict()}
           onClear={(scope, matchKind, key) => {
-            void runAction(() =>
-              noosalt.bindings.clear(scope, matchKind, key),
-            );
+            if (isPrivilegedContractBinding(matchKind, key)) return;
+            void runAction(async () => {
+              await noosalt.bindings.clear(scope, matchKind, key);
+              if (scope === "Global") {
+                await mutateStoreSyncDocument(noosalt.vfs, (doc) =>
+                  recordDefaultClearedInDoc(doc, matchKind, key),
+                ).catch(() => {});
+              }
+            });
           }}
         />
       </NsTabsContent>
@@ -705,18 +854,29 @@ export function App() {
         pkg={selectedPkg()}
         busy={busy()}
         dict={dict()}
-        currentSpaceHex={currentSpaceHex()}
+        spaceNames={spaceNames()}
+        installedOnAnotherDevice={(() => {
+          const p = selectedPkg();
+          return p
+            ? remoteOnlyKeys().has(
+                makeInstalledKey(p.appId, p.sourceSpaceHex ?? null),
+              )
+            : false;
+        })()}
+        writableSpaces={writableSpaces()}
+        publishNotice={noticeMsg()}
         activeDesktopPackageId={activeDesktopPackageId()}
         activeDesktopSourceSpaceHex={activeDesktopSourceSpaceHex()}
-        hasExplicitDesktopBinding={hasExplicitSpaceDesktopBinding()}
-        onClose={() => setSelectedPkgKey(null)}
+        onClose={() => {
+          setSelectedPkgKey(null);
+          setNoticeMsg(null);
+        }}
         onInstall={(id, src) => makeCardActions().onInstall(id, src)}
         onUpdate={(id, src) => makeCardActions().onUpdate(id, src)}
         onUninstall={(id, src) => makeCardActions().onUninstall(id, src)}
-        onSetDesktop={(id, src, unitId) =>
-          makeCardActions().onSetDesktop(id, src, unitId)
+        onPublishToSpace={(pkg, targetHex) =>
+          void handlePublishToSpace(pkg, targetHex)
         }
-        onResetDesktop={() => makeCardActions().onResetDesktop()}
       />
     </NsTabs>
   );

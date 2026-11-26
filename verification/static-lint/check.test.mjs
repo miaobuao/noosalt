@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   checkAuthzNoWildcardAllow,
   checkBoundedDecoderAllocations,
+  checkCapabilityAndBoundaryInvariants,
   checkConstantTimeSecretCompareInCeremonies,
   checkCrateLintParity,
   checkGeneratedDrift,
@@ -411,4 +412,71 @@ test('checkGuiLayerDag enforces strict host <- compositor <- app_root DAG and We
   assert.ok(bad.some((e) => e.includes('allow-same-origin')));
   assert.ok(bad.some((e) => e.includes('document.write')));
   assert.ok(bad.some((e) => e.includes("child-src 'none'")));
+});
+
+test('checkCapabilityAndBoundaryInvariants enforces cross-space mount mutual exclusion, deleted legacy symbols, and kernel-only personal invite guard', () => {
+  assert.deepEqual(
+    checkCapabilityAndBoundaryInvariants({
+      manifests: [
+        {
+          relPath: 'apps/com.noosalt.files/package.json',
+          text: JSON.stringify({
+            noosalt: {
+              units: [{ capabilities: [{ id: 'com.noosalt.spaces@1:mount_files' }] }],
+            },
+          }),
+        },
+        {
+          relPath: 'apps/com.noosalt.app-store/package.json',
+          text: JSON.stringify({
+            noosalt: {
+              units: [{ capabilities: [{ id: 'com.noosalt.spaces@1:mount_apps' }] }],
+            },
+          }),
+        },
+      ],
+      rustFiles: [{ relPath: 'crates/space-os/src/lib.rs', text: 'pub fn ok() {}' }],
+      dartFiles: [{ relPath: 'apps/gui/lib/src/runtime/host_rpc_dispatcher.dart', text: 'void ok() {}' }],
+      forbiddenExistingPaths: [],
+    }),
+    [],
+  );
+
+  const errs = checkCapabilityAndBoundaryInvariants({
+    manifests: [
+      {
+        relPath: 'apps/com.evil.combo/package.json',
+        text: JSON.stringify({
+          noosalt: {
+            units: [
+              { id: 'main', capabilities: [{ id: 'com.noosalt.spaces@1:mount_files' }] },
+              { id: 'bg', capabilities: [{ id: 'com.noosalt.net@1:http' }, { id: 'com.noosalt.spaces@1:mount_apps' }] },
+            ],
+          },
+        }),
+      },
+    ],
+    rustFiles: [
+      {
+        relPath: 'crates/space-os/src/runtime_services/host.rs',
+        text: 'pub fn sync_personal_state() {} struct CatalogSourceCache; fn list_catalog_packages() {}',
+      },
+    ],
+    dartFiles: [
+      {
+        relPath: 'apps/gui/lib/src/runtime/host_rpc_dispatcher.dart',
+        text: 'void createInvite(space) { if (space.isPersonal) { throw StateError("no"); } }\nvoid old() { syncPersonalState(); }',
+      },
+    ],
+    forbiddenExistingPaths: ['crates/space-os/src/runtime_services/personal.rs'],
+  });
+
+  assert.ok(errs.some((e) => e.includes('Forbidden legacy file')));
+  assert.ok(errs.some((e) => e.includes('sync_personal_state')));
+  assert.ok(errs.some((e) => e.includes('CatalogSourceCache')));
+  assert.ok(errs.some((e) => e.includes('list_catalog_packages')));
+  assert.ok(errs.some((e) => e.includes('com.noosalt.net@1:http')));
+  assert.ok(errs.some((e) => e.includes('com.noosalt.spaces@1:mount_apps')));
+  assert.ok(errs.some((e) => e.includes('personal-space invite/permission guards')));
+  assert.ok(errs.some((e) => e.includes('syncPersonalState')));
 });
