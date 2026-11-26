@@ -195,6 +195,67 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     return gateway.procKill(nodeId: resolvedNodeId, pid: pid);
   }
 
+  Future<HttpHostPolicyDecisionDto> procCheckHttpTarget({
+    required BigInt pid,
+    required String scheme,
+    required String host,
+    required int port,
+    BigInt? nodeId,
+  }) =>
+      gateway.procCheckHttpTarget(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        scheme: scheme,
+        host: host,
+        port: port,
+      );
+
+  Future<ApprovedHttpHostDto> procApproveHttpHost({
+    required BigInt pid,
+    required String host,
+    required int port,
+    required bool persist,
+    BigInt? nodeId,
+  }) =>
+      gateway.procApproveHttpHost(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        host: host,
+        port: port,
+        persist: persist,
+      );
+
+  Future<bool> revokeApprovedHttpHost({
+    required String contextDomainHex,
+    required String packageRefKey,
+    required String unitId,
+    required String host,
+    required int port,
+    BigInt? nodeId,
+  }) =>
+      gateway.revokeApprovedHttpHost(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        contextDomainHex: contextDomainHex,
+        packageRefKey: packageRefKey,
+        unitId: unitId,
+        host: host,
+        port: port,
+      );
+
+  Future<List<ApprovedHttpHostDto>> listApprovedHttpHosts({BigInt? nodeId}) =>
+      gateway.listApprovedHttpHosts(nodeId: nodeId ?? _requireActiveNodeId());
+
+  Future<BigInt> mergeAppDataConflicts({
+    required String domainHex,
+    required String domainLocalKey,
+    BigInt? nodeId,
+  }) =>
+      gateway.mergeAppDataConflicts(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        domainHex: domainHex,
+        domainLocalKey: domainLocalKey,
+      );
+
   Future<List<VfsMountDto>> procGrantMount({
     required BigInt pid,
     required String mountPoint,

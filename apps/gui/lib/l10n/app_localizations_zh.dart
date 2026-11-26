@@ -1115,7 +1115,21 @@ class AppLocalizationsZh extends AppLocalizations {
   String get capNetHttp => '通过宿主代理发起外部 HTTP 请求';
 
   @override
-  String get capHomeAgent => '在个人空间中端到端加密同步智能体数据';
+  String get httpHostApprovalTitle => '允许访问网络地址？';
+
+  @override
+  String httpHostApprovalSubtitle(String app, String endpoint) {
+    return '$app 请求连接至 $endpoint。';
+  }
+
+  @override
+  String get httpHostApprovalAllowOnce => '仅本次允许';
+
+  @override
+  String get httpHostApprovalAlwaysAllow => '始终允许';
+
+  @override
+  String get httpHostApprovalDeny => '拒绝';
 
   @override
   String standaloneContextCount(int count) {

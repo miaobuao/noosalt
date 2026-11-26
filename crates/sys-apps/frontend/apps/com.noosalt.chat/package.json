@@ -1,8 +1,56 @@
 {
-  "name": "@noosalt/app-chat",
+  "name": "com.noosalt.chat",
   "version": "0.1.0",
+  "description": "Space channels, end-to-end encrypted private conversations, and real-time member presence",
   "private": true,
   "type": "module",
+  "noosalt": {
+    "schemaVersion": 1,
+    "displayName": "Chat",
+    "icon": "assets/icon.svg",
+    "scope": "space",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "entry": "index.html",
+        "uiKit": true,
+        "launchType": "singleton",
+        "storage": {
+          "domainData": {
+            "writable": true,
+            "reason": "Store Space channels, message logs, and channel attachments"
+          }
+        },
+        "capabilities": [
+          {
+            "id": "com.noosalt.domains@1:read",
+            "scope": "app"
+          },
+          {
+            "id": "com.noosalt.domains@1:manage",
+            "scope": "app",
+            "reason": "Create and manage private encrypted chat channel subdomains"
+          },
+          {
+            "id": "com.noosalt.pubsub@1:watch"
+          },
+          {
+            "id": "com.noosalt.pubsub@1:ephemeral"
+          },
+          {
+            "id": "com.noosalt.members@1:read"
+          },
+          {
+            "id": "com.noosalt.intent@1:pick_files"
+          },
+          {
+            "id": "com.noosalt.intent@1:save_as"
+          }
+        ]
+      }
+    ]
+  },
   "dependencies": {
     "@noosalt/sdk": "workspace:*",
     "@noosalt/sdk-solid": "workspace:*",

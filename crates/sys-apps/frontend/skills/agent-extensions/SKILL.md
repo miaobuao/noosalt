@@ -1,6 +1,6 @@
 ---
 name: agent-extensions
-description: Author, test, and hot-reload Pi-compatible Agent extensions in /home/extensions/*.js or .pi/extensions/*.js using pi.events (EventBus), lifecycle middleware hooks, custom tools, and slash commands. Use when the user asks to create, modify, or debug an Agent plugin or self-bootstrap new Agent capabilities.
+description: Author, test, and hot-reload Pi-compatible Agent extensions in /data/extensions/*.js or .pi/extensions/*.js using pi.events (EventBus), lifecycle middleware hooks, custom tools, and slash commands. Use when the user asks to create, modify, or debug an Agent plugin or self-bootstrap new Agent capabilities.
 ---
 
 # Writing & Hot-Reloading Agent Extensions (Self-Bootstrapping)
@@ -11,7 +11,7 @@ Agent runs a browser-safe Pi-compatible `ExtensionAPI` + shared `EventBus` middl
 
 | Path | Scope | Notes |
 | --- | --- | --- |
-| `/home/extensions/<name>.js` | Global (all Spaces) | E2EE synced across all user devices via Personal Space. |
+| `/data/extensions/<name>.js` | Global (all Spaces) | E2EE synced across all user devices via Personal Home. |
 | `/ctx/<space>/.pi/extensions/<name>.js` | Workspace-local | Scoped to that mounted collaborative Space. |
 
 After writing or editing a `.js` file, tell the user to run `/reload` (or inspect with `/extensions`).

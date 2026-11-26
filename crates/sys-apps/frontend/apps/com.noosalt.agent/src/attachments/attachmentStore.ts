@@ -50,7 +50,7 @@ export type UserBubbleSegment =
   | { type: "file"; label: string; path: string };
 
 const SAFE_VFS_LINK_RE =
-  /(!)?\[([^\]\n]{1,200})\]\((\/(?:home\/attachments|var\/attachments|ctx|home|var)\/[^\s)]+)\)/g;
+  /(!)?\[([^\]\n]{1,200})\]\((\/(?:data\/attachments|var\/attachments|ctx|data|var)\/[^\s)]+)\)/g;
 
 export function sanitizeSessionSegment(sessionId: string): string {
   const cleaned = sessionId.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
@@ -100,15 +100,15 @@ export function attachmentsDirForSession(
   mode: SessionStorageMode,
   sessionId: string,
 ): string {
-  const root = mode === "home" ? "/home/attachments" : "/var/attachments";
+  const root = mode === "home" ? "/data/attachments" : "/var/attachments";
   return `${root}/${sanitizeSessionSegment(sessionId)}`;
 }
 
 export function isAttachmentVfsPath(rawPath: string): boolean {
   const clean = rawPath.trim();
   return (
-    clean === "/home/attachments" ||
-    clean.startsWith("/home/attachments/") ||
+    clean === "/data/attachments" ||
+    clean.startsWith("/data/attachments/") ||
     clean === "/var/attachments" ||
     clean.startsWith("/var/attachments/")
   );
@@ -269,7 +269,7 @@ export async function stageAttachmentToVfs(
 
   const id = opts.id ?? buildAttachmentId();
   const safeName = sanitizeAttachmentFilename(opts.name);
-  const rootDir = opts.storageMode === "home" ? "/home/attachments" : "/var/attachments";
+  const rootDir = opts.storageMode === "home" ? "/data/attachments" : "/var/attachments";
   const dir = attachmentsDirForSession(opts.storageMode, opts.sessionId);
   for (const folder of [rootDir, dir]) {
     try {
@@ -312,7 +312,7 @@ export async function stageAttachmentToVfs(
 
 /**
  * Splits a user message's Markdown display text into plain text segments,
- * VFS image embeds (`![label](/home/attachments/...)`), and VFS file links (`[label](/ctx/...)`).
+ * VFS image embeds (`![label](/data/attachments/...)`), and VFS file links (`[label](/ctx/...)`).
  */
 export function parseUserMessageSegments(text: string): UserBubbleSegment[] {
   if (!text) return [];
@@ -345,7 +345,7 @@ export function parseUserMessageSegments(text: string): UserBubbleSegment[] {
 }
 
 /**
- * Strips raw base64 ImageContent blocks before persisting JSONL so /home/sessions/*.jsonl
+ * Strips raw base64 ImageContent blocks before persisting JSONL so /data/sessions/*.jsonl
  * stays lightweight while preserving the Markdown path reference in the text block.
  */
 export function stripImagesFromUserMessageForPersistence(

@@ -3,7 +3,7 @@
  *
  * Mirrors Codex / Pi Agent skill layering:
  * 1. Client built-in embedded memory FS: `/sys/skills/<name>/SKILL.md`
- * 2. User E2EE Personal Space global skills: `/home/skills/<name>/SKILL.md`
+ * 2. User E2EE Personal Space global skills: `/data/skills/<name>/SKILL.md`
  * 3. Mounted workspace skills: `/ctx/<mount>/.pi/skills/<name>/SKILL.md`
  *    and `/ctx/<mount>/.agents/skills/<name>/SKILL.md`
  *
@@ -118,9 +118,9 @@ export async function discoverAllSkills(
   // Tier 1: Built-in client memory FS (/sys/skills/*)
   ingest(await scanSkillsDir(vfs, "/sys/skills", "sys"));
 
-  // Tier 2: User E2EE Personal Space global skills (/home/skills/*)
+  // Tier 2: User E2EE Personal Space global skills (/data/skills/*)
   if (opts.hasHomeMount) {
-    ingest(await scanSkillsDir(vfs, "/home/skills", "home"));
+    ingest(await scanSkillsDir(vfs, "/data/skills", "home"));
   }
 
   // Tier 3: Mounted workspace skills (/ctx/*/.pi/skills & .agents/skills)

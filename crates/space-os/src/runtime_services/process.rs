@@ -4,13 +4,14 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 
 use peer_fabric::{
     AccessDomainId, BlobCompressionPolicy, BlobWriteSessionId, FabricFacade, ObjectId, SpaceId,
+    UserId,
 };
 use serde::{Deserialize, Serialize};
 use space_vfs::{
-    DevBackend, HandleId, MountInfo, Namespace, ReadOnlyBackend, ScopedFuture, SingleFileBackend,
-    StaticTreeBackend, SubtreeBackend, VfsBackend, VfsError, VfsFileTip, VfsFileVersion,
-    VfsLogEvent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind,
-    VfsPath, VfsReadChunk, VfsSegment,
+    DevBackend, HandleId, MemoryBackend, MountInfo, Namespace, ReadOnlyBackend, ScopedFuture,
+    SingleFileBackend, StaticTreeBackend, SubtreeBackend, VfsBackend, VfsError, VfsFileTip,
+    VfsFileVersion, VfsLogEvent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection,
+    VfsLogReadPage, VfsNodeKind, VfsPath, VfsReadChunk, VfsSegment,
 };
 use tokio::sync::Mutex;
 
@@ -21,14 +22,16 @@ use super::bindings::{
 };
 use super::content_type::sniff_content_type;
 use super::manifest::{
-    ApprovedMount, CAP_BINDINGS_MANAGE, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ, CAP_HOME_AGENT,
+    Actor, ApprovedMount, CAP_BINDINGS_MANAGE, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ,
     CAP_INTENT_OPEN, CAP_INTENT_SAVE_AS, CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ, CAP_NET_HTTP,
     CAP_PKG_MANAGE, CAP_PKG_READ, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH, CAP_SERVICE_BACKGROUND,
-    CAP_SHELL_EXEC, CAP_WM, CONTRACT_SURFACE_DESKTOP, LaunchMode, PKG_AGENT, PKG_DESKTOP,
-    RequestedMount, UnitActivation, UnitKind, UnitSpec, UnitTrigger, collect_tree_entries,
-    guess_bundle_mime, is_reserved_system_package, load_safe_icon_data_url, topic_pattern_matches,
+    CAP_SHELL_EXEC, CAP_WM, CONTRACT_SURFACE_DESKTOP, ContextDomain, DomainKind, LaunchType,
+    PKG_AGENT, PKG_DESKTOP, PackageRef, RequestedMount, UnitActivation, UnitKind, UnitSpec,
+    UnitSubject, UnitTrigger, collect_tree_entries, guess_bundle_mime, http_host_matches_pattern,
+    is_reserved_system_package, load_safe_icon_data_url, topic_pattern_matches,
     validate_app_mount_point, validate_event_topic, validate_package_id,
 };
+use super::model::{ApprovedHttpHostInfo, HttpHostPolicyDecision};
 use super::open::{
     OpenDecision, OpenHandlerCandidate, OpenResolution, OpenResolveRequest, resolve_open_candidates,
 };
@@ -39,14 +42,13 @@ use super::package::{
     parse_space_id_hex, reconcile_personal_packages, resolve_builtin_package,
     resolve_runnable_package, uninstall_package,
 };
-use super::personal::{
-    PERSONAL_AGENT_DIR, PERSONAL_PKG_BOOKMARKS_PATH, ensure_personal_dir_all, ready_personal_space,
-};
+use super::personal::{PERSONAL_PKG_BOOKMARKS_PATH, ready_personal_space};
 use super::sys_tree::SysTree;
 use crate::projectors::NodeKind;
 use crate::vfs::{
-    LocalFsBackend, SpaceResourceBackend, SpaceStreamingWriteTarget, SpaceVfsBackend,
-    map_fabric_err,
+    LocalFsBackend, SchemaVersionV1, SpaceResourceBackend, SpaceStreamingWriteTarget,
+    SpaceVfsBackend, anchor_files_subpath, ensure_app_data_dir, map_fabric_err,
+    resolve_app_data_dir,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -306,12 +308,12 @@ fn narrow_unit_mounts(
     Ok(narrowed)
 }
 
-/// A3: Narrow a GUI Surface process strictly to its target `Surface` Unit's declared
+/// Narrow a GUI Surface process strictly to its target `Surface` Unit's declared
 /// capabilities and requested mounts so a Surface never inherits Service/Oneshot unit privileges.
 fn narrow_package_to_surface_unit(
     pkg: &mut ResolvedRunnablePackage,
     target_unit_id: Option<&str>,
-) -> Result<String, VfsError> {
+) -> Result<UnitSpec, VfsError> {
     let unit = match target_unit_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(uid) => pkg
             .manifest
@@ -327,14 +329,15 @@ fn narrow_package_to_surface_unit(
             .cloned()
             .ok_or(VfsError::PermissionDenied)?,
     };
-    let allowed_unit_caps: BTreeSet<&str> = unit.capabilities.iter().map(String::as_str).collect();
+    let unit_caps = unit.capability_ids();
+    let allowed_unit_caps: BTreeSet<&str> = unit_caps.iter().map(String::as_str).collect();
     pkg.approved_capabilities
         .retain(|cap| allowed_unit_caps.contains(cap.as_str()));
-    pkg.approved_mounts = narrow_unit_mounts(&pkg.approved_mounts, &unit.requested_mounts)?;
-    pkg.manifest.entry = unit.entry;
+    pkg.approved_mounts = narrow_unit_mounts(&pkg.approved_mounts, &unit.requested_mounts())?;
+    pkg.manifest.entry = unit.entry.clone();
     pkg.manifest.ui_kit = unit.ui_kit;
-    pkg.manifest.launch_mode = unit.launch_mode;
-    Ok(unit.id)
+    pkg.manifest.launch_type = unit.launch_type;
+    Ok(unit)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -368,9 +371,10 @@ pub struct LaunchedProcess {
     pub source_space_hex: Option<String>,
     pub name: String,
     pub icon_data_url: Option<String>,
-    pub accent: Option<String>,
+    #[serde(default)]
+    pub scope: DomainKind,
     pub ui_kit: bool,
-    pub launch_mode: LaunchMode,
+    pub launch_type: LaunchType,
     pub built_in: bool,
     pub tree_hash_hex: String,
     pub entry_path: String,
@@ -378,6 +382,8 @@ pub struct LaunchedProcess {
     pub app_files: Vec<AppBundleFile>,
     pub mounts: Vec<MountInfo>,
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub http_hosts: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -452,7 +458,12 @@ pub struct AppProcess {
     pub pid: u64,
     pub ppid: Option<u64>,
     pub kind: ProcessKind,
-    pub unit_id: Option<String>,
+    pub actor: Actor,
+    pub context_domain: ContextDomain,
+    pub domain_kind: DomainKind,
+    pub package_ref: PackageRef,
+    pub package_revision_hex: String,
+    pub unit_id: String,
     pub space: Option<SpaceId>,
     pub source_space: Option<SpaceId>,
     pub app_id: String,
@@ -463,10 +474,24 @@ pub struct AppProcess {
     space_mounts: RwLock<Vec<BoundSpaceMount>>,
     open_handles: RwLock<Vec<BoundOpenFile>>,
     capabilities: BTreeSet<String>,
+    http_hosts: Vec<String>,
     next_handle_seq: AtomicU64,
 }
 
 impl AppProcess {
+    pub fn unit_subject(&self) -> UnitSubject {
+        UnitSubject {
+            actor: self.actor,
+            context_domain: self.context_domain,
+            package_ref: self.package_ref.clone(),
+            unit_id: self.unit_id.clone(),
+        }
+    }
+
+    pub fn http_hosts(&self) -> &[String] {
+        &self.http_hosts
+    }
+
     pub fn has_capability(&self, capability: &str) -> bool {
         self.capabilities.contains(capability)
     }
@@ -495,10 +520,10 @@ impl AppProcess {
         if self.namespace.is_invalidated() {
             return Err(VfsError::SessionInvalidated);
         }
-        if self.has_capability(CAP_NET_HTTP) || self.has_capability(CAP_HOME_AGENT) {
+        if self.has_capability(CAP_NET_HTTP) {
             return Ok(Arc::new(Namespace::masked_view(
                 Arc::clone(&self.namespace),
-                [VfsPath::parse("/var")?, VfsPath::parse("/home")?],
+                [VfsPath::parse("/var")?, VfsPath::parse("/data")?],
             )?));
         }
         Ok(Arc::clone(&self.namespace))
@@ -731,10 +756,10 @@ impl AppProcess {
             } else {
                 sub.join(rel.as_str().trim_start_matches('/'))?
             };
-            let display_path = if space_path.is_root() {
+            let display_path = if rel.is_root() {
                 matched.mount_point.clone()
             } else {
-                format!("{}{}", matched.mount_point, space_path.as_str())
+                format!("{}{}", matched.mount_point, rel.as_str())
             };
             return Ok(ResolvedCallerSource::Space {
                 space_path,
@@ -1074,6 +1099,130 @@ struct PersonalReconcileWatermark {
     registry_generation: u64,
 }
 
+const HTTP_HOST_APPROVALS_PATH: &str = "/net/host_approvals.json";
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct HttpHostApprovalKey {
+    pub actor_hex: String,
+    pub context_domain_hex: String,
+    pub package_ref_key: String,
+    pub unit_id: String,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+struct HttpHostApprovalsDoc {
+    #[serde(default)]
+    schema_version: SchemaVersionV1,
+    #[serde(default)]
+    approvals: Vec<HttpHostApprovalKey>,
+}
+
+fn normalize_approval_host(raw: &str) -> Result<String, VfsError> {
+    let mut h = raw.trim().to_ascii_lowercase();
+    if h.starts_with('[') && h.ends_with(']') {
+        h = h[1..h.len() - 1].to_owned();
+    }
+    if let Some((before_zone, _)) = h.split_once('%') {
+        h = before_zone.to_owned();
+    }
+    while h.ends_with('.') {
+        h.pop();
+    }
+    if h.is_empty() || h.contains('/') || h.contains(' ') || h.contains('@') {
+        return Err(VfsError::InvalidInput(format!("invalid host '{raw}'")));
+    }
+    Ok(h)
+}
+
+fn parse_whatwg_ipv4_number(raw: &str) -> Option<u32> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(hex_part) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        return if hex_part.is_empty() {
+            Some(0)
+        } else {
+            u32::from_str_radix(hex_part, 16).ok()
+        };
+    }
+    if raw.len() > 1 && raw.starts_with('0') {
+        return u32::from_str_radix(&raw[1..], 8).ok();
+    }
+    raw.parse::<u32>().ok()
+}
+
+fn parse_whatwg_ipv4_literal(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut nums = Vec::with_capacity(parts.len());
+    for part in &parts {
+        nums.push(parse_whatwg_ipv4_number(part)?);
+    }
+    let last_idx = nums.len() - 1;
+    for &n in &nums[..last_idx] {
+        if n > 255 {
+            return None;
+        }
+    }
+    let last_limit: u64 = 1u64 << (8 * (5 - nums.len()));
+    let last_val = u64::from(nums[last_idx]);
+    if last_val >= last_limit {
+        return None;
+    }
+    let mut ipv4: u32 = nums[last_idx];
+    for (idx, &n) in nums[..last_idx].iter().enumerate() {
+        ipv4 |= n << (8 * (3 - idx));
+    }
+    Some(std::net::Ipv4Addr::from(ipv4))
+}
+
+fn is_non_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmark 198.18.0.0/15
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // TEST-NET-1
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // TEST-NET-3
+        || o[0] >= 240 // reserved 240.0.0.0/4
+}
+
+fn is_loopback_or_private_literal(host: &str) -> bool {
+    let norm = host.trim().to_ascii_lowercase();
+    if norm == "localhost" || norm.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = norm.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => is_non_public_ipv4(v4),
+            std::net::IpAddr::V6(v6) => {
+                let s = v6.segments();
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (s[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                    || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                    || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 64:ff9b::/96
+                    || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
+                    || v6.to_ipv4_mapped().is_some_and(is_non_public_ipv4)
+            }
+        };
+    }
+    if let Some(v4) = parse_whatwg_ipv4_literal(&norm) {
+        return is_non_public_ipv4(v4);
+    }
+    false
+}
+
 pub struct ProcessManager {
     fabric: Arc<dyn FabricFacade>,
     sys: Arc<SysTree>,
@@ -1084,6 +1233,7 @@ pub struct ProcessManager {
     registry_generation: AtomicU64,
     personal_reconcile_watermark: StdMutex<Option<PersonalReconcileWatermark>>,
     catalog_cache: CatalogSourceCache,
+    ephemeral_http_approvals: RwLock<BTreeSet<HttpHostApprovalKey>>,
 }
 
 impl ProcessManager {
@@ -1099,6 +1249,7 @@ impl ProcessManager {
             registry_generation: AtomicU64::new(1),
             personal_reconcile_watermark: StdMutex::new(None),
             catalog_cache: CatalogSourceCache::default(),
+            ephemeral_http_approvals: RwLock::new(BTreeSet::new()),
         }
     }
 
@@ -1192,6 +1343,9 @@ impl ProcessManager {
             }
             map.clear();
         }
+        if let Ok(mut approvals) = self.ephemeral_http_approvals.write() {
+            approvals.clear();
+        }
     }
 
     pub fn process(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
@@ -1280,7 +1434,7 @@ impl ProcessManager {
 struct SpawnProcessOptions {
     ppid: Option<u64>,
     kind: ProcessKind,
-    unit_id: Option<String>,
+    unit: UnitSpec,
     can_write_space: bool,
     safe_mode: bool,
 }
@@ -1295,24 +1449,40 @@ impl ProcessManager {
         let SpawnProcessOptions {
             ppid,
             kind,
-            unit_id,
+            unit,
             can_write_space,
             safe_mode,
         } = opts;
+        let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
+        let (context_space, context_domain, domain_kind, can_write_context) =
+            if pkg.manifest.scope == DomainKind::Home || space.is_none() {
+                let home_space = SpaceId::personal(actor);
+                let home_ready = ready_personal_space(&self.fabric).await?.is_some();
+                (
+                    home_space,
+                    home_space.default_domain(),
+                    DomainKind::Home,
+                    home_ready,
+                )
+            } else {
+                let s = space.ok_or(VfsError::PermissionDenied)?;
+                (s, s.default_domain(), DomainKind::Space, can_write_space)
+            };
+
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
-        let space_hex = space.map_or_else(|| "user".to_owned(), |s| hex::encode(s.as_bytes()));
-        let var_backend = match space {
-            Some(s) => Arc::new(LocalFsBackend::for_app_var_scoped(
-                Arc::clone(&self.fabric),
-                s,
-                pkg.source_space,
-                &pkg.app_id,
-            )),
-            None => Arc::new(LocalFsBackend::for_app_local(
-                Arc::clone(&self.fabric),
-                &pkg.app_id,
-            )),
-        };
+        let package_ref = pkg.package_ref();
+        let unit_id = unit.id.clone();
+        let http_hosts = unit.http_hosts();
+        let space_hex = hex::encode(context_space.as_bytes());
+
+        let var_backend = Arc::new(LocalFsBackend::for_unit_var(
+            Arc::clone(&self.fabric),
+            actor,
+            context_domain,
+            package_ref.source_domain(),
+            &pkg.app_id,
+            &unit_id,
+        ));
         let dev_backend = Arc::new(DevBackend::new(pid, &space_hex, &pkg.app_id));
 
         let granted_caps: BTreeSet<String> = pkg.approved_capabilities.iter().cloned().collect();
@@ -1336,44 +1506,106 @@ impl ProcessManager {
             VfsPath::parse("/var")?,
             var_backend,
             true,
-            format!("var:{}", pkg.app_id),
+            format!("var:{}:{unit_id}", pkg.app_id),
         )?;
+        if let Some(ref shared_var) = unit.storage.shared_var {
+            let shared_raw = Arc::new(LocalFsBackend::for_package_shared_var(
+                Arc::clone(&self.fabric),
+                actor,
+                context_domain,
+                package_ref.source_domain(),
+                &pkg.app_id,
+            ));
+            let shared_backend: Arc<dyn VfsBackend> = if shared_var.writable {
+                shared_raw
+            } else {
+                Arc::new(ReadOnlyBackend::new(shared_raw))
+            };
+            ns.bind(
+                VfsPath::parse("/var/shared")?,
+                shared_backend,
+                shared_var.writable,
+                format!("shared-var:{}", pkg.app_id),
+            )?;
+        }
         ns.bind(VfsPath::parse("/dev")?, dev_backend, true, "dev")?;
 
         let mut effective_mounts: Vec<BoundSpaceMount> =
             Vec::with_capacity(pkg.approved_mounts.len() + 1);
 
-        if pkg.built_in
-            && granted_caps.contains(CAP_HOME_AGENT)
-            && let Some(personal) = ready_personal_space(&self.fabric).await?
-        {
-            let agent_root = VfsPath::parse(PERSONAL_AGENT_DIR)?;
-            let sessions_dir = agent_root.join_segment("sessions")?;
-            ensure_personal_dir_all(&self.fabric, personal, &sessions_dir).await?;
-            let personal_backend = Arc::new(SpaceVfsBackend::for_space(
-                Arc::clone(&self.fabric),
-                personal,
-            ));
-            let sub: Arc<dyn VfsBackend> =
-                Arc::new(SubtreeBackend::new(personal_backend.clone(), agent_root));
-            ns.bind(VfsPath::parse("/home")?, sub, true, "home:agent")?;
-            effective_mounts.push(BoundSpaceMount {
-                backend: personal_backend,
-                mount_point: "/home".to_owned(),
-                space_subpath: PERSONAL_AGENT_DIR.to_owned(),
-                writable: true,
-            });
+        // Isolated per-package `/data` backed by Plan 9 `data/<domainLocalKey>` via `explicit_root`:
+        if let Some(ref dd) = unit.storage.domain_data {
+            let data_key = package_ref.domain_local_key();
+            let resolved_data =
+                match resolve_app_data_dir(&self.fabric, context_domain, &data_key).await {
+                    Ok(Some(res)) => Some(res),
+                    Ok(None) if can_write_context => {
+                        ensure_app_data_dir(&self.fabric, context_domain, &data_key)
+                            .await
+                            .ok()
+                    }
+                    Ok(None) | Err(_) => None,
+                };
+            if let Some(res) = resolved_data {
+                let eff_writable = dd.writable && can_write_context;
+                let data_backend = Arc::new(SpaceVfsBackend::new(
+                    Arc::clone(&self.fabric),
+                    context_domain,
+                    res.primary_object_id,
+                ));
+                let mount_backend: Arc<dyn VfsBackend> = if eff_writable {
+                    Arc::clone(&data_backend) as Arc<dyn VfsBackend>
+                } else {
+                    Arc::new(ReadOnlyBackend::new(
+                        Arc::clone(&data_backend) as Arc<dyn VfsBackend>
+                    ))
+                };
+                ns.bind(
+                    VfsPath::parse("/data")?,
+                    mount_backend,
+                    eff_writable,
+                    format!("data:{data_key}"),
+                )?;
+                effective_mounts.push(BoundSpaceMount {
+                    backend: data_backend,
+                    mount_point: "/data".to_owned(),
+                    space_subpath: "/".to_owned(),
+                    writable: eff_writable,
+                });
+            } else {
+                let empty_ro: Arc<dyn VfsBackend> =
+                    Arc::new(ReadOnlyBackend::new(Arc::new(MemoryBackend::new())));
+                ns.bind(
+                    VfsPath::parse("/data")?,
+                    empty_ro,
+                    false,
+                    format!("data-uninitialized:{data_key}"),
+                )?;
+            }
         }
 
         let app_backend = pkg.app_backend;
         let mut raw_files = Vec::new();
         collect_tree_entries(&*app_backend, &VfsPath::root(), &mut raw_files).await?;
-        let icon_data_url = load_safe_icon_data_url(
-            &*app_backend,
-            &VfsPath::root(),
-            pkg.manifest.icon.as_deref(),
-        )
-        .await;
+        let icon_data_url =
+            load_safe_icon_data_url(&*app_backend, &VfsPath::root(), &pkg.manifest.icon).await;
+        // Materialize an immutable in-memory `/app` snapshot tied to this exact PackageRevision
+        // so concurrent upgrades or superseded-dir pruning never mutate or break running processes.
+        let app_snapshot = Arc::new(MemoryBackend::new());
+        for (rel_path, bytes) in &raw_files {
+            let full = VfsPath::parse(&format!("/{rel_path}"))?;
+            if let Some(parent) = full.parent() {
+                let mut cur = VfsPath::root();
+                for seg in parent.segments() {
+                    cur = cur.join_segment(seg)?;
+                    match app_snapshot.mkdir(&cur).await {
+                        Ok(()) | Err(VfsError::AlreadyExists) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            app_snapshot.write(&full, bytes).await?;
+        }
         let app_files: Vec<AppBundleFile> = raw_files
             .into_iter()
             .map(|(path, bytes)| {
@@ -1384,12 +1616,14 @@ impl ProcessManager {
 
         ns.bind(
             VfsPath::parse("/app")?,
-            app_backend,
+            Arc::new(ReadOnlyBackend::new(app_snapshot as Arc<dyn VfsBackend>)),
             false,
             format!("app:{}", pkg.app_id),
         )?;
 
-        if let Some(default_space) = space {
+        if let Some(default_space) = space
+            && domain_kind == DomainKind::Space
+        {
             let space_backend = Arc::new(SpaceVfsBackend::for_space(
                 Arc::clone(&self.fabric),
                 default_space,
@@ -1397,20 +1631,24 @@ impl ProcessManager {
             for mut m in pkg.approved_mounts {
                 m.writable = m.writable && can_write_space;
                 let mp = validate_app_mount_point(&m.mount_point)?;
-                let space_sub = VfsPath::parse(&m.space_subpath)?;
+                let requested_sub = VfsPath::parse(&m.space_subpath)?;
+                let anchored_sub = anchor_files_subpath(&requested_sub)?;
                 let sub: Arc<dyn VfsBackend> = if m.writable {
-                    Arc::new(SubtreeBackend::new(space_backend.clone(), space_sub))
+                    Arc::new(SubtreeBackend::new(
+                        space_backend.clone(),
+                        anchored_sub.clone(),
+                    ))
                 } else {
                     Arc::new(ReadOnlyBackend::new(Arc::new(SubtreeBackend::new(
                         space_backend.clone(),
-                        space_sub,
+                        anchored_sub.clone(),
                     ))))
                 };
                 ns.bind(mp, sub, m.writable, format!("grant:{}", m.space_subpath))?;
                 effective_mounts.push(BoundSpaceMount {
                     backend: Arc::clone(&space_backend),
                     mount_point: m.mount_point,
-                    space_subpath: m.space_subpath,
+                    space_subpath: anchored_sub.as_str().to_owned(),
                     writable: m.writable,
                 });
             }
@@ -1427,8 +1665,17 @@ impl ProcessManager {
             pid,
             ppid,
             kind,
+            actor,
+            context_domain,
+            domain_kind,
+            package_ref,
+            package_revision_hex: pkg.tree_hash_hex.clone(),
             unit_id,
-            space,
+            space: if domain_kind == DomainKind::Space {
+                space
+            } else {
+                Some(context_space)
+            },
             source_space: pkg.source_space,
             app_id: pkg.app_id.clone(),
             name: pkg.manifest.name.clone(),
@@ -1438,6 +1685,7 @@ impl ProcessManager {
             space_mounts: RwLock::new(effective_mounts),
             open_handles: RwLock::new(Vec::new()),
             capabilities: granted_caps,
+            http_hosts: http_hosts.clone(),
             next_handle_seq: AtomicU64::new(1),
         });
 
@@ -1457,9 +1705,9 @@ impl ProcessManager {
             source_space_hex: pkg.source_space_hex,
             name: pkg.manifest.name,
             icon_data_url,
-            accent: pkg.manifest.accent,
+            scope: domain_kind,
             ui_kit: pkg.manifest.ui_kit,
-            launch_mode: pkg.manifest.launch_mode,
+            launch_type: pkg.manifest.launch_type,
             built_in: pkg.built_in,
             tree_hash_hex: pkg.tree_hash_hex,
             entry_path: entry_path.as_str().to_owned(),
@@ -1467,6 +1715,7 @@ impl ProcessManager {
             app_files,
             mounts,
             capabilities: caps_vec,
+            http_hosts,
         };
         Ok((proc_arc, launched))
     }
@@ -1575,7 +1824,7 @@ impl ProcessManager {
             }
         };
         drop(_guard);
-        let unit_id = narrow_package_to_surface_unit(&mut resolved, target_unit_id.as_deref())?;
+        let unit = narrow_package_to_surface_unit(&mut resolved, target_unit_id.as_deref())?;
         let (_, launched) = self
             .build_and_register_process(
                 Some(space),
@@ -1583,7 +1832,7 @@ impl ProcessManager {
                 SpawnProcessOptions {
                     ppid: None,
                     kind: ProcessKind::Gui,
-                    unit_id: Some(unit_id),
+                    unit,
                     can_write_space: can_write,
                     safe_mode: rescue_mode,
                 },
@@ -1604,7 +1853,7 @@ impl ProcessManager {
         {
             return Err(VfsError::PermissionDenied);
         }
-        let unit_id = narrow_package_to_surface_unit(&mut resolved, None)?;
+        let unit = narrow_package_to_surface_unit(&mut resolved, None)?;
         let (_, launched) = self
             .build_and_register_process(
                 None,
@@ -1612,7 +1861,7 @@ impl ProcessManager {
                 SpawnProcessOptions {
                     ppid: None,
                     kind: ProcessKind::Gui,
-                    unit_id: Some(unit_id),
+                    unit,
                     can_write_space: false,
                     safe_mode: false,
                 },
@@ -1656,7 +1905,7 @@ impl ProcessManager {
         {
             return Err(VfsError::PermissionDenied);
         }
-        let unit_id = narrow_package_to_surface_unit(&mut resolved, None)?;
+        let unit = narrow_package_to_surface_unit(&mut resolved, None)?;
         let (_, launched) = self
             .build_and_register_process(
                 Some(desktop_space),
@@ -1664,7 +1913,7 @@ impl ProcessManager {
                 SpawnProcessOptions {
                     ppid: Some(desktop_pid),
                     kind: ProcessKind::Gui,
-                    unit_id: Some(unit_id),
+                    unit,
                     can_write_space: can_write,
                     safe_mode: desktop.safe_mode,
                 },
@@ -2061,22 +2310,26 @@ impl ProcessManager {
         writable: bool,
     ) -> Result<Vec<MountInfo>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if let Some(own_space) = proc_ref.space
+        if proc_ref.domain_kind == DomainKind::Space
+            && let Some(own_space) = proc_ref.space
             && own_space != target_space
         {
             return Err(VfsError::PermissionDenied);
         }
-        if proc_ref.space != Some(target_space)
-            && let Ok(status) = self.fabric.status().await
-            && let Some(user) = status.user()
-            && target_space == SpaceId::personal(user)
+        if proc_ref.domain_kind == DomainKind::Home
+            && target_space == SpaceId::personal(proc_ref.actor)
         {
             return Err(VfsError::PermissionDenied);
         }
         let can_write = self.space_is_writable(target_space).await?;
         let effective_writable = writable && can_write;
-        let mp = validate_app_mount_point(mount_point)?;
-        let sub_path = VfsPath::parse(space_subpath)?;
+        let mp = if proc_ref.domain_kind == DomainKind::Home && mount_point.starts_with("/ctx/") {
+            VfsPath::parse(mount_point)?
+        } else {
+            validate_app_mount_point(mount_point)?
+        };
+        let requested_sub = VfsPath::parse(space_subpath)?;
+        let anchored_sub = anchor_files_subpath(&requested_sub)?;
         let target_backend = Arc::new(SpaceVfsBackend::for_space(
             Arc::clone(&self.fabric),
             target_space,
@@ -2084,22 +2337,22 @@ impl ProcessManager {
         let backend: Arc<dyn VfsBackend> = if effective_writable {
             Arc::new(SubtreeBackend::new(
                 target_backend.clone(),
-                sub_path.clone(),
+                anchored_sub.clone(),
             ))
         } else {
             Arc::new(ReadOnlyBackend::new(Arc::new(SubtreeBackend::new(
                 target_backend.clone(),
-                sub_path.clone(),
+                anchored_sub.clone(),
             ))))
         };
         let space_hex = hex::encode(target_space.as_bytes());
         let norm_mp = mp.as_str().to_owned();
-        let norm_sub = sub_path.as_str().to_owned();
+        let norm_sub = anchored_sub.as_str().to_owned();
         proc_ref.namespace.bind(
             mp,
             backend,
             effective_writable,
-            format!("space:{space_hex}:{norm_sub}"),
+            format!("space:{space_hex}:{}", requested_sub.as_str()),
         )?;
 
         {
@@ -2137,7 +2390,11 @@ impl ProcessManager {
         mount_point: &str,
     ) -> Result<Vec<MountInfo>, VfsError> {
         let proc_ref = self.process(pid)?;
-        let mp = validate_app_mount_point(mount_point)?;
+        let mp = if proc_ref.domain_kind == DomainKind::Home && mount_point.starts_with("/ctx/") {
+            VfsPath::parse(mount_point)?
+        } else {
+            validate_app_mount_point(mount_point)?
+        };
         let norm_mp = mp.as_str().to_owned();
         {
             let mut sm = proc_ref
@@ -2171,6 +2428,10 @@ impl ProcessManager {
             .map_err(map_fabric_err)?
             .ok_or(VfsError::NotFound)?;
         if info.parent_domain != Some(own_space.default_domain()) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let expected_tag = proc_ref.package_ref.domain_local_key();
+        if info.app_tag.as_deref() != Some(expected_tag.as_str()) {
             return Err(VfsError::PermissionDenied);
         }
         let child_hex = hex::encode(child_domain.as_bytes());
@@ -2486,17 +2747,17 @@ impl ProcessManager {
                     })
             })
             .map(|u| u.id.clone());
-        let unit_id =
-            narrow_package_to_surface_unit(&mut resolved_pkg, matched_unit_id.as_deref())?;
-        let launch_mode = resolved_pkg.manifest.launch_mode;
+        let unit = narrow_package_to_surface_unit(&mut resolved_pkg, matched_unit_id.as_deref())?;
+        let launch_type = resolved_pkg.manifest.launch_type;
         let resolved_source_space = resolved_pkg.source_space;
 
-        if let ResolvedCallerSource::Space {
-            ref space_path,
-            ref space_backend,
-            ref source_resource,
-            ..
-        } = source
+        if matches!(launch_type, LaunchType::Specified | LaunchType::Singleton)
+            && let ResolvedCallerSource::Space {
+                ref space_path,
+                ref space_backend,
+                ref source_resource,
+                ..
+            } = source
         {
             let target_ref = match source_resource {
                 Some(res) => Some((res.domain(), res.object())),
@@ -2523,7 +2784,7 @@ impl ProcessManager {
             }
         }
 
-        if launch_mode == LaunchMode::SingleInstance
+        if launch_type == LaunchType::Singleton
             && let Some(existing_proc) =
                 self.find_running_child(desktop_pid, target_app_id, resolved_source_space)?
         {
@@ -2550,7 +2811,7 @@ impl ProcessManager {
             SpawnProcessOptions {
                 ppid: Some(desktop_pid),
                 kind: ProcessKind::Gui,
-                unit_id: Some(unit_id),
+                unit,
                 can_write_space: can_write,
                 safe_mode: desktop.safe_mode,
             },
@@ -2592,7 +2853,8 @@ impl ProcessManager {
             Arc::clone(&self.fabric),
             caller_space,
         ));
-        let dir_path = VfsPath::parse(dir_subpath)?;
+        let requested_dir = VfsPath::parse(dir_subpath)?;
+        let dir_path = anchor_files_subpath(&requested_dir)?;
         let dir_stat = space_backend.stat(&dir_path).await?;
         if dir_stat.kind != VfsNodeKind::Directory {
             return Err(VfsError::NotADirectory);
@@ -2610,7 +2872,8 @@ impl ProcessManager {
         ));
 
         let content = sniff_content_type(file_seg.as_str(), data);
-        let display_path = format!("/space{}", target_space_path.as_str());
+        let display_rel = requested_dir.join_validated_segment(&file_seg);
+        let display_path = format!("/space{}", display_rel.as_str());
         caller.bind_single_file_handle(BindSingleFileParams {
             source: BindFileSource::Space {
                 space_path: target_space_path,
@@ -2643,7 +2906,8 @@ impl ProcessManager {
             Arc::clone(&self.fabric),
             caller_space,
         ));
-        let dir_path = VfsPath::parse(dir_subpath)?;
+        let requested_dir = VfsPath::parse(dir_subpath)?;
+        let dir_path = anchor_files_subpath(&requested_dir)?;
         let dir_stat = space_backend.stat(&dir_path).await?;
         if dir_stat.kind != VfsNodeKind::Directory {
             return Err(VfsError::NotADirectory);
@@ -2709,7 +2973,10 @@ impl ProcessManager {
             true,
         ));
         let content = sniff_content_type(file_name.as_str(), &header_preview);
-        let display_path = format!("/space{}", target_space_path.as_str());
+        let display_rel = target_space_path
+            .strip_prefix(&VfsPath::parse("/files")?)
+            .unwrap_or_else(|| target_space_path.clone());
+        let display_path = format!("/space{}", display_rel.as_str());
         caller.bind_single_file_handle(BindSingleFileParams {
             source: BindFileSource::Space {
                 space_path: target_space_path,
@@ -2774,7 +3041,16 @@ impl ProcessManager {
         Ok(proc_ref)
     }
 
+    /// `:manage` does NOT implicitly grant `:read`; callers needing both must declare both.
     pub fn ensure_domains_read(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !proc_ref.has_capability(CAP_DOMAINS_READ) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(proc_ref)
+    }
+
+    pub fn ensure_domains_any(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
         if !(proc_ref.has_capability(CAP_DOMAINS_READ)
             || proc_ref.has_capability(CAP_DOMAINS_MANAGE))
@@ -2790,6 +3066,226 @@ impl ProcessManager {
             return Err(VfsError::PermissionDenied);
         }
         Ok(proc_ref)
+    }
+
+    async fn load_http_approvals(&self) -> Result<HttpHostApprovalsDoc, VfsError> {
+        let path = VfsPath::parse(HTTP_HOST_APPROVALS_PATH)?;
+        match self.local_fs.read(&path).await {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| VfsError::Backend(format!("corrupt http host approvals: {e}"))),
+            Err(VfsError::NotFound) => Ok(HttpHostApprovalsDoc::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn save_http_approvals(&self, doc: &HttpHostApprovalsDoc) -> Result<(), VfsError> {
+        self.local_fs
+            .ensure_dir_all(&VfsPath::parse("/net")?)
+            .await?;
+        let bytes = serde_json::to_vec(doc).map_err(|e| VfsError::Backend(e.to_string()))?;
+        self.local_fs
+            .write(&VfsPath::parse(HTTP_HOST_APPROVALS_PATH)?, &bytes)
+            .await
+    }
+
+    fn approval_key_for_process(
+        proc_ref: &AppProcess,
+        host: &str,
+        port: u16,
+    ) -> Result<HttpHostApprovalKey, VfsError> {
+        let norm_host = normalize_approval_host(host)?;
+        Ok(HttpHostApprovalKey {
+            actor_hex: hex::encode(proc_ref.actor.as_bytes()),
+            context_domain_hex: hex::encode(proc_ref.context_domain.as_bytes()),
+            package_ref_key: proc_ref.package_ref.domain_local_key(),
+            unit_id: proc_ref.unit_id.clone(),
+            host: norm_host,
+            port,
+        })
+    }
+
+    /// Evaluates whether `pid` is authorized to send an outbound HTTP(S) request to `(scheme, host, port)`
+    /// against its static `com.noosalt.net@1:http` allowlist and four-tuple dynamic approval store
+    /// `(Actor, ContextDomain, PackageRef, UnitId, host, port)`.
+    pub async fn check_process_http_target(
+        &self,
+        pid: u64,
+        scheme: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<HttpHostPolicyDecision, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !proc_ref.has_capability(CAP_NET_HTTP) {
+            return Ok(HttpHostPolicyDecision::Denied {
+                reason: "process lacks com.noosalt.net@1:http capability".into(),
+            });
+        }
+        let norm_scheme = scheme.trim().to_ascii_lowercase();
+        if norm_scheme != "https" && norm_scheme != "http" {
+            return Ok(HttpHostPolicyDecision::Denied {
+                reason: format!("unsupported scheme '{scheme}'"),
+            });
+        }
+        let key = Self::approval_key_for_process(&proc_ref, host, port)?;
+        let is_local_or_private = is_loopback_or_private_literal(&key.host);
+
+        // 1. Check explicit per-(Actor, ContextDomain, PackageRef, UnitId, host, port) runtime approvals.
+        let in_ephemeral = self
+            .ephemeral_http_approvals
+            .read()
+            .map_err(|_| VfsError::Backend("approval lock poisoned".into()))?
+            .contains(&key);
+        if in_ephemeral {
+            return Ok(HttpHostPolicyDecision::Allowed {
+                is_explicit_loopback: is_local_or_private,
+            });
+        }
+        let persisted = self.load_http_approvals().await?;
+        if persisted.approvals.contains(&key) {
+            return Ok(HttpHostPolicyDecision::Allowed {
+                is_explicit_loopback: is_local_or_private,
+            });
+        }
+
+        // 2. Loopback/private targets NEVER match static public allowlists (including "*")
+        //    and always require explicit runtime host:port approval!
+        if is_local_or_private {
+            return Ok(HttpHostPolicyDecision::RequiresApproval {
+                host: key.host,
+                port,
+                scheme: norm_scheme,
+            });
+        }
+
+        // 3. Non-loopback static targets require HTTPS by default.
+        if norm_scheme != "https" {
+            return Ok(HttpHostPolicyDecision::RequiresApproval {
+                host: key.host,
+                port,
+                scheme: norm_scheme,
+            });
+        }
+
+        if proc_ref
+            .http_hosts
+            .iter()
+            .any(|pat| http_host_matches_pattern(pat, &key.host))
+        {
+            return Ok(HttpHostPolicyDecision::Allowed {
+                is_explicit_loopback: false,
+            });
+        }
+
+        Ok(HttpHostPolicyDecision::RequiresApproval {
+            host: key.host,
+            port,
+            scheme: norm_scheme,
+        })
+    }
+
+    /// Grants runtime approval for `(Actor, ContextDomain, PackageRef, UnitId, host, port)`.
+    /// Called exclusively by the L5 trusted host after explicit user confirmation.
+    pub async fn approve_process_http_host(
+        &self,
+        pid: u64,
+        host: &str,
+        port: u16,
+        persist: bool,
+    ) -> Result<ApprovedHttpHostInfo, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !proc_ref.has_capability(CAP_NET_HTTP) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let key = Self::approval_key_for_process(&proc_ref, host, port)?;
+        if persist {
+            let _guard = self.registry_lock.lock().await;
+            let mut doc = self.load_http_approvals().await?;
+            if !doc.approvals.contains(&key) {
+                doc.approvals.push(key.clone());
+                doc.approvals.sort();
+                self.save_http_approvals(&doc).await?;
+            }
+        } else {
+            let mut guard = self
+                .ephemeral_http_approvals
+                .write()
+                .map_err(|_| VfsError::Backend("approval lock poisoned".into()))?;
+            guard.insert(key.clone());
+        }
+        Ok(ApprovedHttpHostInfo {
+            actor_hex: key.actor_hex,
+            context_domain_hex: key.context_domain_hex,
+            package_ref_key: key.package_ref_key,
+            unit_id: key.unit_id,
+            host: key.host,
+            port: key.port,
+        })
+    }
+
+    pub async fn revoke_approved_http_host(
+        &self,
+        actor: UserId,
+        context_domain_hex: &str,
+        package_ref_key: &str,
+        unit_id: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<bool, VfsError> {
+        let norm_host = normalize_approval_host(host)?;
+        let key = HttpHostApprovalKey {
+            actor_hex: hex::encode(actor.as_bytes()),
+            context_domain_hex: context_domain_hex.trim().to_ascii_lowercase(),
+            package_ref_key: package_ref_key.trim().to_owned(),
+            unit_id: unit_id.trim().to_owned(),
+            host: norm_host,
+            port,
+        };
+        let mut removed = self
+            .ephemeral_http_approvals
+            .write()
+            .map_err(|_| VfsError::Backend("approval lock poisoned".into()))?
+            .remove(&key);
+        let _guard = self.registry_lock.lock().await;
+        let mut doc = self.load_http_approvals().await?;
+        let before = doc.approvals.len();
+        doc.approvals.retain(|k| k != &key);
+        if doc.approvals.len() != before {
+            removed = true;
+            self.save_http_approvals(&doc).await?;
+        }
+        Ok(removed)
+    }
+
+    pub async fn list_approved_http_hosts(
+        &self,
+        actor: UserId,
+    ) -> Result<Vec<ApprovedHttpHostInfo>, VfsError> {
+        let actor_hex = hex::encode(actor.as_bytes());
+        let mut merged: BTreeSet<HttpHostApprovalKey> = self
+            .ephemeral_http_approvals
+            .read()
+            .map_err(|_| VfsError::Backend("approval lock poisoned".into()))?
+            .iter()
+            .filter(|k| k.actor_hex == actor_hex)
+            .cloned()
+            .collect();
+        let persisted = self.load_http_approvals().await?;
+        for k in persisted.approvals {
+            if k.actor_hex == actor_hex {
+                merged.insert(k);
+            }
+        }
+        Ok(merged
+            .into_iter()
+            .map(|k| ApprovedHttpHostInfo {
+                actor_hex: k.actor_hex,
+                context_domain_hex: k.context_domain_hex,
+                package_ref_key: k.package_ref_key,
+                unit_id: k.unit_id,
+                host: k.host,
+                port: k.port,
+            })
+            .collect())
     }
 
     pub fn ensure_pubsub_watch(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
@@ -2876,7 +3372,7 @@ impl ProcessManager {
                     continue;
                 }
                 let effective_mounts =
-                    narrow_unit_mounts(&src.approved_mounts, &unit.requested_mounts)?;
+                    narrow_unit_mounts(&src.approved_mounts, &unit.requested_mounts())?;
                 for trig in &unit.triggers {
                     let UnitTrigger::VfsChange { mount } = trig else {
                         continue;
@@ -2936,7 +3432,7 @@ impl ProcessManager {
                 && p.space == Some(space)
                 && p.source_space == source_space
                 && p.app_id == app_id
-                && p.unit_id.as_deref() == Some(unit_id)
+                && p.unit_id == unit_id
                 && !p.namespace.is_invalidated()
             {
                 return Ok(Some(p.pid));
@@ -2984,16 +3480,16 @@ impl ProcessManager {
             return Err(VfsError::PermissionDenied);
         }
 
-        let allowed_unit_caps: BTreeSet<&str> =
-            unit.capabilities.iter().map(String::as_str).collect();
+        let unit_caps = unit.capability_ids();
+        let allowed_unit_caps: BTreeSet<&str> = unit_caps.iter().map(String::as_str).collect();
         resolved.approved_capabilities.retain(|cap| {
             cap == CAP_SERVICE_BACKGROUND || allowed_unit_caps.contains(cap.as_str())
         });
 
         resolved.approved_mounts =
-            narrow_unit_mounts(&resolved.approved_mounts, &unit.requested_mounts)?;
+            narrow_unit_mounts(&resolved.approved_mounts, &unit.requested_mounts())?;
         resolved.manifest.entry = unit.entry.clone();
-        resolved.manifest.launch_mode = unit.launch_mode;
+        resolved.manifest.launch_type = unit.launch_type;
         Ok((resolved, unit, can_write))
     }
 
@@ -3026,7 +3522,7 @@ impl ProcessManager {
                 SpawnProcessOptions {
                     ppid: None,
                     kind: ProcessKind::Service,
-                    unit_id: Some(unit.id),
+                    unit,
                     can_write_space: can_write,
                     safe_mode: false,
                 },

@@ -30,12 +30,32 @@ class _BrowserHostHttpStreamClient implements HostHttpStreamClient {
     return Uint8List(0);
   }
 
+  String? _currentWindowOrigin() {
+    try {
+      final loc = globalContext['location'] as JSObject?;
+      final origin = (loc?['origin'] as JSString?)?.toDart;
+      return origin?.trim().toLowerCase();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String _uriOrigin(Uri uri) {
+    final scheme = uri.scheme.toLowerCase();
+    final port = effectiveHttpPort(uri);
+    final isDefault =
+        (scheme == 'https' && port == 443) || (scheme == 'http' && port == 80);
+    final host = uri.host.toLowerCase();
+    return isDefault ? '$scheme://$host' : '$scheme://$host:$port';
+  }
+
   @override
   Future<void> startStream({
     required BigInt pid,
     required String streamId,
     required HostHttpRequest request,
     required Object? body,
+    HostHttpTargetPolicy? targetPolicy,
     required void Function(int status, String contentType) onMeta,
     required void Function(Uint8List chunk) onChunk,
     required void Function() onDone,
@@ -49,18 +69,63 @@ class _BrowserHostHttpStreamClient implements HostHttpStreamClient {
 
     unawaited(() async {
       try {
+        // Canonicalize via the browser's WHATWG URL parser FIRST so octal/hex/shortened
+        // IPv4 forms (e.g. 0177.0.0.1, 10.1, 012.0.0.1) are normalized identically to
+        // what fetch() will actually connect to.
+        final urlCtor = globalContext['URL'] as JSFunction;
+        final jsUrl = urlCtor.callAsConstructor<JSObject>(
+          request.uri.toString().toJS,
+        );
+        final canonicalHref = (jsUrl['href'] as JSString).toDart;
+        final canonicalOrigin =
+            (jsUrl['origin'] as JSString).toDart.trim().toLowerCase();
+        final canonicalHostname = (jsUrl['hostname'] as JSString).toDart;
+        final canonicalUri = Uri.parse(canonicalHref);
+
+        final pageOrigin = _currentWindowOrigin();
+        if (pageOrigin != null &&
+            pageOrigin.isNotEmpty &&
+            (canonicalOrigin == pageOrigin ||
+                _uriOrigin(canonicalUri) == pageOrigin)) {
+          throw const HostHttpProxyBlockedException(
+            'Refused same-origin request targeting host web origin',
+          );
+        }
+
+        var allowExplicitLoopback = false;
+        if (targetPolicy != null) {
+          final decision = await targetPolicy(canonicalUri, isRedirect: false);
+          if (!decision.allowed) {
+            throw HostHttpProxyBlockedException(
+              decision.denyReason ??
+                  'HTTP target "$canonicalHostname:${effectiveHttpPort(canonicalUri)}" denied by policy',
+            );
+          }
+          allowExplicitLoopback = decision.allowExplicitLoopback;
+        }
+        if (isPrivateOrReservedHostLiteral(canonicalHostname)) {
+          if (!allowExplicitLoopback ||
+              !isLoopbackOrUnspecifiedHostLiteral(canonicalHostname)) {
+            throw HostHttpProxyBlockedException(
+              'Refused request to non-public host literal "$canonicalHostname"',
+            );
+          }
+        }
+
         final fetchFn = globalContext['fetch'] as JSFunction;
         final init = JSObject();
         init['method'] = request.method.toJS;
         init['headers'] = request.headers.jsify();
         init['signal'] = ac['signal'];
+        init['redirect'] = 'error'.toJS;
+        init['credentials'] = 'omit'.toJS;
         if (request.method != 'GET' && request.method != 'HEAD' && body != null) {
           final encoded = body is String ? body : jsonEncode(body);
           init['body'] = encoded.toJS;
         }
         final respPromise = fetchFn.callAsFunction(
           null,
-          request.uri.toString().toJS,
+          canonicalHref.toJS,
           init,
         ) as JSPromise<JSObject>;
         final resp = await respPromise.toDart;
@@ -111,6 +176,10 @@ class _BrowserHostHttpStreamClient implements HostHttpStreamClient {
         }
         if (!active.aborted) {
           onDone();
+        }
+      } on HostHttpProxyBlockedException catch (err) {
+        if (!active.aborted) {
+          onError('PermissionDenied', err.message);
         }
       } catch (err) {
         if (!active.aborted) {

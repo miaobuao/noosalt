@@ -1169,6 +1169,71 @@ pub async fn srv_disconnect(
         .map_err(Into::into)
 }
 
+pub async fn proc_check_http_target(
+    node_id: u64,
+    pid: u64,
+    scheme: String,
+    host: String,
+    port: u16,
+) -> Result<dto::HttpHostPolicyDecisionDto, ClientErrorDto> {
+    host::proc_check_http_target(node_id, pid, scheme, host, port)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn proc_approve_http_host(
+    node_id: u64,
+    pid: u64,
+    host: String,
+    port: u16,
+    persist: bool,
+) -> Result<dto::ApprovedHttpHostDto, ClientErrorDto> {
+    host::proc_approve_http_host(node_id, pid, host, port, persist)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn revoke_approved_http_host(
+    node_id: u64,
+    context_domain_hex: String,
+    package_ref_key: String,
+    unit_id: String,
+    host: String,
+    port: u16,
+) -> Result<bool, ClientErrorDto> {
+    host::revoke_approved_http_host(
+        node_id,
+        context_domain_hex,
+        package_ref_key,
+        unit_id,
+        host,
+        port,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+pub async fn list_approved_http_hosts(
+    node_id: u64,
+) -> Result<Vec<dto::ApprovedHttpHostDto>, ClientErrorDto> {
+    host::list_approved_http_hosts(node_id)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn merge_app_data_conflicts(
+    node_id: u64,
+    domain_hex: String,
+    domain_local_key: String,
+) -> Result<u64, ClientErrorDto> {
+    host::merge_app_data_conflicts(node_id, domain_hex, domain_local_key)
+        .await
+        .map_err(Into::into)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

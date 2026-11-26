@@ -114,19 +114,19 @@ mod tests {
   assert.equal(badProd.length, 2);
 });
 
-test('checkSchemaVersion enforces schema_version = 1 on manifests and production Rust', () => {
+test('checkSchemaVersion enforces noosalt.schemaVersion = 1 on package.json and schema_version = 1 on production Rust', () => {
   assert.deepEqual(
     checkSchemaVersion(
-      [{ relPath: 'manifest.json', text: '{"schema_version": 1}' }],
+      [{ relPath: 'package.json', text: '{"name":"com.example.app","version":"0.1.0","noosalt":{"schemaVersion":1,"icon":"assets/icon.svg"}}' }],
       [{ relPath: 'a.rs', text: 'struct X { schema_version: u64 } fn f() { let _ = X { schema_version: 1 }; }' }],
     ),
     [],
   );
   const errs = checkSchemaVersion(
-    [{ relPath: 'manifest.json', text: '{"schema_version": 2}' }],
+    [{ relPath: 'package.json', text: '{"name":"com.example.app","version":"0.1.0","noosalt":{"schemaVersion":2,"icon":"assets/icon.svg","accent":"#fff"}}' }],
     [{ relPath: 'a.rs', text: 'fn f() { let schema_version = 2; }' }],
   );
-  assert.equal(errs.length, 2);
+  assert.equal(errs.length, 3);
 });
 
 test('checkI18nAndFlutterText enforces ARB placeholder symmetry, TS locale keys, and no hardcoded Dart Text', () => {

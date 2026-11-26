@@ -1,8 +1,46 @@
 {
-  "name": "@noosalt/app-markdown",
+  "name": "com.noosalt.markdown",
   "version": "0.1.0",
+  "description": "Obsidian-inspired Markdown editor with Live Preview, Code Mode, and Reading view",
   "private": true,
   "type": "module",
+  "noosalt": {
+    "schemaVersion": 1,
+    "displayName": "Markdown",
+    "icon": "assets/icon.svg",
+    "scope": "space",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "entry": "index.html",
+        "uiKit": true,
+        "launchType": "specified",
+        "capabilities": [
+          {
+            "id": "com.noosalt.intent@1:save_as"
+          }
+        ],
+        "triggers": [
+          {
+            "kind": "intent",
+            "id": "markdown-edit",
+            "actions": ["view", "edit"],
+            "mimeTypes": [
+              "text/markdown",
+              "text/x-markdown"
+            ],
+            "extensions": [
+              ".md",
+              ".markdown",
+              ".mdown",
+              ".mkd"
+            ]
+          }
+        ]
+      }
+    ]
+  },
   "dependencies": {
     "@codemirror/autocomplete": "6.20.4",
     "@codemirror/commands": "6.11.1",

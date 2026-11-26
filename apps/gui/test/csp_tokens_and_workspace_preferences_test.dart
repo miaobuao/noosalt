@@ -166,8 +166,9 @@ class _RegressionFakeGateway implements ClientGateway {
       kind: ProcessKindDto.gui,
       appId: 'com.noosalt.desktop',
       name: 'Desktop',
+      scope: DomainKindDto.space,
       uiKit: true,
-      launchMode: LaunchModeDto.singleInstance,
+      launchType: LaunchTypeDto.singleton,
       builtIn: true,
       treeHashHex: '00',
       entryPath: '/app/index.html',
@@ -175,6 +176,7 @@ class _RegressionFakeGateway implements ClientGateway {
       appFiles: const [],
       mounts: const [],
       capabilities: const ['com.noosalt.wm@1'],
+      httpHosts: const [],
     );
   }
 
@@ -224,8 +226,9 @@ void main() {
           kind: ProcessKindDto.gui,
           appId: 'org.evil.app',
           name: 'Evil',
+          scope: DomainKindDto.space,
           uiKit: false,
-          launchMode: LaunchModeDto.singleInstance,
+          launchType: LaunchTypeDto.singleton,
           builtIn: false,
           treeHashHex: 'aa',
           entryPath: '/app/index.html',
@@ -233,6 +236,7 @@ void main() {
           appFiles: const [],
           mounts: const [],
           capabilities: const [],
+          httpHosts: const [],
         );
         final server = await LocalOriginServer.start(
           process: proc,

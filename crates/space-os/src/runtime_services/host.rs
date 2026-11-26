@@ -14,14 +14,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use peer_fabric::{
-    AccessDomainId, ApproverPairingSnapshot, ApproverPairingStateSnapshot, BaseWritePolicy,
-    BoundedCanonicalSet, CLIENT_IDENTITY_PROFILE, DagPolicy, DeviceId, DeviceRef, DomainControlOp,
-    DomainGenesisSpec, DomainSyncPhase, DomainVisibility, EncryptedRecoveryCard,
-    EnrolleePairingPhase, FabricEvent, FabricFacade, GrantAudience, GrantableRole, InlinePayload,
-    InvitationBundleV1, InvitationClaimPhase, InvitationId, JoinGrantLifecycle, JoinGrantState,
-    MAX_MERGEABLE_PARENTS, NodeIdentityStatus, ObjectFlags, ObjectGenesisV1, ObjectId, OperationId,
-    PairingBundleV1, PairingCeremonyId, RecordPayloadV1, RecoveryAssistBundleV1, RecoveryCard,
-    Role, SpaceId, TypeId, UserDeviceStatus, UserId, WireValue, WritePolicy,
+    AccessDomainId, ApproverPairingSnapshot, ApproverPairingStateSnapshot, CLIENT_IDENTITY_PROFILE,
+    DeviceId, DeviceRef, DomainGenesisSpec, DomainSyncPhase, DomainVisibility,
+    EncryptedRecoveryCard, EnrolleePairingPhase, FabricEvent, FabricFacade, GrantAudience,
+    GrantableRole, InvitationBundleV1, InvitationClaimPhase, InvitationId, JoinGrantLifecycle,
+    JoinGrantState, NodeIdentityStatus, ObjectId, OperationId, PairingBundleV1, PairingCeremonyId,
+    RecoveryAssistBundleV1, RecoveryCard, Role, SpaceId, UserDeviceStatus, UserId, WireValue,
 };
 use space_vfs::{
     VfsError, VfsLogEvent, VfsLogEventContent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection,
@@ -35,7 +33,9 @@ use super::accounts::{
 use super::bindings::{BindingMatchKind, BindingScope};
 use super::driver::{OpenNodeRequest, ShutdownHook, platform_driver};
 use super::error::{ClientError, ClientErrorCode};
-use super::manifest::{ApprovedMount, CAP_INTENT_SAVE_AS, LaunchMode, UnitActivation, UnitKind};
+use super::manifest::{
+    ApprovedMount, CAP_INTENT_SAVE_AS, DomainKind, LaunchType, UnitActivation, UnitKind,
+};
 use super::model::*;
 use super::open::{MatchTier, OpenDecision as CoreOpenDecision};
 use super::package::{PackageAvailabilityScope, PackageInstallStatus, PackageSummary};
@@ -56,7 +56,7 @@ use super::streaming::{
     STREAMING_SESSION_IDLE_TIMEOUT_MS, SaveAsWriteSession, StreamingSessionRegistry,
     VfsWriteSession,
 };
-use crate::projectors::{DirOpV1, SpaceName, TYPE_CORE_DIR};
+use crate::projectors::SpaceName;
 use crate::vfs::SpaceVfsBackend;
 
 pub use super::service_bus::{srv_call, srv_connect, srv_disconnect};
@@ -520,10 +520,18 @@ fn map_mounts(mounts: Vec<space_vfs::MountInfo>) -> Vec<VfsMountInfo> {
         .collect()
 }
 
-fn map_launch_mode(m: LaunchMode) -> LaunchModeKind {
+fn map_launch_type(m: LaunchType) -> LaunchTypeKind {
     match m {
-        LaunchMode::SingleInstance => LaunchModeKind::SingleInstance,
-        LaunchMode::MultiInstance => LaunchModeKind::MultiInstance,
+        LaunchType::Singleton => LaunchTypeKind::Singleton,
+        LaunchType::Specified => LaunchTypeKind::Specified,
+        LaunchType::Multiton => LaunchTypeKind::Multiton,
+    }
+}
+
+fn map_domain_kind(k: DomainKind) -> DomainKindInfo {
+    match k {
+        DomainKind::Space => DomainKindInfo::Space,
+        DomainKind::Home => DomainKindInfo::Home,
     }
 }
 
@@ -562,7 +570,6 @@ fn map_unit_activation(a: UnitActivation) -> UnitActivationInfo {
     match a {
         UnitActivation::Manual => UnitActivationInfo::Manual,
         UnitActivation::OnDemand => UnitActivationInfo::OnDemand,
-        UnitActivation::Eager => UnitActivationInfo::Eager,
     }
 }
 
@@ -620,16 +627,18 @@ fn map_package_summary(p: PackageSummary) -> PackageSummaryInfo {
         version: p.version,
         entry: p.entry,
         icon_data_url: p.icon_data_url,
-        accent: p.accent,
+        scope: map_domain_kind(p.scope),
         description: p.description,
         ui_kit: p.ui_kit,
-        launch_mode: map_launch_mode(p.launch_mode),
+        launch_type: map_launch_type(p.launch_type),
         built_in: p.built_in,
         availability: map_package_availability(p.availability),
         source_path: p.source_path,
         install_status: map_install_status(p.install_status),
         installed_hash_hex: p.installed_hash_hex,
         source_hash_hex: p.source_hash_hex,
+        permission_set_hash_hex: p.permission_set_hash_hex,
+        http_hosts: p.http_hosts,
         requested_mounts: p
             .requested_mounts
             .into_iter()
@@ -677,7 +686,8 @@ fn map_package_summary(p: PackageSummary) -> PackageSummaryInfo {
                 id: u.id,
                 kind: map_unit_kind(u.kind),
                 activation: map_unit_activation(u.activation),
-                launch_mode: map_launch_mode(u.launch_mode),
+                launch_type: map_launch_type(u.launch_type),
+                exported: u.exported,
                 provides: u.provides,
             })
             .collect(),
@@ -705,9 +715,9 @@ fn map_launched_process(l: LaunchedProcess) -> LaunchedProcessInfo {
         source_space_hex: l.source_space_hex,
         name: l.name,
         icon_data_url: l.icon_data_url,
-        accent: l.accent,
+        scope: map_domain_kind(l.scope),
         ui_kit: l.ui_kit,
-        launch_mode: map_launch_mode(l.launch_mode),
+        launch_type: map_launch_type(l.launch_type),
         built_in: l.built_in,
         tree_hash_hex: l.tree_hash_hex,
         entry_path: l.entry_path,
@@ -723,6 +733,7 @@ fn map_launched_process(l: LaunchedProcess) -> LaunchedProcessInfo {
             .collect(),
         mounts: map_mounts(l.mounts),
         capabilities: l.capabilities,
+        http_hosts: l.http_hosts,
     }
 }
 
@@ -1425,59 +1436,34 @@ async fn ensure_root_space_initialized(
     owner: UserId,
 ) -> Result<ObjectId, ClientError> {
     let domain = space.default_domain();
-    if let Ok(Some(info)) = fabric.domain_info(domain).await
-        && let Some(root) = info.domain_roots.first().copied()
-    {
-        return Ok(root);
-    }
     let parsed_name =
         SpaceName::parse(name).map_err(|_| ClientError::invalid_input("invalid space name"))?;
-    fabric
-        .create_domain(DomainGenesisSpec {
-            domain,
-            visibility: DomainVisibility::PrivateEncrypted,
-            parent_domain: None,
-            initial_members: BTreeMap::new(),
-        })
-        .await
-        .map_err(|e| ClientError::from_fabric("create space domain", &e))?;
-    let mut nonce = [0u8; 32];
-    fabric.fill_random(&mut nonce);
-    let dir_type = TypeId::new(TYPE_CORE_DIR)
-        .map_err(|e| ClientError::internal(format!("core.dir type: {e}")))?;
-    let init_op = DirOpV1::InitializeSpace {
-        space_name: Some(parsed_name),
+    if fabric.domain_info(domain).await.ok().flatten().is_none() {
+        fabric
+            .create_domain(DomainGenesisSpec {
+                domain,
+                visibility: DomainVisibility::PrivateEncrypted,
+                parent_domain: None,
+                initial_members: BTreeMap::new(),
+            })
+            .await
+            .map_err(|e| ClientError::from_fabric("create space domain", &e))?;
+    }
+    let parts =
+        crate::vfs::ensure_domain_five_partitions(fabric, domain, Some(parsed_name), owner, None)
+            .await
+            .map_err(|e| ClientError::from_vfs("init domain five partitions", &e))?;
+
+    let builtin_data_key = if space == SpaceId::personal(owner) {
+        format!("builtin:{}", super::manifest::PKG_AGENT)
+    } else {
+        format!("builtin:{}", super::manifest::PKG_CHAT)
     };
-    let payload = RecordPayloadV1::Inline(
-        InlinePayload::new(init_op.to_canonical_bytes())
-            .map_err(|e| ClientError::internal(format!("core.dir payload: {e:?}")))?,
-    );
-    let spec = ObjectGenesisV1 {
-        type_id: dir_type,
-        write_policy: WritePolicy::SubkeyAuthorOnly {
-            base: BaseWritePolicy::DomainEditors,
-        },
-        dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
-            .map_err(|e| ClientError::internal(format!("core.dir dag policy: {e:?}")))?,
-        flags: ObjectFlags::NONE,
-        creator_user: owner,
-        creation_nonce: nonce,
-        initial_content_root: Some(payload.content_root()),
-    };
-    let (root_dir, _) = fabric
-        .create_object(domain, spec, Some(payload), BoundedCanonicalSet::empty())
+    let _ = crate::vfs::ensure_app_data_dir(fabric, domain, &builtin_data_key)
         .await
-        .map_err(|e| ClientError::from_fabric("create space root dir", &e))?;
-    fabric
-        .apply_domain_control(
-            domain,
-            DomainControlOp::SetDomainRoot {
-                root_object: root_dir,
-            },
-        )
-        .await
-        .map_err(|e| ClientError::from_fabric("anchor space root dir", &e))?;
-    Ok(root_dir)
+        .map_err(|e| ClientError::from_vfs("init builtin app data partition", &e))?;
+
+    Ok(parts.domain_root)
 }
 
 pub async fn initialize_node_identity_from_prepared(
@@ -2712,7 +2698,6 @@ pub async fn sys_resolve_open(
                     source_space_hex: c.source_space_hex,
                     name: c.name,
                     icon_data_url: c.icon_data_url,
-                    accent: c.accent,
                     built_in: c.built_in,
                     handler_id: c.handler_id,
                     tier: match c.tier {
@@ -3039,6 +3024,98 @@ pub async fn bindings_clear(
         )
         .await
         .map_err(|e| ClientError::from_vfs("clear binding", &e))
+    })
+    .await
+}
+
+pub async fn proc_check_http_target(
+    node_id: u64,
+    pid: u64,
+    scheme: String,
+    host: String,
+    port: u16,
+) -> Result<HttpHostPolicyDecision, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        pm.check_process_http_target(pid, &scheme, &host, port)
+            .await
+            .map_err(|e| ClientError::from_vfs("check http target", &e))
+    })
+    .await
+}
+
+pub async fn proc_approve_http_host(
+    node_id: u64,
+    pid: u64,
+    host: String,
+    port: u16,
+    persist: bool,
+) -> Result<ApprovedHttpHostInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        pm.approve_process_http_host(pid, &host, port, persist)
+            .await
+            .map_err(|e| ClientError::from_vfs("approve http host", &e))
+    })
+    .await
+}
+
+pub async fn revoke_approved_http_host(
+    node_id: u64,
+    context_domain_hex: String,
+    package_ref_key: String,
+    unit_id: String,
+    host: String,
+    port: u16,
+) -> Result<bool, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let actor = fabric
+            .local_user()
+            .await
+            .map_err(|e| ClientError::from_fabric("revoke http host local_user", &e))?;
+        pm.revoke_approved_http_host(
+            actor,
+            &context_domain_hex,
+            &package_ref_key,
+            &unit_id,
+            &host,
+            port,
+        )
+        .await
+        .map_err(|e| ClientError::from_vfs("revoke http host", &e))
+    })
+    .await
+}
+
+pub async fn list_approved_http_hosts(
+    node_id: u64,
+) -> Result<Vec<ApprovedHttpHostInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let actor = fabric
+            .local_user()
+            .await
+            .map_err(|e| ClientError::from_fabric("list http hosts local_user", &e))?;
+        pm.list_approved_http_hosts(actor)
+            .await
+            .map_err(|e| ClientError::from_vfs("list http hosts", &e))
+    })
+    .await
+}
+
+pub async fn merge_app_data_conflicts(
+    node_id: u64,
+    domain_hex: String,
+    domain_local_key: String,
+) -> Result<u64, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domain")?);
+        let merged = crate::vfs::merge_app_data_conflicts(&fabric, domain, &domain_local_key)
+            .await
+            .map_err(|e| ClientError::from_vfs("merge app data conflicts", &e))?;
+        Ok(merged.merged_entries as u64)
     })
     .await
 }

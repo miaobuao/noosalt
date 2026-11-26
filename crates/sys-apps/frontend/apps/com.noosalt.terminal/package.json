@@ -1,8 +1,40 @@
 {
-  "name": "@noosalt/app-terminal",
+  "name": "com.noosalt.terminal",
   "version": "0.1.0",
+  "description": "Sandboxed bashkit shell terminal bound to Space VFS mounts",
   "private": true,
   "type": "module",
+  "noosalt": {
+    "schemaVersion": 1,
+    "displayName": "Terminal",
+    "icon": "assets/icon.svg",
+    "scope": "space",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "entry": "index.html",
+        "uiKit": true,
+        "launchType": "multiton",
+        "storage": {
+          "filesMounts": [
+            {
+              "mountPoint": "/space",
+              "subpath": "/",
+              "writable": true,
+              "reason": "Access Space files from the terminal shell"
+            }
+          ]
+        },
+        "capabilities": [
+          {
+            "id": "com.noosalt.shell@1",
+            "reason": "Execute interactive sandboxed shell commands in this Space"
+          }
+        ]
+      }
+    ]
+  },
   "dependencies": {
     "@noosalt/sdk": "workspace:*",
     "@noosalt/sdk-solid": "workspace:*",

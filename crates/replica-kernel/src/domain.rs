@@ -30,6 +30,8 @@ pub const MAX_INLINE_SEAL_RECORDS: usize = 4096;
 pub const MAX_HISTORY_SEAL_CHUNKS: u32 = 1024;
 /// Maximum initial non-founder members in a `DomainControlOp::Genesis`.
 pub const MAX_INITIAL_MEMBERS: usize = 256;
+/// Maximum UTF-8 byte length for `DomainControlOp::SetDomainMeta.app_tag`.
+pub const MAX_DOMAIN_APP_TAG_BYTES: usize = 256;
 
 /// Validated total chunk count (`1..=MAX_HISTORY_SEAL_CHUNKS`) for sharded history seals.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -744,10 +746,14 @@ impl WireValue for DomainControlOp {
                 grant_id: InvitationId::decode(decoder)?,
                 user: UserId::decode(decoder)?,
             }),
-            (14, 3) => Ok(Self::SetDomainMeta {
-                label: decoder.optional_text(256)?,
-                app_tag: decoder.optional_text(128)?,
-            }),
+            (14, 3) => {
+                let label = decoder.optional_text(256)?;
+                let app_tag = decoder.optional_text(MAX_DOMAIN_APP_TAG_BYTES)?;
+                if app_tag.as_deref() == Some("") {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::SetDomainMeta { label, app_tag })
+            }
             (15, 5) => {
                 let seal_root = ContentHash::decode(decoder)?;
                 let chunk_index =
@@ -1862,8 +1868,19 @@ impl DomainState {
                 next_members.insert(*user, grant_role);
             }
             DomainControlOp::SetDomainMeta { label, app_tag } => {
+                if let Some(tag) = app_tag
+                    && (tag.is_empty() || tag.len() > MAX_DOMAIN_APP_TAG_BYTES)
+                {
+                    return Err(KernelError::InvalidControlChain);
+                }
+                if let Some(existing) = &self.app_tag {
+                    if app_tag.as_deref() != Some(existing.as_str()) {
+                        return Err(KernelError::Unauthorized);
+                    }
+                } else {
+                    next_app_tag = app_tag.clone();
+                }
                 next_label = label.clone();
-                next_app_tag = app_tag.clone();
             }
             DomainControlOp::SealHistoryChunk {
                 seal_root,
@@ -2778,5 +2795,203 @@ mod tests {
         assert_eq!(ca.current_owner(), child_owner);
         assert_eq!(cb.current_owner(), child_owner);
         assert!(ca.is_frozen() && cb.is_frozen());
+    }
+
+    #[test]
+    fn domain_meta_app_tag_bounds_non_empty_and_write_once() {
+        let founder = UserId::from_bytes([1; 32]);
+        let dev = DeviceRef {
+            user: founder,
+            device: DeviceId::from_bytes([10; 32]),
+        };
+        let users = test_users(&[(founder, &[dev.device])]);
+        let dom_id = AccessDomainId::from_bytes([0xE1; 32]);
+        let c0 = DomainControlId::from_bytes([0x10; 32]);
+        let c1 = DomainControlId::from_bytes([0x11; 32]);
+        let c2 = DomainControlId::from_bytes([0x12; 32]);
+        let c3 = DomainControlId::from_bytes([0x13; 32]);
+        let c4 = DomainControlId::from_bytes([0x14; 32]);
+
+        // 1. CBOR codec accepts 200-byte and 256-byte app_tag, rejects empty and >256 bytes.
+        let tag_200 = "a".repeat(200);
+        let op_200 = DomainControlOp::SetDomainMeta {
+            label: Some("Room".to_owned()),
+            app_tag: Some(tag_200.clone()),
+        };
+        let decoded_200 =
+            DomainControlOp::from_canonical_bytes(&op_200.to_canonical_bytes()).expect("200B ok");
+        assert_eq!(decoded_200, op_200);
+
+        let tag_256 = "b".repeat(MAX_DOMAIN_APP_TAG_BYTES);
+        let op_256 = DomainControlOp::SetDomainMeta {
+            label: None,
+            app_tag: Some(tag_256.clone()),
+        };
+        let decoded_256 =
+            DomainControlOp::from_canonical_bytes(&op_256.to_canonical_bytes()).expect("256B ok");
+        assert_eq!(decoded_256, op_256);
+
+        let op_empty = DomainControlOp::SetDomainMeta {
+            label: Some("Empty".to_owned()),
+            app_tag: Some(String::new()),
+        };
+        assert!(
+            DomainControlOp::from_canonical_bytes(&op_empty.to_canonical_bytes()).is_err(),
+            "empty app_tag must be rejected at CBOR decode"
+        );
+
+        let op_too_long = DomainControlOp::SetDomainMeta {
+            label: None,
+            app_tag: Some("x".repeat(MAX_DOMAIN_APP_TAG_BYTES + 1)),
+        };
+        assert!(
+            DomainControlOp::from_canonical_bytes(&op_too_long.to_canonical_bytes()).is_err(),
+            ">256B app_tag must be rejected at CBOR decode"
+        );
+
+        // 2. Write-once state machine enforcement on DomainState.
+        let genesis_ctrl = test_ctrl(
+            dom_id,
+            None,
+            0,
+            0,
+            None,
+            dev,
+            DomainControlOp::Genesis {
+                spec: DomainGenesisV1 {
+                    domain: dom_id,
+                    visibility: DomainVisibility::PrivateEncrypted,
+                    topology: DomainTopology::Root,
+                    founder,
+                },
+                initial_members: BTreeMap::new(),
+            },
+        );
+        let mut state =
+            DomainState::from_genesis_verified(genesis_ctrl, c0, &users, None).expect("genesis");
+
+        // Empty app_tag rejected even if constructed in-memory.
+        assert!(
+            state
+                .apply_control_verified(
+                    test_ctrl(
+                        dom_id,
+                        Some(c0),
+                        1,
+                        0,
+                        None,
+                        dev,
+                        DomainControlOp::SetDomainMeta {
+                            label: Some("Bad".to_owned()),
+                            app_tag: Some(String::new()),
+                        },
+                    ),
+                    c1,
+                    &users,
+                    None,
+                    false,
+                )
+                .is_err()
+        );
+
+        // First non-empty app_tag (200B realistic key) succeeds.
+        state
+            .apply_control_verified(
+                test_ctrl(
+                    dom_id,
+                    Some(c0),
+                    1,
+                    0,
+                    None,
+                    dev,
+                    DomainControlOp::SetDomainMeta {
+                        label: Some("Initial".to_owned()),
+                        app_tag: Some(tag_200.clone()),
+                    },
+                ),
+                c1,
+                &users,
+                None,
+                false,
+            )
+            .expect("first SetDomainMeta with 200B app_tag succeeds");
+        assert_eq!(state.app_tag(), Some(tag_200.as_str()));
+        assert_eq!(state.label(), Some("Initial"));
+
+        // Updating label while echoing the exact original app_tag succeeds.
+        state
+            .apply_control_verified(
+                test_ctrl(
+                    dom_id,
+                    Some(c1),
+                    2,
+                    0,
+                    None,
+                    dev,
+                    DomainControlOp::SetDomainMeta {
+                        label: Some("Renamed".to_owned()),
+                        app_tag: Some(tag_200.clone()),
+                    },
+                ),
+                c2,
+                &users,
+                None,
+                false,
+            )
+            .expect("label update carrying exact original app_tag succeeds");
+        assert_eq!(state.app_tag(), Some(tag_200.as_str()));
+        assert_eq!(state.label(), Some("Renamed"));
+
+        // Attempting to overwrite app_tag with a different tag MUST be rejected.
+        assert!(
+            state
+                .apply_control_verified(
+                    test_ctrl(
+                        dom_id,
+                        Some(c2),
+                        3,
+                        0,
+                        None,
+                        dev,
+                        DomainControlOp::SetDomainMeta {
+                            label: Some("Hijack".to_owned()),
+                            app_tag: Some("space:other:org.evil.app".to_owned()),
+                        },
+                    ),
+                    c3,
+                    &users,
+                    None,
+                    false,
+                )
+                .is_err(),
+            "mutating an already-set app_tag must be rejected"
+        );
+
+        // Attempting to clear app_tag with None MUST be rejected.
+        assert!(
+            state
+                .apply_control_verified(
+                    test_ctrl(
+                        dom_id,
+                        Some(c2),
+                        3,
+                        0,
+                        None,
+                        dev,
+                        DomainControlOp::SetDomainMeta {
+                            label: Some("Cleared".to_owned()),
+                            app_tag: None,
+                        },
+                    ),
+                    c4,
+                    &users,
+                    None,
+                    false,
+                )
+                .is_err(),
+            "clearing an already-set app_tag with None must be rejected"
+        );
+        assert_eq!(state.app_tag(), Some(tag_200.as_str()));
+        assert_eq!(state.label(), Some("Renamed"));
     }
 }

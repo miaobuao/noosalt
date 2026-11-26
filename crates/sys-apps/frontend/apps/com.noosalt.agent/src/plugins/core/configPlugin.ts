@@ -104,7 +104,7 @@ export function createConfigPlugin(
         if (!queryHandle) {
           queryHandle = createAgentQueryClient(
             api.vfs,
-            () => (hasHomeMount ? "/home/.cache" : "/var/.cache"),
+            () => (hasHomeMount ? "/data/.cache" : "/var/.cache"),
           );
         }
         return queryHandle;

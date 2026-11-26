@@ -42,8 +42,8 @@ mod tests {
         let sys = Arc::new(
             StaticTreeBackend::from_assets(&[
                 (
-                    "/apps/com.noosalt.demo/manifest.json",
-                    br#"{"schema_version":1,"id":"com.noosalt.demo","name":"Demo","version":"1","entry":"index.html"}"# as &[u8],
+                    "/apps/com.noosalt.demo/package.json",
+                    br#"{"name":"com.noosalt.demo","version":"1.0.0","noosalt":{"schemaVersion":1,"displayName":"Demo","icon":"assets/icon.svg","entry":"index.html"}}"# as &[u8],
                 ),
                 ("/apps/com.noosalt.demo/index.html", b"<h1>Demo</h1>" as &[u8]),
             ])
@@ -107,7 +107,7 @@ cat /space/docs/list.txt /space/docs/out.txt
         let cp_ok = sh
             .execute(
                 None,
-                "app-copy /sys/apps/com.noosalt.demo /space/apps/u.alice.demo && cat /space/apps/u.alice.demo/manifest.json",
+                "app-copy /sys/apps/com.noosalt.demo /space/apps/u.alice.demo && cat /space/apps/u.alice.demo/package.json",
             )
             .await;
         assert_eq!(cp_ok.exit_code, 0, "stderr: {}", cp_ok.stderr);
@@ -115,7 +115,7 @@ cat /space/docs/list.txt /space/docs/out.txt
         for p in [
             "/space/apps",
             "/space/apps/u.alice.demo",
-            "/space/apps/u.alice.demo/manifest.json",
+            "/space/apps/u.alice.demo/package.json",
             "/space/apps/u.alice.demo/index.html",
         ] {
             assert_eq!(
@@ -213,7 +213,7 @@ cat /space/docs/list.txt /space/docs/out.txt
         assert_ne!(desc_copy.exit_code, 0);
         assert!(desc_copy.stderr.contains("descendant"));
 
-        // Missing or corrupt manifest.json must return non-zero error instead of silent success.
+        // Missing or corrupt package.json must return non-zero error instead of silent success.
         let no_manifest_setup = sh
             .execute(
                 None,
@@ -228,12 +228,12 @@ cat /space/docs/list.txt /space/docs/out.txt
             )
             .await;
         assert_ne!(missing_manifest.exit_code, 0);
-        assert!(missing_manifest.stderr.contains("manifest.json"));
+        assert!(missing_manifest.stderr.contains("package.json"));
 
         let bad_json_setup = sh
             .execute(
                 None,
-                "echo '{not-json' > /space/apps/u.alice.broken/manifest.json",
+                "echo '{not-json' > /space/apps/u.alice.broken/package.json",
             )
             .await;
         assert_eq!(bad_json_setup.exit_code, 0);
@@ -244,7 +244,7 @@ cat /space/docs/list.txt /space/docs/out.txt
             )
             .await;
         assert_ne!(bad_json.exit_code, 0);
-        assert!(bad_json.stderr.contains("invalid manifest.json"));
+        assert!(bad_json.stderr.contains("invalid package.json"));
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -328,8 +328,8 @@ cat /space/docs/list.txt /space/docs/out.txt
         let sys = Arc::new(
             StaticTreeBackend::from_assets(&[
                 (
-                    "/apps/com.noosalt.demo/manifest.json",
-                    br#"{"schema_version":1,"id":"com.noosalt.demo","name":"Demo","version":"1","entry":"index.html"}"# as &[u8],
+                    "/apps/com.noosalt.demo/package.json",
+                    br#"{"name":"com.noosalt.demo","version":"1.0.0","noosalt":{"schemaVersion":1,"displayName":"Demo","icon":"assets/icon.svg","entry":"index.html"}}"# as &[u8],
                 ),
                 ("/apps/com.noosalt.demo/index.html", b"<h1>Demo</h1>" as &[u8]),
             ])

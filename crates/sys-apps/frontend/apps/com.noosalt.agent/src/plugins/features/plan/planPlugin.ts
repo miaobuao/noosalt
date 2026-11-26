@@ -88,11 +88,11 @@ export function createPlanPlugin(
             }
 
             const planId = `plan_${generateUuid().slice(0, 8)}`;
-            const rootDir = config.hasHomeMount() ? "/home/plans" : "/var/plans";
+            const rootDir = config.hasHomeMount() ? "/data/plans" : "/var/plans";
             const threadDir = `${rootDir}/${sanitizeId(ctx.threadId)}`;
             const planPath = `${threadDir}/${planId}.md`;
 
-            await vfs.mkdir(config.hasHomeMount() ? "/home" : "/var").catch(() => {});
+            await vfs.mkdir(config.hasHomeMount() ? "/data" : "/var").catch(() => {});
             await vfs.mkdir(rootDir).catch(() => {});
             await vfs.mkdir(threadDir).catch(() => {});
             await vfs.writeText(planPath, markdown);

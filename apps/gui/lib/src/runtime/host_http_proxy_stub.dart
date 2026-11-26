@@ -34,19 +34,13 @@ String _bareHost(Uri uri) {
 String _originKey(Uri uri) =>
     '${uri.scheme.toLowerCase()}://${_bareHost(uri)}:${effectiveHttpPort(uri)}';
 
-bool _isUnspecifiedOrMetadataIpv4Bytes(Uint8List b, int offset) {
-  final first = b[offset];
-  final second = b[offset + 1];
-  return first == 0 || (first == 169 && second == 254);
-}
-
-bool _isUnspecifiedOrMetadataIp(InternetAddress addr) {
+bool _isGlobalUnicastPublicIp(InternetAddress addr) {
   final raw = addr.rawAddress;
   if (addr.type == InternetAddressType.IPv4 && raw.length == 4) {
-    return _isUnspecifiedOrMetadataIpv4Bytes(raw, 0);
+    return isPublicGlobalUnicastIpv4Bytes(raw[0], raw[1], raw[2], raw[3]);
   }
   if (addr.type == InternetAddressType.IPv6 && raw.length == 16) {
-    if (addr.isLinkLocal) return true;
+    if (addr.isLoopback || addr.isLinkLocal || addr.isMulticast) return false;
     var allZero = true;
     for (var i = 0; i < 16; i++) {
       if (raw[i] != 0) {
@@ -54,7 +48,7 @@ bool _isUnspecifiedOrMetadataIp(InternetAddress addr) {
         break;
       }
     }
-    if (allZero) return true;
+    if (allZero) return false; // ::
     // IPv4-mapped IPv6 ::ffff:0:0/96
     var ipv4Mapped = true;
     for (var i = 0; i < 10; i++) {
@@ -64,24 +58,24 @@ bool _isUnspecifiedOrMetadataIp(InternetAddress addr) {
       }
     }
     if (ipv4Mapped && raw[10] == 0xff && raw[11] == 0xff) {
-      return _isUnspecifiedOrMetadataIpv4Bytes(raw, 12);
+      return isPublicGlobalUnicastIpv4Bytes(raw[12], raw[13], raw[14], raw[15]);
     }
-    // AWS IPv6 IMDS fd00:ec2::254
-    if (raw[0] == 0xfd &&
-        raw[1] == 0x00 &&
-        raw[2] == 0x0e &&
-        raw[3] == 0xc2 &&
-        raw[14] == 0x02 &&
-        raw[15] == 0x54) {
-      var middleZero = true;
-      for (var i = 4; i < 14; i++) {
-        if (raw[i] != 0) {
-          middleZero = false;
-          break;
-        }
-      }
-      if (middleZero) return true;
+    // ULA fc00::/7
+    if ((raw[0] & 0xfe) == 0xfc) return false;
+    // Link-local fe80::/10
+    if (raw[0] == 0xfe && (raw[1] & 0xc0) == 0x80) return false;
+    // Multicast ff00::/8
+    if (raw[0] == 0xff) return false;
+    // NAT64 well-known prefix 64:ff9b::/96
+    if (raw[0] == 0x00 && raw[1] == 0x64 && raw[2] == 0xff && raw[3] == 0x9b) {
+      return false;
     }
+    // Documentation 2001:db8::/32
+    if (raw[0] == 0x20 && raw[1] == 0x01 && raw[2] == 0x0d && raw[3] == 0xb8) {
+      return false;
+    }
+    // Only allow global unicast range 2000::/3
+    return (raw[0] & 0xe0) == 0x20;
   }
   return false;
 }
@@ -107,7 +101,16 @@ bool _isLoopbackIp(InternetAddress addr) {
   return false;
 }
 
-Future<void> _validateSafeHttpTarget(Uri uri) async {
+bool _isInternalBlockedLoopbackPort(int port) =>
+    LocalOriginServer.isActiveServerPort(port);
+
+/// Validates [uri] against internal port hard-ban, global unicast IP allowlist,
+/// and optional explicit loopback approval, returning the exact pinned
+/// [InternetAddress] to connect to (preventing DNS rebinding TOCTOU).
+Future<InternetAddress> _validateAndResolveSafeHttpTarget(
+  Uri uri, {
+  required bool allowExplicitLoopback,
+}) async {
   final scheme = uri.scheme.toLowerCase();
   if ((scheme != 'http' && scheme != 'https') || uri.host.isEmpty) {
     throw HostHttpProxyBlockedException(
@@ -115,60 +118,113 @@ Future<void> _validateSafeHttpTarget(Uri uri) async {
     );
   }
   final targetPort = effectiveHttpPort(uri);
-  final activeLocalPort = LocalOriginServer.isActiveServerPort(targetPort);
+  final activeLocalPort = _isInternalBlockedLoopbackPort(targetPort);
   if (activeLocalPort && isLoopbackOrUnspecifiedHostLiteral(uri.host)) {
     throw HostHttpProxyBlockedException(
-      'Refused SSRF request to active local-origin server port $targetPort',
+      'Refused SSRF request to active internal host loopback port $targetPort',
     );
   }
   final bare = _bareHost(uri);
   final parsedIp = InternetAddress.tryParse(bare);
   if (parsedIp != null) {
-    if (_isUnspecifiedOrMetadataIp(parsedIp)) {
-      throw const HostHttpProxyBlockedException(
-        'Refused request to unspecified or link-local IP address',
-      );
-    }
     if (activeLocalPort && _isLoopbackIp(parsedIp)) {
       throw HostHttpProxyBlockedException(
-        'Refused SSRF request to active local-origin server port $targetPort',
+        'Refused SSRF request to active internal host loopback port $targetPort',
       );
     }
-    return;
+    if (!_isGlobalUnicastPublicIp(parsedIp)) {
+      if (allowExplicitLoopback && _isLoopbackIp(parsedIp) && !activeLocalPort) {
+        return parsedIp;
+      }
+      throw HostHttpProxyBlockedException(
+        'Refused request to non-public IP address ${parsedIp.address}',
+      );
+    }
+    return parsedIp;
   }
 
+  final List<InternetAddress> resolved;
   try {
-    final resolved = await InternetAddress.lookup(bare);
-    for (final addr in resolved) {
-      if (_isUnspecifiedOrMetadataIp(addr)) {
-        throw const HostHttpProxyBlockedException(
-          'Refused request resolving to unspecified or link-local IP address',
-        );
-      }
-      if (activeLocalPort && _isLoopbackIp(addr)) {
-        throw HostHttpProxyBlockedException(
-          'Refused SSRF request resolving to local-origin server port $targetPort',
-        );
-      }
-    }
+    resolved = await InternetAddress.lookup(bare);
   } on SocketException {
     if (activeLocalPort) {
       throw HostHttpProxyBlockedException(
-        'Refused unresolvable host targeting active local-origin server port $targetPort',
+        'Refused unresolvable host targeting active internal port $targetPort',
       );
     }
+    rethrow;
   }
+  if (resolved.isEmpty) {
+    throw HostHttpProxyBlockedException('DNS lookup returned no addresses for $bare');
+  }
+  InternetAddress? selected;
+  for (final addr in resolved) {
+    if (activeLocalPort && _isLoopbackIp(addr)) {
+      throw HostHttpProxyBlockedException(
+        'Refused SSRF request resolving to active internal host loopback port $targetPort',
+      );
+    }
+    if (!_isGlobalUnicastPublicIp(addr)) {
+      if (allowExplicitLoopback && _isLoopbackIp(addr) && !activeLocalPort) {
+        selected ??= addr;
+        continue;
+      }
+      throw HostHttpProxyBlockedException(
+        'Refused request resolving to non-public IP address ${addr.address}',
+      );
+    }
+    selected ??= addr;
+  }
+  if (selected == null) {
+    throw HostHttpProxyBlockedException(
+      'No permitted IP address resolved for $bare',
+    );
+  }
+  return selected;
 }
 
-/// Executes an outbound HTTP(S) request with SSRF guards, disabled automatic
-/// redirects, bounded manual redirect re-validation, and cross-origin header stripping.
+/// Pins the TCP socket to the already-validated [pinnedIp] (returned by
+/// `InternetAddress.lookup`, which preserves `pinnedIp.host == originalHost`
+/// for TLS SNI and X.509 certificate verification while skipping a second DNS
+/// lookup in `RawSocket.startConnect`).
+void _installPinnedConnectionFactory(
+  HttpClient client, {
+  required InternetAddress pinnedIp,
+  required String originalHost,
+  required int expectedPort,
+}) {
+  client.connectionFactory = (Uri uri, String? proxyHost, int? proxyPort) {
+    final port = effectiveHttpPort(uri);
+    if (port != expectedPort || _bareHost(uri) != originalHost.toLowerCase()) {
+      throw const HostHttpProxyBlockedException(
+        'Connection target drifted from validated hop destination',
+      );
+    }
+    final isHttps = uri.scheme.toLowerCase() == 'https';
+    if (isHttps) {
+      return SecureSocket.startConnect(pinnedIp, port);
+    }
+    return Socket.startConnect(pinnedIp, port);
+  };
+}
+
+/// Executes an outbound HTTP(S) request with SSRF guards, global unicast IP
+/// allowlist, DNS-rebinding IP pinning (with TLS SNI preserved), disabled
+/// automatic redirects, bounded hop-by-hop redirect re-validation, and
+/// cross-origin header stripping.
 Future<HttpClientResponse> sendSafeIoHttpRequest({
   required HttpClient client,
   required HostHttpRequest request,
   Object? body,
   int maxRedirects = 5,
+  HostHttpTargetPolicy? targetPolicy,
+  bool allowLoopbackForTest = false,
   bool Function()? isCancelled,
 }) async {
+  // Always bypass environment HTTP_PROXY/HTTPS_PROXY so pinned direct sockets
+  // never speak proxy CONNECT/absolute-URI framing to origin servers.
+  client.findProxy = (_) => 'DIRECT';
+
   var currentUri = request.uri;
   var currentMethod = request.method;
   final currentHeaders = Map<String, String>.from(request.headers);
@@ -178,7 +234,39 @@ Future<HttpClientResponse> sendSafeIoHttpRequest({
     if (isCancelled != null && isCancelled()) {
       throw const HostHttpProxyBlockedException('Request cancelled');
     }
-    await _validateSafeHttpTarget(currentUri);
+    final port = effectiveHttpPort(currentUri);
+    // Reject permanently banned internal LocalOriginServer/Stage ports BEFORE
+    // invoking targetPolicy so we never prompt or persist dead approvals.
+    if (isPrivateOrReservedHostLiteral(currentUri.host) &&
+        _isInternalBlockedLoopbackPort(port)) {
+      throw HostHttpProxyBlockedException(
+        'Refused HTTP request to active internal loopback port $port',
+      );
+    }
+    var allowExplicitLoopback = allowLoopbackForTest;
+    if (targetPolicy != null) {
+      final decision = await targetPolicy(
+        currentUri,
+        isRedirect: redirects > 0,
+      );
+      if (!decision.allowed) {
+        throw HostHttpProxyBlockedException(
+          decision.denyReason ??
+              'HTTP target "${currentUri.host}:$port" denied by policy',
+        );
+      }
+      allowExplicitLoopback = decision.allowExplicitLoopback;
+    }
+    final pinnedIp = await _validateAndResolveSafeHttpTarget(
+      currentUri,
+      allowExplicitLoopback: allowExplicitLoopback,
+    );
+    _installPinnedConnectionFactory(
+      client,
+      pinnedIp: pinnedIp,
+      originalHost: _bareHost(currentUri),
+      expectedPort: effectiveHttpPort(currentUri),
+    );
 
     final req = await client.openUrl(currentMethod, currentUri);
     req.followRedirects = false;
@@ -249,6 +337,7 @@ class _IoHostHttpStreamClient implements HostHttpStreamClient {
     required String streamId,
     required HostHttpRequest request,
     required Object? body,
+    HostHttpTargetPolicy? targetPolicy,
     required void Function(int status, String contentType) onMeta,
     required void Function(Uint8List chunk) onChunk,
     required void Function() onDone,
@@ -265,6 +354,7 @@ class _IoHostHttpStreamClient implements HostHttpStreamClient {
           client: client,
           request: request,
           body: body,
+          targetPolicy: targetPolicy,
           isCancelled: () => active.aborted,
         );
         if (active.aborted) return;

@@ -621,6 +621,41 @@ abstract interface class ClientGateway {
     required BigInt pid,
     required String connectionId,
   });
+
+  Future<HttpHostPolicyDecisionDto> procCheckHttpTarget({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String scheme,
+    required String host,
+    required int port,
+  });
+
+  Future<ApprovedHttpHostDto> procApproveHttpHost({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String host,
+    required int port,
+    required bool persist,
+  });
+
+  Future<bool> revokeApprovedHttpHost({
+    required BigInt nodeId,
+    required String contextDomainHex,
+    required String packageRefKey,
+    required String unitId,
+    required String host,
+    required int port,
+  });
+
+  Future<List<ApprovedHttpHostDto>> listApprovedHttpHosts({
+    required BigInt nodeId,
+  });
+
+  Future<BigInt> mergeAppDataConflicts({
+    required BigInt nodeId,
+    required String domainHex,
+    required String domainLocalKey,
+  });
 }
 
 class FrbClientGateway implements ClientGateway {
@@ -1728,5 +1763,73 @@ class FrbClientGateway implements ClientGateway {
         nodeId: nodeId,
         pid: pid,
         connectionId: connectionId,
+      );
+
+  @override
+  Future<HttpHostPolicyDecisionDto> procCheckHttpTarget({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String scheme,
+    required String host,
+    required int port,
+  }) =>
+      frb.procCheckHttpTarget(
+        nodeId: nodeId,
+        pid: pid,
+        scheme: scheme,
+        host: host,
+        port: port,
+      );
+
+  @override
+  Future<ApprovedHttpHostDto> procApproveHttpHost({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String host,
+    required int port,
+    required bool persist,
+  }) =>
+      frb.procApproveHttpHost(
+        nodeId: nodeId,
+        pid: pid,
+        host: host,
+        port: port,
+        persist: persist,
+      );
+
+  @override
+  Future<bool> revokeApprovedHttpHost({
+    required BigInt nodeId,
+    required String contextDomainHex,
+    required String packageRefKey,
+    required String unitId,
+    required String host,
+    required int port,
+  }) =>
+      frb.revokeApprovedHttpHost(
+        nodeId: nodeId,
+        contextDomainHex: contextDomainHex,
+        packageRefKey: packageRefKey,
+        unitId: unitId,
+        host: host,
+        port: port,
+      );
+
+  @override
+  Future<List<ApprovedHttpHostDto>> listApprovedHttpHosts({
+    required BigInt nodeId,
+  }) =>
+      frb.listApprovedHttpHosts(nodeId: nodeId);
+
+  @override
+  Future<BigInt> mergeAppDataConflicts({
+    required BigInt nodeId,
+    required String domainHex,
+    required String domainLocalKey,
+  }) =>
+      frb.mergeAppDataConflicts(
+        nodeId: nodeId,
+        domainHex: domainHex,
+        domainLocalKey: domainLocalKey,
       );
 }

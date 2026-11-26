@@ -173,8 +173,8 @@ mod tests {
             let tree_hash = system_app_tree_hash(app).expect("precomputed tree hash");
             assert_eq!(tree_hash.len(), 64, "invalid tree hash len for {app}");
             assert!(
-                read_system_asset(&format!("/sys/apps/{app}/manifest.json")).is_some(),
-                "missing manifest for {app}"
+                read_system_asset(&format!("/sys/apps/{app}/package.json")).is_some(),
+                "missing package.json for {app}"
             );
             assert!(
                 read_system_asset(&format!("/sys/apps/{app}/assets/icon.svg")).is_some(),

@@ -124,9 +124,26 @@ async function buildApp(appId) {
     },
   });
 
-  fs.copyFileSync(
-    path.join(appRoot, "manifest.json"),
-    path.join(appOutDir, "manifest.json"),
+  const rawPkg = JSON.parse(
+    fs.readFileSync(path.join(appRoot, "package.json"), "utf8"),
+  );
+  if (rawPkg.name !== appId) {
+    throw new Error(
+      `${appId}: package.json name "${rawPkg.name}" does not match directory "${appId}"`,
+    );
+  }
+  if (!rawPkg.noosalt || rawPkg.noosalt.schemaVersion !== 1) {
+    throw new Error(`${appId}: package.json missing noosalt.schemaVersion === 1`);
+  }
+  const distPkg = {
+    name: rawPkg.name,
+    version: rawPkg.version,
+    ...(rawPkg.description ? { description: rawPkg.description } : {}),
+    noosalt: rawPkg.noosalt,
+  };
+  fs.writeFileSync(
+    path.join(appOutDir, "package.json"),
+    `${JSON.stringify(distPkg, null, 2)}\n`,
   );
   const assetsOutDir = path.join(appOutDir, "assets");
   fs.mkdirSync(assetsOutDir, { recursive: true });
@@ -138,8 +155,11 @@ async function buildApp(appId) {
   const builtFiles = collectFilesRecursively(appOutDir).map((p) =>
     path.relative(appOutDir, p).split(path.sep).join("/"),
   );
-  if (!builtFiles.includes("manifest.json")) {
-    throw new Error(`${appId}: missing manifest.json in dist`);
+  if (!builtFiles.includes("package.json")) {
+    throw new Error(`${appId}: missing package.json in dist`);
+  }
+  if (builtFiles.includes("manifest.json")) {
+    throw new Error(`${appId}: legacy manifest.json must not exist in dist`);
   }
   if (!builtFiles.includes("index.html")) {
     throw new Error(`${appId}: missing index.html in dist`);

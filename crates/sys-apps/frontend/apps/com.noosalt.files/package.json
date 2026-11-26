@@ -1,8 +1,42 @@
 {
-  "name": "@noosalt/app-files",
+  "name": "com.noosalt.files",
   "version": "0.1.0",
+  "description": "Space file manager with capability-delegated file opening",
   "private": true,
   "type": "module",
+  "noosalt": {
+    "schemaVersion": 1,
+    "displayName": "Files",
+    "icon": "assets/icon.svg",
+    "scope": "space",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "entry": "index.html",
+        "uiKit": true,
+        "launchType": "singleton",
+        "storage": {
+          "filesMounts": [
+            {
+              "mountPoint": "/space",
+              "subpath": "/",
+              "writable": true,
+              "reason": "Browse, upload, organize, and manage Space files"
+            }
+          ]
+        },
+        "capabilities": [
+          {
+            "id": "com.noosalt.intent@1:pick_files"
+          },
+          {
+            "id": "com.noosalt.intent@1:open"
+          }
+        ]
+      }
+    ]
+  },
   "dependencies": {
     "@noosalt/sdk": "workspace:*",
     "@noosalt/sdk-solid": "workspace:*",

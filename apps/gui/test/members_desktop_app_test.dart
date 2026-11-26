@@ -313,8 +313,9 @@ class _RecordingClientGateway implements ClientGateway {
       kind: ProcessKindDto.gui,
       appId: 'com.noosalt.desktop',
       name: 'Desktop',
+      scope: DomainKindDto.space,
       uiKit: true,
-      launchMode: LaunchModeDto.singleInstance,
+      launchType: LaunchTypeDto.singleton,
       builtIn: true,
       treeHashHex: '00',
       entryPath: '/app/index.html',
@@ -327,6 +328,7 @@ class _RecordingClientGateway implements ClientGateway {
         'com.noosalt.intent@1:open',
         'com.noosalt.bindings@1',
       ],
+      httpHosts: const [],
     );
   }
 
@@ -345,8 +347,9 @@ class _RecordingClientGateway implements ClientGateway {
       kind: ProcessKindDto.gui,
       appId: appId,
       name: appId == 'com.noosalt.members' ? 'Members' : 'Files',
+      scope: DomainKindDto.space,
       uiKit: true,
-      launchMode: LaunchModeDto.singleInstance,
+      launchType: LaunchTypeDto.singleton,
       builtIn: true,
       treeHashHex: '11',
       entryPath: '/app/index.html',
@@ -359,6 +362,7 @@ class _RecordingClientGateway implements ClientGateway {
               'com.noosalt.intent@1:pick_files',
               'com.noosalt.intent@1:open',
             ],
+      httpHosts: const [],
     );
   }
 

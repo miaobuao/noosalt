@@ -57,7 +57,6 @@ export function DefaultsList(props: DefaultsListProps) {
                     <AppIcon
                       appId={b.targetPackageId}
                       iconDataUrl={targetPkg()?.iconDataUrl}
-                      accent={targetPkg()?.accent}
                       size={36}
                       radius={10}
                       class="shrink-0"

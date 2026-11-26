@@ -41,7 +41,7 @@ export type SessionVfs = Pick<
 export const SESSION_SCHEMA_VERSION = 3 as const;
 
 export function sessionDirForMode(mode: SessionStorageMode): string {
-  return mode === "local" ? "/var/sessions" : "/home/sessions";
+  return mode === "local" ? "/var/sessions" : "/data/sessions";
 }
 
 export function sessionPathForMode(mode: SessionStorageMode, threadId: string): string {

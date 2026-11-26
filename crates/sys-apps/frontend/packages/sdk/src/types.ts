@@ -1,10 +1,11 @@
 export type GrantableRole = "Manager" | "Editor" | "Viewer";
 export type MemberRole = "Owner" | GrantableRole;
 export type DomainMemberRole = "owner" | "manager" | "editor" | "viewer";
-export type LaunchMode = "single_instance" | "multi_instance";
+export type LaunchType = "singleton" | "specified" | "multiton";
+export type DomainKind = "space" | "home";
 export type ProcessKind = "Gui" | "Service";
 export type UnitKind = "Surface" | "Service" | "Oneshot";
-export type UnitActivation = "Manual" | "OnDemand" | "Eager";
+export type UnitActivation = "Manual" | "OnDemand";
 export type PackageAvailabilityScope = "Global" | "SpaceScoped";
 export type PackageInstallStatus =
   | "BuiltIn"
@@ -229,7 +230,8 @@ export interface UnitSummary {
   id: string;
   kind: UnitKind;
   activation: UnitActivation;
-  launchMode: LaunchMode;
+  launchType: LaunchType;
+  exported?: boolean;
   provides: string[];
 }
 
@@ -250,16 +252,18 @@ export interface PackageSummary {
   version: string;
   entry: string;
   iconDataUrl?: string | null;
-  accent?: string | null;
+  scope?: DomainKind;
   description?: string | null;
   uiKit: boolean;
-  launchMode: LaunchMode;
+  launchType: LaunchType;
   builtIn: boolean;
   availability?: PackageAvailabilityScope;
   sourcePath: string;
   installStatus: PackageInstallStatus;
   installedHashHex?: string | null;
   sourceHashHex: string | null;
+  permissionSetHashHex?: string | null;
+  httpHosts?: string[];
   requestedMounts: AppMountSpec[];
   approvedMounts: AppMountSpec[];
   requestedCapabilities: string[];
@@ -286,14 +290,15 @@ export interface LaunchedProcessBase {
   sourceSpaceHex?: string | null;
   name: string;
   iconDataUrl?: string | null;
-  accent?: string | null;
+  scope?: DomainKind;
   uiKit: boolean;
-  launchMode: LaunchMode;
+  launchType: LaunchType;
   builtIn: boolean;
   treeHashHex: string;
   entryPath: string;
   mounts: VfsMountInfo[];
   capabilities: string[];
+  httpHosts?: string[];
 }
 
 export type LaunchedProcess = LaunchedProcessBase & {
@@ -685,7 +690,6 @@ export interface PartialSessionMeta {
   sourceSpaceHex?: string | null;
   name?: string;
   iconDataUrl?: string | null;
-  accent?: string | null;
   kind?: ProcessKind;
   builtIn?: boolean;
   mounts?: VfsMountInfo[];
@@ -703,7 +707,6 @@ export interface SessionMeta {
   sourceSpaceHex?: string | null;
   name?: string;
   iconDataUrl?: string | null;
-  accent?: string | null;
   kind?: ProcessKind;
   builtIn?: boolean;
   mounts: VfsMountInfo[];

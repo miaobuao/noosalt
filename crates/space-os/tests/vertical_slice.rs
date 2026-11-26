@@ -249,7 +249,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         )
         .await
         .expect("create space");
-    share_domain_bootstrap(&alice, &[&bob, &alice2], domain, space.root_dir, "/space").await;
+    share_domain_bootstrap(&alice, &[&bob, &alice2], domain, space.files_dir, "/space").await;
 
     // 1. User-space Chat Channel built 100% over uniform 9P VFS (File + Dir + AppendLog + TMP)
     let all_caps = [
@@ -505,7 +505,7 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
         )
         .await
         .expect("create space");
-    share_domain_bootstrap(&alice, &[&bob], domain, space.root_dir, "/space").await;
+    share_domain_bootstrap(&alice, &[&bob], domain, space.files_dir, "/space").await;
 
     let doc_path = VfsPath::parse("/space/doc.bin").expect("p");
     let shared_path = VfsPath::parse("/space/shared.txt").expect("p");
@@ -809,11 +809,11 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
         &alice,
         &[&bob, &carol],
         domain_a,
-        space_a.root_dir,
+        space_a.files_dir,
         "/space_a",
     )
     .await;
-    share_domain_bootstrap(&alice, &[&bob], domain_b, space_b.root_dir, "/space_b").await;
+    share_domain_bootstrap(&alice, &[&bob], domain_b, space_b.files_dir, "/space_b").await;
     share_domain_bootstrap(&alice, &[&bob], child_dm, dm.root_dir, "/dm").await;
 
     // 1. P0(Bob in Space A) -> P1(Alice revokes Bob from Space A)
@@ -977,7 +977,7 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
         )
         .await
         .expect("space");
-    share_domain_bootstrap(&alice, &[&bob, &viewer], domain, space.root_dir, "/space").await;
+    share_domain_bootstrap(&alice, &[&bob, &viewer], domain, space.files_dir, "/space").await;
 
     // 1. Silent Gossip Drop (NO Lagged!) + Crash/Restart Recovery
     hub.set_silent_gossip_drop(alice.endpoint, bob.endpoint, true);
@@ -1059,14 +1059,14 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
         .fabric
         .set_area_of_interest(AreaOfInterest {
             domain,
-            scope: ObjectScope::Subset(CanonicalSet::new(vec![space.root_dir, note_obj, obj_a])),
+            scope: ObjectScope::Subset(CanonicalSet::new(vec![space.files_dir, note_obj, obj_a])),
         })
         .await
         .expect("aoi alice");
     bob.fabric
         .set_area_of_interest(AreaOfInterest {
             domain,
-            scope: ObjectScope::Subset(CanonicalSet::new(vec![space.root_dir, note_obj, obj_b])),
+            scope: ObjectScope::Subset(CanonicalSet::new(vec![space.files_dir, note_obj, obj_b])),
         })
         .await
         .expect("aoi bob");
@@ -1952,7 +1952,7 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
         )
         .await
         .expect("space");
-    share_domain_bootstrap(&alice, &[&bob], domain, space.root_dir, "/space").await;
+    share_domain_bootstrap(&alice, &[&bob], domain, space.files_dir, "/space").await;
 
     let f = VfsPath::parse("/space/item.txt").expect("p");
     let log_path = VfsPath::parse("/space/chat.log").expect("p");
@@ -2011,7 +2011,7 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
             LogMutationOp::Edit(b"late-edit-must-not-resurrect".to_vec()),
             vec![RetentionRef::Object {
                 domain,
-                object: space.root_dir,
+                object: space.files_dir,
             }],
         )
         .await
@@ -2043,13 +2043,13 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
     // 1. Verify Dir OR-Set Rename-Wins + has_conflict + 100% arrival-order independence!
     let dir_recs = alice
         .fabric
-        .list_object_records(domain, space.root_dir)
+        .list_object_records(domain, space.files_dir)
         .await
         .expect("dir recs");
     let mut dir_recs_rev = dir_recs.clone();
     dir_recs_rev.reverse();
-    let proj_fwd = project_dir(domain, space.root_dir, &dir_recs);
-    let proj_rev = project_dir(domain, space.root_dir, &dir_recs_rev);
+    let proj_fwd = project_dir(domain, space.files_dir, &dir_recs);
+    let proj_rev = project_dir(domain, space.files_dir, &dir_recs_rev);
     assert_eq!(proj_fwd, proj_rev, "project_dir must be order-independent");
     let item_entry = proj_fwd
         .entries

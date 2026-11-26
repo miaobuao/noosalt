@@ -1,8 +1,52 @@
 {
-  "name": "@noosalt/app-text-editor",
+  "name": "com.noosalt.text-editor",
   "version": "0.1.0",
+  "description": "Least-privilege plain text & code editor with version history",
   "private": true,
   "type": "module",
+  "noosalt": {
+    "schemaVersion": 1,
+    "displayName": "Text Editor",
+    "icon": "assets/icon.svg",
+    "scope": "space",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "entry": "index.html",
+        "uiKit": true,
+        "launchType": "specified",
+        "capabilities": [
+          {
+            "id": "com.noosalt.intent@1:save_as"
+          }
+        ],
+        "triggers": [
+          {
+            "kind": "intent",
+            "id": "text-edit",
+            "actions": ["view", "edit"],
+            "mimeTypes": [
+              "text/*",
+              "application/json",
+              "application/xml",
+              "application/javascript",
+              "application/toml",
+              "application/yaml"
+            ],
+            "extensions": [
+              ".txt", ".json", ".toml", ".yaml", ".yml", ".xml",
+              ".csv", ".tsv", ".log", ".ini", ".cfg", ".conf", ".env", ".sh", ".bash",
+              ".zsh", ".rs", ".dart", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+              ".html", ".htm", ".css", ".scss", ".svg", ".sql", ".py", ".go", ".c",
+              ".h", ".cpp", ".hpp", ".java", ".kt", ".swift", ".rb", ".php", ".lua",
+              ".gitignore", ".dockerfile"
+            ]
+          }
+        ]
+      }
+    ]
+  },
   "dependencies": {
     "@codemirror/autocomplete": "6.20.4",
     "@codemirror/commands": "6.11.1",

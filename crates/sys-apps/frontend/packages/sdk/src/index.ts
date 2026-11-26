@@ -32,7 +32,6 @@ export const CAP_SERVICE_BACKGROUND = "com.noosalt.service@1:background" as cons
 export const CAP_MEMBERS_READ = "com.noosalt.members@1:read" as const;
 export const CAP_MEMBERS_MANAGE = "com.noosalt.members@1:manage" as const;
 export const CAP_NET_HTTP = "com.noosalt.net@1:http" as const;
-export const CAP_HOME_AGENT = "com.noosalt.home@1:agent" as const;
 export const SRV_DOMAINS = "com.noosalt.domains@1" as const;
 export const SRV_PUBSUB = "com.noosalt.pubsub@1" as const;
 export const CAP_DOMAINS_READ = "com.noosalt.domains@1:read" as const;

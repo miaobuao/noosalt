@@ -575,6 +575,8 @@ pub struct DirEntryView {
     pub target_object: ObjectId,
     pub kind: NodeKind,
     pub flags: NodeFlags,
+    pub origin_causal_height: u64,
+    pub origin_record_id: RecordId,
     pub active_records: CanonicalSet<RecordId>,
     /// True when multiple concurrent un-superseded renames exist for this entry.
     pub has_conflict: bool,
@@ -602,6 +604,7 @@ pub fn project_dir(
         target_object: ObjectId,
         kind: NodeKind,
         flags: NodeFlags,
+        origin_causal_height: u64,
         origin_rid: RecordId,
     }
 
@@ -688,25 +691,30 @@ pub fn project_dir(
                     }
                 }
                 let sid = entry_subkey.subkey_id(domain, dir_object);
-                // Deterministic metadata selection if duplicate CreateEntry ever appeared: lowest RecordId
+                // Deterministic metadata selection if duplicate CreateEntry ever appeared:
+                // lowest `(origin_causal_height, RecordId)` (arrival-order independent).
                 let candidate = EntryMeta {
                     claim: entry_subkey,
                     target_domain,
                     target_object,
                     kind,
                     flags,
+                    origin_causal_height: h,
                     origin_rid: rec.record_id,
                 };
                 meta_by_subkey
                     .entry(sid)
                     .and_modify(|cur| {
-                        if candidate.origin_rid < cur.origin_rid {
+                        if (candidate.origin_causal_height, candidate.origin_rid)
+                            < (cur.origin_causal_height, cur.origin_rid)
+                        {
                             *cur = EntryMeta {
                                 claim: candidate.claim,
                                 target_domain: candidate.target_domain,
                                 target_object: candidate.target_object,
                                 kind: candidate.kind,
                                 flags: candidate.flags,
+                                origin_causal_height: candidate.origin_causal_height,
                                 origin_rid: candidate.origin_rid,
                             };
                         }
@@ -787,6 +795,8 @@ pub fn project_dir(
             target_object: meta.target_object,
             kind: meta.kind,
             flags: meta.flags,
+            origin_causal_height: meta.origin_causal_height,
+            origin_record_id: meta.origin_rid,
             active_records,
             has_conflict,
         });

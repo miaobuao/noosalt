@@ -5,7 +5,7 @@
  * - `@opencode-ai/models` (lightweight 2.7 KB typed client; NEVER imports
  *   `@opencode-ai/models/snapshot` so there is zero 8.5 MB bundle bloat)
  * - `@tanstack/solid-query` + `@tanstack/query-persist-client-core` with a
- *   custom Noosalt VFS persister (`/home/.cache/tanstack-query.json` or
+ *   custom Noosalt VFS persister (`/data/.cache/tanstack-query.json` or
  *   `/var/.cache/tanstack-query.json`) so caching works cleanly inside strict
  *   `sandbox="allow-scripts"` iframes with stale-while-revalidate / stale-if-error
  *   persistence (`staleTime = 24h`, persistent offline fallback — never deletes

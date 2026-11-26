@@ -1,8 +1,33 @@
 {
-  "name": "@noosalt/app-members",
+  "name": "com.noosalt.members",
   "version": "0.1.0",
+  "description": "View Space members and request one-time invitations via host confirmation",
   "private": true,
   "type": "module",
+  "noosalt": {
+    "schemaVersion": 1,
+    "displayName": "Members",
+    "icon": "assets/icon.svg",
+    "scope": "space",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "entry": "index.html",
+        "uiKit": true,
+        "launchType": "singleton",
+        "capabilities": [
+          {
+            "id": "com.noosalt.members@1:read"
+          },
+          {
+            "id": "com.noosalt.members@1:manage",
+            "reason": "Create invitations and revoke member access grants"
+          }
+        ]
+      }
+    ]
+  },
   "dependencies": {
     "@noosalt/sdk": "workspace:*",
     "@noosalt/sdk-solid": "workspace:*",

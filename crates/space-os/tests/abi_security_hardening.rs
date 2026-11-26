@@ -41,6 +41,8 @@ struct Harness {
     _tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+const TEST_ICON_SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><rect width=\"16\" height=\"16\"/></svg>";
+
 async fn make_desktop_sys_tree() -> Arc<SysTree> {
     let mem = Arc::new(MemoryBackend::new());
     mem.mkdir(&VfsPath::parse("/apps").expect("p"))
@@ -49,30 +51,39 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
     mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}")).expect("p"))
         .await
         .expect("mkdir");
+    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets")).expect("p"))
+        .await
+        .expect("mkdir");
     let desktop_manifest = serde_json::json!({
-        "schema_version": 1,
-        "id": PKG_DESKTOP,
-        "name": "Desktop",
+        "name": PKG_DESKTOP,
         "version": "1.0.0",
-        "entry": "index.html",
-        "provides": [CONTRACT_SURFACE_DESKTOP],
-        "capabilities": [CAP_WM],
-        "units": [
-            {
-                "id": "main",
-                "kind": "surface",
-                "entry": "index.html",
-                "provides": [CONTRACT_SURFACE_DESKTOP],
-                "capabilities": [CAP_WM]
-            }
-        ]
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "Desktop",
+            "icon": "assets/icon.svg",
+            "units": [
+                {
+                    "id": "main",
+                    "kind": "surface",
+                    "entry": "index.html",
+                    "provides": [CONTRACT_SURFACE_DESKTOP],
+                    "capabilities": [{ "id": CAP_WM, "reason": "Manage workspace windows" }]
+                }
+            ]
+        }
     });
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/manifest.json")).expect("p"),
+        &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/package.json")).expect("p"),
         desktop_manifest.to_string().as_bytes(),
     )
     .await
-    .expect("write desktop manifest");
+    .expect("write desktop package.json");
+    mem.write(
+        &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets/icon.svg")).expect("p"),
+        TEST_ICON_SVG,
+    )
+    .await
+    .expect("write desktop icon");
     mem.write(
         &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/index.html")).expect("p"),
         b"<html><body>desktop</body></html>",
@@ -158,7 +169,7 @@ async fn init_space(
 async fn write_space_app(
     backend: &SpaceVfsBackend,
     app_id: &str,
-    manifest_json: &serde_json::Value,
+    package_json: &serde_json::Value,
     files: &[(&str, &[u8])],
 ) {
     let apps_dir = VfsPath::parse("/apps").expect("p");
@@ -177,19 +188,49 @@ async fn write_space_app(
     }
     backend
         .write(
-            &app_root.join_segment("manifest.json").expect("p"),
-            manifest_json.to_string().as_bytes(),
+            &app_root.join_segment("package.json").expect("p"),
+            package_json.to_string().as_bytes(),
         )
         .await
-        .expect("write manifest");
+        .expect("write package.json");
+    let has_icon = files.iter().any(|(rel, _)| *rel == "assets/icon.svg");
+    if !has_icon {
+        let assets_dir = app_root.join_segment("assets").expect("p");
+        if backend.stat(&assets_dir).await.is_err() {
+            backend
+                .mkdir_with_policy(&assets_dir, VfsWritePolicy::ManagersOnly)
+                .await
+                .expect("mkdir assets");
+        }
+        backend
+            .write(
+                &assets_dir.join_segment("icon.svg").expect("p"),
+                TEST_ICON_SVG,
+            )
+            .await
+            .expect("write default icon");
+    }
     for (rel, content) in files {
         let full = VfsPath::parse(&format!("/apps/{app_id}/{rel}")).expect("p");
+        if let Some(parent) = full.parent() {
+            let mut cur = VfsPath::root();
+            for seg in parent.segments() {
+                cur = cur.join_segment(seg).expect("seg");
+                if backend.stat(&cur).await.is_err() {
+                    backend
+                        .mkdir_with_policy(&cur, VfsWritePolicy::ManagersOnly)
+                        .await
+                        .expect("mkdir app subdir");
+                }
+            }
+        }
         backend.write(&full, content).await.expect("write app file");
     }
 }
 
 /// A1: `domains.mountChild` writable flag requires `CAP_DOMAINS_MANAGE`; a process holding only
-/// `CAP_DOMAINS_READ` MUST be downgraded to read-only even when the user is Owner of the child domain.
+/// `CAP_DOMAINS_READ` MUST be downgraded to read-only even when the user is Owner of the child domain,
+/// and a foreign package MUST be denied access to another package's tagged child domain.
 #[tokio::test]
 async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
     let hub = InMemoryNetHub::new();
@@ -214,73 +255,135 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
         .expect("create child domain");
 
     let backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space);
-    let ro_app_id = "org.example.domreader";
-    let rw_app_id = "org.example.domwriter";
+    let app_id = "org.example.domapp";
+    let other_app_id = "org.example.otherdom";
+
+    let pkg_ref =
+        space_os::runtime_services::manifest::PackageRef::domain(space.default_domain(), app_id);
+    h.facade
+        .apply_domain_control(
+            child_domain,
+            peer_fabric::DomainControlOp::SetDomainMeta {
+                label: Some("Private DM".to_owned()),
+                app_tag: Some(pkg_ref.domain_local_key()),
+            },
+        )
+        .await
+        .expect("tag child domain for package");
 
     write_space_app(
         &backend,
-        ro_app_id,
+        app_id,
         &serde_json::json!({
-            "schema_version": 1,
-            "id": ro_app_id,
-            "name": "DomReader",
+            "name": app_id,
             "version": "1.0.0",
-            "entry": "index.html",
-            "capabilities": [CAP_DOMAINS_READ]
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": "DomApp",
+                "icon": "assets/icon.svg",
+                "units": [
+                    {
+                        "id": "reader",
+                        "kind": "surface",
+                        "entry": "index.html",
+                        "capabilities": [
+                            { "id": CAP_DOMAINS_READ, "reason": "Read app child domains" }
+                        ]
+                    },
+                    {
+                        "id": "manager",
+                        "kind": "service",
+                        "entry": "worker.js",
+                        "capabilities": [
+                            { "id": CAP_SERVICE_BACKGROUND, "reason": "Manage child domains" },
+                            { "id": CAP_DOMAINS_READ, "reason": "Read app child domains" },
+                            { "id": CAP_DOMAINS_MANAGE, "reason": "Write app child domains" }
+                        ]
+                    }
+                ]
+            }
         }),
-        &[("index.html", b"<html>ro</html>")],
+        &[
+            ("index.html", b"<html>dom</html>"),
+            ("worker.js", b"console.log('mgr');"),
+        ],
     )
     .await;
     write_space_app(
         &backend,
-        rw_app_id,
+        other_app_id,
         &serde_json::json!({
-            "schema_version": 1,
-            "id": rw_app_id,
-            "name": "DomWriter",
+            "name": other_app_id,
             "version": "1.0.0",
-            "entry": "index.html",
-            "capabilities": [CAP_DOMAINS_READ, CAP_DOMAINS_MANAGE]
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": "OtherDom",
+                "icon": "assets/icon.svg",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_DOMAINS_READ, "reason": "Read app child domains" },
+                    { "id": CAP_DOMAINS_MANAGE, "reason": "Write app child domains" }
+                ]
+            }
         }),
-        &[("index.html", b"<html>rw</html>")],
+        &[("index.html", b"<html>other</html>")],
     )
     .await;
-
-    h.pm.install_or_update_package(
-        space,
-        Some(space),
-        ro_app_id,
-        vec![],
-        vec![CAP_DOMAINS_READ.to_owned()],
-        PackageAvailabilityScope::SpaceScoped,
-        1_000,
-    )
-    .await
-    .expect("install ro app");
-    h.pm.install_or_update_package(
-        space,
-        Some(space),
-        rw_app_id,
-        vec![],
-        vec![CAP_DOMAINS_READ.to_owned(), CAP_DOMAINS_MANAGE.to_owned()],
-        PackageAvailabilityScope::SpaceScoped,
-        1_000,
-    )
-    .await
-    .expect("install rw app");
 
     let desktop =
         h.pm.spawn_desktop(space, TargetKind::SpaceGraphical)
             .await
             .expect("spawn desktop");
+
+    // Install `app_id` with full package caps; `reader` surface unit narrows to `CAP_DOMAINS_READ`
+    // while `manager` service unit holds `CAP_DOMAINS_READ + CAP_DOMAINS_MANAGE`.
+    h.pm.install_or_update_package(
+        space,
+        Some(space),
+        app_id,
+        vec![],
+        vec![
+            CAP_SERVICE_BACKGROUND.to_owned(),
+            CAP_DOMAINS_READ.to_owned(),
+            CAP_DOMAINS_MANAGE.to_owned(),
+        ],
+        PackageAvailabilityScope::SpaceScoped,
+        1_000,
+    )
+    .await
+    .expect("install dom app");
     let ro_proc =
-        h.pm.spawn_app_from(desktop.pid, None, ro_app_id)
+        h.pm.spawn_app_from(desktop.pid, None, app_id)
             .await
-            .expect("spawn ro app");
-    let rw_proc =
-        h.pm.spawn_app_from(desktop.pid, None, rw_app_id)
+            .expect("spawn ro surface unit");
+    let (rw_pid, _) =
+        h.pm.ensure_service_unit_running(space, None, app_id, "manager")
             .await
-            .expect("spawn rw app");
+            .expect("spawn rw manager unit");
+
+    h.pm.install_or_update_package(
+        space,
+        Some(space),
+        other_app_id,
+        vec![],
+        vec![CAP_DOMAINS_READ.to_owned(), CAP_DOMAINS_MANAGE.to_owned()],
+        PackageAvailabilityScope::SpaceScoped,
+        1_200,
+    )
+    .await
+    .expect("install other app");
+    let other_proc =
+        h.pm.spawn_app_from(desktop.pid, None, other_app_id)
+            .await
+            .expect("spawn other app");
+
+    // Foreign package MUST be denied mounting another package's tagged child domain.
+    assert_eq!(
+        h.pm.mount_child_domain(other_proc.pid, child_domain, None, false)
+            .await
+            .expect_err("foreign package must not mount another package's child domain"),
+        VfsError::PermissionDenied
+    );
 
     // Request writable=true from read-only PID -> MUST downgrade to writable=false and reject writes!
     let (ro_mp, ro_writable) =
@@ -303,7 +406,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
 
     // Request writable=true from manage-capable PID -> MUST succeed and allow writes!
     let (rw_mp, rw_writable) =
-        h.pm.mount_child_domain(rw_proc.pid, child_domain, None, true)
+        h.pm.mount_child_domain(rw_pid, child_domain, None, true)
             .await
             .expect("mount child for rw");
     assert!(
@@ -311,7 +414,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
         "CAP_DOMAINS_MANAGE PID should get writable mount"
     );
     let rw_file = VfsPath::parse(&format!("{rw_mp}/ok.txt")).expect("p");
-    h.pm.process(rw_proc.pid)
+    h.pm.process(rw_pid)
         .expect("proc")
         .namespace
         .write(&rw_file, b"authorized")
@@ -349,47 +452,80 @@ async fn a2_reconcile_personal_bookmarks_cannot_escalate_local_grants() {
     let app_existing = "org.example.existing";
     let app_remote_only = "org.example.remoteonly";
 
-    let manifest_existing = serde_json::json!({
-        "schema_version": 1,
-        "id": app_existing,
-        "name": "Existing App",
+    let manifest_existing_pkg = serde_json::json!({
+        "name": app_existing,
         "version": "1.0.0",
-        "entry": "index.html",
-        "capabilities": [CAP_NET_HTTP, CAP_MEMBERS_READ],
-        "requested_mounts": [
-            { "mount_point": "/data", "space_subpath": "/", "writable": true }
-        ]
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "Existing App",
+            "icon": "assets/icon.svg",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": "Fetch remote API" },
+                { "id": CAP_MEMBERS_READ }
+            ],
+            "storage": {
+                "filesMounts": [
+                    { "mountPoint": "/docs", "subpath": "/", "writable": true, "reason": "Access space files" }
+                ]
+            }
+        }
     });
+    let manifest_existing = serde_json::to_value(
+        space_os::runtime_services::manifest::AppManifest::parse_validated(
+            manifest_existing_pkg.to_string().as_bytes(),
+            app_existing,
+            false,
+        )
+        .expect("parse existing"),
+    )
+    .expect("ser existing");
     write_space_app(
         &team_backend,
         app_existing,
-        &manifest_existing,
+        &manifest_existing_pkg,
         &[("index.html", b"<html>v1</html>")],
     )
     .await;
 
-    let manifest_remote = serde_json::json!({
-        "schema_version": 1,
-        "id": app_remote_only,
-        "name": "Remote Bookmark App",
+    let manifest_remote_pkg = serde_json::json!({
+        "name": app_remote_only,
         "version": "1.0.0",
-        "entry": "index.html",
-        "capabilities": [CAP_NET_HTTP],
-        "requested_mounts": [
-            { "mount_point": "/data", "space_subpath": "/", "writable": true }
-        ]
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "Remote Bookmark App",
+            "icon": "assets/icon.svg",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": "Fetch remote API" }
+            ],
+            "storage": {
+                "filesMounts": [
+                    { "mountPoint": "/docs", "subpath": "/", "writable": true, "reason": "Access space files" }
+                ]
+            }
+        }
     });
+    let manifest_remote = serde_json::to_value(
+        space_os::runtime_services::manifest::AppManifest::parse_validated(
+            manifest_remote_pkg.to_string().as_bytes(),
+            app_remote_only,
+            false,
+        )
+        .expect("parse remote"),
+    )
+    .expect("ser remote");
     write_space_app(
         &team_backend,
         app_remote_only,
-        &manifest_remote,
+        &manifest_remote_pkg,
         &[("index.html", b"<html>remote</html>")],
     )
     .await;
 
-    // Locally install `app_existing` with ZERO capabilities and a READ-ONLY `/data` mount scoped to `/docs`.
+    // Locally install `app_existing` with ZERO capabilities and a READ-ONLY `/docs` mount scoped to `/docs`.
     let initial_mount = ApprovedMount {
-        mount_point: "/data".to_owned(),
+        mount_point: "/docs".to_owned(),
         space_subpath: "/docs".to_owned(),
         writable: false,
     };
@@ -432,11 +568,11 @@ async fn a2_reconcile_personal_bookmarks_cannot_escalate_local_grants() {
                 "updated_at_ms": 9_999,
                 "removed": false,
                 "approved_mounts": [
-                    { "mount_point": "/data", "space_subpath": "/", "writable": true }
+                    { "mount_point": "/docs", "space_subpath": "/", "writable": true }
                 ],
                 "space_approved_mounts": {
                     team_hex.clone(): [
-                        { "mount_point": "/data", "space_subpath": "/", "writable": true }
+                        { "mount_point": "/docs", "space_subpath": "/", "writable": true }
                     ]
                 },
                 "approved_capabilities": [CAP_NET_HTTP, CAP_MEMBERS_READ],
@@ -453,11 +589,11 @@ async fn a2_reconcile_personal_bookmarks_cannot_escalate_local_grants() {
                 "updated_at_ms": 9_999,
                 "removed": false,
                 "approved_mounts": [
-                    { "mount_point": "/data", "space_subpath": "/", "writable": true }
+                    { "mount_point": "/docs", "space_subpath": "/", "writable": true }
                 ],
                 "space_approved_mounts": {
                     team_hex.clone(): [
-                        { "mount_point": "/data", "space_subpath": "/", "writable": true }
+                        { "mount_point": "/docs", "space_subpath": "/", "writable": true }
                     ]
                 },
                 "approved_capabilities": [CAP_NET_HTTP],
@@ -510,7 +646,7 @@ async fn a2_reconcile_personal_bookmarks_cannot_escalate_local_grants() {
     write_space_app(
         &team_backend,
         app_existing,
-        &manifest_existing,
+        &manifest_existing_pkg,
         &[("index.html", b"<html>v2</html>")],
     )
     .await;
@@ -535,11 +671,11 @@ async fn a2_reconcile_personal_bookmarks_cannot_escalate_local_grants() {
                 "updated_at_ms": 19_999,
                 "removed": false,
                 "approved_mounts": [
-                    { "mount_point": "/data", "space_subpath": "/", "writable": true }
+                    { "mount_point": "/docs", "space_subpath": "/", "writable": true }
                 ],
                 "space_approved_mounts": {
                     team_hex.clone(): [
-                        { "mount_point": "/data", "space_subpath": "/", "writable": true }
+                        { "mount_point": "/docs", "space_subpath": "/", "writable": true }
                     ]
                 },
                 "approved_capabilities": [CAP_NET_HTTP, CAP_MEMBERS_READ],
@@ -587,11 +723,11 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
         .expect("init space");
     let backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space);
     backend
-        .mkdir(&VfsPath::parse("/docs").expect("p"))
+        .mkdir(&VfsPath::parse("/files/docs").expect("p"))
         .await
         .expect("mkdir docs");
     backend
-        .mkdir(&VfsPath::parse("/secret").expect("p"))
+        .mkdir(&VfsPath::parse("/files/secret").expect("p"))
         .await
         .expect("mkdir secret");
 
@@ -600,31 +736,40 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
         &backend,
         app_id,
         &serde_json::json!({
-            "schema_version": 1,
-            "id": app_id,
-            "name": "MultiUnit",
+            "name": app_id,
             "version": "1.0.0",
-            "entry": "ui.html",
-            "units": [
-                {
-                    "id": "ui",
-                    "kind": "surface",
-                    "entry": "ui.html",
-                    "capabilities": [CAP_MEMBERS_READ],
-                    "requested_mounts": [
-                        { "mount_point": "/docs", "space_subpath": "/docs", "writable": false }
-                    ]
-                },
-                {
-                    "id": "bg",
-                    "kind": "service",
-                    "entry": "worker.js",
-                    "capabilities": [CAP_SERVICE_BACKGROUND, CAP_NET_HTTP],
-                    "requested_mounts": [
-                        { "mount_point": "/secret", "space_subpath": "/secret", "writable": true }
-                    ]
-                }
-            ]
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": "MultiUnit",
+                "icon": "assets/icon.svg",
+                "units": [
+                    {
+                        "id": "ui",
+                        "kind": "surface",
+                        "entry": "ui.html",
+                        "capabilities": [{ "id": CAP_MEMBERS_READ }],
+                        "storage": {
+                            "filesMounts": [
+                                { "mountPoint": "/docs", "subpath": "/docs", "writable": false, "reason": "Read docs" }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "bg",
+                        "kind": "service",
+                        "entry": "worker.js",
+                        "capabilities": [
+                            { "id": CAP_SERVICE_BACKGROUND, "reason": "Run background worker" },
+                            { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": "Sync external API" }
+                        ],
+                        "storage": {
+                            "filesMounts": [
+                                { "mountPoint": "/secret", "subpath": "/secret", "writable": true, "reason": "Write secrets" }
+                            ]
+                        }
+                    }
+                ]
+            }
         }),
         &[
             ("ui.html", b"<html>surface</html>"),
@@ -945,11 +1090,14 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     let app_id = "org.example.atomicpkg";
 
     let manifest_v1 = serde_json::json!({
-        "schema_version": 1,
-        "id": app_id,
-        "name": "AtomicPkg",
+        "name": app_id,
         "version": "1.0.0",
-        "entry": "index.html"
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "AtomicPkg",
+            "icon": "assets/icon.svg",
+            "entry": "index.html"
+        }
     });
     write_space_app(
         &backend,
@@ -1022,11 +1170,14 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
 
     // 3. Attempt update to a broken v2 (missing entry file) -> MUST fail while keeping v1 intact!
     let broken_manifest = serde_json::json!({
-        "schema_version": 1,
-        "id": app_id,
-        "name": "AtomicPkg",
+        "name": app_id,
         "version": "2.0.0-broken",
-        "entry": "does_not_exist.html"
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "AtomicPkg",
+            "icon": "assets/icon.svg",
+            "entry": "does_not_exist.html"
+        }
     });
     write_space_app(&backend, app_id, &broken_manifest, &[]).await;
     let update_err =
@@ -1055,11 +1206,14 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
 
     // 4. Clean update to valid v2 -> succeeds, serves v2 HTML, and prunes superseded v1 directory!
     let manifest_v2 = serde_json::json!({
-        "schema_version": 1,
-        "id": app_id,
-        "name": "AtomicPkg",
+        "name": app_id,
         "version": "2.0.0",
-        "entry": "index.html"
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "AtomicPkg",
+            "icon": "assets/icon.svg",
+            "entry": "index.html"
+        }
     });
     write_space_app(
         &backend,
@@ -1274,20 +1428,25 @@ async fn personal_scope_widening_and_desktop_binding_isolation() {
 
     let app_id = "org.example.scope";
     let manifest = serde_json::json!({
-        "schema_version": 1,
-        "id": app_id,
-        "name": "ScopeTest",
+        "name": app_id,
         "version": "1.0.0",
-        "entry": "index.html",
-        "units": [
-            {
-                "id": "main",
-                "kind": "surface",
-                "entry": "index.html",
-                "provides": [CONTRACT_SURFACE_DESKTOP],
-                "capabilities": [CAP_PUBSUB_WATCH, CAP_PKG_MANAGE]
-            }
-        ]
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "ScopeTest",
+            "icon": "assets/icon.svg",
+            "units": [
+                {
+                    "id": "main",
+                    "kind": "surface",
+                    "entry": "index.html",
+                    "provides": [CONTRACT_SURFACE_DESKTOP],
+                    "capabilities": [
+                        { "id": CAP_PUBSUB_WATCH },
+                        { "id": CAP_PKG_MANAGE, "reason": "Manage packages" }
+                    ]
+                }
+            ]
+        }
     });
     write_space_app(
         &backend_a,
@@ -1446,24 +1605,31 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
 
     // 1. Conflicting mount_point subpaths across units MUST be rejected by manifest validation
     let conflicting_manifest = serde_json::json!({
-        "schema_version": 1,
-        "id": "org.example.conflict",
-        "name": "Conflict",
+        "name": "org.example.conflict",
         "version": "1.0.0",
-        "units": [
-            {
-                "id": "ui",
-                "kind": "surface",
-                "entry": "ui.html",
-                "requested_mounts": [{ "mount_point": "/shared", "space_subpath": "/a", "writable": false }]
-            },
-            {
-                "id": "svc",
-                "kind": "service",
-                "entry": "svc.js",
-                "requested_mounts": [{ "mount_point": "/shared", "space_subpath": "/b", "writable": false }]
-            }
-        ]
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "Conflict",
+            "icon": "assets/icon.svg",
+            "units": [
+                {
+                    "id": "ui",
+                    "kind": "surface",
+                    "entry": "ui.html",
+                    "storage": {
+                        "filesMounts": [{ "mountPoint": "/shared", "subpath": "/a", "writable": false }]
+                    }
+                },
+                {
+                    "id": "svc",
+                    "kind": "service",
+                    "entry": "svc.js",
+                    "storage": {
+                        "filesMounts": [{ "mountPoint": "/shared", "subpath": "/b", "writable": false }]
+                    }
+                }
+            ]
+        }
     });
     assert!(
         AppManifest::parse_validated(
@@ -1477,25 +1643,28 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
 
     // 2. derived_file_handlers collects ONLY Surface units (never Service/Oneshot)
     let multi_manifest = serde_json::json!({
-        "schema_version": 1,
-        "id": "org.example.multi",
-        "name": "Multi",
+        "name": "org.example.multi",
         "version": "1.0.0",
-        "units": [
-            {
-                "id": "ui",
-                "kind": "surface",
-                "entry": "ui.html",
-                "triggers": [{ "kind": "intent", "id": "surface-open", "actions": ["view"], "extensions": [".txt"] }]
-            },
-            {
-                "id": "worker",
-                "kind": "oneshot",
-                "entry": "worker.js",
-                "capabilities": [CAP_SERVICE_BACKGROUND],
-                "triggers": [{ "kind": "intent", "id": "bg-intent", "actions": ["view"], "extensions": [".md"] }]
-            }
-        ]
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "Multi",
+            "icon": "assets/icon.svg",
+            "units": [
+                {
+                    "id": "ui",
+                    "kind": "surface",
+                    "entry": "ui.html",
+                    "triggers": [{ "kind": "intent", "id": "surface-open", "actions": ["view"], "extensions": [".txt"] }]
+                },
+                {
+                    "id": "worker",
+                    "kind": "oneshot",
+                    "entry": "worker.js",
+                    "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": "Run oneshot task" }],
+                    "triggers": [{ "kind": "intent", "id": "bg-intent", "actions": ["view"], "extensions": [".md"] }]
+                }
+            ]
+        }
     });
     let parsed = AppManifest::parse_validated(
         multi_manifest.to_string().as_bytes(),

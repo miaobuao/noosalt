@@ -1,7 +1,7 @@
 /**
  * Self-contained E2EE Agent configuration store backed directly by Noosalt VFS
- * (`/home/config/providers.json` & `/home/config/mcp.json` in Personal Space,
- * falling back to `/var/config/` when `/home` is unavailable).
+ * (`/data/config/providers.json` & `/data/config/mcp.json` in Personal Space,
+ * falling back to `/var/config/` when `/data` is unavailable).
  *
  * Uses `vfs.readTips` + `vfs.mergeWrite` for deterministic multi-device merge
  * (last-writer-wins per record id by `updatedAtMs` + tombstone preservation).
@@ -387,7 +387,7 @@ interface VersionedConfigDoc<T> {
 }
 
 function configRoot(hasHomeMount: boolean): string {
-  return hasHomeMount ? "/home/config" : "/var/config";
+  return hasHomeMount ? "/data/config" : "/var/config";
 }
 
 function mergeByIdLww<T extends { id: string; updatedAtMs: number }>(

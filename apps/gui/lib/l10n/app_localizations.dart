@@ -2204,11 +2204,35 @@ abstract class AppLocalizations {
   /// **'Send outbound HTTP requests via Host proxy'**
   String get capNetHttp;
 
-  /// No description provided for @capHomeAgent.
+  /// No description provided for @httpHostApprovalTitle.
   ///
   /// In en, this message translates to:
-  /// **'Sync encrypted Agent data in Personal Space'**
-  String get capHomeAgent;
+  /// **'Allow network access?'**
+  String get httpHostApprovalTitle;
+
+  /// No description provided for @httpHostApprovalSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'{app} wants to connect to {endpoint}.'**
+  String httpHostApprovalSubtitle(String app, String endpoint);
+
+  /// No description provided for @httpHostApprovalAllowOnce.
+  ///
+  /// In en, this message translates to:
+  /// **'Allow once'**
+  String get httpHostApprovalAllowOnce;
+
+  /// No description provided for @httpHostApprovalAlwaysAllow.
+  ///
+  /// In en, this message translates to:
+  /// **'Always allow'**
+  String get httpHostApprovalAlwaysAllow;
+
+  /// No description provided for @httpHostApprovalDeny.
+  ///
+  /// In en, this message translates to:
+  /// **'Deny'**
+  String get httpHostApprovalDeny;
 
   /// No description provided for @standaloneContextCount.
   ///

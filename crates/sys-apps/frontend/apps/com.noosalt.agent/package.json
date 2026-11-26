@@ -1,8 +1,41 @@
 {
-  "name": "@noosalt/app-agent",
+  "name": "com.noosalt.agent",
   "version": "0.1.0",
+  "description": "Cross-Space AI workspace companion with E2EE Personal Home sync",
   "private": true,
   "type": "module",
+  "noosalt": {
+    "schemaVersion": 1,
+    "displayName": "Agent",
+    "icon": "assets/icon.svg",
+    "scope": "home",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "entry": "index.html",
+        "uiKit": true,
+        "launchType": "singleton",
+        "storage": {
+          "domainData": {
+            "writable": true,
+            "reason": "Store E2EE sessions, provider settings, skills, and extensions in Personal Home"
+          }
+        },
+        "capabilities": [
+          {
+            "id": "com.noosalt.net@1:http",
+            "hosts": ["*"],
+            "reason": "Connect to user-configured LLM APIs and remote MCP servers"
+          },
+          {
+            "id": "com.noosalt.shell@1",
+            "reason": "Run sandboxed shell commands on mounted Space folders"
+          }
+        ]
+      }
+    ]
+  },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.6.0",
     "@earendil-works/pi-ai": "1.6.0",

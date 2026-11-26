@@ -178,15 +178,10 @@ export function PackageCard(props: PackageCardProps) {
     </div>
   );
 
-  const heroBgStyle = () => {
-    const accent =
-      props.pkg.accent && /^#[0-9a-fA-F]{6}$/.test(props.pkg.accent)
-        ? props.pkg.accent
-        : "#6366f1";
-    return {
-      background: `linear-gradient(140deg, color-mix(in srgb, ${accent} 13%, var(--ns-surface-low)) 0%, var(--ns-surface-low) 64%, color-mix(in srgb, var(--ns-primary) 5%, var(--ns-surface-low)) 100%)`,
-    };
-  };
+  const heroBgStyle = () => ({
+    background:
+      "linear-gradient(140deg, color-mix(in srgb, var(--ns-primary) 13%, var(--ns-surface-low)) 0%, var(--ns-surface-low) 64%, color-mix(in srgb, var(--ns-primary) 5%, var(--ns-surface-low)) 100%)",
+  });
 
   return (
     <Show
@@ -209,7 +204,6 @@ export function PackageCard(props: PackageCardProps) {
           <AppIcon
             appId={props.pkg.appId}
             iconDataUrl={props.pkg.iconDataUrl}
-            accent={props.pkg.accent}
             size={56}
             radius={15}
             class="shrink-0"
@@ -260,7 +254,6 @@ export function PackageCard(props: PackageCardProps) {
           <AppIcon
             appId={props.pkg.appId}
             iconDataUrl={props.pkg.iconDataUrl}
-            accent={props.pkg.accent}
             size={56}
             radius={15}
             class="shrink-0"

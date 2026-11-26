@@ -1,8 +1,34 @@
 {
-  "name": "@noosalt/app-app-store",
+  "name": "com.noosalt.app-store",
   "version": "0.1.0",
+  "description": "Manage installed Space applications and default contract/file bindings",
   "private": true,
   "type": "module",
+  "noosalt": {
+    "schemaVersion": 1,
+    "displayName": "App Store",
+    "icon": "assets/icon.svg",
+    "scope": "space",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "entry": "index.html",
+        "uiKit": true,
+        "launchType": "singleton",
+        "capabilities": [
+          {
+            "id": "com.noosalt.pkg@1:manage",
+            "reason": "Install, update, and uninstall Space applications"
+          },
+          {
+            "id": "com.noosalt.bindings@1",
+            "reason": "Configure default file and contract handlers"
+          }
+        ]
+      }
+    ]
+  },
   "dependencies": {
     "@noosalt/sdk": "workspace:*",
     "@noosalt/sdk-solid": "workspace:*",

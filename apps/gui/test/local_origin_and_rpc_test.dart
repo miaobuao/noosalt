@@ -64,6 +64,14 @@ class _StubUiDelegate implements HostUiDelegate {
     )
     onConfirm,
   }) async => null;
+
+  @override
+  Future<HttpHostApprovalResult?> showHttpHostApproval({
+    required String appName,
+    required String scheme,
+    required String host,
+    required int port,
+  }) async => null;
 }
 
 class _RpcTestGateway implements ClientGateway {
@@ -189,8 +197,9 @@ class _RpcTestGateway implements ClientGateway {
     kind: ProcessKindDto.gui,
     appId: 'com.noosalt.desktop',
     name: 'Desktop',
+    scope: DomainKindDto.space,
     uiKit: true,
-    launchMode: LaunchModeDto.singleInstance,
+    launchType: LaunchTypeDto.singleton,
     builtIn: true,
     treeHashHex: '00',
     entryPath: '/app/index.html',
@@ -209,6 +218,7 @@ class _RpcTestGateway implements ClientGateway {
       capIntentOpen,
       capBindingsManage,
     ],
+    httpHosts: const [],
   );
 
   @override
@@ -226,8 +236,9 @@ class _RpcTestGateway implements ClientGateway {
       kind: ProcessKindDto.gui,
       appId: appId,
       name: appId,
+      scope: DomainKindDto.space,
       uiKit: true,
-      launchMode: LaunchModeDto.multiInstance,
+      launchType: LaunchTypeDto.multiton,
       builtIn: true,
       treeHashHex: '11',
       entryPath: '/app/index.html',
@@ -241,6 +252,7 @@ class _RpcTestGateway implements ClientGateway {
         ),
       ],
       mounts: const [],
+      httpHosts: const [],
       capabilities: const [
         capIntentOpen,
         capIntentSaveAs,

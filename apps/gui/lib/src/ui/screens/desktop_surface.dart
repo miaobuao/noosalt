@@ -554,6 +554,23 @@ class DesktopSurfaceState extends State<DesktopSurface>
   });
 
   @override
+  Future<HttpHostApprovalResult?> showHttpHostApproval({
+    required String appName,
+    required String scheme,
+    required String host,
+    required int port,
+  }) => _withModalOverlay(() async {
+    if (!mounted) return null;
+    return showHttpHostApprovalModal(
+      context,
+      appName: appName,
+      scheme: scheme,
+      host: host,
+      port: port,
+    );
+  });
+
+  @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;

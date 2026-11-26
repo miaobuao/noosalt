@@ -336,7 +336,14 @@ fn validate_safe_rel_entry(entry: &str, manifest_path: &Path) -> PathBuf {
 }
 
 fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
-    let manifest_path = app_dir.join("manifest.json");
+    let manifest_path = app_dir.join("package.json");
+    let legacy_path = app_dir.join("manifest.json");
+    if legacy_path.exists() {
+        panic!(
+            "legacy manifest.json is forbidden in {}: use unified package.json",
+            app_dir.display()
+        );
+    }
     let raw = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
     let parsed = JsonParser::new(&raw)
@@ -345,31 +352,22 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
     let obj = match parsed {
         JsonValue::Object(map) => map,
         _ => panic!(
-            "invalid manifest {}: root value must be a JSON object",
+            "invalid package.json {}: root value must be a JSON object",
             manifest_path.display()
         ),
     };
 
-    match obj.get("schema_version") {
-        Some(JsonValue::Int(1)) => {}
-        other => panic!(
-            "invalid manifest {}: schema_version must be integer 1, got {:?}",
-            manifest_path.display(),
-            other
-        ),
-    }
-
-    let id = match obj.get("id") {
+    let id = match obj.get("name") {
         Some(JsonValue::Str(s)) => s.as_str(),
         other => panic!(
-            "invalid manifest {}: id must be a string, got {:?}",
+            "invalid package.json {}: name must be a string, got {:?}",
             manifest_path.display(),
             other
         ),
     };
     if id != dir_name {
         panic!(
-            "invalid manifest {}: id {:?} does not match directory name {:?}",
+            "invalid package.json {}: name {:?} does not match directory name {:?}",
             manifest_path.display(),
             id,
             dir_name
@@ -377,29 +375,80 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
     }
     if !is_valid_reverse_dns_id(id) {
         panic!(
-            "invalid manifest {}: id {:?} is not a valid reverse-DNS identifier",
+            "invalid package.json {}: name {:?} is not a valid reverse-DNS identifier",
             manifest_path.display(),
             id
         );
     }
+    match obj.get("version") {
+        Some(JsonValue::Str(s)) if !s.is_empty() => {}
+        other => panic!(
+            "invalid package.json {}: version must be a non-empty string, got {:?}",
+            manifest_path.display(),
+            other
+        ),
+    }
+
+    let noosalt_obj = match obj.get("noosalt") {
+        Some(JsonValue::Object(map)) => map,
+        other => panic!(
+            "invalid package.json {}: noosalt must be a JSON object, got {:?}",
+            manifest_path.display(),
+            other
+        ),
+    };
+
+    match noosalt_obj.get("schemaVersion") {
+        Some(JsonValue::Int(1)) => {}
+        other => panic!(
+            "invalid package.json {}: noosalt.schemaVersion must be integer 1, got {:?}",
+            manifest_path.display(),
+            other
+        ),
+    }
+
+    if noosalt_obj.contains_key("accent") {
+        panic!(
+            "invalid package.json {}: deprecated noosalt.accent field is forbidden",
+            manifest_path.display()
+        );
+    }
+
+    let icon_rel = match noosalt_obj.get("icon") {
+        Some(JsonValue::Str(s)) => validate_safe_rel_entry(s, &manifest_path),
+        other => panic!(
+            "invalid package.json {}: noosalt.icon must be a non-empty relative path, got {:?}",
+            manifest_path.display(),
+            other
+        ),
+    };
+    let icon_target = app_dir.join(&icon_rel);
+    if !icon_target.is_file() {
+        panic!(
+            "invalid package.json {}: declared noosalt.icon {:?} does not exist at {}",
+            manifest_path.display(),
+            icon_rel,
+            icon_target.display()
+        );
+    }
 
     let mut declared_entries: Vec<String> = Vec::new();
-    if let Some(top_entry) = obj.get("entry") {
+    if let Some(top_entry) = noosalt_obj.get("entry") {
         match top_entry {
             JsonValue::Str(s) => declared_entries.push(s.clone()),
             other => panic!(
-                "invalid manifest {}: top-level entry must be a string, got {:?}",
+                "invalid package.json {}: noosalt.entry must be a string, got {:?}",
                 manifest_path.display(),
                 other
             ),
         }
     }
 
-    if let Some(units_val) = obj.get("units") {
+    if let Some(units_val) = noosalt_obj.get("units") {
         let units = match units_val {
             JsonValue::Array(arr) if !arr.is_empty() => arr,
             _ => panic!(
-                "invalid manifest {}: units must be a non-empty array",
+                "invalid package.json {}: noosalt.units must be a non-empty array",
                 manifest_path.display()
             ),
         };
@@ -407,14 +456,14 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
             let unit_obj = match unit {
                 JsonValue::Object(m) => m,
                 _ => panic!(
-                    "invalid manifest {}: units[{idx}] must be an object",
+                    "invalid package.json {}: noosalt.units[{idx}] must be an object",
                     manifest_path.display()
                 ),
             };
             match unit_obj.get("entry") {
                 Some(JsonValue::Str(s)) => declared_entries.push(s.clone()),
                 other => panic!(
-                    "invalid manifest {}: units[{idx}].entry must be a string, got {:?}",
+                    "invalid package.json {}: noosalt.units[{idx}].entry must be a string, got {:?}",
                     manifest_path.display(),
                     other
                 ),
@@ -424,7 +473,7 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
 
     if declared_entries.is_empty() {
         panic!(
-            "invalid manifest {}: no entry declared (expected top-level entry or units[*].entry)",
+            "invalid package.json {}: no entry declared (expected noosalt.entry or noosalt.units[*].entry)",
             manifest_path.display()
         );
     }
@@ -434,7 +483,7 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
         let target = app_dir.join(&rel);
         if !target.is_file() {
             panic!(
-                "invalid manifest {}: declared entry {:?} does not exist at {}",
+                "invalid package.json {}: declared entry {:?} does not exist at {}",
                 manifest_path.display(),
                 entry,
                 target.display()
@@ -556,15 +605,15 @@ fn main() {
         "skills/noosalt-architecture/SKILL.md",
         "skills/agent-extensions/SKILL.md",
         "skills/mcp-usage/SKILL.md",
-        "apps/com.noosalt.desktop/manifest.json",
-        "apps/com.noosalt.files/manifest.json",
-        "apps/com.noosalt.chat/manifest.json",
-        "apps/com.noosalt.markdown/manifest.json",
-        "apps/com.noosalt.text-editor/manifest.json",
-        "apps/com.noosalt.members/manifest.json",
-        "apps/com.noosalt.app-store/manifest.json",
-        "apps/com.noosalt.terminal/manifest.json",
-        "apps/com.noosalt.agent/manifest.json",
+        "apps/com.noosalt.desktop/package.json",
+        "apps/com.noosalt.files/package.json",
+        "apps/com.noosalt.chat/package.json",
+        "apps/com.noosalt.markdown/package.json",
+        "apps/com.noosalt.text-editor/package.json",
+        "apps/com.noosalt.members/package.json",
+        "apps/com.noosalt.app-store/package.json",
+        "apps/com.noosalt.terminal/package.json",
+        "apps/com.noosalt.agent/package.json",
     ];
     for rel in required {
         if !dist_dir.join(rel).is_file() {
@@ -688,7 +737,7 @@ fn main() {
     writeln!(out, "#[cfg(feature = \"web-lazy-assets\")]").unwrap();
     writeln!(out, "const SYSTEM_ASSETS: &[(&str, &[u8])] = &[").unwrap();
     for (vfs_path, _, _, abs_str) in &asset_entries {
-        if vfs_path.ends_with("/manifest.json") || vfs_path.ends_with("/assets/icon.svg") {
+        if vfs_path.ends_with("/package.json") || vfs_path.ends_with("/assets/icon.svg") {
             writeln!(out, "    ({vfs_path:?}, include_bytes!({abs_str:?})),").unwrap();
         }
     }

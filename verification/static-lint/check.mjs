@@ -544,8 +544,46 @@ export function checkSchemaVersion(manifests, rustFiles) {
       errors.push(`${relPath}: invalid JSON (${err.message})`);
       continue;
     }
-    if (parsed.schema_version !== 1) {
-      errors.push(`${relPath}: manifest schema_version must be 1, got ${JSON.stringify(parsed.schema_version)}`);
+    const noosalt = parsed.noosalt;
+    if (!noosalt || typeof noosalt !== 'object' || Array.isArray(noosalt)) {
+      errors.push(`${relPath}: package.json missing 'noosalt' metadata block`);
+      continue;
+    }
+    if (noosalt.schemaVersion !== 1) {
+      errors.push(`${relPath}: package.json noosalt.schemaVersion must be 1, got ${JSON.stringify(noosalt.schemaVersion)}`);
+    }
+    if (Object.prototype.hasOwnProperty.call(noosalt, 'accent')) {
+      errors.push(`${relPath}: deprecated noosalt.accent field is forbidden`);
+    }
+    if (typeof noosalt.icon !== 'string' || !noosalt.icon.trim() || noosalt.icon.includes('..') || noosalt.icon.startsWith('/')) {
+      errors.push(`${relPath}: package.json noosalt.icon must be a safe relative asset path`);
+    }
+    if (text.includes('com.noosalt.home@1:agent')) {
+      errors.push(`${relPath}: deprecated com.noosalt.home@1:agent capability is forbidden`);
+    }
+    const tier2Caps = new Set([
+      'com.noosalt.net@1:http',
+      'com.noosalt.wm@1',
+      'com.noosalt.pkg@1:manage',
+      'com.noosalt.shell@1:exec',
+      'com.noosalt.service@1:background',
+      'com.noosalt.domains@1:manage',
+    ]);
+    const capLists = [];
+    if (Array.isArray(noosalt.capabilities)) capLists.push(noosalt.capabilities);
+    if (Array.isArray(noosalt.units)) {
+      for (const u of noosalt.units) {
+        if (u && Array.isArray(u.capabilities)) capLists.push(u.capabilities);
+      }
+    }
+    for (const list of capLists) {
+      for (const cap of list) {
+        if (cap && typeof cap === 'object' && tier2Caps.has(cap.id)) {
+          if (typeof cap.reason !== 'string' || !cap.reason.trim()) {
+            errors.push(`${relPath}: tier-2 capability '${cap.id}' requires a non-empty reason`);
+          }
+        }
+      }
     }
   }
   for (const { relPath, text } of rustFiles) {
@@ -555,6 +593,9 @@ export function checkSchemaVersion(manifests, rustFiles) {
       if (value !== 1) {
         errors.push(`${relPath}: non-test schema_version literal must be 1, got ${m[1]}`);
       }
+    }
+    if (relPath !== 'crates/gui-bridge/src/frb_generated.rs' && clean.includes('com.noosalt.home@1:agent')) {
+      errors.push(`${relPath}: deprecated com.noosalt.home@1:agent capability is forbidden in Rust`);
     }
   }
   return errors;
@@ -954,8 +995,13 @@ export function runAllStaticLintChecks(repoRoot = root) {
 
   const appsRoot = join(repoRoot, 'crates/sys-apps/frontend/apps');
   const appDirs = readdirSync(appsRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+  const legacyManifestErrors = [];
   const manifests = appDirs.map((id) => {
-    const full = join(appsRoot, id, 'manifest.json');
+    const legacy = join(appsRoot, id, 'manifest.json');
+    if (existsSync(legacy)) {
+      legacyManifestErrors.push(`${relative(repoRoot, legacy).replaceAll('\\', '/')}: legacy manifest.json is forbidden; use unified package.json`);
+    }
+    const full = join(appsRoot, id, 'package.json');
     return {
       id,
       relPath: relative(repoRoot, full).replaceAll('\\', '/'),
@@ -1001,6 +1047,7 @@ export function runAllStaticLintChecks(repoRoot = root) {
   const miseTomlText = readFileSync(join(repoRoot, 'mise.toml'), 'utf8');
 
   const allErrors = [
+    ...legacyManifestErrors,
     ...checkWorkspaceDag(wsPackages),
     ...checkCrateLintParity(rootTomlText, memberManifests),
     ...checkPanicFreeCrates(crateLibs),

@@ -214,4 +214,50 @@ export const CODE_SECURITY_MUTATIONS = [
       'history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_permutations',
     ],
   },
+  {
+    id: 'l1-app-tag-write-once-bypass',
+    layer: 'L1',
+    invariant: 'SetDomainMeta.app_tag MUST remain write-once once initialized',
+    file: 'crates/replica-kernel/src/domain.rs',
+    before: `                if let Some(existing) = &self.app_tag {
+                    if app_tag.as_deref() != Some(existing.as_str()) {
+                        return Err(KernelError::Unauthorized);
+                    }
+                }`,
+    after: `                if let Some(existing) = &self.app_tag {
+                    let _ = existing;
+                    next_app_tag = app_tag.clone();
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'domain_meta_app_tag_bounds_non_empty_and_write_once',
+    ],
+  },
+  {
+    id: 'l4-domains-app-tag-isolation-bypass',
+    layer: 'L4',
+    invariant: 'mount_child_domain MUST enforce matching PackageRef domain_local_key app_tag',
+    file: 'crates/space-os/src/runtime_services/process.rs',
+    before: `        let expected_tag = proc_ref.package_ref.domain_local_key();
+        if info.app_tag.as_deref() != Some(expected_tag.as_str()) {
+            return Err(VfsError::PermissionDenied);
+        }`,
+    after: `        let expected_tag = proc_ref.package_ref.domain_local_key();
+        if false && info.app_tag.as_deref() != Some(expected_tag.as_str()) {
+            return Err(VfsError::PermissionDenied);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'abi_security_hardening',
+      'a1_mount_child_domain_writable_requires_domains_manage_capability',
+    ],
+  },
 ];

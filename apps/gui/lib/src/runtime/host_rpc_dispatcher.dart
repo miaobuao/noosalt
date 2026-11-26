@@ -20,7 +20,6 @@ const String capShellExec = 'com.noosalt.shell@1';
 const String capMembersRead = 'com.noosalt.members@1:read';
 const String capMembersManage = 'com.noosalt.members@1:manage';
 const String capNetHttp = 'com.noosalt.net@1:http';
-const String capHomeAgent = 'com.noosalt.home@1:agent';
 
 class HostRpcException implements Exception {
   final ClientErrorCodeDto code;
@@ -143,6 +142,13 @@ abstract interface class HostUiDelegate {
       BigInt? expiresAtUnixSecs,
     )
     onConfirm,
+  });
+
+  Future<HttpHostApprovalResult?> showHttpHostApproval({
+    required String appName,
+    required String scheme,
+    required String host,
+    required int port,
   });
 }
 
@@ -344,7 +350,6 @@ class HostRpcDispatcher {
       'sourceSpaceHex': proc.sourceSpaceHex,
       'name': proc.name,
       'iconDataUrl': proc.iconDataUrl,
-      'accent': proc.accent,
       'kind': _processKindWire(proc.kind),
       'builtIn': proc.builtIn,
       'mounts': mountsToList(proc.mounts),
@@ -368,14 +373,15 @@ class HostRpcDispatcher {
     'sourceSpaceHex': p.sourceSpaceHex,
     'name': p.name,
     'iconDataUrl': p.iconDataUrl,
-    'accent': p.accent,
+    'scope': _domainKindWire(p.scope),
     'uiKit': p.uiKit,
-    'launchMode': _launchModeWire(p.launchMode),
+    'launchType': _launchTypeWire(p.launchType),
     'builtIn': p.builtIn,
     'treeHashHex': p.treeHashHex,
     'entryPath': p.entryPath,
     'mounts': mountsToList(p.mounts),
     'capabilities': p.capabilities,
+    'httpHosts': p.httpHosts,
     if (descriptor case LaunchNativeUrl(:final launchUrl))
       'launchUrl': launchUrl,
     if (descriptor case LaunchWebAttach(:final attachNonce))
@@ -533,9 +539,15 @@ class HostRpcDispatcher {
     return targetWire;
   }
 
-  String _launchModeWire(LaunchModeDto m) => switch (m) {
-    LaunchModeDto.singleInstance => 'single_instance',
-    LaunchModeDto.multiInstance => 'multi_instance',
+  String _launchTypeWire(LaunchTypeDto m) => switch (m) {
+    LaunchTypeDto.singleton => 'singleton',
+    LaunchTypeDto.specified => 'specified',
+    LaunchTypeDto.multiton => 'multiton',
+  };
+
+  String _domainKindWire(DomainKindDto k) => switch (k) {
+    DomainKindDto.space => 'space',
+    DomainKindDto.home => 'home',
   };
 
   String _processKindWire(ProcessKindDto k) => switch (k) {
@@ -571,7 +583,6 @@ class HostRpcDispatcher {
   String _unitActivationWire(UnitActivationDto a) => switch (a) {
     UnitActivationDto.manual => 'Manual',
     UnitActivationDto.onDemand => 'OnDemand',
-    UnitActivationDto.eager => 'Eager',
   };
 
   BindingScopeDto _parseBindingScope(String raw) => switch (raw) {
@@ -735,9 +746,9 @@ class HostRpcDispatcher {
     'entry': p.entry,
     'description': p.description,
     'iconDataUrl': p.iconDataUrl,
-    'accent': p.accent,
+    'scope': _domainKindWire(p.scope),
     'uiKit': p.uiKit,
-    'launchMode': _launchModeWire(p.launchMode),
+    'launchType': _launchTypeWire(p.launchType),
     'builtIn': p.builtIn,
     'availability':
         p.availability == PackageAvailabilityDto.global ? 'Global' : 'SpaceScoped',
@@ -745,6 +756,8 @@ class HostRpcDispatcher {
     'installStatus': _installStatusWire(p.installStatus),
     'installedHashHex': p.installedHashHex,
     'sourceHashHex': p.sourceHashHex,
+    'permissionSetHashHex': p.permissionSetHashHex,
+    'httpHosts': p.httpHosts,
     'requestedMounts': p.requestedMounts.map(_mountSpecToMap).toList(),
     'approvedMounts': p.approvedMounts.map(_mountSpecToMap).toList(),
     'requestedCapabilities': p.requestedCapabilities,
@@ -775,7 +788,8 @@ class HostRpcDispatcher {
             'id': u.id,
             'kind': _unitKindWire(u.kind),
             'activation': _unitActivationWire(u.activation),
-            'launchMode': _launchModeWire(u.launchMode),
+            'launchType': _launchTypeWire(u.launchType),
+            'exported': u.exported,
             'provides': u.provides,
           },
         )
@@ -879,9 +893,9 @@ class HostRpcDispatcher {
     sourceSpaceHex: cur.sourceSpaceHex,
     name: cur.name,
     iconDataUrl: cur.iconDataUrl,
-    accent: cur.accent,
+    scope: cur.scope,
     uiKit: cur.uiKit,
-    launchMode: cur.launchMode,
+    launchType: cur.launchType,
     builtIn: cur.builtIn,
     treeHashHex: cur.treeHashHex,
     entryPath: cur.entryPath,
@@ -889,7 +903,76 @@ class HostRpcDispatcher {
     appFiles: cur.appFiles,
     mounts: mounts,
     capabilities: cur.capabilities,
+    httpHosts: cur.httpHosts,
   );
+
+  Future<HostHttpTargetDecision> authorizeHttpTarget(
+    BigInt pid,
+    Uri uri, {
+    bool isRedirect = false,
+  }) async {
+    final targetApp = processForPid(pid);
+    if (targetApp == null) {
+      return const HostHttpTargetDecision.deny('Process is no longer active');
+    }
+    return _authorizeHttpTarget(pid, targetApp, uri, isRedirect: isRedirect);
+  }
+
+  Future<HostHttpTargetDecision> _authorizeHttpTarget(
+    BigInt pid,
+    LaunchedProcessDto targetApp,
+    Uri uri, {
+    bool isRedirect = false,
+  }) async {
+    final port = effectiveHttpPort(uri);
+    final decision = await controller.procCheckHttpTarget(
+      pid: pid,
+      scheme: uri.scheme.toLowerCase(),
+      host: uri.host,
+      port: port,
+      nodeId: nodeId,
+    );
+    switch (decision.kind) {
+      case HttpHostPolicyDecisionKindDto.allowed:
+        return HostHttpTargetDecision.allow(
+          allowExplicitLoopback: decision.isExplicitLoopback,
+        );
+      case HttpHostPolicyDecisionKindDto.denied:
+        return HostHttpTargetDecision.deny(
+          decision.reason ?? 'HTTP target denied by policy',
+        );
+      case HttpHostPolicyDecisionKindDto.requiresApproval:
+        if (isRedirect) {
+          return HostHttpTargetDecision.deny(
+            'Refused redirect to unapproved target "${uri.host}:$port"',
+          );
+        }
+        final reqHost = decision.host ?? uri.host;
+        final reqPort = decision.port ?? port;
+        final reqScheme = decision.scheme ?? uri.scheme.toLowerCase();
+        final choice = await uiDelegate.showHttpHostApproval(
+          appName: targetApp.name,
+          scheme: reqScheme,
+          host: reqHost,
+          port: reqPort,
+        );
+        if (choice == null) {
+          return HostHttpTargetDecision.deny(
+            'User denied HTTP access to $reqScheme://$reqHost:$reqPort',
+          );
+        }
+        await controller.procApproveHttpHost(
+          pid: pid,
+          host: reqHost,
+          port: reqPort,
+          persist: choice.persist,
+          nodeId: nodeId,
+        );
+        return HostHttpTargetDecision.allow(
+          allowExplicitLoopback: isPrivateOrReservedHostLiteral(reqHost),
+        );
+    }
+  }
 
   Future<void> _handleKilledPids(List<BigInt> killedPids) async {
     var desktopKilled = false;
@@ -2206,6 +2289,8 @@ class HostRpcDispatcher {
           streamId: streamId,
           request: prepared,
           body: params['body'],
+          targetPolicy: (uri, {bool isRedirect = false}) =>
+              _authorizeHttpTarget(pid, targetApp, uri, isRedirect: isRedirect),
           onMeta: (status, contentType) {
             transportDelegate.pushEvent(pid, 'http-stream', <String, Object?>{
               'streamId': streamId,

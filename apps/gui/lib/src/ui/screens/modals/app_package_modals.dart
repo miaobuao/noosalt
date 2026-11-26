@@ -56,9 +56,57 @@ String localizeAppCapability(AppLocalizations l10n, String capability) {
     'com.noosalt.pubsub@1:watch' => l10n.capPubsubWatch,
     'com.noosalt.pubsub@1:ephemeral' => l10n.capPubsubEphemeral,
     'com.noosalt.net@1:http' => l10n.capNetHttp,
-    'com.noosalt.home@1:agent' => l10n.capHomeAgent,
     _ => capability,
   };
+}
+
+class HttpHostApprovalResult {
+  final bool persist;
+
+  const HttpHostApprovalResult({required this.persist});
+}
+
+Future<HttpHostApprovalResult?> showHttpHostApprovalModal(
+  BuildContext context, {
+  required String appName,
+  required String scheme,
+  required String host,
+  required int port,
+}) {
+  return showDialog<HttpHostApprovalResult>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) {
+      final l10n = AppLocalizations.of(ctx)!;
+      final endpoint = '$scheme://$host:$port';
+      return AlertDialog(
+        key: const ValueKey('http_host_approval_dialog'),
+        title: Text(l10n.httpHostApprovalTitle),
+        content: Text(l10n.httpHostApprovalSubtitle(appName, endpoint)),
+        actions: [
+          TextButton(
+            key: const ValueKey('http_host_approval_deny'),
+            onPressed: () => Navigator.of(ctx).pop(null),
+            child: Text(l10n.httpHostApprovalDeny),
+          ),
+          OutlinedButton(
+            key: const ValueKey('http_host_approval_once'),
+            onPressed: () => Navigator.of(
+              ctx,
+            ).pop(const HttpHostApprovalResult(persist: false)),
+            child: Text(l10n.httpHostApprovalAllowOnce),
+          ),
+          FilledButton(
+            key: const ValueKey('http_host_approval_always'),
+            onPressed: () => Navigator.of(
+              ctx,
+            ).pop(const HttpHostApprovalResult(persist: true)),
+            child: Text(l10n.httpHostApprovalAlwaysAllow),
+          ),
+        ],
+      );
+    },
+  );
 }
 
 Future<PackageApprovalResult?> showPackageApprovalModal(
@@ -206,7 +254,6 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                     AppIconBadge(
                       appId: widget.summary.appId,
                       iconDataUrl: widget.summary.iconDataUrl,
-                      accent: widget.summary.accent,
                       size: 42,
                     ),
                     const SizedBox(width: 12),

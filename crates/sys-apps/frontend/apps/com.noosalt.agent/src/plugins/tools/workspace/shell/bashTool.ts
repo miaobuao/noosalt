@@ -15,7 +15,7 @@ export interface BashToolOptions {
   readOnly?: boolean;
 }
 
-export const BASH_TOOL_DESCRIPTION = `Execute a POSIX shell command (including ls, find, grep, cat, etc.) in the isolated namespace (sees mounted /ctx/* folders; /home and /var are hidden). Enforces a read-only VFS sandbox in plan and read-only modes. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first).`;
+export const BASH_TOOL_DESCRIPTION = `Execute a POSIX shell command (including ls, find, grep, cat, etc.) in the isolated namespace (sees mounted /ctx/* folders; /data and /var are hidden). Enforces a read-only VFS sandbox in plan and read-only modes. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first).`;
 
 export const BASH_TOOL_PARAMETERS = obj({
   command: str({ description: "POSIX shell command to execute" }),

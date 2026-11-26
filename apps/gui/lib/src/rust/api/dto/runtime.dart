@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'vfs.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 class ActiveOpenPreferenceDto {
   final BindingScopeDto scope;
@@ -76,6 +76,45 @@ class AppMountSpecDto {
           mountPoint == other.mountPoint &&
           spaceSubpath == other.spaceSubpath &&
           writable == other.writable;
+}
+
+class ApprovedHttpHostDto {
+  final String actorHex;
+  final String contextDomainHex;
+  final String packageRefKey;
+  final String unitId;
+  final String host;
+  final int port;
+
+  const ApprovedHttpHostDto({
+    required this.actorHex,
+    required this.contextDomainHex,
+    required this.packageRefKey,
+    required this.unitId,
+    required this.host,
+    required this.port,
+  });
+
+  @override
+  int get hashCode =>
+      actorHex.hashCode ^
+      contextDomainHex.hashCode ^
+      packageRefKey.hashCode ^
+      unitId.hashCode ^
+      host.hashCode ^
+      port.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ApprovedHttpHostDto &&
+          runtimeType == other.runtimeType &&
+          actorHex == other.actorHex &&
+          contextDomainHex == other.contextDomainHex &&
+          packageRefKey == other.packageRefKey &&
+          unitId == other.unitId &&
+          host == other.host &&
+          port == other.port;
 }
 
 class BindingEntryDto {
@@ -152,6 +191,8 @@ class CommittedOpenDto {
           target == other.target;
 }
 
+enum DomainKindDto { space, home }
+
 class FileHandlerDto {
   final String id;
   final List<String> actions;
@@ -180,7 +221,48 @@ class FileHandlerDto {
           extensions == other.extensions;
 }
 
-enum LaunchModeDto { singleInstance, multiInstance }
+class HttpHostPolicyDecisionDto {
+  final HttpHostPolicyDecisionKindDto kind;
+  final bool isExplicitLoopback;
+  final String? host;
+  final int? port;
+  final String? scheme;
+  final String? reason;
+
+  const HttpHostPolicyDecisionDto({
+    required this.kind,
+    required this.isExplicitLoopback,
+    this.host,
+    this.port,
+    this.scheme,
+    this.reason,
+  });
+
+  @override
+  int get hashCode =>
+      kind.hashCode ^
+      isExplicitLoopback.hashCode ^
+      host.hashCode ^
+      port.hashCode ^
+      scheme.hashCode ^
+      reason.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HttpHostPolicyDecisionDto &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          isExplicitLoopback == other.isExplicitLoopback &&
+          host == other.host &&
+          port == other.port &&
+          scheme == other.scheme &&
+          reason == other.reason;
+}
+
+enum HttpHostPolicyDecisionKindDto { allowed, requiresApproval, denied }
+
+enum LaunchTypeDto { singleton, specified, multiton }
 
 class LaunchedProcessDto {
   final BigInt pid;
@@ -190,9 +272,9 @@ class LaunchedProcessDto {
   final String? sourceSpaceHex;
   final String name;
   final String? iconDataUrl;
-  final String? accent;
+  final DomainKindDto scope;
   final bool uiKit;
-  final LaunchModeDto launchMode;
+  final LaunchTypeDto launchType;
   final bool builtIn;
   final String treeHashHex;
   final String entryPath;
@@ -200,6 +282,7 @@ class LaunchedProcessDto {
   final List<AppBundleFileDto> appFiles;
   final List<VfsMountDto> mounts;
   final List<String> capabilities;
+  final List<String> httpHosts;
 
   const LaunchedProcessDto({
     required this.pid,
@@ -209,9 +292,9 @@ class LaunchedProcessDto {
     this.sourceSpaceHex,
     required this.name,
     this.iconDataUrl,
-    this.accent,
+    required this.scope,
     required this.uiKit,
-    required this.launchMode,
+    required this.launchType,
     required this.builtIn,
     required this.treeHashHex,
     required this.entryPath,
@@ -219,6 +302,7 @@ class LaunchedProcessDto {
     required this.appFiles,
     required this.mounts,
     required this.capabilities,
+    required this.httpHosts,
   });
 
   @override
@@ -230,16 +314,17 @@ class LaunchedProcessDto {
       sourceSpaceHex.hashCode ^
       name.hashCode ^
       iconDataUrl.hashCode ^
-      accent.hashCode ^
+      scope.hashCode ^
       uiKit.hashCode ^
-      launchMode.hashCode ^
+      launchType.hashCode ^
       builtIn.hashCode ^
       treeHashHex.hashCode ^
       entryPath.hashCode ^
       entryHtml.hashCode ^
       appFiles.hashCode ^
       mounts.hashCode ^
-      capabilities.hashCode;
+      capabilities.hashCode ^
+      httpHosts.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -253,16 +338,17 @@ class LaunchedProcessDto {
           sourceSpaceHex == other.sourceSpaceHex &&
           name == other.name &&
           iconDataUrl == other.iconDataUrl &&
-          accent == other.accent &&
+          scope == other.scope &&
           uiKit == other.uiKit &&
-          launchMode == other.launchMode &&
+          launchType == other.launchType &&
           builtIn == other.builtIn &&
           treeHashHex == other.treeHashHex &&
           entryPath == other.entryPath &&
           entryHtml == other.entryHtml &&
           appFiles == other.appFiles &&
           mounts == other.mounts &&
-          capabilities == other.capabilities;
+          capabilities == other.capabilities &&
+          httpHosts == other.httpHosts;
 }
 
 enum OpenDecisionDto { autoLaunch, choose, noHandler }
@@ -272,7 +358,6 @@ class OpenHandlerCandidateDto {
   final String? sourceSpaceHex;
   final String name;
   final String? iconDataUrl;
-  final String? accent;
   final bool builtIn;
   final String handlerId;
   final OpenHandlerMatchTierDto tier;
@@ -283,7 +368,6 @@ class OpenHandlerCandidateDto {
     this.sourceSpaceHex,
     required this.name,
     this.iconDataUrl,
-    this.accent,
     required this.builtIn,
     required this.handlerId,
     required this.tier,
@@ -296,7 +380,6 @@ class OpenHandlerCandidateDto {
       sourceSpaceHex.hashCode ^
       name.hashCode ^
       iconDataUrl.hashCode ^
-      accent.hashCode ^
       builtIn.hashCode ^
       handlerId.hashCode ^
       tier.hashCode ^
@@ -311,7 +394,6 @@ class OpenHandlerCandidateDto {
           sourceSpaceHex == other.sourceSpaceHex &&
           name == other.name &&
           iconDataUrl == other.iconDataUrl &&
-          accent == other.accent &&
           builtIn == other.builtIn &&
           handlerId == other.handlerId &&
           tier == other.tier &&
@@ -461,16 +543,18 @@ class PackageSummaryDto {
   final String version;
   final String entry;
   final String? iconDataUrl;
-  final String? accent;
+  final DomainKindDto scope;
   final String? description;
   final bool uiKit;
-  final LaunchModeDto launchMode;
+  final LaunchTypeDto launchType;
   final bool builtIn;
   final PackageAvailabilityDto availability;
   final String sourcePath;
   final PackageInstallStatusDto installStatus;
   final String? installedHashHex;
   final String? sourceHashHex;
+  final String? permissionSetHashHex;
+  final List<String> httpHosts;
   final List<AppMountSpecDto> requestedMounts;
   final List<AppMountSpecDto> approvedMounts;
   final List<String> requestedCapabilities;
@@ -487,16 +571,18 @@ class PackageSummaryDto {
     required this.version,
     required this.entry,
     this.iconDataUrl,
-    this.accent,
+    required this.scope,
     this.description,
     required this.uiKit,
-    required this.launchMode,
+    required this.launchType,
     required this.builtIn,
     required this.availability,
     required this.sourcePath,
     required this.installStatus,
     this.installedHashHex,
     this.sourceHashHex,
+    this.permissionSetHashHex,
+    required this.httpHosts,
     required this.requestedMounts,
     required this.approvedMounts,
     required this.requestedCapabilities,
@@ -515,16 +601,18 @@ class PackageSummaryDto {
       version.hashCode ^
       entry.hashCode ^
       iconDataUrl.hashCode ^
-      accent.hashCode ^
+      scope.hashCode ^
       description.hashCode ^
       uiKit.hashCode ^
-      launchMode.hashCode ^
+      launchType.hashCode ^
       builtIn.hashCode ^
       availability.hashCode ^
       sourcePath.hashCode ^
       installStatus.hashCode ^
       installedHashHex.hashCode ^
       sourceHashHex.hashCode ^
+      permissionSetHashHex.hashCode ^
+      httpHosts.hashCode ^
       requestedMounts.hashCode ^
       approvedMounts.hashCode ^
       requestedCapabilities.hashCode ^
@@ -545,16 +633,18 @@ class PackageSummaryDto {
           version == other.version &&
           entry == other.entry &&
           iconDataUrl == other.iconDataUrl &&
-          accent == other.accent &&
+          scope == other.scope &&
           description == other.description &&
           uiKit == other.uiKit &&
-          launchMode == other.launchMode &&
+          launchType == other.launchType &&
           builtIn == other.builtIn &&
           availability == other.availability &&
           sourcePath == other.sourcePath &&
           installStatus == other.installStatus &&
           installedHashHex == other.installedHashHex &&
           sourceHashHex == other.sourceHashHex &&
+          permissionSetHashHex == other.permissionSetHashHex &&
+          httpHosts == other.httpHosts &&
           requestedMounts == other.requestedMounts &&
           approvedMounts == other.approvedMounts &&
           requestedCapabilities == other.requestedCapabilities &&
@@ -701,7 +791,7 @@ class ServiceSpecDto {
 
 enum TargetKindDto { spaceGraphical, spaceRescue }
 
-enum UnitActivationDto { manual, onDemand, eager }
+enum UnitActivationDto { manual, onDemand }
 
 enum UnitKindDto { surface, service, oneshot }
 
@@ -709,14 +799,16 @@ class UnitSummaryDto {
   final String id;
   final UnitKindDto kind;
   final UnitActivationDto activation;
-  final LaunchModeDto launchMode;
+  final LaunchTypeDto launchType;
+  final bool exported;
   final List<String> provides;
 
   const UnitSummaryDto({
     required this.id,
     required this.kind,
     required this.activation,
-    required this.launchMode,
+    required this.launchType,
+    required this.exported,
     required this.provides,
   });
 
@@ -725,7 +817,8 @@ class UnitSummaryDto {
       id.hashCode ^
       kind.hashCode ^
       activation.hashCode ^
-      launchMode.hashCode ^
+      launchType.hashCode ^
+      exported.hashCode ^
       provides.hashCode;
 
   @override
@@ -736,6 +829,7 @@ class UnitSummaryDto {
           id == other.id &&
           kind == other.kind &&
           activation == other.activation &&
-          launchMode == other.launchMode &&
+          launchType == other.launchType &&
+          exported == other.exported &&
           provides == other.provides;
 }

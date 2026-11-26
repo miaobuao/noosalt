@@ -14,7 +14,6 @@ pub const PERSONAL_PKG_BOOKMARKS_PATH: &str = "/etc/noosalt/apps/bookmarks.json"
 pub const PERSONAL_GLOBAL_BINDINGS_PATH: &str = "/etc/noosalt/bindings/global.json";
 pub const PERSONAL_SPACE_BINDINGS_DIR: &str = "/etc/noosalt/bindings/spaces";
 pub const PERSONAL_SPACE_BOOKMARKS_PATH: &str = "/etc/noosalt/spaces/bookmarks.json";
-pub const PERSONAL_AGENT_DIR: &str = "/agent";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersonalPackageBookmark {
@@ -26,6 +25,8 @@ pub struct PersonalPackageBookmark {
     #[serde(default)]
     pub enabled_spaces: Vec<String>,
     pub installed_hash_hex: String,
+    #[serde(default)]
+    pub permission_set_hash_hex: String,
     pub installed_at_ms: u64,
     #[serde(default)]
     pub updated_at_ms: u64,
