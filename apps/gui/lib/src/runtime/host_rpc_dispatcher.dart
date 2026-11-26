@@ -54,11 +54,19 @@ final class LaunchWebAttach extends LaunchDescriptor {
 class _ChildProcessEntry {
   final LaunchedProcessDto process;
   final OpenTargetDto? initialTarget;
+  final String? domainHex;
 
-  const _ChildProcessEntry(this.process, {this.initialTarget});
+  const _ChildProcessEntry(
+    this.process, {
+    this.initialTarget,
+    this.domainHex,
+  });
 
-  _ChildProcessEntry withProcess(LaunchedProcessDto next) =>
-      _ChildProcessEntry(next, initialTarget: initialTarget);
+  _ChildProcessEntry withProcess(LaunchedProcessDto next) => _ChildProcessEntry(
+    next,
+    initialTarget: initialTarget,
+    domainHex: domainHex,
+  );
 }
 
 sealed class _ActiveFocusState {
@@ -156,6 +164,7 @@ abstract interface class HostProcessTransportDelegate {
   Future<LaunchDescriptor> onChildSpawned(
     LaunchedProcessDto launched, {
     OpenTargetDto? initialTarget,
+    BigInt? callerPid,
   });
 
   Future<void> onProcessKilled(BigInt pid);
@@ -273,6 +282,33 @@ class HostRpcDispatcher {
     _children.clear();
     _setFocus(const _NoActiveFocus());
     _lastHostUpdateJson = null;
+  }
+
+  void registerChildProcess(
+    LaunchedProcessDto proc, {
+    OpenTargetDto? initialTarget,
+    String? domainHex,
+  }) {
+    _children[proc.pid] = _ChildProcessEntry(
+      proc,
+      initialTarget: initialTarget,
+      domainHex: domainHex,
+    );
+  }
+
+  void unregisterChildProcess(BigInt pid) {
+    _children.remove(pid);
+    _webShell.invalidatePid(pid);
+  }
+
+  void syncFocusedPid(BigInt? pid) {
+    if (pid == null) {
+      _setFocus(const _NoActiveFocus(), notify: false);
+    } else if (_desktopProc != null && pid == _desktopProc!.pid) {
+      _setFocus(_DesktopFocus(pid), notify: false);
+    } else {
+      _setFocus(_ChildPendingFocus(pid), notify: false);
+    }
   }
 
   void updateSpace(SpaceSummaryDto? space) {
@@ -1480,6 +1516,7 @@ class HostRpcDispatcher {
           final descriptor = await transportDelegate.onChildSpawned(
             launchedChild,
             initialTarget: committed.target,
+            callerPid: pid,
           );
           processMap = buildSafeLaunchedProcessMap(launchedChild, descriptor);
         } else {
@@ -2351,7 +2388,25 @@ class HostRpcDispatcher {
 
       case 'members.createInvite':
         _requireCapability(targetApp, capMembersManage);
-        final space = _space;
+        if (targetApp.scope != DomainKindDto.space) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'personal or standalone process cannot invite external members',
+          );
+        }
+        SpaceSummaryDto? space = _space;
+        final boundHex = _children[pid]?.domainHex ?? targetApp.sourceSpaceHex;
+        if (boundHex != null && boundHex.isNotEmpty) {
+          for (final s in controller.spaces) {
+            if (s.spaceHex == boundHex) {
+              space = s;
+              break;
+            }
+          }
+        }
+        space ??=
+            controller.selectedSpace ??
+            (controller.spaces.length == 1 ? controller.spaces.first : null);
         if (space == null || space.isPersonal) {
           throw const HostRpcException(
             ClientErrorCodeDto.permissionDenied,

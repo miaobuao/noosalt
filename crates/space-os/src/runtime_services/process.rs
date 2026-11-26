@@ -21,15 +21,21 @@ use super::bindings::{
     resolve_contract_binding, set_binding,
 };
 use super::content_type::sniff_content_type;
+use super::instances::{
+    CompleteResumeOutcome, HideDuringResumeOutcome, InstanceCloseReason, InstanceRegistry,
+    LaunchOrigin, MatchExistingOutcome, SessionSnapshot, SpecifiedTargetMeta, SuspendReqId,
+    VisibleResumeOutcome, WmEvent,
+};
 use super::manifest::{
-    Actor, ApprovedMount, CAP_BINDINGS_MANAGE, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ,
-    CAP_INTENT_OPEN, CAP_INTENT_SAVE_AS, CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ, CAP_NET_HTTP,
-    CAP_PKG_MANAGE, CAP_PKG_READ, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH, CAP_SERVICE_BACKGROUND,
-    CAP_SHELL_EXEC, CAP_WM, CONTRACT_SURFACE_DESKTOP, ContextDomain, DomainKind, LaunchType,
-    PKG_AGENT, PKG_DESKTOP, PackageRef, RequestedMount, UnitActivation, UnitKind, UnitSpec,
-    UnitSubject, UnitTrigger, collect_tree_entries, guess_bundle_mime, http_host_matches_pattern,
-    is_reserved_system_package, load_safe_icon_data_url, topic_pattern_matches,
-    validate_app_mount_point, validate_event_topic, validate_package_id,
+    Actor, ApprovedMount, CAP_BINDINGS_MANAGE, CAP_COMPOSITOR, CAP_DOMAINS_MANAGE,
+    CAP_DOMAINS_READ, CAP_INTENT_OPEN, CAP_INTENT_SAVE_AS, CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ,
+    CAP_NET_HTTP, CAP_PKG_MANAGE, CAP_PKG_READ, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH,
+    CAP_SERVICE_BACKGROUND, CAP_SHELL_EXEC, CAP_SPACES_READ, CAP_WM, CONTRACT_SURFACE_WORKBENCH,
+    ContextDomain, DomainKind, LaunchType, PKG_AGENT, PKG_WORKBENCH, PackageRef, RequestedMount,
+    UnitActivation, UnitKind, UnitSpec, UnitSubject, UnitTrigger, collect_tree_entries,
+    guess_bundle_mime, http_host_matches_pattern, is_reserved_system_package,
+    load_safe_icon_data_url, topic_pattern_matches, validate_app_mount_point, validate_event_topic,
+    validate_package_id,
 };
 use super::model::{ApprovedHttpHostInfo, HttpHostPolicyDecision};
 use super::open::{
@@ -53,8 +59,8 @@ use crate::vfs::{
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TargetKind {
-    SpaceGraphical,
-    SpaceRescue,
+    SessionGraphical,
+    SessionRescue,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1234,6 +1240,7 @@ pub struct ProcessManager {
     personal_reconcile_watermark: StdMutex<Option<PersonalReconcileWatermark>>,
     catalog_cache: CatalogSourceCache,
     ephemeral_http_approvals: RwLock<BTreeSet<HttpHostApprovalKey>>,
+    instances: RwLock<InstanceRegistry>,
 }
 
 impl ProcessManager {
@@ -1250,6 +1257,7 @@ impl ProcessManager {
             personal_reconcile_watermark: StdMutex::new(None),
             catalog_cache: CatalogSourceCache::default(),
             ephemeral_http_approvals: RwLock::new(BTreeSet::new()),
+            instances: RwLock::new(InstanceRegistry::new()),
         }
     }
 
@@ -1383,6 +1391,12 @@ impl ProcessManager {
         for target_pid in &to_kill {
             if let Some(proc_ref) = map.remove(target_pid) {
                 proc_ref.namespace.invalidate();
+            }
+        }
+        drop(map);
+        if let Ok(mut instances) = self.instances.write() {
+            for target_pid in &to_kill {
+                let _ = instances.close_by_pid(*target_pid, InstanceCloseReason::UserClosed);
             }
         }
         Ok(to_kill)
@@ -1725,41 +1739,60 @@ impl ProcessManager {
         self.reconcile_personal_cached().await
     }
 
-    pub async fn spawn_desktop(
-        &self,
-        space: SpaceId,
-        target: TargetKind,
-    ) -> Result<LaunchedProcess, VfsError> {
-        let can_write = self.space_is_writable(space).await?;
-        let rescue_mode = target == TargetKind::SpaceRescue;
+    pub fn ensure_workbench(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if proc_ref.has_capability(CAP_WM) && proc_ref.has_capability(CAP_COMPOSITOR) {
+            Ok(proc_ref)
+        } else {
+            Err(VfsError::PermissionDenied)
+        }
+    }
+
+    pub fn ensure_spaces_read(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if proc_ref.has_capability(CAP_SPACES_READ) {
+            Ok(proc_ref)
+        } else {
+            Err(VfsError::PermissionDenied)
+        }
+    }
+
+    /// Spawns the global Session Workbench (`com.noosalt.surface.workbench@1`) bound to the
+    /// account's personal Home domain (or local-only `/var` cold-start if Home is not yet synced,
+    /// NEVER creating a duplicate personal root domain).
+    ///
+    /// Device-local contract bindings are honored only in `SessionGraphical`; `SessionRescue`
+    /// bypasses all custom bindings and runs built-in `com.noosalt.workbench` with `safe_mode = true`.
+    pub async fn spawn_workbench(&self, target: TargetKind) -> Result<LaunchedProcess, VfsError> {
+        let rescue_mode = target == TargetKind::SessionRescue;
+        let ready_home = ready_personal_space(&self.fabric).await?;
+        let can_write_home = match ready_home {
+            Some(home) => self.space_is_writable(home).await.unwrap_or(false),
+            None => false,
+        };
+
         let _guard = self.registry_lock.lock().await;
         if !rescue_mode {
-            self.reconcile_personal_cached().await?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort personal bookmark reconciliation before workbench launch"
+            )]
+            let _ = self.reconcile_personal_cached().await;
         }
         let (mut resolved, target_unit_id) = if rescue_mode {
             (
-                resolve_runnable_package(
-                    &self.fabric,
-                    &self.sys,
-                    &self.local_fs,
-                    &self.catalog_cache,
-                    space,
-                    None,
-                    PKG_DESKTOP,
-                    true,
-                )
-                .await?,
+                resolve_builtin_package(&self.sys, PKG_WORKBENCH).await?,
                 None,
             )
-        } else {
-            let bindings = list_bindings(&self.fabric, &self.local_fs, space).await?;
-            if let Some(binding) = resolve_contract_binding(&bindings, CONTRACT_SURFACE_DESKTOP) {
+        } else if let Some(home) = ready_home {
+            let bindings = list_bindings(&self.fabric, &self.local_fs, home).await?;
+            if let Some(binding) = resolve_contract_binding(&bindings, CONTRACT_SURFACE_WORKBENCH) {
                 match resolve_runnable_package(
                     &self.fabric,
                     &self.sys,
                     &self.local_fs,
                     &self.catalog_cache,
-                    space,
+                    home,
                     binding.target_source_space_hex.as_deref(),
                     &binding.target_package_id,
                     false,
@@ -1785,55 +1818,41 @@ impl ProcessManager {
                                     .find(|u| u.kind == UnitKind::Surface),
                             };
                             surface_unit.is_some_and(|u| {
-                                u.provides.iter().any(|p| p == CONTRACT_SURFACE_DESKTOP)
+                                u.provides.iter().any(|p| p == CONTRACT_SURFACE_WORKBENCH)
                             })
                         } =>
                     {
                         (pkg, binding.target_unit_id.clone())
                     }
                     _ => (
-                        resolve_runnable_package(
-                            &self.fabric,
-                            &self.sys,
-                            &self.local_fs,
-                            &self.catalog_cache,
-                            space,
-                            None,
-                            PKG_DESKTOP,
-                            false,
-                        )
-                        .await?,
+                        resolve_builtin_package(&self.sys, PKG_WORKBENCH).await?,
                         None,
                     ),
                 }
             } else {
                 (
-                    resolve_runnable_package(
-                        &self.fabric,
-                        &self.sys,
-                        &self.local_fs,
-                        &self.catalog_cache,
-                        space,
-                        None,
-                        PKG_DESKTOP,
-                        false,
-                    )
-                    .await?,
+                    resolve_builtin_package(&self.sys, PKG_WORKBENCH).await?,
                     None,
                 )
             }
+        } else {
+            (
+                resolve_builtin_package(&self.sys, PKG_WORKBENCH).await?,
+                None,
+            )
         };
         drop(_guard);
+
         let unit = narrow_package_to_surface_unit(&mut resolved, target_unit_id.as_deref())?;
         let (_, launched) = self
             .build_and_register_process(
-                Some(space),
+                ready_home,
                 resolved,
                 SpawnProcessOptions {
                     ppid: None,
                     kind: ProcessKind::Gui,
                     unit,
-                    can_write_space: can_write,
+                    can_write_space: can_write_home,
                     safe_mode: rescue_mode,
                 },
             )
@@ -1841,33 +1860,400 @@ impl ProcessManager {
         Ok(launched)
     }
 
-    pub async fn spawn_standalone_app(&self, app_id: &str) -> Result<LaunchedProcess, VfsError> {
+    pub fn session_snapshot_for_pid(
+        &self,
+        workbench_pid: u64,
+    ) -> Result<SessionSnapshot, VfsError> {
+        let _ = self.ensure_wm(workbench_pid)?;
+        let guard = self
+            .instances
+            .read()
+            .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+        Ok(guard.snapshot())
+    }
+
+    /// Multi-domain privileged launch for the global Session Workbench (`CAP_WM`):
+    /// resolves `target_domain` (Space or Home), enforces `singleton`/`specified`/`multiton`
+    /// deduplication on stable `InstanceId`, and returns `(Option<LaunchedProcess>, WmEvent)`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "multi-domain instance spawn carries domain, package provenance, and focus metadata"
+    )]
+    pub async fn spawn_instance_in_domain(
+        &self,
+        workbench_pid: u64,
+        target_space: Option<SpaceId>,
+        source_space_hex: Option<&str>,
+        app_id: &str,
+        launch_origin: LaunchOrigin,
+        source_surface: Option<String>,
+        focus_grant: Option<String>,
+        seat_epoch: Option<u64>,
+    ) -> Result<(Option<LaunchedProcess>, WmEvent), VfsError> {
         validate_package_id(app_id)?;
-        if app_id == PKG_DESKTOP || !is_reserved_system_package(app_id) {
+        if app_id == PKG_WORKBENCH {
             return Err(VfsError::PermissionDenied);
         }
-        let mut resolved = resolve_builtin_package(&self.sys, app_id).await?;
+        let wb = self.ensure_wm(workbench_pid)?;
+        let resolved_space = match target_space {
+            Some(sp) => Some(sp),
+            None => ready_personal_space(&self.fabric).await?,
+        };
+        let can_write = match resolved_space {
+            Some(sp) => self.space_is_writable(sp).await.unwrap_or(false),
+            None => false,
+        };
+
+        let _guard = self.registry_lock.lock().await;
+        if !wb.safe_mode {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort personal bookmark reconciliation before instance launch"
+            )]
+            let _ = self.reconcile_personal_cached().await;
+        }
+        let mut resolved = match resolved_space {
+            Some(sp) => {
+                resolve_runnable_package(
+                    &self.fabric,
+                    &self.sys,
+                    &self.local_fs,
+                    &self.catalog_cache,
+                    sp,
+                    source_space_hex,
+                    app_id,
+                    wb.safe_mode,
+                )
+                .await?
+            }
+            None => {
+                if !is_reserved_system_package(app_id) {
+                    return Err(VfsError::PermissionDenied);
+                }
+                resolve_builtin_package(&self.sys, app_id).await?
+            }
+        };
+        drop(_guard);
+
         if resolved
             .manifest
-            .provides_contract(CONTRACT_SURFACE_DESKTOP)
+            .provides_contract(CONTRACT_SURFACE_WORKBENCH)
         {
             return Err(VfsError::PermissionDenied);
         }
+
         let unit = narrow_package_to_surface_unit(&mut resolved, None)?;
+        let domain_kind = resolved.manifest.scope;
+        let effective_space = match domain_kind {
+            DomainKind::Home => ready_personal_space(&self.fabric).await?,
+            DomainKind::Space => resolved_space,
+        };
+        let context_domain_hex = match effective_space {
+            Some(sp) => hex::encode(sp.default_domain().as_bytes()),
+            None => "home:cold".to_owned(),
+        };
+        let pkg_ref = match resolved.source_space {
+            Some(src) => PackageRef::domain(src.default_domain(), &resolved.app_id),
+            None => PackageRef::built_in(&resolved.app_id),
+        };
+
+        // Check `singleton` deduplication before spawning a new process.
+        let existing_id = {
+            let guard = self
+                .instances
+                .read()
+                .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+            guard.find_dedup_instance(
+                &context_domain_hex,
+                &pkg_ref,
+                &unit.id,
+                unit.launch_type,
+                None,
+            )
+        };
+
+        if let Some(inst_id) = existing_id {
+            let match_outcome = {
+                let mut guard = self
+                    .instances
+                    .write()
+                    .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+                guard.activate_existing_on_open_or_launch(
+                    &inst_id,
+                    source_surface.clone(),
+                    launch_origin,
+                    focus_grant.clone(),
+                    seat_epoch,
+                )
+            };
+            if let Some(outcome) = match_outcome {
+                match outcome {
+                    MatchExistingOutcome::ReusedRunning { event, .. }
+                    | MatchExistingOutcome::CancelledSuspend { event, .. } => {
+                        return Ok((None, event));
+                    }
+                    MatchExistingOutcome::StartedPromotedResume { op_id, .. } => {
+                        let (_, launched) = self
+                            .build_and_register_process(
+                                effective_space,
+                                resolved,
+                                SpawnProcessOptions {
+                                    ppid: Some(workbench_pid),
+                                    kind: ProcessKind::Gui,
+                                    unit,
+                                    can_write_space: can_write,
+                                    safe_mode: wb.safe_mode,
+                                },
+                            )
+                            .await?;
+                        let complete = {
+                            let mut guard = self.instances.write().map_err(|_| {
+                                VfsError::Backend("instance registry lock poisoned".into())
+                            })?;
+                            guard.complete_resume(op_id, launched.pid, focus_grant)
+                        };
+                        return match complete {
+                            CompleteResumeOutcome::Running { event, .. } => {
+                                Ok((Some(launched), event))
+                            }
+                            CompleteResumeOutcome::KillAbortedPid { new_pid, .. } => {
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "best-effort cleanup of tombstoned resume pid"
+                                )]
+                                let _ = self.kill_process(new_pid);
+                                Err(VfsError::NotFound)
+                            }
+                        };
+                    }
+                    MatchExistingOutcome::CoalescedIntoResume { .. } => {
+                        let snap_seq = {
+                            let guard = self.instances.read().map_err(|_| {
+                                VfsError::Backend("instance registry lock poisoned".into())
+                            })?;
+                            guard.wm_seq()
+                        };
+                        let inst = self
+                            .instances
+                            .read()
+                            .map_err(|_| {
+                                VfsError::Backend("instance registry lock poisoned".into())
+                            })?
+                            .get_by_instance(&inst_id)
+                            .cloned()
+                            .ok_or(VfsError::NotFound)?;
+                        return Ok((
+                            None,
+                            WmEvent::InstanceStateChanged {
+                                seq: snap_seq,
+                                instance_id: inst.instance_id,
+                                surface_id: inst.surface_id,
+                                state: inst.state,
+                                focus_grant: None,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        let unit_id = unit.id.clone();
+        let launch_type = unit.launch_type;
+        let title = resolved.manifest.name.clone();
+        let app_id_owned = resolved.app_id.clone();
         let (_, launched) = self
             .build_and_register_process(
-                None,
+                effective_space,
                 resolved,
                 SpawnProcessOptions {
-                    ppid: None,
+                    ppid: Some(workbench_pid),
                     kind: ProcessKind::Gui,
                     unit,
-                    can_write_space: false,
-                    safe_mode: false,
+                    can_write_space: can_write,
+                    safe_mode: wb.safe_mode,
                 },
             )
             .await?;
-        Ok(launched)
+
+        let event = {
+            let mut guard = self
+                .instances
+                .write()
+                .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+            guard.register_new_running(
+                launched.pid,
+                context_domain_hex,
+                domain_kind,
+                &pkg_ref,
+                app_id_owned,
+                unit_id,
+                title,
+                launched.icon_data_url.clone(),
+                launch_type,
+                None,
+                source_surface,
+                launch_origin,
+                focus_grant,
+            )
+        };
+        Ok((Some(launched), event))
+    }
+
+    pub fn close_instance_for_pid(
+        &self,
+        workbench_pid: u64,
+        instance_id: &str,
+        reason: InstanceCloseReason,
+    ) -> Result<Option<(Option<u64>, WmEvent)>, VfsError> {
+        let _ = self.ensure_wm(workbench_pid)?;
+        let closed = {
+            let mut guard = self
+                .instances
+                .write()
+                .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+            guard.close_instance(instance_id, reason)
+        };
+        if let Some((Some(pid), _)) = &closed {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort process teardown after instance close"
+            )]
+            let _ = self.kill_process(*pid);
+        }
+        Ok(closed)
+    }
+
+    pub fn set_instance_suspendable(&self, pid: u64, suspendable: bool) -> Result<bool, VfsError> {
+        let _ = self.process(pid)?;
+        let mut guard = self
+            .instances
+            .write()
+            .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+        Ok(guard.set_suspendable(pid, suspendable))
+    }
+
+    pub fn begin_suspend_instance(
+        &self,
+        instance_id: &str,
+    ) -> Result<Option<(u64, SuspendReqId, WmEvent)>, VfsError> {
+        let mut guard = self
+            .instances
+            .write()
+            .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+        Ok(guard.begin_suspend(instance_id))
+    }
+
+    pub fn acknowledge_suspend_instance(
+        &self,
+        instance_id: &str,
+        suspend_req_id: SuspendReqId,
+        confirmed: bool,
+    ) -> Result<Option<WmEvent>, VfsError> {
+        let outcome = {
+            let mut guard = self
+                .instances
+                .write()
+                .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+            guard.acknowledge_suspend(instance_id, suspend_req_id, confirmed)
+        };
+        if let Some((Some(retired_pid), ev)) = outcome {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort retirement of suspended pid after checkpoint ack"
+            )]
+            let _ = self.kill_process(retired_pid);
+            return Ok(Some(ev));
+        }
+        Ok(outcome.map(|(_, ev)| ev))
+    }
+
+    pub fn cancel_suspend_instance(
+        &self,
+        instance_id: &str,
+    ) -> Result<Option<(u64, SuspendReqId, WmEvent)>, VfsError> {
+        let mut guard = self
+            .instances
+            .write()
+            .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+        Ok(guard.cancel_suspend(instance_id))
+    }
+
+    pub fn request_visible_resume(
+        &self,
+        surface_id: &str,
+        focus_eligible: bool,
+        seat_epoch: Option<u64>,
+    ) -> Result<VisibleResumeOutcome, VfsError> {
+        let mut guard = self
+            .instances
+            .write()
+            .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+        Ok(guard.request_visible_resume(surface_id, focus_eligible, seat_epoch))
+    }
+
+    pub fn notify_surface_hidden(
+        &self,
+        surface_id: &str,
+    ) -> Result<HideDuringResumeOutcome, VfsError> {
+        let mut guard = self
+            .instances
+            .write()
+            .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+        Ok(guard.on_surface_hidden(surface_id))
+    }
+
+    pub fn report_surface_crashed(&self, pid: u64) -> Result<Option<WmEvent>, VfsError> {
+        let is_compositor = self
+            .processes
+            .read()
+            .ok()
+            .and_then(|map| map.get(&pid).map(|p| p.has_capability(CAP_COMPOSITOR)))
+            .unwrap_or(false);
+        if is_compositor {
+            // Workbench crash MUST preserve all surviving session apps for DE recovery handoff.
+            let mut map = self
+                .processes
+                .write()
+                .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+            if let Some(proc_ref) = map.remove(&pid) {
+                proc_ref.namespace.invalidate();
+            }
+            return Ok(None);
+        }
+        // Mark Crashed in InstanceRegistry BEFORE kill_process so InstanceCloseReason::Crashed is preserved.
+        let crashed_event = {
+            let mut guard = self
+                .instances
+                .write()
+                .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+            guard
+                .close_by_pid(pid, InstanceCloseReason::Crashed)
+                .map(|(_, _, ev)| ev)
+        };
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort process teardown after recording Crashed instance state"
+        )]
+        let _ = self.kill_process(pid);
+        Ok(crashed_event)
+    }
+
+    pub async fn list_installed_packages_in_domain_for_pid(
+        &self,
+        pid: u64,
+        target_space: Option<SpaceId>,
+    ) -> Result<Vec<PackageSummary>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        let is_wm = proc_ref.has_capability(CAP_WM);
+        if !is_wm && !proc_ref.has_capability(CAP_PKG_READ) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let space = match target_space {
+            Some(sp) if is_wm => sp,
+            Some(_) => return Err(VfsError::PermissionDenied),
+            None => proc_ref.require_space()?,
+        };
+        self.list_installed_packages(space).await
     }
 
     pub async fn spawn_app_from(
@@ -1877,7 +2263,7 @@ impl ProcessManager {
         app_id: &str,
     ) -> Result<LaunchedProcess, VfsError> {
         validate_package_id(app_id)?;
-        if app_id == PKG_DESKTOP || app_id == PKG_AGENT {
+        if app_id == PKG_WORKBENCH || app_id == PKG_AGENT {
             return Err(VfsError::PermissionDenied);
         }
         let desktop = self.ensure_wm(desktop_pid)?;
@@ -1901,7 +2287,7 @@ impl ProcessManager {
         drop(_guard);
         if resolved
             .manifest
-            .provides_contract(CONTRACT_SURFACE_DESKTOP)
+            .provides_contract(CONTRACT_SURFACE_WORKBENCH)
         {
             return Err(VfsError::PermissionDenied);
         }
@@ -2174,7 +2560,7 @@ impl ProcessManager {
             map.values()
                 .filter(|p| {
                     p.app_id == app_id
-                        && p.app_id != PKG_DESKTOP
+                        && p.app_id != PKG_WORKBENCH
                         && source_space.is_none_or(|src| p.source_space == Some(src))
                 })
                 .map(|p| p.pid)
@@ -2630,9 +3016,12 @@ impl ProcessManager {
             return Err(VfsError::PermissionDenied);
         }
         let caller_space = caller.require_space()?;
-        let desktop_space = desktop.require_space()?;
-        if caller_space != desktop_space {
-            return Err(VfsError::PermissionDenied);
+        let is_session_workbench = desktop.has_capability(CAP_COMPOSITOR);
+        if !is_session_workbench {
+            let desktop_space = desktop.require_space()?;
+            if caller_space != desktop_space {
+                return Err(VfsError::PermissionDenied);
+            }
         }
         if save_binding.is_some()
             && !(desktop.has_capability(CAP_BINDINGS_MANAGE)
@@ -2723,7 +3112,7 @@ impl ProcessManager {
             &self.sys,
             &self.local_fs,
             &self.catalog_cache,
-            desktop_space,
+            caller_space,
             chosen_cand.source_space_hex.as_deref(),
             target_app_id,
             desktop.safe_mode,
@@ -2732,7 +3121,7 @@ impl ProcessManager {
         drop(_guard);
         if resolved_pkg
             .manifest
-            .provides_contract(CONTRACT_SURFACE_DESKTOP)
+            .provides_contract(CONTRACT_SURFACE_WORKBENCH)
         {
             return Err(VfsError::PermissionDenied);
         }
@@ -2769,6 +3158,7 @@ impl ProcessManager {
             };
             if let Some((existing_proc, existing_target)) = self.find_existing_open_file(
                 desktop_pid,
+                caller_space,
                 target_app_id,
                 resolved_source_space,
                 target_ref,
@@ -2785,8 +3175,12 @@ impl ProcessManager {
         }
 
         if launch_type == LaunchType::Singleton
-            && let Some(existing_proc) =
-                self.find_running_child(desktop_pid, target_app_id, resolved_source_space)?
+            && let Some(existing_proc) = self.find_running_child(
+                desktop_pid,
+                caller_space,
+                target_app_id,
+                resolved_source_space,
+            )?
         {
             let target = bind_source_to_process(
                 &existing_proc,
@@ -2805,8 +3199,31 @@ impl ProcessManager {
             });
         }
 
+        let resolved_target_ref = if let ResolvedCallerSource::Space {
+            ref space_path,
+            ref space_backend,
+            ref source_resource,
+            ..
+        } = source
+        {
+            match source_resource {
+                Some(res) => Some((res.domain(), res.object())),
+                None => space_backend
+                    .resolve_object_ref(space_path)
+                    .await
+                    .ok()
+                    .map(|r| (r.domain, r.object)),
+            }
+        } else {
+            None
+        };
+        let pkg_ref = resolved_pkg.package_ref();
+        let unit_id = unit.id.clone();
+        let launch_type = unit.launch_type;
+        let title = resolved_pkg.manifest.name.clone();
+        let app_id_owned = resolved_pkg.app_id.clone();
         let (target_proc, mut launched) = Box::pin(self.build_and_register_process(
-            Some(desktop_space),
+            Some(caller_space),
             resolved_pkg,
             SpawnProcessOptions {
                 ppid: Some(desktop_pid),
@@ -2827,6 +3244,36 @@ impl ProcessManager {
         )
         .await?;
         launched.mounts = target_proc.namespace.mounts()?;
+
+        let specified_meta = if launch_type == LaunchType::Specified {
+            resolved_target_ref.map(|(res_domain, res_obj)| SpecifiedTargetMeta {
+                target_key: SpecifiedTargetMeta::target_key_for(res_domain, res_obj),
+                resource_domain_hex: hex::encode(res_domain.as_bytes()),
+                resource_object_hex: hex::encode(res_obj.as_bytes()),
+                handle_id: target.handle_id.clone(),
+                requested_action: target.action.clone(),
+                writable: target.writable,
+            })
+        } else {
+            None
+        };
+        if let Ok(mut guard) = self.instances.write() {
+            let _ = guard.register_new_running(
+                launched.pid,
+                hex::encode(caller_space.as_bytes()),
+                DomainKind::Space,
+                &pkg_ref,
+                app_id_owned,
+                unit_id,
+                title,
+                launched.icon_data_url.clone(),
+                launch_type,
+                specified_meta,
+                None,
+                LaunchOrigin::DerivedIntent,
+                None,
+            );
+        }
 
         Ok(CommittedOpen {
             outcome: CommittedOpenOutcome::SpawnedNew(Box::new(launched)),
@@ -3531,9 +3978,14 @@ impl ProcessManager {
         Ok((launched.pid, true))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "open-file deduplication matches domain, package provenance, target ref, path, and writability"
+    )]
     fn find_existing_open_file(
         &self,
         desktop_pid: u64,
+        context_space: SpaceId,
         app_id: &str,
         source_space: Option<SpaceId>,
         target_ref: Option<(AccessDomainId, ObjectId)>,
@@ -3545,7 +3997,8 @@ impl ProcessManager {
             .read()
             .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
         for proc_ref in map.values() {
-            if proc_ref.ppid == Some(desktop_pid)
+            if (proc_ref.ppid == Some(desktop_pid) || proc_ref.ppid.is_some())
+                && proc_ref.space == Some(context_space)
                 && proc_ref.app_id == app_id
                 && proc_ref.source_space == source_space
                 && !proc_ref.namespace.is_invalidated()
@@ -3574,6 +4027,7 @@ impl ProcessManager {
     fn find_running_child(
         &self,
         desktop_pid: u64,
+        context_space: SpaceId,
         app_id: &str,
         source_space: Option<SpaceId>,
     ) -> Result<Option<Arc<AppProcess>>, VfsError> {
@@ -3582,7 +4036,8 @@ impl ProcessManager {
             .read()
             .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
         for proc_ref in map.values() {
-            if proc_ref.ppid == Some(desktop_pid)
+            if (proc_ref.ppid == Some(desktop_pid) || proc_ref.ppid.is_some())
+                && proc_ref.space == Some(context_space)
                 && proc_ref.app_id == app_id
                 && proc_ref.source_space == source_space
                 && !proc_ref.namespace.is_invalidated()

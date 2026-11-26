@@ -1,0 +1,597 @@
+import 'dart:convert';
+
+import '../host/trusted_host_gateway.dart';
+
+/// Strictly opaque Web child CSP:
+/// - `frame-src 'none'` blocks nested iframes & subframe navigations
+/// - Deliberately omits `child-src 'none'` so blob DedicatedWorkers are not broken
+const String kWebChildSandboxCspMeta =
+    '<meta http-equiv="Content-Security-Policy" content="'
+    "default-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'none'; "
+    "script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; "
+    "style-src 'unsafe-inline' blob:; "
+    "img-src data: blob:; "
+    "font-src data: blob:; "
+    "media-src data: blob:; "
+    "connect-src 'none'; "
+    "frame-src 'none'; "
+    "object-src 'none';"
+    '" />';
+
+String _escapeHtmlAttr(String value) => value
+    .replaceAll('&', '&amp;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
+
+String _escapeInlineScript(String js) => js.replaceAllMapped(
+  RegExp(r'</(script)', caseSensitive: false),
+  (m) => '<\\/${m.group(1)!}',
+);
+
+/// Builds the minimal trusted compositor Stage HTML/JS document loaded inside the single
+/// Native WebView (`http://localhost:<stagePort>/stage/<secret>/index.html`).
+///
+/// Enforces:
+/// - Flat `1 pid = 1 iframe` hierarchy (zero nested child iframes)
+/// - `sandbox` & `src` assigned BEFORE DOM insertion + `load` listener in same turn
+/// - Unconditional `container_violation` destroy + report on `loadCount >= 2` or
+///   `iframe.contentWindow.length > 0`
+/// - Hidden surface `inert = true`, `display = none`, and `blur()` enforcement
+/// - External `document.activeElement` focus tracking
+String buildNativeStageHtml({
+  required String scriptNonce,
+  required String controlToken,
+  required int stagePort,
+}) {
+  final configJson = jsonEncode(<String, Object?>{
+    'wsUrl': 'ws://localhost:$stagePort/_stage/control',
+    'token': controlToken,
+  });
+
+  final js = '''
+(function(cfg) {
+  'use strict';
+  const stageRoot = document.getElementById('noosalt-stage-root');
+  const frames = new Map(); // surfaceId -> { pid, role, iframe, loadCount, visible }
+  let activeSurfaceId = null;
+  let ws = null;
+  let reconnectDelay = 100;
+
+  function send(msg) {
+    if (ws && ws.readyState === 1) {
+      try { ws.send(JSON.stringify(msg)); } catch (_) {}
+    }
+  }
+
+  function destroySurface(surfaceId, violationReason) {
+    const entry = frames.get(surfaceId);
+    if (!entry) return;
+    frames.delete(surfaceId);
+    try {
+      entry.iframe.inert = true;
+      entry.iframe.src = 'about:blank';
+      entry.iframe.remove();
+    } catch (_) {}
+    if (activeSurfaceId === surfaceId) {
+      activeSurfaceId = null;
+    }
+    if (violationReason) {
+      send({
+        type: 'container_violation',
+        surfaceId: surfaceId,
+        pid: entry.pid,
+        reason: violationReason
+      });
+    }
+  }
+
+  function mountSurface(msg) {
+    const surfaceId = String(msg.surfaceId || '');
+    const pid = Number(msg.pid || 0);
+    const url = String(msg.launchUrl || '');
+    const role = String(msg.role || 'window');
+    if (!surfaceId || !url) return;
+    if (frames.has(surfaceId)) {
+      destroySurface(surfaceId, null);
+    }
+
+    const iframe = document.createElement('iframe');
+    iframe.className = 'ns-stage-frame';
+    iframe.dataset.surfaceId = surfaceId;
+    iframe.dataset.pid = String(pid);
+    iframe.dataset.role = role;
+    // Set sandbox & src BEFORE DOM append, and attach load listener in same turn.
+    iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+    iframe.setAttribute('referrerpolicy', 'no-referrer');
+    iframe.style.position = 'fixed';
+    iframe.style.border = '0';
+    iframe.style.margin = '0';
+    iframe.style.padding = '0';
+    iframe.style.background = 'transparent';
+    if (role === 'workbench') {
+      iframe.style.left = '0px';
+      iframe.style.top = '0px';
+      iframe.style.width = '100vw';
+      iframe.style.height = '100vh';
+      iframe.style.zIndex = '1';
+      iframe.style.display = 'block';
+      iframe.inert = false;
+    } else {
+      iframe.style.left = '0px';
+      iframe.style.top = '0px';
+      iframe.style.width = '0px';
+      iframe.style.height = '0px';
+      iframe.style.zIndex = '10';
+      iframe.style.display = 'none';
+      iframe.inert = true;
+    }
+
+    const entry = {
+      pid: pid,
+      role: role,
+      iframe: iframe,
+      loadCount: 0,
+      visible: role === 'workbench'
+    };
+    frames.set(surfaceId, entry);
+
+    iframe.addEventListener('load', function() {
+      const cur = frames.get(surfaceId);
+      if (!cur || cur.iframe !== iframe) return;
+      cur.loadCount += 1;
+      let nestedFrames = 0;
+      try {
+        nestedFrames = iframe.contentWindow ? iframe.contentWindow.length : 0;
+      } catch (_) {
+        nestedFrames = 0;
+      }
+      if (cur.loadCount >= 2) {
+        destroySurface(surfaceId, 'unexpected_reload_or_navigation');
+        return;
+      }
+      if (nestedFrames > 0) {
+        destroySurface(surfaceId, 'nested_subframe_detected');
+        return;
+      }
+      send({ type: 'surface_loaded', surfaceId: surfaceId, pid: pid });
+    });
+
+    iframe.src = url;
+    stageRoot.appendChild(iframe);
+  }
+
+  function applyFrame(msg) {
+    const shellLayer = msg.shellLayer === 'overlay' ? 'overlay' : 'bottom';
+    const wbEntry = frames.get('workbench');
+    if (wbEntry) {
+      wbEntry.iframe.style.zIndex = shellLayer === 'overlay' ? '1000' : '1';
+      wbEntry.iframe.style.display = 'block';
+      wbEntry.iframe.inert = false;
+    }
+
+    const surfaces = Array.isArray(msg.surfaces) ? msg.surfaces : [];
+    const seen = new Set(['workbench']);
+    for (const spec of surfaces) {
+      const sid = String(spec.surfaceId || '');
+      if (!sid || sid === 'workbench') continue;
+      seen.add(sid);
+      const entry = frames.get(sid);
+      if (!entry) continue;
+      const visible = Boolean(spec.visible);
+      const rect = spec.rect || { x: 0, y: 0, width: 0, height: 0 };
+      entry.visible = visible;
+      if (!visible) {
+        entry.iframe.inert = true;
+        entry.iframe.style.display = 'none';
+        if (document.activeElement === entry.iframe) {
+          try { entry.iframe.blur(); } catch (_) {}
+        }
+      } else {
+        entry.iframe.inert = false;
+        entry.iframe.style.display = 'block';
+        entry.iframe.style.left = Math.round(Number(rect.x || 0)) + 'px';
+        entry.iframe.style.top = Math.round(Number(rect.y || 0)) + 'px';
+        entry.iframe.style.width = Math.max(0, Math.round(Number(rect.width || 0))) + 'px';
+        entry.iframe.style.height = Math.max(0, Math.round(Number(rect.height || 0))) + 'px';
+        entry.iframe.style.zIndex = String(10 + Math.max(0, Number(spec.zOrder || 0)));
+      }
+    }
+
+    for (const [sid, entry] of frames.entries()) {
+      if (seen.has(sid)) continue;
+      entry.visible = false;
+      entry.iframe.inert = true;
+      entry.iframe.style.display = 'none';
+      if (document.activeElement === entry.iframe) {
+        try { entry.iframe.blur(); } catch (_) {}
+      }
+    }
+
+    if (typeof msg.focusTarget === 'string' && msg.focusTarget.length > 0) {
+      focusSurface(msg.focusTarget);
+    }
+  }
+
+  function focusSurface(target) {
+    if (target === 'host') {
+      if (document.activeElement && typeof document.activeElement.blur === 'function') {
+        try { document.activeElement.blur(); } catch (_) {}
+      }
+      activeSurfaceId = null;
+      return;
+    }
+    const entry = frames.get(target);
+    if (!entry || !entry.visible || entry.iframe.inert) return;
+    activeSurfaceId = target;
+    try {
+      entry.iframe.focus();
+      entry.iframe.contentWindow?.focus();
+    } catch (_) {}
+  }
+
+  // External focus detection when user clicks directly into a child iframe.
+  window.addEventListener('blur', function() {
+    setTimeout(function() {
+      const active = document.activeElement;
+      if (!active || active.tagName !== 'IFRAME') return;
+      const sid = active.dataset ? active.dataset.surfaceId : null;
+      if (!sid) return;
+      const entry = frames.get(sid);
+      if (!entry || !entry.visible || entry.iframe.inert) {
+        try { active.blur(); } catch (_) {}
+        return;
+      }
+      activeSurfaceId = sid;
+      send({ type: 'surface_interacted', surfaceId: sid, pid: entry.pid });
+    }, 0);
+  });
+
+  function emitViewport() {
+    send({
+      type: 'viewport_changed',
+      width: window.innerWidth,
+      height: window.innerHeight
+    });
+  }
+  window.addEventListener('resize', emitViewport);
+
+  // Periodic nested-iframe sweep for dynamic iframe creation post-load.
+  setInterval(function() {
+    for (const [sid, entry] of Array.from(frames.entries())) {
+      try {
+        if (entry.iframe.contentWindow && entry.iframe.contentWindow.length > 0) {
+          destroySurface(sid, 'nested_subframe_detected');
+        }
+      } catch (_) {}
+    }
+  }, 500);
+
+  function connect() {
+    try {
+      ws = new WebSocket(cfg.wsUrl);
+    } catch (_) {
+      setTimeout(connect, reconnectDelay);
+      return;
+    }
+    ws.onopen = function() {
+      reconnectDelay = 100;
+      send({ type: 'auth', token: cfg.token });
+      emitViewport();
+    };
+    ws.onmessage = function(ev) {
+      if (typeof ev.data !== 'string') return;
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      if (!msg || typeof msg !== 'object') return;
+      switch (msg.type) {
+        case 'mount_surface':
+          mountSurface(msg);
+          break;
+        case 'unmount_surface':
+          destroySurface(String(msg.surfaceId || ''), null);
+          break;
+        case 'apply_frame':
+          applyFrame(msg);
+          break;
+        case 'focus_surface':
+          focusSurface(String(msg.target || ''));
+          break;
+      }
+    };
+    ws.onclose = function() {
+      ws = null;
+      const delay = reconnectDelay;
+      reconnectDelay = Math.min(1000, reconnectDelay * 2);
+      setTimeout(connect, delay);
+    };
+  }
+  connect();
+})($configJson);
+''';
+
+  return '<!doctype html><html><head>'
+      '<meta charset="utf-8">'
+      '<meta name="viewport" content="width=device-width,initial-scale=1">'
+      '<style>html,body,#noosalt-stage-root{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent;}</style>'
+      '</head><body>'
+      '<div id="noosalt-stage-root"></div>'
+      '<script nonce="${_escapeHtmlAttr(scriptNonce)}">${_escapeInlineScript(js)}</script>'
+      '</body></html>';
+}
+
+int? _findTagCloseIndex(String html, int tagStart) {
+  String? quote;
+  for (var i = tagStart + 1; i < html.length; i++) {
+    final ch = html[i];
+    if (quote != null) {
+      if (ch == quote) quote = null;
+      continue;
+    }
+    if (ch == '"' || ch == "'") {
+      quote = ch;
+    } else if (ch == '>') {
+      return i;
+    }
+  }
+  return null;
+}
+
+bool _isAsciiWs(int unit) =>
+    unit == 0x20 || unit == 0x09 || unit == 0x0A || unit == 0x0D || unit == 0x0C;
+
+int? _findSafeHeadInsertionOffset(String html) {
+  final len = html.length;
+  var pos = 0;
+  var seenDoctype = false;
+  var seenHtml = false;
+  while (pos < len) {
+    while (pos < len && _isAsciiWs(html.codeUnitAt(pos))) {
+      pos++;
+    }
+    if (pos >= len || html.codeUnitAt(pos) != 0x3C) return null;
+    if (html.startsWith('<!--', pos)) {
+      final closeIdx = html.indexOf('-->', pos + 4);
+      if (closeIdx == -1) return null;
+      pos = closeIdx + 3;
+      continue;
+    }
+    if (!seenDoctype && !seenHtml) {
+      if (RegExp(r'<!doctype\b', caseSensitive: false).matchAsPrefix(html, pos) !=
+          null) {
+        final closeIdx = _findTagCloseIndex(html, pos);
+        if (closeIdx == null) return null;
+        seenDoctype = true;
+        pos = closeIdx + 1;
+        continue;
+      }
+    }
+    if (!seenHtml) {
+      if (RegExp(r'<html(?=\s|>|/)', caseSensitive: false).matchAsPrefix(html, pos) !=
+          null) {
+        final closeIdx = _findTagCloseIndex(html, pos);
+        if (closeIdx == null || html.codeUnitAt(closeIdx - 1) == 0x2F) return null;
+        seenHtml = true;
+        pos = closeIdx + 1;
+        continue;
+      }
+    }
+    if (RegExp(r'<head(?=\s|>|/)', caseSensitive: false).matchAsPrefix(html, pos) !=
+        null) {
+      final closeIdx = _findTagCloseIndex(html, pos);
+      if (closeIdx == null || html.codeUnitAt(closeIdx - 1) == 0x2F) return null;
+      return closeIdx + 1;
+    }
+    return null;
+  }
+  return null;
+}
+
+String _normalizeEntryRel(String? entryPath) {
+  final raw = (entryPath == null || entryPath.isEmpty ? 'index.html' : entryPath)
+      .replaceFirst(RegExp(r'^/+'), '');
+  return raw.startsWith('app/') ? raw.substring(4) : raw;
+}
+
+String _dirOfRel(String relPath) {
+  final idx = relPath.lastIndexOf('/');
+  return idx == -1 ? '' : relPath.substring(0, idx);
+}
+
+String? _resolveInBundle(
+  String baseDir,
+  String rawRef,
+  Map<String, ({String mime, String base64})> bundleMap,
+) {
+  final clean = rawRef.split('#').first.split('?').first.trim();
+  if (clean.isEmpty ||
+      RegExp(r'^(?:data:|blob:|https?:|//|#)', caseSensitive: false).hasMatch(clean)) {
+    return null;
+  }
+  final combined = clean.startsWith('/')
+      ? clean.substring(1)
+      : (baseDir.isEmpty ? clean : '$baseDir/$clean');
+  final stack = <String>[];
+  for (final seg in combined.split('/')) {
+    if (seg.isEmpty || seg == '.') continue;
+    if (seg == '..') {
+      if (stack.isEmpty) return null;
+      stack.removeLast();
+    } else {
+      stack.add(seg);
+    }
+  }
+  final normalized = stack.join('/');
+  return bundleMap.containsKey(normalized) ? normalized : null;
+}
+
+/// Assembles a self-contained opaque-origin `srcdoc` HTML payload for Web flat Stage iframes.
+///
+/// Uses synchronous upward single-`MessageChannel` attachment via `__NOOSALT_STAGE_ATTACH_NONCE__`
+/// and removes its bootstrap `<script>` element immediately after posting. Never uses `document.write()`.
+String assembleFlatWebSrcdocHtml({
+  required String rawHtml,
+  required String tokensCss,
+  required String sdkJs,
+  required String stageAttachNonce,
+  String? uiKitCss,
+  String? entryPath,
+  List<HostAppBundleFile> appFiles = const [],
+  String? loaderJs,
+}) {
+  final entryRel = _normalizeEntryRel(entryPath);
+  final entryDir = _dirOfRel(entryRel);
+  final bundleMap = <String, ({String mime, String base64})>{};
+  var nonEntryCount = 0;
+  for (final f in appFiles) {
+    bundleMap[f.path] = (mime: f.mime, base64: base64Encode(f.bytes));
+    if (f.path != entryRel) nonEntryCount++;
+  }
+
+  var html = rawHtml;
+  if (nonEntryCount > 0 && loaderJs != null && loaderJs.isNotEmpty) {
+    const tagAttrsPattern = r'''((?:[^>"']|"[^"]*"|'[^']*')*)''';
+    final hrefAttrRe = RegExp(
+      r'''\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')''',
+      caseSensitive: false,
+    );
+    final srcAttrRe = RegExp(
+      r'''\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')''',
+      caseSensitive: false,
+    );
+    html = html.replaceAllMapped(
+      RegExp('<link\\b$tagAttrsPattern>', caseSensitive: false),
+      (m) {
+        final full = m.group(0)!;
+        final attrs = m.group(1)!;
+        if (RegExp(
+          r'''\brel\s*=\s*(?:"(?:modulepreload|preload)"|'(?:modulepreload|preload)')''',
+          caseSensitive: false,
+        ).hasMatch(attrs)) {
+          return '';
+        }
+        if (!RegExp(
+          r'''\brel\s*=\s*(?:"stylesheet"|'stylesheet')''',
+          caseSensitive: false,
+        ).hasMatch(attrs)) {
+          return full;
+        }
+        final hrefMatch = hrefAttrRe.firstMatch(attrs);
+        if (hrefMatch == null) return full;
+        final rawHref = hrefMatch.group(1) ?? hrefMatch.group(2) ?? '';
+        final resolved = _resolveInBundle(entryDir, rawHref, bundleMap);
+        if (resolved == null) return full;
+        final nextAttrs = attrs
+            .replaceAll(
+              RegExp(
+                r'''\s*\bcrossorigin(?:\s*=\s*(?:"[^"]*"|'[^']*'))?''',
+                caseSensitive: false,
+              ),
+              '',
+            )
+            .replaceFirst(hrefAttrRe, 'data-ns-href="${_escapeHtmlAttr(resolved)}"');
+        return '<link$nextAttrs>';
+      },
+    );
+    html = html.replaceAllMapped(
+      RegExp('<script\\b$tagAttrsPattern>([\\s\\S]*?)</script>', caseSensitive: false),
+      (m) {
+        final full = m.group(0)!;
+        final attrs = m.group(1)!;
+        final body = m.group(2)!;
+        if (!RegExp(
+          r'''\btype\s*=\s*(?:"module"|'module')''',
+          caseSensitive: false,
+        ).hasMatch(attrs)) {
+          return full;
+        }
+        final srcMatch = srcAttrRe.firstMatch(attrs);
+        if (srcMatch != null) {
+          final rawSrc = srcMatch.group(1) ?? srcMatch.group(2) ?? '';
+          final resolved = _resolveInBundle(entryDir, rawSrc, bundleMap);
+          if (resolved == null) return full;
+          final nextAttrs = attrs
+              .replaceAll(
+                RegExp(
+                  r'''\s*\bcrossorigin(?:\s*=\s*(?:"[^"]*"|'[^']*'))?''',
+                  caseSensitive: false,
+                ),
+                '',
+              )
+              .replaceFirst(
+                RegExp(r'''\btype\s*=\s*(?:"module"|'module')''', caseSensitive: false),
+                'type="application/x-noosalt-module"',
+              )
+              .replaceFirst(srcAttrRe, 'data-ns-src="${_escapeHtmlAttr(resolved)}"');
+          return '<script$nextAttrs></script>';
+        }
+        final nextAttrs = attrs.replaceFirst(
+          RegExp(r'''\btype\s*=\s*(?:"module"|'module')''', caseSensitive: false),
+          'type="application/x-noosalt-module"',
+        );
+        return '<script$nextAttrs>$body</script>';
+      },
+    );
+    html = html.replaceAllMapped(
+      RegExp('<img\\b$tagAttrsPattern>', caseSensitive: false),
+      (m) {
+        final full = m.group(0)!;
+        final attrs = m.group(1)!;
+        final srcMatch = srcAttrRe.firstMatch(attrs);
+        if (srcMatch == null) return full;
+        final rawSrc = srcMatch.group(1) ?? srcMatch.group(2) ?? '';
+        final resolved = _resolveInBundle(entryDir, rawSrc, bundleMap);
+        if (resolved == null) return full;
+        final nextAttrs = attrs.replaceFirst(
+          srcAttrRe,
+          'data-ns-src="${_escapeHtmlAttr(resolved)}"',
+        );
+        return '<img$nextAttrs>';
+      },
+    );
+  }
+
+  final tokensStyle = '<style id="noosalt-tokens">\n$tokensCss\n</style>';
+  final kitStyle = (uiKitCss != null && uiKitCss.isNotEmpty)
+      ? '<style id="noosalt-ui-kit">\n$uiKitCss\n</style>'
+      : '';
+  final wrappedSdkJs =
+      '(function(__NOOSALT_STAGE_ATTACH_NONCE__){\n'
+      'try{if(document.currentScript)document.currentScript.remove();}catch(_){}\n'
+      '$sdkJs\n'
+      '})(${jsonEncode(stageAttachNonce)});';
+  final sdkScript = '<script>\n${_escapeInlineScript(wrappedSdkJs)}\n</script>';
+  final injected = '$kWebChildSandboxCspMeta$kitStyle$tokensStyle$sdkScript';
+  final headInsertOffset = _findSafeHeadInsertionOffset(html);
+  if (headInsertOffset != null) {
+    html = html.replaceRange(headInsertOffset, headInsertOffset, injected);
+  } else {
+    html = '<!doctype html><html><head>$injected</head><body>$html</body></html>';
+  }
+
+  if (nonEntryCount > 0 && loaderJs != null && loaderJs.isNotEmpty) {
+    final safeBundleJson = jsonEncode(<String, Object?>{
+      'entryDir': entryDir,
+      'files': <String, Object?>{
+        for (final entry in bundleMap.entries)
+          entry.key: <String, String>{
+            'mime': entry.value.mime,
+            'base64': entry.value.base64,
+          },
+      },
+    }).replaceAll('<', r'\u003c');
+    final loaderBlock =
+        '<script id="noosalt-app-bundle" type="application/json">$safeBundleJson</script>'
+        '<script>\n${_escapeInlineScript(loaderJs)}\n</script>';
+    final bodyClose = RegExp(r'</body>', caseSensitive: false).firstMatch(html);
+    if (bodyClose != null) {
+      html = html.replaceRange(bodyClose.start, bodyClose.start, loaderBlock);
+    } else {
+      html = '$html$loaderBlock';
+    }
+  }
+  return html;
+}

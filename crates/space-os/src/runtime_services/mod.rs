@@ -1,4 +1,4 @@
-//! L4 Runtime Services & General `/srv` Capability Bus (`vfs`, `domains`, `pubsub`).
+//! Runtime Services & General `/srv` Capability Bus (`vfs`, `domains`, `pubsub`).
 //! Zero single-app privileged services (`conversations`, `crdt.loro`, etc.).
 
 pub mod accounts;
@@ -8,6 +8,7 @@ pub mod content_type;
 pub mod driver;
 pub mod error;
 pub mod host;
+pub mod instances;
 pub mod manifest;
 pub mod model;
 pub mod open;

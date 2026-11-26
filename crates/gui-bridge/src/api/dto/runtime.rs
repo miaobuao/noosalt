@@ -133,15 +133,30 @@ impl From<model::ServiceSpecInfo> for ServiceSpecDto {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TargetKindDto {
-    SpaceGraphical,
-    SpaceRescue,
+    SessionGraphical,
+    SessionRescue,
 }
 
 impl From<TargetKindDto> for model::TargetKindInfo {
     fn from(v: TargetKindDto) -> Self {
         match v {
-            TargetKindDto::SpaceGraphical => Self::SpaceGraphical,
-            TargetKindDto::SpaceRescue => Self::SpaceRescue,
+            TargetKindDto::SessionGraphical => Self::SessionGraphical,
+            TargetKindDto::SessionRescue => Self::SessionRescue,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LaunchedInstanceResultDto {
+    pub launched: Option<LaunchedProcessDto>,
+    pub event_json: String,
+}
+
+impl From<model::LaunchedInstanceResultInfo> for LaunchedInstanceResultDto {
+    fn from(v: model::LaunchedInstanceResultInfo) -> Self {
+        Self {
+            launched: v.launched.map(Into::into),
+            event_json: v.event_json,
         }
     }
 }

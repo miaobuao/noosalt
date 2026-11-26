@@ -2,20 +2,36 @@ import Cocoa
 import FlutterMacOS
 import WebKit
 
-private func isLoopbackHttpUrl(_ url: URL) -> Bool {
+private func parseStrictLocalhostPort(_ url: URL) -> Int? {
   guard let scheme = url.scheme?.lowercased(), scheme == "http" else {
-    return false
+    return nil
   }
-  guard let host = url.host?.lowercased() else {
-    return false
+  guard let host = url.host?.lowercased(), host == "localhost" else {
+    return nil
   }
-  return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+  guard let port = url.port, port > 0 && port <= 65535 else {
+    return nil
+  }
+  return port
+}
+
+private struct InterceptedKeyRule {
+  let id: String
+  let keyLower: String
+  let meta: Bool
+  let ctrl: Bool
+  let alt: Bool
+  let shift: Bool
 }
 
 final class NoosaltWebViewPlugin: NSObject, WKNavigationDelegate {
   private let channel: FlutterMethodChannel
   private weak var hostView: NSView?
   private var views: [String: WKWebView] = [:]
+  private var stagePorts: [String: Int] = [:]
+  private var childPorts: [String: Set<Int>] = [:]
+  private var interceptedKeys: [String: [InterceptedKeyRule]] = [:]
+  private var keyMonitor: Any?
 
   init(messenger: FlutterBinaryMessenger, hostView: NSView) {
     self.channel = FlutterMethodChannel(name: "noosalt_webview", binaryMessenger: messenger)
@@ -24,6 +40,57 @@ final class NoosaltWebViewPlugin: NSObject, WKNavigationDelegate {
     self.channel.setMethodCallHandler { [weak self] call, result in
       self?.handle(call, result: result)
     }
+    self.keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      guard let self = self else { return event }
+      return self.interceptKeyEvent(event) ? nil : event
+    }
+  }
+
+  deinit {
+    if let monitor = keyMonitor {
+      NSEvent.removeMonitor(monitor)
+    }
+  }
+
+  private func interceptKeyEvent(_ event: NSEvent) -> Bool {
+    let keyName: String
+    if event.keyCode == 53 {
+      keyName = "escape"
+    } else if let chars = event.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty {
+      keyName = chars
+    } else {
+      return false
+    }
+    let flags = event.modifierFlags
+    let meta = flags.contains(.command)
+    let ctrl = flags.contains(.control)
+    let alt = flags.contains(.option)
+    let shift = flags.contains(.shift)
+    for (viewId, rules) in interceptedKeys {
+      guard let wv = views[viewId], !wv.isHidden else { continue }
+      for rule in rules where rule.keyLower == keyName && rule.meta == meta && rule.ctrl == ctrl && rule.alt == alt && rule.shift == shift {
+        channel.invokeMethod("onNativeKeyIntercepted", arguments: [
+          "viewId": viewId,
+          "shortcutId": rule.id,
+          "key": keyName,
+          "meta": meta,
+          "ctrl": ctrl,
+          "alt": alt,
+          "shift": shift,
+        ])
+        return true
+      }
+    }
+    return false
+  }
+
+  private func isAllowedUrl(_ url: URL, for viewId: String, isMainFrame: Bool) -> Bool {
+    if url.absoluteString == "about:blank" { return true }
+    guard let port = parseStrictLocalhostPort(url) else { return false }
+    let sPort = stagePorts[viewId] ?? 0
+    let cPorts = childPorts[viewId] ?? []
+    if sPort == 0 && cPorts.isEmpty { return false }
+    return isMainFrame ? (port == sPort) : cPorts.contains(port)
   }
 
   private func frameForHost(_ host: NSView, args: [String: Any]) -> NSRect {
@@ -67,10 +134,51 @@ final class NoosaltWebViewPlugin: NSObject, WKNavigationDelegate {
         self.views[viewId] = webView
         if let rawUrl = args["initialUrl"] as? String,
            let url = URL(string: rawUrl),
-           isLoopbackHttpUrl(url) {
+           self.isAllowedUrl(url, for: viewId, isMainFrame: true) {
           webView.load(URLRequest(url: url))
         }
         result(true)
+
+      case "setAllowedLoopbackPorts":
+        self.stagePorts[viewId] = (args["stagePort"] as? NSNumber)?.intValue ?? 0
+        let rawList = (args["childPorts"] as? [NSNumber]) ?? []
+        self.childPorts[viewId] = Set(rawList.map { $0.intValue })
+        result(nil)
+
+      case "setInterceptedKeys":
+        let rawKeys = (args["keys"] as? [[String: Any]]) ?? []
+        self.interceptedKeys[viewId] = rawKeys.compactMap { entry in
+          guard let key = entry["key"] as? String, !key.isEmpty else { return nil }
+          return InterceptedKeyRule(
+            id: (entry["id"] as? String) ?? "",
+            keyLower: key.lowercased(),
+            meta: (entry["meta"] as? Bool) ?? false,
+            ctrl: (entry["ctrl"] as? Bool) ?? false,
+            alt: (entry["alt"] as? Bool) ?? false,
+            shift: (entry["shift"] as? Bool) ?? false
+          )
+        }
+        result(nil)
+
+      case "clearOriginData":
+        if let webView = self.views[viewId],
+           let rawOrigin = args["origin"] as? String,
+           let originHost = URL(string: rawOrigin)?.host?.lowercased() {
+          let store = webView.configuration.websiteDataStore
+          let allTypes = WKWebsiteDataStore.allWebsiteDataTypes()
+          store.fetchDataRecords(ofTypes: allTypes) { records in
+            let matching = records.filter { $0.displayName.lowercased() == originHost }
+            if matching.isEmpty {
+              result(nil)
+            } else {
+              store.removeData(ofTypes: allTypes, for: matching) {
+                result(nil)
+              }
+            }
+          }
+        } else {
+          result(nil)
+        }
 
       case "setBounds":
         if let host = self.hostView, let webView = self.views[viewId] {
@@ -89,8 +197,8 @@ final class NoosaltWebViewPlugin: NSObject, WKNavigationDelegate {
         guard let webView = self.views[viewId],
               let rawUrl = args["url"] as? String,
               let url = URL(string: rawUrl),
-              isLoopbackHttpUrl(url) else {
-          result(FlutterError(code: "FORBIDDEN_URL", message: "only loopback http URLs are allowed", details: nil))
+              self.isAllowedUrl(url, for: viewId, isMainFrame: true) else {
+          result(FlutterError(code: "FORBIDDEN_URL", message: "only registered stage localhost http URLs are allowed", details: nil))
           return
         }
         webView.load(URLRequest(url: url))
@@ -113,6 +221,9 @@ final class NoosaltWebViewPlugin: NSObject, WKNavigationDelegate {
         }
 
       case "dispose":
+        self.stagePorts.removeValue(forKey: viewId)
+        self.childPorts.removeValue(forKey: viewId)
+        self.interceptedKeys.removeValue(forKey: viewId)
         if let webView = self.views.removeValue(forKey: viewId) {
           webView.stopLoading()
           webView.navigationDelegate = nil
@@ -131,11 +242,13 @@ final class NoosaltWebViewPlugin: NSObject, WKNavigationDelegate {
     decidePolicyFor navigationAction: WKNavigationAction,
     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
   ) {
-    guard let url = navigationAction.request.url else {
+    guard let url = navigationAction.request.url,
+          let targetFrame = navigationAction.targetFrame,
+          let viewId = views.first(where: { $0.value === webView })?.key else {
       decisionHandler(.cancel)
       return
     }
-    if url.absoluteString == "about:blank" || isLoopbackHttpUrl(url) {
+    if isAllowedUrl(url, for: viewId, isMainFrame: targetFrame.isMainFrame) {
       decisionHandler(.allow)
     } else {
       decisionHandler(.cancel)

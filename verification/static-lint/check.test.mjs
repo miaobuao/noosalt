@@ -7,6 +7,7 @@ import {
   checkConstantTimeSecretCompareInCeremonies,
   checkCrateLintParity,
   checkGeneratedDrift,
+  checkGuiLayerDag,
   checkI18nAndFlutterText,
   checkKaniAuthenticityAndParity,
   checkNodeBootstrapThinness,
@@ -163,15 +164,15 @@ test('checkWebSandbox catches allow-same-origin regressions', () => {
   assert.deepEqual(
     checkWebSandbox(
       "iframe.setAttribute('sandbox', 'allow-scripts');",
-      'iframe.setAttribute("sandbox", "allow-scripts"); iframe.srcdoc = html;',
+      "const csp = \"frame-src 'none';\";",
     ),
     [],
   );
   const errs = checkWebSandbox(
-    "iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');",
-    'iframe.setAttribute("sandbox", "allow-scripts allow-same-origin"); iframe.srcdoc = html;',
+    "iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin'); document.write('x');",
+    "const csp = \"child-src 'none';\";",
   );
-  assert.equal(errs.length, 3);
+  assert.equal(errs.length, 5);
 });
 
 test('checkGeneratedDrift detects missing FRB exports and missing dist bundles', () => {
@@ -181,8 +182,8 @@ test('checkGeneratedDrift detects missing FRB exports and missing dist bundles',
       frbGeneratedRustText: 'fn wire__crate__api__node_status() {}',
       frbDartApiTexts: ['Future<void> nodeStatus({required BigInt id})'],
       distDirExists: true,
-      appIds: ['com.noosalt.desktop'],
-      distAppIds: ['com.noosalt.desktop'],
+      appIds: ['com.noosalt.workbench'],
+      distAppIds: ['com.noosalt.workbench'],
     }),
     [],
   );
@@ -191,7 +192,7 @@ test('checkGeneratedDrift detects missing FRB exports and missing dist bundles',
     frbGeneratedRustText: '',
     frbDartApiTexts: [],
     distDirExists: true,
-    appIds: ['com.noosalt.desktop'],
+    appIds: ['com.noosalt.workbench'],
     distAppIds: [],
   });
   assert.equal(errs.length, 3);
@@ -370,4 +371,44 @@ test('checkConstantTimeSecretCompareInCeremonies rejects non-ct ==/!= on ceremon
   ]);
   assert.equal(bad.length, 1);
   assert.match(bad[0], /constant-time ct_eq/);
+});
+
+test('checkGuiLayerDag enforces strict host <- compositor <- app_root DAG and Web stage invariants', () => {
+  assert.deepEqual(
+    checkGuiLayerDag([
+      {
+        relPath: 'apps/gui/lib/src/host/trusted_host_gateway.dart',
+        text: "import '../runtime/host_http_proxy.dart';",
+      },
+      {
+        relPath: 'apps/gui/lib/src/compositor/compositor_stage_web.dart',
+        text: "import '../host/trusted_host_gateway.dart';\nconst s = 'allow-scripts';",
+      },
+      {
+        relPath: 'apps/gui/lib/src/compositor/stage_page.dart',
+        text: "const csp = \"frame-src 'none';\";",
+      },
+    ]),
+    [],
+  );
+
+  const bad = checkGuiLayerDag([
+    {
+      relPath: 'apps/gui/lib/src/host/host_gateway_impl.dart',
+      text: "import '../compositor/compositor_stage.dart';",
+    },
+    {
+      relPath: 'apps/gui/lib/src/compositor/compositor_stage_web.dart',
+      text: "import '../rust/api/dto.dart';\nconst s = 'allow-scripts allow-same-origin';\ndocument.write('x');",
+    },
+    {
+      relPath: 'apps/gui/lib/src/compositor/stage_page.dart',
+      text: "const csp = \"child-src 'none';\";",
+    },
+  ]);
+  assert.ok(bad.some((e) => e.includes('host/ must not depend on compositor/')));
+  assert.ok(bad.some((e) => e.includes('compositor/ must never import rust/')));
+  assert.ok(bad.some((e) => e.includes('allow-same-origin')));
+  assert.ok(bad.some((e) => e.includes('document.write')));
+  assert.ok(bad.some((e) => e.includes("child-src 'none'")));
 });

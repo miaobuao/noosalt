@@ -7,9 +7,9 @@ import {
   onMount,
 } from "solid-js";
 import {
-  CONTRACT_SURFACE_DESKTOP,
+  CONTRACT_SURFACE_WORKBENCH,
   PKG_APP_STORE,
-  PKG_DESKTOP,
+  PKG_WORKBENCH,
   noosalt,
   type BindingEntry,
   type PackageSummary,
@@ -164,16 +164,16 @@ export function App() {
 
   const desktopBinding = createMemo(() => {
     const all = bindings().filter(
-      (b) => b.matchKind === "Contract" && b.key === CONTRACT_SURFACE_DESKTOP,
+      (b) => b.matchKind === "Contract" && b.key === CONTRACT_SURFACE_WORKBENCH,
     );
     return (
-      all.find((b) => b.scope === "Space") ||
       all.find((b) => b.scope === "Global") ||
+      all.find((b) => b.scope === "Space") ||
       null
     );
   });
   const activeDesktopPackageId = createMemo(
-    () => desktopBinding()?.targetPackageId || PKG_DESKTOP,
+    () => desktopBinding()?.targetPackageId || PKG_WORKBENCH,
   );
   const activeDesktopSourceSpaceHex = createMemo(
     () => desktopBinding()?.targetSourceSpaceHex ?? null,
@@ -181,9 +181,9 @@ export function App() {
   const hasExplicitSpaceDesktopBinding = createMemo(() =>
     bindings().some(
       (b) =>
-        b.scope === "Space" &&
+        b.scope === "Global" &&
         b.matchKind === "Contract" &&
-        b.key === CONTRACT_SURFACE_DESKTOP,
+        b.key === CONTRACT_SURFACE_WORKBENCH,
     ),
   );
 
@@ -305,9 +305,9 @@ export function App() {
     ) => {
       void runAction(() =>
         noosalt.bindings.set({
-          scope: "Space",
+          scope: "Global",
           matchKind: "Contract",
-          key: CONTRACT_SURFACE_DESKTOP,
+          key: CONTRACT_SURFACE_WORKBENCH,
           targetPackageId,
           targetSourceSpaceHex,
           targetUnitId,
@@ -317,9 +317,9 @@ export function App() {
     onResetDesktop: () => {
       void runAction(() =>
         noosalt.bindings.clear(
-          "Space",
+          "Global",
           "Contract",
-          CONTRACT_SURFACE_DESKTOP,
+          CONTRACT_SURFACE_WORKBENCH,
         ),
       );
     },

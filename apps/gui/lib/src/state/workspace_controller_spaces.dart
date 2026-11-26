@@ -144,21 +144,6 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
   Future<Uint8List> readSysAsset(String path) =>
       gateway.readSysAsset(path: path);
 
-  Future<LaunchedProcessDto> procSpawnDesktop(
-    String spaceHex, {
-    TargetKindDto? target,
-    bool forceBuiltin = false,
-    BigInt? nodeId,
-  }) =>
-      gateway.procSpawnDesktop(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        spaceHex: spaceHex,
-        target: target ??
-            (forceBuiltin
-                ? TargetKindDto.spaceRescue
-                : TargetKindDto.spaceGraphical),
-      );
-
   Future<LaunchedProcessDto> procSpawnApp({
     required BigInt desktopPid,
     required String appId,
@@ -170,15 +155,6 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
         desktopPid: desktopPid,
         appId: appId,
         sourceSpaceHex: sourceSpaceHex,
-      );
-
-  Future<LaunchedProcessDto> procSpawnStandaloneApp(
-    String appId, {
-    BigInt? nodeId,
-  }) =>
-      gateway.procSpawnStandaloneApp(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        appId: appId,
       );
 
   Future<List<ProcessSummaryDto>> procList(

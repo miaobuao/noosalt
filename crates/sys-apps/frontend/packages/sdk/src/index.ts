@@ -6,7 +6,7 @@ export * from "./transferables.ts";
 export * from "./prefs.ts";
 export * from "./crdtBundle.ts";
 
-export const PKG_DESKTOP = "com.noosalt.desktop" as const;
+export const PKG_WORKBENCH = "com.noosalt.workbench" as const;
 export const PKG_FILES = "com.noosalt.files" as const;
 export const PKG_MARKDOWN = "com.noosalt.markdown" as const;
 export const PKG_TEXT_EDITOR = "com.noosalt.text-editor" as const;
@@ -16,11 +16,14 @@ export const PKG_TERMINAL = "com.noosalt.terminal" as const;
 export const PKG_AGENT = "com.noosalt.agent" as const;
 export const PKG_CHAT = "com.noosalt.chat" as const;
 
-export const CONTRACT_SURFACE_DESKTOP = "com.noosalt.surface.desktop@1" as const;
+export const CONTRACT_SURFACE_WORKBENCH = "com.noosalt.surface.workbench@1" as const;
 export const CONTRACT_BUILDER_STATIC = "com.noosalt.builder.static@1" as const;
 export const CONTRACT_BUILDER_TSX = "com.noosalt.builder.tsx@1" as const;
 
 export const CAP_WM = "com.noosalt.wm@1" as const;
+export const CAP_COMPOSITOR = "com.noosalt.compositor@1" as const;
+export const CAP_SPACES_READ = "com.noosalt.spaces@1:read" as const;
+export const CAP_ACTIONS_INVOKE = "com.noosalt.actions@1:invoke" as const;
 export const CAP_PKG_READ = "com.noosalt.pkg@1:read" as const;
 export const CAP_PKG_MANAGE = "com.noosalt.pkg@1:manage" as const;
 export const CAP_BINDINGS_MANAGE = "com.noosalt.bindings@1" as const;

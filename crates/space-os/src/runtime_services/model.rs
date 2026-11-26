@@ -456,8 +456,14 @@ pub struct AppMountSpec {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TargetKindInfo {
-    SpaceGraphical,
-    SpaceRescue,
+    SessionGraphical,
+    SessionRescue,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LaunchedInstanceResultInfo {
+    pub launched: Option<LaunchedProcessInfo>,
+    pub event_json: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

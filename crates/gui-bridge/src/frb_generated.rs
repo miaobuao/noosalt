@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1328852996;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 629415320;
 
 // Section: executor
 
@@ -1907,6 +1907,49 @@ fn wire__crate__api__proc_check_http_target_impl(
         },
     )
 }
+fn wire__crate__api__proc_close_instance_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "proc_close_instance",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_workbench_pid = <u64>::sse_decode(&mut deserializer);
+            let api_instance_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::proc_close_instance(
+                            api_node_id,
+                            api_workbench_pid,
+                            api_instance_id,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__proc_grant_mount_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2077,6 +2120,125 @@ fn wire__crate__api__proc_list_impl(
         },
     )
 }
+fn wire__crate__api__proc_list_installed_in_domain_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "proc_list_installed_in_domain",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_target_space_hex = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::proc_list_installed_in_domain(
+                            api_node_id,
+                            api_pid,
+                            api_target_space_hex,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__proc_list_spaces_for_pid_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "proc_list_spaces_for_pid",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::proc_list_spaces_for_pid(api_node_id, api_pid).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__proc_report_surface_crashed_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "proc_report_surface_crashed",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::proc_report_surface_crashed(api_node_id, api_pid).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__proc_revoke_mount_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2108,6 +2270,85 @@ fn wire__crate__api__proc_revoke_mount_impl(
                     (move || async move {
                         let output_ok =
                             crate::api::proc_revoke_mount(api_node_id, api_pid, api_mount_point)
+                                .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__proc_session_snapshot_json_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "proc_session_snapshot_json",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_workbench_pid = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::proc_session_snapshot_json(api_node_id, api_workbench_pid)
+                                .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__proc_set_suspendable_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "proc_set_suspendable",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_suspendable = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::proc_set_suspendable(api_node_id, api_pid, api_suspendable)
                                 .await?;
                         std::result::Result::Ok(output_ok)
                     })()
@@ -2162,7 +2403,7 @@ fn wire__crate__api__proc_spawn_app_impl(
         },
     )
 }
-fn wire__crate__api__proc_spawn_desktop_impl(
+fn wire__crate__api__proc_spawn_instance_in_domain_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -2170,7 +2411,7 @@ fn wire__crate__api__proc_spawn_desktop_impl(
 ) {
     FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
         flutter_rust_bridge::for_generated::TaskInfo {
-            debug_name: "proc_spawn_desktop",
+            debug_name: "proc_spawn_instance_in_domain",
             port: Some(port_),
             mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
         },
@@ -2185,16 +2426,30 @@ fn wire__crate__api__proc_spawn_desktop_impl(
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_node_id = <u64>::sse_decode(&mut deserializer);
-            let api_space_hex = <String>::sse_decode(&mut deserializer);
-            let api_target =
-                <crate::api::dto::runtime::TargetKindDto>::sse_decode(&mut deserializer);
+            let api_workbench_pid = <u64>::sse_decode(&mut deserializer);
+            let api_target_space_hex = <Option<String>>::sse_decode(&mut deserializer);
+            let api_source_space_hex = <Option<String>>::sse_decode(&mut deserializer);
+            let api_app_id = <String>::sse_decode(&mut deserializer);
+            let api_launch_origin = <String>::sse_decode(&mut deserializer);
+            let api_source_surface = <Option<String>>::sse_decode(&mut deserializer);
+            let api_focus_grant = <Option<String>>::sse_decode(&mut deserializer);
+            let api_seat_epoch = <Option<u64>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::proc_spawn_desktop(api_node_id, api_space_hex, api_target)
-                                .await?;
+                        let output_ok = crate::api::proc_spawn_instance_in_domain(
+                            api_node_id,
+                            api_workbench_pid,
+                            api_target_space_hex,
+                            api_source_space_hex,
+                            api_app_id,
+                            api_launch_origin,
+                            api_source_surface,
+                            api_focus_grant,
+                            api_seat_epoch,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -2203,7 +2458,7 @@ fn wire__crate__api__proc_spawn_desktop_impl(
         },
     )
 }
-fn wire__crate__api__proc_spawn_standalone_app_impl(
+fn wire__crate__api__proc_spawn_workbench_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -2211,7 +2466,7 @@ fn wire__crate__api__proc_spawn_standalone_app_impl(
 ) {
     FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
         flutter_rust_bridge::for_generated::TaskInfo {
-            debug_name: "proc_spawn_standalone_app",
+            debug_name: "proc_spawn_workbench",
             port: Some(port_),
             mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
         },
@@ -2226,13 +2481,14 @@ fn wire__crate__api__proc_spawn_standalone_app_impl(
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_node_id = <u64>::sse_decode(&mut deserializer);
-            let api_app_id = <String>::sse_decode(&mut deserializer);
+            let api_target =
+                <crate::api::dto::runtime::TargetKindDto>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
                         let output_ok =
-                            crate::api::proc_spawn_standalone_app(api_node_id, api_app_id).await?;
+                            crate::api::proc_spawn_workbench(api_node_id, api_target).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -5442,6 +5698,19 @@ impl SseDecode for crate::api::dto::runtime::LaunchTypeDto {
     }
 }
 
+impl SseDecode for crate::api::dto::runtime::LaunchedInstanceResultDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_launched =
+            <Option<crate::api::dto::runtime::LaunchedProcessDto>>::sse_decode(deserializer);
+        let mut var_eventJson = <String>::sse_decode(deserializer);
+        return crate::api::dto::runtime::LaunchedInstanceResultDto {
+            launched: var_launched,
+            event_json: var_eventJson,
+        };
+    }
+}
+
 impl SseDecode for crate::api::dto::runtime::LaunchedProcessDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -6794,8 +7063,8 @@ impl SseDecode for crate::api::dto::runtime::TargetKindDto {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut inner = <i32>::sse_decode(deserializer);
         return match inner {
-            0 => crate::api::dto::runtime::TargetKindDto::SpaceGraphical,
-            1 => crate::api::dto::runtime::TargetKindDto::SpaceRescue,
+            0 => crate::api::dto::runtime::TargetKindDto::SessionGraphical,
+            1 => crate::api::dto::runtime::TargetKindDto::SessionRescue,
             _ => unreachable!("Invalid variant for TargetKindDto: {}", inner),
         };
     }
@@ -7265,72 +7534,82 @@ fn pde_ffi_dispatcher_primary_impl(
         ),
         46 => wire__crate__api__proc_approve_http_host_impl(port, ptr, rust_vec_len, data_len),
         47 => wire__crate__api__proc_check_http_target_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__proc_grant_mount_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__proc_grant_space_mount_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__proc_kill_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__proc_list_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__proc_revoke_mount_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__proc_spawn_app_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__proc_spawn_desktop_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__proc_spawn_standalone_app_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__read_sys_asset_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__recover_node_identity_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__reject_pairing_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__remove_account_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__rename_account_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__reopen_account_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__request_management_handover_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__reset_enrollee_pairing_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__retire_device_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__revoke_approved_http_host_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__set_active_account_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__set_space_icon_impl(port, ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__shell_exec_impl(port, ptr, rust_vec_len, data_len),
-        69 => wire__crate__api__shell_pty_close_impl(port, ptr, rust_vec_len, data_len),
-        70 => wire__crate__api__shell_pty_open_impl(port, ptr, rust_vec_len, data_len),
-        71 => wire__crate__api__shell_pty_resize_impl(port, ptr, rust_vec_len, data_len),
-        72 => wire__crate__api__shell_pty_transcript_impl(port, ptr, rust_vec_len, data_len),
-        73 => wire__crate__api__shell_pty_write_impl(port, ptr, rust_vec_len, data_len),
-        74 => wire__crate__api__shell_reset_impl(port, ptr, rust_vec_len, data_len),
-        75 => wire__crate__api__srv_call_impl(port, ptr, rust_vec_len, data_len),
-        76 => wire__crate__api__srv_connect_impl(port, ptr, rust_vec_len, data_len),
-        77 => wire__crate__api__srv_disconnect_impl(port, ptr, rust_vec_len, data_len),
-        78 => wire__crate__api__sync_personal_state_impl(port, ptr, rust_vec_len, data_len),
-        79 => wire__crate__api__sys_abort_save_as_impl(port, ptr, rust_vec_len, data_len),
-        80 => wire__crate__api__sys_begin_save_as_impl(port, ptr, rust_vec_len, data_len),
-        81 => wire__crate__api__sys_commit_open_impl(port, ptr, rust_vec_len, data_len),
-        82 => wire__crate__api__sys_commit_save_as_impl(port, ptr, rust_vec_len, data_len),
-        83 => wire__crate__api__sys_commit_save_as_stream_impl(port, ptr, rust_vec_len, data_len),
-        84 => wire__crate__api__sys_resolve_open_impl(port, ptr, rust_vec_len, data_len),
-        85 => wire__crate__api__sys_write_save_as_chunk_impl(port, ptr, rust_vec_len, data_len),
-        86 => wire__crate__api__trigger_sync_impl(port, ptr, rust_vec_len, data_len),
-        87 => wire__crate__api__update_client_preferences_impl(port, ptr, rust_vec_len, data_len),
-        88 => wire__crate__api__vfs_abort_write_impl(port, ptr, rust_vec_len, data_len),
-        89 => wire__crate__api__vfs_append_log_impl(port, ptr, rust_vec_len, data_len),
-        90 => wire__crate__api__vfs_begin_write_impl(port, ptr, rust_vec_len, data_len),
-        91 => wire__crate__api__vfs_close_impl(port, ptr, rust_vec_len, data_len),
-        92 => wire__crate__api__vfs_commit_write_impl(port, ptr, rust_vec_len, data_len),
-        93 => wire__crate__api__vfs_create_log_impl(port, ptr, rust_vec_len, data_len),
-        94 => wire__crate__api__vfs_file_history_impl(port, ptr, rust_vec_len, data_len),
-        95 => wire__crate__api__vfs_list_mounts_impl(port, ptr, rust_vec_len, data_len),
-        96 => wire__crate__api__vfs_merge_write_impl(port, ptr, rust_vec_len, data_len),
-        97 => wire__crate__api__vfs_mkdir_impl(port, ptr, rust_vec_len, data_len),
-        98 => wire__crate__api__vfs_mutate_log_impl(port, ptr, rust_vec_len, data_len),
-        99 => wire__crate__api__vfs_open_impl(port, ptr, rust_vec_len, data_len),
-        100 => wire__crate__api__vfs_read_impl(port, ptr, rust_vec_len, data_len),
-        101 => wire__crate__api__vfs_read_log_impl(port, ptr, rust_vec_len, data_len),
-        102 => wire__crate__api__vfs_read_range_impl(port, ptr, rust_vec_len, data_len),
-        103 => wire__crate__api__vfs_read_tips_impl(port, ptr, rust_vec_len, data_len),
-        104 => wire__crate__api__vfs_read_version_impl(port, ptr, rust_vec_len, data_len),
-        105 => wire__crate__api__vfs_readdir_impl(port, ptr, rust_vec_len, data_len),
-        106 => wire__crate__api__vfs_remove_impl(port, ptr, rust_vec_len, data_len),
-        107 => wire__crate__api__vfs_rename_impl(port, ptr, rust_vec_len, data_len),
-        108 => wire__crate__api__vfs_stat_impl(port, ptr, rust_vec_len, data_len),
-        109 => wire__crate__api__vfs_write_impl(port, ptr, rust_vec_len, data_len),
-        110 => wire__crate__api__vfs_write_cas_impl(port, ptr, rust_vec_len, data_len),
-        111 => wire__crate__api__vfs_write_chunk_impl(port, ptr, rust_vec_len, data_len),
-        112 => wire__crate__api__vfs_write_with_policy_impl(port, ptr, rust_vec_len, data_len),
-        113 => wire__crate__api__watch_events_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__proc_close_instance_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__proc_grant_mount_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__proc_grant_space_mount_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__proc_kill_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__proc_list_impl(port, ptr, rust_vec_len, data_len),
+        53 => {
+            wire__crate__api__proc_list_installed_in_domain_impl(port, ptr, rust_vec_len, data_len)
+        }
+        54 => wire__crate__api__proc_list_spaces_for_pid_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__proc_report_surface_crashed_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__proc_revoke_mount_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__proc_session_snapshot_json_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__proc_set_suspendable_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__proc_spawn_app_impl(port, ptr, rust_vec_len, data_len),
+        60 => {
+            wire__crate__api__proc_spawn_instance_in_domain_impl(port, ptr, rust_vec_len, data_len)
+        }
+        61 => wire__crate__api__proc_spawn_workbench_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__read_sys_asset_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__recover_node_identity_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__api__reject_pairing_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__remove_account_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__rename_account_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__reopen_account_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__request_management_handover_impl(port, ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__reset_enrollee_pairing_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__retire_device_impl(port, ptr, rust_vec_len, data_len),
+        71 => wire__crate__api__revoke_approved_http_host_impl(port, ptr, rust_vec_len, data_len),
+        72 => wire__crate__api__set_active_account_impl(port, ptr, rust_vec_len, data_len),
+        73 => wire__crate__api__set_space_icon_impl(port, ptr, rust_vec_len, data_len),
+        74 => wire__crate__api__shell_exec_impl(port, ptr, rust_vec_len, data_len),
+        75 => wire__crate__api__shell_pty_close_impl(port, ptr, rust_vec_len, data_len),
+        76 => wire__crate__api__shell_pty_open_impl(port, ptr, rust_vec_len, data_len),
+        77 => wire__crate__api__shell_pty_resize_impl(port, ptr, rust_vec_len, data_len),
+        78 => wire__crate__api__shell_pty_transcript_impl(port, ptr, rust_vec_len, data_len),
+        79 => wire__crate__api__shell_pty_write_impl(port, ptr, rust_vec_len, data_len),
+        80 => wire__crate__api__shell_reset_impl(port, ptr, rust_vec_len, data_len),
+        81 => wire__crate__api__srv_call_impl(port, ptr, rust_vec_len, data_len),
+        82 => wire__crate__api__srv_connect_impl(port, ptr, rust_vec_len, data_len),
+        83 => wire__crate__api__srv_disconnect_impl(port, ptr, rust_vec_len, data_len),
+        84 => wire__crate__api__sync_personal_state_impl(port, ptr, rust_vec_len, data_len),
+        85 => wire__crate__api__sys_abort_save_as_impl(port, ptr, rust_vec_len, data_len),
+        86 => wire__crate__api__sys_begin_save_as_impl(port, ptr, rust_vec_len, data_len),
+        87 => wire__crate__api__sys_commit_open_impl(port, ptr, rust_vec_len, data_len),
+        88 => wire__crate__api__sys_commit_save_as_impl(port, ptr, rust_vec_len, data_len),
+        89 => wire__crate__api__sys_commit_save_as_stream_impl(port, ptr, rust_vec_len, data_len),
+        90 => wire__crate__api__sys_resolve_open_impl(port, ptr, rust_vec_len, data_len),
+        91 => wire__crate__api__sys_write_save_as_chunk_impl(port, ptr, rust_vec_len, data_len),
+        92 => wire__crate__api__trigger_sync_impl(port, ptr, rust_vec_len, data_len),
+        93 => wire__crate__api__update_client_preferences_impl(port, ptr, rust_vec_len, data_len),
+        94 => wire__crate__api__vfs_abort_write_impl(port, ptr, rust_vec_len, data_len),
+        95 => wire__crate__api__vfs_append_log_impl(port, ptr, rust_vec_len, data_len),
+        96 => wire__crate__api__vfs_begin_write_impl(port, ptr, rust_vec_len, data_len),
+        97 => wire__crate__api__vfs_close_impl(port, ptr, rust_vec_len, data_len),
+        98 => wire__crate__api__vfs_commit_write_impl(port, ptr, rust_vec_len, data_len),
+        99 => wire__crate__api__vfs_create_log_impl(port, ptr, rust_vec_len, data_len),
+        100 => wire__crate__api__vfs_file_history_impl(port, ptr, rust_vec_len, data_len),
+        101 => wire__crate__api__vfs_list_mounts_impl(port, ptr, rust_vec_len, data_len),
+        102 => wire__crate__api__vfs_merge_write_impl(port, ptr, rust_vec_len, data_len),
+        103 => wire__crate__api__vfs_mkdir_impl(port, ptr, rust_vec_len, data_len),
+        104 => wire__crate__api__vfs_mutate_log_impl(port, ptr, rust_vec_len, data_len),
+        105 => wire__crate__api__vfs_open_impl(port, ptr, rust_vec_len, data_len),
+        106 => wire__crate__api__vfs_read_impl(port, ptr, rust_vec_len, data_len),
+        107 => wire__crate__api__vfs_read_log_impl(port, ptr, rust_vec_len, data_len),
+        108 => wire__crate__api__vfs_read_range_impl(port, ptr, rust_vec_len, data_len),
+        109 => wire__crate__api__vfs_read_tips_impl(port, ptr, rust_vec_len, data_len),
+        110 => wire__crate__api__vfs_read_version_impl(port, ptr, rust_vec_len, data_len),
+        111 => wire__crate__api__vfs_readdir_impl(port, ptr, rust_vec_len, data_len),
+        112 => wire__crate__api__vfs_remove_impl(port, ptr, rust_vec_len, data_len),
+        113 => wire__crate__api__vfs_rename_impl(port, ptr, rust_vec_len, data_len),
+        114 => wire__crate__api__vfs_stat_impl(port, ptr, rust_vec_len, data_len),
+        115 => wire__crate__api__vfs_write_impl(port, ptr, rust_vec_len, data_len),
+        116 => wire__crate__api__vfs_write_cas_impl(port, ptr, rust_vec_len, data_len),
+        117 => wire__crate__api__vfs_write_chunk_impl(port, ptr, rust_vec_len, data_len),
+        118 => wire__crate__api__vfs_write_with_policy_impl(port, ptr, rust_vec_len, data_len),
+        119 => wire__crate__api__watch_events_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -8296,6 +8575,27 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::runtime::LaunchTypeDto>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::LaunchedInstanceResultDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.launched.into_into_dart().into_dart(),
+            self.event_json.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::runtime::LaunchedInstanceResultDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::runtime::LaunchedInstanceResultDto>
+    for crate::api::dto::runtime::LaunchedInstanceResultDto
+{
+    fn into_into_dart(self) -> crate::api::dto::runtime::LaunchedInstanceResultDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::LaunchedProcessDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -9216,8 +9516,8 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::space::SpaceSummaryDto>
 impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::TargetKindDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         match self {
-            Self::SpaceGraphical => 0.into_dart(),
-            Self::SpaceRescue => 1.into_dart(),
+            Self::SessionGraphical => 0.into_dart(),
+            Self::SessionRescue => 1.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -10331,6 +10631,17 @@ impl SseEncode for crate::api::dto::runtime::LaunchTypeDto {
     }
 }
 
+impl SseEncode for crate::api::dto::runtime::LaunchedInstanceResultDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Option<crate::api::dto::runtime::LaunchedProcessDto>>::sse_encode(
+            self.launched,
+            serializer,
+        );
+        <String>::sse_encode(self.event_json, serializer);
+    }
+}
+
 impl SseEncode for crate::api::dto::runtime::LaunchedProcessDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -11336,8 +11647,8 @@ impl SseEncode for crate::api::dto::runtime::TargetKindDto {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <i32>::sse_encode(
             match self {
-                crate::api::dto::runtime::TargetKindDto::SpaceGraphical => 0,
-                crate::api::dto::runtime::TargetKindDto::SpaceRescue => 1,
+                crate::api::dto::runtime::TargetKindDto::SessionGraphical => 0,
+                crate::api::dto::runtime::TargetKindDto::SessionRescue => 1,
                 _ => {
                     unimplemented!("");
                 }

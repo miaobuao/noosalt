@@ -11,8 +11,115 @@ import 'package:gui/src/runtime/local_origin_server_io.dart';
 import 'package:gui/src/rust/api/dto.dart';
 import 'package:gui/src/state/workspace_controller.dart';
 import 'package:gui/src/ui/screens/app_modals.dart';
-import 'package:gui/src/ui/screens/app_web_surface_io.dart';
 import 'package:gui/src/ui/screens/file_import.dart';
+
+class _TestLocalOriginTransport implements HostProcessTransportDelegate {
+  final Uint8List sdkJsBytes;
+  final Uint8List uiKitCssBytes;
+  HostRpcDispatcher? _dispatcher;
+  int? _desktopPort;
+  final Map<BigInt, LocalOriginServer> _servers = <BigInt, LocalOriginServer>{};
+
+  _TestLocalOriginTransport({
+    required this.sdkJsBytes,
+    required this.uiKitCssBytes,
+  });
+
+  void bindDispatcher(HostRpcDispatcher dispatcher) {
+    _dispatcher = dispatcher;
+  }
+
+  LocalOriginServer? serverForPid(BigInt pid) => _servers[pid];
+
+  Future<LocalOriginServer> startDesktopOrigin(
+    LaunchedProcessDto process,
+  ) async {
+    final dispatcher = _dispatcher!;
+    final server = await LocalOriginServer.start(
+      process: process,
+      role: const ChildOriginRole(),
+      sdkJsBytes: sdkJsBytes,
+      uiKitCssBytes: uiKitCssBytes,
+      tokens: dispatcher.tokens,
+      isDark: dispatcher.isDark,
+      sessionMetaBuilder: () => dispatcher.buildSessionMeta(process),
+      onRpc: (pid, method, params, {connectionId}) => dispatcher.dispatch(
+        pid,
+        method,
+        params,
+        connectionId: connectionId,
+      ),
+      encodeError: dispatcher.encodeRpcError,
+      httpTargetPolicy: (uri, {isRedirect = false}) =>
+          dispatcher.authorizeHttpTarget(
+            process.pid,
+            uri,
+            isRedirect: isRedirect,
+          ),
+    );
+    _desktopPort = server.port;
+    _servers[process.pid] = server;
+    return server;
+  }
+
+  @override
+  Future<LaunchDescriptor> onChildSpawned(
+    LaunchedProcessDto launched, {
+    OpenTargetDto? initialTarget,
+    BigInt? callerPid,
+  }) async {
+    final dispatcher = _dispatcher;
+    if (dispatcher == null) {
+      return const LaunchNone();
+    }
+    final server = await LocalOriginServer.start(
+      process: launched,
+      role: ChildOriginRole(desktopPort: _desktopPort),
+      sdkJsBytes: sdkJsBytes,
+      uiKitCssBytes: uiKitCssBytes,
+      tokens: dispatcher.tokens,
+      isDark: dispatcher.isDark,
+      sessionMetaBuilder: () => dispatcher.buildSessionMeta(
+        launched,
+        launchTarget: initialTarget,
+      ),
+      onRpc: (pid, method, params, {connectionId}) => dispatcher.dispatch(
+        pid,
+        method,
+        params,
+        connectionId: connectionId,
+      ),
+      encodeError: dispatcher.encodeRpcError,
+      httpTargetPolicy: (uri, {isRedirect = false}) =>
+          dispatcher.authorizeHttpTarget(
+            launched.pid,
+            uri,
+            isRedirect: isRedirect,
+          ),
+    );
+    _servers[launched.pid] = server;
+    return LaunchNativeUrl(server.launchUrl);
+  }
+
+  @override
+  Future<void> onProcessKilled(BigInt pid) async {
+    final server = _servers.remove(pid);
+    await server?.close();
+  }
+
+  @override
+  void pushEvent(BigInt pid, String eventName, Map<String, Object?> payload) {
+    _servers[pid]?.pushEvent(eventName, payload);
+  }
+
+  Future<void> dispose() async {
+    final all = List<LocalOriginServer>.of(_servers.values);
+    _servers.clear();
+    for (final s in all) {
+      await s.close();
+    }
+  }
+}
 
 class _StubUiDelegate implements HostUiDelegate {
   List<ImportedFilePayload> pickedFiles = const [];
@@ -195,8 +302,8 @@ class _RpcTestGateway implements ClientGateway {
   LaunchedProcessDto makeDesktopProc() => LaunchedProcessDto(
     pid: BigInt.from(1),
     kind: ProcessKindDto.gui,
-    appId: 'com.noosalt.desktop',
-    name: 'Desktop',
+    appId: 'com.noosalt.workbench',
+    name: 'Workbench',
     scope: DomainKindDto.space,
     uiKit: true,
     launchType: LaunchTypeDto.singleton,
@@ -823,7 +930,7 @@ void main() {
       );
       await controller.bootstrap();
       final uiDelegate = _StubUiDelegate();
-      final transport = AppWebSurfaceTransport(
+      final transport = _TestLocalOriginTransport(
         sdkJsBytes: Uint8List.fromList(utf8.encode('/* sdk-body */')),
         uiKitCssBytes: Uint8List.fromList(utf8.encode('.ns-btn{}')),
       );
@@ -857,7 +964,7 @@ void main() {
       expect(desktopServer.cspHeaderValue, contains("frame-ancestors 'none';"));
       expect(
         desktopServer.cspHeaderValue,
-        contains('frame-src http://localhost:*;'),
+        contains("frame-src 'none'; object-src 'none';"),
       );
 
       final bootReq1 = await client.getUrl(Uri.parse(desktopServer.launchUrl));
@@ -1636,7 +1743,7 @@ void main() {
       );
       await controller.bootstrap();
       final uiDelegate = _StubUiDelegate();
-      final transport = AppWebSurfaceTransport(
+      final transport = _TestLocalOriginTransport(
         sdkJsBytes: Uint8List(0),
         uiKitCssBytes: Uint8List(0),
       );
@@ -1773,7 +1880,7 @@ void main() {
       );
       await controller.bootstrap();
       final uiDelegate = _StubUiDelegate();
-      final transport = AppWebSurfaceTransport(
+      final transport = _TestLocalOriginTransport(
         sdkJsBytes: Uint8List.fromList(utf8.encode('// sdk')),
         uiKitCssBytes: Uint8List.fromList(utf8.encode(':root{}')),
       );
@@ -1944,7 +2051,7 @@ void main() {
       );
       await controller.bootstrap();
       final uiDelegate = _StubUiDelegate();
-      final transport = AppWebSurfaceTransport(
+      final transport = _TestLocalOriginTransport(
         sdkJsBytes: Uint8List.fromList(utf8.encode('// sdk')),
         uiKitCssBytes: Uint8List.fromList(utf8.encode(':root{}')),
       );

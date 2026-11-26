@@ -244,6 +244,11 @@ abstract class GuiBridgeLibApiImplPlatform
   LaunchTypeDto dco_decode_launch_type_dto(dynamic raw);
 
   @protected
+  LaunchedInstanceResultDto dco_decode_launched_instance_result_dto(
+    dynamic raw,
+  );
+
+  @protected
   LaunchedProcessDto dco_decode_launched_process_dto(dynamic raw);
 
   @protected
@@ -890,6 +895,11 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   LaunchTypeDto sse_decode_launch_type_dto(SseDeserializer deserializer);
+
+  @protected
+  LaunchedInstanceResultDto sse_decode_launched_instance_result_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   LaunchedProcessDto sse_decode_launched_process_dto(
@@ -1728,6 +1738,12 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   void sse_encode_launch_type_dto(LaunchTypeDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_launched_instance_result_dto(
+    LaunchedInstanceResultDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_launched_process_dto(

@@ -150,21 +150,6 @@ importers:
         specifier: 1.9.20
         version: 1.9.20
 
-  apps/com.noosalt.desktop:
-    dependencies:
-      '@noosalt/sdk':
-        specifier: workspace:*
-        version: link:../../packages/sdk
-      '@noosalt/sdk-solid':
-        specifier: workspace:*
-        version: link:../../packages/sdk-solid
-      '@noosalt/ui':
-        specifier: workspace:*
-        version: link:../../packages/ui
-      solid-js:
-        specifier: 1.9.20
-        version: 1.9.20
-
   apps/com.noosalt.files:
     dependencies:
       '@noosalt/sdk':
@@ -302,6 +287,21 @@ importers:
       '@tanstack/solid-virtual':
         specifier: 3.13.55
         version: 3.13.55(solid-js@1.9.20)
+      solid-js:
+        specifier: 1.9.20
+        version: 1.9.20
+
+  apps/com.noosalt.workbench:
+    dependencies:
+      '@noosalt/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@noosalt/sdk-solid':
+        specifier: workspace:*
+        version: link:../../packages/sdk-solid
+      '@noosalt/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
       solid-js:
         specifier: 1.9.20
         version: 1.9.20

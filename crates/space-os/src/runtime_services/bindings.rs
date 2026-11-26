@@ -4,7 +4,7 @@ use peer_fabric::{FabricFacade, SpaceId};
 use serde::{Deserialize, Serialize};
 use space_vfs::{VfsBackend, VfsError, VfsPath};
 
-use super::manifest::{CONTRACT_SURFACE_DESKTOP, validate_package_id};
+use super::manifest::{CONTRACT_SURFACE_WORKBENCH, validate_package_id};
 use super::personal::{
     PERSONAL_GLOBAL_BINDINGS_PATH, PERSONAL_SPACE_BINDINGS_DIR, read_personal_bindings_doc,
     ready_personal_space, write_personal_bindings_doc,
@@ -201,7 +201,8 @@ pub fn normalize_binding_key(kind: BindingMatchKind, raw: &str) -> Result<String
 
 fn is_local_only_binding(match_kind: BindingMatchKind, key: &str) -> bool {
     match_kind == BindingMatchKind::Contract
-        && normalize_binding_key(match_kind, key).is_ok_and(|norm| norm == CONTRACT_SURFACE_DESKTOP)
+        && normalize_binding_key(match_kind, key)
+            .is_ok_and(|norm| norm == CONTRACT_SURFACE_WORKBENCH)
 }
 
 #[allow(

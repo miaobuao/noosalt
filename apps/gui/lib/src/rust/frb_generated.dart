@@ -76,7 +76,7 @@ class GuiBridgeLib
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1328852996;
+  int get rustContentHash => 629415320;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -320,6 +320,12 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required int port,
   });
 
+  Future<String?> crateApiProcCloseInstance({
+    required BigInt nodeId,
+    required BigInt workbenchPid,
+    required String instanceId,
+  });
+
   Future<List<VfsMountDto>> crateApiProcGrantMount({
     required BigInt nodeId,
     required BigInt pid,
@@ -347,10 +353,37 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required BigInt pid,
   });
 
+  Future<List<PackageSummaryDto>> crateApiProcListInstalledInDomain({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? targetSpaceHex,
+  });
+
+  Future<List<SpaceSummaryDto>> crateApiProcListSpacesForPid({
+    required BigInt nodeId,
+    required BigInt pid,
+  });
+
+  Future<String?> crateApiProcReportSurfaceCrashed({
+    required BigInt nodeId,
+    required BigInt pid,
+  });
+
   Future<List<VfsMountDto>> crateApiProcRevokeMount({
     required BigInt nodeId,
     required BigInt pid,
     required String mountPoint,
+  });
+
+  Future<String> crateApiProcSessionSnapshotJson({
+    required BigInt nodeId,
+    required BigInt workbenchPid,
+  });
+
+  Future<bool> crateApiProcSetSuspendable({
+    required BigInt nodeId,
+    required BigInt pid,
+    required bool suspendable,
   });
 
   Future<LaunchedProcessDto> crateApiProcSpawnApp({
@@ -360,15 +393,21 @@ abstract class GuiBridgeLibApi extends BaseApi {
     String? sourceSpaceHex,
   });
 
-  Future<LaunchedProcessDto> crateApiProcSpawnDesktop({
+  Future<LaunchedInstanceResultDto> crateApiProcSpawnInstanceInDomain({
     required BigInt nodeId,
-    required String spaceHex,
-    required TargetKindDto target,
+    required BigInt workbenchPid,
+    String? targetSpaceHex,
+    String? sourceSpaceHex,
+    required String appId,
+    required String launchOrigin,
+    String? sourceSurface,
+    String? focusGrant,
+    BigInt? seatEpoch,
   });
 
-  Future<LaunchedProcessDto> crateApiProcSpawnStandaloneApp({
+  Future<LaunchedProcessDto> crateApiProcSpawnWorkbench({
     required BigInt nodeId,
-    required String appId,
+    required TargetKindDto target,
   });
 
   Future<Uint8List> crateApiReadSysAsset({required String path});
@@ -2429,6 +2468,42 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       );
 
   @override
+  Future<String?> crateApiProcCloseInstance({
+    required BigInt nodeId,
+    required BigInt workbenchPid,
+    required String instanceId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(workbenchPid, serializer);
+          sse_encode_String(instanceId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 48,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiProcCloseInstanceConstMeta,
+        argValues: [nodeId, workbenchPid, instanceId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiProcCloseInstanceConstMeta => const TaskConstMeta(
+    debugName: "proc_close_instance",
+    argNames: ["nodeId", "workbenchPid", "instanceId"],
+  );
+
+  @override
   Future<List<VfsMountDto>> crateApiProcGrantMount({
     required BigInt nodeId,
     required BigInt pid,
@@ -2448,7 +2523,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 48,
+            funcId: 49,
             port: port_,
           );
         },
@@ -2490,7 +2565,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 49,
+            funcId: 50,
             port: port_,
           );
         },
@@ -2532,7 +2607,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 50,
+            funcId: 51,
             port: port_,
           );
         },
@@ -2564,7 +2639,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 51,
+            funcId: 52,
             port: port_,
           );
         },
@@ -2583,6 +2658,113 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       const TaskConstMeta(debugName: "proc_list", argNames: ["nodeId", "pid"]);
 
   @override
+  Future<List<PackageSummaryDto>> crateApiProcListInstalledInDomain({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? targetSpaceHex,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(pid, serializer);
+          sse_encode_opt_String(targetSpaceHex, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 53,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_package_summary_dto,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiProcListInstalledInDomainConstMeta,
+        argValues: [nodeId, pid, targetSpaceHex],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiProcListInstalledInDomainConstMeta =>
+      const TaskConstMeta(
+        debugName: "proc_list_installed_in_domain",
+        argNames: ["nodeId", "pid", "targetSpaceHex"],
+      );
+
+  @override
+  Future<List<SpaceSummaryDto>> crateApiProcListSpacesForPid({
+    required BigInt nodeId,
+    required BigInt pid,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(pid, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 54,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_space_summary_dto,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiProcListSpacesForPidConstMeta,
+        argValues: [nodeId, pid],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiProcListSpacesForPidConstMeta =>
+      const TaskConstMeta(
+        debugName: "proc_list_spaces_for_pid",
+        argNames: ["nodeId", "pid"],
+      );
+
+  @override
+  Future<String?> crateApiProcReportSurfaceCrashed({
+    required BigInt nodeId,
+    required BigInt pid,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(pid, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 55,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiProcReportSurfaceCrashedConstMeta,
+        argValues: [nodeId, pid],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiProcReportSurfaceCrashedConstMeta =>
+      const TaskConstMeta(
+        debugName: "proc_report_surface_crashed",
+        argNames: ["nodeId", "pid"],
+      );
+
+  @override
   Future<List<VfsMountDto>> crateApiProcRevokeMount({
     required BigInt nodeId,
     required BigInt pid,
@@ -2598,7 +2780,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 52,
+            funcId: 56,
             port: port_,
           );
         },
@@ -2619,6 +2801,77 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   );
 
   @override
+  Future<String> crateApiProcSessionSnapshotJson({
+    required BigInt nodeId,
+    required BigInt workbenchPid,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(workbenchPid, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 57,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiProcSessionSnapshotJsonConstMeta,
+        argValues: [nodeId, workbenchPid],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiProcSessionSnapshotJsonConstMeta =>
+      const TaskConstMeta(
+        debugName: "proc_session_snapshot_json",
+        argNames: ["nodeId", "workbenchPid"],
+      );
+
+  @override
+  Future<bool> crateApiProcSetSuspendable({
+    required BigInt nodeId,
+    required BigInt pid,
+    required bool suspendable,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(pid, serializer);
+          sse_encode_bool(suspendable, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 58,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiProcSetSuspendableConstMeta,
+        argValues: [nodeId, pid, suspendable],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiProcSetSuspendableConstMeta => const TaskConstMeta(
+    debugName: "proc_set_suspendable",
+    argNames: ["nodeId", "pid", "suspendable"],
+  );
+
+  @override
   Future<LaunchedProcessDto> crateApiProcSpawnApp({
     required BigInt nodeId,
     required BigInt desktopPid,
@@ -2636,7 +2889,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 53,
+            funcId: 59,
             port: port_,
           );
         },
@@ -2657,9 +2910,77 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   );
 
   @override
-  Future<LaunchedProcessDto> crateApiProcSpawnDesktop({
+  Future<LaunchedInstanceResultDto> crateApiProcSpawnInstanceInDomain({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt workbenchPid,
+    String? targetSpaceHex,
+    String? sourceSpaceHex,
+    required String appId,
+    required String launchOrigin,
+    String? sourceSurface,
+    String? focusGrant,
+    BigInt? seatEpoch,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(nodeId, serializer);
+          sse_encode_u_64(workbenchPid, serializer);
+          sse_encode_opt_String(targetSpaceHex, serializer);
+          sse_encode_opt_String(sourceSpaceHex, serializer);
+          sse_encode_String(appId, serializer);
+          sse_encode_String(launchOrigin, serializer);
+          sse_encode_opt_String(sourceSurface, serializer);
+          sse_encode_opt_String(focusGrant, serializer);
+          sse_encode_opt_box_autoadd_u_64(seatEpoch, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 60,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_launched_instance_result_dto,
+          decodeErrorData: sse_decode_client_error_dto,
+        ),
+        constMeta: kCrateApiProcSpawnInstanceInDomainConstMeta,
+        argValues: [
+          nodeId,
+          workbenchPid,
+          targetSpaceHex,
+          sourceSpaceHex,
+          appId,
+          launchOrigin,
+          sourceSurface,
+          focusGrant,
+          seatEpoch,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiProcSpawnInstanceInDomainConstMeta =>
+      const TaskConstMeta(
+        debugName: "proc_spawn_instance_in_domain",
+        argNames: [
+          "nodeId",
+          "workbenchPid",
+          "targetSpaceHex",
+          "sourceSpaceHex",
+          "appId",
+          "launchOrigin",
+          "sourceSurface",
+          "focusGrant",
+          "seatEpoch",
+        ],
+      );
+
+  @override
+  Future<LaunchedProcessDto> crateApiProcSpawnWorkbench({
+    required BigInt nodeId,
     required TargetKindDto target,
   }) {
     return handler.executeNormal(
@@ -2667,12 +2988,11 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(nodeId, serializer);
-          sse_encode_String(spaceHex, serializer);
           sse_encode_target_kind_dto(target, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 54,
+            funcId: 61,
             port: port_,
           );
         },
@@ -2680,52 +3000,17 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           decodeSuccessData: sse_decode_launched_process_dto,
           decodeErrorData: sse_decode_client_error_dto,
         ),
-        constMeta: kCrateApiProcSpawnDesktopConstMeta,
-        argValues: [nodeId, spaceHex, target],
+        constMeta: kCrateApiProcSpawnWorkbenchConstMeta,
+        argValues: [nodeId, target],
         apiImpl: this,
       ),
     );
   }
 
-  TaskConstMeta get kCrateApiProcSpawnDesktopConstMeta => const TaskConstMeta(
-    debugName: "proc_spawn_desktop",
-    argNames: ["nodeId", "spaceHex", "target"],
+  TaskConstMeta get kCrateApiProcSpawnWorkbenchConstMeta => const TaskConstMeta(
+    debugName: "proc_spawn_workbench",
+    argNames: ["nodeId", "target"],
   );
-
-  @override
-  Future<LaunchedProcessDto> crateApiProcSpawnStandaloneApp({
-    required BigInt nodeId,
-    required String appId,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_u_64(nodeId, serializer);
-          sse_encode_String(appId, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 55,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_launched_process_dto,
-          decodeErrorData: sse_decode_client_error_dto,
-        ),
-        constMeta: kCrateApiProcSpawnStandaloneAppConstMeta,
-        argValues: [nodeId, appId],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiProcSpawnStandaloneAppConstMeta =>
-      const TaskConstMeta(
-        debugName: "proc_spawn_standalone_app",
-        argNames: ["nodeId", "appId"],
-      );
 
   @override
   Future<Uint8List> crateApiReadSysAsset({required String path}) {
@@ -2737,7 +3022,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 56,
+            funcId: 62,
             port: port_,
           );
         },
@@ -2773,7 +3058,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 57,
+            funcId: 63,
             port: port_,
           );
         },
@@ -2808,7 +3093,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 58,
+            funcId: 64,
             port: port_,
           );
         },
@@ -2848,7 +3133,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 59,
+            funcId: 65,
             port: port_,
           );
         },
@@ -2884,7 +3169,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 60,
+            funcId: 66,
             port: port_,
           );
         },
@@ -2924,7 +3209,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 61,
+            funcId: 67,
             port: port_,
           );
         },
@@ -2956,7 +3241,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 62,
+            funcId: 68,
             port: port_,
           );
         },
@@ -2987,7 +3272,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 63,
+            funcId: 69,
             port: port_,
           );
         },
@@ -3022,7 +3307,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 64,
+            funcId: 70,
             port: port_,
           );
         },
@@ -3064,7 +3349,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 65,
+            funcId: 71,
             port: port_,
           );
         },
@@ -3113,7 +3398,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 66,
+            funcId: 72,
             port: port_,
           );
         },
@@ -3151,7 +3436,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 67,
+            funcId: 73,
             port: port_,
           );
         },
@@ -3191,7 +3476,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 68,
+            funcId: 74,
             port: port_,
           );
         },
@@ -3227,7 +3512,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 69,
+            funcId: 75,
             port: port_,
           );
         },
@@ -3267,7 +3552,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 70,
+            funcId: 76,
             port: port_,
           );
         },
@@ -3307,7 +3592,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 71,
+            funcId: 77,
             port: port_,
           );
         },
@@ -3343,7 +3628,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 72,
+            funcId: 78,
             port: port_,
           );
         },
@@ -3381,7 +3666,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 73,
+            funcId: 79,
             port: port_,
           );
         },
@@ -3415,7 +3700,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 74,
+            funcId: 80,
             port: port_,
           );
         },
@@ -3457,7 +3742,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 75,
+            funcId: 81,
             port: port_,
           );
         },
@@ -3509,7 +3794,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 76,
+            funcId: 82,
             port: port_,
           );
         },
@@ -3545,7 +3830,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 77,
+            funcId: 83,
             port: port_,
           );
         },
@@ -3575,7 +3860,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 78,
+            funcId: 84,
             port: port_,
           );
         },
@@ -3611,7 +3896,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 79,
+            funcId: 85,
             port: port_,
           );
         },
@@ -3651,7 +3936,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 80,
+            funcId: 86,
             port: port_,
           );
         },
@@ -3700,7 +3985,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 81,
+            funcId: 87,
             port: port_,
           );
         },
@@ -3758,7 +4043,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 82,
+            funcId: 88,
             port: port_,
           );
         },
@@ -3794,7 +4079,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 83,
+            funcId: 89,
             port: port_,
           );
         },
@@ -3835,7 +4120,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 84,
+            funcId: 90,
             port: port_,
           );
         },
@@ -3875,7 +4160,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 85,
+            funcId: 91,
             port: port_,
           );
         },
@@ -3906,7 +4191,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 86,
+            funcId: 92,
             port: port_,
           );
         },
@@ -3941,7 +4226,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 87,
+            funcId: 93,
             port: port_,
           );
         },
@@ -3978,7 +4263,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 88,
+            funcId: 94,
             port: port_,
           );
         },
@@ -4016,7 +4301,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 89,
+            funcId: 95,
             port: port_,
           );
         },
@@ -4056,7 +4341,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 90,
+            funcId: 96,
             port: port_,
           );
         },
@@ -4092,7 +4377,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 91,
+            funcId: 97,
             port: port_,
           );
         },
@@ -4128,7 +4413,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 92,
+            funcId: 98,
             port: port_,
           );
         },
@@ -4166,7 +4451,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 93,
+            funcId: 99,
             port: port_,
           );
         },
@@ -4202,7 +4487,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 94,
+            funcId: 100,
             port: port_,
           );
         },
@@ -4236,7 +4521,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 95,
+            funcId: 101,
             port: port_,
           );
         },
@@ -4276,7 +4561,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 96,
+            funcId: 102,
             port: port_,
           );
         },
@@ -4319,7 +4604,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 97,
+            funcId: 103,
             port: port_,
           );
         },
@@ -4363,7 +4648,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 98,
+            funcId: 104,
             port: port_,
           );
         },
@@ -4417,7 +4702,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 99,
+            funcId: 105,
             port: port_,
           );
         },
@@ -4455,7 +4740,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 100,
+            funcId: 106,
             port: port_,
           );
         },
@@ -4497,7 +4782,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 101,
+            funcId: 107,
             port: port_,
           );
         },
@@ -4537,7 +4822,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 102,
+            funcId: 108,
             port: port_,
           );
         },
@@ -4573,7 +4858,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 103,
+            funcId: 109,
             port: port_,
           );
         },
@@ -4611,7 +4896,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 104,
+            funcId: 110,
             port: port_,
           );
         },
@@ -4649,7 +4934,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 105,
+            funcId: 111,
             port: port_,
           );
         },
@@ -4687,7 +4972,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 106,
+            funcId: 112,
             port: port_,
           );
         },
@@ -4727,7 +5012,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 107,
+            funcId: 113,
             port: port_,
           );
         },
@@ -4765,7 +5050,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 108,
+            funcId: 114,
             port: port_,
           );
         },
@@ -4805,7 +5090,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 109,
+            funcId: 115,
             port: port_,
           );
         },
@@ -4845,7 +5130,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 110,
+            funcId: 116,
             port: port_,
           );
         },
@@ -4885,7 +5170,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 111,
+            funcId: 117,
             port: port_,
           );
         },
@@ -4927,7 +5212,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 112,
+            funcId: 118,
             port: port_,
           );
         },
@@ -4964,7 +5249,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 113,
+              funcId: 119,
               port: port_,
             );
           },
@@ -5581,6 +5866,20 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   LaunchTypeDto dco_decode_launch_type_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return LaunchTypeDto.values[raw as int];
+  }
+
+  @protected
+  LaunchedInstanceResultDto dco_decode_launched_instance_result_dto(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return LaunchedInstanceResultDto(
+      launched: dco_decode_opt_box_autoadd_launched_process_dto(arr[0]),
+      eventJson: dco_decode_String(arr[1]),
+    );
   }
 
   @protected
@@ -7425,6 +7724,21 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_i_32(deserializer);
     return LaunchTypeDto.values[inner];
+  }
+
+  @protected
+  LaunchedInstanceResultDto sse_decode_launched_instance_result_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_launched = sse_decode_opt_box_autoadd_launched_process_dto(
+      deserializer,
+    );
+    var var_eventJson = sse_decode_String(deserializer);
+    return LaunchedInstanceResultDto(
+      launched: var_launched,
+      eventJson: var_eventJson,
+    );
   }
 
   @protected
@@ -9680,6 +9994,16 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
+  void sse_encode_launched_instance_result_dto(
+    LaunchedInstanceResultDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_opt_box_autoadd_launched_process_dto(self.launched, serializer);
+    sse_encode_String(self.eventJson, serializer);
   }
 
   @protected

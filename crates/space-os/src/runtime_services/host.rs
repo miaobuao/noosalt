@@ -553,8 +553,8 @@ fn map_install_status(s: PackageInstallStatus) -> PackageInstallStatusKind {
 
 fn map_target_kind(t: TargetKindInfo) -> TargetKind {
     match t {
-        TargetKindInfo::SpaceGraphical => TargetKind::SpaceGraphical,
-        TargetKindInfo::SpaceRescue => TargetKind::SpaceRescue,
+        TargetKindInfo::SessionGraphical => TargetKind::SessionGraphical,
+        TargetKindInfo::SessionRescue => TargetKind::SessionRescue,
     }
 }
 
@@ -2283,43 +2283,6 @@ pub async fn read_sys_asset(path: String) -> Result<Vec<u8>, ClientError> {
     })
 }
 
-pub async fn proc_spawn_desktop(
-    node_id: u64,
-    space_hex: String,
-    target: TargetKindInfo,
-) -> Result<LaunchedProcessInfo, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let status = fabric
-            .status()
-            .await
-            .map_err(|e| ClientError::from_fabric("node status", &e))?;
-        if !status.is_unlocked() {
-            return Err(ClientError::new(
-                ClientErrorCode::PermissionDenied,
-                "node is locked",
-            ));
-        }
-        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
-        if fabric
-            .domain_info(space.default_domain())
-            .await
-            .map_err(|e| ClientError::from_fabric("domain info", &e))?
-            .is_none()
-        {
-            return Err(ClientError::not_found(format!(
-                "unknown space '{space_hex}'"
-            )));
-        }
-        let launched = pm
-            .spawn_desktop(space, map_target_kind(target))
-            .await
-            .map_err(|e| ClientError::from_vfs("spawn desktop", &e))?;
-        Ok(map_launched_process(launched))
-    })
-    .await
-}
-
 pub async fn sync_personal_state(node_id: u64) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
@@ -2342,31 +2305,6 @@ pub async fn proc_spawn_app(
             .spawn_app_from(desktop_pid, source_space_hex.as_deref(), &app_id)
             .await
             .map_err(|e| ClientError::from_vfs("spawn app", &e))?;
-        Ok(map_launched_process(launched))
-    })
-    .await
-}
-
-pub async fn proc_spawn_standalone_app(
-    node_id: u64,
-    app_id: String,
-) -> Result<LaunchedProcessInfo, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let status = fabric
-            .status()
-            .await
-            .map_err(|e| ClientError::from_fabric("node status", &e))?;
-        if !status.is_unlocked() {
-            return Err(ClientError::new(
-                ClientErrorCode::PermissionDenied,
-                "node is locked",
-            ));
-        }
-        let launched = pm
-            .spawn_standalone_app(&app_id)
-            .await
-            .map_err(|e| ClientError::from_vfs("spawn standalone app", &e))?;
         Ok(map_launched_process(launched))
     })
     .await
@@ -3116,6 +3054,196 @@ pub async fn merge_app_data_conflicts(
             .await
             .map_err(|e| ClientError::from_vfs("merge app data conflicts", &e))?;
         Ok(merged.merged_entries as u64)
+    })
+    .await
+}
+
+pub async fn proc_spawn_workbench(
+    node_id: u64,
+    target: TargetKindInfo,
+) -> Result<LaunchedProcessInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let status = fabric
+            .status()
+            .await
+            .map_err(|e| ClientError::from_fabric("node status", &e))?;
+        if !status.is_unlocked() {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "node is locked",
+            ));
+        }
+        let launched = pm
+            .spawn_workbench(map_target_kind(target))
+            .await
+            .map_err(|e| ClientError::from_vfs("spawn workbench", &e))?;
+        Ok(map_launched_process(launched))
+    })
+    .await
+}
+
+pub async fn proc_session_snapshot_json(
+    node_id: u64,
+    workbench_pid: u64,
+) -> Result<String, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let snap = pm
+            .session_snapshot_for_pid(workbench_pid)
+            .map_err(|e| ClientError::from_vfs("session snapshot", &e))?;
+        serde_json::to_string(&snap).map_err(|e| ClientError::internal(e.to_string()))
+    })
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "host bridge entry maps directly to FRB multi-domain spawn parameters"
+)]
+pub async fn proc_spawn_instance_in_domain(
+    node_id: u64,
+    workbench_pid: u64,
+    target_space_hex: Option<String>,
+    source_space_hex: Option<String>,
+    app_id: String,
+    launch_origin: String,
+    source_surface: Option<String>,
+    focus_grant: Option<String>,
+    seat_epoch: Option<u64>,
+) -> Result<LaunchedInstanceResultInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let target_space = match target_space_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(hex_str) => Some(SpaceId::from_bytes(parse_hex_32(hex_str, "target_space")?)),
+            None => None,
+        };
+        let origin = match launch_origin.as_str() {
+            "sidebar" => super::instances::LaunchOrigin::Sidebar,
+            "derived_intent" => super::instances::LaunchOrigin::DerivedIntent,
+            "companion" => super::instances::LaunchOrigin::Companion,
+            "system_restore" => super::instances::LaunchOrigin::SystemRestore,
+            _ => super::instances::LaunchOrigin::Launcher,
+        };
+        let (launched, ev) = pm
+            .spawn_instance_in_domain(
+                workbench_pid,
+                target_space,
+                source_space_hex.as_deref(),
+                &app_id,
+                origin,
+                source_surface,
+                focus_grant,
+                seat_epoch,
+            )
+            .await
+            .map_err(|e| ClientError::from_vfs("spawn instance", &e))?;
+        let event_json =
+            serde_json::to_string(&ev).map_err(|e| ClientError::internal(e.to_string()))?;
+        Ok(LaunchedInstanceResultInfo {
+            launched: launched.map(map_launched_process),
+            event_json,
+        })
+    })
+    .await
+}
+
+pub async fn proc_close_instance(
+    node_id: u64,
+    workbench_pid: u64,
+    instance_id: String,
+) -> Result<Option<String>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let closed = pm
+            .close_instance_for_pid(
+                workbench_pid,
+                &instance_id,
+                super::instances::InstanceCloseReason::UserClosed,
+            )
+            .map_err(|e| ClientError::from_vfs("close instance", &e))?;
+        match closed {
+            Some((_, ev)) => {
+                let json =
+                    serde_json::to_string(&ev).map_err(|e| ClientError::internal(e.to_string()))?;
+                Ok(Some(json))
+            }
+            None => Ok(None),
+        }
+    })
+    .await
+}
+
+pub async fn proc_set_suspendable(
+    node_id: u64,
+    pid: u64,
+    suspendable: bool,
+) -> Result<bool, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        pm.set_instance_suspendable(pid, suspendable)
+            .map_err(|e| ClientError::from_vfs("set suspendable", &e))
+    })
+    .await
+}
+
+pub async fn proc_report_surface_crashed(
+    node_id: u64,
+    pid: u64,
+) -> Result<Option<String>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let ev = pm
+            .report_surface_crashed(pid)
+            .map_err(|e| ClientError::from_vfs("report surface crashed", &e))?;
+        match ev {
+            Some(e) => Ok(Some(
+                serde_json::to_string(&e).map_err(|err| ClientError::internal(err.to_string()))?,
+            )),
+            None => Ok(None),
+        }
+    })
+    .await
+}
+
+pub async fn proc_list_spaces_for_pid(
+    node_id: u64,
+    pid: u64,
+) -> Result<Vec<SpaceInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let _ = pm
+            .ensure_spaces_read(pid)
+            .map_err(|e| ClientError::from_vfs("spaces.list", &e))?;
+        list_spaces(node_id).await
+    })
+    .await
+}
+
+pub async fn proc_list_installed_in_domain(
+    node_id: u64,
+    pid: u64,
+    target_space_hex: Option<String>,
+) -> Result<Vec<PackageSummaryInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let target_space = match target_space_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(hex_str) => Some(SpaceId::from_bytes(parse_hex_32(hex_str, "target_space")?)),
+            None => None,
+        };
+        let list = pm
+            .list_installed_packages_in_domain_for_pid(pid, target_space)
+            .await
+            .map_err(|e| ClientError::from_vfs("list installed in domain", &e))?;
+        Ok(list.into_iter().map(map_package_summary).collect())
     })
     .await
 }

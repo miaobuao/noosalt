@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import '../host/trusted_host_gateway.dart';
 import '../rust/api/dto.dart';
 import '../ui/theme/design_tokens.dart';
 import 'host_http_proxy.dart';
@@ -21,10 +22,6 @@ typedef LocalOriginRpcHandler = Future<Object?> Function(
 
 sealed class LocalOriginRole {
   const LocalOriginRole();
-}
-
-final class DesktopOriginRole extends LocalOriginRole {
-  const DesktopOriginRole();
 }
 
 final class ChildOriginRole extends LocalOriginRole {
@@ -193,8 +190,22 @@ String _injectMinimalOriginHead(
 /// raw binary framing, and authenticated WebSocket push events.
 class LocalOriginServer {
   static final Set<int> _activePorts = <int>{};
+  static final Set<int> _stagePorts = <int>{};
+  static final Set<int> _retiredPorts = <int>{};
 
-  static bool isActiveServerPort(int port) => _activePorts.contains(port);
+  static bool isActiveServerPort(int port) =>
+      _activePorts.contains(port) || _stagePorts.contains(port);
+
+  static bool isPortPreviouslyUsed(int port) => _retiredPorts.contains(port);
+
+  static void registerStagePort(int port) {
+    _stagePorts.add(port);
+    _retiredPorts.add(port);
+  }
+
+  static void unregisterStagePort(int port) {
+    _stagePorts.remove(port);
+  }
 
   final BigInt pid;
   final LaunchedProcessDto process;
@@ -244,6 +255,7 @@ class LocalOriginServer {
     this._httpTargetPolicy,
   }) {
     _activePorts.add(port);
+    _retiredPorts.add(port);
     _allowedHosts = <String>{
       'localhost:$port',
       '127.0.0.1:$port',
@@ -255,17 +267,6 @@ class LocalOriginServer {
       'http://[::1]:$port',
     };
     switch (role) {
-      case DesktopOriginRole():
-        _cspHeaderValue =
-            "default-src 'self'; base-uri 'none'; form-action 'none'; "
-            "script-src 'self' 'wasm-unsafe-eval' blob:; "
-            "style-src 'self' 'unsafe-inline' blob:; "
-            "img-src 'self' data: blob:; "
-            "font-src 'self' data: blob:; "
-            "media-src 'self' data: blob:; "
-            "connect-src 'self' ws://localhost:$port; "
-            "frame-ancestors 'none'; "
-            "frame-src http://localhost:*;";
       case ChildOriginRole(:final desktopPort):
         final ancestor = desktopPort != null
             ? 'http://localhost:$desktopPort'
@@ -278,7 +279,9 @@ class LocalOriginServer {
             "font-src 'self' data: blob:; "
             "media-src 'self' data: blob:; "
             "connect-src 'self' ws://localhost:$port; "
-            "frame-ancestors $ancestor;";
+            "frame-ancestors $ancestor; "
+            "frame-src 'none'; "
+            "object-src 'none';";
     }
 
     final entryDir = _dirOf(_normalizeRel(process.entryPath));
@@ -295,6 +298,61 @@ class LocalOriginServer {
     _v6Server?.listen(_handleRequest, onError: (_) {});
   }
 
+  /// Starts a per-process loopback server from the pure host boundary
+  /// [HostLaunchedProcess] contract so `compositor/` never imports FRB `rust/` DTOs directly.
+  static Future<LocalOriginServer> startForHostProcess({
+    required HostLaunchedProcess process,
+    required int stagePort,
+    required Uint8List sdkJsBytes,
+    Uint8List? uiKitCssBytes,
+    required Map<String, String> tokens,
+    required bool isDark,
+    required Map<String, Object?> Function() sessionMetaBuilder,
+    required LocalOriginRpcHandler onRpc,
+    required LocalOriginErrorEncoder encodeError,
+    HostHttpTargetPolicy? httpTargetPolicy,
+  }) {
+    final dto = LaunchedProcessDto(
+      pid: BigInt.from(process.pid),
+      ppid: process.ppid != null ? BigInt.from(process.ppid!) : null,
+      kind: ProcessKindDto.gui,
+      appId: process.appId,
+      sourceSpaceHex: process.sourceSpaceHex,
+      name: process.name,
+      iconDataUrl: process.iconDataUrl,
+      scope: process.scope == 'home' ? DomainKindDto.home : DomainKindDto.space,
+      uiKit: process.uiKit,
+      launchType: switch (process.launchType) {
+        'specified' => LaunchTypeDto.specified,
+        'multiton' => LaunchTypeDto.multiton,
+        _ => LaunchTypeDto.singleton,
+      },
+      builtIn: process.builtIn,
+      treeHashHex: process.treeHashHex,
+      entryPath: process.entryPath,
+      entryHtml: process.entryHtml,
+      appFiles: [
+        for (final f in process.appFiles)
+          AppBundleFileDto(path: f.path, mime: f.mime, bytes: f.bytes),
+      ],
+      mounts: const [],
+      capabilities: process.capabilities,
+      httpHosts: process.httpHosts,
+    );
+    return start(
+      process: dto,
+      role: ChildOriginRole(desktopPort: stagePort),
+      sdkJsBytes: sdkJsBytes,
+      uiKitCssBytes: uiKitCssBytes,
+      tokens: tokens,
+      isDark: isDark,
+      sessionMetaBuilder: sessionMetaBuilder,
+      onRpc: onRpc,
+      encodeError: encodeError,
+      httpTargetPolicy: httpTargetPolicy,
+    );
+  }
+
   static Future<LocalOriginServer> start({
     required LaunchedProcessDto process,
     required LocalOriginRole role,
@@ -307,11 +365,27 @@ class LocalOriginServer {
     required LocalOriginErrorEncoder encodeError,
     HostHttpTargetPolicy? httpTargetPolicy,
   }) async {
-    final v4 = await HttpServer.bind(
+    HttpServer? v4;
+    for (var attempt = 0; attempt < 16; attempt++) {
+      final candidate = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+        shared: false,
+      );
+      if (!_retiredPorts.contains(candidate.port) &&
+          !_stagePorts.contains(candidate.port) &&
+          !_activePorts.contains(candidate.port)) {
+        v4 = candidate;
+        break;
+      }
+      await candidate.close(force: true);
+    }
+    v4 ??= await HttpServer.bind(
       InternetAddress.loopbackIPv4,
       0,
       shared: false,
     );
+    v4.idleTimeout = null;
     final port = v4.port;
     HttpServer? v6;
     try {
@@ -320,6 +394,7 @@ class LocalOriginServer {
         port,
         shared: false,
       );
+      v6.idleTimeout = null;
     } catch (_) {
       v6 = null;
     }
@@ -411,6 +486,7 @@ class LocalOriginServer {
 
   void _applySecurityHeaders(HttpResponse res) {
     res.headers.set('Content-Security-Policy', _cspHeaderValue);
+    res.headers.set('Origin-Agent-Cluster', '?1');
     res.headers.set('Cross-Origin-Resource-Policy', 'same-origin');
     res.headers.set('Referrer-Policy', 'no-referrer');
     res.headers.set('Cache-Control', 'no-store');
@@ -609,18 +685,46 @@ class LocalOriginServer {
       await _sendStatus(req.response, HttpStatus.notFound, 'not found');
       return;
     }
+    final secFetchDest =
+        (req.headers.value('sec-fetch-dest') ?? '').trim().toLowerCase();
+    if (secFetchDest == 'document' ||
+        secFetchDest == 'iframe' ||
+        secFetchDest == 'frame' ||
+        secFetchDest == 'object' ||
+        secFetchDest == 'embed') {
+      await _sendStatus(
+        req.response,
+        HttpStatus.forbidden,
+        'navigation to static asset is forbidden',
+      );
+      return;
+    }
     final rel = path.replaceFirst(RegExp(r'^/+'), '');
     final file = _filesByRelPath[rel];
     if (file == null) {
       await _sendStatus(req.response, HttpStatus.notFound, 'not found');
       return;
     }
+    final mime = file.mime.isNotEmpty ? file.mime : 'application/octet-stream';
+    final lowerMime = mime.toLowerCase();
+    if (lowerMime.startsWith('text/html') ||
+        lowerMime.startsWith('application/xhtml+xml')) {
+      await _sendStatus(
+        req.response,
+        HttpStatus.forbidden,
+        'html static assets are forbidden',
+      );
+      return;
+    }
     _applySecurityHeaders(req.response);
+    if (lowerMime.startsWith('image/svg+xml') || rel.toLowerCase().endsWith('.svg')) {
+      req.response.headers.set(
+        'Content-Security-Policy',
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      );
+    }
     req.response.statusCode = HttpStatus.ok;
-    req.response.headers.set(
-      HttpHeaders.contentTypeHeader,
-      file.mime.isNotEmpty ? file.mime : 'application/octet-stream',
-    );
+    req.response.headers.set(HttpHeaders.contentTypeHeader, mime);
     req.response.add(file.bytes);
     await req.response.close();
   }

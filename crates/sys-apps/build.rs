@@ -605,7 +605,7 @@ fn main() {
         "skills/noosalt-architecture/SKILL.md",
         "skills/agent-extensions/SKILL.md",
         "skills/mcp-usage/SKILL.md",
-        "apps/com.noosalt.desktop/package.json",
+        "apps/com.noosalt.workbench/package.json",
         "apps/com.noosalt.files/package.json",
         "apps/com.noosalt.chat/package.json",
         "apps/com.noosalt.markdown/package.json",

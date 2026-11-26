@@ -18,9 +18,10 @@ use peer_fabric::{
     StorageClass, TipsPageLimit, WireValue,
 };
 use space_os::projectors::{DirEntryName, DirOpV1, NodeFlags, NodeKind};
+use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
-    ApprovedMount, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ, CAP_MEMBERS_READ, CAP_NET_HTTP,
-    CAP_SERVICE_BACKGROUND, CAP_WM, CONTRACT_SURFACE_DESKTOP, PKG_DESKTOP,
+    ApprovedMount, CAP_COMPOSITOR, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ, CAP_MEMBERS_READ,
+    CAP_NET_HTTP, CAP_SERVICE_BACKGROUND, CAP_WM, CONTRACT_SURFACE_WORKBENCH, PKG_WORKBENCH,
 };
 use space_os::runtime_services::package::PackageAvailabilityScope;
 use space_os::runtime_services::personal::PERSONAL_PKG_BOOKMARKS_PATH;
@@ -48,48 +49,52 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
     mem.mkdir(&VfsPath::parse("/apps").expect("p"))
         .await
         .expect("mkdir");
-    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}")).expect("p"))
+    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
         .await
         .expect("mkdir");
-    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets")).expect("p"))
+    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
         .await
         .expect("mkdir");
-    let desktop_manifest = serde_json::json!({
-        "name": PKG_DESKTOP,
+    let workbench_manifest = serde_json::json!({
+        "name": PKG_WORKBENCH,
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "Desktop",
+            "scope": "home",
+            "displayName": "Workbench",
             "icon": "assets/icon.svg",
             "units": [
                 {
                     "id": "main",
                     "kind": "surface",
                     "entry": "index.html",
-                    "provides": [CONTRACT_SURFACE_DESKTOP],
-                    "capabilities": [{ "id": CAP_WM, "reason": "Manage workspace windows" }]
+                    "provides": [CONTRACT_SURFACE_WORKBENCH],
+                    "capabilities": [
+                        { "id": CAP_WM, "reason": "Manage workspace windows" },
+                        { "id": CAP_COMPOSITOR, "reason": "Manage compositor layout" }
+                    ]
                 }
             ]
         }
     });
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/package.json")).expect("p"),
-        desktop_manifest.to_string().as_bytes(),
+        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
+        workbench_manifest.to_string().as_bytes(),
     )
     .await
-    .expect("write desktop package.json");
+    .expect("write workbench package.json");
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets/icon.svg")).expect("p"),
+        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.svg")).expect("p"),
         TEST_ICON_SVG,
     )
     .await
-    .expect("write desktop icon");
+    .expect("write workbench icon");
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/index.html")).expect("p"),
-        b"<html><body>desktop</body></html>",
+        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
+        b"<html><body>workbench</body></html>",
     )
     .await
-    .expect("write desktop html");
+    .expect("write workbench html");
     Arc::new(SysTree::new(mem, BTreeMap::new()))
 }
 
@@ -330,10 +335,10 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
     )
     .await;
 
-    let desktop =
-        h.pm.spawn_desktop(space, TargetKind::SpaceGraphical)
+    let workbench =
+        h.pm.spawn_workbench(TargetKind::SessionGraphical)
             .await
-            .expect("spawn desktop");
+            .expect("spawn workbench");
 
     // Install `app_id` with full package caps; `reader` surface unit narrows to `CAP_DOMAINS_READ`
     // while `manager` service unit holds `CAP_DOMAINS_READ + CAP_DOMAINS_MANAGE`.
@@ -352,10 +357,20 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
     )
     .await
     .expect("install dom app");
-    let ro_proc =
-        h.pm.spawn_app_from(desktop.pid, None, app_id)
-            .await
-            .expect("spawn ro surface unit");
+    let (ro_proc, _) =
+        h.pm.spawn_instance_in_domain(
+            workbench.pid,
+            Some(space),
+            None,
+            app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn ro surface unit");
+    let ro_proc = ro_proc.expect("ro surface launched");
     let (rw_pid, _) =
         h.pm.ensure_service_unit_running(space, None, app_id, "manager")
             .await
@@ -372,10 +387,20 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
     )
     .await
     .expect("install other app");
-    let other_proc =
-        h.pm.spawn_app_from(desktop.pid, None, other_app_id)
-            .await
-            .expect("spawn other app");
+    let (other_proc, _) =
+        h.pm.spawn_instance_in_domain(
+            workbench.pid,
+            Some(space),
+            None,
+            other_app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn other app");
+    let other_proc = other_proc.expect("other app launched");
 
     // Foreign package MUST be denied mounting another package's tagged child domain.
     assert_eq!(
@@ -806,14 +831,24 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
     .await
     .expect("install multiunit");
 
-    let desktop =
-        h.pm.spawn_desktop(space, TargetKind::SpaceGraphical)
+    let workbench =
+        h.pm.spawn_workbench(TargetKind::SessionGraphical)
             .await
-            .expect("spawn desktop");
-    let launched =
-        h.pm.spawn_app_from(desktop.pid, None, app_id)
-            .await
-            .expect("spawn multiunit GUI");
+            .expect("spawn workbench");
+    let (launched, _) =
+        h.pm.spawn_instance_in_domain(
+            workbench.pid,
+            Some(space),
+            None,
+            app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn multiunit GUI");
+    let launched = launched.expect("multiunit GUI launched");
 
     assert_eq!(launched.capabilities, vec![CAP_MEMBERS_READ.to_owned()]);
     assert!(
@@ -1158,14 +1193,24 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     .expect("checked install v1");
 
     // Verify v1 launches with v1 HTML.
-    let desktop =
-        h.pm.spawn_desktop(space, TargetKind::SpaceGraphical)
+    let workbench =
+        h.pm.spawn_workbench(TargetKind::SessionGraphical)
             .await
-            .expect("spawn desktop");
-    let launched_v1 =
-        h.pm.spawn_app_from(desktop.pid, None, app_id)
-            .await
-            .expect("launch v1");
+            .expect("spawn workbench");
+    let (launched_v1, _) =
+        h.pm.spawn_instance_in_domain(
+            workbench.pid,
+            Some(space),
+            None,
+            app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("launch v1");
+    let launched_v1 = launched_v1.expect("v1 launched");
     assert_eq!(launched_v1.entry_html, "<html>v1-good</html>");
 
     // 3. Attempt update to a broken v2 (missing entry file) -> MUST fail while keeping v1 intact!
@@ -1198,10 +1243,21 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     );
 
     // v1 MUST still be runnable from its untouched materialized directory!
-    let relaunched_v1 =
-        h.pm.spawn_app_from(desktop.pid, None, app_id)
-            .await
-            .expect("v1 must remain intact after failed update");
+    let _ = h.pm.kill_process(launched_v1.pid);
+    let (relaunched_v1, _) =
+        h.pm.spawn_instance_in_domain(
+            workbench.pid,
+            Some(space),
+            None,
+            app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("v1 must remain intact after failed update");
+    let relaunched_v1 = relaunched_v1.expect("relaunched v1");
     assert_eq!(relaunched_v1.entry_html, "<html>v1-good</html>");
 
     // 4. Clean update to valid v2 -> succeeds, serves v2 HTML, and prunes superseded v1 directory!
@@ -1237,10 +1293,20 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     let h2 = outcome_v2.summary.installed_hash_hex.expect("h2");
     assert_ne!(h1, h2);
 
-    let launched_v2 =
-        h.pm.spawn_app_from(desktop.pid, None, app_id)
-            .await
-            .expect("launch v2");
+    let (launched_v2, _) =
+        h.pm.spawn_instance_in_domain(
+            workbench.pid,
+            Some(space),
+            None,
+            app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("launch v2");
+    let launched_v2 = launched_v2.expect("launched v2");
     assert_eq!(launched_v2.entry_html, "<html>v2-clean</html>");
 
     // Check `/local/apps/pkg/<space_hex>/<app_id>` contains ONLY `v-<h2[..24]>` (old v1 pruned!).
@@ -1439,7 +1505,7 @@ async fn personal_scope_widening_and_desktop_binding_isolation() {
                     "id": "main",
                     "kind": "surface",
                     "entry": "index.html",
-                    "provides": [CONTRACT_SURFACE_DESKTOP],
+                    "provides": [CONTRACT_SURFACE_WORKBENCH],
                     "capabilities": [
                         { "id": CAP_PUBSUB_WATCH },
                         { "id": CAP_PKG_MANAGE, "reason": "Manage packages" }
@@ -1492,7 +1558,7 @@ async fn personal_scope_widening_and_desktop_binding_isolation() {
         "Personal Space bookmark MUST NOT widen a capability-bearing package into another space"
     );
 
-    // 2. Poison Personal Space global bindings with CONTRACT_SURFACE_DESKTOP -> app_id
+    // 2. Poison Personal Space global bindings with CONTRACT_SURFACE_WORKBENCH -> app_id
     let gb_path = VfsPath::parse(PERSONAL_GLOBAL_BINDINGS_PATH).expect("p");
     let mut cur = VfsPath::root();
     for seg in gb_path.parent().expect("parent").segments() {
@@ -1503,7 +1569,7 @@ async fn personal_scope_widening_and_desktop_binding_isolation() {
         "schema_version": 1,
         "bindings": [{
             "match_kind": "Contract",
-            "key": CONTRACT_SURFACE_DESKTOP,
+            "key": CONTRACT_SURFACE_WORKBENCH,
             "target_package_id": app_id,
             "target_source_space_hex": hex::encode(space_a.as_bytes()),
             "target_unit_id": null,
@@ -1524,45 +1590,57 @@ async fn personal_scope_widening_and_desktop_binding_isolation() {
         .await
         .expect("list bindings");
     assert!(
-        !listed.iter().any(
-            |b| b.match_kind == BindingMatchKind::Contract && b.key == CONTRACT_SURFACE_DESKTOP
-        ),
-        "CONTRACT_SURFACE_DESKTOP from Personal Space MUST be ignored"
+        !listed
+            .iter()
+            .any(|b| b.match_kind == BindingMatchKind::Contract
+                && b.key == CONTRACT_SURFACE_WORKBENCH),
+        "CONTRACT_SURFACE_WORKBENCH from Personal Space MUST be ignored"
     );
-    let desktop =
-        h.pm.spawn_desktop(space_a, TargetKind::SpaceGraphical)
+    let workbench =
+        h.pm.spawn_workbench(TargetKind::SessionGraphical)
             .await
-            .expect("spawn desktop");
+            .expect("spawn workbench");
     assert_eq!(
-        desktop.app_id, PKG_DESKTOP,
-        "poisoned Personal Space binding must not hijack desktop surface"
+        workbench.app_id, PKG_WORKBENCH,
+        "poisoned Personal Space binding must not hijack workbench surface"
     );
 
-    // 3. Local explicit set_binding for CONTRACT_SURFACE_DESKTOP works via LocalFsBackend!
+    // 3. Local explicit set_binding for CONTRACT_SURFACE_WORKBENCH works via LocalFsBackend!
+    h.pm.install_or_update_package(
+        personal,
+        Some(space_a),
+        app_id,
+        vec![],
+        vec![CAP_PUBSUB_WATCH.to_owned(), CAP_PKG_MANAGE.to_owned()],
+        PackageAvailabilityScope::SpaceScoped,
+        1_500,
+    )
+    .await
+    .expect("install workbench candidate in personal");
     set_binding(
         &h.facade,
         &local_fs,
-        space_a,
+        personal,
         BindingScope::Space,
         BindingMatchKind::Contract,
-        CONTRACT_SURFACE_DESKTOP,
+        CONTRACT_SURFACE_WORKBENCH,
         app_id,
         Some(hex::encode(space_a.as_bytes())),
         None,
     )
     .await
-    .expect("set local desktop binding");
-    let desktop2 =
-        h.pm.spawn_desktop(space_a, TargetKind::SpaceGraphical)
+    .expect("set local workbench binding");
+    let workbench2 =
+        h.pm.spawn_workbench(TargetKind::SessionGraphical)
             .await
-            .expect("spawn custom desktop");
-    assert_eq!(desktop2.app_id, app_id);
+            .expect("spawn custom workbench");
+    assert_eq!(workbench2.app_id, app_id);
 
     // 4. install_or_update_package_for_pid rejects stale expected_source_hash_hex
     //    and succeeds with unique staging dir on same-hash reinstall!
     let mismatch =
         h.pm.install_or_update_package_for_pid(
-            desktop2.pid,
+            workbench2.pid,
             Some(&hex::encode(space_a.as_bytes())),
             app_id,
             vec![],
@@ -1577,7 +1655,7 @@ async fn personal_scope_widening_and_desktop_binding_isolation() {
 
     let same_hash_ok =
         h.pm.install_or_update_package_for_pid(
-            desktop2.pid,
+            workbench2.pid,
             Some(&hex::encode(space_a.as_bytes())),
             app_id,
             vec![],

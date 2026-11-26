@@ -212,16 +212,6 @@ Stream<WatchBatchDto> watchEvents({
 Future<Uint8List> readSysAsset({required String path}) =>
     GuiBridgeLib.instance.api.crateApiReadSysAsset(path: path);
 
-Future<LaunchedProcessDto> procSpawnDesktop({
-  required BigInt nodeId,
-  required String spaceHex,
-  required TargetKindDto target,
-}) => GuiBridgeLib.instance.api.crateApiProcSpawnDesktop(
-  nodeId: nodeId,
-  spaceHex: spaceHex,
-  target: target,
-);
-
 Future<void> syncPersonalState({required BigInt nodeId}) =>
     GuiBridgeLib.instance.api.crateApiSyncPersonalState(nodeId: nodeId);
 
@@ -235,14 +225,6 @@ Future<LaunchedProcessDto> procSpawnApp({
   desktopPid: desktopPid,
   appId: appId,
   sourceSpaceHex: sourceSpaceHex,
-);
-
-Future<LaunchedProcessDto> procSpawnStandaloneApp({
-  required BigInt nodeId,
-  required String appId,
-}) => GuiBridgeLib.instance.api.crateApiProcSpawnStandaloneApp(
-  nodeId: nodeId,
-  appId: appId,
 );
 
 Future<List<ProcessSummaryDto>> procList({
@@ -1092,4 +1074,88 @@ Future<BigInt> mergeAppDataConflicts({
   nodeId: nodeId,
   domainHex: domainHex,
   domainLocalKey: domainLocalKey,
+);
+
+Future<LaunchedProcessDto> procSpawnWorkbench({
+  required BigInt nodeId,
+  required TargetKindDto target,
+}) => GuiBridgeLib.instance.api.crateApiProcSpawnWorkbench(
+  nodeId: nodeId,
+  target: target,
+);
+
+Future<String> procSessionSnapshotJson({
+  required BigInt nodeId,
+  required BigInt workbenchPid,
+}) => GuiBridgeLib.instance.api.crateApiProcSessionSnapshotJson(
+  nodeId: nodeId,
+  workbenchPid: workbenchPid,
+);
+
+Future<LaunchedInstanceResultDto> procSpawnInstanceInDomain({
+  required BigInt nodeId,
+  required BigInt workbenchPid,
+  String? targetSpaceHex,
+  String? sourceSpaceHex,
+  required String appId,
+  required String launchOrigin,
+  String? sourceSurface,
+  String? focusGrant,
+  BigInt? seatEpoch,
+}) => GuiBridgeLib.instance.api.crateApiProcSpawnInstanceInDomain(
+  nodeId: nodeId,
+  workbenchPid: workbenchPid,
+  targetSpaceHex: targetSpaceHex,
+  sourceSpaceHex: sourceSpaceHex,
+  appId: appId,
+  launchOrigin: launchOrigin,
+  sourceSurface: sourceSurface,
+  focusGrant: focusGrant,
+  seatEpoch: seatEpoch,
+);
+
+Future<String?> procCloseInstance({
+  required BigInt nodeId,
+  required BigInt workbenchPid,
+  required String instanceId,
+}) => GuiBridgeLib.instance.api.crateApiProcCloseInstance(
+  nodeId: nodeId,
+  workbenchPid: workbenchPid,
+  instanceId: instanceId,
+);
+
+Future<bool> procSetSuspendable({
+  required BigInt nodeId,
+  required BigInt pid,
+  required bool suspendable,
+}) => GuiBridgeLib.instance.api.crateApiProcSetSuspendable(
+  nodeId: nodeId,
+  pid: pid,
+  suspendable: suspendable,
+);
+
+Future<String?> procReportSurfaceCrashed({
+  required BigInt nodeId,
+  required BigInt pid,
+}) => GuiBridgeLib.instance.api.crateApiProcReportSurfaceCrashed(
+  nodeId: nodeId,
+  pid: pid,
+);
+
+Future<List<SpaceSummaryDto>> procListSpacesForPid({
+  required BigInt nodeId,
+  required BigInt pid,
+}) => GuiBridgeLib.instance.api.crateApiProcListSpacesForPid(
+  nodeId: nodeId,
+  pid: pid,
+);
+
+Future<List<PackageSummaryDto>> procListInstalledInDomain({
+  required BigInt nodeId,
+  required BigInt pid,
+  String? targetSpaceHex,
+}) => GuiBridgeLib.instance.api.crateApiProcListInstalledInDomain(
+  nodeId: nodeId,
+  pid: pid,
+  targetSpaceHex: targetSpaceHex,
 );
