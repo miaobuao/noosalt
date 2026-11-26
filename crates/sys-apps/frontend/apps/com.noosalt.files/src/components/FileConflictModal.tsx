@@ -1,0 +1,424 @@
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { noosalt } from "@noosalt/sdk";
+import {
+  AlertTriangleIcon,
+  CheckCircleIcon,
+  Dialog,
+  MergeIcon,
+  NsButton,
+  NsIconButton,
+  XIcon,
+  cn,
+} from "@noosalt/ui";
+import {
+  computeLineDiff,
+  loadConflictTips,
+  resolveKeepVersion,
+  resolveManualMergeText,
+  resolveSaveBoth,
+  type ConflictTipDetail,
+} from "../conflict/fileConflict";
+import type { FilesDict } from "../locales";
+
+export interface FileConflictTarget {
+  fullPath: string;
+  name: string;
+}
+
+export interface FileConflictModalProps {
+  target: FileConflictTarget | null;
+  canWrite: boolean;
+  dict: FilesDict;
+  onClose: () => void;
+  onResolved: () => void;
+}
+
+function buildMergeSeed(left: ConflictTipDetail | null, right: ConflictTipDetail | null): string {
+  const firstText = left?.text;
+  const secondText = right?.text;
+  if (firstText === null || firstText === undefined) return "";
+  if (secondText !== null && secondText !== undefined && secondText !== firstText && left && right) {
+    return `<<<<<<< Version (${left.versionHex.slice(0, 8)})\n${firstText}\n=======\n${secondText}\n>>>>>>> Version (${right.versionHex.slice(0, 8)})`;
+  }
+  return firstText;
+}
+
+export function FileConflictModal(props: FileConflictModalProps) {
+  const [tips, setTips] = createSignal<ConflictTipDetail[]>([]);
+  const [loading, setLoading] = createSignal(false);
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
+  const [leftIdx, setLeftIdx] = createSignal(0);
+  const [rightIdx, setRightIdx] = createSignal(1);
+  const [tab, setTab] = createSignal<"diff" | "merge">("diff");
+  const [mergedText, setMergedText] = createSignal("");
+  const [mergeDirty, setMergeDirty] = createSignal(false);
+
+  createEffect(() => {
+    const t = props.target;
+    if (!t) {
+      setTips([]);
+      setError(null);
+      setTab("diff");
+      setMergeDirty(false);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    setLeftIdx(0);
+    setRightIdx(1);
+    setTab("diff");
+    setMergeDirty(false);
+
+    loadConflictTips(noosalt.vfs, t.fullPath)
+      .then((loaded) => {
+        if (cancelled) return;
+        setTips(loaded);
+        setMergedText(buildMergeSeed(loaded[0] ?? null, loaded[1] ?? null));
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  const leftTip = createMemo(() => tips()[leftIdx()] ?? null);
+  const rightTip = createMemo(() => tips()[rightIdx()] ?? tips()[0] ?? null);
+  const allHexes = createMemo(() => tips().map((t) => t.versionHex));
+  const hasConflict = createMemo(() => tips().length >= 2);
+  const bothTextual = createMemo(
+    () =>
+      hasConflict() &&
+      leftTip()?.text !== null &&
+      leftTip()?.text !== undefined &&
+      rightTip()?.text !== null &&
+      rightTip()?.text !== undefined,
+  );
+
+  createEffect(() => {
+    const l = leftTip();
+    const r = rightTip();
+    if (!mergeDirty()) {
+      setMergedText(buildMergeSeed(l, r));
+    }
+  });
+
+  const diffRows = createMemo(() => {
+    const l = leftTip()?.text;
+    const r = rightTip()?.text;
+    if (l === null || l === undefined || r === null || r === undefined) return [];
+    return computeLineDiff(l, r);
+  });
+
+  async function runResolution(fn: () => Promise<unknown>) {
+    if (busy() || !props.target) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await fn();
+      props.onResolved();
+      props.onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog.Root
+      open={props.target !== null}
+      onOpenChange={(open) => {
+        if (!open && !busy()) props.onClose();
+      }}
+    >
+      <Show when={props.target}>
+        {(t) => (
+          <Dialog.Portal>
+            <Dialog.Overlay class="fixed inset-0 z-999 bg-ns-scrim" />
+            <div
+              class="fixed inset-0 z-1000 flex items-center justify-center p-4"
+              onClick={(e) => {
+                if (e.target === e.currentTarget && !busy()) props.onClose();
+              }}
+            >
+              <Dialog.Content
+                data-testid="file-conflict-modal"
+                class="flex max-h-[min(640px,92vh)] w-[min(760px,100%)] flex-col overflow-hidden rounded-ns-xl border border-ns-border bg-ns-surface text-ns-ink shadow-[0_20px_56px_rgba(15,23,42,0.28)] outline-none"
+              >
+                <header class="flex shrink-0 items-center justify-between gap-3 border-b border-ns-border bg-ns-surface-low px-4 py-3">
+                  <div class="flex min-w-0 items-center gap-2.5">
+                    <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                      <AlertTriangleIcon size={17} />
+                    </span>
+                    <div class="min-w-0">
+                      <Dialog.Title class="ns-truncate m-0 text-[14.5px] font-semibold text-ns-ink">
+                        {props.dict.conflictModalTitle(t().name)}
+                      </Dialog.Title>
+                      <div class="text-[12px] text-ns-muted">
+                        {hasConflict()
+                          ? props.dict.conflictModalSubtitle(tips().length)
+                          : props.dict.conflictResolved}
+                      </div>
+                    </div>
+                  </div>
+                  <NsIconButton
+                    size="sm"
+                    title={props.dict.close}
+                    aria-label={props.dict.close}
+                    disabled={busy()}
+                    onClick={() => props.onClose()}
+                  >
+                    <XIcon size={15} />
+                  </NsIconButton>
+                </header>
+
+                <Show when={error()}>
+                  {(msg) => (
+                    <div class="border-b border-ns-error/30 bg-ns-error-container/40 px-4 py-2 text-[12.5px] text-ns-error">
+                      {msg()}
+                    </div>
+                  )}
+                </Show>
+
+                <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+                  <Show
+                    when={!loading()}
+                    fallback={
+                      <div class="flex flex-1 items-center justify-center p-8 text-[13px] text-ns-muted">
+                        {props.dict.conflictLoading}
+                      </div>
+                    }
+                  >
+                    <Show
+                      when={hasConflict()}
+                      fallback={
+                        <div class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-[13px] text-ns-muted">
+                          <CheckCircleIcon size={24} class="text-emerald-600 dark:text-emerald-400" />
+                          <div>{props.dict.conflictResolved}</div>
+                        </div>
+                      }
+                    >
+                      <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-ns-border px-4 py-2">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <For each={tips()}>
+                            {(tip, idx) => (
+                              <button
+                                type="button"
+                                class={cn(
+                                  "rounded-lg border px-2.5 py-1 text-[12px] font-medium transition-colors",
+                                  leftIdx() === idx()
+                                    ? "border-ns-primary bg-ns-primary-container text-ns-on-primary-container"
+                                    : rightIdx() === idx()
+                                      ? "border-ns-primary/50 bg-ns-secondary-container text-ns-on-secondary-container"
+                                      : "border-ns-border bg-ns-surface-low text-ns-muted hover:text-ns-ink",
+                                )}
+                                onClick={(e) => {
+                                  if (e.shiftKey || idx() === rightIdx()) {
+                                    if (idx() !== rightIdx()) setLeftIdx(idx());
+                                  } else if (idx() === leftIdx()) {
+                                    return;
+                                  } else {
+                                    setRightIdx(idx());
+                                  }
+                                }}
+                              >
+                                {props.dict.conflictVersionLabel(idx(), tip.versionHex.slice(0, 8))} ·{" "}
+                                {props.dict.formatSize(tip.size)}
+                              </button>
+                            )}
+                          </For>
+                        </div>
+
+                        <Show when={bothTextual()}>
+                          <div class="inline-flex rounded-lg border border-ns-border bg-ns-surface-low p-0.5 text-[12px]">
+                            <button
+                              type="button"
+                              class={cn(
+                                "rounded-md px-2.5 py-1 font-medium transition-colors",
+                                tab() === "diff"
+                                  ? "bg-ns-surface text-ns-ink shadow-xs"
+                                  : "text-ns-muted hover:text-ns-ink",
+                              )}
+                              onClick={() => setTab("diff")}
+                            >
+                              {props.dict.conflictDiffTab}
+                            </button>
+                            <button
+                              type="button"
+                              class={cn(
+                                "rounded-md px-2.5 py-1 font-medium transition-colors",
+                                tab() === "merge"
+                                  ? "bg-ns-surface text-ns-ink shadow-xs"
+                                  : "text-ns-muted hover:text-ns-ink",
+                              )}
+                              onClick={() => setTab("merge")}
+                            >
+                              {props.dict.conflictMergeTab}
+                            </button>
+                          </div>
+                        </Show>
+                      </div>
+
+                      <div class="min-h-[220px] flex-1 overflow-auto p-4">
+                        <Show
+                          when={bothTextual()}
+                          fallback={
+                            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                              <For each={tips()}>
+                                {(tip, idx) => (
+                                  <div class="rounded-xl border border-ns-border bg-ns-surface-low p-3.5">
+                                    <div class="text-[13px] font-semibold">
+                                      {props.dict.conflictVersionLabel(idx(), tip.versionHex.slice(0, 8))}
+                                    </div>
+                                    <div class="mt-1 text-[12px] text-ns-muted">
+                                      {props.dict.conflictBinaryPreview(props.dict.formatSize(tip.size))}
+                                    </div>
+                                    <Show when={tip.authorUserHex}>
+                                      {(author) => (
+                                        <div class="mt-1.5 font-mono text-[11px] text-ns-muted">
+                                          {author().slice(0, 12)}…
+                                        </div>
+                                      )}
+                                    </Show>
+                                  </div>
+                                )}
+                              </For>
+                            </div>
+                          }
+                        >
+                          <Show
+                            when={tab() === "diff"}
+                            fallback={
+                              <textarea
+                                data-testid="conflict-merge-editor"
+                                class="h-full min-h-[240px] w-full resize-none rounded-xl border border-ns-border bg-ns-surface-low p-3 font-mono text-[12.5px] leading-relaxed text-ns-ink outline-none focus:border-ns-primary"
+                                value={mergedText()}
+                                onInput={(e) => {
+                                  setMergeDirty(true);
+                                  setMergedText(e.currentTarget.value);
+                                }}
+                              />
+                            }
+                          >
+                            <div class="overflow-hidden rounded-xl border border-ns-border bg-ns-surface-low font-mono text-[12px] leading-[1.6]">
+                              <For each={diffRows()}>
+                                {(row) => (
+                                  <div
+                                    class={cn(
+                                      "px-3 py-0.5 whitespace-pre-wrap break-all",
+                                      row.kind === "removed" &&
+                                        "bg-red-500/12 text-red-700 dark:text-red-300",
+                                      row.kind === "added" &&
+                                        "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+                                      row.kind === "same" && "text-ns-ink/85",
+                                    )}
+                                  >
+                                    <span class="mr-2 inline-block w-3 select-none opacity-65">
+                                      {row.kind === "removed" ? "-" : row.kind === "added" ? "+" : " "}
+                                    </span>
+                                    {row.text}
+                                  </div>
+                                )}
+                              </For>
+                            </div>
+                          </Show>
+                        </Show>
+                      </div>
+                    </Show>
+                  </Show>
+                </div>
+
+                <Show when={props.canWrite && hasConflict()}>
+                  <footer class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-ns-border bg-ns-surface-low px-4 py-3">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <NsButton
+                        variant="outlined"
+                        size="sm"
+                        disabled={busy()}
+                        onClick={() => {
+                          const chosen = leftTip();
+                          if (!chosen) return;
+                          void runResolution(() =>
+                            resolveKeepVersion(noosalt.vfs, t().fullPath, allHexes(), chosen.versionHex),
+                          );
+                        }}
+                      >
+                        {props.dict.conflictKeepVersion(leftIdx())}
+                      </NsButton>
+                      <NsButton
+                        variant="outlined"
+                        size="sm"
+                        disabled={busy()}
+                        onClick={() => {
+                          const chosen = rightTip();
+                          if (!chosen) return;
+                          void runResolution(() =>
+                            resolveKeepVersion(noosalt.vfs, t().fullPath, allHexes(), chosen.versionHex),
+                          );
+                        }}
+                      >
+                        {props.dict.conflictKeepVersion(rightIdx())}
+                      </NsButton>
+                      <NsButton
+                        variant="tonal"
+                        size="sm"
+                        disabled={busy()}
+                        onClick={() => {
+                          const primary = leftTip();
+                          const secondary = rightTip();
+                          if (!primary || !secondary || primary.versionHex === secondary.versionHex) return;
+                          void runResolution(() =>
+                            resolveSaveBoth(
+                              noosalt.vfs,
+                              t().fullPath,
+                              allHexes(),
+                              primary.versionHex,
+                              secondary.versionHex,
+                            ),
+                          );
+                        }}
+                      >
+                        {props.dict.conflictSaveBoth}
+                      </NsButton>
+                    </div>
+
+                    <Show when={bothTextual()}>
+                      <NsButton
+                        variant="primary"
+                        size="sm"
+                        disabled={busy()}
+                        onClick={() => {
+                          if (tab() !== "merge") {
+                            setTab("merge");
+                            return;
+                          }
+                          void runResolution(() =>
+                            resolveManualMergeText(noosalt.vfs, t().fullPath, allHexes(), mergedText()),
+                          );
+                        }}
+                      >
+                        <MergeIcon size={14} class="mr-1.5" />
+                        {tab() === "merge"
+                          ? props.dict.conflictSaveMerged
+                          : props.dict.conflictEditMerge}
+                      </NsButton>
+                    </Show>
+                  </footer>
+                </Show>
+              </Dialog.Content>
+            </div>
+          </Dialog.Portal>
+        )}
+      </Show>
+    </Dialog.Root>
+  );
+}

@@ -68,12 +68,14 @@ class CompositorController {
   final Map<String, int> _pidBySurfaceId = <String, int>{};
   final Map<String, String> _instanceIdBySurfaceId = <String, String>{};
   final Map<String, String> _surfaceIdByInstanceId = <String, String>{};
+  final Map<String, String> _domainIdBySurfaceId = <String, String>{};
   final Map<String, Map<String, Object?>> _initialTargetBySurfaceId =
       <String, Map<String, Object?>>{};
 
   double _viewportWidth = 1280;
   double _viewportHeight = 800;
   int _wmSeq = 0;
+  String? _lastSpacesWireJson;
 
   final List<StreamSubscription<dynamic>> _subs = <StreamSubscription<dynamic>>[];
 
@@ -86,6 +88,41 @@ class CompositorController {
 
   bool get safeMode => _safeMode;
   int? get workbenchPid => _workbenchProc?.pid;
+
+  Map<String, Object?> _envForSurface(
+    String? surfaceId,
+    Map<String, Object?> baseEnv,
+  ) {
+    final domainId = surfaceId != null ? _domainIdBySurfaceId[surfaceId] : null;
+    if (domainId == null || domainId.isEmpty) {
+      return baseEnv;
+    }
+    final next = Map<String, Object?>.of(baseEnv);
+    next['spaceHex'] = domainId;
+    var matched = false;
+    final rawSpaces = baseEnv['availableSpaces'];
+    if (rawSpaces is List) {
+      for (final item in rawSpaces) {
+        if (item is Map && item['spaceHex']?.toString() == domainId) {
+          next['spaceName'] = item['name'];
+          next['spaceRole'] = item['role'];
+          next['canWriteSpace'] = item['canWrite'];
+          next['isPersonalSpace'] = item['isPersonal'];
+          next['activeSpace'] = item;
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) {
+      next['spaceName'] = '';
+      next['spaceRole'] = 'Viewer';
+      next['canWriteSpace'] = false;
+      next['isPersonalSpace'] = false;
+      next['activeSpace'] = null;
+    }
+    return next;
+  }
 
   Map<String, Object?> buildSessionMeta(
     HostLaunchedProcess proc, {
@@ -107,7 +144,7 @@ class CompositorController {
       'mounts': proc.mounts,
       'capabilities': proc.capabilities,
       'launchTarget': ?target,
-      'env': gateway.currentEnv,
+      'env': _envForSurface(surfaceId, gateway.currentEnv),
       'tokens': gateway.currentTokens,
     };
   }
@@ -146,9 +183,17 @@ class CompositorController {
       gateway.hostUpdates.listen((meta) {
         if (_disposed) return;
         backend.updateDesignTokens(gateway.currentTokens, isDark: gateway.isDark);
+        final rawEnv = meta['env'];
         for (final pid in _processesByPid.keys) {
+          final surfaceId = _surfaceIdByPid[pid];
+          final perSurfaceMeta = rawEnv is Map<String, Object?>
+              ? <String, Object?>{
+                  ...meta,
+                  'env': _envForSurface(surfaceId, rawEnv),
+                }
+              : meta;
           backend.pushProcessEvent(pid, 'host-update', <String, Object?>{
-            'meta': meta,
+            'meta': perSurfaceMeta,
           });
         }
       }),
@@ -156,11 +201,19 @@ class CompositorController {
     _subs.add(
       gateway.spacesUpdates.listen((spaces) {
         if (_disposed) return;
-        final wb = _workbenchProc;
-        if (wb == null) return;
-        backend.pushProcessEvent(wb.pid, 'spaces-changed', <String, Object?>{
-          'spaces': [for (final s in spaces) s.toWireMap()],
-        });
+        final wireSpaces = [for (final s in spaces) s.toWireMap()];
+        final sig = wireSpaces.toString();
+        if (sig == _lastSpacesWireJson) return;
+        _lastSpacesWireJson = sig;
+        for (final entry in _processesByPid.entries) {
+          final proc = entry.value;
+          if (proc.pid == _workbenchProc?.pid ||
+              proc.capabilities.contains('com.noosalt.spaces@1:read')) {
+            backend.pushProcessEvent(entry.key, 'spaces-changed', <String, Object?>{
+              'spaces': wireSpaces,
+            });
+          }
+        }
       }),
     );
     _subs.add(
@@ -240,6 +293,9 @@ class CompositorController {
     _pidBySurfaceId[surfaceId] = proc.pid;
     _instanceIdBySurfaceId[surfaceId] = instanceId;
     _surfaceIdByInstanceId[instanceId] = surfaceId;
+    if (ev.domainId.isNotEmpty) {
+      _domainIdBySurfaceId[surfaceId] = ev.domainId;
+    }
     state.registerSurface(surfaceId, state: SurfaceLifecycleState.running);
 
     if (isNew) {
@@ -338,7 +394,7 @@ class CompositorController {
 
   void handleSurfaceInteracted(String surfaceId) {
     if (_disposed) return;
-    state.observeExternalFocus(surfaceId);
+    if (!state.observeExternalFocus(surfaceId)) return;
     final wb = _workbenchProc;
     if (wb == null) return;
     if (surfaceId != 'workbench') {
@@ -371,6 +427,7 @@ class CompositorController {
     if (_pidBySurfaceId[surfaceId] == pid) {
       _pidBySurfaceId.remove(surfaceId);
     }
+    _domainIdBySurfaceId.remove(surfaceId);
 
     if (surfaceId == 'workbench') {
       final tripped = state.recordWorkbenchCrash(
@@ -692,7 +749,8 @@ class CompositorController {
     final rawIntent = params['focusIntent'];
     if (rawIntent is Map && rawIntent['kind'] == 'activate') {
       final target = rawIntent['target']?.toString() ?? '';
-      final grantId = rawIntent['grantId']?.toString();
+      final rawGrant = rawIntent['grantId']?.toString();
+      final grantId = (rawGrant != null && rawGrant.isNotEmpty) ? rawGrant : null;
       if (target == 'workbench') {
         proposal = shellLayer == ShellLayer.overlay
             ? const WorkbenchOverlayFocusProposal()
@@ -792,6 +850,9 @@ class CompositorController {
     _pidBySurfaceId[res.surfaceId] = proc.pid;
     _instanceIdBySurfaceId[res.surfaceId] = res.instanceId;
     _surfaceIdByInstanceId[res.instanceId] = res.surfaceId;
+    if (res.domainId.isNotEmpty) {
+      _domainIdBySurfaceId[res.surfaceId] = res.domainId;
+    }
     state.registerSurface(
       res.surfaceId,
       state: SurfaceLifecycleState.running,
@@ -894,6 +955,9 @@ class CompositorController {
             m['contextDomainHex']?.toString() ??
             m['domainId']?.toString() ??
             '';
+        if (domainId.isNotEmpty) {
+          _domainIdBySurfaceId[surfaceId] = domainId;
+        }
         normalized.add(<String, Object?>{
           'instanceId': instanceId,
           'surfaceId': surfaceId,
@@ -942,6 +1006,7 @@ class CompositorController {
     final surfaceId = _surfaceIdByInstanceId.remove(instanceId);
     if (surfaceId != null) {
       _instanceIdBySurfaceId.remove(surfaceId);
+      _domainIdBySurfaceId.remove(surfaceId);
       final pid = _pidBySurfaceId.remove(surfaceId);
       if (pid != null) {
         _processesByPid.remove(pid);
@@ -963,6 +1028,7 @@ class CompositorController {
       final sid = _surfaceIdByPid.remove(pid);
       _processesByPid.remove(pid);
       if (sid != null) {
+        _domainIdBySurfaceId.remove(sid);
         await backend.unmountSurface(surfaceId: sid, pid: pid);
       }
     }
@@ -982,7 +1048,7 @@ class CompositorController {
       return <String, Object?>{
         'instanceId': instanceId,
         'surfaceId': surfaceId,
-        'domainId': '',
+        'domainId': _domainIdBySurfaceId[surfaceId] ?? '',
         'domainKind': proc.scope,
         'appId': proc.appId,
         'unitId': 'main',
@@ -1093,6 +1159,8 @@ class CompositorController {
     _pidBySurfaceId.clear();
     _instanceIdBySurfaceId.clear();
     _surfaceIdByInstanceId.clear();
+    _domainIdBySurfaceId.clear();
+    _lastSpacesWireJson = null;
     _workbenchProc = null;
   }
 }

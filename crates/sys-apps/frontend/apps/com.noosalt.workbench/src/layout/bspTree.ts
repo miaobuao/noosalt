@@ -227,7 +227,7 @@ export function projectDesktopLayout(
  * Pure aspect-ratio-driven bounded auto-split algorithm (`planOpen`) for derived intents.
  * Strictly follows the 4-step rule:
  * 1. Deduplicate across the entire tree if `targetSurface` is already present.
- * 2. Companion (`sourceLeaf === null`) & empty-tree handling + unidirectional `linkedTargetLeafId` reuse.
+ * 2. External pinned pane (`sourceLeaf === null`) & empty-tree handling + unidirectional `linkedTargetLeafId` reuse.
  * 3. Aspect-ratio adaptive split (`W >= 840` / `H >= 640`), keeping `sourceLeaf.id` on `first`
  *    and setting `sourceLeaf.linkedTargetLeafId = newLeaf.id` ONLY unidirectionally.
  * 4. Bounded fallback to sibling Tab in `sourceLeaf` (or when `compactHost === true`).
@@ -288,7 +288,7 @@ export function planOpen(
   let cameFromExternalSlot = sourceLeafId === null;
 
   if (!anchorLeaf) {
-    // External companion slot (or missing sourceLeaf): pick first live leaf in leafMru or leftmost leaf
+    // External pinned pane (or missing sourceLeaf): pick first live leaf in leafMru or leftmost leaf
     const mruLeaf = state.leafMru
       .map((id) => findLeafById(state.root, id))
       .find((l): l is LeafNode => l !== null);

@@ -1,6 +1,7 @@
 import { Show } from "solid-js";
 import type { VfsDirEntry } from "@noosalt/sdk";
 import {
+  AlertTriangleIcon,
   EllipsisIcon,
   ExternalLinkIcon,
   EyeIcon,
@@ -17,6 +18,7 @@ export interface FileTileProps {
   isAppPkg: boolean;
   canWrite: boolean;
   selected: boolean;
+  conflictCount?: number;
   isDropTarget?: boolean;
   dict: FilesDict;
   onSelect: (fullPath: string) => void;
@@ -24,6 +26,7 @@ export interface FileTileProps {
   onOpenDir: (fullPath: string) => void;
   onOpenFile: (fullPath: string, forceChooser: boolean) => void;
   onQuickLook: (item: VfsDirEntry, fullPath: string) => void;
+  onResolveConflict?: (item: VfsDirEntry, fullPath: string) => void;
   onContextMenu: (
     e: MouseEvent,
     item: VfsDirEntry,
@@ -87,7 +90,22 @@ export function FileTile(props: FileTileProps) {
         props.onFolderDrop?.(e, props.fullPath, props.item.name);
       }}
     >
-      <Show when={policyLabel()}>
+      <Show when={(props.conflictCount ?? 0) > 1}>
+        <button
+          type="button"
+          data-testid={`conflict-badge-${props.item.name}`}
+          class="absolute top-1.5 left-1.5 z-10 inline-flex cursor-pointer items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 backdrop-blur-xs hover:bg-amber-500/25 dark:text-amber-300"
+          title={props.dict.resolveConflict}
+          onClick={(e) => {
+            e.stopPropagation();
+            props.onResolveConflict?.(props.item, props.fullPath);
+          }}
+        >
+          <AlertTriangleIcon size={10} />
+          <span>{props.conflictCount}</span>
+        </button>
+      </Show>
+      <Show when={(props.conflictCount ?? 0) <= 1 ? policyLabel() : null}>
         {(label) => (
           <span
             class={cn(

@@ -1,32 +1,40 @@
 {
   "name": "com.noosalt.files",
   "version": "0.1.0",
-  "description": "Space file manager with capability-delegated file opening",
+  "description": "Cross-space file manager with Places, streaming transfers, and conflict resolution",
   "private": true,
   "type": "module",
   "noosalt": {
     "schemaVersion": 1,
     "displayName": "Files",
     "icon": "assets/icon.svg",
-    "scope": "space",
+    "scope": "home",
     "units": [
       {
         "id": "main",
         "kind": "surface",
         "entry": "index.html",
         "uiKit": true,
-        "launchType": "singleton",
+        "launchType": "multiton",
+        "exported": true,
+        "provides": [
+          "com.noosalt.surface.files@1"
+        ],
         "storage": {
-          "filesMounts": [
-            {
-              "mountPoint": "/space",
-              "subpath": "/",
-              "writable": true,
-              "reason": "Browse, upload, organize, and manage Space files"
-            }
-          ]
+          "domainData": {
+            "writable": true,
+            "reason": "Sync Places bookmarks and pinned folders across devices"
+          }
         },
         "capabilities": [
+          {
+            "id": "com.noosalt.spaces@1:mount_files",
+            "reason": "Browse, organize, and transfer files across joined Space volumes"
+          },
+          {
+            "id": "com.noosalt.spaces@1:read",
+            "reason": "Display joined Space names, roles, and trust boundaries in Places"
+          },
           {
             "id": "com.noosalt.intent@1:pick_files"
           },

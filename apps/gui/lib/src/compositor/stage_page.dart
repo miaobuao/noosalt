@@ -233,21 +233,24 @@ String buildNativeStageHtml({
     } catch (_) {}
   }
 
-  // External focus detection when user clicks directly into a child iframe.
+  // External focus detection when user clicks directly into a child iframe
+  // (including direct iframe-to-iframe focus switches where window.blur does not re-fire).
+  function observeFocusedIframe() {
+    const active = document.activeElement;
+    if (!active || active.tagName !== 'IFRAME') return;
+    const sid = active.dataset ? active.dataset.surfaceId : null;
+    if (!sid || sid === activeSurfaceId) return;
+    const entry = frames.get(sid);
+    if (!entry || !entry.visible || entry.iframe.inert) {
+      try { active.blur(); } catch (_) {}
+      return;
+    }
+    activeSurfaceId = sid;
+    send({ type: 'surface_interacted', surfaceId: sid, pid: entry.pid });
+  }
+
   window.addEventListener('blur', function() {
-    setTimeout(function() {
-      const active = document.activeElement;
-      if (!active || active.tagName !== 'IFRAME') return;
-      const sid = active.dataset ? active.dataset.surfaceId : null;
-      if (!sid) return;
-      const entry = frames.get(sid);
-      if (!entry || !entry.visible || entry.iframe.inert) {
-        try { active.blur(); } catch (_) {}
-        return;
-      }
-      activeSurfaceId = sid;
-      send({ type: 'surface_interacted', surfaceId: sid, pid: entry.pid });
-    }, 0);
+    setTimeout(observeFocusedIframe, 0);
   });
 
   function emitViewport() {
@@ -259,8 +262,9 @@ String buildNativeStageHtml({
   }
   window.addEventListener('resize', emitViewport);
 
-  // Periodic nested-iframe sweep for dynamic iframe creation post-load.
+  // Periodic nested-iframe sweep + iframe-to-iframe activeElement sync.
   setInterval(function() {
+    observeFocusedIframe();
     for (const [sid, entry] of Array.from(frames.entries())) {
       try {
         if (entry.iframe.contentWindow && entry.iframe.contentWindow.length > 0) {
@@ -268,7 +272,7 @@ String buildNativeStageHtml({
         }
       } catch (_) {}
     }
-  }, 500);
+  }, 150);
 
   function connect() {
     try {
