@@ -33,17 +33,35 @@ export type UploadTaskStatus =
   | "failed"
   | "cancelled";
 
-export interface UploadTaskItem {
-  id: string;
-  kind: UploadTaskKind;
-  relativePath: string;
-  name: string;
-  totalBytes: number;
-  uploadedBytes: number;
-  percent: number;
-  status: UploadTaskStatus;
-  error?: string;
-}
+type UploadTaskIdentity =
+  | {
+      id: string;
+      kind: "file";
+      relativePath: string;
+      name: string;
+      totalBytes: number;
+      uploadedBytes: number;
+    }
+  | {
+      id: string;
+      kind: "dir";
+      relativePath: string;
+      name: string;
+      totalBytes: 0;
+      uploadedBytes: 0;
+    };
+
+type UploadTaskState =
+  | { status: "queued"; percent: 0 }
+  | { status: "uploading"; percent: number }
+  | { status: "done"; percent: 100 }
+  | { status: "skipped"; percent: 0 }
+  | { status: "cancelled"; percent: number }
+  | { status: "failed"; percent: 100; error: string };
+
+export type UploadTaskItem = UploadTaskIdentity & UploadTaskState;
+
+export type FailedUploadTaskItem = Extract<UploadTaskItem, { status: "failed" }>;
 
 export interface UploadErrorItem {
   path: string;
@@ -68,6 +86,8 @@ export interface UploadProgress {
   errors: UploadErrorItem[];
   tasks: UploadTaskItem[];
 }
+
+export type UploadBatchPatch = Omit<UploadProgress, "id" | "targetDir" | "targetLabel">;
 
 export interface UploadConflictInfo {
   fileName: string;
@@ -107,7 +127,7 @@ export interface RunUploadBatchParams {
   signal: AbortSignal;
   messages: UploadRunnerMessages;
   resolveConflict: (info: UploadConflictInfo) => Promise<ConflictResolution>;
-  onProgress: (patch: Partial<UploadProgress>) => void;
+  onProgress: (patch: UploadBatchPatch) => void;
   onShouldRefresh?: () => void;
   vfs?: UploadVfsAdapter;
 }
@@ -255,6 +275,33 @@ async function streamUploadItem(
   }
 }
 
+function transitionTask(
+  task: UploadTaskItem,
+  state: UploadTaskState,
+  uploadedBytes?: number,
+): UploadTaskItem {
+  if (task.kind === "file") {
+    return {
+      id: task.id,
+      kind: "file",
+      relativePath: task.relativePath,
+      name: task.name,
+      totalBytes: task.totalBytes,
+      uploadedBytes: uploadedBytes ?? task.uploadedBytes,
+      ...state,
+    };
+  }
+  return {
+    id: task.id,
+    kind: "dir",
+    relativePath: task.relativePath,
+    name: task.name,
+    totalBytes: 0,
+    uploadedBytes: 0,
+    ...state,
+  };
+}
+
 export async function runUploadBatch(
   params: RunUploadBatchParams,
 ): Promise<UploadPhase> {
@@ -279,15 +326,16 @@ export async function runUploadBatch(
   );
 
   const tasks: UploadTaskItem[] = [];
-  const fileTaskByIndex: UploadTaskItem[] = [];
-  const dirTaskByRel = new Map<string, UploadTaskItem>();
+  const fileTaskIdByIndex: string[] = [];
+  const dirTaskIdByRel = new Map<string, string>();
 
   for (let i = 0; i < files.length; i++) {
     const item = files[i];
     if (!item) continue;
     const size = item.kind === "file" ? item.file.size : item.bytes.byteLength;
-    const task: UploadTaskItem = {
-      id: `file:${i}:${item.relativePath}`,
+    const id = `file:${i}:${item.relativePath}`;
+    tasks.push({
+      id,
       kind: "file",
       relativePath: item.relativePath,
       name: baseName(item.relativePath),
@@ -295,14 +343,14 @@ export async function runUploadBatch(
       uploadedBytes: 0,
       percent: 0,
       status: "queued",
-    };
-    tasks.push(task);
-    fileTaskByIndex[i] = task;
+    });
+    fileTaskIdByIndex[i] = id;
   }
 
   for (const relDir of emptyDirs) {
-    const task: UploadTaskItem = {
-      id: `dir:${relDir}`,
+    const id = `dir:${relDir}`;
+    tasks.push({
+      id,
       kind: "dir",
       relativePath: relDir,
       name: baseName(relDir),
@@ -310,50 +358,58 @@ export async function runUploadBatch(
       uploadedBytes: 0,
       percent: 0,
       status: "queued",
-    };
-    tasks.push(task);
-    dirTaskByRel.set(relDir, task);
+    });
+    dirTaskIdByRel.set(relDir, id);
   }
 
+  const updateTaskById = (
+    taskId: string,
+    state: UploadTaskState,
+    uploadedBytes?: number,
+  ) => {
+    const idx = tasks.findIndex((t) => t.id === taskId);
+    if (idx < 0) return;
+    const cur = tasks[idx];
+    if (!cur) return;
+    tasks[idx] = transitionTask(cur, state, uploadedBytes);
+  };
+
+  let phase: UploadPhase = "uploading";
   let completedFiles = 0;
   let skippedFiles = 0;
   let failedFiles = 0;
   let createdDirs = 0;
   let committedBytes = 0;
   let committedHandledBytes = 0;
+  let currentName = "";
   const errors: UploadErrorItem[] = [];
 
-  const snapshotTasks = () => tasks.map((t) => ({ ...t }));
-
-  const emitProgress = (extra: Partial<UploadProgress> = {}) => {
+  const emitProgress = (overrides?: {
+    phase?: UploadPhase;
+    currentName?: string;
+    uploadedBytes?: number;
+    handledBytes?: number;
+  }) => {
+    if (overrides?.phase !== undefined) phase = overrides.phase;
+    if (overrides?.currentName !== undefined) currentName = overrides.currentName;
     onProgress({
+      phase,
+      totalFiles: files.length,
       completedFiles,
       skippedFiles,
       failedFiles,
+      totalDirs: orderedDirs.length,
       createdDirs,
-      uploadedBytes: committedBytes,
-      handledBytes: committedHandledBytes,
+      totalBytes,
+      uploadedBytes: overrides?.uploadedBytes ?? committedBytes,
+      handledBytes: overrides?.handledBytes ?? committedHandledBytes,
+      currentName,
       errors: [...errors],
-      tasks: snapshotTasks(),
-      ...extra,
+      tasks: tasks.map((t) => ({ ...t })),
     });
   };
 
-  onProgress({
-    phase: "uploading",
-    totalFiles: files.length,
-    totalDirs: orderedDirs.length,
-    totalBytes,
-    completedFiles: 0,
-    skippedFiles: 0,
-    failedFiles: 0,
-    createdDirs: 0,
-    uploadedBytes: 0,
-    handledBytes: 0,
-    currentName: "",
-    errors: [],
-    tasks: snapshotTasks(),
-  });
+  emitProgress({ phase: "uploading", currentName: "" });
 
   const knownDirs = new Set<string>([targetDir]);
   const blockedRelPrefixes: string[] = [];
@@ -399,14 +455,13 @@ export async function runUploadBatch(
     errors.push({ path: relDir, message });
     blockedRelPrefixes.push(relDir);
     failedFiles++;
-    const existing = dirTaskByRel.get(relDir);
-    if (existing) {
-      existing.status = "failed";
-      existing.percent = 100;
-      existing.error = message;
+    const existingId = dirTaskIdByRel.get(relDir);
+    if (existingId) {
+      updateTaskById(existingId, { status: "failed", percent: 100, error: message });
     } else {
+      const id = `dir:${relDir}`;
       const dirTask: UploadTaskItem = {
-        id: `dir:${relDir}`,
+        id,
         kind: "dir",
         relativePath: relDir,
         name: baseName(relDir),
@@ -416,16 +471,17 @@ export async function runUploadBatch(
         status: "failed",
         error: message,
       };
-      dirTaskByRel.set(relDir, dirTask);
+      dirTaskIdByRel.set(relDir, id);
       tasks.unshift(dirTask);
     }
     removeDescendantTasksForBlockedDir(relDir);
   };
 
   const markRemainingCancelled = () => {
-    for (const t of tasks) {
-      if (t.status === "queued" || t.status === "uploading") {
-        t.status = "cancelled";
+    for (let i = 0; i < tasks.length; i++) {
+      const t = tasks[i];
+      if (t && (t.status === "queued" || t.status === "uploading")) {
+        tasks[i] = transitionTask(t, { status: "cancelled", percent: t.percent });
       }
     }
     emitProgress({ phase: "cancelled", currentName: "" });
@@ -437,10 +493,9 @@ export async function runUploadBatch(
     if (knownDirs.has(fullDir)) return true;
     if (isRelBlocked(relDir)) return false;
 
-    const trackedDirTask = dirTaskByRel.get(relDir);
-    if (trackedDirTask) {
-      trackedDirTask.status = "uploading";
-      trackedDirTask.percent = 50;
+    const trackedDirTaskId = dirTaskIdByRel.get(relDir);
+    if (trackedDirTaskId) {
+      updateTaskById(trackedDirTaskId, { status: "uploading", percent: 50 });
       emitProgress();
     }
 
@@ -449,9 +504,8 @@ export async function runUploadBatch(
       knownDirs.add(fullDir);
       dirEntryCache.set(fullDir, new Map());
       refreshPending = true;
-      if (trackedDirTask) {
-        trackedDirTask.status = "done";
-        trackedDirTask.percent = 100;
+      if (trackedDirTaskId) {
+        updateTaskById(trackedDirTaskId, { status: "done", percent: 100 });
       }
       return true;
     } catch (err) {
@@ -461,9 +515,8 @@ export async function runUploadBatch(
           const st = await vfs.stat(fullDir, { signal });
           if (st.kind === "Directory") {
             knownDirs.add(fullDir);
-            if (trackedDirTask) {
-              trackedDirTask.status = "done";
-              trackedDirTask.percent = 100;
+            if (trackedDirTaskId) {
+              updateTaskById(trackedDirTaskId, { status: "done", percent: 100 });
             }
             return true;
           }
@@ -508,7 +561,7 @@ export async function runUploadBatch(
         return "cancelled";
       }
       if (isRelBlocked(relDir)) continue;
-      onProgress({ currentName: relDir });
+      emitProgress({ currentName: relDir });
       const ok = await ensureDir(relDir);
       if (ok) {
         createdDirs++;
@@ -525,8 +578,8 @@ export async function runUploadBatch(
         return "cancelled";
       }
       const item = files[idx];
-      const task = fileTaskByIndex[idx];
-      if (!item || !task) continue;
+      const taskId = fileTaskIdByIndex[idx];
+      if (!item || !taskId) continue;
 
       const itemSize =
         item.kind === "file" ? item.file.size : item.bytes.byteLength;
@@ -558,9 +611,11 @@ export async function runUploadBatch(
         if (existing.kind === "Directory") {
           failedFiles++;
           committedHandledBytes += itemSize;
-          task.status = "failed";
-          task.percent = 100;
-          task.error = messages.fileConflictWithDir;
+          updateTaskById(taskId, {
+            status: "failed",
+            percent: 100,
+            error: messages.fileConflictWithDir,
+          });
           errors.push({
             path: item.relativePath,
             message: messages.fileConflictWithDir,
@@ -572,8 +627,7 @@ export async function runUploadBatch(
         if (conflictPolicy === "skip_all") {
           skippedFiles++;
           committedHandledBytes += itemSize;
-          task.status = "skipped";
-          task.percent = 0;
+          updateTaskById(taskId, { status: "skipped", percent: 0 });
           emitProgress();
           continue;
         }
@@ -591,8 +645,7 @@ export async function runUploadBatch(
           if (choice === "skip") {
             skippedFiles++;
             committedHandledBytes += itemSize;
-            task.status = "skipped";
-            task.percent = 0;
+            updateTaskById(taskId, { status: "skipped", percent: 0 });
             emitProgress();
             continue;
           }
@@ -600,8 +653,7 @@ export async function runUploadBatch(
             conflictPolicy = "skip_all";
             skippedFiles++;
             committedHandledBytes += itemSize;
-            task.status = "skipped";
-            task.percent = 0;
+            updateTaskById(taskId, { status: "skipped", percent: 0 });
             emitProgress();
             continue;
           }
@@ -611,8 +663,7 @@ export async function runUploadBatch(
         }
       }
 
-      task.status = "uploading";
-      task.percent = 5;
+      updateTaskById(taskId, { status: "uploading", percent: 5 });
       emitProgress({ currentName: item.relativePath });
 
       try {
@@ -626,8 +677,7 @@ export async function runUploadBatch(
               total > 0
                 ? Math.min(98, Math.max(5, Math.round((loaded / total) * 95)))
                 : 50;
-            task.uploadedBytes = loaded;
-            task.percent = pct;
+            updateTaskById(taskId, { status: "uploading", percent: pct }, loaded);
             emitProgress({
               currentName: item.relativePath,
               uploadedBytes: committedBytes + loaded,
@@ -644,9 +694,7 @@ export async function runUploadBatch(
         completedFiles++;
         committedBytes += uploadedSize;
         committedHandledBytes += itemSize;
-        task.status = "done";
-        task.percent = 100;
-        task.uploadedBytes = uploadedSize;
+        updateTaskById(taskId, { status: "done", percent: 100 }, uploadedSize);
         refreshPending = true;
         emitProgress();
         triggerRefresh();
@@ -658,9 +706,7 @@ export async function runUploadBatch(
         const message = err instanceof Error ? err.message : String(err);
         failedFiles++;
         committedHandledBytes += itemSize;
-        task.status = "failed";
-        task.percent = 100;
-        task.error = message;
+        updateTaskById(taskId, { status: "failed", percent: 100, error: message });
         errors.push({ path: item.relativePath, message });
         emitProgress();
       }

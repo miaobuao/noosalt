@@ -90,12 +90,20 @@ export function fuzzyMatchModelQuery(
   };
 }
 
-interface ProviderSlot {
+type BuiltinProviderSlot = {
+  kind: "builtin";
   slotId: string;
-  builtin?: BuiltinProviderPreset;
+  builtin: BuiltinProviderPreset;
   saved?: LlmProviderProfile;
-  isCustom: boolean;
-}
+};
+
+type CustomProviderSlot = {
+  kind: "custom";
+  slotId: string;
+  saved?: LlmProviderProfile;
+};
+
+type ProviderSlot = BuiltinProviderSlot | CustomProviderSlot;
 
 function buildProviderSlots(
   savedList: LlmProviderProfile[],
@@ -113,19 +121,19 @@ function buildProviderSlots(
     );
     const matched = idx >= 0 ? remaining.splice(idx, 1)[0] : undefined;
     slots.push({
+      kind: "builtin",
       slotId: matched?.id ?? preset.id,
       builtin: preset,
       saved: matched,
-      isCustom: false,
     });
   }
 
   for (const custom of remaining) {
-    slots.push({ slotId: custom.id, saved: custom, isCustom: true });
+    slots.push({ kind: "custom", slotId: custom.id, saved: custom });
   }
 
   if (customDraftId && !slots.some((s) => s.slotId === customDraftId)) {
-    slots.push({ slotId: customDraftId, isCustom: true });
+    slots.push({ kind: "custom", slotId: customDraftId });
   }
   return slots;
 }
@@ -346,8 +354,12 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
   const slots = createMemo(() =>
     buildProviderSlots(props.providers(), customDraftId()),
   );
-  const builtinSlots = createMemo(() => slots().filter((s) => !s.isCustom));
-  const customSlots = createMemo(() => slots().filter((s) => s.isCustom));
+  const builtinSlots = createMemo(() =>
+    slots().filter((s): s is BuiltinProviderSlot => s.kind === "builtin"),
+  );
+  const customSlots = createMemo(() =>
+    slots().filter((s): s is CustomProviderSlot => s.kind === "custom"),
+  );
 
   const selectedSlot = createMemo<ProviderSlot>(() => {
     const all = slots();
@@ -401,7 +413,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
       );
       setModels(uniq);
       setDefaultModel(slot.saved.defaultModel || uniq[0] || "");
-    } else if (slot.builtin) {
+    } else if (slot.kind === "builtin") {
       setName(slot.builtin.name);
       setApiKind(slot.builtin.apiKind);
       setBaseUrl(slot.builtin.baseUrl);
@@ -440,7 +452,8 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
   const filteredModels = createMemo(() => {
     const q = modelSearch().trim();
     const addedList = models();
-    const discovered = probeResult()?.ok ? probeResult()!.models : [];
+    const pr = probeResult();
+    const discovered = pr?.ok ? pr.models : [];
     const seen = new Set<string>();
     const combined: Array<{ id: string; added: boolean }> = [];
     for (const m of addedList) {
@@ -702,21 +715,28 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
     forceConfigureKey: boolean,
   ) {
     if (item.authTier === "key_required" || forceConfigureKey) {
-      const prefilled: McpHeaderEntry[] = item.authHeaderName
-        ? [
-            {
-              key: item.authHeaderName,
-              value: item.authHeaderPrefix ?? "",
-            },
-          ]
-        : [{ key: "Authorization", value: "Bearer " }];
+      const prefilled: McpHeaderEntry[] =
+        item.authTier !== "no_key"
+          ? [
+              {
+                key: item.authHeaderName,
+                value: item.authHeaderPrefix ?? "",
+              },
+            ]
+          : [{ key: "Authorization", value: "Bearer " }];
+      const note =
+        item.authTier === "optional_key"
+          ? props.isZh()
+            ? item.optionalNoteZh
+            : item.optionalNoteEn
+          : undefined;
       openMcpEditor({
         id: item.id,
         name: item.name,
         url: item.url,
         headers: prefilled,
         enabled: true,
-        note: props.isZh() ? item.optionalNoteZh : item.optionalNoteEn,
+        note,
         focusHeaderIndex: 0,
       });
       return;
@@ -801,7 +821,9 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
 
           <Tabs.Root
             value={section()}
-            onChange={(val) => setSection(val as "models" | "mcp")}
+            onChange={(val) => {
+              if (val === "models" || val === "mcp") setSection(val);
+            }}
             class="h-full"
           >
             <Tabs.List
@@ -890,7 +912,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                           ? "border-ag-rim bg-ag-card font-semibold text-ns-ink shadow-[var(--ag-top-light),var(--ag-shadow-xs)]"
                           : "border-transparent bg-transparent font-medium text-ns-muted hover:bg-ag-card/65 hover:text-ns-ink"
                       }`}
-                      data-testid={`provider-rail-${slot.builtin!.key}`}
+                      data-testid={`provider-rail-${slot.builtin.key}`}
                       onClick={() => setSelectedSlotId(slot.slotId)}
                     >
                       <span
@@ -900,18 +922,18 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                             : "opacity-85 group-hover:opacity-100"
                         }`}
                         style={{
-                          color: isSel() ? slot.builtin!.accent : undefined,
+                          color: isSel() ? slot.builtin.accent : undefined,
                         }}
                       >
                         <Show
                           when={
                             props.providerLogos()[
-                              resolveProviderLogoId(slot.builtin!.modelsDevId) ?? ""
+                              resolveProviderLogoId(slot.builtin.modelsDevId) ?? ""
                             ]
                           }
                           fallback={
                             <span class="text-[11px] font-extrabold tracking-[-0.02em]">
-                              {slot.builtin!.monogram}
+                              {slot.builtin.monogram}
                             </span>
                           }
                         >
@@ -921,7 +943,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                         </Show>
                       </span>
                       <span class="min-w-0 flex-1 truncate">
-                        {slot.saved?.name || slot.builtin!.name}
+                        {slot.saved?.name || slot.builtin.name}
                       </span>
                       <Show when={slot.saved?.enabled}>
                         <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-ns-success" />
@@ -975,7 +997,10 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
               <div class="flex items-center justify-between gap-2.5 border-b border-ag-rim pb-2.5">
                 <div class="flex min-w-0 items-center gap-2.5">
                   <Show
-                    when={selectedSlot().builtin}
+                    when={(() => {
+                      const s = selectedSlot();
+                      return s.kind === "builtin" ? s.builtin : null;
+                    })()}
                     fallback={
                       <span class="inline-flex h-6 w-6 shrink-0 items-center justify-center text-ns-primary">
                         <SparklesIcon size={18} />
@@ -1008,9 +1033,14 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                   </Show>
                   <div class="min-w-0">
                     <div class="truncate text-[14px] font-bold tracking-[-0.02em]">
-                      {name().trim() ||
-                        selectedSlot().builtin?.name ||
-                        props.t().customProviderDefaultName}
+                      {(() => {
+                        const s = selectedSlot();
+                        return (
+                          name().trim() ||
+                          (s.kind === "builtin" ? s.builtin.name : "") ||
+                          props.t().customProviderDefaultName
+                        );
+                      })()}
                     </div>
                     <div class="text-[11px] text-ns-muted">
                       {apiKindFullLabel(apiKind())}
@@ -1047,7 +1077,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                 </div>
               </div>
 
-              <Show when={selectedSlot().isCustom}>
+              <Show when={selectedSlot().kind === "custom"}>
                 <div class="flex flex-col gap-[5px]">
                   <label class="text-[11.5px] font-semibold text-ns-ink">
                     {props.t().providerNameLabel}
@@ -1105,7 +1135,12 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                 </div>
               </Show>
 
-              <Show when={!selectedSlot().isCustom && selectedSlot().builtin?.supportsResponsesApi}>
+              <Show
+                when={(() => {
+                  const s = selectedSlot();
+                  return s.kind === "builtin" && Boolean(s.builtin.supportsResponsesApi);
+                })()}
+              >
                 <div class="flex flex-col gap-[5px]">
                   <label class="text-[11.5px] font-semibold text-ns-ink">
                     {props.t().apiProtocolLabel}
@@ -1213,9 +1248,12 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                         res().ok ? "text-ns-success" : "text-ns-error"
                       }`}
                     >
-                      {res().ok
-                        ? props.t().probeSuccess(res().latencyMs, res().models.length)
-                        : res().error || "Failed"}
+                      {(() => {
+                        const pr = res();
+                        return pr.ok
+                          ? props.t().probeSuccess(pr.latencyMs, pr.models.length)
+                          : pr.error || "Failed";
+                      })()}
                     </div>
                   )}
                 </Show>
@@ -1257,7 +1295,10 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                     items={filteredModels}
                     modelSearch={modelSearch}
                     modelsCount={() => models().length}
-                    modelsDevId={() => selectedSlot().builtin?.modelsDevId}
+                    modelsDevId={() => {
+                      const s = selectedSlot();
+                      return s.kind === "builtin" ? s.builtin.modelsDevId : undefined;
+                    }}
                     modelsCatalog={props.modelsCatalog}
                     t={props.t}
                     onSelectDefault={setAsDefaultModel}
@@ -1328,7 +1369,9 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
         >
           <Tabs.Root
             value={mcpTab()}
-            onChange={(val) => setMcpTab(val as "installed" | "discovery")}
+            onChange={(val) => {
+              if (val === "installed" || val === "discovery") setMcpTab(val);
+            }}
             class="shrink-0"
           >
             <Tabs.List class="flex items-center gap-3.5 border-b border-ag-rim px-4 pt-2">
@@ -1465,9 +1508,12 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                                     p().ok ? "text-ns-success" : "text-ns-error"
                                   }`}
                                 >
-                                  {p().ok
-                                    ? props.t().mcpToolsFound(p().tools.length, p().latencyMs)
-                                    : p().error || "Error"}
+                                  {(() => {
+                                    const pr = p();
+                                    return pr.ok
+                                      ? props.t().mcpToolsFound(pr.tools.length, pr.latencyMs)
+                                      : pr.error || "Error";
+                                  })()}
                                 </span>
                               )}
                             </Show>
@@ -1518,7 +1564,11 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                     const descText = () =>
                       props.isZh() ? item.descriptionZh : item.descriptionEn;
                     const noteText = () =>
-                      props.isZh() ? item.optionalNoteZh : item.optionalNoteEn;
+                      item.authTier === "optional_key"
+                        ? props.isZh()
+                          ? item.optionalNoteZh
+                          : item.optionalNoteEn
+                        : undefined;
                     const descTitle = () =>
                       noteText() ? `${descText()}\n\n${noteText()}` : descText();
                     const tierChipCls = () => {

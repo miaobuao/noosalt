@@ -510,7 +510,7 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
       },
 
       applySearch(raw) {
-        if (!view) return { activeIndex: 0, total: 0, invalidRegex: false };
+        if (!view) return { kind: "empty" };
         if (raw.search) {
           openSearchPanel(view);
         } else {
@@ -530,7 +530,7 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
       },
 
       findNext(raw) {
-        if (!view) return { activeIndex: 0, total: 0, invalidRegex: false };
+        if (!view) return { kind: "empty" };
         const q = buildSearchQuery(raw);
         view.dispatch({ effects: setSearchQuery.of(q) });
         if (q.valid) cmFindNext(view);
@@ -538,7 +538,7 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
       },
 
       findPrev(raw) {
-        if (!view) return { activeIndex: 0, total: 0, invalidRegex: false };
+        if (!view) return { kind: "empty" };
         const q = buildSearchQuery(raw);
         view.dispatch({ effects: setSearchQuery.of(q) });
         if (q.valid) cmFindPrev(view);
@@ -546,7 +546,7 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
       },
 
       replaceCurrent(raw) {
-        if (!view) return { activeIndex: 0, total: 0, invalidRegex: false };
+        if (!view) return { kind: "empty" };
         const q = buildSearchQuery(raw);
         view.dispatch({ effects: setSearchQuery.of(q) });
         if (q.valid && isEditableNow()) cmReplaceNext(view);
@@ -554,7 +554,7 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
       },
 
       replaceAllMatches(raw) {
-        if (!view) return { activeIndex: 0, total: 0, invalidRegex: false };
+        if (!view) return { kind: "empty" };
         const q = buildSearchQuery(raw);
         view.dispatch({ effects: setSearchQuery.of(q) });
         if (q.valid && isEditableNow()) cmReplaceAll(view);

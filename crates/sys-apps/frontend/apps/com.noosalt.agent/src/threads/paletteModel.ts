@@ -34,7 +34,7 @@ export type PaletteItem =
   | {
       kind: "message";
       itemId: string;
-      match: ThreadSearchMatch;
+      match: Extract<ThreadSearchMatch, { source: "message" }>;
       thread?: ThreadShell;
     };
 
@@ -164,14 +164,16 @@ export function buildPaletteSections(input: BuildPaletteSectionsInput): PaletteS
     sections.push({ key: "threads", label: input.labels.threads, items: titleItems });
   }
 
-  const msgMatches = input.searchMatches.filter((m) => m.source === "message");
+  const msgMatches = input.searchMatches.filter(
+    (m): m is Extract<ThreadSearchMatch, { source: "message" }> => m.source === "message",
+  );
   const msgItems: PaletteItem[] = [];
   for (const m of msgMatches) {
     const t = byId.get(m.threadId);
     if (!eligible(t)) continue;
     msgItems.push({
       kind: "message",
-      itemId: `msg:${m.threadId}:${m.eventId ?? ""}`,
+      itemId: `msg:${m.threadId}:${m.eventId}`,
       match: m,
       thread: t,
     });

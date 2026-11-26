@@ -76,13 +76,26 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
 
   const counterText = () => {
     if (!props.query.search) return "";
-    if (props.stats.invalidRegex) return props.dict.invalidRegex;
-    if (props.stats.total === 0) return props.dict.noMatches;
-    return props.dict.matchCount(props.stats.activeIndex, props.stats.total);
+    const st = props.stats;
+    switch (st.kind) {
+      case "empty":
+        return "";
+      case "invalid-regex":
+        return props.dict.invalidRegex;
+      case "matches":
+        if (st.total === 0) return props.dict.noMatches;
+        return props.dict.matchCount(st.activeIndex ?? 0, st.total);
+    }
   };
 
+  const isInvalidRegex = () => props.stats.kind === "invalid-regex";
   const hasMatches = () =>
-    !!props.query.search && !props.stats.invalidRegex && props.stats.total > 0;
+    !!props.query.search &&
+    props.stats.kind === "matches" &&
+    props.stats.total > 0;
+  const isErrorTone = () =>
+    props.stats.kind === "invalid-regex" ||
+    (props.stats.kind === "matches" && props.stats.total === 0);
 
   return (
     <Show when={props.open}>
@@ -118,7 +131,7 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
 
           <div
             class={`${INPUT_WRAP_BASE} ${
-              props.stats.invalidRegex ? "border-ns-error" : "border-ns-border"
+              isInvalidRegex() ? "border-ns-error" : "border-ns-border"
             }`}
           >
             <input
@@ -144,7 +157,7 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
             <Show when={counterText()}>
               <span
                 class={`font-mono text-[11px] whitespace-nowrap tabular-nums ${
-                  props.stats.invalidRegex || props.stats.total === 0
+                  isErrorTone()
                     ? "text-ns-error"
                     : "text-ns-muted"
                 }`}

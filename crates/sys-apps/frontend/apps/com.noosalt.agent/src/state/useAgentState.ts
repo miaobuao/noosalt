@@ -12,11 +12,13 @@ import {
 import { bootstrapAgentKernel } from "../bootstrap";
 import type {
   AgentThinkingLevel,
+  ApprovalRequestRecord,
   AttachmentRef,
   DelegationRecord,
   InteractionMode,
   LlmProviderProfile,
   McpServerProfile,
+  PlanApprovalRequestRecord,
   QueuedInputItem,
   RuntimeMode,
   RuntimeRequestRecord,
@@ -27,6 +29,7 @@ import type {
   ThreadState,
   TimelineItem,
   TurnSpeedMetrics,
+  UserInputRequestRecord,
 } from "../domain/types";
 import type { Kernel } from "../kernel/kernel";
 import { TOKENS } from "../kernel/tokens";
@@ -70,13 +73,19 @@ export interface FeedApiHandle {
   scrollToMainApproval: () => void;
 }
 
+export type SidePaneState =
+  | { open: false }
+  | { open: true; thread: ThreadState; liveView: LiveThreadView };
+
+export type ActivePopover = "none" | "sessions" | "model" | "palette";
+
 const RUNTIME_MODE_ORDER: RuntimeMode[] = ["read-only", "approval-required", "auto"];
 const THINKING_CYCLE: AgentThinkingLevel[] = ["off", "minimal", "low", "medium", "high"];
 
 function makeInitialDraftState(): ThreadState {
   const events = createThreadEvents({
     createdBy: "user",
-    origin: { parentThreadId: null, kind: "root", rootThreadId: "" },
+    origin: { kind: "root", rootThreadId: "" },
     policy: { runtimeMode: "approval-required", interactionMode: "default", maxDelegationDepth: 2 },
   });
   return foldThreadEvents("draft", events, { storage: "local" });
@@ -152,14 +161,12 @@ export function useAgentState() {
   const [stagedInteractionMode, setStagedInteractionMode] =
     createSignal<InteractionMode | null>(null);
 
-  const [sideThreadId, setSideThreadId] = createSignal<string | null>(null);
-  const [sideThread, setSideThread] = createSignal<ThreadState | null>(null);
+  const [sidePane, setSidePane] = createSignal<SidePaneState>({ open: false });
 
   // Tier 3: Ephemeral LiveStreamHub state
   const [liveView, setLiveView] = createSignal<LiveThreadView>(
     emptyLiveView(initialDraft.id),
   );
-  const [sideLiveView, setSideLiveView] = createSignal<LiveThreadView | null>(null);
 
   const [pendingRequests, setPendingRequests] = createSignal<RuntimeRequestRecord[]>([]);
 
@@ -169,9 +176,23 @@ export function useAgentState() {
   const [infoNotice, setInfoNotice] = createSignal<string | null>(null);
 
   const [settingsOpen, setSettingsOpen] = createSignal(false);
-  const [sessionsMenuOpen, setSessionsMenuOpen] = createSignal(false);
-  const [modelMenuOpen, setModelMenuOpen] = createSignal(false);
-  const [paletteOpen, setPaletteOpen] = createSignal(false);
+  const [activePopover, setActivePopover] = createSignal<ActivePopover>("none");
+  const makePopoverSetter =
+    (kind: Exclude<ActivePopover, "none">) =>
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      setActivePopover((cur) => {
+        const wasOpen = cur === kind;
+        const wantOpen = typeof next === "function" ? next(wasOpen) : next;
+        if (wantOpen) return kind;
+        return cur === kind ? "none" : cur;
+      });
+    };
+  const sessionsMenuOpen = createMemo(() => activePopover() === "sessions");
+  const setSessionsMenuOpen = makePopoverSetter("sessions");
+  const modelMenuOpen = createMemo(() => activePopover() === "model");
+  const setModelMenuOpen = makePopoverSetter("model");
+  const paletteOpen = createMemo(() => activePopover() === "palette");
+  const setPaletteOpen = makePopoverSetter("palette");
   const [sidebarPrefOpen, setSidebarPrefOpen] = createSignal(true);
   const [viewportWidth, setViewportWidth] = createSignal(
     typeof window !== "undefined" ? window.innerWidth : 1280,
@@ -341,6 +362,18 @@ export function useAgentState() {
   const queuedPrompts = createMemo<QueuedInputItem[]>(() => currentThread().queue.items);
   const queueHeld = createMemo<boolean>(() => currentThread().queue.held);
 
+  const sideThreadId = createMemo<string | null>(() => {
+    const sp = sidePane();
+    return sp.open ? sp.thread.id : null;
+  });
+  const sideThread = createMemo<ThreadState | null>(() => {
+    const sp = sidePane();
+    return sp.open ? sp.thread : null;
+  });
+  const sideLiveView = createMemo<LiveThreadView | null>(() => {
+    const sp = sidePane();
+    return sp.open ? sp.liveView : null;
+  });
   const sideStreamingMsg = createMemo(() => sideLiveView()?.streamingMessage ?? null);
   const sidePendingTools = createMemo(
     () => new Set(sideLiveView()?.pendingToolIds ?? []),
@@ -371,34 +404,38 @@ export function useAgentState() {
   });
 
   // Requests scoped cleanly
-  const approvalRequestsForActive = createMemo<RuntimeRequestRecord[]>(() => {
+  const approvalRequestsForActive = createMemo<ApprovalRequestRecord[]>(() => {
     const activeId = currentThread().id;
     return pendingRequests().filter(
-      (r) => r.threadId === activeId && r.kind === "approval",
+      (r): r is ApprovalRequestRecord =>
+        r.threadId === activeId && r.kind === "approval",
     );
   });
-  const pendingApproval = createMemo<RuntimeRequestRecord | null>(
+  const pendingApproval = createMemo<ApprovalRequestRecord | null>(
     () => approvalRequestsForActive()[0] ?? null,
   );
-  const pendingChildApprovals = createMemo<RuntimeRequestRecord[]>(() => {
+  const pendingChildApprovals = createMemo<ApprovalRequestRecord[]>(() => {
     const activeId = currentThread().id;
     return pendingRequests().filter(
-      (r) => r.threadId !== activeId && r.kind === "approval",
+      (r): r is ApprovalRequestRecord =>
+        r.threadId !== activeId && r.kind === "approval",
     );
   });
-  const pendingUserInputRequest = createMemo<RuntimeRequestRecord | null>(() => {
+  const pendingUserInputRequest = createMemo<UserInputRequestRecord | null>(() => {
     const activeId = currentThread().id;
     return (
       pendingRequests().find(
-        (r) => r.threadId === activeId && r.kind === "user_input",
+        (r): r is UserInputRequestRecord =>
+          r.threadId === activeId && r.kind === "user_input",
       ) ?? null
     );
   });
-  const pendingPlanApprovalRequest = createMemo<RuntimeRequestRecord | null>(() => {
+  const pendingPlanApprovalRequest = createMemo<PlanApprovalRequestRecord | null>(() => {
     const activeId = currentThread().id;
     return (
       pendingRequests().find(
-        (r) => r.threadId === activeId && r.kind === "plan_approval",
+        (r): r is PlanApprovalRequestRecord =>
+          r.threadId === activeId && r.kind === "plan_approval",
       ) ?? null
     );
   });
@@ -412,8 +449,9 @@ export function useAgentState() {
     ),
   );
   const currentParentSummary = createMemo(() => {
-    const pid = currentThread().origin.parentThreadId;
-    return pid ? (threadShells().find((s) => s.id === pid) ?? null) : null;
+    const origin = currentThread().origin;
+    if (origin.kind === "root") return null;
+    return threadShells().find((s) => s.id === origin.parentThreadId) ?? null;
   });
 
   const liveSpeedBadge = createMemo(
@@ -481,11 +519,7 @@ export function useAgentState() {
         return [
           {
             ...s,
-            searchSnippet: m.snippet,
-            searchSource: m.source,
-            searchMessageRole: m.messageRole,
-            searchEventId: m.eventId,
-            searchMessageTs: m.messageTs,
+            searchMatch: m,
           },
         ];
       });
@@ -582,15 +616,11 @@ export function useAgentState() {
   };
 
   const closeAllPopovers = () => {
-    setSessionsMenuOpen(false);
-    setModelMenuOpen(false);
-    setPaletteOpen(false);
+    setActivePopover("none");
   };
 
   const closeSideThread = () => {
-    setSideThreadId(null);
-    setSideThread(null);
-    setSideLiveView(null);
+    setSidePane({ open: false });
   };
 
   const startNewChat = (k = kernel()) => {
@@ -614,9 +644,11 @@ export function useAgentState() {
     closeAllPopovers();
     try {
       const state = await k.require(TOKENS.threads).get(threadId);
-      setSideThreadId(threadId);
-      setSideThread(state);
-      setSideLiveView(k.require(TOKENS.liveStream).getThreadView(threadId));
+      setSidePane({
+        open: true,
+        thread: state,
+        liveView: k.require(TOKENS.liveStream).getThreadView(threadId),
+      });
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err));
     }
@@ -662,13 +694,7 @@ export function useAgentState() {
         const prov = enabledProviders().find((p) => p.id === state.providerId);
         if (prov) cfg.setActiveSelection(prov.id, state.modelId);
       }
-      if (
-        state.thinkingLevel === "off" ||
-        state.thinkingLevel === "minimal" ||
-        state.thinkingLevel === "low" ||
-        state.thinkingLevel === "medium" ||
-        state.thinkingLevel === "high"
-      ) {
+      if (state.thinkingLevel) {
         cfg.setThinkingLevel(state.thinkingLevel);
       }
       const pendingIntent = k.require(TOKENS.permissions).getPendingPolicyIntent(threadId);
@@ -1249,9 +1275,13 @@ export function useAgentState() {
           bytes: item.bytes,
           mimeType: item.mimeType,
         });
-        if (staged.previewUrl) {
-          const preview = staged.previewUrl;
-          setVfsPreviewUrlCache((prev) => ({ ...prev, [staged.vfsPath]: preview }));
+        const previewUrl =
+          staged.kind === "image" ? staged.previewUrl : undefined;
+        if (previewUrl) {
+          setVfsPreviewUrlCache((prev) => ({
+            ...prev,
+            [staged.vfsPath]: previewUrl,
+          }));
         }
         setStagedAttachmentsById((prev) => ({ ...prev, [staged.id]: staged }));
         refsToInsert.push({
@@ -1259,7 +1289,7 @@ export function useAgentState() {
           kind: staged.kind,
           label: staged.name,
           vfsPath: staged.vfsPath,
-          previewUrl: staged.previewUrl,
+          previewUrl,
           sizeBytes: staged.sizeBytes,
         });
       }
@@ -1362,7 +1392,6 @@ export function useAgentState() {
   const toggleSidebar = () => {
     const tier = layoutTier();
     if (tier === "drawer") {
-      closeAllPopovers();
       setSessionsMenuOpen((v) => !v);
       return;
     }
@@ -1424,14 +1453,17 @@ export function useAgentState() {
   createEffect(() => {
     const k = kernel();
     const sid = sideThreadId();
-    if (!k || !sid) {
-      setSideLiveView(null);
-      return;
-    }
+    if (!k || !sid) return;
     const hub = k.require(TOKENS.liveStream);
-    setSideLiveView(hub.getThreadView(sid));
+    setSidePane((cur) =>
+      cur.open && cur.thread.id === sid
+        ? { ...cur, liveView: hub.getThreadView(sid) }
+        : cur,
+    );
     const unsub = hub.subscribeThread(sid, (view) => {
-      setSideLiveView(view);
+      setSidePane((cur) =>
+        cur.open && cur.thread.id === sid ? { ...cur, liveView: view } : cur,
+      );
     });
     onCleanup(unsub);
   });
@@ -1475,24 +1507,24 @@ export function useAgentState() {
         bus.on("threads:list", ({ shells }) => {
           setThreadShells(shells);
         }),
-        bus.on("thread:changed", ({ threadId, kind, state }) => {
+        bus.on("thread:changed", (ev) => {
           setPendingRequests(thr.listPendingRequests());
-          if (kind === "deleted") {
-            if (threadId === sideThreadId()) closeSideThread();
+          if (ev.kind === "deleted") {
+            if (ev.threadId === sideThreadId()) closeSideThread();
             return;
           }
-          if (state) {
-            if (threadId === currentThread().id) {
-              setActiveThreadProjection(state);
-              if (state.status !== "running") {
-                setStagedInteractionMode(null);
-                void scanMountedFilesAndInstructions(k);
-              }
-            }
-            if (threadId === sideThreadId()) {
-              setSideThread(state);
+          if (ev.threadId === currentThread().id) {
+            setActiveThreadProjection(ev.state);
+            if (ev.state.status !== "running") {
+              setStagedInteractionMode(null);
+              void scanMountedFilesAndInstructions(k);
             }
           }
+          setSidePane((cur) =>
+            cur.open && cur.thread.id === ev.threadId
+              ? { ...cur, thread: ev.state }
+              : cur,
+          );
         }),
         bus.on("requests:changed", ({ requests }) => {
           setPendingRequests(requests);
@@ -1585,7 +1617,6 @@ export function useAgentState() {
       const keyLow = ev.key.toLowerCase();
       if ((ev.metaKey || ev.ctrlKey) && keyLow === "k") {
         ev.preventDefault();
-        closeAllPopovers();
         setPaletteOpen((v) => !v);
         return;
       }
@@ -1797,9 +1828,8 @@ export function useAgentState() {
       const mcpSvc = kernel()?.optional(TOKENS.mcp);
       if (!mcpSvc) {
         return {
-          ok: false,
+          ok: false as const,
           latencyMs: 0,
-          tools: [],
           error: "MCP plugin is not active.",
         };
       }
@@ -1840,6 +1870,7 @@ export function useAgentState() {
     triggerUndo,
 
     // Side Pane
+    sidePane,
     sideThreadId,
     sideThread,
     sideLiveView,
@@ -1984,14 +2015,14 @@ export function useAgentState() {
     searchThreads: async (input: {
       query: string;
       includeSubagents?: boolean;
-      includeArchived?: boolean;
+      archived?: boolean;
       limit?: number;
     }) => {
       const k = kernel();
       if (!k) return [];
       return await k.require(TOKENS.threads).search(input.query, {
         includeSubagents: input.includeSubagents,
-        archived: input.includeArchived,
+        archived: input.archived,
         limit: input.limit,
       });
     },
@@ -2004,6 +2035,8 @@ export function useAgentState() {
     toggleSidebar,
     settingsOpen,
     setSettingsOpen,
+    activePopover,
+    setActivePopover,
     sessionsMenuOpen,
     setSessionsMenuOpen,
     modelMenuOpen,

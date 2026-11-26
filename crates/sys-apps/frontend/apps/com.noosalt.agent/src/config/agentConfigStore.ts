@@ -25,7 +25,6 @@ export interface LlmProviderProfile {
   models: string[];
   enabled: boolean;
   updatedAtMs: number;
-  removed?: boolean;
 }
 
 export interface McpHeaderEntry {
@@ -42,7 +41,23 @@ export interface McpServerProfile {
   /** When true, cataloged remote MCP tools expose directly in initial loadout instead of waiting in codemode/load_tools */
   directExpose?: boolean;
   updatedAtMs: number;
-  removed?: boolean;
+}
+
+type StoredSyncRecord<T extends { id: string; updatedAtMs: number }> =
+  | (T & { removed?: false })
+  | { id: string; updatedAtMs: number; removed: true };
+
+function isLiveSyncRecord<T extends { id: string; updatedAtMs: number }>(
+  item: StoredSyncRecord<T>,
+): item is T & { removed?: false } {
+  return item.removed !== true;
+}
+
+function stripRemovedFlag<T extends { id: string; updatedAtMs: number }>(
+  item: T & { removed?: false },
+): T {
+  const { removed: _ignored, ...live } = item;
+  return live as unknown as T;
 }
 
 export interface BuiltinProviderPreset {
@@ -161,21 +176,33 @@ export const BUILTIN_PROVIDER_PRESETS: BuiltinProviderPreset[] = [
 
 export type McpAuthTier = "no_key" | "optional_key" | "key_required";
 
-export interface CuratedRemoteMcpServer {
+interface CuratedRemoteMcpServerBase {
   key: string;
   id: string;
   name: string;
   url: string;
-  authTier: McpAuthTier;
   category: string;
   descriptionEn: string;
   descriptionZh: string;
-  optionalNoteEn?: string;
-  optionalNoteZh?: string;
-  authHeaderName?: string;
-  authHeaderPrefix?: string;
   docsUrl: string;
 }
+
+export type CuratedRemoteMcpServer =
+  | (CuratedRemoteMcpServerBase & {
+      authTier: "no_key";
+    })
+  | (CuratedRemoteMcpServerBase & {
+      authTier: "optional_key";
+      optionalNoteEn: string;
+      optionalNoteZh: string;
+      authHeaderName: string;
+      authHeaderPrefix: string;
+    })
+  | (CuratedRemoteMcpServerBase & {
+      authTier: "key_required";
+      authHeaderName: string;
+      authHeaderPrefix: string;
+    });
 
 export const CURATED_REMOTE_MCP_SERVERS: CuratedRemoteMcpServer[] = [
   // 1. No Key Required (1-click instant add & hot reload)
@@ -363,10 +390,10 @@ function configRoot(hasHomeMount: boolean): string {
   return hasHomeMount ? "/home/config" : "/var/config";
 }
 
-function mergeByIdLww<T extends { id: string; updatedAtMs: number; removed?: boolean }>(
-  docs: Array<VersionedConfigDoc<T>>,
-): T[] {
-  const byId = new Map<string, T>();
+function mergeByIdLww<T extends { id: string; updatedAtMs: number }>(
+  docs: Array<VersionedConfigDoc<StoredSyncRecord<T>>>,
+): StoredSyncRecord<T>[] {
+  const byId = new Map<string, StoredSyncRecord<T>>();
   for (const doc of docs) {
     for (const item of doc.items ?? []) {
       if (!item || typeof item.id !== "string" || !item.id.trim()) continue;
@@ -383,9 +410,11 @@ function mergeByIdLww<T extends { id: string; updatedAtMs: number; removed?: boo
   return Array.from(byId.values()).sort((a, b) => a.id.localeCompare(b.id));
 }
 
-function parseConfigDoc<T>(raw: string): VersionedConfigDoc<T> {
+function parseConfigDoc<T extends { id: string; updatedAtMs: number }>(
+  raw: string,
+): VersionedConfigDoc<StoredSyncRecord<T>> {
   try {
-    const parsed = JSON.parse(raw) as Partial<VersionedConfigDoc<T>>;
+    const parsed = JSON.parse(raw) as Partial<VersionedConfigDoc<StoredSyncRecord<T>>>;
     if (parsed && Array.isArray(parsed.items)) {
       return { version: 1, items: parsed.items };
     }
@@ -398,21 +427,21 @@ function parseConfigDoc<T>(raw: string): VersionedConfigDoc<T> {
 const configKnownTips = new Map<string, string[]>();
 
 async function loadMergedConfigItems<
-  T extends { id: string; updatedAtMs: number; removed?: boolean },
+  T extends { id: string; updatedAtMs: number },
 >(
   vfs: NoosaltApi["vfs"],
   path: string,
   useTips: boolean,
-): Promise<T[]> {
-  const res = await readMergedSpaceFile<VersionedConfigDoc<T>>({
+): Promise<StoredSyncRecord<T>[]> {
+  const res = await readMergedSpaceFile<VersionedConfigDoc<StoredSyncRecord<T>>>({
     vfs,
     path,
     useTips,
-    parse: parseConfigDoc,
+    parse: parseConfigDoc<T>,
     merge: (docs) => ({ version: 1, items: mergeByIdLww<T>(docs) }),
     serialize: (doc) => JSON.stringify(doc, null, 2),
   });
-  if (!res.exists || !res.value) {
+  if (!res.exists) {
     configKnownTips.delete(path);
     return [];
   }
@@ -421,22 +450,22 @@ async function loadMergedConfigItems<
 }
 
 async function saveMergedConfigItems<
-  T extends { id: string; updatedAtMs: number; removed?: boolean },
+  T extends { id: string; updatedAtMs: number },
 >(
   vfs: NoosaltApi["vfs"],
   dir: string,
   path: string,
   useTips: boolean,
-  items: T[],
-): Promise<T[]> {
-  const res = await writeMergedSpaceFile<VersionedConfigDoc<T>>({
+  items: StoredSyncRecord<T>[],
+): Promise<StoredSyncRecord<T>[]> {
+  const res = await writeMergedSpaceFile<VersionedConfigDoc<StoredSyncRecord<T>>>({
     vfs,
     dir,
     path,
     useTips,
     localValue: { version: 1, items },
     knownTipHexes: configKnownTips.get(path) ?? [],
-    parse: parseConfigDoc,
+    parse: parseConfigDoc<T>,
     merge: (docs) => ({ version: 1, items: mergeByIdLww<T>(docs) }),
     serialize: (doc) => JSON.stringify(doc, null, 2),
   });
@@ -454,7 +483,7 @@ export async function loadProviders(
     `${dir}/providers.json`,
     hasHomeMount,
   );
-  return all.filter((p) => !p.removed);
+  return all.filter(isLiveSyncRecord).map(stripRemovedFlag);
 }
 
 export async function upsertProvider(
@@ -469,7 +498,7 @@ export async function upsertProvider(
     path,
     hasHomeMount,
   );
-  const updated: LlmProviderProfile = {
+  const updated: StoredSyncRecord<LlmProviderProfile> = {
     ...profile,
     updatedAtMs: Math.max(Date.now(), profile.updatedAtMs || 0),
     removed: false,
@@ -479,7 +508,7 @@ export async function upsertProvider(
     { version: 1, items: [updated] },
   ]);
   const saved = await saveMergedConfigItems(vfs, dir, path, hasHomeMount, merged);
-  return saved.filter((p) => !p.removed);
+  return saved.filter(isLiveSyncRecord).map(stripRemovedFlag);
 }
 
 export async function deleteProvider(
@@ -494,21 +523,8 @@ export async function deleteProvider(
     path,
     hasHomeMount,
   );
-  const prev = existing.find((p) => p.id === id);
-  const tombstone: LlmProviderProfile = {
-    ...(prev ?? {
-      id,
-      name: "",
-      apiKind: "open_ai_completions" as const,
-      baseUrl: "",
-      apiKey: "",
-      defaultModel: "",
-      models: [],
-      enabled: false,
-    }),
+  const tombstone: StoredSyncRecord<LlmProviderProfile> = {
     id,
-    apiKey: "",
-    enabled: false,
     updatedAtMs: Date.now(),
     removed: true,
   };
@@ -517,7 +533,7 @@ export async function deleteProvider(
     { version: 1, items: [tombstone] },
   ]);
   const saved = await saveMergedConfigItems(vfs, dir, path, hasHomeMount, merged);
-  return saved.filter((p) => !p.removed);
+  return saved.filter(isLiveSyncRecord).map(stripRemovedFlag);
 }
 
 export async function loadMcpServers(
@@ -530,7 +546,7 @@ export async function loadMcpServers(
     `${dir}/mcp.json`,
     hasHomeMount,
   );
-  return all.filter((s) => !s.removed);
+  return all.filter(isLiveSyncRecord).map(stripRemovedFlag);
 }
 
 export async function upsertMcpServer(
@@ -548,7 +564,7 @@ export async function upsertMcpServer(
   const cleanHeaders = server.headers
     .map((h) => ({ key: h.key.trim(), value: h.value.trim() }))
     .filter((h) => h.key.length > 0 && h.value.length > 0);
-  const updated: McpServerProfile = {
+  const updated: StoredSyncRecord<McpServerProfile> = {
     ...server,
     name: server.name.trim(),
     url: server.url.trim(),
@@ -561,7 +577,7 @@ export async function upsertMcpServer(
     { version: 1, items: [updated] },
   ]);
   const saved = await saveMergedConfigItems(vfs, dir, path, hasHomeMount, merged);
-  return saved.filter((s) => !s.removed);
+  return saved.filter(isLiveSyncRecord).map(stripRemovedFlag);
 }
 
 export async function deleteMcpServer(
@@ -576,12 +592,8 @@ export async function deleteMcpServer(
     path,
     hasHomeMount,
   );
-  const prev = existing.find((s) => s.id === id);
-  const tombstone: McpServerProfile = {
-    ...(prev ?? { id, name: "", url: "", headers: [], enabled: false }),
+  const tombstone: StoredSyncRecord<McpServerProfile> = {
     id,
-    headers: [],
-    enabled: false,
     updatedAtMs: Date.now(),
     removed: true,
   };
@@ -590,15 +602,20 @@ export async function deleteMcpServer(
     { version: 1, items: [tombstone] },
   ]);
   const saved = await saveMergedConfigItems(vfs, dir, path, hasHomeMount, merged);
-  return saved.filter((s) => !s.removed);
+  return saved.filter(isLiveSyncRecord).map(stripRemovedFlag);
 }
 
-export interface ProviderProbeResult {
-  ok: boolean;
-  latencyMs: number;
-  models: string[];
-  error?: string;
-}
+export type ProviderProbeResult =
+  | {
+      ok: true;
+      latencyMs: number;
+      models: string[];
+    }
+  | {
+      ok: false;
+      latencyMs: number;
+      error: string;
+    };
 
 export function buildProviderAuthHeaders(
   provider: Pick<LlmProviderProfile, "apiKind" | "apiKey">,
@@ -696,7 +713,6 @@ export async function probeProviderModels(
       return {
         ok: false,
         latencyMs,
-        models: [],
         error: `HTTP ${res.status}: ${res.text().slice(0, 240)}`,
       };
     }
@@ -706,7 +722,6 @@ export async function probeProviderModels(
     return {
       ok: false,
       latencyMs: Math.max(1, Math.round(performance.now() - started)),
-      models: [],
       error: err instanceof Error ? err.message : String(err),
     };
   }

@@ -1,8 +1,12 @@
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { compile as compileJsonSchema, type JsonSchema } from "@earendil-works/pi-schema";
 import type {
+  ActiveThreadRunStatus,
   AgentThinkingLevel,
   AttachmentRef,
+  DelegationDeliveredVia,
+  DelegationRecord,
+  DelegationTransitionEvent,
   DelegationWorkState,
   InteractionMode,
   NewThreadEvent,
@@ -28,6 +32,7 @@ import {
   type CallerAuthority,
 } from "../../domain/policy.ts";
 import { generateUuid } from "../../utils/id.ts";
+import type { StartRunResult } from "./agentLoopPlugin.ts";
 import { extractTimelineItemText } from "./threadStorePlugin.ts";
 
 export const RUNNING_TASK_NEXT =
@@ -118,27 +123,42 @@ export interface MergeBackThreadInput {
   summary?: string;
 }
 
+export type InterruptThreadStatus =
+  | "interrupt_requested"
+  | "no_active_run"
+  | Exclude<ThreadStatus, "idle" | "running">;
+
 export interface DelegationService {
   sendUserMessage(
     threadId: string,
     input: SendUserInput,
-  ): Promise<{ threadId: string; runId: string; delivery: string }>;
+  ): Promise<{
+    threadId: string;
+    runId: string;
+    delivery: StartRunResult["delivery"] | "handled";
+  }>;
   resumeFromRequest(
     threadId: string,
     request: RuntimeRequestRecord,
     resolution: RuntimeRequestResolution,
-  ): Promise<{ threadId: string; runId: string; delivery: string }>;
+  ): Promise<{ threadId: string; runId: string; delivery: StartRunResult["delivery"] }>;
   sendToThread(
     callerThreadId: string,
     input: SendToThreadInput,
-  ): Promise<{ threadId: string; runId: string; taskId?: string; delivery: string; status: ThreadStatus }>;
+  ): Promise<{
+    threadId: string;
+    runId: string;
+    taskId?: string;
+    delivery: StartRunResult["delivery"];
+    status: ThreadStatus;
+  }>;
   delegateTask(callerThreadId: string, input: DelegateTaskInput): Promise<DelegateTaskResult>;
   taskStatus(callerThreadId: string, taskId: string): Promise<DelegateTaskResult>;
   cancelTask(
     callerThreadId: string,
     taskId: string,
     reason?: string,
-  ): Promise<{ taskId: string; childThreadId: string; status: string }>;
+  ): Promise<{ taskId: string; childThreadId: string; status: "cancelled" }>;
   createThread(
     opts: {
       title?: string;
@@ -172,7 +192,7 @@ export interface DelegationService {
       reason?: string;
     },
     authority: CallerAuthority,
-  ): Promise<{ threadId: string; status: string }>;
+  ): Promise<{ threadId: string; status: InterruptThreadStatus }>;
   organizeThread(input: OrganizeThreadInput, authority: CallerAuthority): Promise<ThreadState>;
   mergeBackThread(
     input: MergeBackThreadInput,
@@ -233,7 +253,7 @@ function buildRequestResumeMessage(
   resolution: RuntimeRequestResolution,
 ): string {
   if (req.kind === "user_input") {
-    const answers = resolution.answers ?? {};
+    const answers = resolution.decision === "answered" ? resolution.answers : {};
     const lines = ["User responded to your questions:"];
     for (const [qid, vals] of Object.entries(answers)) {
       lines.push(`- ${qid}: ${vals.join(", ") || "(empty)"}`);
@@ -241,13 +261,84 @@ function buildRequestResumeMessage(
     if (resolution.feedback) lines.push(`Note: ${resolution.feedback}`);
     return lines.join("\n");
   }
-  if (req.kind === "plan_approval" && "planId" in req.payload) {
+  if (req.kind === "plan_approval") {
     if (resolution.decision === "approve_plan") {
       return `User approved plan "${req.payload.title}" (${req.payload.path}). Execution mode is now default; proceed with implementation.`;
     }
     return `User requested revision of plan "${req.payload.title}" (${req.payload.path})${resolution.feedback ? `: ${resolution.feedback}` : "."}`;
   }
   return `Request ${req.requestId} resolved with decision "${resolution.decision}"${resolution.feedback ? `: ${resolution.feedback}` : "."}`;
+}
+
+type DelegationTransitionInput =
+  DelegationTransitionEvent extends infer E
+    ? E extends DelegationTransitionEvent
+      ? Omit<E, "id" | "ts">
+      : never
+    : never;
+
+function buildDeliveredDelegationTransition(
+  rec: DelegationRecord,
+  via: DelegationDeliveredVia,
+): DelegationTransitionInput {
+  const base = {
+    type: "delegation.transition" as const,
+    taskId: rec.taskId,
+    childThreadId: rec.childThreadId,
+    title: rec.title,
+    policy: rec.policy,
+    task: rec.task,
+    mode: rec.mode,
+    hasPendingRequest: rec.hasPendingRequest,
+    ...(rec.outputSchema ? { outputSchema: rec.outputSchema } : {}),
+    delivered: true as const,
+    deliveredVia: via,
+  };
+  if (rec.status === "queued") {
+    return { ...base, status: "queued", workState: rec.workState };
+  }
+  if (rec.status === "running") {
+    return { ...base, status: "running", workState: rec.workState };
+  }
+  if (rec.status === "waiting") {
+    return { ...base, status: "waiting", workState: rec.workState };
+  }
+  if (rec.status === "completed") {
+    return {
+      ...base,
+      status: "completed",
+      workState: "result_available",
+      ...(rec.summary ? { summary: rec.summary } : {}),
+      ...(rec.structuredOutput !== undefined
+        ? { structuredOutput: rec.structuredOutput }
+        : {}),
+    };
+  }
+  if (rec.status === "failed") {
+    return {
+      ...base,
+      status: "failed",
+      workState: "result_available",
+      ...(rec.summary ? { summary: rec.summary } : {}),
+      error: rec.error,
+    };
+  }
+  if (rec.status === "cancelled") {
+    return {
+      ...base,
+      status: "cancelled",
+      workState: "result_available",
+      ...(rec.summary ? { summary: rec.summary } : {}),
+      ...(rec.error ? { error: rec.error } : {}),
+    };
+  }
+  return {
+    ...base,
+    status: "interrupted",
+    workState: "result_available",
+    ...(rec.summary ? { summary: rec.summary } : {}),
+    ...(rec.error ? { error: rec.error } : {}),
+  };
 }
 
 export function createDelegationPlugin(
@@ -308,7 +399,7 @@ export function createDelegationPlugin(
       const markDelivered = async (
         parentThreadId: string,
         childThreadId: string,
-        via: "wait" | "status" | "read" | "wake" | "cancel",
+        via: DelegationDeliveredVia,
         taskId?: string,
       ) => {
         try {
@@ -317,24 +408,10 @@ export function createDelegationPlugin(
             taskId ? d.taskId === taskId : d.childThreadId === childThreadId,
           );
           if (!rec || rec.delivered) return;
-          await threads.append(parentThreadId, {
-            type: "delegation.transition",
-            taskId: rec.taskId,
-            childThreadId: rec.childThreadId,
-            title: rec.title,
-            policy: rec.policy,
-            task: rec.task,
-            mode: rec.mode,
-            status: rec.status,
-            workState: rec.workState,
-            hasPendingRequest: rec.hasPendingRequest,
-            ...(rec.outputSchema ? { outputSchema: rec.outputSchema } : {}),
-            ...(rec.structuredOutput !== undefined
-              ? { structuredOutput: rec.structuredOutput }
-              : {}),
-            delivered: true,
-            deliveredVia: via,
-          });
+          await threads.append(
+            parentThreadId,
+            buildDeliveredDelegationTransition(rec, via),
+          );
         } catch {
           // Parent might be deleted
         }
@@ -347,7 +424,7 @@ export function createDelegationPlugin(
         threadId: string;
         runId: string;
         taskId?: string;
-        delivery: string;
+        delivery: StartRunResult["delivery"];
         status: ThreadStatus;
       }> => {
         const caller = await threads.get(callerThreadId);
@@ -367,7 +444,7 @@ export function createDelegationPlugin(
         });
 
         let taskId: string | undefined;
-        if (target.origin.parentThreadId === callerThreadId) {
+        if (target.origin.kind !== "root" && target.origin.parentThreadId === callerThreadId) {
           const rec = caller.delegations.find((d) => d.childThreadId === input.threadId);
           if (rec) {
             taskId = rec.taskId;
@@ -422,9 +499,10 @@ export function createDelegationPlugin(
 
       const handledTerminalRuns = new Set<string>();
 
-      const unsubThread = bus.on("thread:changed", ({ threadId, kind, state }) => {
+      const unsubThread = bus.on("thread:changed", (ev) => {
         if (disposed) return;
-        if (kind === "deleted") {
+        const { threadId } = ev;
+        if (ev.kind === "deleted") {
           activeWaiters.delete(threadId);
           for (const [runId, tracked] of Array.from(trackedRuns.entries())) {
             if (tracked.childThreadId === threadId || tracked.parentThreadId === threadId) {
@@ -433,7 +511,7 @@ export function createDelegationPlugin(
           }
           return;
         }
-        if (!state) return;
+        const { state } = ev;
 
         const matchingTracked = Array.from(trackedRuns.entries()).filter(
           ([, v]) => v.childThreadId === threadId,
@@ -445,39 +523,66 @@ export function createDelegationPlugin(
           if (!runRec) continue;
 
           // Propagate live waiting / pending request state immediately to parent
-          if (runRec.status === "waiting" || state.hasPendingRequest) {
+          if (
+            runRec.status === "waiting" ||
+            ((runRec.status === "running" || runRec.status === "queued") &&
+              state.hasPendingRequest)
+          ) {
+            const activeStatus: ActiveThreadRunStatus = runRec.status;
             void (async () => {
               const parent = await threads.get(tracked.parentThreadId).catch(() => null);
               const rec = parent?.delegations.find((d) => d.taskId === tracked.taskId);
               if (!rec) return;
-              const nextWork = computeWorkState(runRec.status, state);
+              const computedWork = computeWorkState(activeStatus, state);
+              const activeWork: "working" | "waiting_for_children" =
+                computedWork === "waiting_for_children"
+                  ? "waiting_for_children"
+                  : "working";
               if (
-                rec.status !== runRec.status ||
-                rec.workState !== nextWork ||
+                rec.status !== activeStatus ||
+                rec.workState !== activeWork ||
                 Boolean(rec.hasPendingRequest) !== state.hasPendingRequest
               ) {
-                await threads.append(tracked.parentThreadId, {
-                  type: "delegation.transition",
+                const activeCommon = {
+                  type: "delegation.transition" as const,
                   taskId: rec.taskId,
                   childThreadId: tracked.childThreadId,
                   title: rec.title,
                   policy: rec.policy,
                   task: rec.task,
                   mode: rec.mode,
-                  status: runRec.status,
-                  workState: nextWork,
+                  workState: activeWork,
                   hasPendingRequest: state.hasPendingRequest,
-                });
+                };
+                if (activeStatus === "queued") {
+                  await threads.append(tracked.parentThreadId, {
+                    ...activeCommon,
+                    status: "queued",
+                  });
+                } else if (activeStatus === "running") {
+                  await threads.append(tracked.parentThreadId, {
+                    ...activeCommon,
+                    status: "running",
+                  });
+                } else {
+                  await threads.append(tracked.parentThreadId, {
+                    ...activeCommon,
+                    status: "waiting",
+                  });
+                }
               }
             })();
             continue;
           }
 
-          if (runRec.status === "running" || runRec.status === "queued") continue;
+          if (runRec.status === "running" || runRec.status === "queued") {
+            continue;
+          }
           if (handledTerminalRuns.has(runId)) continue;
           handledTerminalRuns.add(runId);
           trackedRuns.delete(runId);
 
+          const terminalRun = runRec;
           void (async () => {
             const parentBefore = await threads.get(tracked.parentThreadId).catch(() => null);
             const existingRec = parentBefore?.delegations.find(
@@ -485,12 +590,13 @@ export function createDelegationPlugin(
             );
             if (!existingRec) return;
 
-            let summary = runRec.summary ?? null;
-            let error = runRec.error ?? null;
+            const summary = terminalRun.summary;
+            let error: string | null = terminalRun.error;
             let structuredOutput: unknown = undefined;
-            let finalStatus: ThreadRunStatus = runRec.status;
+            let finalStatus: "completed" | "failed" | "cancelled" | "interrupted" =
+              terminalRun.status;
 
-            if (existingRec.outputSchema && runRec.status === "completed") {
+            if (existingRec.outputSchema && terminalRun.status === "completed") {
               const valRes = validateStructuredOutput(summary, existingRec.outputSchema);
               if (valRes.ok) {
                 structuredOutput = valRes.data;
@@ -500,21 +606,46 @@ export function createDelegationPlugin(
               }
             }
 
-            await threads.append(tracked.parentThreadId, {
-              type: "delegation.transition",
+            const common = {
+              type: "delegation.transition" as const,
               taskId: tracked.taskId,
               childThreadId: tracked.childThreadId,
               title: existingRec.title,
               policy: existingRec.policy,
               task: existingRec.task,
               mode: existingRec.mode,
-              status: finalStatus,
-              workState: "result_available",
+              workState: "result_available" as const,
               hasPendingRequest: false,
-              ...(structuredOutput !== undefined ? { structuredOutput } : {}),
-              ...(summary ? { summary } : {}),
-              ...(error ? { error } : {}),
-            });
+            };
+            if (finalStatus === "completed") {
+              await threads.append(tracked.parentThreadId, {
+                ...common,
+                status: "completed",
+                ...(summary ? { summary } : {}),
+                ...(structuredOutput !== undefined ? { structuredOutput } : {}),
+              });
+            } else if (finalStatus === "failed") {
+              await threads.append(tracked.parentThreadId, {
+                ...common,
+                status: "failed",
+                ...(summary ? { summary } : {}),
+                error: error ?? "Delegated task failed",
+              });
+            } else if (finalStatus === "cancelled") {
+              await threads.append(tracked.parentThreadId, {
+                ...common,
+                status: "cancelled",
+                ...(summary ? { summary } : {}),
+                ...(error ? { error } : {}),
+              });
+            } else {
+              await threads.append(tracked.parentThreadId, {
+                ...common,
+                status: "interrupted",
+                ...(summary ? { summary } : {}),
+                ...(error ? { error } : {}),
+              });
+            }
 
             await Promise.resolve();
             if (disposed || cancelledTaskIds.has(tracked.taskId)) return;
@@ -604,7 +735,7 @@ export function createDelegationPlugin(
         },
 
         async resumeFromRequest(threadId, request, resolution) {
-          const summaryText = buildRequestResumeMessage(reqOrFallback(request), resolution);
+          const summaryText = buildRequestResumeMessage(request, resolution);
           const res = await agentLoop.startOrSteerRun({
             threadId,
             trigger: "request_resume",
@@ -1168,8 +1299,4 @@ export function createDelegationPlugin(
       };
     },
   };
-}
-
-function reqOrFallback(req: RuntimeRequestRecord): RuntimeRequestRecord {
-  return req;
 }

@@ -14,10 +14,67 @@ export interface WorkerLockdownOptions {
   preserveGlobals?: ReadonlyArray<string>;
 }
 
+export type WorkerSandboxWireMessage =
+  | { __wsb: 1; kind: "rpc_req"; id: number; method: string; params: unknown }
+  | { __wsb: 1; kind: "rpc_res"; id: number; ok: true; value: unknown }
+  | { __wsb: 1; kind: "rpc_res"; id: number; ok: false; error: string }
+  | { __wsb: 1; kind: "event"; event: string; payload: unknown };
+
+function parseWorkerSandboxWireMessage(raw: unknown): WorkerSandboxWireMessage | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.__wsb !== 1) return null;
+  if (obj.kind === "rpc_req") {
+    if (
+      typeof obj.id !== "number" ||
+      !Number.isSafeInteger(obj.id) ||
+      typeof obj.method !== "string"
+    ) {
+      return null;
+    }
+    return {
+      __wsb: 1,
+      kind: "rpc_req",
+      id: obj.id,
+      method: obj.method,
+      params: obj.params,
+    };
+  }
+  if (obj.kind === "rpc_res") {
+    if (
+      typeof obj.id !== "number" ||
+      !Number.isSafeInteger(obj.id) ||
+      typeof obj.ok !== "boolean"
+    ) {
+      return null;
+    }
+    if (obj.ok) {
+      return { __wsb: 1, kind: "rpc_res", id: obj.id, ok: true, value: obj.value };
+    }
+    return {
+      __wsb: 1,
+      kind: "rpc_res",
+      id: obj.id,
+      ok: false,
+      error: typeof obj.error === "string" ? obj.error : String(obj.error ?? ""),
+    };
+  }
+  if (obj.kind === "event") {
+    if (typeof obj.event !== "string") return null;
+    return {
+      __wsb: 1,
+      kind: "event",
+      event: obj.event,
+      payload: obj.payload,
+    };
+  }
+  return null;
+}
+
 export interface WorkerLike {
-  postMessage(data: unknown): void;
+  postMessage(data: WorkerSandboxWireMessage): void;
   terminate(): void;
-  onmessage: ((ev: MessageEvent<Record<string, unknown>>) => void) | null;
+  onmessage: ((ev: MessageEvent<unknown>) => void) | null;
   onerror: ((ev: ErrorEvent) => void) | null;
 }
 
@@ -47,11 +104,20 @@ export type WorkerHostCallHandler = (
 
 export type WorkerSandboxEventHandler = (payload: unknown) => void;
 
-export interface WorkerSandboxErrorInfo {
-  kind: "error" | "timeout" | "aborted";
-  message: string;
-  event?: ErrorEvent;
-}
+export type WorkerSandboxErrorInfo =
+  | {
+      kind: "error";
+      message: string;
+      event?: ErrorEvent;
+    }
+  | {
+      kind: "timeout";
+      message: string;
+    }
+  | {
+      kind: "aborted";
+      message: string;
+    };
 
 export type WorkerSandboxErrorHandler = (error: WorkerSandboxErrorInfo) => void;
 
@@ -502,20 +568,11 @@ export function spawnWorkerSandbox(opts: SpawnWorkerSandboxOptions): WorkerSandb
     }
   };
 
-  const fail = (
-    kind: WorkerSandboxErrorInfo["kind"],
-    message: string,
-    event?: ErrorEvent,
-  ) => {
+  const fail = (info: WorkerSandboxErrorInfo) => {
     if (disposed) return;
-    const info: WorkerSandboxErrorInfo = {
-      kind,
-      message,
-      ...(event ? { event } : {}),
-    };
     terminalError = info;
     const listeners = [...errorListeners];
-    dispose(new Error(message));
+    dispose(new Error(info.message));
     for (const fn of listeners) {
       try {
         fn(info);
@@ -526,7 +583,7 @@ export function spawnWorkerSandbox(opts: SpawnWorkerSandboxOptions): WorkerSandb
   };
 
   const onOverallAbort = () => {
-    fail("aborted", "Execution aborted by user");
+    fail({ kind: "aborted", message: "Execution aborted by user" });
   };
 
   if (opts.signal?.aborted) {
@@ -544,34 +601,33 @@ export function spawnWorkerSandbox(opts: SpawnWorkerSandboxOptions): WorkerSandb
 
     if (opts.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0) {
       overallTimer = setTimeout(() => {
-        fail("timeout", `${prefix} timed out after ${opts.timeoutMs} ms`);
+        fail({ kind: "timeout", message: `${prefix} timed out after ${opts.timeoutMs} ms` });
       }, opts.timeoutMs);
     }
 
     worker.onerror = (ev: ErrorEvent) => {
-      fail("error", ev?.message || `${prefix} worker error`, ev);
+      fail({ kind: "error", message: ev?.message || `${prefix} worker error`, event: ev });
     };
 
-    worker.onmessage = (ev: MessageEvent<Record<string, unknown>>) => {
+    worker.onmessage = (ev: MessageEvent<unknown>) => {
       if (disposed) return;
-      const msg = ev?.data;
-      if (!msg || typeof msg !== "object" || msg.__wsb !== 1) return;
+      const msg = parseWorkerSandboxWireMessage(ev?.data);
+      if (!msg) return;
 
       if (msg.kind === "rpc_res") {
-        const entry = pendingCalls.get(Number(msg.id));
+        const entry = pendingCalls.get(msg.id);
         if (!entry) return;
-        pendingCalls.delete(Number(msg.id));
+        pendingCalls.delete(msg.id);
         if (msg.ok) {
           entry.resolve(msg.value);
         } else {
-          entry.reject(new Error(String(msg.error || `${prefix} RPC failed`)));
+          entry.reject(new Error(msg.error || `${prefix} RPC failed`));
         }
         return;
       }
 
       if (msg.kind === "rpc_req") {
-        const id = msg.id;
-        const method = String(msg.method ?? "");
+        const { id, method } = msg;
         const handler = hostCallHandlers.get(method);
         if (!handler) {
           try {
@@ -627,16 +683,14 @@ export function spawnWorkerSandbox(opts: SpawnWorkerSandboxOptions): WorkerSandb
         return;
       }
 
-      if (msg.kind === "event") {
-        const set = eventListeners.get(String(msg.event ?? ""));
-        if (!set) return;
-        for (const fn of Array.from(set)) {
-          if (disposed) break;
-          try {
-            fn(msg.payload);
-          } catch {
-            // Isolate event listener errors
-          }
+      const set = eventListeners.get(msg.event);
+      if (!set) return;
+      for (const fn of Array.from(set)) {
+        if (disposed) break;
+        try {
+          fn(msg.payload);
+        } catch {
+          // Isolate event listener errors
         }
       }
     };

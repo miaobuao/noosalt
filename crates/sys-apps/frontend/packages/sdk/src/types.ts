@@ -1,4 +1,6 @@
-export type MemberRole = "Owner" | "Manager" | "Editor" | "Viewer";
+export type GrantableRole = "Manager" | "Editor" | "Viewer";
+export type MemberRole = "Owner" | GrantableRole;
+export type DomainMemberRole = "owner" | "manager" | "editor" | "viewer";
 export type LaunchMode = "single_instance" | "multi_instance";
 export type ProcessKind = "Gui" | "Service";
 export type UnitKind = "Surface" | "Service" | "Oneshot";
@@ -12,7 +14,7 @@ export type PackageInstallStatus =
 export type VfsNodeKind = "File" | "Directory" | "AppendLog";
 export type VfsLogReadDirection = "Forward" | "Backward";
 
-export interface VfsLogEvent {
+export interface VfsLogEventBase {
   subkeyOwnerHex: string;
   subkeyNonceHex: string;
   subkeyIdHex: string;
@@ -20,10 +22,12 @@ export interface VfsLogEvent {
   storageEpoch: number;
   latestRecordHex: string;
   activeRecordHexes: string[];
-  body: Uint8Array | null;
-  redacted: boolean;
   hasConflict: boolean;
 }
+
+export type VfsLogEvent =
+  | (VfsLogEventBase & { redacted: true; body?: undefined })
+  | (VfsLogEventBase & { redacted: false; body: Uint8Array });
 
 export interface VfsLogReadPage {
   events: VfsLogEvent[];
@@ -44,19 +48,24 @@ export type VfsLogMutationOp =
   | { kind: "Edit"; body: Uint8Array | string }
   | { kind: "Redact" };
 
+export interface DomainMemberInfo {
+  userHex: string;
+  role: DomainMemberRole;
+}
+
 export interface DomainInfoEntry {
   domainHex: string;
   parentDomainHex: string | null;
-  ownerHex?: string;
-  label?: string | null;
-  appTag?: string | null;
-  mountPoint?: string | null;
-  memberCount?: number;
-  members: Array<{ userHex: string; role: string }>;
+  ownerHex: string;
+  label: string | null;
+  appTag: string | null;
+  mountPoint: string | null;
+  memberCount: number;
+  members: DomainMemberInfo[];
   frozen: boolean;
   parentAccessBlocked: boolean;
-  removedMembers?: string[];
-  cryptoReady?: boolean;
+  removedMembers: string[];
+  cryptoReady: boolean;
 }
 
 export interface DomainInviteDeliveryResult {
@@ -65,28 +74,46 @@ export interface DomainInviteDeliveryResult {
   deliveryStatus: "Pending" | "CustodianStored" | "Delivered";
 }
 
-export interface PubsubWatchEvent {
-  kind:
-    | "recordAccepted"
-    | "domainUpdated"
-    | "domainsChanged"
-    | "domainSyncProgress"
-    | "ephemeral"
-    | "topic";
-  domainHex?: string;
-  path?: string;
-  objectHex?: string;
-  recordHex?: string;
-  headHex?: string;
-  phase?: string;
-  pendingObligations?: number;
-  channel?: string;
-  class?: "Presence" | "EditDelta";
-  authorUserHex?: string;
-  authorDeviceHex?: string;
-  topic?: string;
-  publishedAtMs?: number;
-}
+export type PubsubWatchEvent =
+  | {
+      kind: "recordAccepted";
+      domainHex: string;
+      objectHex: string;
+      recordHex: string;
+      publishedAtMs: number;
+    }
+  | {
+      kind: "domainUpdated";
+      domainHex: string;
+      controlHex: string;
+      publishedAtMs: number;
+    }
+  | {
+      kind: "domainsChanged";
+      parentDomainHex: string;
+      publishedAtMs: number;
+    }
+  | {
+      kind: "ephemeral";
+      domainHex: string;
+      channel: string;
+      class: "Presence" | "EditDelta";
+      path: string | null;
+      objectHex: string | null;
+      authorUserHex: string;
+      authorDeviceHex: string;
+      publishedAtMs: number;
+    }
+  | {
+      kind: "topic";
+      topic: string;
+      senderAppId: string;
+      senderPid: number;
+      spaceHex: string;
+      publishedAtMs: number;
+      payload: unknown;
+    };
+
 export type BindingScope = "Global" | "Space";
 export type BindingMatchKind = "Contract" | "Extension" | "MimeExact" | "MimeFamily";
 
@@ -96,6 +123,8 @@ export type NoosaltErrorCode =
   | "AlreadyExists"
   | "DuplicateAccount"
   | "PermissionDenied"
+  | "WrongPassword"
+  | "UnsupportedCardType"
   | "KeyHostUnavailable"
   | "StorageBusy"
   | "StorageCorrupt"
@@ -116,6 +145,16 @@ export interface CallOptions {
   signal?: AbortSignal;
 }
 
+export interface SpaceChangeEvent {
+  event: "space-changed";
+  seq: number;
+}
+
+export interface PackagesChangeEvent {
+  event: "packages-changed";
+  seq: number;
+}
+
 export interface AvailableSpaceSummary {
   spaceHex: string;
   name: string;
@@ -127,7 +166,7 @@ export interface AvailableSpaceSummary {
 export interface AppEnv {
   locale: string;
   isDark: boolean;
-  pointer: "coarse" | "fine" | string;
+  pointer: "coarse" | "fine";
   compactHost?: boolean;
   spaceHex: string;
   spaceName: string;
@@ -231,7 +270,15 @@ export interface PackageSummary {
   units: UnitSummary[];
 }
 
-export interface LaunchedProcess {
+export type PackageInstallResult =
+  | { status: "cancelled" }
+  | { status: "installed"; summary: PackageSummary; killedPids: number[] };
+
+export type LaunchedProcessTransport =
+  | { kind: "native"; launchUrl: string }
+  | { kind: "web"; attachNonce: string };
+
+export interface LaunchedProcessBase {
   pid: number;
   ppid: number | null;
   kind: ProcessKind;
@@ -247,16 +294,25 @@ export interface LaunchedProcess {
   entryPath: string;
   mounts: VfsMountInfo[];
   capabilities: string[];
-  launchUrl?: string | null;
-  attachNonce?: string | null;
 }
 
-export interface WmWindowOpenedEvent {
-  kind: "window-opened";
-  reusedExisting: boolean;
-  process: LaunchedProcess;
-  target: OpenTarget | null;
-}
+export type LaunchedProcess = LaunchedProcessBase & {
+  transport: LaunchedProcessTransport;
+};
+
+export type WmWindowOpenedEvent =
+  | {
+      kind: "window-opened";
+      reusedExisting: true;
+      process: { pid: number } & Partial<LaunchedProcessBase>;
+      target: OpenTarget | null;
+    }
+  | {
+      kind: "window-opened";
+      reusedExisting: false;
+      process: LaunchedProcess;
+      target: OpenTarget | null;
+    };
 
 export interface WmTargetUpdatedEvent {
   kind: "target-updated";
@@ -302,9 +358,8 @@ export interface VfsMkdirOptions extends CallOptions {
   writePolicy?: VfsWritePolicy;
 }
 
-export interface VfsDirEntry {
+interface VfsDirEntryBase {
   name: string;
-  kind: VfsNodeKind;
   size: number;
   readonly: boolean;
   resourceHex?: string | null;
@@ -313,17 +368,25 @@ export interface VfsDirEntry {
   creatorUserHex?: string | null;
 }
 
-export interface VfsStat {
+export type VfsDirEntry =
+  | (VfsDirEntryBase & { kind: "File" })
+  | (VfsDirEntryBase & { kind: "Directory" })
+  | (VfsDirEntryBase & { kind: "AppendLog" });
+
+interface VfsStatBase {
   path: string;
-  kind: VfsNodeKind;
   size: number;
   readonly: boolean;
-  versionHex?: string | null;
   resourceHex?: string | null;
   entryHex?: string | null;
   writePolicy?: VfsWritePolicy | null;
   creatorUserHex?: string | null;
 }
+
+export type VfsStat =
+  | (VfsStatBase & { kind: "File"; versionHex?: string | null })
+  | (VfsStatBase & { kind: "Directory" })
+  | (VfsStatBase & { kind: "AppendLog"; versionHex?: string | null });
 
 export interface VfsReadChunk {
   data: Uint8Array;
@@ -372,7 +435,6 @@ export interface BindingEntry {
 export interface MemberInfo {
   userHex: string;
   role: MemberRole;
-  isOwner: boolean;
 }
 
 export interface PickedFilePayload {
@@ -380,11 +442,10 @@ export interface PickedFilePayload {
   bytes: Uint8Array;
 }
 
-export interface SysOpenResult {
-  status: "opened" | "no_handler" | "cancelled";
-  mime?: string | null;
-  targetName?: string | null;
-}
+export type SysOpenResult =
+  | { status: "opened"; mime: string; targetName: string }
+  | { status: "no_handler"; mime: string; targetName: string }
+  | { status: "cancelled" };
 
 export interface BeginSaveAsOptions extends CallOptions {
   totalSize?: number | null;
@@ -405,18 +466,13 @@ export interface ShellExecResult {
 
 export type ShellPtyStatus = "Idle" | "Exited";
 
-export interface ShellPtyOpenResult {
-  ptyId: number;
-  status: ShellPtyStatus;
-  exitCode: number | null;
-  output: Uint8Array;
-}
+export type ShellPtyPollResult =
+  | { status: "Idle"; output: Uint8Array }
+  | { status: "Exited"; exitCode: number; output: Uint8Array };
 
-export interface ShellPtyPollResult {
-  status: ShellPtyStatus;
-  exitCode: number | null;
-  output: Uint8Array;
-}
+export type ShellPtyOpenResult =
+  | { ptyId: number; status: "Idle"; output: Uint8Array }
+  | { ptyId: number; status: "Exited"; exitCode: number; output: Uint8Array };
 
 export interface ShellCommandRecord {
   command: string;
@@ -426,38 +482,42 @@ export interface ShellCommandRecord {
 }
 
 export type GrantAudienceKind = "targeted" | "open";
+export type GrantLifecycle = "active" | "revoked" | "exhausted" | "expired";
+
+export type GrantAudience =
+  | { kind: "targeted"; targetUserHex: string }
+  | { kind: "open"; maxUses: number | null };
+
+export type GrantAudienceInput =
+  | { kind: "targeted"; targetUserHex: string }
+  | { kind: "open"; maxUses?: number | null };
 
 export interface SpaceGrantInfo {
   grantIdHex: string;
   domainHex: string;
-  spaceHex?: string | null;
+  spaceHex: string | null;
   issuerHex: string;
-  role: MemberRole;
+  role: GrantableRole;
   includeHistory: boolean;
-  audienceKind: GrantAudienceKind;
-  targetUserHex?: string | null;
-  maxUses?: number | null;
-  expiresAtUnixSecs?: number | null;
+  audience: GrantAudience;
+  expiresAtUnixSecs: number | null;
   uses: number;
-  revoked: boolean;
-  expired: boolean;
-  exhausted: boolean;
+  lifecycle: GrantLifecycle;
 }
 
 export interface GrantRevokeResult {
-  executed: boolean;
-  controlHex?: string | null;
-  operationHex?: string | null;
+  controlHex: string;
 }
 
-export interface InviteCreateResult {
-  cancelled?: boolean;
-  created?: boolean;
-  invitationHex?: string;
-  domainHex?: string;
-  role?: string;
-  restricted?: boolean;
-}
+export type InviteCreateResult =
+  | { status: "cancelled" }
+  | {
+      status: "created";
+      invitationHex: string;
+      domainHex: string;
+      role: GrantableRole;
+      restricted: boolean;
+    };
 
 export interface UnitTriggerMatchInfo {
   appId: string;
@@ -468,7 +528,7 @@ export interface UnitTriggerMatchInfo {
   trigger: Record<string, unknown>;
 }
 
-export interface ServiceEvent {
+export interface ServiceEvent<TData = Record<string, unknown>> {
   connectionId: string;
   serviceId: string;
   appId?: string;
@@ -476,8 +536,134 @@ export interface ServiceEvent {
   senderUserHex?: string;
   senderDeviceHex?: string;
   payload: Uint8Array;
-  raw: Record<string, unknown>;
+  raw: TData;
 }
+
+export type PubsubServiceEvent = ServiceEvent<PubsubWatchEvent>;
+
+export interface DomainsServiceMethods {
+  listChildren: {
+    params?: { appTag?: string | null };
+    result: { domains: DomainInfoEntry[] };
+  };
+  createChild: {
+    params: {
+      label?: string | null;
+      appTag?: string | null;
+      memberUserHexes?: string[];
+      mount?: boolean;
+      mountPoint?: string | null;
+    };
+    result: DomainInfoEntry;
+  };
+  mountChild: {
+    params: {
+      domainHex: string;
+      mountPoint?: string | null;
+      writable?: boolean;
+    };
+    result: { domainHex: string; mountPoint: string; writable: boolean };
+  };
+  unmountChild: {
+    params: { mountPoint: string } | { domainHex: string };
+    result: { unmounted: boolean };
+  };
+  inviteMembers: {
+    params: {
+      domainHex: string;
+      role?: "manager" | "editor" | "viewer";
+      memberUserHexes: string[];
+    };
+    result: DomainInfoEntry;
+  };
+  removeMember: {
+    params: { domainHex: string; userHex: string };
+    result: { removed: boolean };
+  };
+  advanceParentAnchor: {
+    params: { domainHex: string };
+    result: { controlHex: string };
+  };
+  syncDomains: {
+    params?: Record<string, never>;
+    result: { domains: DomainInfoEntry[] };
+  };
+}
+
+export type PubsubPublishParams =
+  | { topic: string; payload?: unknown }
+  | {
+      channel: string;
+      class?: "Presence";
+      path?: string;
+      domainHex?: string;
+      payload?: Uint8Array | unknown;
+      payloadJson?: string;
+    }
+  | {
+      channel: string;
+      class: "EditDelta";
+      path: string;
+      payload?: Uint8Array | unknown;
+      payloadJson?: string;
+    };
+
+export interface PubsubServiceMethods {
+  watch: {
+    params?: {
+      includeParent?: boolean;
+      domains?: string[];
+      topics?: string[];
+    };
+    result: {
+      includeParent: boolean;
+      domains: string[];
+      topics: string[];
+    };
+  };
+  unwatch: {
+    params?: Record<string, never>;
+    result: { unwatched: boolean };
+  };
+  subscribe: {
+    params: { channel: string; path: string } | { channel: string; domainHex?: string };
+    result: { domainHex: string; channel: string; path: string | null };
+  };
+  unsubscribe: {
+    params?: { channel?: string; domainHex?: string };
+    result: { removed: number };
+  };
+  publish: {
+    params: PubsubPublishParams;
+    result: { published: boolean } | { delivered: number };
+  };
+}
+
+export interface TypedServiceConnection<
+  TMethods extends { [K in keyof TMethods]: { params?: unknown; result: unknown } },
+  TEventData = Record<string, unknown>,
+> {
+  readonly serviceId: string;
+  readonly connectionId: string;
+  call<M extends keyof TMethods & string>(
+    method: M,
+    ...args: undefined extends TMethods[M]["params"]
+      ? [params?: TMethods[M]["params"], opts?: CallOptions]
+      : [params: TMethods[M]["params"], opts?: CallOptions]
+  ): Promise<TMethods[M]["result"]>;
+  onEvent(fn: (ev: ServiceEvent<TEventData>) => void): () => void;
+  close(): Promise<void>;
+}
+
+export type DomainsServiceConnection = TypedServiceConnection<
+  DomainsServiceMethods,
+  Record<string, unknown>
+>;
+
+export type PubsubServiceConnection = TypedServiceConnection<
+  PubsubServiceMethods,
+  PubsubWatchEvent
+>;
 
 export interface NoosaltServiceConnection {
   readonly serviceId: string;
@@ -491,8 +677,8 @@ export interface NoosaltServiceConnection {
   close(): Promise<void>;
 }
 
-export interface SessionMeta {
-  abiVersion: 1;
+export interface PartialSessionMeta {
+  abiVersion?: 1;
   pid?: number;
   ppid?: number | null;
   appId?: string;
@@ -505,17 +691,45 @@ export interface SessionMeta {
   mounts?: VfsMountInfo[];
   capabilities?: string[];
   launchTarget?: OpenTarget | null;
-  env?: AppEnv;
+  env?: Partial<AppEnv>;
   tokens?: Record<string, string>;
+}
+
+export interface SessionMeta {
+  abiVersion: 1;
+  pid?: number;
+  ppid?: number | null;
+  appId?: string;
+  sourceSpaceHex?: string | null;
+  name?: string;
+  iconDataUrl?: string | null;
+  accent?: string | null;
+  kind?: ProcessKind;
+  builtIn?: boolean;
+  mounts: VfsMountInfo[];
+  capabilities: string[];
+  launchTarget: OpenTarget | null;
+  env: AppEnv;
+  tokens: Record<string, string>;
 }
 
 export interface PackageCallOptions extends CallOptions {
   sourceSpaceHex?: string | null;
 }
 
+export interface SpawnProcessOptions extends CallOptions {
+  sourceSpaceHex?: string | null;
+}
+
 export interface ShellExecOptions extends CallOptions {
   readOnly?: boolean;
 }
+
+export type SaveAsContent =
+  | string
+  | Uint8Array
+  | { text: string; bytes?: undefined }
+  | { bytes: Uint8Array; text?: undefined };
 
 export interface NoosaltApi {
   abiVersion: 1;
@@ -527,14 +741,26 @@ export interface NoosaltApi {
   tokensToCss: (tokens: Record<string, string>, env?: Partial<AppEnv>) => string;
   onEnvChange: (fn: (meta: SessionMeta) => void) => () => void;
   onHostUpdate: (fn: (meta: SessionMeta) => void) => () => void;
-  onSpaceChange: (fn: (msg: unknown) => void) => () => void;
+  onSpaceChange: (fn: (ev: SpaceChangeEvent) => void) => () => void;
   onOpenTarget: (fn: (target: OpenTarget) => void) => () => void;
-  onPackagesChange: (fn: (msg: unknown) => void) => () => void;
-  connect: (
-    serviceId: string,
-    versionRange?: string,
-    opts?: CallOptions,
-  ) => Promise<NoosaltServiceConnection>;
+  onPackagesChange: (fn: (ev: PackagesChangeEvent) => void) => () => void;
+  connect: {
+    (
+      serviceId: "com.noosalt.domains@1",
+      versionRange?: string,
+      opts?: CallOptions,
+    ): Promise<DomainsServiceConnection>;
+    (
+      serviceId: "com.noosalt.pubsub@1",
+      versionRange?: string,
+      opts?: CallOptions,
+    ): Promise<PubsubServiceConnection>;
+    (
+      serviceId: string,
+      versionRange?: string,
+      opts?: CallOptions,
+    ): Promise<NoosaltServiceConnection>;
+  };
   vfs: {
     stat: (path: string, opts?: CallOptions) => Promise<VfsStat>;
     readdir: (path: string, opts?: CallOptions) => Promise<VfsDirEntry[]>;
@@ -617,8 +843,8 @@ export interface NoosaltApi {
     ) => Promise<SysOpenResult>;
     saveAs: (
       suggestedName: string,
-      content: string | Uint8Array | { text?: string; bytes?: Uint8Array },
-      opts?: Record<string, unknown> & CallOptions,
+      content: SaveAsContent,
+      opts?: CallOptions,
     ) => Promise<OpenTarget | null>;
     beginSaveAs: (
       suggestedName: string,
@@ -665,11 +891,11 @@ export interface NoosaltApi {
     install: (
       appId: string,
       opts?: PackageCallOptions,
-    ) => Promise<{ cancelled?: boolean; summary?: PackageSummary; killedPids?: number[] }>;
+    ) => Promise<PackageInstallResult>;
     update: (
       appId: string,
       opts?: PackageCallOptions,
-    ) => Promise<{ cancelled?: boolean; summary?: PackageSummary; killedPids?: number[] }>;
+    ) => Promise<PackageInstallResult>;
     uninstall: (
       appId: string,
       opts?: PackageCallOptions,
@@ -698,7 +924,7 @@ export interface NoosaltApi {
   proc: {
     spawn: (
       appId: string,
-      opts?: ({ sourceSpaceHex?: string | null } & Record<string, unknown>) & CallOptions,
+      opts?: SpawnProcessOptions,
     ) => Promise<LaunchedProcess>;
     list: (opts?: CallOptions) => Promise<ProcessSummary[]>;
     kill: (pid: number, opts?: CallOptions) => Promise<number[]>;
@@ -706,7 +932,7 @@ export interface NoosaltApi {
   wm: {
     setActiveWindow: (
       pid: number | null,
-      opts?: ({ title?: string; subtitle?: string } & CallOptions),
+      opts?: { title?: string; subtitle?: string } & CallOptions,
     ) => Promise<void>;
     grantMount: (
       targetPid: number,
@@ -754,15 +980,12 @@ export interface NoosaltApi {
   };
   members: {
     list: (opts?: CallOptions) => Promise<MemberInfo[]>;
-    createInvite: (
-      opts?: {
-        role?: MemberRole;
-        expectedUserHex?: string | null;
-        maxUses?: number | null;
-        expiresAtUnixSecs?: number | null;
-        signal?: AbortSignal;
-      },
-    ) => Promise<InviteCreateResult>;
+    createInvite: (opts: {
+      role: GrantableRole;
+      audience: GrantAudienceInput;
+      expiresAtUnixSecs?: number | null;
+      signal?: AbortSignal;
+    }) => Promise<InviteCreateResult>;
     listGrants: (opts?: CallOptions) => Promise<SpaceGrantInfo[]>;
     revokeGrant: (grantIdHex: string, opts?: CallOptions) => Promise<GrantRevokeResult>;
   };

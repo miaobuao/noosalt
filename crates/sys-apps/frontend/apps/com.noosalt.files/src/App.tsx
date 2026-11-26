@@ -45,19 +45,36 @@ import {
   type UploadSource,
 } from "./upload/uploadRunner";
 
-interface ModalState {
-  title: string;
-  body?: string;
-  hasInput?: boolean;
-  initialValue?: string;
-  placeholder?: string;
-  confirmLabel?: string;
-  cancelLabel?: string;
-  destructive?: boolean;
-  singleAction?: boolean;
-  selectStem?: boolean;
-  resolve: (v: string | boolean | null) => void;
-}
+type ModalState =
+  | {
+      mode: "alert";
+      title: string;
+      body?: string;
+      confirmLabel: string;
+      destructive?: boolean;
+      resolve: () => void;
+    }
+  | {
+      mode: "confirm";
+      title: string;
+      body?: string;
+      confirmLabel: string;
+      cancelLabel: string;
+      destructive?: boolean;
+      resolve: (confirmed: boolean) => void;
+    }
+  | {
+      mode: "prompt";
+      title: string;
+      body?: string;
+      initialValue?: string;
+      placeholder?: string;
+      selectStem?: boolean;
+      confirmLabel: string;
+      cancelLabel: string;
+      destructive?: boolean;
+      resolve: (value: string | null) => void;
+    };
 
 function joinPath(base: string, name: string): string {
   return (base === "/" ? "" : base) + "/" + name;
@@ -206,26 +223,84 @@ export function App() {
     });
   });
 
-  function showModal(opts: Omit<ModalState, "resolve">): Promise<string | boolean | null> {
+  function showAlert(opts: {
+    title: string;
+    body?: string;
+    confirmLabel?: string;
+    destructive?: boolean;
+  }): Promise<void> {
     return new Promise((resolve) => {
       setModal({
-        ...opts,
+        mode: "alert",
+        title: opts.title,
+        body: opts.body,
+        confirmLabel: opts.confirmLabel || dict().ok,
+        destructive: opts.destructive,
+        resolve: () => {
+          setModal(null);
+          resolve();
+        },
+      });
+    });
+  }
+
+  function showConfirm(opts: {
+    title: string;
+    body?: string;
+    confirmLabel?: string;
+    cancelLabel?: string;
+    destructive?: boolean;
+  }): Promise<boolean> {
+    return new Promise((resolve) => {
+      setModal({
+        mode: "confirm",
+        title: opts.title,
+        body: opts.body,
         confirmLabel: opts.confirmLabel || dict().ok,
         cancelLabel: opts.cancelLabel || dict().cancel,
-        resolve: (v) => {
+        destructive: opts.destructive,
+        resolve: (confirmed) => {
           setModal(null);
-          resolve(v);
+          resolve(confirmed);
+        },
+      });
+    });
+  }
+
+  function showPrompt(opts: {
+    title: string;
+    body?: string;
+    initialValue?: string;
+    placeholder?: string;
+    selectStem?: boolean;
+    confirmLabel?: string;
+    cancelLabel?: string;
+    destructive?: boolean;
+  }): Promise<string | null> {
+    return new Promise((resolve) => {
+      setModal({
+        mode: "prompt",
+        title: opts.title,
+        body: opts.body,
+        initialValue: opts.initialValue,
+        placeholder: opts.placeholder,
+        selectStem: opts.selectStem,
+        confirmLabel: opts.confirmLabel || dict().ok,
+        cancelLabel: opts.cancelLabel || dict().cancel,
+        destructive: opts.destructive,
+        resolve: (value) => {
+          setModal(null);
+          resolve(value);
         },
       });
     });
   }
 
   async function showError(err: unknown) {
-    await showModal({
+    await showAlert({
       title: dict().opFailed,
       body: err instanceof Error ? err.message : String(err),
       confirmLabel: dict().ok,
-      singleAction: true,
     });
   }
 
@@ -235,13 +310,12 @@ export function App() {
       (e) => e.name === trimmed && e.kind !== "Directory",
     );
     if (!exists) return true;
-    const ok = await showModal({
+    return showConfirm({
       title: dict().overwriteTitle(trimmed),
       body: dict().overwriteBody,
       confirmLabel: dict().replace,
       destructive: true,
     });
-    return !!ok;
   }
 
   async function refreshDir() {
@@ -251,7 +325,9 @@ export function App() {
         noosalt.vfs.stat(cwd()).catch(() => null),
       ]);
       setEntries(list);
-      setCwdPolicy(st?.writePolicy || "domain_editors");
+      setCwdPolicy(
+        st?.kind === "Directory" ? (st.writePolicy || "domain_editors") : "domain_editors",
+      );
     } catch {
       const root = spaceRoot();
       setCwd(root);
@@ -260,7 +336,9 @@ export function App() {
         noosalt.vfs.stat(root).catch(() => null),
       ]);
       setEntries(list);
-      setCwdPolicy(st?.writePolicy || "domain_editors");
+      setCwdPolicy(
+        st?.kind === "Directory" ? (st.writePolicy || "domain_editors") : "domain_editors",
+      );
     }
   }
 
@@ -279,12 +357,11 @@ export function App() {
         action: canWrite() ? "edit" : "view",
         forceChooser: !!forceChooser,
       });
-      if (res && res.status === "no_handler") {
-        await showModal({
+      if (res.status === "no_handler") {
+        await showAlert({
           title: dict().noHandlerTitle,
           body: dict().noHandlerBody(res.mime),
           confirmLabel: dict().ok,
-          singleAction: true,
         });
       }
     } catch (err) {
@@ -293,13 +370,11 @@ export function App() {
   }
 
   async function promptNewFile() {
-    const res = await showModal({
+    const name = await showPrompt({
       title: dict().newFile,
-      hasInput: true,
       placeholder: dict().fileNamePlaceholder,
       confirmLabel: dict().create,
     });
-    const name = typeof res === "string" ? res : "";
     if (!name) return;
     if (!(await confirmOverwriteIfNeeded(name))) return;
     const fullPath = joinPath(cwd(), name);
@@ -321,18 +396,16 @@ export function App() {
         : cur;
     setNewFolderPolicy(initialPolicy);
     setShowFolderPolicy(!isPersonalSpace());
-    let res: string | boolean | null = null;
+    let name: string | null = null;
     try {
-      res = await showModal({
+      name = await showPrompt({
         title: dict().newFolder,
-        hasInput: true,
         placeholder: dict().folderNamePlaceholder,
         confirmLabel: dict().create,
       });
     } finally {
       setShowFolderPolicy(false);
     }
-    const name = typeof res === "string" ? res : "";
     if (!name) return;
     try {
       await noosalt.vfs.mkdir(joinPath(cwd(), name), {
@@ -345,15 +418,13 @@ export function App() {
   }
 
   async function promptRename(fullPath: string, currentName: string) {
-    const res = await showModal({
+    const newName = await showPrompt({
       title: dict().rename,
-      hasInput: true,
       initialValue: currentName,
       placeholder: dict().fileNamePlaceholder,
       confirmLabel: dict().save,
       selectStem: true,
     });
-    const newName = typeof res === "string" ? res : "";
     if (!newName || newName === currentName) return;
     try {
       await noosalt.vfs.rename(
@@ -367,7 +438,7 @@ export function App() {
   }
 
   async function confirmDelete(fullPath: string, name: string, isDir: boolean) {
-    const ok = await showModal({
+    const ok = await showConfirm({
       title: isDir ? dict().deleteFolderTitle(name) : dict().deleteFileTitle(name),
       body: isDir ? dict().deleteFolderBody : dict().deleteFileBody,
       confirmLabel: dict().delete,
@@ -1213,39 +1284,78 @@ export function App() {
       />
 
       <div id="modalRoot">
-        <PromptModal
-          open={modal() !== null}
-          title={modal()?.title || ""}
-          body={modal()?.body}
-          hasInput={modal()?.hasInput}
-          initialValue={modal()?.initialValue}
-          placeholder={modal()?.placeholder}
-          confirmLabel={modal()?.confirmLabel || dict().ok}
-          cancelLabel={modal()?.cancelLabel || dict().cancel}
-          destructive={modal()?.destructive}
-          singleAction={modal()?.singleAction}
-          selectStem={modal()?.selectStem}
-          onResult={(v) => modal()?.resolve(v)}
-        >
-          <Show when={showFolderPolicy()}>
-            <div class="mt-2.5 flex flex-col gap-1.5">
-              <label
-                class="text-[12px] font-medium text-ns-muted"
-                for="folderWritePolicySelect"
+        <Show when={modal()} keyed>
+          {(m) => {
+            const extra = (
+              <Show when={showFolderPolicy()}>
+                <div class="mt-2.5 flex flex-col gap-1.5">
+                  <label
+                    class="text-[12px] font-medium text-ns-muted"
+                    for="folderWritePolicySelect"
+                  >
+                    {dict().folderAccessLabel}
+                  </label>
+                  <NsSelect<VfsWritePolicy>
+                    id="folderWritePolicySelect"
+                    value={newFolderPolicy()}
+                    onChange={setNewFolderPolicy}
+                    options={folderPolicyOptions()}
+                    class="w-full"
+                    triggerClass="bg-ns-surface-low px-3.5 py-2 text-[13.5px]"
+                  />
+                </div>
+              </Show>
+            );
+            if (m.mode === "alert") {
+              return (
+                <PromptModal
+                  mode="alert"
+                  open={true}
+                  title={m.title}
+                  body={m.body}
+                  confirmLabel={m.confirmLabel}
+                  destructive={m.destructive}
+                  onClose={m.resolve}
+                >
+                  {extra}
+                </PromptModal>
+              );
+            }
+            if (m.mode === "confirm") {
+              return (
+                <PromptModal
+                  mode="confirm"
+                  open={true}
+                  title={m.title}
+                  body={m.body}
+                  confirmLabel={m.confirmLabel}
+                  cancelLabel={m.cancelLabel}
+                  destructive={m.destructive}
+                  onResult={m.resolve}
+                >
+                  {extra}
+                </PromptModal>
+              );
+            }
+            return (
+              <PromptModal
+                mode="prompt"
+                open={true}
+                title={m.title}
+                body={m.body}
+                initialValue={m.initialValue}
+                placeholder={m.placeholder}
+                selectStem={m.selectStem}
+                confirmLabel={m.confirmLabel}
+                cancelLabel={m.cancelLabel}
+                destructive={m.destructive}
+                onResult={m.resolve}
               >
-                {dict().folderAccessLabel}
-              </label>
-              <NsSelect<VfsWritePolicy>
-                id="folderWritePolicySelect"
-                value={newFolderPolicy()}
-                onChange={setNewFolderPolicy}
-                options={folderPolicyOptions()}
-                class="w-full"
-                triggerClass="bg-ns-surface-low px-3.5 py-2 text-[13.5px]"
-              />
-            </div>
-          </Show>
-        </PromptModal>
+                {extra}
+              </PromptModal>
+            );
+          }}
+        </Show>
       </div>
     </>
   );

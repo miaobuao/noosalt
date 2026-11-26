@@ -4,13 +4,12 @@ import {
   CODEMODE_TOOL_NAME,
   createCodemodeTool,
   type CodemodeDetails,
+  type CodemodeMode,
   type CodemodeNestedCallRecord,
   type CodemodeStoreDelta,
 } from "./codemodeSandbox.ts";
 
-export type { CodemodeDetails, CodemodeNestedCallRecord };
-
-export type CodemodeMode = "on" | "off";
+export type { CodemodeDetails, CodemodeMode, CodemodeNestedCallRecord };
 
 export const CODEMODE_STATE_NAMESPACE = "codemode.store";
 

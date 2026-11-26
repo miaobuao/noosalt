@@ -19,18 +19,37 @@ export interface ConversationAttachmentRef {
   size: number;
 }
 
-export interface ConversationSummary {
+interface ConversationSummaryBase {
   conversationId: string;
-  kind: ConversationKind;
-  domainHex: string;
   parentSpaceHex: string;
   rootPath: string;
   title: string;
   participantUserHexes: string[];
   createdAtMs: number;
+}
+
+export interface SpaceChannelSummary extends ConversationSummaryBase {
+  kind: "SpaceChannel";
+}
+
+export interface PrivateConversationSummary extends ConversationSummaryBase {
+  kind: "Dm" | "PrivateGroup";
+  domainHex: string;
   parentAccessBlocked: boolean;
   removedParticipantHexes: string[];
   inviteDeliveryStatus?: ConversationDeliveryStatus;
+}
+
+export type ConversationSummary =
+  | SpaceChannelSummary
+  | PrivateConversationSummary;
+
+export function conversationDomainHex(conv: ConversationSummary): string {
+  return conv.kind === "SpaceChannel" ? conv.parentSpaceHex : conv.domainHex;
+}
+
+export function isConversationBlocked(conv: ConversationSummary): boolean {
+  return conv.kind !== "SpaceChannel" && conv.parentAccessBlocked;
 }
 
 export interface ConversationMessage {
@@ -47,9 +66,9 @@ export const DEFAULT_MESSAGE_PAGE_LIMIT = 50;
 export const MAX_MESSAGE_PAGE_LIMIT = 200;
 
 export interface ConversationGroups {
-  channels: ConversationSummary[];
-  dms: ConversationSummary[];
-  groups: ConversationSummary[];
+  channels: SpaceChannelSummary[];
+  dms: PrivateConversationSummary[];
+  groups: PrivateConversationSummary[];
 }
 
 let msgSeq = 0;
@@ -87,9 +106,9 @@ export function slugifyChannelName(raw: string): string {
 }
 
 export function groupConversations(items: ConversationSummary[]): ConversationGroups {
-  const channels: ConversationSummary[] = [];
-  const dms: ConversationSummary[] = [];
-  const groups: ConversationSummary[] = [];
+  const channels: SpaceChannelSummary[] = [];
+  const dms: PrivateConversationSummary[] = [];
+  const groups: PrivateConversationSummary[] = [];
 
   for (const item of items) {
     if (item.kind === "SpaceChannel") {
@@ -120,7 +139,7 @@ export function findExistingUnblockedDm(
   items: ConversationSummary[],
   targetUserHex: string,
   selfUserHex: string,
-): ConversationSummary | null {
+): PrivateConversationSummary | null {
   const target = targetUserHex.trim().toLowerCase();
   const self = selfUserHex.trim().toLowerCase();
   if (!target) return null;

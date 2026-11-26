@@ -1,12 +1,16 @@
 import type {
+  ApprovalResolution,
+  PlanApprovalResolution,
   RequestResponseCapability,
   RuntimeRequestKind,
-  RuntimeRequestPayload,
+  RuntimeRequestPayloadByKind,
   RuntimeRequestRecord,
   RuntimeRequestResolution,
+  RuntimeRequestResolutionByKind,
   ThreadOriginKind,
   ThreadPolicy,
   ToolEffect,
+  UserInputResolution,
 } from "../../domain/types.ts";
 export {
   assertAgentPolicyTransition,
@@ -43,19 +47,29 @@ export type PolicyGateOutcome =
   | { allowed: true }
   | { allowed: false; code: string; reason: string; feedback?: string };
 
-export interface OpenRequestInput {
-  threadId: string;
-  kind: RuntimeRequestKind;
-  payload: RuntimeRequestPayload;
-  /** Maximum ms to hold open synchronously before downgrading to offline `message` capability. `null` waits indefinitely (tool approval). */
-  syncWaitMs?: number | null;
-}
+export type OpenRequestInput<K extends RuntimeRequestKind = RuntimeRequestKind> =
+  K extends RuntimeRequestKind
+    ? {
+        threadId: string;
+        kind: K;
+        payload: RuntimeRequestPayloadByKind[K];
+        /** Maximum ms to hold open synchronously before downgrading to offline `message` capability. `null` waits indefinitely (tool approval). */
+        syncWaitMs?: number | null;
+      }
+    : never;
 
-export interface OpenRequestOutcome {
-  requestId: string;
-  resolved: boolean;
-  resolution?: RuntimeRequestResolution;
-}
+export type OpenRequestOutcome<
+  R extends RuntimeRequestResolution = RuntimeRequestResolution,
+> =
+  | {
+      requestId: string;
+      resolved: true;
+      resolution: R;
+    }
+  | {
+      requestId: string;
+      resolved: false;
+    };
 
 export interface PermissionService {
   setSyncWaitTimeoutMs(ms: number): void;
@@ -69,13 +83,38 @@ export interface PermissionService {
   commitPendingPolicyIntents(threadId: string): Promise<ThreadPolicy | null>;
   isToolSessionApproved(threadId: string, toolName: string): boolean;
   listPendingRequests(threadId?: string): RuntimeRequestRecord[];
-  openRequest(input: OpenRequestInput): Promise<OpenRequestOutcome>;
+  openRequest<K extends RuntimeRequestKind>(
+    input: OpenRequestInput<K>,
+  ): Promise<OpenRequestOutcome<RuntimeRequestResolutionByKind[K]>>;
   resolveRequest(
     requestId: string,
     resolution: RuntimeRequestResolution,
   ): Promise<RuntimeRequestRecord | null>;
   cancelPendingForThread(threadId: string, reason?: string): Promise<void>;
   checkPolicyGate(input: PolicyGateInput): Promise<PolicyGateOutcome>;
+}
+
+function isApprovalResolution(res: RuntimeRequestResolution): res is ApprovalResolution {
+  return (
+    res.decision === "approve_once" ||
+    res.decision === "approve_session" ||
+    res.decision === "decline" ||
+    res.decision === "cancel"
+  );
+}
+
+function isUserInputResolution(res: RuntimeRequestResolution): res is UserInputResolution {
+  return res.decision === "answered" || res.decision === "cancel";
+}
+
+function isPlanApprovalResolution(
+  res: RuntimeRequestResolution,
+): res is PlanApprovalResolution {
+  return (
+    res.decision === "approve_plan" ||
+    res.decision === "revise_plan" ||
+    res.decision === "cancel"
+  );
 }
 
 export const permissionPlugin: Plugin = {
@@ -229,16 +268,40 @@ export const permissionPlugin: Plugin = {
         return threads.listPendingRequests(threadId);
       },
 
-      async openRequest(input) {
+      async openRequest<K extends RuntimeRequestKind>(
+        input: OpenRequestInput<K>,
+      ): Promise<OpenRequestOutcome<RuntimeRequestResolutionByKind[K]>> {
         const requestId = `req_${generateUuid()}`;
         const initialCap: RequestResponseCapability = "live";
-        await threads.append(input.threadId, {
-          type: "request.opened",
-          requestId,
-          kind: input.kind,
-          payload: input.payload,
-          responseCapability: initialCap,
-        });
+        const buildOpenedEvent = (cap: RequestResponseCapability) => {
+          if (input.kind === "approval") {
+            return {
+              type: "request.opened" as const,
+              requestId,
+              kind: "approval" as const,
+              payload: input.payload,
+              responseCapability: cap,
+            };
+          }
+          if (input.kind === "user_input") {
+            return {
+              type: "request.opened" as const,
+              requestId,
+              kind: "user_input" as const,
+              payload: input.payload,
+              responseCapability: cap,
+            };
+          }
+          return {
+            type: "request.opened" as const,
+            requestId,
+            kind: "plan_approval" as const,
+            payload: input.payload,
+            responseCapability: cap,
+          };
+        };
+
+        await threads.append(input.threadId, buildOpenedEvent(initialCap));
 
         const waitMs =
           input.kind === "approval"
@@ -248,73 +311,86 @@ export const permissionPlugin: Plugin = {
               : defaultSyncWaitMs;
 
         if (waitMs === 0) {
-          await threads.append(input.threadId, {
-            type: "request.opened",
-            requestId,
-            kind: input.kind,
-            payload: input.payload,
-            responseCapability: "message",
-          });
+          await threads.append(input.threadId, buildOpenedEvent("message"));
           return { requestId, resolved: false };
         }
 
-        return await new Promise<OpenRequestOutcome>((resolveOutcome) => {
-          let settled = false;
-          let timer: ReturnType<typeof setTimeout> | undefined;
+        return await new Promise<OpenRequestOutcome<RuntimeRequestResolutionByKind[K]>>(
+          (resolveOutcome) => {
+            let settled = false;
+            let timer: ReturnType<typeof setTimeout> | undefined;
 
-          liveWaiters.set(requestId, {
-            requestId,
-            threadId: input.threadId,
-            resolve: (resolution) => {
-              if (settled) return;
-              settled = true;
-              if (timer !== undefined) clearTimeout(timer);
-              liveWaiters.delete(requestId);
-              resolveOutcome({ requestId, resolved: true, resolution });
-            },
-          });
-
-          if (waitMs !== null && waitMs > 0) {
-            timer = setTimeout(async () => {
-              if (settled) return;
-              settled = true;
-              liveWaiters.delete(requestId);
-              try {
-                await threads.append(input.threadId, {
-                  type: "request.opened",
+            liveWaiters.set(requestId, {
+              requestId,
+              threadId: input.threadId,
+              resolve: (resolution) => {
+                if (settled) return;
+                settled = true;
+                if (timer !== undefined) clearTimeout(timer);
+                liveWaiters.delete(requestId);
+                resolveOutcome({
                   requestId,
-                  kind: input.kind,
-                  payload: input.payload,
-                  responseCapability: "message",
+                  resolved: true,
+                  resolution: resolution as RuntimeRequestResolutionByKind[K],
                 });
-              } catch {
-                // Thread might be deleted
-              }
-              resolveOutcome({ requestId, resolved: false });
-            }, waitMs);
-          }
-        });
+              },
+            });
+
+            if (waitMs !== null && waitMs > 0) {
+              timer = setTimeout(async () => {
+                if (settled) return;
+                settled = true;
+                liveWaiters.delete(requestId);
+                try {
+                  await threads.append(input.threadId, buildOpenedEvent("message"));
+                } catch {
+                  // Thread might be deleted
+                }
+                resolveOutcome({ requestId, resolved: false });
+              }, waitMs);
+            }
+          },
+        );
       },
 
       async resolveRequest(requestId, resolution) {
         const pending = threads.listPendingRequests().find((r) => r.requestId === requestId);
         if (!pending) return null;
 
-        const nextStatus =
-          resolution.decision === "cancel" ? "cancelled" : "resolved";
+        if (pending.kind === "approval" && !isApprovalResolution(resolution)) {
+          throw new Error(
+            `Invalid resolution decision "${resolution.decision}" for approval request "${requestId}".`,
+          );
+        }
+        if (pending.kind === "user_input" && !isUserInputResolution(resolution)) {
+          throw new Error(
+            `Invalid resolution decision "${resolution.decision}" for user_input request "${requestId}".`,
+          );
+        }
+        if (pending.kind === "plan_approval" && !isPlanApprovalResolution(resolution)) {
+          throw new Error(
+            `Invalid resolution decision "${resolution.decision}" for plan_approval request "${requestId}".`,
+          );
+        }
 
-        const { state } = await threads.append(pending.threadId, {
-          type: "request.resolved",
-          requestId,
-          status: nextStatus,
-          resolution,
-        });
+        const { state } = await threads.append(
+          pending.threadId,
+          resolution.decision === "cancel"
+            ? {
+                type: "request.resolved",
+                requestId,
+                status: "cancelled",
+                resolution,
+              }
+            : {
+                type: "request.resolved",
+                requestId,
+                status: "resolved",
+                resolution,
+              },
+        );
 
-        if (
-          pending.kind === "approval" &&
-          resolution.decision === "approve_session" &&
-          "toolName" in pending.payload
-        ) {
+        if (pending.kind === "approval" && resolution.decision === "approve_session") {
           let approved = sessionApprovedTools.get(pending.threadId);
           if (!approved) {
             approved = new Set();
@@ -329,12 +405,31 @@ export const permissionPlugin: Plugin = {
         const waiter = liveWaiters.get(requestId);
         const hadLiveWaiter = Boolean(waiter);
 
-        await bus.runHook("request_resolved", {
-          request: pending,
-          resolution,
-          threadState: state,
-          hadLiveWaiter,
-        });
+        if (pending.kind === "approval" && isApprovalResolution(resolution)) {
+          await bus.runHook("request_resolved", {
+            request: pending,
+            resolution,
+            threadState: state,
+            hadLiveWaiter,
+          });
+        } else if (pending.kind === "user_input" && isUserInputResolution(resolution)) {
+          await bus.runHook("request_resolved", {
+            request: pending,
+            resolution,
+            threadState: state,
+            hadLiveWaiter,
+          });
+        } else if (
+          pending.kind === "plan_approval" &&
+          isPlanApprovalResolution(resolution)
+        ) {
+          await bus.runHook("request_resolved", {
+            request: pending,
+            resolution,
+            threadState: state,
+            hadLiveWaiter,
+          });
+        }
 
         if (waiter) {
           waiter.resolve(resolution);
@@ -435,11 +530,19 @@ export const permissionPlugin: Plugin = {
           syncWaitMs: null,
         });
 
-        const decision = outcome.resolution?.decision ?? "cancel";
+        if (!outcome.resolved) {
+          return {
+            allowed: false,
+            code: "CANCELLED",
+            reason: `Tool "${input.toolName}" cancelled before execution.`,
+          };
+        }
+
+        const { decision } = outcome.resolution;
         if (decision === "approve_once" || decision === "approve_session") {
           return { allowed: true };
         }
-        const feedback = outcome.resolution?.feedback?.trim();
+        const feedback = outcome.resolution.feedback?.trim();
         if (decision === "cancel") {
           return {
             allowed: false,

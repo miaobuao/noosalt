@@ -26,24 +26,34 @@ export interface ThreadPolicy {
 
 export type ThreadOriginKind = "root" | "fork" | "subagent" | "side_chat";
 
-export interface ThreadOrigin {
-  kind: ThreadOriginKind;
-  parentThreadId: string | null;
-  rootThreadId: string;
-  sourceEventId?: string | null;
-}
+export type ThreadOrigin =
+  | {
+      kind: "root";
+      rootThreadId: string;
+    }
+  | {
+      kind: "fork";
+      parentThreadId: string;
+      rootThreadId: string;
+      sourceEventId: string | null;
+    }
+  | {
+      kind: "subagent";
+      parentThreadId: string;
+      rootThreadId: string;
+    }
+  | {
+      kind: "side_chat";
+      parentThreadId: string;
+      rootThreadId: string;
+    };
 
 export type ThreadActor = "user" | "agent" | "system";
 export type RunTrigger = "user" | "agent" | "delegation" | "wake" | "request_resume";
 
-export type ThreadRunStatus =
-  | "queued"
-  | "running"
-  | "waiting"
-  | "completed"
-  | "interrupted"
-  | "failed"
-  | "cancelled";
+export type ActiveThreadRunStatus = "queued" | "running" | "waiting";
+export type TerminalThreadRunStatus = "completed" | "interrupted" | "failed" | "cancelled";
+export type ThreadRunStatus = ActiveThreadRunStatus | TerminalThreadRunStatus;
 
 export type ThreadStatus = "idle" | ThreadRunStatus;
 
@@ -109,33 +119,87 @@ export type RuntimeRequestPayload =
   | UserInputRequestPayload
   | PlanApprovalRequestPayload;
 
-export type RuntimeRequestDecision =
-  | "approve_once"
-  | "approve_session"
-  | "approve_plan"
-  | "revise_plan"
-  | "decline"
-  | "answered"
-  | "cancel";
+export type RuntimeRequestPayloadByKind = {
+  approval: ApprovalRequestPayload;
+  user_input: UserInputRequestPayload;
+  plan_approval: PlanApprovalRequestPayload;
+};
 
-export interface RuntimeRequestResolution {
-  decision: RuntimeRequestDecision;
+export type ApprovalResolution = {
+  decision: "approve_once" | "approve_session" | "decline" | "cancel";
   feedback?: string;
-  answers?: Record<string, string[]>;
-}
+};
 
-export interface RuntimeRequestRecord {
+export type UserInputResolution =
+  | {
+      decision: "answered";
+      answers: Record<string, string[]>;
+      feedback?: string;
+    }
+  | {
+      decision: "cancel";
+      feedback?: string;
+    };
+
+export type PlanApprovalResolution =
+  | {
+      decision: "approve_plan" | "cancel";
+      feedback?: string;
+    }
+  | {
+      decision: "revise_plan";
+      feedback?: string;
+    };
+
+export type RuntimeRequestResolution =
+  | ApprovalResolution
+  | UserInputResolution
+  | PlanApprovalResolution;
+
+export type RuntimeRequestResolutionByKind = {
+  approval: ApprovalResolution;
+  user_input: UserInputResolution;
+  plan_approval: PlanApprovalResolution;
+};
+
+export type RuntimeRequestDecision = RuntimeRequestResolution["decision"];
+
+type ExpandStatus<S extends string, Body> = S extends string
+  ? { status: S } & Body
+  : never;
+
+export type RequestLifecycle<R> =
+  | { status: "pending"; resolvedAt: null }
+  | { status: "resolved"; resolvedAt: number; resolution: R }
+  | ExpandStatus<"cancelled" | "expired", { resolvedAt: number; resolution?: R }>;
+
+interface RuntimeRequestBase {
   requestId: string;
   threadId: string;
   threadTitle: string;
-  kind: RuntimeRequestKind;
-  status: "pending" | "resolved" | "cancelled" | "expired";
   responseCapability: RequestResponseCapability;
-  payload: RuntimeRequestPayload;
   openedAt: number;
-  resolvedAt: number | null;
-  resolution?: RuntimeRequestResolution;
 }
+
+export type ApprovalRequestRecord = RuntimeRequestBase & {
+  kind: "approval";
+  payload: ApprovalRequestPayload;
+} & RequestLifecycle<ApprovalResolution>;
+
+export type UserInputRequestRecord = RuntimeRequestBase & {
+  kind: "user_input";
+  payload: UserInputRequestPayload;
+} & RequestLifecycle<UserInputResolution>;
+
+export type PlanApprovalRequestRecord = RuntimeRequestBase & {
+  kind: "plan_approval";
+  payload: PlanApprovalRequestPayload;
+} & RequestLifecycle<PlanApprovalResolution>;
+
+export type RuntimeRequestRecord =
+  | ApprovalRequestRecord
+  | UserInputRequestRecord
+  | PlanApprovalRequestRecord;
 
 export type ContextLayer = "instruction" | "runtime_fact";
 
@@ -187,45 +251,114 @@ export interface QueueState {
   updatedAt: number;
 }
 
-export interface ThreadRunRecord {
+interface ThreadRunRecordBase {
   runId: string;
   ordinal: number;
-  status: ThreadRunStatus;
   trigger: RunTrigger;
   startedPolicy?: ThreadPolicy;
   providerId: string | null;
   modelId: string | null;
   startedAt: number;
-  completedAt: number | null;
-  summary: string | null;
-  error: string | null;
-  structuredOutput?: unknown;
 }
 
-export type DelegationWorkState = "working" | "waiting_for_children" | "result_available";
+export type ThreadRunRecord =
+  | ExpandStatus<
+      ActiveThreadRunStatus,
+      ThreadRunRecordBase & {
+        completedAt: null;
+        summary: null;
+        error: null;
+      }
+    >
+  | (ThreadRunRecordBase & {
+      status: "completed";
+      completedAt: number;
+      summary: string | null;
+      error: null;
+      structuredOutput?: unknown;
+    })
+  | (ThreadRunRecordBase & {
+      status: "failed";
+      completedAt: number;
+      summary: string | null;
+      error: string;
+    })
+  | ExpandStatus<
+      "interrupted" | "cancelled",
+      ThreadRunRecordBase & {
+        completedAt: number;
+        summary: string | null;
+        error: string | null;
+      }
+    >;
 
-export interface DelegationRecord {
+export type DelegationWorkState = "working" | "waiting_for_children" | "result_available";
+export type DelegationDeliveredVia = "wait" | "status" | "read" | "wake" | "cancel";
+
+export type DelegationDelivery =
+  | {
+      delivered: false;
+      deliveredVia: null;
+    }
+  | {
+      delivered: true;
+      deliveredVia: DelegationDeliveredVia;
+    };
+
+interface DelegationRecordBase {
   taskId: string;
   childThreadId: string;
   title: string;
   policy: ThreadPolicy;
   task: string;
   mode: "async" | "wait";
-  status: ThreadRunStatus;
-  workState: DelegationWorkState;
   hasPendingRequest?: boolean;
   outputSchema?: Record<string, unknown>;
-  structuredOutput?: unknown;
-  delivered: boolean;
-  deliveredVia: "wait" | "status" | "read" | "wake" | "cancel" | null;
   providerId: string | null;
   modelId: string | null;
   spawnedAt: number;
   updatedAt: number;
-  completedAt: number | null;
-  summary: string | null;
-  error: string | null;
 }
+
+export type DelegationRecordOutcome =
+  | ExpandStatus<
+      ActiveThreadRunStatus,
+      {
+        workState: "working" | "waiting_for_children";
+        completedAt: null;
+        summary: null;
+        error: null;
+        structuredOutput?: undefined;
+      }
+    >
+  | {
+      status: "completed";
+      workState: "result_available";
+      completedAt: number;
+      summary: string | null;
+      error: null;
+      structuredOutput?: unknown;
+    }
+  | {
+      status: "failed";
+      workState: "result_available";
+      completedAt: number;
+      summary: string | null;
+      error: string;
+      structuredOutput?: undefined;
+    }
+  | ExpandStatus<
+      "interrupted" | "cancelled",
+      {
+        workState: "result_available";
+        completedAt: number;
+        summary: string | null;
+        error: string | null;
+        structuredOutput?: undefined;
+      }
+    >;
+
+export type DelegationRecord = DelegationRecordBase & DelegationDelivery & DelegationRecordOutcome;
 
 export interface ThreadMetaPatch {
   title?: string;
@@ -236,11 +369,140 @@ export interface ThreadMetaPatch {
   policy?: ThreadPolicy;
   providerId?: string;
   modelId?: string;
-  thinkingLevel?: string;
+  thinkingLevel?: AgentThinkingLevel;
   activePlan?: ActivePlanSummary | null;
 }
 
 export type ToolRecoveryKind = "TOOL_NOT_STARTED" | "TOOL_OUTCOME_UNKNOWN";
+
+interface RunTransitionEventBase {
+  id: string;
+  ts: number;
+  type: "run.transition";
+  runId: string;
+  trigger: RunTrigger;
+  startedPolicy?: ThreadPolicy;
+  providerId?: string;
+  modelId?: string;
+}
+
+export type RunTransitionEvent =
+  | ExpandStatus<ActiveThreadRunStatus, RunTransitionEventBase>
+  | (RunTransitionEventBase & {
+      status: "completed";
+      summary?: string;
+      structuredOutput?: unknown;
+    })
+  | (RunTransitionEventBase & {
+      status: "failed";
+      summary?: string;
+      error: string;
+    })
+  | ExpandStatus<
+      "interrupted" | "cancelled",
+      RunTransitionEventBase & {
+        summary?: string;
+        error?: string;
+      }
+    >;
+
+export type RequestOpenedEvent =
+  | {
+      id: string;
+      ts: number;
+      type: "request.opened";
+      requestId: string;
+      kind: "approval";
+      payload: ApprovalRequestPayload;
+      responseCapability: RequestResponseCapability;
+    }
+  | {
+      id: string;
+      ts: number;
+      type: "request.opened";
+      requestId: string;
+      kind: "user_input";
+      payload: UserInputRequestPayload;
+      responseCapability: RequestResponseCapability;
+    }
+  | {
+      id: string;
+      ts: number;
+      type: "request.opened";
+      requestId: string;
+      kind: "plan_approval";
+      payload: PlanApprovalRequestPayload;
+      responseCapability: RequestResponseCapability;
+    };
+
+export type RequestResolvedEvent =
+  | {
+      id: string;
+      ts: number;
+      type: "request.resolved";
+      requestId: string;
+      status: "resolved";
+      resolution: RuntimeRequestResolution;
+    }
+  | ExpandStatus<
+      "cancelled" | "expired",
+      {
+        id: string;
+        ts: number;
+        type: "request.resolved";
+        requestId: string;
+        resolution?: RuntimeRequestResolution;
+      }
+    >;
+
+export type DelegationTransitionDelivery =
+  | { delivered?: false; deliveredVia?: undefined }
+  | { delivered: true; deliveredVia: DelegationDeliveredVia };
+
+export type DelegationTransitionOutcome =
+  | ExpandStatus<
+      ActiveThreadRunStatus,
+      {
+        workState: "working" | "waiting_for_children";
+      }
+    >
+  | {
+      status: "completed";
+      workState: "result_available";
+      summary?: string;
+      structuredOutput?: unknown;
+    }
+  | {
+      status: "failed";
+      workState: "result_available";
+      summary?: string;
+      error: string;
+    }
+  | ExpandStatus<
+      "interrupted" | "cancelled",
+      {
+        workState: "result_available";
+        summary?: string;
+        error?: string;
+      }
+    >;
+
+export type DelegationTransitionEvent = {
+  id: string;
+  ts: number;
+  type: "delegation.transition";
+  taskId: string;
+  childThreadId: string;
+  title: string;
+  policy: ThreadPolicy;
+  task: string;
+  mode: "async" | "wait";
+  hasPendingRequest?: boolean;
+  outputSchema?: Record<string, unknown>;
+  providerId?: string;
+  modelId?: string;
+} & DelegationTransitionDelivery &
+  DelegationTransitionOutcome;
 
 export type ThreadEvent =
   | {
@@ -333,20 +595,7 @@ export type ThreadEvent =
       details?: CompactionDetails;
       usage?: Usage;
     }
-  | {
-      id: string;
-      ts: number;
-      type: "run.transition";
-      runId: string;
-      status: ThreadRunStatus;
-      trigger: RunTrigger;
-      startedPolicy?: ThreadPolicy;
-      providerId?: string;
-      modelId?: string;
-      summary?: string;
-      error?: string;
-      structuredOutput?: unknown;
-    }
+  | RunTransitionEvent
   | {
       id: string;
       ts: number;
@@ -354,45 +603,9 @@ export type ThreadEvent =
       items: QueuedInputItem[];
       held: boolean;
     }
-  | {
-      id: string;
-      ts: number;
-      type: "request.opened";
-      requestId: string;
-      kind: RuntimeRequestKind;
-      payload: RuntimeRequestPayload;
-      responseCapability: RequestResponseCapability;
-    }
-  | {
-      id: string;
-      ts: number;
-      type: "request.resolved";
-      requestId: string;
-      status: "resolved" | "cancelled" | "expired";
-      resolution?: RuntimeRequestResolution;
-    }
-  | {
-      id: string;
-      ts: number;
-      type: "delegation.transition";
-      taskId: string;
-      childThreadId: string;
-      title: string;
-      policy: ThreadPolicy;
-      task: string;
-      mode: "async" | "wait";
-      status: ThreadRunStatus;
-      workState: DelegationWorkState;
-      hasPendingRequest?: boolean;
-      outputSchema?: Record<string, unknown>;
-      structuredOutput?: unknown;
-      delivered?: boolean;
-      deliveredVia?: "wait" | "status" | "read" | "wake" | "cancel";
-      providerId?: string;
-      modelId?: string;
-      summary?: string;
-      error?: string;
-    }
+  | RequestOpenedEvent
+  | RequestResolvedEvent
+  | DelegationTransitionEvent
   | {
       id: string;
       ts: number;
@@ -452,10 +665,18 @@ export type TimelineItem =
       kind: "notice";
       id: string;
       ts: number;
-      code: "loadout" | "instruction";
+      code: "instruction";
       reason: string;
       summary: string;
-      patches?: Record<string, string | null>;
+      patches: Record<string, string | null>;
+    }
+  | {
+      kind: "notice";
+      id: string;
+      ts: number;
+      code: "loadout";
+      reason: string;
+      summary: string;
       addedTools?: string[];
       removedTools?: string[];
     };
@@ -481,7 +702,7 @@ export interface ThreadShell {
   settled: boolean;
   providerId: string | null;
   modelId: string | null;
-  thinkingLevel: string | null;
+  thinkingLevel: AgentThinkingLevel | null;
   activePlan: ActivePlanSummary | null;
   status: ThreadStatus;
   activeRunId: string | null;
@@ -511,16 +732,25 @@ export interface ThreadState extends ThreadShell {
   queue: QueueState;
 }
 
-export interface ThreadSearchMatch {
-  threadId: string;
-  title: string;
-  source: "title" | "message";
-  messageRole?: "user" | "assistant";
-  snippet: string;
-  eventId?: string;
-  messageTs?: number;
-  score: number;
-}
+export type ThreadSearchMatch =
+  | {
+      threadId: string;
+      title: string;
+      source: "title";
+      snippet: string;
+      messageTs: number;
+      score: number;
+    }
+  | {
+      threadId: string;
+      title: string;
+      source: "message";
+      messageRole: "user" | "assistant";
+      snippet: string;
+      eventId: string;
+      messageTs: number;
+      score: number;
+    };
 
 export interface RetryStatus {
   attempt: number;
@@ -605,14 +835,30 @@ export interface WireModelCompat {
   maxTokensField?: "max_completion_tokens" | "max_tokens";
 }
 
-export interface ProviderOptionDescriptor {
+interface ProviderOptionDescriptorBase {
   key: string;
   label: string;
-  type: "select" | "boolean" | "number" | "string";
-  options?: Array<{ value: string; label: string }>;
-  defaultValue?: string | number | boolean;
   description?: string;
 }
+
+export type ProviderOptionDescriptor =
+  | (ProviderOptionDescriptorBase & {
+      type: "select";
+      options: Array<{ value: string; label: string }>;
+      defaultValue?: string;
+    })
+  | (ProviderOptionDescriptorBase & {
+      type: "boolean";
+      defaultValue?: boolean;
+    })
+  | (ProviderOptionDescriptorBase & {
+      type: "number";
+      defaultValue?: number;
+    })
+  | (ProviderOptionDescriptorBase & {
+      type: "string";
+      defaultValue?: string;
+    });
 
 export interface SlashCommandSpec {
   name: string;

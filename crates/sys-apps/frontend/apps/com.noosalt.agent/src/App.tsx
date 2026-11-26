@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import { Dialog, UndoIcon } from "@noosalt/ui";
+import type { ApprovalRequestRecord } from "./domain/types";
 import { AgentSettingsView } from "./components/AgentSettingsView";
 import { AgentToolbar } from "./components/AgentToolbar";
 import { ChatFeed } from "./components/ChatFeed";
@@ -68,9 +69,9 @@ export function App() {
                   void s.openThreadById(
                     item.id,
                     item.storage,
-                    item.searchEventId
+                    item.searchMatch?.source === "message"
                       ? {
-                          targetEntryUuid: item.searchEventId,
+                          targetEntryUuid: item.searchMatch.eventId,
                           highlightQuery: s.threadSearchQuery().trim(),
                         }
                       : undefined,
@@ -126,7 +127,7 @@ export function App() {
             <ComposerPanel state={s} />
           </div>
 
-          <Show when={s.sideThreadId() ? s.sideThread() : null}>
+          <Show when={s.sideThread()}>
             {(st) => (
               <SideThreadPane
                 thread={st()}
@@ -136,7 +137,10 @@ export function App() {
                 pendingToolIds={s.sidePendingTools()}
                 approvals={s
                   .pendingRequests()
-                  .filter((r) => r.threadId === st().id && r.kind === "approval")}
+                  .filter(
+                    (r): r is ApprovalRequestRecord =>
+                      r.threadId === st().id && r.kind === "approval",
+                  )}
                 onResolveRequest={(reqId, res) =>
                   void s.resolveRuntimeRequest(reqId, res)
                 }

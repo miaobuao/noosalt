@@ -26,16 +26,23 @@ const CODE_MIME_OVERRIDES: Record<string, string> = {
   jsonl: "application/x-ndjson",
 };
 
-export interface StagedAttachment {
+interface StagedAttachmentBase {
   id: string;
   name: string;
   vfsPath: string;
   mimeType: string;
-  kind: "image" | "file";
   sizeBytes: number;
-  base64Data?: string;
-  previewUrl?: string;
 }
+
+export type StagedAttachment =
+  | (StagedAttachmentBase & {
+      kind: "image";
+      base64Data: string;
+      previewUrl: string;
+    })
+  | (StagedAttachmentBase & {
+      kind: "file";
+    });
 
 export type UserBubbleSegment =
   | { type: "text"; text: string }
@@ -375,7 +382,7 @@ export function extractImageContentsFromAttachments(
 ): ImageContent[] {
   const images: ImageContent[] = [];
   for (const att of attachments) {
-    if (att.kind === "image" && att.base64Data && isSupportedVisionImageMime(att.mimeType)) {
+    if (att.kind === "image" && isSupportedVisionImageMime(att.mimeType)) {
       images.push({
         type: "image",
         data: att.base64Data,

@@ -1,12 +1,11 @@
-export interface DropFileSystemEntry {
-  readonly isFile: boolean;
-  readonly isDirectory: boolean;
+interface DropFileSystemEntryBase {
   readonly name: string;
   readonly fullPath: string;
 }
 
-export interface DropFileSystemFileEntry extends DropFileSystemEntry {
+export interface DropFileSystemFileEntry extends DropFileSystemEntryBase {
   readonly isFile: true;
+  readonly isDirectory: false;
   file(
     successCallback: (file: File) => void,
     errorCallback?: (error: DOMException) => void,
@@ -20,10 +19,15 @@ export interface DropFileSystemDirectoryReader {
   ): void;
 }
 
-export interface DropFileSystemDirectoryEntry extends DropFileSystemEntry {
+export interface DropFileSystemDirectoryEntry extends DropFileSystemEntryBase {
+  readonly isFile: false;
   readonly isDirectory: true;
   createReader(): DropFileSystemDirectoryReader;
 }
+
+export type DropFileSystemEntry =
+  | DropFileSystemFileEntry
+  | DropFileSystemDirectoryEntry;
 
 export interface UploadFileEntry {
   relativePath: string;
@@ -78,6 +82,27 @@ export function hasFileDrag(dt: DataTransfer | null | undefined): boolean {
   return Array.from(dt.types).includes("Files");
 }
 
+function asDropFileSystemEntry(
+  raw: FileSystemEntry | null | undefined,
+): DropFileSystemEntry | null {
+  if (!raw || typeof raw !== "object") return null;
+  if (
+    raw.isFile &&
+    !raw.isDirectory &&
+    typeof (raw as { file?: unknown }).file === "function"
+  ) {
+    return raw as unknown as DropFileSystemFileEntry;
+  }
+  if (
+    raw.isDirectory &&
+    !raw.isFile &&
+    typeof (raw as { createReader?: unknown }).createReader === "function"
+  ) {
+    return raw as unknown as DropFileSystemDirectoryEntry;
+  }
+  return null;
+}
+
 /**
  * Captures dropped FileSystemEntry / File references synchronously during the
  * `drop` event handler, before the browser clears `DataTransfer`.
@@ -90,13 +115,11 @@ export function snapshotDataTransfer(dt: DataTransfer): DropSnapshot {
   if (dt.items && dt.items.length > 0) {
     for (const item of Array.from(dt.items)) {
       if (item.kind !== "file") continue;
-      const itemWithEntry = item as DataTransferItem & {
-        webkitGetAsEntry?: () => DropFileSystemEntry | null;
-      };
-      const entry =
-        typeof itemWithEntry.webkitGetAsEntry === "function"
-          ? itemWithEntry.webkitGetAsEntry()
+      const rawEntry =
+        typeof item.webkitGetAsEntry === "function"
+          ? item.webkitGetAsEntry()
           : null;
+      const entry = asDropFileSystemEntry(rawEntry);
       if (entry) {
         entries.push(entry);
       } else {
@@ -195,10 +218,9 @@ export async function extractDroppedEntries(
     if (entry.isDirectory) {
       dirSet.add(relPath);
       notifyProgress();
-      const dirEntry = entry as DropFileSystemDirectoryEntry;
       let children: DropFileSystemEntry[];
       try {
-        children = await readAllDirectoryEntries(dirEntry.createReader(), signal);
+        children = await readAllDirectoryEntries(entry.createReader(), signal);
       } catch (err) {
         if (isAbortError(err)) throw err;
         skippedCount++;
@@ -211,9 +233,8 @@ export async function extractDroppedEntries(
     }
 
     if (entry.isFile) {
-      const fileEntry = entry as DropFileSystemFileEntry;
       try {
-        const file = await readEntryFile(fileEntry);
+        const file = await readEntryFile(entry);
         files.push({ relativePath: relPath, file });
         notifyProgress();
       } catch (err) {
@@ -222,8 +243,6 @@ export async function extractDroppedEntries(
       }
       return;
     }
-
-    skippedCount++;
   }
 
   for (const entry of snapshot.entries) {

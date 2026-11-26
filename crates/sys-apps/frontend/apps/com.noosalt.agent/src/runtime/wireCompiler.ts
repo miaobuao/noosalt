@@ -109,10 +109,7 @@ function resolveRecoveryKindForCall(
   toolCallId: string,
 ): ToolRecoveryKind {
   const req = state.requests.find(
-    (r) =>
-      r.kind === "approval" &&
-      "toolCallId" in r.payload &&
-      r.payload.toolCallId === toolCallId,
+    (r) => r.kind === "approval" && r.payload.toolCallId === toolCallId,
   );
   if (req && (req.status === "pending" || req.status === "expired")) {
     return "TOOL_NOT_STARTED";

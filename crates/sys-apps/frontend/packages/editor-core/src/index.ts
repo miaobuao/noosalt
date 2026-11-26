@@ -1,4 +1,5 @@
 export * from "./document";
+export * from "./editorState";
 export * from "./languageRegistry";
 export * from "./languages";
 export * from "./pinchZoom";

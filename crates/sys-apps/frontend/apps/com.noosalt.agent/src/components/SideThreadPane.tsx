@@ -12,7 +12,7 @@ import {
   XIcon,
 } from "@noosalt/ui";
 import type {
-  RuntimeRequestRecord,
+  ApprovalRequestRecord,
   RuntimeRequestResolution,
   ThreadState,
 } from "../domain/types";
@@ -40,7 +40,7 @@ export function SideThreadPane(props: {
   runningThreadIds: Set<string>;
   streamingMessage: AssistantMessage | null;
   pendingToolIds: Set<string>;
-  approvals: RuntimeRequestRecord[];
+  approvals: ApprovalRequestRecord[];
   onResolveRequest: (
     requestId: string,
     resolution: RuntimeRequestResolution,

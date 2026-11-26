@@ -37,9 +37,10 @@ import {
 } from "../attachments/attachmentStore";
 import type {
   ActivePlanSummary,
-  ApprovalRequestPayload,
+  ApprovalRequestRecord,
   DelegationRecord,
   PlanApprovalRequestPayload,
+  PlanApprovalRequestRecord,
   RuntimeRequestRecord,
   RuntimeRequestResolution,
   TimelineItem,
@@ -670,12 +671,12 @@ export function ConversationFeed(props: ConversationFeedProps) {
   const matchApprovalRequestForCall = (
     callId: string,
     mode: "pending" | "expired",
-  ): RuntimeRequestRecord | undefined => {
+  ): ApprovalRequestRecord | undefined => {
     const reqs = props.requests?.() ?? [];
     for (let i = reqs.length - 1; i >= 0; i -= 1) {
       const r = reqs[i]!;
       if (r.kind !== "approval") continue;
-      const p = r.payload as ApprovalRequestPayload;
+      const p = r.payload;
       if (p.toolCallId !== callId && p.parentToolCallId !== callId) continue;
       if (mode === "pending") {
         if (r.status === "pending" && r.responseCapability === "live") return r;
@@ -691,13 +692,12 @@ export function ConversationFeed(props: ConversationFeedProps) {
 
   const matchPlanRequestForCall = (
     callId: string,
-  ): RuntimeRequestRecord | undefined => {
+  ): PlanApprovalRequestRecord | undefined => {
     const reqs = props.requests?.() ?? [];
     for (let i = reqs.length - 1; i >= 0; i -= 1) {
       const r = reqs[i]!;
       if (r.kind !== "plan_approval") continue;
-      const p = r.payload as PlanApprovalRequestPayload;
-      if (p.toolCallId === callId) return r;
+      if (r.payload.toolCallId === callId) return r;
     }
     return undefined;
   };
@@ -705,7 +705,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
   const resolvePlanCardData = (
     tc: ToolCall,
     res: ToolResultMessage | undefined,
-    planReq: RuntimeRequestRecord | undefined,
+    planReq: PlanApprovalRequestRecord | undefined,
   ): {
     payload: PlanApprovalRequestPayload;
     statusOverride?: "proposed" | "approved";
@@ -713,9 +713,10 @@ export function ConversationFeed(props: ConversationFeedProps) {
     if (res?.isError) return null;
     const active = props.activePlan?.() ?? null;
     if (planReq) {
-      const payload = planReq.payload as PlanApprovalRequestPayload;
+      const payload = planReq.payload;
       const statusOverride =
-        planReq.resolution?.decision === "approve_plan"
+        planReq.status === "resolved" &&
+        planReq.resolution.decision === "approve_plan"
           ? "approved"
           : planReq.status === "pending"
             ? "proposed"
@@ -1060,61 +1061,41 @@ export function ConversationFeed(props: ConversationFeedProps) {
         return prevOk && nextOk;
       };
       const isCopied = () => props.copiedMsgKey?.() === b.key;
+      const syntheticItem = createMemo(() => {
+        const p = presented();
+        return p.kind === "normal" || p.kind === "skill" ? null : p;
+      });
+      const skillItem = createMemo(() => {
+        const p = presented();
+        return p.kind === "skill" ? p : null;
+      });
 
       return (
         <Show
-          when={presented().kind === "normal" || presented().kind === "skill"}
+          when={syntheticItem()}
           fallback={
             <article
-              class={`ag-fade-up flex w-full justify-start${
+              class={`group ag-fade-up flex flex-col items-end gap-0.5${
                 isJumpHit() ? " is-jump-highlighted" : ""
               }`}
               data-role="user"
               data-entry-uuid={b.entryUuid}
             >
-              <SyntheticEnvelopeCard
-                item={
-                  presented() as Exclude<
-                    ReturnType<typeof presented>,
-                    { kind: "normal" | "skill" }
-                  >
-                }
-                isDark={props.isDark()}
-                highlightQuery={jumpQuery()}
-                onOpenThread={props.onOpenThread}
-                t={props.t}
-              />
-            </article>
-          }
-        >
-          <article
-            class={`group ag-fade-up flex flex-col items-end gap-0.5${
-              isJumpHit() ? " is-jump-highlighted" : ""
-            }`}
-            data-role="user"
-            data-entry-uuid={b.entryUuid}
-          >
-            <div
-              class="flex max-w-[84%] items-center gap-2 rounded-[16px_16px_4px_16px] border border-ag-rim/85 bg-ag-bubble-user px-3.5 py-[9px] text-ns-ink shadow-[var(--ag-shadow-xs)]"
-              data-raw-text={b.item.text}
-            >
-              <div class="flex min-w-0 flex-col gap-2">
-                <Show when={presented().kind === "skill"}>
-                  {(() => {
-                    const sk = presented() as Extract<
-                      ReturnType<typeof presented>,
-                      { kind: "skill" }
-                    >;
-                    return (
+              <div
+                class="flex max-w-[84%] items-center gap-2 rounded-[16px_16px_4px_16px] border border-ag-rim/85 bg-ag-bubble-user px-3.5 py-[9px] text-ns-ink shadow-[var(--ag-shadow-xs)]"
+                data-raw-text={b.item.text}
+              >
+                <div class="flex min-w-0 flex-col gap-2">
+                  <Show when={skillItem()}>
+                    {(sk) => (
                       <SkillEnvelopePill
-                        name={sk.skillName}
-                        skillPath={sk.skillPath}
+                        name={sk().skillName}
+                        skillPath={sk().skillPath}
                         t={props.t}
                       />
-                    );
-                  })()}
-                </Show>
-                <div class="text-[13px] leading-[1.58] break-words whitespace-pre-wrap sm:text-[13.5px] [&_strong]:font-[650]">
+                    )}
+                  </Show>
+                  <div class="text-[13px] leading-[1.58] break-words whitespace-pre-wrap sm:text-[13.5px] [&_strong]:font-[650]">
                   <For each={segments()}>
                     {(seg, idx) => {
                       if (seg.type === "text") {
@@ -1272,6 +1253,25 @@ export function ConversationFeed(props: ConversationFeedProps) {
               </div>
             </Show>
           </article>
+          }
+        >
+          {(syn) => (
+            <article
+              class={`ag-fade-up flex w-full justify-start${
+                isJumpHit() ? " is-jump-highlighted" : ""
+              }`}
+              data-role="user"
+              data-entry-uuid={b.entryUuid}
+            >
+              <SyntheticEnvelopeCard
+                item={syn()}
+                isDark={props.isDark()}
+                highlightQuery={jumpQuery()}
+                onOpenThread={props.onOpenThread}
+                t={props.t}
+              />
+            </article>
+          )}
         </Show>
       );
     }

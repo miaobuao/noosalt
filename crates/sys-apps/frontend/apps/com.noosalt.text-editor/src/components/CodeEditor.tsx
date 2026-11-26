@@ -413,7 +413,7 @@ export function CodeEditor(props: CodeEditorProps) {
       },
 
       applySearch(raw) {
-        if (!view) return { activeIndex: 0, total: 0, invalidRegex: false };
+        if (!view) return { kind: "empty" };
         if (raw.search) {
           openSearchPanel(view);
         } else {
@@ -433,7 +433,7 @@ export function CodeEditor(props: CodeEditorProps) {
       },
 
       findNext(raw) {
-        if (!view) return { activeIndex: 0, total: 0, invalidRegex: false };
+        if (!view) return { kind: "empty" };
         const q = buildSearchQuery(raw);
         view.dispatch({ effects: setSearchQuery.of(q) });
         if (q.valid) {
@@ -443,7 +443,7 @@ export function CodeEditor(props: CodeEditorProps) {
       },
 
       findPrev(raw) {
-        if (!view) return { activeIndex: 0, total: 0, invalidRegex: false };
+        if (!view) return { kind: "empty" };
         const q = buildSearchQuery(raw);
         view.dispatch({ effects: setSearchQuery.of(q) });
         if (q.valid) {
@@ -453,7 +453,7 @@ export function CodeEditor(props: CodeEditorProps) {
       },
 
       replaceCurrent(raw) {
-        if (!view) return { activeIndex: 0, total: 0, invalidRegex: false };
+        if (!view) return { kind: "empty" };
         const q = buildSearchQuery(raw);
         view.dispatch({ effects: setSearchQuery.of(q) });
         if (q.valid && !props.readOnly) {
@@ -463,7 +463,7 @@ export function CodeEditor(props: CodeEditorProps) {
       },
 
       replaceAllMatches(raw) {
-        if (!view) return { activeIndex: 0, total: 0, invalidRegex: false };
+        if (!view) return { kind: "empty" };
         const q = buildSearchQuery(raw);
         view.dispatch({ effects: setSearchQuery.of(q) });
         if (q.valid && !props.readOnly) {

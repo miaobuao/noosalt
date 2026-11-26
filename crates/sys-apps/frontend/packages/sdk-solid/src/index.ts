@@ -13,7 +13,7 @@ export function useNoosaltMeta(): Accessor<SessionMeta> {
 
 export function useNoosaltEnv(): Accessor<AppEnv> {
   const meta = useNoosaltMeta();
-  return () => meta().env || getNoosalt().env();
+  return () => meta().env;
 }
 
 export function useLocale(): Accessor<"zh" | "en"> {

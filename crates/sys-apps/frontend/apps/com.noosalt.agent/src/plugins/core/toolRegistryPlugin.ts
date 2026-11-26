@@ -168,9 +168,6 @@ export function createToolRegistryPlugin(
         });
         for (const hr of hookResults) {
           if (!hr) continue;
-          if (hr.args && typeof hr.args === "object") {
-            args = { ...hr.args };
-          }
           if (hr.block) {
             const reminder = recordRepeatAndMaybeRemind(ctx.threadId, spec.name, args);
             return {
@@ -183,6 +180,9 @@ export function createToolRegistryPlugin(
               details: { errorCode: "HOOK_BLOCKED", blocked: true },
               isError: true,
             };
+          }
+          if (hr.args && typeof hr.args === "object") {
+            args = { ...hr.args };
           }
         }
 

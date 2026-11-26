@@ -10,13 +10,9 @@ import {
 } from "@noosalt/ui";
 import type { FilesDict } from "../locales";
 
-export interface ContextMenuTarget {
-  x: number;
-  y: number;
-  kind: "item" | "background";
-  item?: VfsDirEntry;
-  fullPath?: string;
-}
+export type ContextMenuTarget =
+  | { x: number; y: number; kind: "background" }
+  | { x: number; y: number; kind: "item"; item: VfsDirEntry; fullPath: string };
 
 export interface ContextMenuProps {
   target: ContextMenuTarget | null;
@@ -33,12 +29,9 @@ export interface ContextMenuProps {
   onImport: () => void;
 }
 
-interface MenuEntry {
-  kind: "action" | "divider";
-  label?: string;
-  danger?: boolean;
-  onSelect?: () => void;
-}
+type MenuEntry =
+  | { kind: "divider" }
+  | { kind: "action"; label: string; danger?: boolean; onSelect: () => void };
 
 export function ContextMenu(props: ContextMenuProps) {
   const actions = createMemo<MenuEntry[]>(() => {
@@ -54,9 +47,7 @@ export function ContextMenu(props: ContextMenuProps) {
       ];
     }
 
-    const item = t.item;
-    const fullPath = t.fullPath;
-    if (!item || !fullPath) return [];
+    const { item, fullPath } = t;
     const isDir = item.kind === "Directory";
     const list: MenuEntry[] = [];
     if (isDir) {
@@ -146,7 +137,7 @@ export function ContextMenu(props: ContextMenuProps) {
                 )}
                 onSelect={() => {
                   props.onDismiss();
-                  entry.onSelect?.();
+                  entry.onSelect();
                 }}
               >
                 {entry.label}

@@ -766,3 +766,48 @@ test("userExtensionsPlugin: long-lived worker lifecycle, timers allowed, bus eve
     await k.dispose();
   }
 });
+
+test("workerSandbox: ignores malformed __wsb wire frames without crashing or corrupting RPCs", async () => {
+  const vmBridge = createVmWorkerFactory();
+  let rawWorker = null;
+  const wrappingFactory = (src) => {
+    const built = vmBridge.workerFactory(src);
+    rawWorker = built.worker;
+    return built;
+  };
+  const source = createSealedWorkerScript({
+    userSource: "return 1;",
+    blockTimers: true,
+    runtimeBody: `
+      onHostCall(async (method, params) => {
+        if (method === "ping") return "pong:" + params.v;
+        throw new __Error("unknown");
+      });
+    `,
+  });
+  const sandbox = spawnWorkerSandbox({
+    source,
+    workerFactory: wrappingFactory,
+    label: "MalformedFrameTest",
+  });
+  const events = [];
+  sandbox.onEvent("good", (p) => events.push(p));
+
+  const malformedFrames = [
+    null,
+    "not-an-object",
+    { __wsb: 1, kind: "unknown" },
+    { __wsb: 1, kind: "rpc_res", id: "not-a-number", ok: true },
+    { __wsb: 1, kind: "rpc_res", id: 1.5, ok: true },
+    { __wsb: 1, kind: "rpc_res", id: 1, ok: "yes" },
+    { __wsb: 1, kind: "rpc_req", id: 1, method: 42 },
+    { __wsb: 1, kind: "event", event: 999, payload: {} },
+  ];
+  for (const frame of malformedFrames) {
+    rawWorker.onmessage?.({ data: frame });
+  }
+  assert.deepEqual(events, []);
+  const res = await sandbox.call("ping", { v: "ok" });
+  assert.equal(res, "pong:ok");
+  sandbox.dispose("done");
+});

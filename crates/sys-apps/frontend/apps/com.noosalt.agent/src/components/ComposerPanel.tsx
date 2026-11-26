@@ -227,7 +227,6 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                       open={s().modelMenuOpen()}
                       onOpenChange={(open) => {
                         s().setModelMenuOpen(open);
-                        if (open) s().setSessionsMenuOpen(false);
                       }}
                       placement="top-start"
                       gutter={8}

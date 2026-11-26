@@ -99,7 +99,11 @@ function warmJetBrainsMono(): Promise<void> {
   return fontWarmupPromise;
 }
 
-export type SessionState = "connecting" | "ready" | "exited";
+export type PaneSessionStatus =
+  | { kind: "connecting" }
+  | { kind: "ready"; ptyId: number; lastWriteError?: string }
+  | { kind: "exited"; exitCode: number }
+  | { kind: "error"; message: string };
 
 export interface PaneSessionOptions {
   paneId: string;
@@ -115,9 +119,7 @@ export interface PaneSessionOptions {
 export interface PaneSession {
   readonly paneId: string;
   readonly hostEl: HTMLDivElement;
-  readonly state: Accessor<SessionState>;
-  readonly exitCode: Accessor<number | null>;
-  readonly errorMsg: Accessor<string | null>;
+  readonly status: Accessor<PaneSessionStatus>;
   readonly title: Accessor<string>;
   mount(slotEl: HTMLElement): void;
   fit(): void;
@@ -131,9 +133,9 @@ export interface PaneSession {
 }
 
 export function createPaneSession(options: PaneSessionOptions): PaneSession {
-  const [state, setState] = createSignal<SessionState>("connecting");
-  const [exitCode, setExitCode] = createSignal<number | null>(null);
-  const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+  const [status, setStatus] = createSignal<PaneSessionStatus>({
+    kind: "connecting",
+  });
   const [title, setTitle] = createSignal("");
 
   const hostEl = document.createElement("div");
@@ -197,14 +199,23 @@ export function createPaneSession(options: PaneSessionOptions): PaneSession {
           term.write(res.output);
         }
         if (res.status === "Exited") {
-          setExitCode(res.exitCode);
-          setState("exited");
+          setStatus({ kind: "exited", exitCode: res.exitCode });
           return;
         }
+        setStatus((prev) =>
+          prev.kind === "ready" && prev.lastWriteError !== undefined
+            ? { kind: "ready", ptyId: activePty }
+            : prev,
+        );
       }
     } catch (err) {
       if (!disposed) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        const message = err instanceof Error ? err.message : String(err);
+        setStatus((prev) =>
+          prev.kind === "ready"
+            ? { kind: "ready", ptyId: prev.ptyId, lastWriteError: message }
+            : { kind: "error", message },
+        );
       }
     } finally {
       flushing = false;
@@ -222,9 +233,7 @@ export function createPaneSession(options: PaneSessionOptions): PaneSession {
       await noosalt.shell.ptyClose(oldId).catch(() => {});
     }
     pendingChunks = [];
-    setErrorMsg(null);
-    setExitCode(null);
-    setState("connecting");
+    setStatus({ kind: "connecting" });
 
     try {
       await noosalt.ready();
@@ -247,24 +256,19 @@ export function createPaneSession(options: PaneSessionOptions): PaneSession {
         term.write(opened.output);
       }
       if (opened.status === "Exited") {
-        setExitCode(opened.exitCode);
-        setState("exited");
+        setStatus({ kind: "exited", exitCode: opened.exitCode });
       } else {
-        setState("ready");
+        setStatus({ kind: "ready", ptyId: opened.ptyId });
       }
       term.focus();
     } catch (err) {
       if (disposed) return;
-      if (isNoosaltError(err, "Unsupported")) {
-        setErrorMsg(options.getUnsupportedMessage());
-      } else {
-        setErrorMsg(
-          err instanceof Error && err.message
-            ? err.message
-            : options.getOpenErrorMessage(),
-        );
-      }
-      setState("exited");
+      const message = isNoosaltError(err, "Unsupported")
+        ? options.getUnsupportedMessage()
+        : err instanceof Error && err.message
+          ? err.message
+          : options.getOpenErrorMessage();
+      setStatus({ kind: "error", message });
     }
   }
 
@@ -279,7 +283,7 @@ export function createPaneSession(options: PaneSessionOptions): PaneSession {
   });
 
   const dataSub = term.onData((data) => {
-    if (ptyId === null || state() === "exited") return;
+    if (ptyId === null || status().kind !== "ready") return;
     pendingChunks.push(encoder.encode(data));
     void flushInputQueue();
   });
@@ -332,9 +336,7 @@ export function createPaneSession(options: PaneSessionOptions): PaneSession {
   return {
     paneId: options.paneId,
     hostEl,
-    state,
-    exitCode,
-    errorMsg,
+    status,
     title,
     mount(slotEl: HTMLElement) {
       if (disposed) return;

@@ -9,11 +9,13 @@ import {
 } from "@noosalt/ui";
 import type { AgentMessages } from "../locales";
 import type {
+  ApprovalRequestRecord,
   DelegationRecord,
+  PlanApprovalRequestRecord,
   QueuedInputItem,
   RetryStatus,
-  RuntimeRequestRecord,
   RuntimeRequestResolution,
+  UserInputRequestRecord,
 } from "../domain/types";
 import { ApprovalCard } from "./ToolCard";
 import { AskUserPanel, ProposedPlanCard } from "./RuntimeRequestPanels";
@@ -21,14 +23,14 @@ import { AskUserPanel, ProposedPlanCard } from "./RuntimeRequestPanels";
 export function ComposerBannerStack(props: {
   extensionStatuses: Array<{ key: string; text: string }>;
   runningSubagents: DelegationRecord[];
-  pendingChildApprovals: RuntimeRequestRecord[];
-  pendingUserInputRequest: RuntimeRequestRecord | null;
-  pendingPlanApprovalRequest: RuntimeRequestRecord | null;
+  pendingChildApprovals: ApprovalRequestRecord[];
+  pendingUserInputRequest: UserInputRequestRecord | null;
+  pendingPlanApprovalRequest: PlanApprovalRequestRecord | null;
   retryStatus: RetryStatus | null;
   isCompacting: boolean;
   isDark?: boolean;
   hasHiddenMainApproval: boolean;
-  mainPendingApproval: RuntimeRequestRecord | null;
+  mainPendingApproval: ApprovalRequestRecord | null;
   queuedPrompts: QueuedInputItem[];
   queueHeld: boolean;
   t: () => AgentMessages;
@@ -64,17 +66,9 @@ export function ComposerBannerStack(props: {
     setChildApprovalIdx((i) => (i + delta + len) % len);
   };
 
-  const childToolName = () => {
-    const req = activeChildApproval();
-    if (!req || req.kind !== "approval") return "";
-    return "toolName" in req.payload ? req.payload.toolName : "";
-  };
+  const childToolName = () => activeChildApproval()?.payload.toolName ?? "";
 
-  const mainToolName = () => {
-    const req = props.mainPendingApproval;
-    if (!req || req.kind !== "approval") return "";
-    return "toolName" in req.payload ? req.payload.toolName : "";
-  };
+  const mainToolName = () => props.mainPendingApproval?.payload.toolName ?? "";
 
   const hasAnyBanner = () =>
     Boolean(props.pendingUserInputRequest) ||
@@ -110,15 +104,13 @@ export function ComposerBannerStack(props: {
 
         <Show when={props.pendingPlanApprovalRequest}>
           {(req) => (
-            <Show when={"planId" in req().payload}>
-              <ProposedPlanCard
-                request={req()}
-                payload={req().payload as any}
-                isDark={props.isDark}
-                t={props.t}
-                onResolve={(res) => props.onResolveRequest(req().requestId, res)}
-              />
-            </Show>
+            <ProposedPlanCard
+              request={req()}
+              payload={req().payload}
+              isDark={props.isDark}
+              t={props.t}
+              onResolve={(res) => props.onResolveRequest(req().requestId, res)}
+            />
           )}
         </Show>
 

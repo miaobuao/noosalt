@@ -14,7 +14,7 @@ import {
 test("decodeDocumentBytes handles UTF-8 LF, CRLF, BOM, and round-trip encoding", () => {
   const lfBytes = new TextEncoder().encode("alpha\nbeta\n");
   const lfDoc = decodeDocumentBytes(lfBytes);
-  assert.equal(lfDoc.isBinary, false);
+  assert.equal(lfDoc.kind, "text");
   assert.equal(lfDoc.eol, "LF");
   assert.equal(lfDoc.hasBom, false);
   assert.equal(lfDoc.text, "alpha\nbeta\n");
@@ -25,7 +25,7 @@ test("decodeDocumentBytes handles UTF-8 LF, CRLF, BOM, and round-trip encoding",
 
   const crlfBytes = new TextEncoder().encode("one\r\ntwo\r\nthree");
   const crlfDoc = decodeDocumentBytes(crlfBytes);
-  assert.equal(crlfDoc.isBinary, false);
+  assert.equal(crlfDoc.kind, "text");
   assert.equal(crlfDoc.eol, "CRLF");
   assert.equal(crlfDoc.text, "one\ntwo\nthree");
   assert.deepEqual(
@@ -38,7 +38,7 @@ test("decodeDocumentBytes handles UTF-8 LF, CRLF, BOM, and round-trip encoding",
   bomBytes.set([0xef, 0xbb, 0xbf], 0);
   bomBytes.set(bomBody, 3);
   const bomDoc = decodeDocumentBytes(bomBytes);
-  assert.equal(bomDoc.isBinary, false);
+  assert.equal(bomDoc.kind, "text");
   assert.equal(bomDoc.hasBom, true);
   assert.equal(bomDoc.eol, "CRLF");
   assert.equal(bomDoc.text, "你好\n世界");
@@ -50,10 +50,10 @@ test("decodeDocumentBytes handles UTF-8 LF, CRLF, BOM, and round-trip encoding",
 
 test("decodeDocumentBytes flags NUL bytes and invalid UTF-8 as binary", () => {
   const nulBytes = new Uint8Array([0x61, 0x00, 0x62]);
-  assert.equal(decodeDocumentBytes(nulBytes).isBinary, true);
+  assert.equal(decodeDocumentBytes(nulBytes).kind, "binary");
 
   const invalidUtf8 = new Uint8Array([0xff, 0xfe, 0xfd]);
-  assert.equal(decodeDocumentBytes(invalidUtf8).isBinary, true);
+  assert.equal(decodeDocumentBytes(invalidUtf8).kind, "binary");
 });
 
 test("parseGotoInput and formatByteSize handle edge cases", () => {

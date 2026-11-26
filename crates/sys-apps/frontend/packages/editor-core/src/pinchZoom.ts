@@ -93,10 +93,8 @@ export function attachPinchFontZoom(
   const prevTouchAction = el.style.touchAction;
   el.style.touchAction = "pan-x pan-y";
 
-  let pinching = false;
-  let startDistance = 0;
-  let startFontSize = opts.getFontSize();
-  let lastAppliedSize = startFontSize;
+  let activePinch: { startDistance: number; startFontSize: number } | null = null;
+  let lastAppliedSize = opts.getFontSize();
   let wheelAccumulator = 0;
 
   const applySize = (nextSize: number) => {
@@ -111,33 +109,31 @@ export function attachPinchFontZoom(
     if (e.touches.length === 2) {
       const dist = touchPairDistance(e.touches);
       if (dist > 0) {
-        pinching = true;
-        startDistance = dist;
-        startFontSize = opts.getFontSize();
-        lastAppliedSize = startFontSize;
+        const current = opts.getFontSize();
+        activePinch = { startDistance: dist, startFontSize: current };
+        lastAppliedSize = current;
       }
-    } else if (pinching) {
-      pinching = false;
+    } else if (activePinch !== null) {
+      activePinch = null;
     }
   };
 
   const onTouchMove = (e: TouchEvent) => {
     if (e.touches.length !== 2) {
-      if (pinching) pinching = false;
+      if (activePinch !== null) activePinch = null;
       return;
     }
     const dist = touchPairDistance(e.touches);
     if (dist <= 0) return;
-    if (!pinching || startDistance <= 0) {
-      pinching = true;
-      startDistance = dist;
-      startFontSize = opts.getFontSize();
-      lastAppliedSize = startFontSize;
+    if (activePinch === null) {
+      const current = opts.getFontSize();
+      activePinch = { startDistance: dist, startFontSize: current };
+      lastAppliedSize = current;
     }
     e.preventDefault();
     const nextSize = computePinchedFontSize(
-      startFontSize,
-      startDistance,
+      activePinch.startFontSize,
+      activePinch.startDistance,
       dist,
       opts.min,
       opts.max,
@@ -147,8 +143,7 @@ export function attachPinchFontZoom(
 
   const onTouchEnd = (e: TouchEvent) => {
     if (e.touches.length < 2) {
-      pinching = false;
-      startDistance = 0;
+      activePinch = null;
     }
   };
 

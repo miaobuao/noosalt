@@ -269,14 +269,14 @@ test("strips AbortSignal from RPC params in saveAs, requestMount, spawn, grantMo
   const inviteAc = new AbortController();
   const inviteP = api.members.createInvite({
     role: "Editor",
-    maxUses: 1,
+    audience: { kind: "open", maxUses: 1 },
     signal: inviteAc.signal,
   });
   await Promise.resolve();
   assert.equal(port.sent.length, 5);
   assert.equal("signal" in port.sent[4].payload.params, false);
   assert.equal(port.sent[4].payload.params.role, "Editor");
-  assert.equal(port.sent[4].payload.params.maxUses, 1);
+  assert.deepEqual(port.sent[4].payload.params.audience, { kind: "open", maxUses: 1 });
   inviteAc.abort();
   await assert.rejects(inviteP, (err) => err.name === "NoosaltError" && err.code === "Cancelled");
 });
@@ -370,7 +370,7 @@ test("native loopback transport uses binary framing, X-Noosalt-Token, replaceSta
             ok: true,
             binaryMode: "field",
             binaryKey: "output",
-            result: { status: "Idle", exitCode: null },
+            result: { status: "Idle" },
           },
           new Uint8Array([111, 107]),
         );
@@ -498,6 +498,7 @@ test("native loopback transport uses binary framing, X-Noosalt-Token, replaceSta
 
   const ptyRes = await api.shell.ptyWrite(1, new Uint8Array([108, 115, 10]));
   assert.equal(ptyRes.status, "Idle");
+  assert.equal("exitCode" in ptyRes, false, "Idle PTY result must omit exitCode");
   assert.deepEqual(Array.from(ptyRes.output), [111, 107]);
 
   const picked = await api.sys.pickFiles();

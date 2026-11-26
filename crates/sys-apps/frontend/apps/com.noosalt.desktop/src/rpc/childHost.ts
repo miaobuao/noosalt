@@ -36,18 +36,13 @@ export class NoosaltAppElement extends BaseHtmlElement {
     iframe.setAttribute("data-pid", String(launchResult.pid));
     iframe.setAttribute("data-session-id", String(launchResult.pid));
 
-    if (typeof launchResult.launchUrl === "string" && launchResult.launchUrl.length > 0) {
+    if (launchResult.transport.kind === "native") {
       iframe.setAttribute("sandbox", "allow-scripts allow-same-origin");
       iframe.setAttribute("referrerpolicy", "no-referrer");
-      iframe.src = launchResult.launchUrl;
-    } else if (
-      typeof launchResult.attachNonce === "string" &&
-      launchResult.attachNonce.length > 0
-    ) {
-      iframe.setAttribute("sandbox", "allow-scripts");
-      iframe.srcdoc = buildWebAttachBootstrapHtml(launchResult.attachNonce);
+      iframe.src = launchResult.transport.launchUrl;
     } else {
       iframe.setAttribute("sandbox", "allow-scripts");
+      iframe.srcdoc = buildWebAttachBootstrapHtml(launchResult.transport.attachNonce);
     }
 
     this.appendChild(iframe);

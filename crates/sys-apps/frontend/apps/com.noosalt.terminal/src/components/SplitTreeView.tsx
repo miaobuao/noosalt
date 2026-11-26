@@ -21,7 +21,14 @@ import {
   type SplitNode,
 } from "../layoutTree";
 import type { TerminalDict } from "../locales";
-import type { PaneSession } from "../paneSession";
+import type { PaneSession, PaneSessionStatus } from "../paneSession";
+
+function dictExitLabel(
+  status: PaneSessionStatus | undefined,
+  dict: TerminalDict,
+): string {
+  return dict.exited(status?.kind === "exited" ? status.exitCode : null);
+}
 
 export interface SplitTreeViewProps {
   node: LayoutNode;
@@ -69,18 +76,31 @@ function PaneLeafView(props: PaneLeafViewProps) {
     }
   });
 
+  const sessionStatus = () => props.session?.status();
+  const isStopped = () => {
+    const st = sessionStatus();
+    return st?.kind === "exited" || st?.kind === "error";
+  };
+  const bannerError = () => {
+    const st = sessionStatus();
+    if (!st) return null;
+    if (st.kind === "error") return st.message;
+    if (st.kind === "ready" && st.lastWriteError) return st.lastWriteError;
+    return null;
+  };
+
   const showHeader = createMemo(
     () =>
       props.paneCount > 1 ||
       props.isZoomed ||
-      props.session?.state() === "exited" ||
-      props.session?.errorMsg() !== null,
+      isStopped() ||
+      bannerError() !== null,
   );
 
   const statusDotClass = createMemo(() => {
-    const st = props.session?.state();
-    if (st === "exited") return "bg-ns-error";
-    if (st === "connecting") return "bg-ns-primary animate-pulse";
+    const st = sessionStatus();
+    if (!st || st.kind === "connecting") return "bg-ns-primary animate-pulse";
+    if (st.kind === "exited" || st.kind === "error") return "bg-ns-error";
     return isActive() ? "bg-ns-success" : "bg-ns-outline";
   });
 
@@ -116,15 +136,16 @@ function PaneLeafView(props: PaneLeafViewProps) {
                 {props.dict.zoomedBadge}
               </span>
             </Show>
-            <Show when={props.session?.state() === "exited"}>
+            <Show when={isStopped()}>
               <span class="ns-truncate text-[11px] text-ns-error">
-                · {props.dict.exited(props.session?.exitCode() ?? null)}
+                ·{" "}
+                {dictExitLabel(sessionStatus(), props.dict)}
               </span>
             </Show>
           </div>
 
           <div class="flex shrink-0 items-center gap-0.5">
-            <Show when={props.session?.state() === "exited"}>
+            <Show when={isStopped()}>
               <button
                 type="button"
                 class={paneMicroBtnClass}
@@ -206,7 +227,7 @@ function PaneLeafView(props: PaneLeafViewProps) {
         </div>
       </Show>
 
-      <Show when={props.session?.errorMsg()}>
+      <Show when={bannerError()}>
         {(msg) => (
           <div class="border-b border-ns-border bg-ns-error-container/35 px-3 py-1.5 text-[12px] text-ns-error">
             {msg()}

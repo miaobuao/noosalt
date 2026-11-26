@@ -41,10 +41,11 @@ export interface FileRowProps {
 export function FileRow(props: FileRowProps) {
   const isDir = () => props.item.kind === "Directory";
   const policyLabel = () => {
-    if (props.item.writePolicy === "managers_only") {
+    const policy = props.item.writePolicy;
+    if (policy === "managers_only") {
       return props.dict.policyBadgeManagers;
     }
-    if (props.item.writePolicy === "author_only") {
+    if (policy === "author_only") {
       return props.dict.policyBadgeAuthor;
     }
     return null;

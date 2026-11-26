@@ -1,8 +1,8 @@
 import type {
   CallOptions,
+  DomainsServiceConnection,
   MemberInfo,
   NoosaltApi,
-  NoosaltServiceConnection,
   VfsLogEvent,
 } from "@noosalt/sdk";
 import {
@@ -15,6 +15,8 @@ import {
   type ConversationReceiptWatermark,
   type ConversationReceiptsResult,
   type ConversationSummary,
+  type PrivateConversationSummary,
+  type SpaceChannelSummary,
 } from "./chatModel.ts";
 
 export const CHAT_APP_TAG = "com.noosalt.chat";
@@ -24,12 +26,12 @@ const textDecoder = new TextDecoder();
 const HEX_64_RE = /^[0-9a-f]{64}$/;
 
 const mountedChildCacheByConn = new WeakMap<
-  NoosaltServiceConnection,
+  DomainsServiceConnection,
   Map<string, { mountPoint: string; writable: boolean }>
 >();
 
 function getMountedChildCache(
-  conn: NoosaltServiceConnection,
+  conn: DomainsServiceConnection,
 ): Map<string, { mountPoint: string; writable: boolean }> {
   let map = mountedChildCacheByConn.get(conn);
   if (!map) {
@@ -73,25 +75,6 @@ export type ChatVfs = Pick<
   NoosaltApi["vfs"],
   "mkdir" | "readdir" | "readText" | "writeText" | "createLog" | "appendLog" | "readLog"
 >;
-
-interface DomainMemberSnap {
-  userHex: string;
-  role: string;
-}
-
-export interface DomainSnapshot {
-  domainHex: string;
-  parentDomainHex?: string | null;
-  ownerHex?: string;
-  label?: string | null;
-  appTag?: string | null;
-  mountPoint?: string | null;
-  members?: DomainMemberSnap[];
-  frozen?: boolean;
-  parentAccessBlocked?: boolean;
-  removedMembers?: string[];
-  cryptoReady?: boolean;
-}
 
 interface ChannelMetaV1 {
   schema_version: 1;
@@ -146,7 +129,7 @@ function parseLogEventToMessage(
   selfUserHex?: string,
   nowMs = Date.now(),
 ): ConversationMessage | null {
-  if (ev.redacted || !ev.body || ev.body.byteLength === 0) {
+  if (ev.redacted || ev.body.byteLength === 0) {
     return null;
   }
   try {
@@ -212,7 +195,7 @@ async function ensureGeneralChannel(
 
 export async function listAllConversations(params: {
   vfs: ChatVfs;
-  domainsConn: NoosaltServiceConnection;
+  domainsConn: DomainsServiceConnection;
   spaceHex: string;
   canWriteSpace: boolean;
   members: MemberInfo[];
@@ -228,8 +211,6 @@ export async function listAllConversations(params: {
     const entries = await vfs.readdir(SPACE_CHANNELS_ROOT);
     for (const entry of entries) {
       if (entry.kind !== "Directory") continue;
-      // D7: Space channel conversationId is strictly derived from the directory slug;
-      // reject invalid/spoofed names and NEVER trust editable meta.json conversationId!
       if (
         !entry.name ||
         entry.name === "." ||
@@ -259,26 +240,22 @@ export async function listAllConversations(params: {
       out.push({
         conversationId,
         kind: "SpaceChannel",
-        domainHex: spaceHex,
         parentSpaceHex: spaceHex,
         rootPath,
         title,
         participantUserHexes: memberHexes,
         createdAtMs,
-        parentAccessBlocked: false,
-        removedParticipantHexes: [],
       });
     }
   } catch (err) {
     if (!isNotFoundError(err)) {
       throw err;
     }
-    // No channels directory yet (e.g., viewer in empty space).
   }
 
   // 2. Private DM & Group child domains via com.noosalt.domains@1
   const mountCache = getMountedChildCache(domainsConn);
-  const res = await domainsConn.call<{ domains?: DomainSnapshot[] }>("listChildren", {
+  const res = await domainsConn.call("listChildren", {
     appTag: CHAT_APP_TAG,
   });
   const children = Array.isArray(res?.domains) ? res.domains : [];
@@ -290,13 +267,10 @@ export async function listAllConversations(params: {
     let mountPoint = cached?.mountPoint || child.mountPoint || `/domains/${domainHex}`;
     if (!cached || cached.writable !== desiredWritable) {
       try {
-        const mounted = await domainsConn.call<{ mountPoint?: string; writable?: boolean }>(
-          "mountChild",
-          {
-            domainHex,
-            writable: desiredWritable,
-          },
-        );
+        const mounted = await domainsConn.call("mountChild", {
+          domainHex,
+          writable: desiredWritable,
+        });
         if (mounted?.mountPoint) {
           mountPoint = mounted.mountPoint;
         }
@@ -312,7 +286,7 @@ export async function listAllConversations(params: {
     const participants = (child.members || []).map((m) =>
       String(m.userHex || "").trim().toLowerCase(),
     );
-    let kind: ConversationKind = participants.length <= 2 ? "Dm" : "PrivateGroup";
+    let kind: "Dm" | "PrivateGroup" = participants.length <= 2 ? "Dm" : "PrivateGroup";
     let title = child.label?.trim() || (kind === "Dm" ? "Direct Message" : "Private Group");
     let createdAtMs = 0;
     try {
@@ -372,7 +346,7 @@ export async function createSpaceChannel(params: {
   spaceHex: string;
   rawTitle: string;
   members: MemberInfo[];
-}): Promise<ConversationSummary> {
+}): Promise<SpaceChannelSummary> {
   const { vfs, spaceHex, rawTitle, members } = params;
   const slug = slugifyChannelName(rawTitle);
   const title = rawTitle.trim().startsWith("#") ? rawTitle.trim() : `#${rawTitle.trim() || slug}`;
@@ -415,30 +389,27 @@ export async function createSpaceChannel(params: {
   return {
     conversationId,
     kind: "SpaceChannel",
-    domainHex: spaceHex,
     parentSpaceHex: spaceHex,
     rootPath,
     title: resolvedTitle,
     participantUserHexes: members.map((m) => m.userHex.trim().toLowerCase()),
     createdAtMs,
-    parentAccessBlocked: false,
-    removedParticipantHexes: [],
   };
 }
 
 export async function createPrivateConversation(params: {
   vfs: ChatVfs;
-  domainsConn: NoosaltServiceConnection;
+  domainsConn: DomainsServiceConnection;
   spaceHex: string;
   kind: "Dm" | "PrivateGroup";
   title?: string | null;
   participantUserHexes: string[];
-}): Promise<ConversationSummary> {
+}): Promise<PrivateConversationSummary> {
   const { vfs, domainsConn, spaceHex, kind, participantUserHexes } = params;
   const label =
     (params.title || "").trim() ||
     (kind === "Dm" ? "Direct Message" : "Private Group");
-  const snap = await domainsConn.call<DomainSnapshot>("createChild", {
+  const snap = await domainsConn.call("createChild", {
     label,
     appTag: CHAT_APP_TAG,
     memberUserHexes: participantUserHexes,
@@ -581,20 +552,19 @@ export async function readConversationReceipts(
     if (!isNotFoundError(err)) {
       throw err;
     }
-    // Receipts directory not created yet.
   }
   return { delivered: read, read };
 }
 
 export async function writeConversationReadReceipt(
   vfs: ChatVfs,
-  conv: ConversationSummary,
+  conv: PrivateConversationSummary,
   selfUserHex: string,
   upToMessageId: string,
   upToSentAtMs: number,
 ): Promise<void> {
   const cleanSelf = selfUserHex.trim().toLowerCase();
-  if (!cleanSelf || conv.kind === "SpaceChannel" || conv.parentAccessBlocked) return;
+  if (!cleanSelf || conv.parentAccessBlocked) return;
   const receiptsDir = `${conv.rootPath}/receipts`;
   await ensureDir(vfs, receiptsDir);
   const record: ReceiptFileV1 = {

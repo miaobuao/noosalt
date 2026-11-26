@@ -62,8 +62,9 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = createSignal<boolean>(false);
   const [unpinnedAppIds, setUnpinnedAppIds] = createSignal<string[]>([]);
   const [prefsLoaded, setPrefsLoaded] = createSignal<boolean>(false);
-  const [quickSwitcherOpen, setQuickSwitcherOpen] = createSignal<boolean>(false);
-  const [permOpen, setPermOpen] = createSignal<boolean>(false);
+  const [activeOverlay, setActiveOverlay] = createSignal<
+    "none" | "quick-switcher" | "permissions"
+  >("none");
   const [interacting, setInteracting] = createSignal<boolean>(false);
   const [isNarrow, setIsNarrow] = createSignal<boolean>(false);
 
@@ -73,8 +74,7 @@ export function App() {
   const isMobileStack = () => isCompactHost() || isNarrow();
 
   function closeAllOverlays() {
-    setQuickSwitcherOpen(false);
-    setPermOpen(false);
+    setActiveOverlay("none");
   }
 
   let panesHostEl: HTMLDivElement | undefined;
@@ -266,10 +266,10 @@ export function App() {
             existing.setTarget(ev.target);
           }
           focusPane(existing.pid);
-          return;
         }
+        return;
       }
-      createPane(ev.process, ev.target || null);
+      createPane(ev.process, ev.target);
       return;
     }
     if (ev.kind === "target-updated") {
@@ -286,8 +286,8 @@ export function App() {
       return;
     }
     if (ev.kind === "navigate-back") {
-      if (quickSwitcherOpen()) {
-        setQuickSwitcherOpen(false);
+      if (activeOverlay() === "quick-switcher") {
+        setActiveOverlay("none");
         return;
       }
       if (isMobileStack()) {
@@ -316,8 +316,8 @@ export function App() {
     if (nextList.length < 2 && layoutMode() === "split") {
       setLayoutMode("single");
     }
-    if (nextList.length === 0) {
-      setPermOpen(false);
+    if (nextList.length === 0 && activeOverlay() === "permissions") {
+      setActiveOverlay("none");
     }
     if (activePid() === pid) {
       if (isMobileStack()) {
@@ -533,9 +533,9 @@ export function App() {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        const next = !quickSwitcherOpen();
-        closeAllOverlays();
-        setQuickSwitcherOpen(next);
+        setActiveOverlay((cur) =>
+          cur === "quick-switcher" ? "none" : "quick-switcher",
+        );
       }
     };
     document.addEventListener("keydown", onGlobalKeyDown);
@@ -669,7 +669,7 @@ export function App() {
             collapsed={sidebarCollapsed()}
             isNarrow={false}
             mobileOpen={false}
-            permOpen={permOpen()}
+            permOpen={activeOverlay() === "permissions"}
             dict={dict()}
             onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
             onCloseMobile={() => {}}
@@ -693,18 +693,19 @@ export function App() {
               closePane(pid).catch(() => {});
             }}
             onOpenQuickSwitcher={() => {
-              closeAllOverlays();
-              setQuickSwitcherOpen(true);
+              setActiveOverlay("quick-switcher");
             }}
             onSetLayout={(next) => {
               setLayoutMode(next);
             }}
             onTogglePerm={() => {
-              const next = !permOpen();
-              setQuickSwitcherOpen(false);
-              setPermOpen(next);
+              setActiveOverlay((cur) =>
+                cur === "permissions" ? "none" : "permissions",
+              );
             }}
-            onClosePerm={() => setPermOpen(false)}
+            onClosePerm={() => {
+              if (activeOverlay() === "permissions") setActiveOverlay("none");
+            }}
             onGrantDir={() => {
               grantDirectory().catch(() => {});
             }}
@@ -756,8 +757,7 @@ export function App() {
                 closePane(pid).catch(() => {});
               }}
               onOpenQuickSwitcher={() => {
-                closeAllOverlays();
-                setQuickSwitcherOpen(true);
+                setActiveOverlay("quick-switcher");
               }}
               onOpenAppStore={() => {
                 launchByAppId(PKG_APP_STORE).catch(() => {});
@@ -877,7 +877,7 @@ export function App() {
       </div>
 
       <QuickSwitcher
-        open={quickSwitcherOpen()}
+        open={activeOverlay() === "quick-switcher"}
         currentSpaceHex={env().spaceHex || ""}
         installed={visibleInstalled()}
         recommendedApps={recommendedApps()}
@@ -885,7 +885,9 @@ export function App() {
         activePid={activePid()}
         unpinnedSet={unpinnedSet()}
         dict={dict()}
-        onClose={() => setQuickSwitcherOpen(false)}
+        onClose={() => {
+          if (activeOverlay() === "quick-switcher") setActiveOverlay("none");
+        }}
         onLaunch={(app) => {
           closeAllOverlays();
           spawnPane(app, false).catch(() => {});

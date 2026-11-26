@@ -362,8 +362,8 @@ test("pure user-space chatStore manages Space channels, child-domain DMs/groups,
   };
 
   const members = [
-    { userHex: alice, role: "Owner", isOwner: true },
-    { userHex: bob, role: "Editor", isOwner: false },
+    { userHex: alice, role: "Owner" },
+    { userHex: bob, role: "Editor" },
   ];
 
   // Auto-creates #general on first list
@@ -438,19 +438,23 @@ test("draftStore isolates per-conversation drafts across DM and channel and surv
   await saveComposerDraft(
     vfs,
     dmId,
-    { text: "top secret dm text", attachment: { name: "confidential.bin", bytes: privateBytes } },
+    {
+      text: "top secret dm text",
+      attachment: { kind: "ready", file: { name: "confidential.bin", bytes: privateBytes } },
+    },
     10,
   );
-  await saveComposerDraft(vfs, channelId, { text: "public hello", attachment: null }, 10);
+  await saveComposerDraft(vfs, channelId, { text: "public hello", attachment: { kind: "none" } }, 10);
 
   const reloaded = await loadAllPersistedDrafts(vfs);
   assert.equal(reloaded.composerByConv[dmId]?.text, "top secret dm text");
-  assert.deepEqual(reloaded.composerByConv[dmId]?.attachment?.bytes, privateBytes);
+  assert.equal(reloaded.composerByConv[dmId]?.attachment.kind, "ready");
+  assert.deepEqual(reloaded.composerByConv[dmId]?.attachment.file.bytes, privateBytes);
   assert.equal(reloaded.composerByConv[channelId]?.text, "public hello");
   assert.equal(hasDraftContent(reloaded.composerByConv[dmId]), true);
-  assert.equal(hasDraftContent({ text: "   ", attachment: null }), false);
+  assert.equal(hasDraftContent({ text: "   ", attachment: { kind: "none" } }), false);
 
-  await saveComposerDraft(vfs, dmId, { text: "text only now", attachment: null }, 10);
+  await saveComposerDraft(vfs, dmId, { text: "text only now", attachment: { kind: "none" } }, 10);
   assert.equal(
     Array.from(vfs.files.keys()).some((k) => k.includes(".part.")),
     false,
@@ -469,7 +473,7 @@ test("draftStore persists failed outgoing drafts with attachments, reconciles in
   await saveComposerDraft(
     baseVfs,
     convId,
-    { text: "v1", attachment: { name: "v1.bin", bytes: origBytes } },
+    { text: "v1", attachment: { kind: "ready", file: { name: "v1.bin", bytes: origBytes } } },
     2,
   );
   await baseVfs.writeText(`${DRAFTS_DIR}/d_corrupt.json`, "{not valid json");
@@ -485,7 +489,7 @@ test("draftStore persists failed outgoing drafts with attachments, reconciles in
       conversationId: convId,
       clientMessageId: "m_crash_window_1",
       body: "v1",
-      attachment: { name: "v1.bin", bytes: origBytes },
+      attachment: { kind: "ready", file: { name: "v1.bin", bytes: origBytes } },
       errorMessage: "",
     },
     2,
@@ -496,7 +500,7 @@ test("draftStore persists failed outgoing drafts with attachments, reconciles in
       conversationId: convId,
       clientMessageId: "m_crash_window_1",
       body: "v1",
-      attachment: { name: "v1.bin", bytes: origBytes },
+      attachment: { kind: "ready", file: { name: "v1.bin", bytes: origBytes } },
       errorMessage: "",
     },
     2,
@@ -507,8 +511,10 @@ test("draftStore persists failed outgoing drafts with attachments, reconciles in
   assert.ok(failedChunkKey);
   baseVfs.files.delete(failedChunkKey);
   const corrupted = await loadAllPersistedDrafts(baseVfs);
-  assert.equal(corrupted.failedDrafts[0]?.attachmentCorrupt, true);
-  assert.equal(corrupted.failedDrafts[0]?.corruptAttachmentName, "v1.bin");
+  assert.deepEqual(corrupted.failedDrafts[0]?.attachment, {
+    kind: "corrupt",
+    name: "v1.bin",
+  });
   await deleteFailedDraft(baseVfs, "m_crash_window_1");
 });
 
@@ -786,8 +792,8 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
   };
 
   const members = [
-    { userHex: alice, role: "Owner", isOwner: true },
-    { userHex: bob, role: "Editor", isOwner: false },
+    { userHex: alice, role: "Owner" },
+    { userHex: bob, role: "Editor" },
   ];
 
   // Repeated listAllConversations must cache mountChild instead of remounting every refresh

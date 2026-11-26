@@ -3161,3 +3161,106 @@ test("Third-party library replacements: diff, minimatch, minisearch, pi-schema, 
   assert.equal(inferMimeType("index.ts"), "text/typescript");
   assert.equal(inferMimeType("main.rs"), "text/rust");
 });
+
+test("parseThreadEventsJsonl strictly validates all ThreadEvent variants and rejects malformed records", () => {
+  const basePolicy = {
+    runtimeMode: "auto",
+    interactionMode: "default",
+    maxDelegationDepth: 2,
+  };
+  const validLines = [
+    JSON.stringify({
+      id: "ev_1",
+      ts: 100,
+      type: "thread.created",
+      threadId: "thr_1",
+      title: "Root Thread",
+      createdBy: "user",
+      origin: { kind: "root", rootThreadId: "thr_1" },
+      policy: basePolicy,
+    }),
+    JSON.stringify({
+      id: "ev_2",
+      ts: 101,
+      type: "run.transition",
+      runId: "run_1",
+      trigger: "user",
+      status: "failed",
+      error: "network error",
+    }),
+    JSON.stringify({
+      id: "ev_3",
+      ts: 102,
+      type: "delegation.transition",
+      taskId: "task_1",
+      childThreadId: "thr_child_1",
+      title: "Child Task",
+      policy: basePolicy,
+      task: "work",
+      mode: "async",
+      status: "completed",
+      workState: "result_available",
+      summary: "done",
+      delivered: true,
+      deliveredVia: "wake",
+    }),
+  ];
+  const invalidLines = [
+    // Unknown event type
+    JSON.stringify({ id: "bad_1", ts: 103, type: "unknown.event" }),
+    // Missing message on item.assistant
+    JSON.stringify({ id: "bad_2", ts: 104, type: "item.assistant" }),
+    // Mismatched kind/payload on request.opened (approval missing toolName)
+    JSON.stringify({
+      id: "bad_3",
+      ts: 105,
+      type: "request.opened",
+      requestId: "req_1",
+      kind: "approval",
+      responseCapability: "live",
+      payload: { planId: "p1", title: "Plan", path: "/p.md", markdown: "#" },
+    }),
+    // Failed run.transition missing required error string
+    JSON.stringify({
+      id: "bad_4",
+      ts: 106,
+      type: "run.transition",
+      runId: "run_2",
+      trigger: "user",
+      status: "failed",
+    }),
+    // Invalid delegation.transition delivered/deliveredVia combination
+    JSON.stringify({
+      id: "bad_5",
+      ts: 107,
+      type: "delegation.transition",
+      taskId: "task_2",
+      childThreadId: "thr_child_2",
+      title: "Child 2",
+      policy: basePolicy,
+      task: "work",
+      mode: "async",
+      status: "completed",
+      workState: "result_available",
+      delivered: true,
+      deliveredVia: null,
+    }),
+    // Invalid fork origin missing parentThreadId
+    JSON.stringify({
+      id: "bad_6",
+      ts: 108,
+      type: "thread.created",
+      threadId: "thr_2",
+      title: "Forked",
+      createdBy: "user",
+      origin: { kind: "fork", rootThreadId: "thr_1" },
+      policy: basePolicy,
+    }),
+  ];
+
+  const parsed = parseThreadEventsJsonl([...validLines, ...invalidLines].join("\n"));
+  assert.deepEqual(
+    parsed.map((ev) => ev.id),
+    ["ev_1", "ev_2", "ev_3"],
+  );
+});
