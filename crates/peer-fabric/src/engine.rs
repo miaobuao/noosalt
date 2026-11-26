@@ -59,6 +59,7 @@ pub(crate) enum FabricBucket {
     DropCursors = 4,
     PendingDeps = 5,
     OfflineObl = 6,
+    DropGapSync = 7,
 }
 
 const SCAN_PAGE_LIMIT: NonZeroU32 = match NonZeroU32::new(256) {
@@ -1821,10 +1822,11 @@ impl FabricNode {
         Ok(())
     }
 
-    /// Reconciles all pending durable `SyncObligation`s across known peers (recovers from offline
-    /// partition, crash/restart, and silent Gossip drops without `Lagged`).
+    /// Reconciles all pending durable `SyncObligation`s and persisted Drop gap-recovery domains
+    /// across known peers (recovers from offline partition, crash/restart, Drop TTL gaps, and
+    /// silent Gossip drops without `Lagged`).
     pub async fn reconcile_obligations(&self) -> Result<(), FabricError> {
-        let (domains, peers): (BTreeSet<AccessDomainId>, Vec<EndpointId>) = {
+        let (mut domains, peers): (BTreeSet<AccessDomainId>, Vec<EndpointId>) = {
             let st = self
                 .state
                 .lock()
@@ -1838,11 +1840,17 @@ impl FabricNode {
             let peers = st.known_peers.iter().copied().collect();
             (domains, peers)
         };
+        let gap_domains = self.pending_drop_gap_sync_domains();
+        domains.extend(gap_domains.iter().copied());
         for domain in domains {
+            let mut synced_any = false;
             for &peer in &peers {
-                if let Err(err) = self.sync_with_peer(peer, domain).await {
-                    let _ = err;
+                if self.sync_with_peer(peer, domain).await.is_ok() {
+                    synced_any = true;
                 }
+            }
+            if synced_any && gap_domains.contains(&domain) {
+                self.clear_drop_gap_sync_domain(domain).await?;
             }
         }
         Ok(())

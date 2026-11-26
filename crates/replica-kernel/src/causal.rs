@@ -1299,6 +1299,10 @@ pub struct Kernel {
     phase_secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret>,
     objects: BTreeMap<(AccessDomainId, ObjectId), ObjectState>,
     record_states: BTreeMap<RecordId, RecordAdmissionState>,
+    /// Tracks missing parent dependencies for `PendingDependency` records so that rejecting
+    /// or `HistorySeal`-evicting a parent transitively resolves orphaned children instead of
+    /// permanently wedging node-wide conservative GC.
+    pending_parent_deps: BTreeMap<RecordId, Vec<RecordId>>,
     local_works: Vec<LocalWorkEntry>,
     retention_pins: BTreeMap<RecordId, RetentionPin>,
     history_retained_chunks: BTreeSet<BlobChunkId>,
@@ -1452,6 +1456,46 @@ impl Kernel {
         self.retention_root_generation
     }
 
+    /// Marks `rid` as `DeterministicallyRejected` and transitively resolves any queued
+    /// `PendingDependency` children waiting on `rid` so rejected/evicted parents can never
+    /// permanently paralyze conservative GC.
+    fn mark_deterministically_rejected(&mut self, rid: RecordId) {
+        let mut queue = vec![rid];
+        while let Some(rejected) = queue.pop() {
+            self.record_states
+                .insert(rejected, RecordAdmissionState::DeterministicallyRejected);
+            self.pending_parent_deps.remove(&rejected);
+            let dependents: Vec<RecordId> = self
+                .pending_parent_deps
+                .iter()
+                .filter_map(|(&child, parents)| parents.contains(&rejected).then_some(child))
+                .collect();
+            for child in dependents {
+                self.pending_parent_deps.remove(&child);
+                queue.push(child);
+            }
+        }
+    }
+
+    fn mark_pending_dependency(
+        &mut self,
+        rid: RecordId,
+        domain: AccessDomainId,
+        policy_phase: DomainControlId,
+        missing_parents: Vec<RecordId>,
+    ) {
+        self.record_states.insert(
+            rid,
+            RecordAdmissionState::PendingDependency {
+                domain,
+                policy_phase,
+            },
+        );
+        if !missing_parents.is_empty() {
+            self.pending_parent_deps.insert(rid, missing_parents);
+        }
+    }
+
     pub fn apply_user_control(&mut self, record: UserControlRecordV1) -> Result<(), KernelError> {
         self.users.entry(record.user).or_default().apply(record)
     }
@@ -1536,6 +1580,7 @@ impl Kernel {
             return;
         }
         let mut empty_objects = Vec::new();
+        let mut all_evicted = Vec::new();
         for (&(d, obj_id), obj) in &mut self.objects {
             if d != domain_id {
                 continue;
@@ -1569,8 +1614,7 @@ impl Kernel {
             for rid in &evicted {
                 obj.admitted_records.remove(rid);
                 obj.genesis_record_ids.remove(rid);
-                self.record_states
-                    .insert(*rid, RecordAdmissionState::DeterministicallyRejected);
+                all_evicted.push(*rid);
             }
             if obj.genesis_record_ids.is_empty() || obj.admitted_records.is_empty() {
                 empty_objects.push((d, obj_id));
@@ -1580,6 +1624,9 @@ impl Kernel {
         }
         for key in empty_objects {
             self.objects.remove(&key);
+        }
+        for rid in all_evicted {
+            self.mark_deterministically_rejected(rid);
         }
         // Prune stale `PendingDependency` entries whose phase is now sealed so they never
         // permanently paralyze node-wide conservative GC.
@@ -1598,9 +1645,22 @@ impl Kernel {
         for (rid, is_allowed) in resolved_pending {
             if is_allowed {
                 self.record_states.remove(&rid);
+                self.pending_parent_deps.remove(&rid);
             } else {
-                self.record_states
-                    .insert(rid, RecordAdmissionState::DeterministicallyRejected);
+                self.mark_deterministically_rejected(rid);
+            }
+        }
+        // Clear any prior pre-seal `DeterministicallyRejected` cache (e.g. `DeviceRetired` before
+        // seal arrival) for records explicitly authorized by an authoritative `HistorySeal` so
+        // reverse-order historical catchup (`child` before `parent`) returns `PendingDependency`
+        // instead of spuriously rejecting `child`.
+        for allowed in sealed_phases.values() {
+            for &rid in allowed.iter() {
+                if self.record_states.get(&rid)
+                    == Some(&RecordAdmissionState::DeterministicallyRejected)
+                {
+                    self.record_states.remove(&rid);
+                }
             }
         }
     }
@@ -1777,17 +1837,11 @@ impl Kernel {
             };
         }
 
-        // 1. Outer signature + user existence check
+        // 1. Outer signature check
         if let Err(err) = record.verify_outer_signature() {
-            self.record_states
-                .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
+            self.mark_deterministically_rejected(record_id);
             return AcceptOutcome::DeterministicallyRejected(err);
         }
-        let Some(user_state) = self.users.get(&record.context.author.user).cloned() else {
-            self.record_states
-                .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
-            return AcceptOutcome::DeterministicallyRejected(KernelError::UnknownUser);
-        };
 
         let Some(domain) = self.domains.get(&record.context.domain).cloned() else {
             // Do NOT pollute `record_states` for unknown domains (prevents cross-domain GC paralysis);
@@ -1807,12 +1861,11 @@ impl Kernel {
         // Never let a non-member of `domain` poison `record_states` with an unresolvable `PendingDependency`!
         if !domain.has_control(record.context.policy_phase) {
             if domain.was_user_ever_member(record.context.author.user) {
-                self.record_states.insert(
+                self.mark_pending_dependency(
                     record_id,
-                    RecordAdmissionState::PendingDependency {
-                        domain: record.context.domain,
-                        policy_phase: record.context.policy_phase,
-                    },
+                    record.context.domain,
+                    record.context.policy_phase,
+                    Vec::new(),
                 );
             }
             return AcceptOutcome::PendingDependency {
@@ -1820,6 +1873,19 @@ impl Kernel {
                 missing_parents: Vec::new(),
             };
         }
+
+        let Some(user_state) = self.users.get(&record.context.author.user).cloned() else {
+            if domain.was_user_ever_member(record.context.author.user) {
+                // Legitimate domain member whose UserControl chain hasn't arrived yet: stage
+                // as PendingDependency instead of falsely poisoning record_states with UnknownUser!
+                return AcceptOutcome::PendingDependency {
+                    record_id,
+                    missing_parents: Vec::new(),
+                };
+            }
+            self.mark_deterministically_rejected(record_id);
+            return AcceptOutcome::DeterministicallyRejected(KernelError::UnknownUser);
+        };
 
         // 2. Explicit `HistorySeal` & Frozen / Pre-Rotation Barrier adjudication (separated by Local vs Remote!)
         // D6b: Check `HistorySeal` BEFORE `is_device_active` so legitimately sealed historical
@@ -1839,22 +1905,19 @@ impl Kernel {
                         return AcceptOutcome::RoutedToLocalWork(Box::new(entry));
                     }
                     AdmissionOrigin::Remote => {
-                        self.record_states
-                            .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
+                        self.mark_deterministically_rejected(record_id);
                         return AcceptOutcome::DeterministicallyRejected(KernelError::ClosedPhase);
                     }
                 }
             }
             if !user_state.was_device_ever_authorized(record.context.author.device) {
-                self.record_states
-                    .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
+                self.mark_deterministically_rejected(record_id);
                 return AcceptOutcome::DeterministicallyRejected(KernelError::DeviceRetired);
             }
             // Record IS covered by `HistorySeal` from an ever-authorized device: allow historical catchup!
         } else {
             if !user_state.is_device_active(record.context.author.device) {
-                self.record_states
-                    .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
+                self.mark_deterministically_rejected(record_id);
                 return AcceptOutcome::DeterministicallyRejected(KernelError::DeviceRetired);
             }
             // Phase is NOT sealed yet -> enforce fail-closed Frozen / pre-rotation barrier!
@@ -2018,6 +2081,7 @@ impl Kernel {
                     }
                     self.record_states
                         .insert(record_id, RecordAdmissionState::Admitted);
+                    self.pending_parent_deps.remove(&record_id);
                     return AcceptOutcome::Admitted {
                         record_id,
                         scope: RefScope::Object,
@@ -2066,6 +2130,7 @@ impl Kernel {
                 );
                 self.record_states
                     .insert(record_id, RecordAdmissionState::Admitted);
+                self.pending_parent_deps.remove(&record_id);
                 self.bump_retention_gen();
                 AcceptOutcome::Admitted {
                     record_id,
@@ -2089,17 +2154,42 @@ impl Kernel {
                     return AcceptOutcome::DeterministicallyRejected(err);
                 }
 
+                // Author MUST hold an active effective role at `phase` BEFORE any object-missing
+                // `PendingDependency` staging (prevents non-members from poisoning GC).
+                if domain
+                    .effective_role_at_phase(
+                        record.context.author.user,
+                        phase,
+                        parent_domain.as_ref(),
+                    )
+                    .is_none()
+                {
+                    self.mark_deterministically_rejected(record_id);
+                    return AcceptOutcome::DeterministicallyRejected(KernelError::Unauthorized);
+                }
+
+                // If ANY referenced parent is already deterministically rejected (e.g., evicted
+                // by `HistorySeal` or invalid), this append can never be admitted: reject
+                // fail-closed instead of wedging `PendingDependency` and paralyzing GC.
+                if record.context.parents.iter().any(|p| {
+                    self.record_states.get(p)
+                        == Some(&RecordAdmissionState::DeterministicallyRejected)
+                }) {
+                    self.mark_deterministically_rejected(record_id);
+                    return AcceptOutcome::DeterministicallyRejected(KernelError::ClosedPhase);
+                }
+
                 let Some(obj) = self.objects.get(&obj_key) else {
-                    self.record_states.insert(
+                    let missing = record.context.parents.as_slice().to_vec();
+                    self.mark_pending_dependency(
                         record_id,
-                        RecordAdmissionState::PendingDependency {
-                            domain: record.context.domain,
-                            policy_phase: record.context.policy_phase,
-                        },
+                        record.context.domain,
+                        record.context.policy_phase,
+                        missing.clone(),
                     );
                     return AcceptOutcome::PendingDependency {
                         record_id,
-                        missing_parents: record.context.parents.as_slice().to_vec(),
+                        missing_parents: missing,
                     };
                 };
 
@@ -2109,32 +2199,15 @@ impl Kernel {
                     Some(payload),
                     plaintext.retained_refs().as_slice(),
                 ) {
-                    self.record_states
-                        .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
+                    self.mark_deterministically_rejected(record_id);
                     return AcceptOutcome::DeterministicallyRejected(err);
                 }
 
                 if record.context.parents.len() > obj.genesis.dag_policy.max_parents() {
-                    self.record_states
-                        .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
+                    self.mark_deterministically_rejected(record_id);
                     return AcceptOutcome::DeterministicallyRejected(
                         KernelError::InvalidParentCount,
                     );
-                }
-
-                // Author MUST hold an active effective role at `phase` even when
-                // presenting a delegated `WriteGrant` (revocation ALWAYS subordinates WriteGrant).
-                if domain
-                    .effective_role_at_phase(
-                        record.context.author.user,
-                        phase,
-                        parent_domain.as_ref(),
-                    )
-                    .is_none()
-                {
-                    self.record_states
-                        .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
-                    return AcceptOutcome::DeterministicallyRejected(KernelError::Unauthorized);
                 }
 
                 // Strict `WritePolicy <-> subkey <-> RefScope` bijection + O(1) self-certified SubkeyClaimV1.
@@ -2211,12 +2284,11 @@ impl Kernel {
                     .copied()
                     .collect();
                 if !missing_parents.is_empty() {
-                    self.record_states.insert(
+                    self.mark_pending_dependency(
                         record_id,
-                        RecordAdmissionState::PendingDependency {
-                            domain: record.context.domain,
-                            policy_phase: record.context.policy_phase,
-                        },
+                        record.context.domain,
+                        record.context.policy_phase,
+                        missing_parents.clone(),
                     );
                     return AcceptOutcome::PendingDependency {
                         record_id,
@@ -2276,6 +2348,7 @@ impl Kernel {
                     .insert(record_id, (record, plaintext, scope));
                 self.record_states
                     .insert(record_id, RecordAdmissionState::Admitted);
+                self.pending_parent_deps.remove(&record_id);
                 self.bump_retention_gen();
 
                 AcceptOutcome::Admitted {
