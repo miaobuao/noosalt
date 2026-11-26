@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createReadStream, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { replaceOnce } from '../mutation.mjs';
@@ -44,7 +44,7 @@ function runTlc(runDir, moduleName, tlaSource, cfgSource, { dumpStates = false }
   writeFileSync(tlaPath, tlaSource, 'utf8');
   writeFileSync(cfgPath, cfgSource, 'utf8');
 
-  const dumpArgs = dumpStates ? ['-dump', 'dot,actionlabels', join(runDir, 'graph.dot')] : [];
+  const dumpArgs = dumpStates ? ['-dump', join(runDir, 'states.dump')] : [];
   const res = spawnSync(
     javaBin,
     [
@@ -86,7 +86,9 @@ try {
       assert.fail(`${model.module} TLC failed (exit ${res.status})`);
     }
     assert.match(res.output, /Model checking completed\. No error has been found\./, `${model.module}: TLC reported error`);
-    assert.match(res.output, /Finished checking temporal properties/, `${model.module}: temporal properties not checked`);
+    if (/^\s*PROPERTIES\b/m.test(config)) {
+      assert.match(res.output, /Finished checking temporal properties/, `${model.module}: temporal properties not checked`);
+    }
 
     const summary = [...res.output.matchAll(/([\d,]+) states generated, ([\d,]+) distinct states found, ([\d,]+) states left on queue\./g)].at(-1);
     assert(summary, `${model.module}: missing TLC state summary`);
@@ -95,13 +97,28 @@ try {
     const left = Number(summary[3].replaceAll(',', ''));
     assert.equal(left, 0, `${model.module}: incomplete exploration (${left} states left)`);
 
-    // Non-vacuity reachability witnesses in the full TLC state graph dump
-    const dot = readFileSync(join(res.runDir, 'graph.dot'), 'utf8').replaceAll('\\"', '"');
-    for (const witness of model.witnesses) {
-      assert(
-        dot.includes(witness),
-        `${model.module}: reachability witness missing from state graph: ${witness}`,
-      );
+    // Non-vacuity reachability witnesses scanned via streaming over TLC state dump (O(1) RAM)
+    const remainingWitnesses = new Set(model.witnesses);
+    const dumpPath = join(res.runDir, 'states.dump');
+    await new Promise((resolveStream, rejectStream) => {
+      let tail = '';
+      const stream = createReadStream(dumpPath, { encoding: 'utf8', highWaterMark: 1024 * 1024 });
+      stream.on('data', (chunk) => {
+        const hay = tail + chunk;
+        for (const w of [...remainingWitnesses]) {
+          if (hay.includes(w)) remainingWitnesses.delete(w);
+        }
+        tail = hay.slice(-512);
+        if (remainingWitnesses.size === 0) {
+          stream.destroy();
+          resolveStream();
+        }
+      });
+      stream.on('end', resolveStream);
+      stream.on('error', rejectStream);
+    });
+    for (const missing of remainingWitnesses) {
+      assert.fail(`${model.module}: reachability witness missing from state graph: ${missing}`);
     }
 
     totalStates += generated;

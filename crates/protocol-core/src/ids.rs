@@ -305,7 +305,7 @@ impl<T: Ord + WireValue> CanonicalSet<T> {
         max_items: usize,
     ) -> Result<Self, DecodeError> {
         let count = decoder.bounded_array_len_max(max_items)?;
-        let mut members = Vec::new();
+        let mut members = Vec::with_capacity(Decoder::prealloc_capacity::<T>(count));
         for _ in 0..count {
             let member = T::decode(decoder)?;
             if members.last().is_some_and(|last| last >= &member) {
