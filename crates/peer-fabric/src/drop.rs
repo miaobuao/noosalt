@@ -1530,23 +1530,29 @@ impl CustodianState {
             .find_map(|(_, meta)| (meta.pin_id == pin_id).then(|| meta.clone()))
     }
 
-    pub fn bucket_watermark(
+    /// Computes the bucket watermark strictly for items `seq > start_after` so heterogeneous TTL
+    /// expiry (either an interior hole like `{1, 3, 4}` or an expired tail `{1}` with `next_seq = 3`)
+    /// is ALWAYS surfaced synchronously in `DropStreamFrame::Hello` without silent sync holes.
+    pub fn bucket_watermark_for_cursor(
         &self,
         parent_domain: AccessDomainId,
         bucket: DropBucketId,
+        start_after: u64,
     ) -> DropBucketWatermark {
         let mut min_seq: Option<NonZeroU64> = None;
         let mut max_seq: Option<NonZeroU64> = None;
-        for (&(p, b, seq), _) in self.stored_items.range(
-            (parent_domain, bucket, NonZeroU64::MIN)..=(parent_domain, bucket, NonZeroU64::MAX),
-        ) {
-            if p != parent_domain || b != bucket {
-                break;
+        if let Some(start_seq) = NonZeroU64::new(start_after.saturating_add(1)) {
+            for (&(p, b, seq), _) in self.stored_items.range(
+                (parent_domain, bucket, start_seq)..=(parent_domain, bucket, NonZeroU64::MAX),
+            ) {
+                if p != parent_domain || b != bucket {
+                    break;
+                }
+                if min_seq.is_none() {
+                    min_seq = Some(seq);
+                }
+                max_seq = Some(seq);
             }
-            if min_seq.is_none() {
-                min_seq = Some(seq);
-            }
-            max_seq = Some(seq);
         }
         let assigned_latest = self
             .next_seq
@@ -1624,6 +1630,9 @@ pub(crate) struct DropSubsystemState {
     pub bucket_domain_map: BTreeMap<DropBucketId, AccessDomainId>,
     /// Sender durable `OfflineDeliveryObligation`s.
     pub offline_obligations: BTreeMap<RecordId, OfflineDeliveryObligation>,
+    /// Durable domains that observed a Drop cursor gap or custodian reboot and require fallback
+    /// `Sync` (survives network partition + receiver crash/reboot until reconciled).
+    pub pending_gap_sync_domains: BTreeSet<AccessDomainId>,
 }
 
 impl DropSubsystemState {
@@ -1634,6 +1643,7 @@ impl DropSubsystemState {
             pending_deps: BTreeMap::new(),
             bucket_domain_map: BTreeMap::new(),
             offline_obligations: BTreeMap::new(),
+            pending_gap_sync_domains: BTreeSet::new(),
         }
     }
 }
@@ -1867,6 +1877,30 @@ impl crate::engine::FabricNode {
             kv.commit(reanchor_ops).await?;
         }
 
+        // 6. Recover durable Drop gap-sync recovery domains
+        let mut pending_gap_sync_domains = BTreeSet::new();
+        let mut cursor = None;
+        loop {
+            let (entries, next_cursor) = kv
+                .scan_prefix(
+                    FabricBucket::DropGapSync as u8,
+                    Vec::new(),
+                    cursor,
+                    SCAN_PAGE_LIMIT,
+                )
+                .await?
+                .into_parts();
+            for (k, _) in entries {
+                if let Ok(raw) = <[u8; 32]>::try_from(k.as_slice()) {
+                    pending_gap_sync_domains.insert(AccessDomainId::from_bytes(raw));
+                }
+            }
+            match next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+
         if let Ok(mut drop_st) = self.drop.lock() {
             if let Some(custodian) = drop_st.custodian.as_mut() {
                 custodian.stored_items = stored_items;
@@ -1875,8 +1909,33 @@ impl crate::engine::FabricNode {
             drop_st.cursors = cursors;
             drop_st.pending_deps = pending_deps;
             drop_st.offline_obligations = offline_obligations;
+            drop_st.pending_gap_sync_domains = pending_gap_sync_domains;
         }
         let _ = self.drain_pending_dependencies().await?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_drop_gap_sync_domains(&self) -> BTreeSet<AccessDomainId> {
+        self.drop
+            .lock()
+            .map(|st| st.pending_gap_sync_domains.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn clear_drop_gap_sync_domain(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<(), crate::engine::FabricError> {
+        self.node
+            .fabric_kv()
+            .commit(vec![FabricKvOp::Delete {
+                bucket: FabricBucket::DropGapSync as u8,
+                key: domain.as_bytes().to_vec(),
+            }])
+            .await?;
+        if let Ok(mut st) = self.drop.lock() {
+            st.pending_gap_sync_domains.remove(&domain);
+        }
         Ok(())
     }
 
@@ -2148,8 +2207,12 @@ impl crate::engine::FabricNode {
         // Commitment-first elastic quota enforcement (1/4 headroom above 4 GiB disk floor).
         let available_disk = self.node.available_storage_bytes().await;
         let (eff_total_limit, eff_uploader_limit) = quota.effective_limits(available_disk);
-        if total_active.saturating_add(byte_len) > eff_total_limit
-            || uploader_active.saturating_add(byte_len) > eff_uploader_limit
+        if total_active
+            .checked_add(byte_len)
+            .is_none_or(|sum| sum > eff_total_limit)
+            || uploader_active
+                .checked_add(byte_len)
+                .is_none_or(|sum| sum > eff_uploader_limit)
         {
             return Ok(crate::wire::PeerLinkResp::DropQuotaExceeded);
         }
@@ -2306,7 +2369,6 @@ impl crate::engine::FabricNode {
                 let mut watermarks = Vec::with_capacity(dedup_subs.len());
                 let mut backlog = Vec::new();
                 for sub in &dedup_subs {
-                    watermarks.push(custodian.bucket_watermark(parent_domain, sub.bucket));
                     let start_after = match sub.cursor {
                         DropCursorState::Fresh => 0,
                         DropCursorState::Anchored {
@@ -2315,6 +2377,11 @@ impl crate::engine::FabricNode {
                         } if known_epoch != custodian_boot_epoch => 0,
                         DropCursorState::Anchored { last_seq, .. } => last_seq,
                     };
+                    watermarks.push(custodian.bucket_watermark_for_cursor(
+                        parent_domain,
+                        sub.bucket,
+                        start_after,
+                    ));
                     if let Some(start_seq) = NonZeroU64::new(start_after.saturating_add(1)) {
                         for (&(p, b, _seq), meta) in custodian.stored_items.range(
                             (parent_domain, sub.bucket, start_seq)
@@ -2728,12 +2795,23 @@ impl crate::engine::FabricNode {
             }
         }
 
-        // Persist-Before-Commit: commit cursor updates to FabricKv FIRST!
+        // Persist-Before-Commit: atomically commit cursor updates AND durable gap-sync domains
+        // to FabricKv FIRST so any partition/reboot during fallback Sync never loses gap recovery!
+        for &domain in &gap_domains {
+            cursor_ops.push(FabricKvOp::Put {
+                bucket: FabricBucket::DropGapSync as u8,
+                key: domain.as_bytes().to_vec(),
+                value: Bytes::from_static(&[1]),
+            });
+        }
         if !cursor_ops.is_empty() {
             self.node.fabric_kv().commit(cursor_ops).await?;
             if let Ok(mut st) = self.drop.lock() {
                 for (k, v) in staged_cursors {
                     st.cursors.insert(k, v);
+                }
+                for &domain in &gap_domains {
+                    st.pending_gap_sync_domains.insert(domain);
                 }
             }
         }
@@ -2745,14 +2823,18 @@ impl crate::engine::FabricNode {
             )]
             let _ = self.events_tx.send(ev);
         }
-        // Fallback Sync on boot_epoch change or seq gap!
+        // Fallback Sync on boot_epoch change or seq gap! Clear durable marker ONLY on actual success.
         if !gap_domains.is_empty() {
             let peers = self.known_peers_snapshot();
             for domain in gap_domains {
+                let mut synced_any = false;
                 for &peer in &peers {
-                    if let Err(err) = self.sync_with_peer(peer, domain).await {
-                        let _ = err;
+                    if self.sync_with_peer(peer, domain).await.is_ok() {
+                        synced_any = true;
                     }
+                }
+                if synced_any {
+                    self.clear_drop_gap_sync_domain(domain).await?;
                 }
             }
         }
@@ -3379,10 +3461,25 @@ impl crate::engine::FabricNode {
         drop(_recv_gate);
 
         if let Some(domain) = gap_sync_domain {
+            self.node
+                .fabric_kv()
+                .commit(vec![FabricKvOp::Put {
+                    bucket: FabricBucket::DropGapSync as u8,
+                    key: domain.as_bytes().to_vec(),
+                    value: Bytes::from_static(&[1]),
+                }])
+                .await?;
+            if let Ok(mut st) = self.drop.lock() {
+                st.pending_gap_sync_domains.insert(domain);
+            }
+            let mut synced_any = false;
             for peer in self.known_peers_snapshot() {
-                if let Err(err) = self.sync_with_peer(peer, domain).await {
-                    let _ = err;
+                if self.sync_with_peer(peer, domain).await.is_ok() {
+                    synced_any = true;
                 }
+            }
+            if synced_any {
+                self.clear_drop_gap_sync_domain(domain).await?;
             }
         }
         Ok(())
