@@ -818,6 +818,7 @@ pub struct DomainState {
     /// Proof type of the takeover that established `owner_epoch` (for deterministic Path B > Path A precedence, D6).
     pub last_takeover_proof: Option<TakeoverProof>,
     pub control_records: Vec<DomainControlRecordV1>,
+    pub control_ids: Vec<DomainControlId>,
     /// Historical member snapshot after each control_id, enabling exact interval checks `(P_old, P_new]`.
     pub members_by_control: BTreeMap<DomainControlId, BTreeMap<UserId, Role>>,
     /// Per-phase write_grants snapshot for order-independent sealed history replay (P1-3).
@@ -837,6 +838,19 @@ impl DomainState {
         parent: Option<&DomainState>,
     ) -> Result<Self, KernelError> {
         record.verify_signature()?;
+        let cid = record.control_id();
+        Self::from_genesis_verified(record, cid, users, parent)
+    }
+
+    /// Pure state-machine genesis constructor invoked directly after Ed25519 signature verification
+    /// and `control_id()` hashing. Shared directly with Kani symbolic proofs so CBMC verifies the
+    /// exact production state transition without executing Ed25519/BLAKE3 circuits.
+    pub(crate) fn from_genesis_verified(
+        record: DomainControlRecordV1,
+        cid: DomainControlId,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+    ) -> Result<Self, KernelError> {
         if record.prev.is_some() || record.seq != 0 || record.owner_epoch != 0 {
             return Err(KernelError::InvalidControlChain);
         }
@@ -901,7 +915,6 @@ impl DomainState {
             members.insert(u, r);
         }
 
-        let cid = record.control_id();
         let mut members_by_control = BTreeMap::new();
         members_by_control.insert(cid, members.clone());
         let mut write_grants_by_control = BTreeMap::new();
@@ -937,6 +950,7 @@ impl DomainState {
             pending_seal_chunks: BTreeMap::new(),
             last_takeover_proof: None,
             control_records: vec![record],
+            control_ids: vec![cid],
             members_by_control,
             write_grants_by_control,
             groups_by_control,
@@ -964,7 +978,7 @@ impl DomainState {
             return Err(KernelError::InvalidControlChain);
         }
         for idx in (old_idx + 1)..=new_idx {
-            let cid = self.control_records[idx].control_id();
+            let cid = self.control_ids[idx];
             let Some(snapshot) = self.members_by_control.get(&cid) else {
                 return Err(KernelError::InvalidControlChain);
             };
@@ -1087,8 +1101,7 @@ impl DomainState {
     }
 
     fn seal_all_prior_unsealed_phases(&mut self, seal_set: Arc<BTreeSet<RecordId>>) {
-        for ctrl in &self.control_records {
-            let old_cid = ctrl.control_id();
+        for &old_cid in &self.control_ids {
             self.sealed_phases
                 .entry(old_cid)
                 .or_insert_with(|| Arc::clone(&seal_set));
@@ -1113,6 +1126,19 @@ impl DomainState {
     ) -> Result<DomainControlId, KernelError> {
         record.verify_signature()?;
         let cid = record.control_id();
+        self.apply_control_verified(record, cid, users, parent, replay_prefix)
+    }
+
+    /// Pure state-machine transition core invoked directly after Ed25519 signature verification
+    /// and `control_id()` hashing. Shared directly with Kani symbolic verification.
+    pub(crate) fn apply_control_verified(
+        &mut self,
+        record: DomainControlRecordV1,
+        cid: DomainControlId,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+        replay_prefix: bool,
+    ) -> Result<DomainControlId, KernelError> {
         if self.seq_by_control.contains_key(&cid) {
             return Ok(cid);
         }
@@ -1503,6 +1529,7 @@ impl DomainState {
             .insert(cid, self.designated_successor);
         self.seq_by_control.insert(cid, next_idx);
         self.control_records.push(record);
+        self.control_ids.push(cid);
         Ok(cid)
     }
 
@@ -1637,14 +1664,17 @@ impl DomainState {
         // tables (`sealed_phases`, `write_grants`, `groups`, `join_grants`, `domain_roots`, metadata)
         // converge identically regardless of arrival order!
         if base_idx + 1 < self.control_records.len() {
-            let orphan_cids: Vec<DomainControlId> = self.control_records[base_idx + 1..]
-                .iter()
-                .map(DomainControlRecordV1::control_id)
-                .collect();
+            let orphan_cids: Vec<DomainControlId> = self.control_ids[base_idx + 1..].to_vec();
             let prefix = self.control_records[..=base_idx].to_vec();
-            let mut rebuilt = DomainState::from_genesis(prefix[0].clone(), users, parent)?;
-            for ctrl in prefix.into_iter().skip(1) {
-                let _ = rebuilt.apply_control_inner(ctrl, users, parent, true)?;
+            let prefix_ids = self.control_ids[..=base_idx].to_vec();
+            let mut rebuilt = DomainState::from_genesis_verified(
+                prefix[0].clone(),
+                prefix_ids[0],
+                users,
+                parent,
+            )?;
+            for (ctrl, pcid) in prefix.into_iter().zip(prefix_ids).skip(1) {
+                let _ = rebuilt.apply_control_verified(ctrl, pcid, users, parent, true)?;
             }
             let empty_seal = Arc::new(BTreeSet::new());
             for ocid in orphan_cids {
@@ -1697,6 +1727,452 @@ impl DomainState {
         self.designated_successor_by_control.insert(cid, None);
         self.seq_by_control.insert(cid, next_idx);
         self.control_records.push(record);
+        self.control_ids.push(cid);
         Ok(cid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol_core::DeviceId;
+
+    #[test]
+    fn role_intersect_exhaustive_lattice_laws() {
+        let all = [Role::Viewer, Role::Editor, Role::Manager, Role::Owner];
+        for a in all {
+            assert_eq!(a.intersect(a), a);
+            assert_eq!(a.intersect(Role::Owner), a);
+            assert_eq!(a.intersect(Role::Viewer), Role::Viewer);
+            for b in all {
+                assert_eq!(a.intersect(b), b.intersect(a));
+                assert_eq!(a.intersect(b).can_edit(), a.can_edit() && b.can_edit());
+                assert_eq!(
+                    a.intersect(b).is_manager_or_owner(),
+                    a.is_manager_or_owner() && b.is_manager_or_owner()
+                );
+                for c in all {
+                    assert_eq!(a.intersect(b).intersect(c), a.intersect(b.intersect(c)));
+                }
+            }
+        }
+    }
+
+    fn test_users(entries: &[(UserId, &[DeviceId])]) -> BTreeMap<UserId, UserControlState> {
+        let mut users = BTreeMap::new();
+        for &(user, devices) in entries {
+            let mut active_devices = BTreeMap::new();
+            for &dev in devices {
+                active_devices.insert(dev, true);
+            }
+            users.insert(
+                user,
+                UserControlState {
+                    active_devices,
+                    ..UserControlState::default()
+                },
+            );
+        }
+        users
+    }
+
+    fn test_ctrl(
+        domain: AccessDomainId,
+        prev: Option<DomainControlId>,
+        seq: u64,
+        owner_epoch: u64,
+        parent_control_anchor: Option<DomainControlId>,
+        author: DeviceRef,
+        op: DomainControlOp,
+    ) -> DomainControlRecordV1 {
+        DomainControlRecordV1 {
+            domain,
+            prev,
+            seq,
+            owner_epoch,
+            parent_control_anchor,
+            author,
+            op,
+            history_seal: None,
+            phase_secret_commit: None,
+            signature: Ed25519Signature::from_bytes([0u8; 64]),
+        }
+    }
+
+    /// Exhaustively verifies production `DomainState` interval revocation (including revoke-then-reinvite),
+    /// pre-rotation barrier, anti-outsider admission, owner self-downgrade rejection, and two-tier
+    /// takeover anti-hijack / single-seat uniqueness across ALL combinations in <1ms.
+    #[test]
+    fn domain_state_exhaustive_interval_revocation_and_two_tier_takeover() {
+        let parent_owner = UserId::from_bytes([1; 32]);
+        let child_owner = UserId::from_bytes([2; 32]);
+        let cand = UserId::from_bytes([3; 32]);
+        let outsider = UserId::from_bytes([4; 32]);
+
+        let p_owner_dev = DeviceRef {
+            user: parent_owner,
+            device: DeviceId::from_bytes([11; 32]),
+        };
+        let c_owner_dev = DeviceRef {
+            user: child_owner,
+            device: DeviceId::from_bytes([12; 32]),
+        };
+        let cand_d1 = DeviceRef {
+            user: cand,
+            device: DeviceId::from_bytes([13; 32]),
+        };
+        let cand_d2 = DeviceRef {
+            user: cand,
+            device: DeviceId::from_bytes([14; 32]),
+        };
+        let outsider_d1 = DeviceRef {
+            user: outsider,
+            device: DeviceId::from_bytes([15; 32]),
+        };
+
+        let users = test_users(&[
+            (parent_owner, &[p_owner_dev.device]),
+            (child_owner, &[c_owner_dev.device]),
+            (cand, &[cand_d1.device, cand_d2.device]),
+            (outsider, &[outsider_d1.device]),
+        ]);
+
+        let parent_id = AccessDomainId::from_bytes([0xA1; 32]);
+        let child_id = AccessDomainId::from_bytes([0xB1; 32]);
+
+        for reinvited in [false, true] {
+            let p0 = DomainControlId::from_bytes([0x10; 32]);
+            let p1 = DomainControlId::from_bytes([0x11; 32]);
+            let p2 = DomainControlId::from_bytes([0x12; 32]);
+            let c0 = DomainControlId::from_bytes([0x20; 32]);
+            let c1 = DomainControlId::from_bytes([0x21; 32]);
+
+            let mut parent = DomainState::from_genesis_verified(
+                test_ctrl(
+                    parent_id,
+                    None,
+                    0,
+                    0,
+                    None,
+                    p_owner_dev,
+                    DomainControlOp::Genesis {
+                        spec: DomainGenesisV1 {
+                            domain: parent_id,
+                            visibility: DomainVisibility::PrivateEncrypted,
+                            parent_domain: None,
+                            parent_control_anchor: None,
+                            founder: parent_owner,
+                        },
+                        initial_members: vec![
+                            (parent_owner, Role::Owner),
+                            (child_owner, Role::Editor),
+                            (cand, Role::Editor),
+                        ],
+                    },
+                ),
+                p0,
+                &users,
+                None,
+            )
+            .expect("parent gen");
+
+            let mut child = DomainState::from_genesis_verified(
+                test_ctrl(
+                    child_id,
+                    None,
+                    0,
+                    0,
+                    Some(p0),
+                    c_owner_dev,
+                    DomainControlOp::Genesis {
+                        spec: DomainGenesisV1 {
+                            domain: child_id,
+                            visibility: DomainVisibility::PrivateEncrypted,
+                            parent_domain: Some(parent_id),
+                            parent_control_anchor: Some(p0),
+                            founder: child_owner,
+                        },
+                        initial_members: vec![(child_owner, Role::Owner), (cand, Role::Editor)],
+                    },
+                ),
+                c0,
+                &users,
+                Some(&parent),
+            )
+            .expect("child gen");
+
+            parent
+                .apply_control_verified(
+                    test_ctrl(
+                        parent_id,
+                        Some(p0),
+                        1,
+                        0,
+                        None,
+                        p_owner_dev,
+                        DomainControlOp::RemoveMember {
+                            user: cand,
+                            seal_prev_phase: true,
+                            sealed_records: CanonicalSet::default(),
+                        },
+                    ),
+                    p1,
+                    &users,
+                    None,
+                    false,
+                )
+                .expect("revoke cand");
+            if reinvited {
+                parent
+                    .apply_control_verified(
+                        test_ctrl(
+                            parent_id,
+                            Some(p1),
+                            2,
+                            0,
+                            None,
+                            p_owner_dev,
+                            DomainControlOp::SetMemberRole {
+                                user: cand,
+                                role: Role::Editor,
+                            },
+                        ),
+                        p2,
+                        &users,
+                        None,
+                        false,
+                    )
+                    .expect("reinvite cand");
+            }
+            assert!(child.has_unrotated_parent_revocation(Some(&parent)));
+            child
+                .apply_control_verified(
+                    test_ctrl(
+                        child_id,
+                        Some(c0),
+                        1,
+                        0,
+                        Some(parent.head),
+                        c_owner_dev,
+                        DomainControlOp::AdvanceParentAnchor {
+                            seal_prev_phase: true,
+                            sealed_records: CanonicalSet::default(),
+                        },
+                    ),
+                    c1,
+                    &users,
+                    Some(&parent),
+                    false,
+                )
+                .expect("advance anchor");
+            assert!(!child.members.contains_key(&cand));
+            assert!(child.effective_role(cand, Some(&parent)).is_none());
+        }
+
+        // Exhaustive Two-Tier Takeover matrix: owner_revoked x has_designated x grant_to_outsider x use_path_a x claimant
+        for owner_revoked in [false, true] {
+            for has_designated in [false, true] {
+                for grant_to_outsider in [false, true] {
+                    for use_path_a in [false, true] {
+                        for claimant in [cand_d1, cand_d2, outsider_d1] {
+                            let p0 = DomainControlId::from_bytes([0x30; 32]);
+                            let p1 = DomainControlId::from_bytes([0x31; 32]);
+                            let p2 = DomainControlId::from_bytes([0x32; 32]);
+                            let p3 = DomainControlId::from_bytes([0x33; 32]);
+                            let c0 = DomainControlId::from_bytes([0x40; 32]);
+                            let c1 = DomainControlId::from_bytes([0x41; 32]);
+                            let c2 = DomainControlId::from_bytes([0x42; 32]);
+
+                            let mut parent = DomainState::from_genesis_verified(
+                                test_ctrl(
+                                    parent_id,
+                                    None,
+                                    0,
+                                    0,
+                                    None,
+                                    p_owner_dev,
+                                    DomainControlOp::Genesis {
+                                        spec: DomainGenesisV1 {
+                                            domain: parent_id,
+                                            visibility: DomainVisibility::PrivateEncrypted,
+                                            parent_domain: None,
+                                            parent_control_anchor: None,
+                                            founder: parent_owner,
+                                        },
+                                        initial_members: vec![
+                                            (parent_owner, Role::Owner),
+                                            (child_owner, Role::Editor),
+                                            (cand, Role::Editor),
+                                            (outsider, Role::Editor),
+                                        ],
+                                    },
+                                ),
+                                p0,
+                                &users,
+                                None,
+                            )
+                            .expect("parent");
+                            let mut child = DomainState::from_genesis_verified(
+                                test_ctrl(
+                                    child_id,
+                                    None,
+                                    0,
+                                    0,
+                                    Some(p0),
+                                    c_owner_dev,
+                                    DomainControlOp::Genesis {
+                                        spec: DomainGenesisV1 {
+                                            domain: child_id,
+                                            visibility: DomainVisibility::PrivateEncrypted,
+                                            parent_domain: Some(parent_id),
+                                            parent_control_anchor: Some(p0),
+                                            founder: child_owner,
+                                        },
+                                        initial_members: vec![
+                                            (child_owner, Role::Owner),
+                                            (cand, Role::Editor),
+                                        ],
+                                    },
+                                ),
+                                c0,
+                                &users,
+                                Some(&parent),
+                            )
+                            .expect("child");
+
+                            if has_designated {
+                                child
+                                    .apply_control_verified(
+                                        test_ctrl(
+                                            child_id,
+                                            Some(c0),
+                                            1,
+                                            0,
+                                            Some(p0),
+                                            c_owner_dev,
+                                            DomainControlOp::SetDesignatedSuccessor {
+                                                successor: Some(cand_d1),
+                                            },
+                                        ),
+                                        c1,
+                                        &users,
+                                        Some(&parent),
+                                        false,
+                                    )
+                                    .expect("set designated");
+                            }
+                            let base_cid = child.head;
+                            let base_seq = child.control_records.len() as u64;
+
+                            if owner_revoked {
+                                parent
+                                    .apply_control_verified(
+                                        test_ctrl(
+                                            parent_id,
+                                            Some(parent.head),
+                                            parent.control_records.len() as u64,
+                                            0,
+                                            None,
+                                            p_owner_dev,
+                                            DomainControlOp::RemoveMember {
+                                                user: child_owner,
+                                                seal_prev_phase: true,
+                                                sealed_records: CanonicalSet::default(),
+                                            },
+                                        ),
+                                        p1,
+                                        &users,
+                                        None,
+                                        false,
+                                    )
+                                    .expect("revoke child owner");
+                            }
+
+                            parent
+                                .apply_control_verified(
+                                    test_ctrl(
+                                        parent_id,
+                                        Some(parent.head),
+                                        parent.control_records.len() as u64,
+                                        0,
+                                        None,
+                                        p_owner_dev,
+                                        DomainControlOp::AuthorizeChildTakeover {
+                                            child_domain: child_id,
+                                            base_control: base_cid,
+                                            target_owner_epoch: 1,
+                                            successor: if grant_to_outsider {
+                                                outsider_d1
+                                            } else {
+                                                cand_d1
+                                            },
+                                        },
+                                    ),
+                                    p2,
+                                    &users,
+                                    None,
+                                    false,
+                                )
+                                .expect("grant");
+                            assert_eq!(
+                                parent.apply_control_verified(
+                                    test_ctrl(
+                                        parent_id,
+                                        Some(parent.head),
+                                        parent.control_records.len() as u64,
+                                        0,
+                                        None,
+                                        p_owner_dev,
+                                        DomainControlOp::AuthorizeChildTakeover {
+                                            child_domain: child_id,
+                                            base_control: base_cid,
+                                            target_owner_epoch: 1,
+                                            successor: cand_d2,
+                                        },
+                                    ),
+                                    p3,
+                                    &users,
+                                    None,
+                                    false,
+                                ),
+                                Err(KernelError::TakeoverAlreadyAuthorized)
+                            );
+
+                            let proof = if use_path_a {
+                                TakeoverProof::DesignatedSuccessor
+                            } else {
+                                TakeoverProof::ParentArbitration {
+                                    parent_grant_control: p2,
+                                }
+                            };
+                            let res = child.apply_control_verified(
+                                test_ctrl(
+                                    child_id,
+                                    Some(base_cid),
+                                    base_seq,
+                                    1,
+                                    Some(parent.head),
+                                    claimant,
+                                    DomainControlOp::ClaimTakeover {
+                                        proof,
+                                        sealed_records: CanonicalSet::default(),
+                                    },
+                                ),
+                                c2,
+                                &users,
+                                Some(&parent),
+                                false,
+                            );
+                            let expected_ok = owner_revoked
+                                && claimant == cand_d1
+                                && ((use_path_a && has_designated)
+                                    || (!use_path_a && !grant_to_outsider));
+                            assert_eq!(res.is_ok(), expected_ok);
+                            assert_ne!(child.current_owner, outsider);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

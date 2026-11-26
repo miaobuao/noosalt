@@ -2110,7 +2110,7 @@ mod tests {
         DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainVisibility, Role,
     };
     use crate::identity::{DeviceIdentity, UserControlOp, UserControlRecordV1, UserIdentity};
-    use protocol_core::ChunkFingerprint;
+    use protocol_core::{ChunkFingerprint, DeviceId};
 
     #[test]
     fn evaluate_base_write_policy_enforces_rbac_matrix_and_denies_viewer_creator() {
@@ -2365,5 +2365,261 @@ mod tests {
             !kernel.can_user_edit_object(child_id, obj_id, owner.user_id),
             "can_user_edit_object MUST fail closed while child has unrotated parent revocation!"
         );
+    }
+
+    /// Exhaustively verifies production `ObjectState::rebuild_derived_state` same-scope supersession,
+    /// Genesis replay idempotence, and `Kernel::step_conservative_gc` + `filter_still_reclaimable`
+    /// across all combinations of concurrent leases, pending deps, and boot-epoch/clock changes.
+    #[test]
+    fn object_state_supersession_and_conservative_gc_exhaustive() {
+        let domain = AccessDomainId::from_bytes([0x55; 32]);
+        let obj_id = ObjectId::from_bytes([0x66; 32]);
+        let phase = DomainControlId::from_bytes([0x77; 32]);
+        let author = DeviceRef {
+            user: UserId::from_bytes([1; 32]),
+            device: DeviceId::from_bytes([2; 32]),
+        };
+        let dummy_sig = Ed25519Signature::from_bytes([0u8; 64]);
+        let make_blob = |cid: BlobChunkId| {
+            RetentionRef::Blob(BlobRef {
+                domain,
+                total_logical_length: 64,
+                total_physical_length: 80,
+                chunks: vec![ChunkDescriptor {
+                    chunk_id: cid,
+                    domain_id: domain,
+                    encoded_length: 64,
+                    key: [0; 32],
+                    fingerprint: ChunkFingerprint::from_bytes([0; 32]),
+                    logical_length: 64,
+                    compression: BlobCompressionV1::None,
+                    index_phase: phase,
+                }],
+            })
+        };
+        let make_rec = |parents: CanonicalSet<RecordId>,
+                        body: RecordBodyV1,
+                        refs: CanonicalSet<RetentionRef>| {
+            (
+                SignedRecordV1 {
+                    context: RecordContextV1 {
+                        domain,
+                        object: obj_id,
+                        author,
+                        policy_phase: phase,
+                        parents,
+                        write_grant: None,
+                    },
+                    ciphertext: AeadBox {
+                        nonce: ObjectNonce::from_bytes([0; 24]),
+                        ciphertext: Vec::new(),
+                    },
+                    signature: dummy_sig,
+                },
+                RecordPlaintextV1 {
+                    storage_epoch: StorageEpoch(0),
+                    subkey: None,
+                    content_root: ContentHash::from_bytes([0; 32]),
+                    body,
+                    retained_refs: refs,
+                },
+            )
+        };
+
+        let c_gen = BlobChunkId::from_bytes([1; 32]);
+        let c_upd = BlobChunkId::from_bytes([2; 32]);
+        let c_k1 = BlobChunkId::from_bytes([3; 32]);
+        let c_k2 = BlobChunkId::from_bytes([4; 32]);
+        let c_leased = BlobChunkId::from_bytes([5; 32]);
+        let c_pinned = BlobChunkId::from_bytes([6; 32]);
+        let c_garbage = BlobChunkId::from_bytes([7; 32]);
+
+        let genesis_spec = ObjectGenesisV1 {
+            type_id: TypeId::new("core.file@1").expect("tid"),
+            write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+            dag_policy: DagPolicy::Mergeable {
+                max_parents_per_record: 8,
+            },
+            flags: ObjectFlags::NONE,
+            creator_user: author.user,
+            creation_nonce: [0; 32],
+            initial_content_root: None,
+        };
+        let k1 = RefScope::Subkey(SubkeyId::from_bytes([0xA1; 32]));
+        let k2 = RefScope::Subkey(SubkeyId::from_bytes([0xA2; 32]));
+
+        for has_dup_gen in [false, true] {
+            for has_obj_upd in [false, true] {
+                for has_k1_sup in [false, true] {
+                    for has_pending in [false, true] {
+                        for concurrent_lease in [false, true] {
+                            let r_ga = RecordId::from_bytes([0x10; 32]);
+                            let r_gb = RecordId::from_bytes([0x11; 32]);
+                            let r_o1 = RecordId::from_bytes([0x12; 32]);
+                            let r_s1a = RecordId::from_bytes([0x13; 32]);
+                            let r_s2a = RecordId::from_bytes([0x14; 32]);
+                            let r_s1b = RecordId::from_bytes([0x15; 32]);
+
+                            let mut admitted = BTreeMap::new();
+                            let mut gen_ids = BTreeSet::from([r_ga]);
+                            let (s, p) = make_rec(
+                                CanonicalSet::default(),
+                                RecordBodyV1::Genesis {
+                                    spec: genesis_spec.clone(),
+                                    initial_payload: None,
+                                },
+                                CanonicalSet::singleton(make_blob(c_gen)),
+                            );
+                            admitted.insert(r_ga, (s, p, RefScope::Object));
+                            if has_dup_gen {
+                                gen_ids.insert(r_gb);
+                                let (s, p) = make_rec(
+                                    CanonicalSet::default(),
+                                    RecordBodyV1::Genesis {
+                                        spec: genesis_spec.clone(),
+                                        initial_payload: None,
+                                    },
+                                    CanonicalSet::singleton(make_blob(c_gen)),
+                                );
+                                admitted.insert(r_gb, (s, p, RefScope::Object));
+                            }
+                            if has_obj_upd {
+                                let (s, p) = make_rec(
+                                    CanonicalSet::singleton(r_ga),
+                                    RecordBodyV1::Append {
+                                        payload: RecordPayloadV1::Inline(Vec::new()),
+                                    },
+                                    CanonicalSet::singleton(make_blob(c_upd)),
+                                );
+                                admitted.insert(r_o1, (s, p, RefScope::Object));
+                            }
+                            let (s, p) = make_rec(
+                                CanonicalSet::singleton(r_ga),
+                                RecordBodyV1::Append {
+                                    payload: RecordPayloadV1::Inline(Vec::new()),
+                                },
+                                CanonicalSet::singleton(make_blob(c_k1)),
+                            );
+                            admitted.insert(r_s1a, (s, p, k1));
+                            let (s, p) = make_rec(
+                                CanonicalSet::singleton(r_ga),
+                                RecordBodyV1::Append {
+                                    payload: RecordPayloadV1::Inline(Vec::new()),
+                                },
+                                CanonicalSet::singleton(make_blob(c_k2)),
+                            );
+                            admitted.insert(r_s2a, (s, p, k2));
+                            if has_k1_sup {
+                                let (s, p) = make_rec(
+                                    CanonicalSet::new(vec![r_s1a, r_s2a]),
+                                    RecordBodyV1::Append {
+                                        payload: RecordPayloadV1::Inline(Vec::new()),
+                                    },
+                                    CanonicalSet::default(),
+                                );
+                                admitted.insert(r_s1b, (s, p, k1));
+                            }
+
+                            let mut obj = ObjectState {
+                                domain,
+                                object: obj_id,
+                                genesis: genesis_spec.clone(),
+                                genesis_record_ids: gen_ids,
+                                admitted_records: admitted,
+                                tips: BTreeSet::new(),
+                                causal_height: BTreeMap::new(),
+                                active_refs: BTreeMap::new(),
+                            };
+                            obj.rebuild_derived_state();
+                            let live = obj.live_blob_chunks();
+                            assert_eq!(live.contains(&c_gen), !has_obj_upd);
+                            assert_eq!(live.contains(&c_upd), has_obj_upd);
+                            assert_eq!(live.contains(&c_k1), !has_k1_sup);
+                            assert!(live.contains(&c_k2));
+
+                            let mut kernel = Kernel::default();
+                            let mut users_map = BTreeMap::new();
+                            users_map.insert(
+                                author.user,
+                                UserControlState {
+                                    active_devices: BTreeMap::from([(author.device, true)]),
+                                    ..UserControlState::default()
+                                },
+                            );
+                            let dom_gen = DomainControlRecordV1 {
+                                domain,
+                                prev: None,
+                                seq: 0,
+                                owner_epoch: 0,
+                                parent_control_anchor: None,
+                                author,
+                                op: DomainControlOp::Genesis {
+                                    spec: DomainGenesisV1 {
+                                        domain,
+                                        visibility: DomainVisibility::PrivateEncrypted,
+                                        parent_domain: None,
+                                        parent_control_anchor: None,
+                                        founder: author.user,
+                                    },
+                                    initial_members: vec![(author.user, Role::Owner)],
+                                },
+                                history_seal: None,
+                                phase_secret_commit: None,
+                                signature: dummy_sig,
+                            };
+                            let dom_state = DomainState::from_genesis_verified(
+                                dom_gen, phase, &users_map, None,
+                            )
+                            .expect("domain state");
+                            kernel.domains.insert(domain, dom_state);
+                            kernel.objects.insert((domain, obj_id), obj);
+                            if has_pending {
+                                kernel.record_states.insert(
+                                    RecordId::from_bytes([0xFE; 32]),
+                                    InboundState::PendingDependency,
+                                );
+                            }
+                            let _ = kernel.upsert_retention_pin(
+                                RetentionPin {
+                                    pin_id: RecordId::from_bytes([0xDD; 32]),
+                                    protected_chunks: BTreeSet::from([c_pinned]),
+                                    remaining_ttl_ms: 5_000,
+                                    checkpoint_boot_epoch: 1,
+                                    checkpoint_mono_ms: 100,
+                                },
+                                1,
+                                100,
+                            );
+                            let stored = BTreeSet::from([
+                                c_gen, c_upd, c_k1, c_k2, c_leased, c_pinned, c_garbage,
+                            ]);
+                            let out = kernel.step_conservative_gc(&stored, 1, 100, 4);
+                            if has_pending {
+                                assert_eq!(out, GcStepOutcome::ConservativeAbortPendingDeps);
+                            } else if let GcStepOutcome::Complete { reclaimable, .. } = out {
+                                if concurrent_lease {
+                                    let _ = kernel.acquire_object_lease(ObjectLease {
+                                        objects: BTreeSet::new(),
+                                        chunks: BTreeSet::from([c_leased]),
+                                    });
+                                }
+                                // Reboot (boot_epoch 1 -> 2) MUST fail-closed and keep pinned chunk!
+                                let final_rec = kernel
+                                    .filter_still_reclaimable(&reclaimable, 2, 999_999)
+                                    .expect("reclaimable");
+                                for c in &live {
+                                    assert!(!final_rec.contains(c));
+                                }
+                                assert!(!final_rec.contains(&c_pinned));
+                                assert_eq!(final_rec.contains(&c_leased), !concurrent_lease);
+                                assert!(final_rec.contains(&c_garbage));
+                            } else {
+                                panic!("expected Complete or ConservativeAbortPendingDeps");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
