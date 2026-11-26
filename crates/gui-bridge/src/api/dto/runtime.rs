@@ -508,20 +508,55 @@ impl From<model::OpenHandlerCandidateInfo> for OpenHandlerCandidateDto {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SaveBindingSpecDto {
+    pub scope: BindingScopeDto,
+    pub match_kind: BindingMatchKindDto,
+}
+
+impl From<SaveBindingSpecDto> for model::SaveBindingSpec {
+    fn from(v: SaveBindingSpecDto) -> Self {
+        Self {
+            scope: v.scope.into(),
+            match_kind: v.match_kind.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageTargetDto {
+    pub app_id: String,
+    pub source_space_hex: Option<String>,
+}
+
+impl From<model::PackageTargetInfo> for PackageTargetDto {
+    fn from(v: model::PackageTargetInfo) -> Self {
+        Self {
+            app_id: v.app_id,
+            source_space_hex: v.source_space_hex,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveOpenPreferenceDto {
+    pub scope: BindingScopeDto,
+    pub target: PackageTargetDto,
+}
+
+impl From<model::ActiveOpenPreferenceInfo> for ActiveOpenPreferenceDto {
+    fn from(v: model::ActiveOpenPreferenceInfo) -> Self {
+        Self {
+            scope: v.scope.into(),
+            target: v.target.into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenDecisionDto {
     AutoLaunch,
     Choose,
     NoHandler,
-}
-
-impl From<model::OpenDecisionKind> for OpenDecisionDto {
-    fn from(v: model::OpenDecisionKind) -> Self {
-        match v {
-            model::OpenDecisionKind::AutoLaunch => Self::AutoLaunch,
-            model::OpenDecisionKind::Choose => Self::Choose,
-            model::OpenDecisionKind::NoHandler => Self::NoHandler,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -533,16 +568,20 @@ pub struct OpenResolutionDto {
     pub action: String,
     pub writable: bool,
     pub decision: OpenDecisionDto,
-    pub auto_app_id: Option<String>,
-    pub auto_source_space_hex: Option<String>,
-    pub active_pref_scope: Option<BindingScopeDto>,
-    pub active_pref_app_id: Option<String>,
-    pub active_pref_source_space_hex: Option<String>,
+    pub auto_target: Option<PackageTargetDto>,
+    pub active_pref: Option<ActiveOpenPreferenceDto>,
     pub candidates: Vec<OpenHandlerCandidateDto>,
 }
 
 impl From<model::OpenResolutionInfo> for OpenResolutionDto {
     fn from(v: model::OpenResolutionInfo) -> Self {
+        let (decision, auto_target) = match v.decision {
+            model::OpenDecisionInfo::AutoLaunch(target) => {
+                (OpenDecisionDto::AutoLaunch, Some(target.into()))
+            }
+            model::OpenDecisionInfo::Choose => (OpenDecisionDto::Choose, None),
+            model::OpenDecisionInfo::NoHandler => (OpenDecisionDto::NoHandler, None),
+        };
         Self {
             path: v.path,
             file_name: v.file_name,
@@ -550,12 +589,9 @@ impl From<model::OpenResolutionInfo> for OpenResolutionDto {
             extension: v.extension,
             action: v.action,
             writable: v.writable,
-            decision: v.decision.into(),
-            auto_app_id: v.auto_app_id,
-            auto_source_space_hex: v.auto_source_space_hex,
-            active_pref_scope: v.active_pref_scope.map(Into::into),
-            active_pref_app_id: v.active_pref_app_id,
-            active_pref_source_space_hex: v.active_pref_source_space_hex,
+            decision,
+            auto_target,
+            active_pref: v.active_pref.map(Into::into),
             candidates: v.candidates.into_iter().map(Into::into).collect(),
         }
     }
@@ -571,10 +607,17 @@ pub struct CommittedOpenDto {
 
 impl From<model::CommittedOpenInfo> for CommittedOpenDto {
     fn from(v: model::CommittedOpenInfo) -> Self {
+        let (reused_existing, launched, pid) = match v.outcome {
+            model::CommittedOpenOutcome::ReusedExisting { pid } => (true, None, pid),
+            model::CommittedOpenOutcome::SpawnedNew(proc_info) => {
+                let pid = proc_info.pid;
+                (false, Some((*proc_info).into()), pid)
+            }
+        };
         Self {
-            reused_existing: v.reused_existing,
-            launched: v.launched.map(Into::into),
-            pid: v.pid,
+            reused_existing,
+            launched,
+            pid,
             target: v.target.into(),
         }
     }

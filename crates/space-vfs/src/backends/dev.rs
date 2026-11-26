@@ -1,6 +1,8 @@
 use serde_json::json;
 
-use crate::{ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat};
+use crate::{
+    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsSegment, VfsStat,
+};
 
 /// Virtual device backend exposing `/dev/null`, `/dev/random`, and `/dev/session`.
 pub struct DevBackend {
@@ -89,7 +91,7 @@ impl VfsBackend for DevBackend {
             }
             Ok(vec![
                 VfsDirEntry {
-                    name: "null".to_owned(),
+                    name: VfsSegment::parse("null")?,
                     kind: VfsNodeKind::File,
                     size: 0,
                     readonly: false,
@@ -100,7 +102,7 @@ impl VfsBackend for DevBackend {
                     creator_user_hex: None,
                 },
                 VfsDirEntry {
-                    name: "random".to_owned(),
+                    name: VfsSegment::parse("random")?,
                     kind: VfsNodeKind::File,
                     size: 32,
                     readonly: true,
@@ -111,7 +113,7 @@ impl VfsBackend for DevBackend {
                     creator_user_hex: None,
                 },
                 VfsDirEntry {
-                    name: "session".to_owned(),
+                    name: VfsSegment::parse("session")?,
                     kind: VfsNodeKind::File,
                     size: self.session_info_json.len() as u64,
                     readonly: true,

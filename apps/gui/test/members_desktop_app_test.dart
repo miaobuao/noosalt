@@ -78,9 +78,8 @@ class _RecordingClientGateway implements ClientGateway {
   final List<
     ({
       BigInt pid,
-      MemberRoleDto role,
-      String? expectedUserHex,
-      int? maxUses,
+      GrantableRoleDto role,
+      GrantAudienceSpecDto audience,
       BigInt? expiresAtUnixSecs,
     })
   >
@@ -94,14 +93,12 @@ class _RecordingClientGateway implements ClientGateway {
       domainHex: 'dom_alpha',
       spaceHex: 'space_alpha',
       issuerHex: _ownerHex,
-      role: MemberRoleDto.editor,
+      role: GrantableRoleDto.editor,
       includeHistory: true,
       audienceKind: GrantAudienceDto.open,
       maxUses: 3,
       uses: 1,
-      revoked: false,
-      expired: false,
-      exhausted: false,
+      lifecycle: GrantLifecycleDto.active,
     ),
   ];
   BigInt _nextPid = BigInt.from(10);
@@ -139,8 +136,11 @@ class _RecordingClientGateway implements ClientGateway {
     accounts: [
       AccountSessionDto(
         accountId: '0123456789abcdef0123456789abcdef',
-        userHex: _ownerHex,
-        deviceHex: 'dev_1',
+        identity: const AccountIdentityDto(
+          userHex: _ownerHex,
+          deviceHex: 'dev_1',
+        ),
+        nodeState: AccountNodeStateKindDto.open,
         nodeId: BigInt.one,
         createdAtMs: BigInt.one,
       ),
@@ -215,7 +215,7 @@ class _RecordingClientGateway implements ClientGateway {
       NodeStatusDto(
         nodeId: BigInt.one,
         storeHex: 'store_1',
-        lockState: LockStateDto.unlocked,
+        identityState: NodeIdentityStateDto.unlocked,
         userHex: _ownerHex,
         deviceHex: 'dev_1',
         endpointHex: 'ep_1',
@@ -271,14 +271,12 @@ class _RecordingClientGateway implements ClientGateway {
                   maxUses: g.maxUses,
                   expiresAtUnixSecs: g.expiresAtUnixSecs,
                   uses: g.uses,
-                  revoked: true,
-                  expired: g.expired,
-                  exhausted: g.exhausted,
+                  lifecycle: GrantLifecycleDto.revoked,
                 )
               : g,
         )
         .toList(growable: false);
-    return const ManagementActionResultDto(executed: true);
+    return const ManagementActionResultDto(controlHex: 'ctrl_revoke_1');
   }
 
   @override
@@ -404,24 +402,22 @@ class _RecordingClientGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
   }) async => const [
-    MemberDto(userHex: _ownerHex, role: MemberRoleDto.owner, isOwner: true),
-    MemberDto(userHex: _editorHex, role: MemberRoleDto.editor, isOwner: false),
+    MemberDto(userHex: _ownerHex, role: MemberRoleDto.owner),
+    MemberDto(userHex: _editorHex, role: MemberRoleDto.editor),
   ];
 
   @override
   Future<InvitationCreatedDto> membersCreateInvitation({
     required BigInt nodeId,
     required BigInt pid,
-    required MemberRoleDto role,
-    String? expectedUserHex,
-    int? maxUses,
+    required GrantableRoleDto role,
+    required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
   }) async {
     inviteCalls.add((
       pid: pid,
       role: role,
-      expectedUserHex: expectedUserHex,
-      maxUses: maxUses,
+      audience: audience,
       expiresAtUnixSecs: expiresAtUnixSecs,
     ));
     return const InvitationCreatedDto(
@@ -527,7 +523,10 @@ void main() {
       final inviteFuture = dispatcher.dispatch(
         membersPid,
         'members.createInvite',
-        {'role': 'Editor', 'maxUses': 1},
+        {
+          'role': 'Editor',
+          'audience': {'kind': 'open', 'maxUses': 1},
+        },
       );
       await tester.pumpAndSettle();
 
@@ -542,8 +541,9 @@ void main() {
 
       expect(gateway.inviteCalls, hasLength(1));
       expect(gateway.inviteCalls.single.pid, membersPid);
-      expect(gateway.inviteCalls.single.role, MemberRoleDto.editor);
-      expect(gateway.inviteCalls.single.maxUses, 1);
+      expect(gateway.inviteCalls.single.role, GrantableRoleDto.editor);
+      expect(gateway.inviteCalls.single.audience.kind, GrantAudienceDto.open);
+      expect(gateway.inviteCalls.single.audience.maxUses, 1);
       expect(gateway.inviteCalls.single.expiresAtUnixSecs, isNull);
 
       await tester.tap(find.byKey(const ValueKey('trusted_invite_copy_code')));
@@ -554,7 +554,7 @@ void main() {
       await tester.pumpAndSettle();
 
       final inviteReply = (await inviteFuture)! as Map<String, Object?>;
-      expect(inviteReply['created'], isTrue);
+      expect(inviteReply['status'], 'created');
       expect(inviteReply['invitationHex'], _RecordingClientGateway._invitationHex);
       expect(inviteReply.toString(), isNot(contains('cafebabe')));
       expect(surfaceState.isCovered, isFalse);
@@ -660,7 +660,7 @@ void main() {
         'members.createInvite',
         {
           'role': 'Editor',
-          'maxUses': null,
+          'audience': {'kind': 'open', 'maxUses': null},
           'expiresAtUnixSecs': expirySecs,
         },
       );
@@ -673,7 +673,8 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('trusted_invite_confirm')));
       await tester.pumpAndSettle();
       expect(gateway.inviteCalls, hasLength(1));
-      expect(gateway.inviteCalls.single.maxUses, isNull);
+      expect(gateway.inviteCalls.single.audience.kind, GrantAudienceDto.open);
+      expect(gateway.inviteCalls.single.audience.maxUses, isNull);
       expect(gateway.inviteCalls.single.expiresAtUnixSecs, BigInt.from(expirySecs));
 
       await tester.tap(find.byKey(const ValueKey('trusted_invite_done')));
@@ -686,13 +687,13 @@ void main() {
         'members.revokeGrant',
         {'grantIdHex': 'deadbeef11223344deadbeef11223344'},
       ))! as Map<String, Object?>;
-      expect(revokeRes['executed'], isTrue);
+      expect(revokeRes['controlHex'], 'ctrl_revoke_1');
       expect(gateway.revokedGrantIds, ['deadbeef11223344deadbeef11223344']);
 
       final updatedGrants =
           (await dispatcher.dispatch(membersPid, 'members.listGrants', {}))!
               as List;
-      expect((updatedGrants.single as Map)['revoked'], isTrue);
+      expect((updatedGrants.single as Map)['lifecycle'], 'revoked');
 
       // Desktop triggers wm.grantMount -> trusted modal confirms -> mount granted.
       final mountFuture = dispatcher.dispatch(desktopPid, 'wm.grantMount', {

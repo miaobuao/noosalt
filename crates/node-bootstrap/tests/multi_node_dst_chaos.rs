@@ -4,28 +4,30 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use chacha20::ChaCha20Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
 use n0_future::task::{AbortOnDropHandle, spawn};
-use node_bootstrap::boot_with_ports;
+use node_bootstrap::{BootstrapNet, boot_with_ports};
 use node_substrate::hal::{EnvPort, KeyPort, RawNetPort, RawStorePort};
 use node_substrate::mem_hal::{
     DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawNet, InMemoryRawStore,
 };
 use node_substrate::{
     AccessDomainId, BaseWritePolicy, BlobChunkId, BlobCompressionPolicy, BlobCompressionV1,
-    CanonicalSet, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp, DomainVisibility,
-    EndpointId, GcStepOutcome, LocalNode, ObjectFlags, ObjectGenesisV1, ObjectId, RecordBodyV1,
-    RecordId, RecordPayloadV1, RetentionPinRequest, RetentionRef, Role, TipsQuery, TypeId,
-    UserControlOp, UserControlRecordV1, UserId, UserIdentity, WritePolicy,
+    BoundedCanonicalSet, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp,
+    DomainVisibility, EndpointId, GcStepOutcome, GrantableRole, InlinePayload, LocalNode,
+    ObjectFlags, ObjectGenesisV1, ObjectId, RecordBodyV1, RecordId, RecordPayloadV1,
+    RetentionPinRequest, RetentionRef, TipsPageLimit, TipsQuery, TypeId, UserControlOp,
+    UserControlRecordV1, UserId, UserIdentity, WritePolicy,
 };
 use peer_fabric::{
-    AppendRecordRequest, DomainGenesisSpec, DropEnvelopeV1, EphemeralClass,
-    EphemeralPublishRequest, FabricEvent, FabricFacade, FabricNode, PeerCaps, StorageClass,
-    derive_domain_drop_bucket,
+    AppendRecordRequest, DomainGenesisSpec, DropEnvelopeV1, DropTtlMs, EphemeralChannel,
+    EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricEvent, FabricFacade,
+    FabricNode, PeerCaps, ProtocolFlags, StorageClass, derive_domain_drop_bucket,
 };
 use space_os::{NodeFlags, SpaceOs};
 use space_vfs::{VfsCapability, VfsPath};
@@ -77,11 +79,11 @@ async fn boot_dst_sim_node(
     )
     .await
     .expect("boot dst local");
-    let caps = PeerCaps {
-        storage_class: sc,
-        max_frame_bytes: 48 * 1024,
-        protocol_flags: 1,
-    };
+    let caps = PeerCaps::new(
+        sc,
+        NonZeroU32::new(48 * 1024).expect("nz"),
+        ProtocolFlags::V1,
+    );
     let fabric = FabricNode::boot(Arc::clone(&local), caps)
         .await
         .expect("boot dst fabric");
@@ -142,8 +144,7 @@ async fn assert_cluster_invariants(nodes: &[SimNode], cfg: &ClusterOracleConfig,
 
             // Map each control_id -> chain index so we can enforce post-revocation exclusion.
             let phase_index: BTreeMap<DomainControlId, usize> = dom_state
-                .control_records
-                .iter()
+                .control_records()
                 .enumerate()
                 .map(|(i, dc)| (dc.control_id(), i))
                 .collect();
@@ -196,7 +197,7 @@ async fn assert_cluster_invariants(nodes: &[SimNode], cfg: &ClusterOracleConfig,
 
                 // O-5: External(BlobRef) retention binding, same-domain chunks, and NO_COMPRESSION.
                 if let Ok(Some(opened)) = node.fabric.get_record(domain, rec.record_id()).await {
-                    let payload = match &opened.plaintext.body {
+                    let payload = match opened.plaintext.body() {
                         RecordBodyV1::Genesis {
                             initial_payload, ..
                         } => initial_payload.as_ref(),
@@ -210,15 +211,15 @@ async fn assert_cluster_invariants(nodes: &[SimNode], cfg: &ClusterOracleConfig,
                         assert!(
                             opened
                                 .plaintext
-                                .retained_refs
+                                .retained_refs()
                                 .iter()
                                 .any(|r| matches!(r, RetentionRef::Blob(b) if b == blob)),
                             "Oracle[{step_label}] Node {node_idx}: External BlobRef missing from retained_refs"
                         );
                         if cfg.no_compression_objects.contains(&key) {
-                            for c in &blob.chunks {
+                            for c in blob.chunks() {
                                 assert_eq!(
-                                    c.compression,
+                                    c.compression(),
                                     BlobCompressionV1::None,
                                     "Oracle[{step_label}] Node {node_idx}: NO_COMPRESSION object {key:?} admitted compressed chunk!"
                                 );
@@ -226,11 +227,11 @@ async fn assert_cluster_invariants(nodes: &[SimNode], cfg: &ClusterOracleConfig,
                         }
                     }
                     if cfg.no_compression_objects.contains(&key) {
-                        for r in opened.plaintext.retained_refs.iter() {
+                        for r in opened.plaintext.retained_refs().iter() {
                             if let RetentionRef::Blob(b) = r {
-                                for c in &b.chunks {
+                                for c in b.chunks() {
                                     assert_eq!(
-                                        c.compression,
+                                        c.compression(),
                                         BlobCompressionV1::None,
                                         "Oracle[{step_label}] Node {node_idx}: NO_COMPRESSION object {key:?} retained compressed chunk!"
                                     );
@@ -271,7 +272,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
     let mut nodes: Vec<SimNode> = Vec::new();
     for i in 0u8..5 {
         let user = UserIdentity::from_seed([i.wrapping_add(1); 32]);
-        let device = DeviceIdentity::from_seed(user.user_id, [i.wrapping_add(51); 32]);
+        let device = DeviceIdentity::from_seed(user.user_id(), [i.wrapping_add(51); 32]);
         let endpoint = EndpointId::from_bytes([i.wrapping_add(101); 32]);
         let env = Arc::new(DeterministicEnv::new(
             seed.wrapping_add(u64::from(i).wrapping_mul(1009)),
@@ -297,7 +298,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
             &user,
             0,
             UserControlOp::AuthorizeDevice {
-                device: device.device_id,
+                device: device.device_id(),
                 hpke_pubkey: device.hpke_public_key(),
             },
         );
@@ -331,13 +332,12 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
 
     // Create shared Space domain with nodes 0..=3 as Editors/Owner and node 4 as AlwaysOn Viewer custodian.
     let domain = AccessDomainId::from_bytes([0xD5; 32]);
-    let members = vec![
-        (nodes[0].user.user_id, Role::Owner),
-        (nodes[1].user.user_id, Role::Editor),
-        (nodes[2].user.user_id, Role::Editor),
-        (nodes[3].user.user_id, Role::Editor),
-        (nodes[4].user.user_id, Role::Viewer),
-    ];
+    let members = BTreeMap::from([
+        (nodes[1].user.user_id(), GrantableRole::Editor),
+        (nodes[2].user.user_id(), GrantableRole::Editor),
+        (nodes[3].user.user_id(), GrantableRole::Editor),
+        (nodes[4].user.user_id(), GrantableRole::Viewer),
+    ]);
     let space = nodes[0]
         .os
         .create_space(domain, "Chaos Space", "/", members, [0xD6; 32])
@@ -349,7 +349,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
         .expect("dom")
         .expect("ex");
     for n in &nodes {
-        for dc in &dom.control_records {
+        for dc in dom.control_records() {
             n.local.apply_domain_control(dc.clone()).await.expect("dc");
             let cid = dc.control_id();
             if let Some(sec) = nodes[0]
@@ -395,13 +395,13 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
             .expect("initial sync");
     }
 
-    let bucket = derive_domain_drop_bucket(domain, dom.head);
+    let bucket = derive_domain_drop_bucket(domain, dom.head());
     let custodian_ep = nodes[4].endpoint;
     let mut active_partitions: BTreeSet<(usize, usize)> = BTreeSet::new();
     let oracle_cfg = ClusterOracleConfig {
         domains: vec![domain],
-        viewer_users: [nodes[4].user.user_id].into_iter().collect(),
-        manager_or_owner_users: [nodes[0].user.user_id].into_iter().collect(),
+        viewer_users: [nodes[4].user.user_id()].into_iter().collect(),
+        manager_or_owner_users: [nodes[0].user.user_id()].into_iter().collect(),
         managers_only_objects: BTreeSet::new(),
         author_only_objects: BTreeMap::new(),
         no_compression_objects: BTreeSet::new(),
@@ -496,7 +496,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
                             domain,
                             bucket,
                             DropEnvelopeV1::DomainRecord(rec.clone()),
-                            3_000,
+                            DropTtlMs::new(3_000).expect("ttl"),
                         )
                         .await;
                 }
@@ -641,7 +641,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
     }
     for entry in &ref_log {
         digest_buf.extend_from_slice(entry.subkey_id.as_bytes());
-        if let Some(ref b) = entry.body {
+        if let Some(b) = entry.body() {
             digest_buf.extend_from_slice(b);
         }
     }
@@ -670,17 +670,16 @@ async fn scale_260_concurrent_tips_full_pagination() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(309, 1_700_000_000_000));
     let user = UserIdentity::from_seed([91; 32]);
-    let dev = DeviceIdentity::from_seed(user.user_id, [92; 32]);
+    let dev = DeviceIdentity::from_seed(user.user_id(), [92; 32]);
     let ep = EndpointId::from_bytes([93; 32]);
 
     let node = boot_with_ports(
         dev.clone(),
         StorageClass::Durable,
-        hub.register_endpoint(ep),
+        BootstrapNet::Custom(hub.register_endpoint(ep)),
         Arc::new(InMemoryRawStore::new()) as Arc<dyn RawStorePort>,
         Arc::new(InMemoryKey::from_seed([94; 32])) as Arc<dyn KeyPort>,
         Arc::clone(&env) as Arc<dyn EnvPort>,
-        None,
     )
     .await
     .expect("boot");
@@ -689,7 +688,7 @@ async fn scale_260_concurrent_tips_full_pagination() {
         &user,
         0,
         UserControlOp::AuthorizeDevice {
-            device: dev.device_id,
+            device: dev.device_id(),
             hpke_pubkey: dev.hpke_public_key(),
         },
     );
@@ -701,12 +700,14 @@ async fn scale_260_concurrent_tips_full_pagination() {
             domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![(user.user_id, Role::Owner)],
+            initial_members: BTreeMap::new(),
         })
         .await
         .expect("domain");
 
-    let init = RecordPayloadV1::Inline(b"root-for-260-branches".to_vec());
+    let init = RecordPayloadV1::Inline(
+        InlinePayload::new(b"root-for-260-branches".to_vec()).expect("inline"),
+    );
     let (obj_id, genesis_id) = node
         .fabric
         .create_object(
@@ -714,16 +715,14 @@ async fn scale_260_concurrent_tips_full_pagination() {
             ObjectGenesisV1 {
                 type_id: TypeId::new("core.file@1").expect("tid"),
                 write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-                dag_policy: DagPolicy::Mergeable {
-                    max_parents_per_record: 64,
-                },
+                dag_policy: DagPolicy::mergeable(64).expect("dp"),
                 flags: ObjectFlags::NONE,
-                creator_user: user.user_id,
+                creator_user: user.user_id(),
                 creation_nonce: [7; 32],
                 initial_content_root: Some(init.content_root()),
             },
             Some(init),
-            CanonicalSet::default(),
+            BoundedCanonicalSet::empty(),
         )
         .await
         .expect("genesis");
@@ -735,10 +734,12 @@ async fn scale_260_concurrent_tips_full_pagination() {
             .append_record(AppendRecordRequest {
                 domain,
                 object: obj_id,
-                parents: CanonicalSet::singleton(genesis_id),
+                parents: BoundedCanonicalSet::singleton(genesis_id).expect("parents"),
                 subkey: None,
-                payload: RecordPayloadV1::Inline(format!("branch-{i:04}").into_bytes()),
-                retained_refs: CanonicalSet::default(),
+                payload: RecordPayloadV1::Inline(
+                    InlinePayload::new(format!("branch-{i:04}").into_bytes()).expect("inline"),
+                ),
+                retained_refs: BoundedCanonicalSet::empty(),
             })
             .await
             .expect("append branch");
@@ -757,26 +758,27 @@ async fn scale_260_concurrent_tips_full_pagination() {
                 domain,
                 object: obj_id,
                 cursor,
-                limit: 64,
+                limit: TipsPageLimit::new(64).expect("limit"),
             })
             .await
             .expect("read_tips page");
         pages += 1;
         if let Some(rev) = snapshot_rev {
             assert_eq!(
-                page.snapshot_rev, rev,
+                page.snapshot_rev(),
+                rev,
                 "snapshot_rev must remain stable across pages"
             );
         } else {
-            snapshot_rev = Some(page.snapshot_rev);
+            snapshot_rev = Some(page.snapshot_rev());
         }
-        for summary in &page.items {
+        for summary in page.items() {
             assert!(
                 collected.insert(summary.record_id),
                 "Paginated read_tips must never yield duplicate RecordId"
             );
         }
-        match page.next_cursor {
+        match page.next_cursor() {
             Some(next) => cursor = Some(next),
             None => break,
         }
@@ -803,7 +805,7 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
     let mut nodes: Vec<SimNode> = Vec::new();
     for i in 0u8..5 {
         let user = UserIdentity::from_seed([i.wrapping_add(11); 32]);
-        let device = DeviceIdentity::from_seed(user.user_id, [i.wrapping_add(61); 32]);
+        let device = DeviceIdentity::from_seed(user.user_id(), [i.wrapping_add(61); 32]);
         let endpoint = EndpointId::from_bytes([i.wrapping_add(111); 32]);
         let env = Arc::new(DeterministicEnv::new(
             seed.wrapping_add(u64::from(i).wrapping_mul(1301)),
@@ -829,7 +831,7 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
             &user,
             0,
             UserControlOp::AuthorizeDevice {
-                device: device.device_id,
+                device: device.device_id(),
                 hpke_pubkey: device.hpke_public_key(),
             },
         );
@@ -860,13 +862,12 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
 
     let parent_domain = AccessDomainId::from_bytes([0xA1; 32]);
     let child_domain = AccessDomainId::from_bytes([0xA2; 32]);
-    let members = vec![
-        (nodes[0].user.user_id, Role::Owner),
-        (nodes[1].user.user_id, Role::Manager),
-        (nodes[2].user.user_id, Role::Editor),
-        (nodes[3].user.user_id, Role::Editor),
-        (nodes[4].user.user_id, Role::Viewer),
-    ];
+    let members = BTreeMap::from([
+        (nodes[1].user.user_id(), GrantableRole::Manager),
+        (nodes[2].user.user_id(), GrantableRole::Editor),
+        (nodes[3].user.user_id(), GrantableRole::Editor),
+        (nodes[4].user.user_id(), GrantableRole::Viewer),
+    ]);
 
     nodes[0]
         .fabric
@@ -897,7 +898,7 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
             .expect("dom")
             .expect("dom exists");
         for n in &nodes {
-            for dc in &dom.control_records {
+            for dc in dom.control_records() {
                 n.local.apply_domain_control(dc.clone()).await.expect("dc");
                 let cid = dc.control_id();
                 if let Some(sec) = nodes[0]
@@ -916,6 +917,7 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
     }
 
     // Object 1: ManagersOnly + NO_COMPRESSION in parent domain.
+    let mgr_init = RecordPayloadV1::Inline(InlinePayload::new(b"mgr-init".to_vec()).expect("in"));
     let (mgr_obj, mut mgr_tip) = nodes[0]
         .fabric
         .create_object(
@@ -923,23 +925,21 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
             ObjectGenesisV1 {
                 type_id: TypeId::new("core.file@1").expect("tid"),
                 write_policy: WritePolicy::Direct(BaseWritePolicy::ManagersOnly),
-                dag_policy: DagPolicy::Mergeable {
-                    max_parents_per_record: 16,
-                },
+                dag_policy: DagPolicy::mergeable(16).expect("dp"),
                 flags: ObjectFlags::NO_COMPRESSION,
-                creator_user: nodes[0].user.user_id,
+                creator_user: nodes[0].user.user_id(),
                 creation_nonce: [0x11; 32],
-                initial_content_root: Some(
-                    RecordPayloadV1::Inline(b"mgr-init".to_vec()).content_root(),
-                ),
+                initial_content_root: Some(mgr_init.content_root()),
             },
-            Some(RecordPayloadV1::Inline(b"mgr-init".to_vec())),
-            CanonicalSet::default(),
+            Some(mgr_init),
+            BoundedCanonicalSet::empty(),
         )
         .await
         .expect("create mgr obj");
 
     // Object 2: AuthorOnly created by Editor-A (node 2) in parent domain.
+    let author_init =
+        RecordPayloadV1::Inline(InlinePayload::new(b"author-init".to_vec()).expect("in"));
     let (author_obj, mut author_tip) = nodes[2]
         .fabric
         .create_object(
@@ -947,23 +947,21 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
             ObjectGenesisV1 {
                 type_id: TypeId::new("core.file@1").expect("tid"),
                 write_policy: WritePolicy::Direct(BaseWritePolicy::AuthorOnly),
-                dag_policy: DagPolicy::Mergeable {
-                    max_parents_per_record: 16,
-                },
+                dag_policy: DagPolicy::mergeable(16).expect("dp"),
                 flags: ObjectFlags::NONE,
-                creator_user: nodes[2].user.user_id,
+                creator_user: nodes[2].user.user_id(),
                 creation_nonce: [0x22; 32],
-                initial_content_root: Some(
-                    RecordPayloadV1::Inline(b"author-init".to_vec()).content_root(),
-                ),
+                initial_content_root: Some(author_init.content_root()),
             },
-            Some(RecordPayloadV1::Inline(b"author-init".to_vec())),
-            CanonicalSet::default(),
+            Some(author_init),
+            BoundedCanonicalSet::empty(),
         )
         .await
         .expect("create author obj");
 
     // Object 3: DomainEditors object inside managed child domain.
+    let child_init =
+        RecordPayloadV1::Inline(InlinePayload::new(b"child-init".to_vec()).expect("in"));
     let (child_obj, mut child_tip) = nodes[0]
         .fabric
         .create_object(
@@ -971,18 +969,14 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
             ObjectGenesisV1 {
                 type_id: TypeId::new("core.file@1").expect("tid"),
                 write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-                dag_policy: DagPolicy::Mergeable {
-                    max_parents_per_record: 16,
-                },
+                dag_policy: DagPolicy::mergeable(16).expect("dp"),
                 flags: ObjectFlags::NONE,
-                creator_user: nodes[0].user.user_id,
+                creator_user: nodes[0].user.user_id(),
                 creation_nonce: [0x33; 32],
-                initial_content_root: Some(
-                    RecordPayloadV1::Inline(b"child-init".to_vec()).content_root(),
-                ),
+                initial_content_root: Some(child_init.content_root()),
             },
-            Some(RecordPayloadV1::Inline(b"child-init".to_vec())),
-            CanonicalSet::default(),
+            Some(child_init),
+            BoundedCanonicalSet::empty(),
         )
         .await
         .expect("create child obj");
@@ -1028,7 +1022,7 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
         .commit_blob_write(pin_sid)
         .await
         .expect("commit pinned blob");
-    let pinned_chunk_id = pinned_blob.chunks[0].chunk_id;
+    let pinned_chunk_id = pinned_blob.chunks()[0].chunk_id();
     let pinned_id = RecordId::from_bytes([0xEF; 32]);
     let mut protected_set = BTreeSet::new();
     protected_set.insert(pinned_chunk_id);
@@ -1038,7 +1032,7 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
             RetentionPinRequest {
                 pin_id: pinned_id,
                 protected_chunks: protected_set,
-                ttl_ms: 10_000_000,
+                ttl_ms: NonZeroU64::new(10_000_000).expect("nz"),
             },
             Vec::new(),
         )
@@ -1047,12 +1041,12 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
 
     let mut oracle_cfg = ClusterOracleConfig {
         domains: vec![parent_domain, child_domain],
-        viewer_users: [nodes[4].user.user_id].into_iter().collect(),
-        manager_or_owner_users: [nodes[0].user.user_id, nodes[1].user.user_id]
+        viewer_users: [nodes[4].user.user_id()].into_iter().collect(),
+        manager_or_owner_users: [nodes[0].user.user_id(), nodes[1].user.user_id()]
             .into_iter()
             .collect(),
         managers_only_objects: [(parent_domain, mgr_obj)].into_iter().collect(),
-        author_only_objects: [((parent_domain, author_obj), nodes[2].user.user_id)]
+        author_only_objects: [((parent_domain, author_obj), nodes[2].user.user_id())]
             .into_iter()
             .collect(),
         no_compression_objects: [(parent_domain, mgr_obj)].into_iter().collect(),
@@ -1081,20 +1075,12 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                         .await;
                 }
             }
-            let parent_unsealed = CanonicalSet::new(
-                nodes[0]
-                    .local
-                    .admitted_records_in_unsealed_phases(parent_domain, None)
-                    .expect("unsealed"),
-            );
             let rev_parent_phase = nodes[0]
                 .fabric
                 .apply_domain_control(
                     parent_domain,
                     DomainControlOp::RemoveMember {
-                        user: nodes[3].user.user_id,
-                        seal_prev_phase: true,
-                        sealed_records: parent_unsealed,
+                        user: nodes[3].user.user_id(),
                     },
                 )
                 .await
@@ -1113,10 +1099,10 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                     .fabric
                     .publish_ephemeral(EphemeralPublishRequest {
                         domain: child_domain,
-                        channel: "edit".into(),
-                        class: EphemeralClass::EditDelta,
-                        object: Some(child_obj),
-                        payload: b"blocked-by-barrier".to_vec(),
+                        channel: EphemeralChannel::new("edit").expect("ch"),
+                        target: EphemeralTarget::EditDelta { object: child_obj },
+                        payload: EphemeralPayload::new(b"blocked-by-barrier".to_vec())
+                            .expect("payload"),
                     })
                     .await
                     .is_err(),
@@ -1124,21 +1110,9 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
             );
 
             // Now rotate child domain anchor so remaining honest members resume cleanly.
-            let child_unsealed = CanonicalSet::new(
-                nodes[0]
-                    .local
-                    .admitted_records_in_unsealed_phases(child_domain, None)
-                    .expect("child unsealed"),
-            );
             let rev_child_phase = nodes[0]
                 .fabric
-                .apply_domain_control(
-                    child_domain,
-                    DomainControlOp::AdvanceParentAnchor {
-                        seal_prev_phase: true,
-                        sealed_records: child_unsealed,
-                    },
-                )
+                .apply_domain_control(child_domain, DomainControlOp::AdvanceParentAnchor)
                 .await
                 .expect("advance child parent anchor");
             assert!(
@@ -1160,10 +1134,10 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
             }
             oracle_cfg
                 .revoked_from_phase
-                .insert((parent_domain, nodes[3].user.user_id), rev_parent_phase);
+                .insert((parent_domain, nodes[3].user.user_id()), rev_parent_phase);
             oracle_cfg
                 .revoked_from_phase
-                .insert((child_domain, nodes[3].user.user_id), rev_child_phase);
+                .insert((child_domain, nodes[3].user.user_id()), rev_child_phase);
             revoked = true;
         }
 
@@ -1194,10 +1168,11 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                     .append_record(AppendRecordRequest {
                         domain: parent_domain,
                         object: mgr_obj,
-                        parents: CanonicalSet::singleton(mgr_tip),
+                        parents: BoundedCanonicalSet::singleton(mgr_tip).expect("parents"),
                         subkey: None,
                         payload: RecordPayloadV1::External(blob_ref.clone()),
-                        retained_refs: CanonicalSet::singleton(RetentionRef::Blob(blob_ref)),
+                        retained_refs: BoundedCanonicalSet::singleton(RetentionRef::Blob(blob_ref))
+                            .expect("refs"),
                     })
                     .await
                 {
@@ -1212,10 +1187,13 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                     .append_record(AppendRecordRequest {
                         domain: parent_domain,
                         object: author_obj,
-                        parents: CanonicalSet::singleton(author_tip),
+                        parents: BoundedCanonicalSet::singleton(author_tip).expect("parents"),
                         subkey: None,
-                        payload: RecordPayloadV1::Inline(format!("author-{step}").into_bytes()),
-                        retained_refs: CanonicalSet::default(),
+                        payload: RecordPayloadV1::Inline(
+                            InlinePayload::new(format!("author-{step}").into_bytes())
+                                .expect("inline"),
+                        ),
+                        retained_refs: BoundedCanonicalSet::empty(),
                     })
                     .await
                 {
@@ -1234,12 +1212,13 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                     .append_record(AppendRecordRequest {
                         domain: child_domain,
                         object: child_obj,
-                        parents: CanonicalSet::singleton(child_tip),
+                        parents: BoundedCanonicalSet::singleton(child_tip).expect("parents"),
                         subkey: None,
                         payload: RecordPayloadV1::Inline(
-                            format!("child-{step}-by-{actor}").into_bytes(),
+                            InlinePayload::new(format!("child-{step}-by-{actor}").into_bytes())
+                                .expect("inline"),
                         ),
-                        retained_refs: CanonicalSet::default(),
+                        retained_refs: BoundedCanonicalSet::empty(),
                     })
                     .await
                 {
@@ -1255,10 +1234,12 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                         .append_record(AppendRecordRequest {
                             domain: parent_domain,
                             object: author_obj,
-                            parents: CanonicalSet::singleton(author_tip),
+                            parents: BoundedCanonicalSet::singleton(author_tip).expect("parents"),
                             subkey: None,
-                            payload: RecordPayloadV1::Inline(b"viewer-forge".to_vec()),
-                            retained_refs: CanonicalSet::default(),
+                            payload: RecordPayloadV1::Inline(
+                                InlinePayload::new(b"viewer-forge".to_vec()).expect("inline"),
+                            ),
+                            retained_refs: BoundedCanonicalSet::empty(),
                         })
                         .await
                         .is_err(),
@@ -1269,10 +1250,10 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                         .fabric
                         .publish_ephemeral(EphemeralPublishRequest {
                             domain: parent_domain,
-                            channel: "edit".into(),
-                            class: EphemeralClass::EditDelta,
-                            object: Some(author_obj),
-                            payload: b"viewer-delta".to_vec(),
+                            channel: EphemeralChannel::new("edit").expect("ch"),
+                            target: EphemeralTarget::EditDelta { object: author_obj },
+                            payload: EphemeralPayload::new(b"viewer-delta".to_vec())
+                                .expect("payload"),
                         })
                         .await
                         .is_err(),
@@ -1284,10 +1265,12 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                         .append_record(AppendRecordRequest {
                             domain: parent_domain,
                             object: mgr_obj,
-                            parents: CanonicalSet::singleton(mgr_tip),
+                            parents: BoundedCanonicalSet::singleton(mgr_tip).expect("parents"),
                             subkey: None,
-                            payload: RecordPayloadV1::Inline(b"editor-on-mgr".to_vec()),
-                            retained_refs: CanonicalSet::default(),
+                            payload: RecordPayloadV1::Inline(
+                                InlinePayload::new(b"editor-on-mgr".to_vec()).expect("inline"),
+                            ),
+                            retained_refs: BoundedCanonicalSet::empty(),
                         })
                         .await
                         .is_err(),
@@ -1298,10 +1281,10 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                         .fabric
                         .publish_ephemeral(EphemeralPublishRequest {
                             domain: parent_domain,
-                            channel: "edit".into(),
-                            class: EphemeralClass::EditDelta,
-                            object: Some(mgr_obj),
-                            payload: b"editor-delta-on-mgr".to_vec(),
+                            channel: EphemeralChannel::new("edit").expect("ch"),
+                            target: EphemeralTarget::EditDelta { object: mgr_obj },
+                            payload: EphemeralPayload::new(b"editor-delta-on-mgr".to_vec())
+                                .expect("payload"),
                         })
                         .await
                         .is_err(),
@@ -1312,10 +1295,10 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                         .fabric
                         .publish_ephemeral(EphemeralPublishRequest {
                             domain: parent_domain,
-                            channel: "edit".into(),
-                            class: EphemeralClass::EditDelta,
-                            object: Some(author_obj),
-                            payload: b"other-editor-on-author".to_vec(),
+                            channel: EphemeralChannel::new("edit").expect("ch"),
+                            target: EphemeralTarget::EditDelta { object: author_obj },
+                            payload: EphemeralPayload::new(b"other-editor-on-author".to_vec())
+                                .expect("payload"),
                         })
                         .await
                         .is_err(),
@@ -1330,10 +1313,12 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                             .fabric
                             .publish_ephemeral(EphemeralPublishRequest {
                                 domain: child_domain,
-                                channel: "edit".into(),
-                                class: EphemeralClass::EditDelta,
-                                object: Some(child_obj),
-                                payload: b"rogue-stale-revoked-delta".to_vec(),
+                                channel: EphemeralChannel::new("edit").expect("ch"),
+                                target: EphemeralTarget::EditDelta { object: child_obj },
+                                payload: EphemeralPayload::new(
+                                    b"rogue-stale-revoked-delta".to_vec(),
+                                )
+                                .expect("payload"),
                             })
                             .await;
                         // Now deliver the parent revocation control record to node 3 so subsequent
@@ -1341,7 +1326,7 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                         if let Some(p_dom) =
                             nodes[0].local.domain_state(parent_domain).expect("pdom")
                         {
-                            for dc in &p_dom.control_records {
+                            for dc in p_dom.control_records() {
                                 let _ = nodes[3].local.apply_domain_control(dc.clone()).await;
                             }
                         }
@@ -1354,10 +1339,12 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                                 .fabric
                                 .publish_ephemeral(EphemeralPublishRequest {
                                     domain: parent_domain,
-                                    channel: "edit".into(),
-                                    class: EphemeralClass::EditDelta,
-                                    object: Some(author_obj),
-                                    payload: b"revoked-parent-delta".to_vec(),
+                                    channel: EphemeralChannel::new("edit").expect("ch"),
+                                    target: EphemeralTarget::EditDelta { object: author_obj },
+                                    payload: EphemeralPayload::new(
+                                        b"revoked-parent-delta".to_vec(),
+                                    )
+                                    .expect("payload"),
                                 })
                                 .await
                                 .is_err(),
@@ -1368,10 +1355,10 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                                 .fabric
                                 .publish_ephemeral(EphemeralPublishRequest {
                                     domain: child_domain,
-                                    channel: "edit".into(),
-                                    class: EphemeralClass::EditDelta,
-                                    object: Some(child_obj),
-                                    payload: b"revoked-child-delta".to_vec(),
+                                    channel: EphemeralChannel::new("edit").expect("ch"),
+                                    target: EphemeralTarget::EditDelta { object: child_obj },
+                                    payload: EphemeralPayload::new(b"revoked-child-delta".to_vec())
+                                        .expect("payload"),
                                 })
                                 .await
                                 .is_err(),
@@ -1452,10 +1439,10 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                     .fabric
                     .publish_ephemeral(EphemeralPublishRequest {
                         domain: parent_domain,
-                        channel: "edit".into(),
-                        class: EphemeralClass::EditDelta,
-                        object: Some(author_obj),
-                        payload: format!("live-delta-{step}").into_bytes(),
+                        channel: EphemeralChannel::new("edit").expect("ch"),
+                        target: EphemeralTarget::EditDelta { object: author_obj },
+                        payload: EphemeralPayload::new(format!("live-delta-{step}").into_bytes())
+                            .expect("payload"),
                     })
                     .await;
             }
@@ -1466,19 +1453,21 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
         // Verify ZERO unauthorized EditDelta ever reached Owner's event subscriber!
         while let Ok(ev) = owner_events.try_recv() {
             if let FabricEvent::EphemeralReceived(msg) = ev
-                && msg.class == EphemeralClass::EditDelta
+                && let EphemeralTarget::EditDelta { object } = msg.target
             {
                 assert_ne!(
-                    msg.author.user, nodes[4].user.user_id,
+                    msg.author.user,
+                    nodes[4].user.user_id(),
                     "Viewer EditDelta MUST NEVER be delivered to honest subscribers"
                 );
                 if revoked {
                     assert_ne!(
-                        msg.author.user, nodes[3].user.user_id,
+                        msg.author.user,
+                        nodes[3].user.user_id(),
                         "Revoked Editor-B EditDelta MUST NEVER be delivered to honest subscribers!"
                     );
                 }
-                if msg.object == Some(mgr_obj) {
+                if object == mgr_obj {
                     assert!(
                         oracle_cfg.manager_or_owner_users.contains(&msg.author.user),
                         "Non-manager EditDelta MUST NEVER be delivered for ManagersOnly object"

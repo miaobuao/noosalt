@@ -1,8 +1,95 @@
 use std::fmt;
+use std::ops::Deref;
 
 use serde::{Deserialize, Serialize};
 
 use crate::VfsError;
+
+/// Validated single canonical VFS path segment.
+/// Guaranteed non-empty, neither `.` nor `..`, and free of `/`, `\`, `\0`, and ASCII control bytes.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
+#[serde(transparent)]
+pub struct VfsSegment(String);
+
+impl<'de> Deserialize<'de> for VfsSegment {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl VfsSegment {
+    pub fn parse(raw: &str) -> Result<Self, VfsError> {
+        validate_segment_bytes(raw.as_bytes())?;
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl Deref for VfsSegment {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for VfsSegment {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for VfsSegment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PartialEq<str> for VfsSegment {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for VfsSegment {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for VfsSegment {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
+impl TryFrom<&str> for VfsSegment {
+    type Error = VfsError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for VfsSegment {
+    type Error = VfsError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        validate_segment_bytes(value.as_bytes())?;
+        Ok(Self(value))
+    }
+}
 
 /// Canonical normalized virtual filesystem path.
 /// Always begins with `/`, never ends with `/` (except `"/"`), and rejects `.` /
@@ -93,13 +180,36 @@ impl VfsPath {
         self.0.rsplit('/').next()
     }
 
-    pub fn join_segment(&self, segment: &str) -> Result<Self, VfsError> {
-        validate_segment(segment)?;
+    pub fn file_segment(&self) -> Option<VfsSegment> {
+        self.file_name().map(|s| VfsSegment(s.to_owned()))
+    }
+
+    pub fn segment_values(&self) -> Vec<VfsSegment> {
+        self.segments().map(|s| VfsSegment(s.to_owned())).collect()
+    }
+
+    pub fn join_validated_segment(&self, segment: &VfsSegment) -> Self {
         if self.is_root() {
-            Ok(Self(format!("/{segment}")))
+            Self(format!("/{}", segment.as_str()))
         } else {
-            Ok(Self(format!("{}/{segment}", self.0)))
+            Self(format!("{}/{}", self.0, segment.as_str()))
         }
+    }
+
+    /// Infallibly join a validated relative-rooted `VfsPath` (`rel`) beneath `self`.
+    pub fn join_path(&self, rel: &Self) -> Self {
+        if rel.is_root() {
+            return self.clone();
+        }
+        if self.is_root() {
+            return rel.clone();
+        }
+        Self(format!("{}{}", self.0, rel.0))
+    }
+
+    pub fn join_segment(&self, segment: &str) -> Result<Self, VfsError> {
+        let seg = VfsSegment::parse(segment)?;
+        Ok(self.join_validated_segment(&seg))
     }
 
     pub fn join(&self, relative: &str) -> Result<Self, VfsError> {

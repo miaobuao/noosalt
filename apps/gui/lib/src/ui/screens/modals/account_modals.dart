@@ -167,8 +167,8 @@ class _AccountSwitcherDialog extends StatelessWidget {
                               if (acct.hasOpenError) {
                                 subtitle = localizeClientError(
                                   l10n,
-                                  acct.openErrorCode,
-                                  acct.openError,
+                                  acct.openError?.code,
+                                  acct.openError?.message,
                                 );
                               } else if (acct.isEnrolleePairingActive) {
                                 subtitle = l10n.pairingInProgress;

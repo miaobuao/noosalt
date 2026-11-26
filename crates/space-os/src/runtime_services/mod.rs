@@ -20,20 +20,21 @@ pub mod space_meta;
 pub mod streaming;
 pub mod sys_tree;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use peer_fabric::{
-    AccessDomainId, BaseWritePolicy, CanonicalSet, DagPolicy, DeviceRef, DomainControlId,
+    AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DeviceRef, DomainControlId,
     DomainControlOp, DomainGenesisSpec, DomainVisibility, EphemeralPublishRequest, FabricError,
-    FabricEvent, FabricFacade, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId,
-    RecordPayloadV1, Role, TakeoverProof, TypeId, UserId, WireValue, WritePolicy,
+    FabricEvent, FabricFacade, GrantableRole, InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags,
+    ObjectGenesisV1, ObjectId, RecordPayloadV1, Role, TakeoverProof, TypeId, UserId, WireValue,
+    WritePolicy,
 };
 use space_vfs::{VfsCapability, VfsError, VfsPath};
 use tokio::sync::broadcast;
 
-use crate::projectors::{DirOpV1, TYPE_CORE_DIR};
+use crate::projectors::{DirOpV1, SpaceName, TYPE_CORE_DIR};
 use crate::vfs::{MountSpec, ProcessNamespace, SpaceVfs};
 
 pub use driver::{
@@ -101,9 +102,12 @@ impl SpaceOs {
         domain: AccessDomainId,
         space_name: &str,
         mount_point: &str,
-        initial_members: Vec<(UserId, Role)>,
+        initial_members: BTreeMap<UserId, GrantableRole>,
         creation_nonce: [u8; 32],
     ) -> Result<SpaceHandle, SpaceOsError> {
+        let mount_path = VfsPath::parse(mount_point)?;
+        let parsed_name = SpaceName::parse(space_name)
+            .map_err(|_| VfsError::InvalidInput("invalid space name".into()))?;
         self.fabric
             .create_domain(DomainGenesisSpec {
                 domain,
@@ -114,9 +118,8 @@ impl SpaceOs {
             .await?;
 
         let root_dir = self
-            .init_root_dir(domain, space_name, creation_nonce)
+            .init_root_dir(domain, Some(parsed_name), creation_nonce)
             .await?;
-        let mount_path = VfsPath::parse(mount_point)?;
         self.mount_space(domain, root_dir, mount_path.clone());
         Ok(SpaceHandle {
             domain,
@@ -133,9 +136,18 @@ impl SpaceOs {
         child_domain: AccessDomainId,
         label: &str,
         mount_point: &str,
-        initial_members: Vec<(UserId, Role)>,
+        initial_members: BTreeMap<UserId, GrantableRole>,
         creation_nonce: [u8; 32],
     ) -> Result<SpaceHandle, SpaceOsError> {
+        let mount_path = VfsPath::parse(mount_point)?;
+        let parsed_name = if label.trim().is_empty() {
+            None
+        } else {
+            Some(
+                SpaceName::parse(label)
+                    .map_err(|_| VfsError::InvalidInput("invalid child domain label".into()))?,
+            )
+        };
         self.fabric
             .create_domain(DomainGenesisSpec {
                 domain: child_domain,
@@ -146,9 +158,8 @@ impl SpaceOs {
             .await?;
 
         let root_dir = self
-            .init_root_dir(child_domain, label, creation_nonce)
+            .init_root_dir(child_domain, parsed_name, creation_nonce)
             .await?;
-        let mount_path = VfsPath::parse(mount_point)?;
         self.mount_space(child_domain, root_dir, mount_path.clone());
         Ok(SpaceHandle {
             domain: child_domain,
@@ -160,23 +171,23 @@ impl SpaceOs {
     async fn init_root_dir(
         &self,
         domain: AccessDomainId,
-        name: &str,
+        space_name: Option<SpaceName>,
         creation_nonce: [u8; 32],
     ) -> Result<ObjectId, SpaceOsError> {
         let user = self.fabric.local_user().await?;
-        let init_op = DirOpV1::InitializeSpace {
-            space_name: name.to_owned(),
-        };
-        let payload = RecordPayloadV1::Inline(init_op.to_canonical_bytes());
+        let init_op = DirOpV1::InitializeSpace { space_name };
+        let payload = RecordPayloadV1::Inline(
+            InlinePayload::new(init_op.to_canonical_bytes())
+                .map_err(|e| VfsError::Backend(format!("init_root_dir payload: {e:?}")))?,
+        );
         let dir_type = TypeId::new(TYPE_CORE_DIR).map_err(|e| VfsError::Backend(e.to_string()))?;
         let spec = ObjectGenesisV1 {
             type_id: dir_type,
             write_policy: WritePolicy::SubkeyAuthorOnly {
                 base: BaseWritePolicy::DomainEditors,
             },
-            dag_policy: DagPolicy::Mergeable {
-                max_parents_per_record: MAX_MERGEABLE_PARENTS,
-            },
+            dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
+                .map_err(|e| VfsError::Backend(format!("dag policy: {e:?}")))?,
             flags: ObjectFlags::NONE,
             creator_user: user,
             creation_nonce,
@@ -184,7 +195,7 @@ impl SpaceOs {
         };
         let (root_dir, _) = self
             .fabric
-            .create_object(domain, spec, Some(payload), CanonicalSet::default())
+            .create_object(domain, spec, Some(payload), BoundedCanonicalSet::empty())
             .await?;
         self.fabric
             .apply_domain_control(
@@ -230,7 +241,7 @@ impl SpaceOs {
         &self,
         domain: AccessDomainId,
         user: UserId,
-        role: Role,
+        role: GrantableRole,
     ) -> Result<DomainControlId, SpaceOsError> {
         Ok(self
             .fabric
@@ -245,14 +256,7 @@ impl SpaceOs {
     ) -> Result<DomainControlId, SpaceOsError> {
         Ok(self
             .fabric
-            .apply_domain_control(
-                domain,
-                DomainControlOp::RemoveMember {
-                    user,
-                    seal_prev_phase: true,
-                    sealed_records: CanonicalSet::default(),
-                },
-            )
+            .apply_domain_control(domain, DomainControlOp::RemoveMember { user })
             .await?)
     }
 
@@ -262,13 +266,7 @@ impl SpaceOs {
     ) -> Result<DomainControlId, SpaceOsError> {
         Ok(self
             .fabric
-            .apply_domain_control(
-                child_domain,
-                DomainControlOp::AdvanceParentAnchor {
-                    seal_prev_phase: true,
-                    sealed_records: CanonicalSet::default(),
-                },
-            )
+            .apply_domain_control(child_domain, DomainControlOp::AdvanceParentAnchor)
             .await?)
     }
 
@@ -290,7 +288,7 @@ impl SpaceOs {
         &self,
         parent_domain: AccessDomainId,
         child_domain: AccessDomainId,
-        target_owner_epoch: u64,
+        target_owner_epoch: std::num::NonZeroU64,
         base_control: DomainControlId,
         successor: DeviceRef,
     ) -> Result<DomainControlId, SpaceOsError> {
@@ -315,13 +313,7 @@ impl SpaceOs {
     ) -> Result<DomainControlId, SpaceOsError> {
         Ok(self
             .fabric
-            .apply_domain_control(
-                child_domain,
-                DomainControlOp::ClaimTakeover {
-                    proof,
-                    sealed_records: CanonicalSet::default(),
-                },
-            )
+            .apply_domain_control(child_domain, DomainControlOp::ClaimTakeover { proof })
             .await?)
     }
 

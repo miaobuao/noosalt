@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -122,25 +122,35 @@ struct LazyAssetMeta {
     embedded: Option<&'static [u8]>,
 }
 
-type InFlightResult = Option<Result<Arc<[u8]>, String>>;
+/// Unified directory/file tree node making dual dir+file collisions at one `VfsPath` unrepresentable.
+#[derive(Clone, Copy)]
+enum LazyNode {
+    Directory,
+    File(LazyAssetMeta),
+}
+
+#[derive(Clone)]
+enum InFlightState {
+    Pending,
+    Ready(Result<Arc<[u8]>, String>),
+}
 
 /// Read-only `/sys` backend that answers `stat` / `readdir` synchronously from the
 /// compiled-in `SysAssetMeta` index and lazily fetches & BLAKE3-verifies
 /// non-embedded asset payloads on demand.
 pub struct LazySysBackend {
-    dirs: BTreeSet<VfsPath>,
-    files: BTreeMap<VfsPath, LazyAssetMeta>,
+    nodes: BTreeMap<VfsPath, LazyNode>,
     cache: StdMutex<BTreeMap<VfsPath, Arc<[u8]>>>,
-    in_flight: StdMutex<BTreeMap<VfsPath, (u64, watch::Receiver<InFlightResult>)>>,
+    in_flight: StdMutex<BTreeMap<VfsPath, (u64, watch::Receiver<InFlightState>)>>,
     next_inflight_id: AtomicU64,
     fetcher: Arc<dyn SysAssetFetcher>,
 }
 
 struct InFlightGuard<'a> {
-    in_flight: &'a StdMutex<BTreeMap<VfsPath, (u64, watch::Receiver<InFlightResult>)>>,
+    in_flight: &'a StdMutex<BTreeMap<VfsPath, (u64, watch::Receiver<InFlightState>)>>,
     path: &'a VfsPath,
     token: u64,
-    tx: watch::Sender<InFlightResult>,
+    tx: watch::Sender<InFlightState>,
 }
 
 impl Drop for InFlightGuard<'_> {
@@ -176,30 +186,37 @@ impl LazySysBackend {
             embedded_map.insert(VfsPath::parse(raw_path)?, *bytes);
         }
 
-        let mut dirs = BTreeSet::new();
-        dirs.insert(VfsPath::root());
-        let mut files = BTreeMap::new();
+        let mut nodes: BTreeMap<VfsPath, LazyNode> = BTreeMap::new();
+        nodes.insert(VfsPath::root(), LazyNode::Directory);
 
         for item in index {
             let path = VfsPath::parse(item.path)?;
+            if path.is_root() {
+                return Err(VfsError::InvalidPath);
+            }
             let mut cur = path.parent();
             while let Some(dir) = cur {
-                dirs.insert(dir.clone());
+                if let Some(LazyNode::File(_)) = nodes.get(&dir) {
+                    return Err(VfsError::InvalidPath);
+                }
+                nodes.entry(dir.clone()).or_insert(LazyNode::Directory);
                 cur = dir.parent();
             }
-            files.insert(
+            if matches!(nodes.get(&path), Some(LazyNode::Directory)) {
+                return Err(VfsError::InvalidPath);
+            }
+            nodes.insert(
                 path.clone(),
-                LazyAssetMeta {
+                LazyNode::File(LazyAssetMeta {
                     size: item.size,
                     blake3: item.blake3,
                     embedded: embedded_map.get(&path).copied(),
-                },
+                }),
             );
         }
 
         Ok(Self {
-            dirs,
-            files,
+            nodes,
             cache: StdMutex::new(BTreeMap::new()),
             in_flight: StdMutex::new(BTreeMap::new()),
             next_inflight_id: AtomicU64::new(1),
@@ -208,8 +225,8 @@ impl LazySysBackend {
     }
 
     fn stat_sync(&self, path: &VfsPath) -> Result<VfsStat, VfsError> {
-        if self.dirs.contains(path) {
-            return Ok(VfsStat {
+        match self.nodes.get(path).copied().ok_or(VfsError::NotFound)? {
+            LazyNode::Directory => Ok(VfsStat {
                 path: path.clone(),
                 kind: VfsNodeKind::Directory,
                 size: 0,
@@ -219,61 +236,41 @@ impl LazySysBackend {
                 entry_hex: None,
                 write_policy: None,
                 creator_user_hex: None,
-            });
+            }),
+            LazyNode::File(meta) => Ok(VfsStat {
+                path: path.clone(),
+                kind: VfsNodeKind::File,
+                size: meta.size,
+                readonly: true,
+                version_hex: None,
+                resource_hex: None,
+                entry_hex: None,
+                write_policy: None,
+                creator_user_hex: None,
+            }),
         }
-        let meta = self.files.get(path).ok_or(VfsError::NotFound)?;
-        Ok(VfsStat {
-            path: path.clone(),
-            kind: VfsNodeKind::File,
-            size: meta.size,
-            readonly: true,
-            version_hex: None,
-            resource_hex: None,
-            entry_hex: None,
-            write_policy: None,
-            creator_user_hex: None,
-        })
     }
 
     fn readdir_sync(&self, path: &VfsPath) -> Result<Vec<VfsDirEntry>, VfsError> {
-        if self.files.contains_key(path) {
-            return Err(VfsError::NotADirectory);
+        match self.nodes.get(path).copied().ok_or(VfsError::NotFound)? {
+            LazyNode::File(_) => return Err(VfsError::NotADirectory),
+            LazyNode::Directory => {}
         }
-        if !self.dirs.contains(path) {
-            return Err(VfsError::NotFound);
-        }
-        let mut seen = BTreeSet::new();
         let mut entries = Vec::new();
-        for dir in &self.dirs {
-            if let Some(rel) = dir.strip_prefix(path)
+        for (node_path, &node) in &self.nodes {
+            if let Some(rel) = node_path.strip_prefix(path)
                 && !rel.is_root()
                 && rel.segments().count() == 1
-                && let Some(name) = rel.segments().next()
-                && seen.insert(name.to_owned())
+                && let Some(name) = rel.file_segment()
             {
+                let (kind, size) = match node {
+                    LazyNode::Directory => (VfsNodeKind::Directory, 0),
+                    LazyNode::File(meta) => (VfsNodeKind::File, meta.size),
+                };
                 entries.push(VfsDirEntry {
-                    name: name.to_owned(),
-                    kind: VfsNodeKind::Directory,
-                    size: 0,
-                    readonly: true,
-                    version_hex: None,
-                    resource_hex: None,
-                    entry_hex: None,
-                    write_policy: None,
-                    creator_user_hex: None,
-                });
-            }
-        }
-        for (file, meta) in &self.files {
-            if let Some(rel) = file.strip_prefix(path)
-                && rel.segments().count() == 1
-                && let Some(name) = rel.segments().next()
-                && seen.insert(name.to_owned())
-            {
-                entries.push(VfsDirEntry {
-                    name: name.to_owned(),
-                    kind: VfsNodeKind::File,
-                    size: meta.size,
+                    name,
+                    kind,
+                    size,
                     readonly: true,
                     version_hex: None,
                     resource_hex: None,
@@ -288,10 +285,10 @@ impl LazySysBackend {
     }
 
     async fn read_lazy(&self, path: &VfsPath) -> Result<Vec<u8>, VfsError> {
-        if self.dirs.contains(path) {
-            return Err(VfsError::IsADirectory);
-        }
-        let meta = self.files.get(path).copied().ok_or(VfsError::NotFound)?;
+        let meta = match self.nodes.get(path).copied().ok_or(VfsError::NotFound)? {
+            LazyNode::Directory => return Err(VfsError::IsADirectory),
+            LazyNode::File(meta) => meta,
+        };
         if let Some(embedded) = meta.embedded {
             return Ok(embedded.to_vec());
         }
@@ -304,8 +301,8 @@ impl LazySysBackend {
             }
 
             enum WaitOrFetch {
-                Wait(watch::Receiver<InFlightResult>),
-                Fetch(u64, watch::Sender<InFlightResult>),
+                Wait(watch::Receiver<InFlightState>),
+                Fetch(u64, watch::Sender<InFlightState>),
             }
 
             let action = {
@@ -316,7 +313,7 @@ impl LazySysBackend {
                 if let Some((_, rx)) = map.get(path) {
                     WaitOrFetch::Wait(rx.clone())
                 } else {
-                    let (tx, rx) = watch::channel(None);
+                    let (tx, rx) = watch::channel(InFlightState::Pending);
                     let token = self.next_inflight_id.fetch_add(1, Ordering::Relaxed);
                     map.insert(path.clone(), (token, rx));
                     WaitOrFetch::Fetch(token, tx)
@@ -325,14 +322,14 @@ impl LazySysBackend {
 
             match action {
                 WaitOrFetch::Wait(mut rx) => loop {
-                    if let Some(outcome) = rx.borrow_and_update().clone() {
+                    if let InFlightState::Ready(outcome) = rx.borrow_and_update().clone() {
                         return match outcome {
                             Ok(bytes) => Ok(bytes.as_ref().to_vec()),
                             Err(msg) => Err(VfsError::Backend(msg)),
                         };
                     }
                     if rx.changed().await.is_err() {
-                        if let Some(outcome) = rx.borrow().clone() {
+                        if let InFlightState::Ready(outcome) = rx.borrow().clone() {
                             return match outcome {
                                 Ok(bytes) => Ok(bytes.as_ref().to_vec()),
                                 Err(msg) => Err(VfsError::Backend(msg)),
@@ -375,11 +372,13 @@ impl LazySysBackend {
                             if let Ok(mut cache_guard) = self.cache.lock() {
                                 cache_guard.insert(path.clone(), Arc::clone(&arc));
                             }
-                            let _ = guard.tx.send_replace(Some(Ok(arc)));
+                            let _ = guard.tx.send_replace(InFlightState::Ready(Ok(arc)));
                             return Ok(bytes);
                         }
                         Err(err) => {
-                            let _ = guard.tx.send_replace(Some(Err(err.to_string())));
+                            let _ = guard
+                                .tx
+                                .send_replace(InFlightState::Ready(Err(err.to_string())));
                             return Err(err);
                         }
                     }

@@ -8,25 +8,43 @@ import 'common.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+
+class AccountIdentityDto {
+  final String userHex;
+  final String deviceHex;
+
+  const AccountIdentityDto({required this.userHex, required this.deviceHex});
+
+  @override
+  int get hashCode => userHex.hashCode ^ deviceHex.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AccountIdentityDto &&
+          runtimeType == other.runtimeType &&
+          userHex == other.userHex &&
+          deviceHex == other.deviceHex;
+}
+
+enum AccountNodeStateKindDto { closed, open, failed }
 
 class AccountSessionDto {
   final String accountId;
   final String? label;
-  final String? userHex;
-  final String? deviceHex;
+  final AccountIdentityDto? identity;
+  final AccountNodeStateKindDto nodeState;
   final BigInt? nodeId;
-  final ClientErrorCodeDto? openErrorCode;
-  final String? openError;
+  final ClientErrorDto? openError;
   final BigInt createdAtMs;
 
   const AccountSessionDto({
     required this.accountId,
     this.label,
-    this.userHex,
-    this.deviceHex,
+    this.identity,
+    required this.nodeState,
     this.nodeId,
-    this.openErrorCode,
     this.openError,
     required this.createdAtMs,
   });
@@ -35,10 +53,9 @@ class AccountSessionDto {
   int get hashCode =>
       accountId.hashCode ^
       label.hashCode ^
-      userHex.hashCode ^
-      deviceHex.hashCode ^
+      identity.hashCode ^
+      nodeState.hashCode ^
       nodeId.hashCode ^
-      openErrorCode.hashCode ^
       openError.hashCode ^
       createdAtMs.hashCode;
 
@@ -49,10 +66,9 @@ class AccountSessionDto {
           runtimeType == other.runtimeType &&
           accountId == other.accountId &&
           label == other.label &&
-          userHex == other.userHex &&
-          deviceHex == other.deviceHex &&
+          identity == other.identity &&
+          nodeState == other.nodeState &&
           nodeId == other.nodeId &&
-          openErrorCode == other.openErrorCode &&
           openError == other.openError &&
           createdAtMs == other.createdAtMs;
 }
@@ -131,15 +147,13 @@ class DeviceInfoDto {
   final String deviceHex;
   final String endpointHex;
   final bool isLocal;
-  final bool isManagementHost;
-  final bool isRetired;
+  final DeviceStatusDto status;
 
   const DeviceInfoDto({
     required this.deviceHex,
     required this.endpointHex,
     required this.isLocal,
-    required this.isManagementHost,
-    required this.isRetired,
+    required this.status,
   });
 
   @override
@@ -147,8 +161,7 @@ class DeviceInfoDto {
       deviceHex.hashCode ^
       endpointHex.hashCode ^
       isLocal.hashCode ^
-      isManagementHost.hashCode ^
-      isRetired.hashCode;
+      status.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -158,33 +171,25 @@ class DeviceInfoDto {
           deviceHex == other.deviceHex &&
           endpointHex == other.endpointHex &&
           isLocal == other.isLocal &&
-          isManagementHost == other.isManagementHost &&
-          isRetired == other.isRetired;
+          status == other.status;
 }
 
-class ManagementActionResultDto {
-  final bool executed;
-  final String? controlHex;
-  final String? operationHex;
+enum DeviceStatusDto { managementHost, active, retired }
 
-  const ManagementActionResultDto({
-    required this.executed,
-    this.controlHex,
-    this.operationHex,
-  });
+class ManagementActionResultDto {
+  final String controlHex;
+
+  const ManagementActionResultDto({required this.controlHex});
 
   @override
-  int get hashCode =>
-      executed.hashCode ^ controlHex.hashCode ^ operationHex.hashCode;
+  int get hashCode => controlHex.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is ManagementActionResultDto &&
           runtimeType == other.runtimeType &&
-          executed == other.executed &&
-          controlHex == other.controlHex &&
-          operationHex == other.operationHex;
+          controlHex == other.controlHex;
 }
 
 class NodeInitDto {
@@ -192,14 +197,12 @@ class NodeInitDto {
   final String userHex;
   final String deviceHex;
   final String endpointHex;
-  final String? recoveryOut;
 
   const NodeInitDto({
     required this.storeHex,
     required this.userHex,
     required this.deviceHex,
     required this.endpointHex,
-    this.recoveryOut,
   });
 
   @override
@@ -207,8 +210,7 @@ class NodeInitDto {
       storeHex.hashCode ^
       userHex.hashCode ^
       deviceHex.hashCode ^
-      endpointHex.hashCode ^
-      recoveryOut.hashCode;
+      endpointHex.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -218,14 +220,13 @@ class NodeInitDto {
           storeHex == other.storeHex &&
           userHex == other.userHex &&
           deviceHex == other.deviceHex &&
-          endpointHex == other.endpointHex &&
-          recoveryOut == other.recoveryOut;
+          endpointHex == other.endpointHex;
 }
 
 class NodeStatusDto {
   final BigInt nodeId;
   final String storeHex;
-  final LockStateDto lockState;
+  final NodeIdentityStateDto identityState;
   final String? userHex;
   final String? deviceHex;
   final String endpointHex;
@@ -234,7 +235,7 @@ class NodeStatusDto {
   const NodeStatusDto({
     required this.nodeId,
     required this.storeHex,
-    required this.lockState,
+    required this.identityState,
     this.userHex,
     this.deviceHex,
     required this.endpointHex,
@@ -245,7 +246,7 @@ class NodeStatusDto {
   int get hashCode =>
       nodeId.hashCode ^
       storeHex.hashCode ^
-      lockState.hashCode ^
+      identityState.hashCode ^
       userHex.hashCode ^
       deviceHex.hashCode ^
       endpointHex.hashCode ^
@@ -258,7 +259,7 @@ class NodeStatusDto {
           runtimeType == other.runtimeType &&
           nodeId == other.nodeId &&
           storeHex == other.storeHex &&
-          lockState == other.lockState &&
+          identityState == other.identityState &&
           userHex == other.userHex &&
           deviceHex == other.deviceHex &&
           endpointHex == other.endpointHex &&

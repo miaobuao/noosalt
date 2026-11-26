@@ -637,7 +637,6 @@ class AppWebSurfaceTransport implements HostProcessTransportDelegate {
           .toDart;
       for (final jsKey in keys) {
         final key = jsKey.toDart;
-        if (key == '__connectionId') continue;
         final jsVal = paramsObj[key];
         if (key == 'bytes' ||
             key == 'input' ||
@@ -679,12 +678,15 @@ class AppWebSurfaceTransport implements HostProcessTransportDelegate {
       }
     }
     final rawConnId = dataJs['connectionId']?.dartify();
-    if (rawConnId != null) {
-      params['__connectionId'] = rawConnId.toString();
-    }
+    final connectionId = rawConnId?.toString();
 
     try {
-      final result = await dispatcher.dispatch(callerPid, method, params);
+      final result = await dispatcher.dispatch(
+        callerPid,
+        method,
+        params,
+        connectionId: connectionId,
+      );
       if (_disposed) return;
       _postRpcSuccess(port, id, result);
     } catch (err) {
@@ -713,7 +715,7 @@ class AppWebSurfaceTransport implements HostProcessTransportDelegate {
       process: launched,
       initialTarget: initialTarget,
     );
-    return LaunchDescriptor(attachNonce: attachNonce);
+    return LaunchWebAttach(attachNonce);
   }
 
   @override

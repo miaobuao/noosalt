@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use space_vfs::{
     DevBackend, HandleId, MountInfo, Namespace, ReadOnlyBackend, ScopedFuture, SingleFileBackend,
     StaticTreeBackend, SubtreeBackend, VfsBackend, VfsError, VfsFileTip, VfsFileVersion,
-    VfsLogEvent, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath,
-    VfsReadChunk,
+    VfsLogEvent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind,
+    VfsPath, VfsReadChunk, VfsSegment,
 };
 use tokio::sync::Mutex;
 
@@ -30,8 +30,7 @@ use super::manifest::{
     validate_app_mount_point, validate_event_topic, validate_package_id,
 };
 use super::open::{
-    OpenDecisionKind, OpenHandlerCandidate, OpenResolution, OpenResolveRequest,
-    resolve_open_candidates,
+    OpenDecision, OpenHandlerCandidate, OpenResolution, OpenResolveRequest, resolve_open_candidates,
 };
 use super::package::{
     CatalogSourceCache, PackageAvailabilityScope, PackageSummary, ResolvedRunnablePackage,
@@ -75,11 +74,18 @@ pub struct OpenTargetInfo {
 
 type ResolvedSpaceMountWithEpoch = (Arc<SpaceVfsBackend>, VfsPath, u64);
 
+enum BoundOpenSource {
+    Space {
+        space_path: VfsPath,
+        space_backend: Arc<SpaceVfsBackend>,
+        resource: Arc<SpaceResourceBackend>,
+    },
+    NonSpace,
+}
+
 struct BoundOpenFile {
     file_vfs_path: VfsPath,
-    source_space_path: Option<VfsPath>,
-    source_space_backend: Option<Arc<SpaceVfsBackend>>,
-    source_resource: Option<Arc<SpaceResourceBackend>>,
+    source: BoundOpenSource,
     target_info: OpenTargetInfo,
 }
 
@@ -124,7 +130,7 @@ impl ProcessStreamingWriteTarget {
 
     pub fn session_id(&self) -> Option<BlobWriteSessionId> {
         match self {
-            Self::Space { stream, .. } => Some(stream.session_id),
+            Self::Space { stream, .. } => Some(stream.session_id()),
             Self::NonSpaceBuffered { .. } => None,
         }
     }
@@ -164,30 +170,42 @@ impl ProcessStreamingWriteTarget {
         }
     }
 
-    pub async fn commit(&self, proc_ref: &AppProcess) -> Result<Option<String>, VfsError> {
-        proc_ref.verify_streaming_epoch(self.mount_revocation_epoch())?;
+    /// Consumes this streaming target by value to commit it, preventing double-commit or post-commit reuse.
+    pub async fn commit(self, proc_ref: &AppProcess) -> Result<Option<String>, VfsError> {
+        if let Err(err) = proc_ref.verify_streaming_epoch(self.mount_revocation_epoch()) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort abort of invalidated streaming write after mount epoch change"
+            )]
+            let _ = self.abort().await;
+            return Err(err);
+        }
         match self {
             Self::Space {
                 space_backend,
                 stream,
                 ..
-            } => space_backend.commit_streaming_write(stream).await.map(Some),
+            } => space_backend
+                .commit_streaming_write(*stream)
+                .await
+                .map(Some),
             Self::NonSpaceBuffered {
                 vfs_path, buffer, ..
             } => {
-                proc_ref.namespace.write(vfs_path, buffer).await?;
+                proc_ref.namespace.write(&vfs_path, &buffer).await?;
                 Ok(None)
             }
         }
     }
 
-    pub async fn abort(&self) -> Result<(), VfsError> {
+    /// Consumes this streaming target by value to abort it, preventing post-abort reuse.
+    pub async fn abort(self) -> Result<(), VfsError> {
         match self {
             Self::Space {
                 space_backend,
                 stream,
                 ..
-            } => space_backend.abort_streaming_write(stream).await,
+            } => space_backend.abort_streaming_write(*stream).await,
             Self::NonSpaceBuffered { .. } => Ok(()),
         }
     }
@@ -196,7 +214,7 @@ impl ProcessStreamingWriteTarget {
 pub struct SaveAsStreamTarget {
     pub space_backend: Arc<SpaceVfsBackend>,
     pub target_space_path: VfsPath,
-    pub file_name: String,
+    pub file_name: VfsSegment,
     pub stream: SpaceStreamingWriteTarget,
     pub header_preview: Vec<u8>,
 }
@@ -210,16 +228,28 @@ impl SaveAsStreamTarget {
         let take = remaining.min(chunk.len());
         self.header_preview.extend_from_slice(&chunk[..take]);
     }
+
+    pub async fn abort(self) -> Result<(), VfsError> {
+        self.space_backend.abort_streaming_write(self.stream).await
+    }
+}
+
+enum BindFileSource {
+    Space {
+        space_path: VfsPath,
+        space_backend: Arc<SpaceVfsBackend>,
+        resource: Arc<SpaceResourceBackend>,
+    },
+    NonSpace {
+        backend: Arc<dyn VfsBackend>,
+        backend_path: VfsPath,
+    },
 }
 
 struct BindSingleFileParams<'a> {
-    backend: Arc<dyn VfsBackend>,
-    backend_path: VfsPath,
-    source_space_path: Option<VfsPath>,
-    source_space_backend: Option<Arc<SpaceVfsBackend>>,
-    source_resource: Option<Arc<SpaceResourceBackend>>,
+    source: BindFileSource,
     display_path: String,
-    file_name: &'a str,
+    file_name: &'a VfsSegment,
     mime: String,
     action: &'a str,
     writable: bool,
@@ -351,10 +381,14 @@ pub struct LaunchedProcess {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CommittedOpenOutcome {
+    ReusedExisting { pid: u64 },
+    SpawnedNew(Box<LaunchedProcess>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CommittedOpen {
-    pub reused_existing: bool,
-    pub launched: Option<LaunchedProcess>,
-    pub pid: u64,
+    pub outcome: CommittedOpenOutcome,
     pub target: OpenTargetInfo,
 }
 
@@ -389,7 +423,7 @@ enum ResolvedCallerSource {
 enum ResolvedOpenHandle {
     Space {
         res: Arc<SpaceResourceBackend>,
-        space_backend: Option<Arc<SpaceVfsBackend>>,
+        space_backend: Arc<SpaceVfsBackend>,
     },
     NonSpace,
     NotOpenHandle,
@@ -426,7 +460,6 @@ pub struct AppProcess {
     pub built_in: bool,
     pub safe_mode: bool,
     pub namespace: Arc<Namespace>,
-    fabric: Arc<dyn FabricFacade>,
     space_mounts: RwLock<Vec<BoundSpaceMount>>,
     open_handles: RwLock<Vec<BoundOpenFile>>,
     capabilities: BTreeSet<String>,
@@ -485,12 +518,16 @@ impl AppProcess {
                 if require_writable && !h.target_info.writable {
                     return Err(VfsError::ReadOnly);
                 }
-                return Ok(match &h.source_resource {
-                    Some(res) => ResolvedOpenHandle::Space {
-                        res: Arc::clone(res),
-                        space_backend: h.source_space_backend.clone(),
+                return Ok(match &h.source {
+                    BoundOpenSource::Space {
+                        space_backend,
+                        resource,
+                        ..
+                    } => ResolvedOpenHandle::Space {
+                        res: Arc::clone(resource),
+                        space_backend: Arc::clone(space_backend),
                     },
-                    None => ResolvedOpenHandle::NonSpace,
+                    BoundOpenSource::NonSpace => ResolvedOpenHandle::NonSpace,
                 });
             }
         }
@@ -516,9 +553,14 @@ impl AppProcess {
                     if require_writable && !h.target_info.writable {
                         return Err(VfsError::ReadOnly);
                     }
-                    let sp = h.source_space_path.clone().ok_or(VfsError::NotFound)?;
-                    let sb = h.source_space_backend.clone().ok_or(VfsError::NotFound)?;
-                    return Ok((sb, sp, epoch));
+                    return match &h.source {
+                        BoundOpenSource::Space {
+                            space_path,
+                            space_backend,
+                            ..
+                        } => Ok((Arc::clone(space_backend), space_path.clone(), epoch)),
+                        BoundOpenSource::NonSpace => Err(VfsError::NotFound),
+                    };
                 }
             }
         }
@@ -579,14 +621,14 @@ impl AppProcess {
                     if require_writable && !h.target_info.writable {
                         return Err(VfsError::ReadOnly);
                     }
-                    return match &h.source_resource {
-                        Some(res) => Ok(EphemeralObjectBinding {
-                            domain: res.domain(),
-                            object: res.object(),
+                    return match &h.source {
+                        BoundOpenSource::Space { resource, .. } => Ok(EphemeralObjectBinding {
+                            domain: resource.domain(),
+                            object: resource.object(),
                             expected_space_path: None,
                             mount_revocation_epoch: epoch,
                         }),
-                        None => Err(VfsError::PermissionDenied),
+                        BoundOpenSource::NonSpace => Err(VfsError::PermissionDenied),
                     };
                 }
             }
@@ -623,9 +665,11 @@ impl AppProcess {
                     .iter()
                     .any(|h| {
                         &h.file_vfs_path == vfs_path
-                            && h.source_resource.as_ref().is_some_and(|res| {
-                                res.domain() == expected_domain && res.object() == expected_object
-                            })
+                            && matches!(
+                                &h.source,
+                                BoundOpenSource::Space { resource, .. }
+                                if resource.domain() == expected_domain && resource.object() == expected_object
+                            )
                     })
                     .then_some(epoch)
             }
@@ -649,13 +693,16 @@ impl AppProcess {
                 .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
             for h in handles.iter() {
                 if &h.file_vfs_path == vfs_path
-                    && let Some(ref sb) = h.source_space_backend
-                    && (h.source_space_path.is_some() || h.source_resource.is_some())
+                    && let BoundOpenSource::Space {
+                        space_path,
+                        space_backend,
+                        resource,
+                    } = &h.source
                 {
                     return Ok(ResolvedCallerSource::Space {
-                        space_path: h.source_space_path.clone().unwrap_or_else(VfsPath::root),
-                        space_backend: Arc::clone(sb),
-                        source_resource: h.source_resource.clone(),
+                        space_path: space_path.clone(),
+                        space_backend: Arc::clone(space_backend),
+                        source_resource: Some(Arc::clone(resource)),
                         display_path: h.target_info.display_path.clone(),
                         writable: h.target_info.writable,
                     });
@@ -707,7 +754,7 @@ impl AppProcess {
     }
 
     pub async fn vfs_open_handle(&self, path: &VfsPath, writable: bool) -> Result<u64, VfsError> {
-        self.namespace.open(path, writable).await.map(|h| h.0)
+        self.namespace.open(path, writable).await.map(HandleId::get)
     }
 
     pub async fn vfs_read_handle_range(
@@ -716,9 +763,9 @@ impl AppProcess {
         offset: u64,
         len: u64,
     ) -> Result<VfsReadChunk, VfsError> {
-        self.namespace
-            .read_handle_range(HandleId(handle_id), offset, len)
-            .await
+        let handle = HandleId::new(handle_id)
+            .ok_or_else(|| VfsError::InvalidInput("handle_id must be non-zero".into()))?;
+        self.namespace.read_handle_range(handle, offset, len).await
     }
 
     pub async fn vfs_write_cas(
@@ -733,7 +780,9 @@ impl AppProcess {
     }
 
     pub fn vfs_close_handle(&self, handle_id: u64) -> Result<(), VfsError> {
-        self.namespace.close_handle(HandleId(handle_id))
+        let handle = HandleId::new(handle_id)
+            .ok_or_else(|| VfsError::InvalidInput("handle_id must be non-zero".into()))?;
+        self.namespace.close_handle(handle)
     }
 
     pub fn verify_streaming_epoch(&self, expected_epoch: u64) -> Result<(), VfsError> {
@@ -757,18 +806,8 @@ impl AppProcess {
         let epoch = self.namespace.mount_revocation_epoch();
         match self.resolve_open_handle(vfs_path, true)? {
             ResolvedOpenHandle::Space { res, space_backend } => {
-                let space_backend = match space_backend {
-                    Some(sb) => sb,
-                    None => Arc::new(SpaceVfsBackend::for_domain(
-                        Arc::clone(&self.fabric),
-                        res.domain(),
-                    )),
-                };
                 let stream = res
-                    .begin_streaming_write(
-                        expected_version_hex.map(str::to_owned),
-                        BlobCompressionPolicy::default(),
-                    )
+                    .begin_streaming_write(expected_version_hex, BlobCompressionPolicy::default())
                     .await?;
                 return Ok(ProcessStreamingWriteTarget::Space {
                     space_backend,
@@ -794,7 +833,7 @@ impl AppProcess {
                 let stream = space_backend
                     .begin_streaming_write(
                         &space_path,
-                        expected_version_hex.map(str::to_owned),
+                        expected_version_hex,
                         BlobCompressionPolicy::default(),
                     )
                     .await?;
@@ -870,7 +909,7 @@ impl AppProcess {
             .await
     }
 
-    pub async fn vfs_create_log(&self, path: &VfsPath, flags: u8) -> Result<(), VfsError> {
+    pub async fn vfs_create_log(&self, path: &VfsPath, flags: VfsLogFlags) -> Result<(), VfsError> {
         self.namespace.create_log(path, flags).await
     }
 
@@ -914,17 +953,35 @@ impl AppProcess {
         let seq = self.next_handle_seq.fetch_add(1, Ordering::Relaxed);
         let handle_id = format!("h{seq}");
         let mount_point = VfsPath::parse(&format!("/open/{handle_id}"))?;
-        let file_vfs_path = mount_point.join_segment(params.file_name)?;
+        let file_vfs_path = mount_point.join_validated_segment(params.file_name);
         // `SpaceResourceBackend` already presents a root directory containing `file_name`!
-        let mount_backend: Arc<dyn VfsBackend> = match &params.source_resource {
-            Some(res_backend) => Arc::clone(res_backend) as Arc<dyn VfsBackend>,
-            None => Arc::new(SingleFileBackend::new(
-                params.backend,
-                params.backend_path,
-                params.file_name,
-                params.writable,
-            )),
-        };
+        let (mount_backend, bound_source): (Arc<dyn VfsBackend>, BoundOpenSource) =
+            match params.source {
+                BindFileSource::Space {
+                    space_path,
+                    space_backend,
+                    resource,
+                } => (
+                    Arc::clone(&resource) as Arc<dyn VfsBackend>,
+                    BoundOpenSource::Space {
+                        space_path,
+                        space_backend,
+                        resource,
+                    },
+                ),
+                BindFileSource::NonSpace {
+                    backend,
+                    backend_path,
+                } => (
+                    Arc::new(SingleFileBackend::new(
+                        backend,
+                        backend_path,
+                        params.file_name.as_str(),
+                        params.writable,
+                    )?),
+                    BoundOpenSource::NonSpace,
+                ),
+            };
         self.namespace.bind(
             mount_point,
             mount_backend,
@@ -935,7 +992,7 @@ impl AppProcess {
             handle_id,
             path: file_vfs_path.as_str().to_owned(),
             display_path: params.display_path,
-            name: params.file_name.to_owned(),
+            name: params.file_name.as_str().to_owned(),
             mime: params.mime,
             action: params.action.to_owned(),
             writable: params.writable,
@@ -946,9 +1003,7 @@ impl AppProcess {
             .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
         handles.push(BoundOpenFile {
             file_vfs_path,
-            source_space_path: params.source_space_path,
-            source_space_backend: params.source_space_backend,
-            source_resource: params.source_resource,
+            source: bound_source,
             target_info: target_info.clone(),
         });
         Ok(target_info)
@@ -1250,7 +1305,7 @@ impl ProcessManager {
             Some(s) => Arc::new(LocalFsBackend::for_app_var_scoped(
                 Arc::clone(&self.fabric),
                 s,
-                pkg.source_space_hex.as_deref(),
+                pkg.source_space,
                 &pkg.app_id,
             )),
             None => Arc::new(LocalFsBackend::for_app_local(
@@ -1380,7 +1435,6 @@ impl ProcessManager {
             built_in: pkg.built_in,
             safe_mode,
             namespace: ns,
-            fabric: Arc::clone(&self.fabric),
             space_mounts: RwLock::new(effective_mounts),
             open_handles: RwLock::new(Vec::new()),
             capabilities: granted_caps,
@@ -1945,7 +1999,7 @@ impl ProcessManager {
             }
         };
         if match_kind == BindingMatchKind::Contract {
-            let norm_contract = normalize_binding_key(BindingMatchKind::Contract, key);
+            let norm_contract = normalize_binding_key(BindingMatchKind::Contract, key)?;
             if !pkg.provides.iter().any(|p| p == &norm_contract) {
                 return Err(VfsError::InvalidInput(format!(
                     "package '{target_package_id}' does not provide contract '{norm_contract}'"
@@ -2014,7 +2068,7 @@ impl ProcessManager {
         }
         if proc_ref.space != Some(target_space)
             && let Ok(status) = self.fabric.status().await
-            && let Some(user) = status.user
+            && let Some(user) = status.user()
             && target_space == SpaceId::personal(user)
         {
             return Err(VfsError::PermissionDenied);
@@ -2256,7 +2310,7 @@ impl ProcessManager {
             sniff_content_type(file_name, &[])
         } else {
             let prefix_bytes = match caller.namespace.read_range(&vfs_path, 0, 4096).await {
-                Ok(chunk) => chunk.data,
+                Ok(chunk) => chunk.into_data(),
                 Err(VfsError::MissingObject) => Vec::new(),
                 Err(e) => return Err(e),
             };
@@ -2329,7 +2383,7 @@ impl ProcessManager {
         let _guard = self.registry_lock.lock().await;
         let (resolution, vfs_path, source, can_write) =
             Box::pin(self.resolve_open_inner(&caller, raw_path, raw_action, true)).await?;
-        if resolution.decision == OpenDecisionKind::NoHandler {
+        if matches!(resolution.decision, OpenDecision::NoHandler) {
             return Err(VfsError::NotFound);
         }
         let req_src = target_source_space_hex
@@ -2401,7 +2455,7 @@ impl ProcessManager {
             .await?;
         }
 
-        let file_name = vfs_path.file_name().ok_or(VfsError::InvalidPath)?;
+        let file_name = vfs_path.file_segment().ok_or(VfsError::InvalidPath)?;
 
         let mut resolved_pkg = Box::pin(resolve_runnable_package(
             &self.fabric,
@@ -2461,9 +2515,9 @@ impl ProcessManager {
                 resolution.writable,
             )? {
                 return Ok(CommittedOpen {
-                    reused_existing: true,
-                    launched: None,
-                    pid: existing_proc.pid,
+                    outcome: CommittedOpenOutcome::ReusedExisting {
+                        pid: existing_proc.pid,
+                    },
                     target: existing_target,
                 });
             }
@@ -2476,16 +2530,16 @@ impl ProcessManager {
             let target = bind_source_to_process(
                 &existing_proc,
                 source,
-                file_name,
+                &file_name,
                 resolution.mime,
                 &resolution.action,
                 resolution.writable,
             )
             .await?;
             return Ok(CommittedOpen {
-                reused_existing: true,
-                launched: None,
-                pid: existing_proc.pid,
+                outcome: CommittedOpenOutcome::ReusedExisting {
+                    pid: existing_proc.pid,
+                },
                 target,
             });
         }
@@ -2505,7 +2559,7 @@ impl ProcessManager {
         let target = bind_source_to_process(
             &target_proc,
             source,
-            file_name,
+            &file_name,
             resolution.mime,
             &resolution.action,
             resolution.writable,
@@ -2514,9 +2568,7 @@ impl ProcessManager {
         launched.mounts = target_proc.namespace.mounts()?;
 
         Ok(CommittedOpen {
-            reused_existing: false,
-            launched: Some(launched),
-            pid: target_proc.pid,
+            outcome: CommittedOpenOutcome::SpawnedNew(Box::new(launched)),
             target,
         })
     }
@@ -2545,27 +2597,28 @@ impl ProcessManager {
         if dir_stat.kind != VfsNodeKind::Directory {
             return Err(VfsError::NotADirectory);
         }
-        let target_space_path = dir_path.join_segment(file_name)?;
+        let file_seg = VfsSegment::parse(file_name)?;
+        let target_space_path = dir_path.join_validated_segment(&file_seg);
         space_backend.write(&target_space_path, data).await?;
         let resolved = space_backend.resolve_object_ref(&target_space_path).await?;
         let res_backend = Arc::new(SpaceResourceBackend::new(
             Arc::clone(&self.fabric),
             resolved.domain,
             resolved.object,
-            file_name,
+            file_seg.clone(),
             true,
         ));
 
-        let content = sniff_content_type(file_name, data);
+        let content = sniff_content_type(file_seg.as_str(), data);
         let display_path = format!("/space{}", target_space_path.as_str());
         caller.bind_single_file_handle(BindSingleFileParams {
-            backend: res_backend.clone(),
-            backend_path: VfsPath::root(),
-            source_space_path: Some(target_space_path),
-            source_space_backend: Some(space_backend),
-            source_resource: Some(res_backend),
+            source: BindFileSource::Space {
+                space_path: target_space_path,
+                space_backend,
+                resource: res_backend,
+            },
             display_path,
-            file_name,
+            file_name: &file_seg,
             mime: content.mime,
             action: "edit",
             writable: true,
@@ -2595,57 +2648,76 @@ impl ProcessManager {
         if dir_stat.kind != VfsNodeKind::Directory {
             return Err(VfsError::NotADirectory);
         }
-        let target_space_path = dir_path.join_segment(file_name)?;
+        let file_seg = VfsSegment::parse(file_name)?;
+        let target_space_path = dir_path.join_validated_segment(&file_seg);
         let stream = space_backend
             .begin_streaming_write(&target_space_path, None, BlobCompressionPolicy::default())
             .await?;
         Ok(SaveAsStreamTarget {
             space_backend,
             target_space_path,
-            file_name: file_name.to_owned(),
+            file_name: file_seg,
             stream,
             header_preview: Vec::new(),
         })
     }
 
+    /// Consumes `target` by value to commit the save-as stream, aborting the underlying blob
+    /// session if pre-commit authorization checks fail.
     pub async fn commit_save_as_stream(
         &self,
         caller_pid: u64,
-        target: &SaveAsStreamTarget,
+        target: SaveAsStreamTarget,
     ) -> Result<OpenTargetInfo, VfsError> {
-        let caller = self.process(caller_pid)?;
-        if !caller.has_capability(CAP_INTENT_SAVE_AS) {
-            return Err(VfsError::PermissionDenied);
+        let preflight = async {
+            let caller = self.process(caller_pid)?;
+            if !caller.has_capability(CAP_INTENT_SAVE_AS) {
+                return Err(VfsError::PermissionDenied);
+            }
+            let caller_space = caller.require_space()?;
+            if !self.space_is_writable(caller_space).await? {
+                return Err(VfsError::ReadOnly);
+            }
+            Ok(caller)
         }
-        let caller_space = caller.require_space()?;
-        if !self.space_is_writable(caller_space).await? {
-            return Err(VfsError::ReadOnly);
-        }
-        let _ver = target
-            .space_backend
-            .commit_streaming_write(&target.stream)
-            .await?;
-        let resolved = target
-            .space_backend
-            .resolve_object_ref(&target.target_space_path)
-            .await?;
+        .await;
+        let caller = match preflight {
+            Ok(c) => c,
+            Err(err) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort abort of save_as stream when pre-commit check fails"
+                )]
+                let _ = target.abort().await;
+                return Err(err);
+            }
+        };
+        let SaveAsStreamTarget {
+            space_backend,
+            target_space_path,
+            file_name,
+            stream,
+            header_preview,
+        } = target;
+        let _ver = space_backend.commit_streaming_write(stream).await?;
+        let resolved = space_backend.resolve_object_ref(&target_space_path).await?;
         let res_backend = Arc::new(SpaceResourceBackend::new(
-            Arc::clone(target.space_backend.fabric()),
+            Arc::clone(space_backend.fabric()),
             resolved.domain,
             resolved.object,
-            &target.file_name,
+            file_name.clone(),
             true,
         ));
-        let content = sniff_content_type(&target.file_name, &target.header_preview);
-        let display_path = format!("/space{}", target.target_space_path.as_str());
+        let content = sniff_content_type(file_name.as_str(), &header_preview);
+        let display_path = format!("/space{}", target_space_path.as_str());
         caller.bind_single_file_handle(BindSingleFileParams {
-            backend: res_backend.clone(),
-            backend_path: VfsPath::root(),
-            source_space_path: Some(target.target_space_path.clone()),
-            source_space_backend: Some(Arc::clone(&target.space_backend)),
-            source_resource: Some(res_backend),
+            source: BindFileSource::Space {
+                space_path: target_space_path,
+                space_backend,
+                resource: res_backend,
+            },
             display_path,
-            file_name: &target.file_name,
+            file_name: &file_name,
             mime: content.mime,
             action: "edit",
             writable: true,
@@ -2983,9 +3055,16 @@ impl ProcessManager {
                 && !proc_ref.namespace.is_invalidated()
                 && let Ok(handles) = proc_ref.open_handles.read()
                 && let Some(found) = handles.iter().find(|h| {
-                    let ref_match = match (target_ref, h.source_resource.as_ref()) {
-                        (Some((td, to)), Some(hr)) => hr.domain() == td && hr.object() == to,
-                        _ => h.source_space_path.as_ref() == Some(space_path),
+                    let ref_match = match &h.source {
+                        BoundOpenSource::Space {
+                            space_path: h_space_path,
+                            resource,
+                            ..
+                        } => match target_ref {
+                            Some((td, to)) => resource.domain() == td && resource.object() == to,
+                            None => h_space_path == space_path,
+                        },
+                        BoundOpenSource::NonSpace => false,
                     };
                     ref_match && h.target_info.writable == writable
                 })
@@ -3022,7 +3101,7 @@ impl ProcessManager {
 async fn bind_source_to_process(
     target: &AppProcess,
     source: ResolvedCallerSource,
-    file_name: &str,
+    file_name: &VfsSegment,
     mime: String,
     action: &str,
     writable: bool,
@@ -3040,7 +3119,7 @@ async fn bind_source_to_process(
                     Arc::clone(space_backend.fabric()),
                     existing.domain(),
                     existing.object(),
-                    file_name,
+                    file_name.clone(),
                     writable,
                 )),
                 None => {
@@ -3049,17 +3128,17 @@ async fn bind_source_to_process(
                         Arc::clone(space_backend.fabric()),
                         resolved.domain,
                         resolved.object,
-                        file_name,
+                        file_name.clone(),
                         writable,
                     ))
                 }
             };
             target.bind_single_file_handle(BindSingleFileParams {
-                backend: res_backend.clone(),
-                backend_path: VfsPath::root(),
-                source_space_path: Some(space_path),
-                source_space_backend: Some(space_backend),
-                source_resource: Some(res_backend),
+                source: BindFileSource::Space {
+                    space_path,
+                    space_backend,
+                    resource: res_backend,
+                },
                 display_path,
                 file_name,
                 mime,
@@ -3073,11 +3152,10 @@ async fn bind_source_to_process(
             display_path,
             ..
         } => target.bind_single_file_handle(BindSingleFileParams {
-            backend,
-            backend_path,
-            source_space_path: None,
-            source_space_backend: None,
-            source_resource: None,
+            source: BindFileSource::NonSpace {
+                backend,
+                backend_path,
+            },
             display_path,
             file_name,
             mime,

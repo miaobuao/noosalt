@@ -13,18 +13,18 @@ part 'workspace_controller_spaces.dart';
 part 'workspace_controller_files.dart';
 part 'workspace_controller_members.dart';
 
-List<MemberRoleDto> invitableRolesForRole(MemberRoleDto role) {
+List<GrantableRoleDto> invitableRolesForRole(MemberRoleDto? role) {
   return switch (role) {
     MemberRoleDto.owner => const [
-      MemberRoleDto.manager,
-      MemberRoleDto.editor,
-      MemberRoleDto.viewer,
+      GrantableRoleDto.manager,
+      GrantableRoleDto.editor,
+      GrantableRoleDto.viewer,
     ],
     MemberRoleDto.manager => const [
-      MemberRoleDto.editor,
-      MemberRoleDto.viewer,
+      GrantableRoleDto.editor,
+      GrantableRoleDto.viewer,
     ],
-    _ => const [],
+    MemberRoleDto.editor || MemberRoleDto.viewer || null => const [],
   };
 }
 
@@ -34,6 +34,22 @@ String roleLabel(MemberRoleDto role) {
     MemberRoleDto.manager => 'Manager',
     MemberRoleDto.editor => 'Editor',
     MemberRoleDto.viewer => 'Viewer',
+  };
+}
+
+String grantableRoleLabel(GrantableRoleDto role) {
+  return switch (role) {
+    GrantableRoleDto.manager => 'Manager',
+    GrantableRoleDto.editor => 'Editor',
+    GrantableRoleDto.viewer => 'Viewer',
+  };
+}
+
+MemberRoleDto memberRoleFromGrantable(GrantableRoleDto role) {
+  return switch (role) {
+    GrantableRoleDto.manager => MemberRoleDto.manager,
+    GrantableRoleDto.editor => MemberRoleDto.editor,
+    GrantableRoleDto.viewer => MemberRoleDto.viewer,
   };
 }
 
@@ -64,8 +80,7 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
   Future<void> _prefsWriteQueue = Future<void>.value();
 
   bool initializing = true;
-  ClientErrorCodeDto? _globalErrorCode;
-  String? _globalErrorDetail;
+  ClientErrorDto? _globalError;
 
   int _busyCount = 0;
   bool _disposed = false;
@@ -164,18 +179,14 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
 
   bool get busy => _busyCount > 0;
 
-  bool get hasError =>
-      (activeAccount?.hasOpenError ?? false) ||
-      activeAccount?.errorCode != null ||
-      activeAccount?.errorDetail != null ||
-      _globalErrorCode != null ||
-      _globalErrorDetail != null;
+  ClientErrorDto? get activeError =>
+      activeAccount?.openError ?? activeAccount?.error ?? _globalError;
 
-  ClientErrorCodeDto? get errorCode =>
-      activeAccount?.openErrorCode ?? activeAccount?.errorCode ?? _globalErrorCode;
+  bool get hasError => activeError != null;
 
-  String? get errorDetail =>
-      activeAccount?.openError ?? activeAccount?.errorDetail ?? _globalErrorDetail;
+  ClientErrorCodeDto? get errorCode => activeError?.code;
+
+  String? get errorDetail => activeError?.message;
 
   bool get isOnboarded => activeAccount?.isInitialized ?? false;
 
@@ -230,9 +241,9 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     }
     final space = selectedSpace;
     if (space == null) {
-      return const WorkspaceRoutePath.root();
+      return const WorkspaceRootRoute();
     }
-    return WorkspaceRoutePath(spaceHex: space.spaceHex);
+    return WorkspaceSpaceRoute(space.spaceHex);
   }
 
   void _safeNotify() {
@@ -261,33 +272,31 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
 
   void clearError() {
     final session = activeAccount;
-    final hadSessionErr = session != null &&
-        (session.errorCode != null || session.errorDetail != null);
-    final hadGlobalErr = _globalErrorCode != null || _globalErrorDetail != null;
+    final hadSessionErr = session?.error != null;
+    final hadGlobalErr = _globalError != null;
     if (hadSessionErr || hadGlobalErr) {
-      session?.errorCode = null;
-      session?.errorDetail = null;
-      _globalErrorCode = null;
-      _globalErrorDetail = null;
+      session?.error = null;
+      _globalError = null;
       _safeNotify();
     }
   }
 
-  (ClientErrorCodeDto, String) _extractError(Object error) {
+  ClientErrorDto _toClientError(Object error) {
     if (error is ClientErrorDto) {
-      return (error.code, error.message);
+      return error;
     }
-    return (ClientErrorCodeDto.internal, error.toString());
+    return ClientErrorDto(
+      code: ClientErrorCodeDto.internal,
+      message: error.toString(),
+    );
   }
 
   void _captureError(Object error, {AccountSession? session}) {
-    final (code, message) = _extractError(error);
+    final clientError = _toClientError(error);
     if (session != null) {
-      session.errorCode = code;
-      session.errorDetail = message;
+      session.error = clientError;
     } else {
-      _globalErrorCode = code;
-      _globalErrorDetail = message;
+      _globalError = clientError;
     }
   }
 
@@ -317,13 +326,16 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
       return;
     }
     session.status = nextStatus;
-    if (nextStatus.userHex != null) {
-      session.userHex = nextStatus.userHex;
+    if (nextStatus.identityState == NodeIdentityStateDto.unlocked &&
+        nextStatus.userHex != null &&
+        nextStatus.deviceHex != null) {
+      session.identity = AccountIdentityDto(
+        userHex: nextStatus.userHex!,
+        deviceHex: nextStatus.deviceHex!,
+      );
     }
-    if (nextStatus.deviceHex != null) {
-      session.deviceHex = nextStatus.deviceHex;
-    }
-    if (nextStatus.userHex == null) {
+    if (nextStatus.identityState != NodeIdentityStateDto.unlocked ||
+        nextStatus.userHex == null) {
       session.enrolleePairing = await gateway.enrolleePairingStatus(nodeId: id);
       session.spaces = const [];
       session.pendingInvitations = const [];
@@ -394,18 +406,25 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     }
   }
 
-  Future<void> _attachSessionWatch(AccountSession session) async {
+  Future<void> _attachSessionWatch(
+    AccountSession session, {
+    int reconnectAttempts = 0,
+  }) async {
     final id = session.nodeId;
     if (id == null || _disposed || session.disposed) {
       return;
     }
-    session.watchReconnectTimer?.cancel();
-    session.watchReconnectTimer = null;
+    session.cancelWatchLink();
     final cursor = await gateway.latestCursor(nodeId: id);
     if (_disposed || session.disposed || session.nodeId != id) {
       return;
     }
-    await _startWatchFromCursor(session, id, cursor);
+    await _startWatchFromCursor(
+      session,
+      id,
+      cursor,
+      reconnectAttempts: reconnectAttempts,
+    );
   }
 
   bool _isActiveSession(AccountSession session) =>
@@ -429,35 +448,13 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     _safeNotify();
   }
 
-  Future<void> _refreshSyncProgressOnly(
-    AccountSession session,
-    BigInt id,
-  ) async {
-    try {
-      final nextProgress = await gateway.listDomainSyncProgress(nodeId: id);
-      if (_disposed || session.disposed || session.nodeId != id) {
-        return;
-      }
-      session.domainSyncProgress = {
-        for (final p in nextProgress) p.domainHex: p,
-      };
-      if (_isActiveSession(session)) {
-        _safeNotify();
-      }
-    } catch (_) {
-      // Transient progress poll failures resolve on next sync event.
-    }
-  }
-
   bool _eventsTouchSpaceData(bool lagged, List<WatchEventDto> events) {
     if (lagged) return true;
     for (final ev in events) {
       if (ev.kind == WatchEventKindDto.spaceChanged ||
           ev.kind == WatchEventKindDto.resourceUpdated ||
           ev.kind == WatchEventKindDto.domainConverged ||
-          ev.kind == WatchEventKindDto.invitationUpdated ||
-          ev.kind == WatchEventKindDto.peerSynced ||
-          ev.kind == WatchEventKindDto.operationUpdated) {
+          ev.kind == WatchEventKindDto.invitationUpdated) {
         return true;
       }
     }
@@ -468,23 +465,24 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     if (_disposed || session.disposed || session.nodeId != id) {
       return;
     }
-    if (session.watchReconnectTimer?.isActive ?? false) {
+    if (session.watchLink is WatchReconnecting) {
       return;
     }
-    final attempt = session.watchReconnectAttempts;
-    session.watchReconnectAttempts = attempt + 1;
+    final attempt = session.currentReconnectAttempts;
+    final nextAttempts = attempt + 1;
     final shift = attempt > 6 ? 6 : attempt;
     final baseMs = watchReconnectBaseDelay.inMilliseconds;
     final rawMs = baseMs * (1 << shift);
     final delayMs = rawMs > 30000 ? 30000 : rawMs;
-    session.watchReconnectTimer = Timer(Duration(milliseconds: delayMs), () {
-      session.watchReconnectTimer = null;
+    session.cancelWatchLink();
+    final timer = Timer(Duration(milliseconds: delayMs), () {
       if (_disposed || session.disposed || session.nodeId != id) {
         return;
       }
+      session.watchLink = const WatchIdle();
       unawaited(() async {
         try {
-          await _attachSessionWatch(session);
+          await _attachSessionWatch(session, reconnectAttempts: nextAttempts);
           if (!_disposed && !session.disposed && session.nodeId == id) {
             _scheduleWatchRefresh(session, id);
           }
@@ -495,49 +493,58 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
         }
       }());
     });
+    session.watchLink = WatchReconnecting(
+      timer,
+      reconnectAttempts: nextAttempts,
+    );
   }
 
   Future<void> _startWatchFromCursor(
     AccountSession session,
     BigInt id,
-    BigInt cursor,
-  ) async {
+    BigInt cursor, {
+    int reconnectAttempts = 0,
+  }) async {
     if (_disposed || session.disposed || session.nodeId != id) {
       return;
     }
-    session.watchReconnectTimer?.cancel();
-    session.watchReconnectTimer = null;
-    final oldSub = session.watchSub;
-    session.watchSub = null;
-    if (oldSub != null) {
-      await oldSub.cancel();
+    final prevLink = session.watchLink;
+    session.watchLink = const WatchIdle();
+    switch (prevLink) {
+      case WatchIdle():
+        break;
+      case WatchConnected(:final subscription):
+        await subscription.cancel();
+      case WatchReconnecting(:final timer):
+        timer.cancel();
     }
     if (_disposed || session.disposed || session.nodeId != id) {
       return;
     }
-    session.watchSub = gateway.watchEvents(nodeId: id, cursor: cursor).listen(
+    late final StreamSubscription<WatchBatchDto> sub;
+    sub = gateway.watchEvents(nodeId: id, cursor: cursor).listen(
       (batch) {
         if (_disposed || session.disposed || session.nodeId != id) {
           return;
         }
         final fault = batch.fault;
         if (fault != null) {
-          session.errorCode = fault.code;
-          session.errorDetail = fault.message;
+          session.error = fault;
           session.pulseTimer?.cancel();
           session.syncingPulse = false;
           session.watchRefreshPending = false;
-          final s = session.watchSub;
-          session.watchSub = null;
-          if (s != null) {
-            unawaited(s.cancel());
-          }
+          session.cancelWatchLink();
           if (_isActiveSession(session)) {
             _safeNotify();
           }
           return;
         }
-        session.watchReconnectAttempts = 0;
+        if (session.watchLink case WatchConnected(
+          :final subscription,
+          :final reconnectAttempts,
+        ) when identical(subscription, sub) && reconnectAttempts != 0) {
+          session.watchLink = WatchConnected(subscription, reconnectAttempts: 0);
+        }
         if (batch.serviceEvents.isNotEmpty) {
           final listeners = _serviceEventListeners[id];
           if (listeners != null && listeners.isNotEmpty) {
@@ -553,25 +560,13 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
         final nonEphemeralEvents = batch.events;
         if (nonEphemeralEvents.isNotEmpty || batch.lagged) {
           final isActive = _isActiveSession(session);
-          final progressOnly = !batch.lagged &&
-              nonEphemeralEvents.every(
-                (ev) => ev.kind == WatchEventKindDto.domainSyncProgress,
-              );
-          if (progressOnly) {
-            if (!isActive) {
-              return;
-            }
+          if (isActive) {
             _triggerPulse(session);
-            unawaited(_refreshSyncProgressOnly(session, id));
-          } else {
-            if (isActive) {
-              _triggerPulse(session);
-            }
-            if (_eventsTouchSpaceData(batch.lagged, nonEphemeralEvents)) {
-              session.pendingSpaceNotify = true;
-            }
-            _scheduleWatchRefresh(session, id);
           }
+          if (_eventsTouchSpaceData(batch.lagged, nonEphemeralEvents)) {
+            session.pendingSpaceNotify = true;
+          }
+          _scheduleWatchRefresh(session, id);
         }
       },
       onError: (Object error) {
@@ -582,7 +577,6 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
         session.pulseTimer?.cancel();
         session.syncingPulse = false;
         session.watchRefreshPending = false;
-        session.watchSub = null;
         if (_isActiveSession(session)) {
           _safeNotify();
         }
@@ -592,10 +586,13 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
         if (_disposed || session.disposed || session.nodeId != id) {
           return;
         }
-        session.watchSub = null;
         _scheduleWatchReconnect(session, id);
       },
       cancelOnError: true,
+    );
+    session.watchLink = WatchConnected(
+      sub,
+      reconnectAttempts: reconnectAttempts,
     );
   }
 
@@ -641,10 +638,8 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
 
   Future<void> _runBusy(Future<void> Function() action) async {
     _busyCount++;
-    _globalErrorCode = null;
-    _globalErrorDetail = null;
-    activeAccount?.errorCode = null;
-    activeAccount?.errorDetail = null;
+    _globalError = null;
+    activeAccount?.error = null;
     _safeNotify();
     try {
       await action();
@@ -661,10 +656,8 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     Future<void> Function() action,
   ) async {
     _busyCount++;
-    session.errorCode = null;
-    session.errorDetail = null;
-    _globalErrorCode = null;
-    _globalErrorDetail = null;
+    session.error = null;
+    _globalError = null;
     _safeNotify();
     try {
       await action();
@@ -681,10 +674,8 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     AccountSession? session,
   }) async {
     _busyCount++;
-    session?.errorCode = null;
-    session?.errorDetail = null;
-    _globalErrorCode = null;
-    _globalErrorDetail = null;
+    session?.error = null;
+    _globalError = null;
     _safeNotify();
     try {
       return await action();

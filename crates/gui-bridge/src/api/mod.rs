@@ -472,8 +472,7 @@ pub async fn sys_commit_open(
     action: String,
     target_app_id: String,
     target_source_space_hex: Option<String>,
-    save_binding_scope: Option<BindingScopeDto>,
-    save_binding_match_kind: Option<BindingMatchKindDto>,
+    save_binding: Option<SaveBindingSpecDto>,
 ) -> Result<CommittedOpenDto, ClientErrorDto> {
     host::sys_commit_open(
         node_id,
@@ -483,8 +482,7 @@ pub async fn sys_commit_open(
         action,
         target_app_id,
         target_source_space_hex,
-        save_binding_scope.map(Into::into),
-        save_binding_match_kind.map(Into::into),
+        save_binding.map(Into::into),
     )
     .await
     .map(Into::into)
@@ -987,18 +985,26 @@ pub async fn members_list(node_id: u64, pid: u64) -> Result<Vec<MemberDto>, Clie
 pub async fn members_create_invitation(
     node_id: u64,
     pid: u64,
-    role: MemberRoleDto,
-    expected_user_hex: Option<String>,
-    max_uses: Option<u32>,
+    role: GrantableRoleDto,
+    audience: GrantAudienceSpecDto,
     expires_at_unix_secs: Option<u64>,
 ) -> Result<InvitationCreatedDto, ClientErrorDto> {
+    let validated_audience = audience.try_into()?;
+    let validated_expiry = match expires_at_unix_secs {
+        Some(raw) => Some(
+            std::num::NonZeroU64::new(raw).ok_or_else(|| ClientErrorDto {
+                code: ClientErrorCodeDto::InvalidInput,
+                message: "expires_at_unix_secs must be greater than 0".to_owned(),
+            })?,
+        ),
+        None => None,
+    };
     host::members_create_invitation(
         node_id,
         pid,
         role.into(),
-        expected_user_hex,
-        max_uses,
-        expires_at_unix_secs,
+        validated_audience,
+        validated_expiry,
     )
     .await
     .map(Into::into)

@@ -20,16 +20,19 @@ pub mod vfs;
 
 pub use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BlobCompressionPreset,
-    BlobCompressionV1, BlobRef, CanonicalSet, ChildTakeoverGrant, DagPolicy, DeviceRef,
-    DomainControlId, DomainControlOp, DomainGenesisSpec, DomainVisibility, EphemeralClass,
-    EphemeralMessage, EphemeralPublishRequest, FabricError, FabricEvent, FabricFacade, GroupId,
-    ObjectFlags, ObjectGenesisV1, ObjectId, RecordId, RecordSummaryPage, RetentionRef, Role,
-    StorageEpoch, SubkeyClaimV1, SubkeyId, TakeoverProof, TipsQuery, TypeId, UserId, WritePolicy,
+    BlobCompressionV1, BlobRef, BoundedCanonicalSet, CanonicalSet, ChildTakeoverGrant, DagPolicy,
+    DeviceRef, DomainControlId, DomainControlOp, DomainGenesisSpec, DomainVisibility,
+    EphemeralChannel, EphemeralClass, EphemeralMessage, EphemeralPayload, EphemeralPublishRequest,
+    EphemeralTarget, FabricError, FabricEvent, FabricFacade, GrantableRole, GroupId, InlinePayload,
+    LocalWorkReason, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectScope, RecordId,
+    RecordSummaryPage, RetentionRef, Role, StorageEpoch, SubkeyClaimV1, SubkeyId, TakeoverProof,
+    TipsPageLimit, TipsQuery, TypeId, UserId, WritePolicy,
 };
 pub use projectors::{
-    DirEntryView, DirOpV1, DirProjection, FileContentView, FileProjection, LogEventView,
-    LogMutationOp, LogPayloadV1, LogProjection, NodeFlags, NodeKind, TYPE_CORE_DIR, TYPE_CORE_FILE,
-    TYPE_CORE_LOG, project_dir, project_file, project_log,
+    DirEntryName, DirEntryView, DirOpV1, DirProjection, FileContentView, FileProjection,
+    LogEventContent, LogEventView, LogMutationOp, LogPayloadV1, LogProjection, NodeFlags, NodeKind,
+    SpaceName, TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG, project_dir, project_file,
+    project_log,
 };
 pub use runtime_services::{SpaceHandle, SpaceOs, SpaceOsError};
-pub use vfs::{MountSpec, ProcessNamespace, SpaceVfs, VfsNodeStat};
+pub use vfs::{MountSpec, ProcessNamespace, SchemaVersionV1, SpaceVfs, VfsNodeStat};

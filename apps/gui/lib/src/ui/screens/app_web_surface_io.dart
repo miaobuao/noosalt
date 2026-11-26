@@ -47,13 +47,16 @@ class AppWebSurfaceTransport implements HostProcessTransportDelegate {
     final dispatcher = _dispatcher!;
     final server = await LocalOriginServer.start(
       process: desktopProc,
-      isDesktop: desktopProc.capabilities.contains(capWm),
+      role: desktopProc.capabilities.contains(capWm)
+          ? const DesktopOriginRole()
+          : const ChildOriginRole(),
       sdkJsBytes: sdkJsBytes,
       uiKitCssBytes: uiKitCssBytes,
       tokens: dispatcher.tokens,
       isDark: dispatcher.isDark,
       sessionMetaBuilder: () => dispatcher.buildSessionMeta(desktopProc),
-      onRpc: (pid, method, params) => dispatcher.dispatch(pid, method, params),
+      onRpc: (pid, method, params, {connectionId}) =>
+          dispatcher.dispatch(pid, method, params, connectionId: connectionId),
       encodeError: dispatcher.encodeRpcError,
     );
     if (_disposed) {
@@ -81,7 +84,7 @@ class AppWebSurfaceTransport implements HostProcessTransportDelegate {
     OpenTargetDto? initialTarget,
   }) async {
     if (_disposed || _dispatcher == null) {
-      return const LaunchDescriptor();
+      return const LaunchNone();
     }
     final dispatcher = _dispatcher!;
     final previous = _servers.remove(launched.pid);
@@ -90,8 +93,7 @@ class AppWebSurfaceTransport implements HostProcessTransportDelegate {
     }
     final server = await LocalOriginServer.start(
       process: launched,
-      isDesktop: false,
-      desktopPort: _desktopPort,
+      role: ChildOriginRole(desktopPort: _desktopPort),
       sdkJsBytes: sdkJsBytes,
       uiKitCssBytes: uiKitCssBytes,
       tokens: dispatcher.tokens,
@@ -100,15 +102,16 @@ class AppWebSurfaceTransport implements HostProcessTransportDelegate {
         launched,
         launchTarget: initialTarget,
       ),
-      onRpc: (pid, method, params) => dispatcher.dispatch(pid, method, params),
+      onRpc: (pid, method, params, {connectionId}) =>
+          dispatcher.dispatch(pid, method, params, connectionId: connectionId),
       encodeError: dispatcher.encodeRpcError,
     );
     if (_disposed) {
       await server.close();
-      return const LaunchDescriptor();
+      return const LaunchNone();
     }
     _servers[launched.pid] = server;
-    return LaunchDescriptor(launchUrl: server.launchUrl);
+    return LaunchNativeUrl(server.launchUrl);
   }
 
   @override

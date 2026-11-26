@@ -54,10 +54,28 @@ class NoosaltApp extends StatefulWidget {
   State<NoosaltApp> createState() => _NoosaltAppState();
 }
 
+sealed class _AppBootstrapState {
+  const _AppBootstrapState();
+}
+
+final class _BootstrapStarting extends _AppBootstrapState {
+  const _BootstrapStarting();
+}
+
+final class _BootstrapReady extends _AppBootstrapState {
+  final WorkspaceController controller;
+
+  const _BootstrapReady(this.controller);
+}
+
+final class _BootstrapFailed extends _AppBootstrapState {
+  final Object error;
+
+  const _BootstrapFailed(this.error);
+}
+
 class _NoosaltAppState extends State<NoosaltApp> with WidgetsBindingObserver {
-  WorkspaceController? _controller;
-  bool _starting = true;
-  Object? _startupError;
+  _AppBootstrapState _bootstrap = const _BootstrapStarting();
 
   @override
   void initState() {
@@ -69,22 +87,25 @@ class _NoosaltAppState extends State<NoosaltApp> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _controller?.dispose();
+    if (_bootstrap case _BootstrapReady(:final controller)) {
+      controller.dispose();
+    }
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.detached) {
-      _controller?.dispose();
-      _controller = null;
+      if (_bootstrap case _BootstrapReady(:final controller)) {
+        controller.dispose();
+        _bootstrap = const _BootstrapStarting();
+      }
     }
   }
 
   Future<void> _start() async {
     setState(() {
-      _starting = true;
-      _startupError = null;
+      _bootstrap = const _BootstrapStarting();
     });
     try {
       final ctrl = await createDefaultController();
@@ -92,64 +113,55 @@ class _NoosaltAppState extends State<NoosaltApp> with WidgetsBindingObserver {
         ctrl.dispose();
         return;
       }
-      _controller = ctrl;
       unawaited(ctrl.bootstrap());
       setState(() {
-        _starting = false;
+        _bootstrap = _BootstrapReady(ctrl);
       });
     } catch (e) {
       if (!mounted) {
         return;
       }
       setState(() {
-        _starting = false;
-        _startupError = e;
+        _bootstrap = _BootstrapFailed(e);
       });
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final ctrl = _controller;
-    if (ctrl != null) {
-      return ClientGuiApp(
-        controller: ctrl,
+    return switch (_bootstrap) {
+      _BootstrapReady(:final controller) => ClientGuiApp(
+        controller: controller,
         onImportFiles: widget.onImportFiles,
         onPickSpaceIcon: widget.onPickSpaceIcon,
-      );
-    }
-    return MaterialApp(
-      debugShowCheckedModeBanner: false,
-      localeListResolutionCallback: (locales, supported) =>
-          _resolveLocale(locales, supported),
-      localizationsDelegates: const [
-        AppLocalizations.delegate,
-        GlobalMaterialLocalizations.delegate,
-        GlobalWidgetsLocalizations.delegate,
-        GlobalCupertinoLocalizations.delegate,
-      ],
-      supportedLocales: AppLocalizations.supportedLocales,
-      onGenerateTitle: (ctx) => AppLocalizations.of(ctx)!.appTitle,
-      theme: _lightTheme,
-      darkTheme: _darkTheme,
-      themeMode: ThemeMode.system,
-      home: _StartupStage(
-        starting: _starting,
-        error: _startupError,
-        onRetry: _start,
       ),
-    );
+      _BootstrapStarting() || _BootstrapFailed() => MaterialApp(
+        debugShowCheckedModeBanner: false,
+        localeListResolutionCallback: (locales, supported) =>
+            _resolveLocale(locales, supported),
+        localizationsDelegates: const [
+          AppLocalizations.delegate,
+          GlobalMaterialLocalizations.delegate,
+          GlobalWidgetsLocalizations.delegate,
+          GlobalCupertinoLocalizations.delegate,
+        ],
+        supportedLocales: AppLocalizations.supportedLocales,
+        onGenerateTitle: (ctx) => AppLocalizations.of(ctx)!.appTitle,
+        theme: _lightTheme,
+        darkTheme: _darkTheme,
+        themeMode: ThemeMode.system,
+        home: _StartupStage(state: _bootstrap, onRetry: _start),
+      ),
+    };
   }
 }
 
 class _StartupStage extends StatelessWidget {
-  final bool starting;
-  final Object? error;
+  final _AppBootstrapState state;
   final VoidCallback onRetry;
 
   const _StartupStage({
-    required this.starting,
-    required this.error,
+    required this.state,
     required this.onRetry,
   });
 
@@ -157,6 +169,7 @@ class _StartupStage extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;
+    final isStarting = state is _BootstrapStarting;
     return Scaffold(
       backgroundColor: cs.surfaceContainer,
       body: Center(
@@ -164,7 +177,7 @@ class _StartupStage extends StatelessWidget {
           padding: const EdgeInsets.all(24),
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 360),
-            child: starting
+            child: isStarting
                 ? const Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [

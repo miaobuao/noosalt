@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use peer_fabric::{
-    AccessDomainId, BaseWritePolicy, CanonicalSet, DagPolicy, DomainControlOp, DomainGenesisSpec,
-    DomainInfoSnapshot, DomainVisibility, EphemeralClass, EphemeralMessage,
-    EphemeralPublishRequest, FabricEvent, FabricFacade, MAX_MERGEABLE_PARENTS, ObjectFlags,
+    AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DomainControlOp,
+    DomainGenesisSpec, DomainInfoSnapshot, DomainVisibility, EphemeralChannel, EphemeralClass,
+    EphemeralMessage, EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricEvent,
+    FabricFacade, GrantableRole, InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags,
     ObjectGenesisV1, RecordPayloadV1, Role, SpaceId, TypeId, UserId, WireValue, WritePolicy,
 };
 use serde_json::{Map, Value};
@@ -22,11 +23,34 @@ use super::manifest::{
 use super::model::{ServiceCallResponse, ServiceConnectionInfo, ServiceEvent};
 use super::process::{AppProcess, EphemeralObjectBinding, ProcessManager};
 use super::streaming::StreamingSessionRegistry;
-use crate::projectors::{DirOpV1, TYPE_CORE_DIR, extract_object_genesis};
+use crate::projectors::{DirOpV1, SpaceName, TYPE_CORE_DIR, extract_object_genesis};
 
 const MAX_CONNECTIONS_PER_PID: usize = 64;
 const MAX_SUBS_PER_CONN: usize = 64;
 const LOCAL_EVENT_CHANNEL_CAPACITY: usize = 512;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ServiceKind {
+    Domains,
+    Pubsub,
+}
+
+impl ServiceKind {
+    fn from_id(service_id: &str) -> Option<Self> {
+        match service_id {
+            SRV_DOMAINS => Some(Self::Domains),
+            SRV_PUBSUB => Some(Self::Pubsub),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn service_id(self) -> &'static str {
+        match self {
+            Self::Domains => SRV_DOMAINS,
+            Self::Pubsub => SRV_PUBSUB,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ServiceConnectionRecord {
@@ -34,7 +58,7 @@ pub(crate) struct ServiceConnectionRecord {
     pub pid: u64,
     pub space: SpaceId,
     pub app_id: String,
-    pub service_id: String,
+    pub kind: ServiceKind,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -44,19 +68,65 @@ struct WatchSubscription {
     topics: BTreeSet<String>,
 }
 
+/// Scope of an ephemeral subscription: makes paired `(path, binding)` mismatches unrepresentable.
+#[derive(Clone, Debug)]
+enum EphemeralSubScope {
+    DomainWide,
+    ObjectBound {
+        path: VfsPath,
+        binding: EphemeralObjectBinding,
+    },
+}
+
 #[derive(Clone, Debug)]
 struct EphemeralSubscription {
     domain: AccessDomainId,
-    channel: String,
-    path: Option<String>,
-    binding: Option<EphemeralObjectBinding>,
+    channel: EphemeralChannel,
+    scope: EphemeralSubScope,
+}
+
+#[derive(Clone, Debug)]
+enum ServiceConnectionState {
+    Domains,
+    Pubsub {
+        watch: Option<WatchSubscription>,
+        ephemeral: Vec<EphemeralSubscription>,
+    },
+}
+
+impl ServiceConnectionState {
+    const fn kind(&self) -> ServiceKind {
+        match self {
+            Self::Domains => ServiceKind::Domains,
+            Self::Pubsub { .. } => ServiceKind::Pubsub,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ServiceConnectionEntry {
+    connection_id: String,
+    pid: u64,
+    space: SpaceId,
+    app_id: String,
+    state: ServiceConnectionState,
+}
+
+impl ServiceConnectionEntry {
+    fn record(&self) -> ServiceConnectionRecord {
+        ServiceConnectionRecord {
+            connection_id: self.connection_id.clone(),
+            pid: self.pid,
+            space: self.space,
+            app_id: self.app_id.clone(),
+            kind: self.state.kind(),
+        }
+    }
 }
 
 pub(crate) struct ServiceBusState {
     next_seq: AtomicU64,
-    connections: Mutex<BTreeMap<String, ServiceConnectionRecord>>,
-    watch_subs: Mutex<BTreeMap<String, WatchSubscription>>,
-    ephemeral_subs: Mutex<BTreeMap<String, Vec<EphemeralSubscription>>>,
+    connections: Mutex<BTreeMap<String, ServiceConnectionEntry>>,
     local_events_tx: broadcast::Sender<ServiceEvent>,
 }
 
@@ -66,8 +136,6 @@ impl ServiceBusState {
         Self {
             next_seq: AtomicU64::new(1),
             connections: Mutex::new(BTreeMap::new()),
-            watch_subs: Mutex::new(BTreeMap::new()),
-            ephemeral_subs: Mutex::new(BTreeMap::new()),
             local_events_tx,
         }
     }
@@ -90,19 +158,27 @@ impl ServiceBusState {
         pid: u64,
         space: SpaceId,
         app_id: String,
-        service_id: String,
+        kind: ServiceKind,
     ) -> Result<ServiceConnectionRecord, ClientError> {
         let mut raw = [0u8; 8];
         fabric.fill_random(&mut raw);
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let connection_id = format!("srv-{seq}-{}", hex::encode(raw));
-        let record = ServiceConnectionRecord {
+        let state = match kind {
+            ServiceKind::Domains => ServiceConnectionState::Domains,
+            ServiceKind::Pubsub => ServiceConnectionState::Pubsub {
+                watch: None,
+                ephemeral: Vec::new(),
+            },
+        };
+        let entry = ServiceConnectionEntry {
             connection_id: connection_id.clone(),
             pid,
             space,
             app_id,
-            service_id,
+            state,
         };
+        let record = entry.record();
         let mut guard = self
             .connections
             .lock()
@@ -114,7 +190,7 @@ impl ServiceBusState {
                 "too many open service connections for process",
             ));
         }
-        guard.insert(connection_id, record.clone());
+        guard.insert(connection_id, entry);
         Ok(record)
     }
 
@@ -127,16 +203,16 @@ impl ServiceBusState {
             .connections
             .lock()
             .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
-        let rec = guard.get(connection_id).ok_or_else(|| {
+        let entry = guard.get(connection_id).ok_or_else(|| {
             ClientError::not_found(format!("unknown service connection '{connection_id}'"))
         })?;
-        if rec.pid != pid {
+        if entry.pid != pid {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "service connection belongs to another process",
             ));
         }
-        Ok(rec.clone())
+        Ok(entry.record())
     }
 
     pub(crate) fn remove_for_pid(
@@ -148,64 +224,29 @@ impl ServiceBusState {
             .connections
             .lock()
             .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
-        if let Some(rec) = guard.get(connection_id)
-            && rec.pid != pid
+        if let Some(entry) = guard.get(connection_id)
+            && entry.pid != pid
         {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "service connection belongs to another process",
             ));
         }
-        let removed = guard.remove(connection_id).is_some();
-        drop(guard);
-        if removed {
-            self.prune_dead_connection_maps(&[connection_id.to_owned()]);
-        }
-        Ok(removed)
+        Ok(guard.remove(connection_id).is_some())
     }
 
     pub(crate) fn remove_pids(&self, pids: &[u64]) {
         if pids.is_empty() {
             return;
         }
-        let mut removed_conns = Vec::new();
         if let Ok(mut guard) = self.connections.lock() {
-            guard.retain(|conn_id, rec| {
-                let keep = !pids.contains(&rec.pid);
-                if !keep {
-                    removed_conns.push(conn_id.clone());
-                }
-                keep
-            });
+            guard.retain(|_, entry| !pids.contains(&entry.pid));
         }
-        self.prune_dead_connection_maps(&removed_conns);
     }
 
     pub(crate) fn clear(&self) {
         if let Ok(mut guard) = self.connections.lock() {
             guard.clear();
-        }
-        if let Ok(mut ws) = self.watch_subs.lock() {
-            ws.clear();
-        }
-        if let Ok(mut es) = self.ephemeral_subs.lock() {
-            es.clear();
-        }
-    }
-
-    fn prune_dead_connection_maps(&self, dead_keys: &[String]) {
-        if dead_keys.is_empty() {
-            return;
-        }
-        if let Ok(mut ws) = self.watch_subs.lock() {
-            for key in dead_keys {
-                ws.remove(key);
-            }
-        }
-        if let Ok(mut es) = self.ephemeral_subs.lock() {
-            for key in dead_keys {
-                es.remove(key);
-            }
         }
     }
 
@@ -214,42 +255,29 @@ impl ServiceBusState {
             self.remove_pids(&[pid]);
             return;
         };
-        let conn_ids: Vec<String> = {
-            let Ok(guard) = self.connections.lock() else {
-                return;
-            };
-            guard
-                .iter()
-                .filter(|(_, rec)| rec.pid == pid && rec.service_id == SRV_PUBSUB)
-                .map(|(id, _)| id.clone())
-                .collect()
-        };
-        if conn_ids.is_empty() {
-            return;
-        }
-        let Ok(mut subs) = self.ephemeral_subs.lock() else {
+        let Ok(mut guard) = self.connections.lock() else {
             return;
         };
-        for conn_id in conn_ids {
-            if let Some(list) = subs.get_mut(&conn_id) {
-                list.retain_mut(|sub| match (&sub.path, &mut sub.binding) {
-                    (Some(raw_path), Some(b)) => {
-                        let Ok(vfs_path) = VfsPath::parse(raw_path) else {
-                            return false;
-                        };
+        for entry in guard.values_mut() {
+            if entry.pid != pid {
+                continue;
+            }
+            if let ServiceConnectionState::Pubsub { ephemeral, .. } = &mut entry.state {
+                ephemeral.retain_mut(|sub| match &mut sub.scope {
+                    EphemeralSubScope::ObjectBound { path, binding } => {
                         if let Some(new_epoch) = proc_ref.verify_ephemeral_binding_with_epoch(
-                            &vfs_path,
-                            b.expected_space_path.as_ref(),
-                            b.domain,
-                            b.object,
+                            path,
+                            binding.expected_space_path.as_ref(),
+                            binding.domain,
+                            binding.object,
                         ) {
-                            b.mount_revocation_epoch = new_epoch;
+                            binding.mount_revocation_epoch = new_epoch;
                             true
                         } else {
                             false
                         }
                     }
-                    _ => {
+                    EphemeralSubScope::DomainWide => {
                         let is_parent = proc_ref
                             .space
                             .is_some_and(|s| s.default_domain() == sub.domain);
@@ -273,28 +301,18 @@ impl ServiceBusState {
         if proc_ref.has_domain_mount(domain, false) {
             return;
         }
-        let conn_ids: Vec<String> = {
-            let Ok(guard) = self.connections.lock() else {
-                return;
-            };
-            guard
-                .iter()
-                .filter(|(_, rec)| rec.pid == pid && rec.service_id == SRV_PUBSUB)
-                .map(|(id, _)| id.clone())
-                .collect()
+        let Ok(mut guard) = self.connections.lock() else {
+            return;
         };
-        if let Ok(mut ws) = self.watch_subs.lock() {
-            for conn_id in &conn_ids {
-                if let Some(sub) = ws.get_mut(conn_id) {
+        for entry in guard.values_mut() {
+            if entry.pid != pid {
+                continue;
+            }
+            if let ServiceConnectionState::Pubsub { watch, ephemeral } = &mut entry.state {
+                if let Some(sub) = watch.as_mut() {
                     sub.domains.remove(&domain);
                 }
-            }
-        }
-        if let Ok(mut es) = self.ephemeral_subs.lock() {
-            for conn_id in &conn_ids {
-                if let Some(list) = es.get_mut(conn_id) {
-                    list.retain(|sub| sub.domain != domain);
-                }
+                ephemeral.retain(|sub| sub.domain != domain);
             }
         }
     }
@@ -305,73 +323,60 @@ impl ServiceBusState {
         pm: &ProcessManager,
     ) -> Vec<ServiceEvent> {
         let mut out = Vec::new();
-        let active_conns: Vec<ServiceConnectionRecord> = {
-            let Ok(mut guard) = self.connections.lock() else {
-                return out;
-            };
-            let mut dead = Vec::new();
-            let mut live = Vec::new();
-            for (k, rec) in guard.iter() {
-                if pm.process(rec.pid).is_err() {
-                    dead.push(k.clone());
-                } else if rec.service_id == SRV_PUBSUB {
-                    live.push(rec.clone());
-                }
-            }
-            for k in &dead {
-                guard.remove(k);
-            }
-            drop(guard);
-            self.prune_dead_connection_maps(&dead);
-            live
+        let Ok(mut guard) = self.connections.lock() else {
+            return out;
         };
+        guard.retain(|_, entry| pm.process(entry.pid).is_ok());
 
         match event {
             FabricEvent::EphemeralReceived(msg) => {
-                let Ok(es) = self.ephemeral_subs.lock() else {
-                    return out;
-                };
-                for conn in &active_conns {
-                    let Ok(proc_ref) = pm.process(conn.pid) else {
+                for entry in guard.values() {
+                    let ServiceConnectionState::Pubsub { ephemeral, .. } = &entry.state else {
+                        continue;
+                    };
+                    let Ok(proc_ref) = pm.process(entry.pid) else {
                         continue;
                     };
                     // A5: Ephemeral delivery strictly requires CAP_PUBSUB_EPHEMERAL (watch-only PIDs excluded!).
-                    if pm.ensure_pubsub_ephemeral(conn.pid).is_err() {
+                    if pm.ensure_pubsub_ephemeral(entry.pid).is_err() {
                         continue;
                     }
                     let current_epoch = proc_ref.namespace.mount_revocation_epoch();
-                    let Some(list) = es.get(&conn.connection_id) else {
-                        continue;
-                    };
-                    for sub in list {
+                    for sub in ephemeral {
                         if sub.domain != msg.domain || sub.channel != msg.channel {
                             continue;
                         }
-                        if let Some(ref b) = sub.binding {
-                            if msg.object != Some(b.object)
-                                || b.mount_revocation_epoch != current_epoch
-                            {
-                                continue;
+                        let matched_path = match &sub.scope {
+                            EphemeralSubScope::ObjectBound { path, binding } => {
+                                if msg.target.object() != Some(binding.object)
+                                    || binding.mount_revocation_epoch != current_epoch
+                                {
+                                    continue;
+                                }
+                                Some(path.as_str())
                             }
-                        } else {
-                            // A5: Object-scoped payloads & EditDelta MUST NEVER be delivered to
-                            // domain-wide unbound subscriptions; require active object read binding!
-                            if msg.object.is_some() || msg.class == EphemeralClass::EditDelta {
-                                continue;
+                            EphemeralSubScope::DomainWide => {
+                                // A5: Object-scoped payloads & EditDelta MUST NEVER be delivered to
+                                // domain-wide unbound subscriptions; require active object read binding!
+                                if !matches!(msg.target, EphemeralTarget::Presence { object: None })
+                                {
+                                    continue;
+                                }
+                                if sub.domain != entry.space.default_domain()
+                                    && !proc_ref.has_domain_mount(sub.domain, false)
+                                {
+                                    continue;
+                                }
+                                None
                             }
-                            if sub.domain != conn.space.default_domain()
-                                && !proc_ref.has_domain_mount(sub.domain, false)
-                            {
-                                continue;
-                            }
-                        }
-                        let event_json = format_ephemeral_event_json(msg, sub.path.as_deref());
+                        };
+                        let event_json = format_ephemeral_event_json(msg, matched_path);
                         out.push(ServiceEvent {
-                            pid: conn.pid,
-                            connection_id: conn.connection_id.clone(),
+                            pid: entry.pid,
+                            connection_id: entry.connection_id.clone(),
                             service_id: SRV_PUBSUB.to_owned(),
                             event_json,
-                            binary_payload: Some(msg.payload.clone()),
+                            binary_payload: Some(msg.payload.as_slice().to_vec()),
                         });
                     }
                 }
@@ -381,20 +386,20 @@ impl ServiceBusState {
                 object,
                 record_id,
             } => {
-                let Ok(ws) = self.watch_subs.lock() else {
-                    return out;
-                };
                 let ts = now_epoch_ms();
-                for conn in &active_conns {
-                    let Ok(proc_ref) = pm.ensure_pubsub_watch(conn.pid) else {
+                for entry in guard.values() {
+                    let ServiceConnectionState::Pubsub {
+                        watch: Some(sub), ..
+                    } = &entry.state
+                    else {
                         continue;
                     };
-                    let Some(sub) = ws.get(&conn.connection_id) else {
+                    let Ok(proc_ref) = pm.ensure_pubsub_watch(entry.pid) else {
                         continue;
                     };
                     let matches_domain = (sub.include_parent
-                        && conn.space.default_domain() == *domain
-                        && proc_ref.has_domain_mount(conn.space.default_domain(), false))
+                        && entry.space.default_domain() == *domain
+                        && proc_ref.has_domain_mount(entry.space.default_domain(), false))
                         || sub.domains.contains(domain);
                     if !matches_domain {
                         continue;
@@ -408,8 +413,8 @@ impl ServiceBusState {
                     })
                     .to_string();
                     out.push(ServiceEvent {
-                        pid: conn.pid,
-                        connection_id: conn.connection_id.clone(),
+                        pid: entry.pid,
+                        connection_id: entry.connection_id.clone(),
                         service_id: SRV_PUBSUB.to_owned(),
                         event_json,
                         binary_payload: None,
@@ -417,20 +422,20 @@ impl ServiceBusState {
                 }
             }
             FabricEvent::DomainControlUpdated { domain, head } => {
-                let Ok(ws) = self.watch_subs.lock() else {
-                    return out;
-                };
                 let ts = now_epoch_ms();
-                for conn in &active_conns {
-                    let Ok(proc_ref) = pm.ensure_pubsub_watch(conn.pid) else {
+                for entry in guard.values() {
+                    let ServiceConnectionState::Pubsub {
+                        watch: Some(sub), ..
+                    } = &entry.state
+                    else {
                         continue;
                     };
-                    let Some(sub) = ws.get(&conn.connection_id) else {
+                    let Ok(proc_ref) = pm.ensure_pubsub_watch(entry.pid) else {
                         continue;
                     };
                     let matches_domain = (sub.include_parent
-                        && conn.space.default_domain() == *domain
-                        && proc_ref.has_domain_mount(conn.space.default_domain(), false))
+                        && entry.space.default_domain() == *domain
+                        && proc_ref.has_domain_mount(entry.space.default_domain(), false))
                         || sub.domains.contains(domain);
                     if !matches_domain {
                         continue;
@@ -443,8 +448,8 @@ impl ServiceBusState {
                     })
                     .to_string();
                     out.push(ServiceEvent {
-                        pid: conn.pid,
-                        connection_id: conn.connection_id.clone(),
+                        pid: entry.pid,
+                        connection_id: entry.connection_id.clone(),
                         service_id: SRV_PUBSUB.to_owned(),
                         event_json,
                         binary_payload: None,
@@ -452,20 +457,20 @@ impl ServiceBusState {
                 }
             }
             FabricEvent::DropUserPayloadReceived { parent_domain, .. } => {
-                let Ok(ws) = self.watch_subs.lock() else {
-                    return out;
-                };
                 let ts = now_epoch_ms();
-                for conn in &active_conns {
-                    let Ok(proc_ref) = pm.ensure_pubsub_watch(conn.pid) else {
+                for entry in guard.values() {
+                    let ServiceConnectionState::Pubsub {
+                        watch: Some(sub), ..
+                    } = &entry.state
+                    else {
                         continue;
                     };
-                    let Some(sub) = ws.get(&conn.connection_id) else {
+                    let Ok(proc_ref) = pm.ensure_pubsub_watch(entry.pid) else {
                         continue;
                     };
                     if sub.include_parent
-                        && conn.space.default_domain() == *parent_domain
-                        && proc_ref.has_domain_mount(conn.space.default_domain(), false)
+                        && entry.space.default_domain() == *parent_domain
+                        && proc_ref.has_domain_mount(entry.space.default_domain(), false)
                     {
                         let event_json = serde_json::json!({
                             "kind": "domainsChanged",
@@ -474,8 +479,8 @@ impl ServiceBusState {
                         })
                         .to_string();
                         out.push(ServiceEvent {
-                            pid: conn.pid,
-                            connection_id: conn.connection_id.clone(),
+                            pid: entry.pid,
+                            connection_id: entry.connection_id.clone(),
                             service_id: SRV_PUBSUB.to_owned(),
                             event_json,
                             binary_payload: None,
@@ -498,24 +503,25 @@ impl ServiceBusState {
         let Ok(guard) = self.connections.lock() else {
             return Vec::new();
         };
-        let Ok(ws) = self.watch_subs.lock() else {
-            return Vec::new();
-        };
         let mut out = Vec::new();
-        for (conn_id, rec) in guard.iter() {
+        for (conn_id, entry) in guard.iter() {
             if exclude_conn_id.is_some_and(|ex| ex == conn_id) {
                 continue;
             }
-            if rec.service_id != SRV_PUBSUB || rec.space != space {
+            if entry.space != space {
                 continue;
             }
-            if pm.ensure_pubsub_watch(rec.pid).is_err() {
+            let ServiceConnectionState::Pubsub {
+                watch: Some(sub), ..
+            } = &entry.state
+            else {
+                continue;
+            };
+            if pm.ensure_pubsub_watch(entry.pid).is_err() {
                 continue;
             }
-            if let Some(sub) = ws.get(conn_id)
-                && sub.topics.iter().any(|p| topic_pattern_matches(p, topic))
-            {
-                out.push(rec.clone());
+            if sub.topics.iter().any(|p| topic_pattern_matches(p, topic)) {
+                out.push(entry.record());
             }
         }
         out
@@ -523,17 +529,17 @@ impl ServiceBusState {
 }
 
 fn format_ephemeral_event_json(msg: &EphemeralMessage, path: Option<&str>) -> String {
-    let class_str = match msg.class {
+    let class_str = match msg.target.class() {
         EphemeralClass::Presence => "Presence",
         EphemeralClass::EditDelta => "EditDelta",
     };
     serde_json::json!({
         "kind": "ephemeral",
         "domainHex": hex::encode(msg.domain.as_bytes()),
-        "channel": msg.channel,
+        "channel": msg.channel.as_str(),
         "class": class_str,
         "path": path,
-        "objectHex": msg.object.map(|o| hex::encode(o.as_bytes())),
+        "objectHex": msg.target.object().map(|o| hex::encode(o.as_bytes())),
         "authorUserHex": hex::encode(msg.author.user.as_bytes()),
         "authorDeviceHex": hex::encode(msg.author.device.as_bytes()),
         "publishedAtMs": now_epoch_ms(),
@@ -668,7 +674,7 @@ fn domain_snapshot_to_json(info: &DomainInfoSnapshot, mount_point: Option<&str>)
         "label": info.label,
         "appTag": info.app_tag,
         "mountPoint": mount_point,
-        "memberCount": info.member_count,
+        "memberCount": info.member_count(),
         "members": members,
         "frozen": info.frozen,
         "parentAccessBlocked": info.parent_access_blocked,
@@ -680,8 +686,7 @@ fn domain_snapshot_to_json(info: &DomainInfoSnapshot, mount_point: Option<&str>)
 fn ok_json(val: Value) -> ServiceCallResponse {
     ServiceCallResponse {
         result_json: val.to_string(),
-        binary_payload: None,
-        binary_key: None,
+        binary: None,
     }
 }
 
@@ -700,11 +705,14 @@ pub async fn srv_connect(
         }
         let (fabric, pm) = get_node_vfs(node_id)?;
         let service_bus = get_node_service_bus(node_id)?;
-        let proc_ref = match service_id.as_str() {
-            SRV_DOMAINS => pm
+        let kind = ServiceKind::from_id(&service_id).ok_or_else(|| {
+            ClientError::not_found(format!("unknown host service '{service_id}'"))
+        })?;
+        let proc_ref = match kind {
+            ServiceKind::Domains => pm
                 .ensure_domains_read(pid)
                 .map_err(|e| ClientError::from_vfs("srv.connect domains", &e))?,
-            SRV_PUBSUB => {
+            ServiceKind::Pubsub => {
                 let p = pm
                     .process(pid)
                     .map_err(|e| ClientError::from_vfs("srv.connect pubsub", &e))?;
@@ -716,19 +724,14 @@ pub async fn srv_connect(
                 }
                 p
             }
-            other => {
-                return Err(ClientError::not_found(format!(
-                    "unknown host service '{other}'"
-                )));
-            }
         };
         let space = proc_ref
             .require_space()
             .map_err(|e| ClientError::from_vfs("srv.connect space", &e))?;
-        let rec = service_bus.insert(&fabric, pid, space, proc_ref.app_id.clone(), service_id)?;
+        let rec = service_bus.insert(&fabric, pid, space, proc_ref.app_id.clone(), kind)?;
         Ok(ServiceConnectionInfo {
             connection_id: rec.connection_id,
-            service_id: rec.service_id,
+            service_id: rec.kind.service_id().to_owned(),
         })
     })
     .await
@@ -761,8 +764,8 @@ pub async fn srv_call(
         let conn = service_bus.get_for_pid(pid, &connection_id)?;
         let params = parse_params_object(&params_json)?;
 
-        match conn.service_id.as_str() {
-            SRV_DOMAINS => {
+        match conn.kind {
+            ServiceKind::Domains => {
                 handle_domains_call(
                     &fabric,
                     &pm,
@@ -774,7 +777,7 @@ pub async fn srv_call(
                 )
                 .await
             }
-            SRV_PUBSUB => {
+            ServiceKind::Pubsub => {
                 handle_pubsub_call(
                     &fabric,
                     &pm,
@@ -786,7 +789,6 @@ pub async fn srv_call(
                 )
                 .await
             }
-            other => Err(ClientError::not_found(format!("unknown service '{other}'"))),
         }
     })
     .await
@@ -830,14 +832,21 @@ async fn handle_domains_call(
                 .local_user()
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.createChild local_user", &e))?;
-            let mut initial_members = vec![(local_user, Role::Owner)];
+            let parsed_space_name = match label.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => Some(
+                    SpaceName::parse(raw)
+                        .map_err(|_| ClientError::invalid_input("invalid child domain label"))?,
+                ),
+                _ => None,
+            };
+            let mut initial_members = BTreeMap::new();
             let mut invitees = Vec::new();
             let mut seen = BTreeSet::new();
             seen.insert(local_user);
             for raw_hex in member_hexes {
                 let u = UserId::from_bytes(parse_hex_32(&raw_hex, "memberUserHex")?);
                 if seen.insert(u) {
-                    initial_members.push((u, Role::Editor));
+                    initial_members.insert(u, GrantableRole::Editor);
                     invitees.push(u);
                 }
             }
@@ -859,24 +868,31 @@ async fn handle_domains_call(
             let dir_type = TypeId::new(TYPE_CORE_DIR)
                 .map_err(|e| ClientError::internal(format!("core.dir type: {e}")))?;
             let init_op = DirOpV1::InitializeSpace {
-                space_name: label.clone().unwrap_or_default(),
+                space_name: parsed_space_name,
             };
-            let payload = RecordPayloadV1::Inline(init_op.to_canonical_bytes());
+            let payload = RecordPayloadV1::Inline(
+                InlinePayload::new(init_op.to_canonical_bytes())
+                    .map_err(|e| ClientError::internal(format!("core.dir payload: {e:?}")))?,
+            );
             let spec = ObjectGenesisV1 {
                 type_id: dir_type,
                 write_policy: WritePolicy::SubkeyAuthorOnly {
                     base: BaseWritePolicy::DomainEditors,
                 },
-                dag_policy: DagPolicy::Mergeable {
-                    max_parents_per_record: MAX_MERGEABLE_PARENTS,
-                },
+                dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
+                    .map_err(|e| ClientError::internal(format!("core.dir dag policy: {e:?}")))?,
                 flags: ObjectFlags::NONE,
                 creator_user: local_user,
                 creation_nonce: nonce,
                 initial_content_root: Some(payload.content_root()),
             };
             let (root_dir, _) = fabric
-                .create_object(child_domain, spec, Some(payload), CanonicalSet::default())
+                .create_object(
+                    child_domain,
+                    spec,
+                    Some(payload),
+                    BoundedCanonicalSet::empty(),
+                )
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.createChild root_dir", &e))?;
             fabric
@@ -985,9 +1001,14 @@ async fn handle_domains_call(
                 ));
             }
             let role = match opt_str(params, "role")?.as_deref() {
-                Some("manager") => Role::Manager,
-                Some("viewer") => Role::Viewer,
-                _ => Role::Editor,
+                None | Some("editor") => GrantableRole::Editor,
+                Some("manager") => GrantableRole::Manager,
+                Some("viewer") => GrantableRole::Viewer,
+                Some(other) => {
+                    return Err(ClientError::invalid_input(format!(
+                        "invalid member role '{other}'"
+                    )));
+                }
             };
             let member_hexes = opt_str_vec(params, "memberUserHexes")?;
             let mut users = Vec::with_capacity(member_hexes.len());
@@ -1034,14 +1055,7 @@ async fn handle_domains_call(
                 ));
             }
             fabric
-                .apply_domain_control(
-                    child_domain,
-                    DomainControlOp::RemoveMember {
-                        user,
-                        seal_prev_phase: true,
-                        sealed_records: CanonicalSet::default(),
-                    },
-                )
+                .apply_domain_control(child_domain, DomainControlOp::RemoveMember { user })
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.removeMember", &e))?;
             Ok(ok_json(serde_json::json!({ "removed": true })))
@@ -1063,13 +1077,7 @@ async fn handle_domains_call(
                 ));
             }
             let cid = fabric
-                .apply_domain_control(
-                    child_domain,
-                    DomainControlOp::AdvanceParentAnchor {
-                        seal_prev_phase: true,
-                        sealed_records: CanonicalSet::default(),
-                    },
-                )
+                .apply_domain_control(child_domain, DomainControlOp::AdvanceParentAnchor)
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.advanceParentAnchor", &e))?;
             Ok(ok_json(serde_json::json!({
@@ -1195,10 +1203,21 @@ async fn handle_pubsub_call(
                 topics.insert(t);
             }
             let mut guard = service_bus
-                .watch_subs
+                .connections
                 .lock()
-                .map_err(|_| ClientError::internal("pubsub watch lock poisoned"))?;
-            let sub = guard.entry(conn.connection_id.clone()).or_default();
+                .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+            let entry = guard.get_mut(&conn.connection_id).ok_or_else(|| {
+                ClientError::not_found(format!(
+                    "unknown service connection '{}'",
+                    conn.connection_id
+                ))
+            })?;
+            let ServiceConnectionState::Pubsub { watch, .. } = &mut entry.state else {
+                return Err(ClientError::internal(
+                    "non-pubsub connection dispatched to pubsub",
+                ));
+            };
+            let sub = watch.get_or_insert_with(WatchSubscription::default);
             sub.include_parent = include_parent;
             for d in domains {
                 if sub.domains.len() < MAX_SUBS_PER_CONN {
@@ -1224,10 +1243,14 @@ async fn handle_pubsub_call(
         }
         "unwatch" => {
             let mut guard = service_bus
-                .watch_subs
+                .connections
                 .lock()
-                .map_err(|_| ClientError::internal("pubsub watch lock poisoned"))?;
-            guard.remove(&conn.connection_id);
+                .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+            if let Some(entry) = guard.get_mut(&conn.connection_id)
+                && let ServiceConnectionState::Pubsub { watch, .. } = &mut entry.state
+            {
+                *watch = None;
+            }
             Ok(ok_json(serde_json::json!({ "unwatched": true })))
         }
         "subscribe" => {
@@ -1235,20 +1258,28 @@ async fn handle_pubsub_call(
             let proc_ref = pm
                 .ensure_pubsub_ephemeral(conn.pid)
                 .map_err(|e| ClientError::from_vfs("pubsub.subscribe", &e))?;
-            let channel = req_str(params, "channel")?;
-            if channel.trim().is_empty() || channel.len() > 128 {
-                return Err(ClientError::invalid_input("invalid ephemeral channel name"));
-            }
-            let path = opt_str(params, "path")?;
-            let (domain, binding) = match &path {
-                Some(raw_path) => {
-                    let vfs_path = VfsPath::parse(raw_path)
+            let raw_channel = req_str(params, "channel")?;
+            let channel = EphemeralChannel::new(raw_channel)
+                .map_err(|_| ClientError::invalid_input("invalid ephemeral channel name"))?;
+            let raw_path = opt_str(params, "path")?;
+            let (domain, scope, response_path) = match raw_path {
+                Some(raw) => {
+                    let vfs_path = VfsPath::parse(&raw)
                         .map_err(|e| ClientError::from_vfs("pubsub.subscribe path", &e))?;
-                    let b = proc_ref
+                    let binding = proc_ref
                         .resolve_ephemeral_binding(&vfs_path, false)
                         .await
                         .map_err(|e| ClientError::from_vfs("pubsub.subscribe bind", &e))?;
-                    (b.domain, Some(b))
+                    let domain = binding.domain;
+                    let canonical = vfs_path.as_str().to_owned();
+                    (
+                        domain,
+                        EphemeralSubScope::ObjectBound {
+                            path: vfs_path,
+                            binding,
+                        },
+                        Some(canonical),
+                    )
                 }
                 None => {
                     let dh = opt_str(params, "domainHex")?;
@@ -1260,31 +1291,54 @@ async fn handle_pubsub_call(
                         false,
                     )
                     .await?;
-                    (d, None)
+                    (d, EphemeralSubScope::DomainWide, None)
                 }
             };
             let mut guard = service_bus
-                .ephemeral_subs
+                .connections
                 .lock()
-                .map_err(|_| ClientError::internal("pubsub ephemeral lock poisoned"))?;
-            let list = guard.entry(conn.connection_id.clone()).or_default();
-            list.retain(|s| !(s.domain == domain && s.channel == channel && s.path == path));
+                .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+            let entry = guard.get_mut(&conn.connection_id).ok_or_else(|| {
+                ClientError::not_found(format!(
+                    "unknown service connection '{}'",
+                    conn.connection_id
+                ))
+            })?;
+            let ServiceConnectionState::Pubsub {
+                ephemeral: list, ..
+            } = &mut entry.state
+            else {
+                return Err(ClientError::internal(
+                    "non-pubsub connection dispatched to pubsub",
+                ));
+            };
+            list.retain(|s| {
+                let same_scope = match (&s.scope, &scope) {
+                    (EphemeralSubScope::DomainWide, EphemeralSubScope::DomainWide) => true,
+                    (
+                        EphemeralSubScope::ObjectBound { path: a, .. },
+                        EphemeralSubScope::ObjectBound { path: b, .. },
+                    ) => a == b,
+                    _ => false,
+                };
+                !(s.domain == domain && s.channel == channel && same_scope)
+            });
             if list.len() >= MAX_SUBS_PER_CONN {
                 return Err(ClientError::new(
                     ClientErrorCode::Conflict,
                     "too many ephemeral subscriptions on connection",
                 ));
             }
+            let channel_name = channel.as_str().to_owned();
             list.push(EphemeralSubscription {
                 domain,
-                channel: channel.clone(),
-                path: path.clone(),
-                binding,
+                channel,
+                scope,
             });
             Ok(ok_json(serde_json::json!({
                 "domainHex": hex::encode(domain.as_bytes()),
-                "channel": channel,
-                "path": path,
+                "channel": channel_name,
+                "path": response_path,
             })))
         }
         "unsubscribe" => {
@@ -1295,13 +1349,17 @@ async fn handle_pubsub_call(
                 .map(|h| parse_hex_32(h, "domainHex").map(AccessDomainId::from_bytes))
                 .transpose()?;
             let mut guard = service_bus
-                .ephemeral_subs
+                .connections
                 .lock()
-                .map_err(|_| ClientError::internal("pubsub ephemeral lock poisoned"))?;
-            let removed = if let Some(list) = guard.get_mut(&conn.connection_id) {
+                .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+            let removed = if let Some(entry) = guard.get_mut(&conn.connection_id)
+                && let ServiceConnectionState::Pubsub {
+                    ephemeral: list, ..
+                } = &mut entry.state
+            {
                 let before = list.len();
                 list.retain(|s| {
-                    let chan_match = channel.as_deref().is_none_or(|c| s.channel == c);
+                    let chan_match = channel.as_deref().is_none_or(|c| s.channel.as_str() == c);
                     let dom_match = domain.is_none_or(|d| s.domain == d);
                     !(chan_match && dom_match)
                 });
@@ -1349,16 +1407,20 @@ async fn handle_pubsub_call(
                 return Ok(ok_json(serde_json::json!({ "delivered": delivered })));
             }
 
-            let channel = req_str(params, "channel")?;
-            if channel.trim().is_empty() || channel.len() > 128 {
-                return Err(ClientError::invalid_input("invalid ephemeral channel name"));
-            }
+            let raw_channel = req_str(params, "channel")?;
+            let channel = EphemeralChannel::new(raw_channel)
+                .map_err(|_| ClientError::invalid_input("invalid ephemeral channel name"))?;
             let class = match opt_str(params, "class")?.as_deref() {
+                None | Some("Presence") | Some("presence") => EphemeralClass::Presence,
                 Some("EditDelta") | Some("edit_delta") => EphemeralClass::EditDelta,
-                _ => EphemeralClass::Presence,
+                Some(other) => {
+                    return Err(ClientError::invalid_input(format!(
+                        "invalid ephemeral class '{other}'"
+                    )));
+                }
             };
             let path = opt_str(params, "path")?;
-            let (domain, object) = match &path {
+            let (domain, target) = match &path {
                 Some(raw_path) => {
                     let vfs_path = VfsPath::parse(raw_path)
                         .map_err(|e| ClientError::from_vfs("pubsub.publish path", &e))?;
@@ -1415,7 +1477,15 @@ async fn handle_pubsub_call(
                             }
                         }
                     }
-                    (b.domain, Some(b.object))
+                    let target = match class {
+                        EphemeralClass::Presence => EphemeralTarget::Presence {
+                            object: Some(b.object),
+                        },
+                        EphemeralClass::EditDelta => {
+                            EphemeralTarget::EditDelta { object: b.object }
+                        }
+                    };
+                    (b.domain, target)
                 }
                 None => {
                     if matches!(class, EphemeralClass::EditDelta) {
@@ -1433,10 +1503,10 @@ async fn handle_pubsub_call(
                         false,
                     )
                     .await?;
-                    (d, None)
+                    (d, EphemeralTarget::Presence { object: None })
                 }
             };
-            let payload = match binary_payload {
+            let raw_payload = match binary_payload {
                 Some(bytes) => bytes,
                 None => match opt_str(params, "payloadJson")? {
                     Some(s) => s.into_bytes(),
@@ -1447,12 +1517,13 @@ async fn handle_pubsub_call(
                         .into_bytes(),
                 },
             };
+            let payload = EphemeralPayload::new(raw_payload)
+                .map_err(|_| ClientError::invalid_input("ephemeral payload exceeds size limit"))?;
             fabric
                 .publish_ephemeral(EphemeralPublishRequest {
                     domain,
                     channel,
-                    class,
-                    object,
+                    target,
                     payload,
                 })
                 .await
@@ -1481,8 +1552,9 @@ mod tests {
     use node_substrate::{
         DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
     };
-    use peer_fabric::{DeviceRef, FabricNode, PeerCaps, StorageClass};
+    use peer_fabric::{DeviceRef, FabricNode, PeerCaps, ProtocolFlags, StorageClass};
     use space_vfs::{MemoryBackend, VfsBackend, VfsWritePolicy};
+    use std::num::NonZeroU32;
 
     /// A5: Watch-only PIDs (`CAP_PUBSUB_WATCH` without `CAP_PUBSUB_EPHEMERAL`) MUST be rejected on
     /// `pubsub.subscribe` and NEVER receive `EphemeralReceived`. Domain-wide unbound subscriptions
@@ -1494,7 +1566,7 @@ mod tests {
         let hub = InMemoryNetHub::new();
         let env = Arc::new(DeterministicEnv::new(9, 1_760_000_000_000));
         let user = UserIdentity::from_seed([9; 32]);
-        let device = DeviceIdentity::from_seed(user.user_id, [99; 32]);
+        let device = DeviceIdentity::from_seed(user.user_id(), [99; 32]);
         let endpoint = EndpointId::from_bytes([9; 32]);
         let local = LocalNode::boot_from_store(
             device.clone(),
@@ -1510,7 +1582,7 @@ mod tests {
                 &user,
                 0,
                 UserControlOp::AuthorizeDevice {
-                    device: device.device_id,
+                    device: device.device_id(),
                     hpke_pubkey: device.hpke_public_key(),
                 },
             ))
@@ -1518,11 +1590,11 @@ mod tests {
             .expect("auth own device");
         let fabric = FabricNode::boot(
             Arc::clone(&local),
-            PeerCaps {
-                storage_class: StorageClass::Durable,
-                max_frame_bytes: 48 * 1024,
-                protocol_flags: 1,
-            },
+            PeerCaps::new(
+                StorageClass::Durable,
+                NonZeroU32::new(48 * 1024).expect("nonzero"),
+                ProtocolFlags::V1,
+            ),
         )
         .await
         .expect("boot fabric");
@@ -1536,7 +1608,7 @@ mod tests {
                 space.default_domain(),
                 "PubSub Space",
                 "/space",
-                vec![],
+                BTreeMap::new(),
                 [9; 32],
             )
             .await
@@ -1673,7 +1745,7 @@ mod tests {
                 watch_proc.pid,
                 space,
                 "org.example.watchonly".to_owned(),
-                SRV_PUBSUB.to_owned(),
+                ServiceKind::Pubsub,
             )
             .expect("watch conn");
         let eph_conn = bus
@@ -1682,7 +1754,7 @@ mod tests {
                 eph_proc.pid,
                 space,
                 "org.example.ephemeral".to_owned(),
-                SRV_PUBSUB.to_owned(),
+                ServiceKind::Pubsub,
             )
             .expect("eph conn");
 
@@ -1716,32 +1788,33 @@ mod tests {
         .expect("domain-wide subscribe");
 
         let author = DeviceRef {
-            user: user.user_id,
-            device: device.device_id,
+            user: user.user_id(),
+            device: device.device_id(),
         };
         let presence_domain_wide = FabricEvent::EphemeralReceived(EphemeralMessage {
             domain: space.default_domain(),
-            channel: "collab".to_owned(),
-            class: EphemeralClass::Presence,
-            object: None,
+            channel: EphemeralChannel::new("collab").expect("channel"),
+            target: EphemeralTarget::Presence { object: None },
             author,
-            payload: b"online".to_vec(),
+            payload: EphemeralPayload::new(b"online".to_vec()).expect("payload"),
         });
         let edit_delta_object = FabricEvent::EphemeralReceived(EphemeralMessage {
             domain: space.default_domain(),
-            channel: "collab".to_owned(),
-            class: EphemeralClass::EditDelta,
-            object: Some(note_ref.object),
+            channel: EphemeralChannel::new("collab").expect("channel"),
+            target: EphemeralTarget::EditDelta {
+                object: note_ref.object,
+            },
             author,
-            payload: b"secret-delta".to_vec(),
+            payload: EphemeralPayload::new(b"secret-delta".to_vec()).expect("payload"),
         });
         let presence_object_scoped = FabricEvent::EphemeralReceived(EphemeralMessage {
             domain: space.default_domain(),
-            channel: "collab".to_owned(),
-            class: EphemeralClass::Presence,
-            object: Some(note_ref.object),
+            channel: EphemeralChannel::new("collab").expect("channel"),
+            target: EphemeralTarget::Presence {
+                object: Some(note_ref.object),
+            },
             author,
-            payload: b"cursor-in-secret-doc".to_vec(),
+            payload: EphemeralPayload::new(b"cursor-in-secret-doc".to_vec()).expect("payload"),
         });
 
         // Domain-wide unbound sub receives domain-wide Presence ONLY!
@@ -1799,7 +1872,7 @@ mod tests {
         let hub = InMemoryNetHub::new();
         let env = Arc::new(DeterministicEnv::new(19, 1_760_000_000_000));
         let user = UserIdentity::from_seed([19; 32]);
-        let device = DeviceIdentity::from_seed(user.user_id, [119; 32]);
+        let device = DeviceIdentity::from_seed(user.user_id(), [119; 32]);
         let endpoint = EndpointId::from_bytes([19; 32]);
         let local = LocalNode::boot_from_store(
             device.clone(),
@@ -1815,7 +1888,7 @@ mod tests {
                 &user,
                 0,
                 UserControlOp::AuthorizeDevice {
-                    device: device.device_id,
+                    device: device.device_id(),
                     hpke_pubkey: device.hpke_public_key(),
                 },
             ))
@@ -1823,11 +1896,11 @@ mod tests {
             .expect("auth own device");
         let fabric = FabricNode::boot(
             Arc::clone(&local),
-            PeerCaps {
-                storage_class: StorageClass::Durable,
-                max_frame_bytes: 48 * 1024,
-                protocol_flags: 1,
-            },
+            PeerCaps::new(
+                StorageClass::Durable,
+                NonZeroU32::new(48 * 1024).expect("nonzero"),
+                ProtocolFlags::V1,
+            ),
         )
         .await
         .expect("boot fabric");
@@ -1841,7 +1914,7 @@ mod tests {
                 space.default_domain(),
                 "EditDeltaWave4D",
                 "/space",
-                vec![],
+                BTreeMap::new(),
                 [19; 32],
             )
             .await
@@ -1981,7 +2054,7 @@ mod tests {
                 proc_launched.pid,
                 space,
                 app_id.to_owned(),
-                SRV_PUBSUB.to_owned(),
+                ServiceKind::Pubsub,
             )
             .expect("conn");
 
@@ -2034,14 +2107,15 @@ mod tests {
 
         let edit_ev = FabricEvent::EphemeralReceived(EphemeralMessage {
             domain: space.default_domain(),
-            channel: "collab".to_owned(),
-            class: EphemeralClass::EditDelta,
-            object: Some(note_ref.object),
-            author: DeviceRef {
-                user: user.user_id,
-                device: device.device_id,
+            channel: EphemeralChannel::new("collab").expect("channel"),
+            target: EphemeralTarget::EditDelta {
+                object: note_ref.object,
             },
-            payload: b"still-alive".to_vec(),
+            author: DeviceRef {
+                user: user.user_id(),
+                device: device.device_id(),
+            },
+            payload: EphemeralPayload::new(b"still-alive".to_vec()).expect("payload"),
         });
         let delivered = bus.dispatch_fabric_event(&edit_ev, &pm);
         assert_eq!(
@@ -2110,7 +2184,7 @@ mod tests {
                 watch_launched.pid,
                 space,
                 app_watch_id.to_owned(),
-                SRV_PUBSUB.to_owned(),
+                ServiceKind::Pubsub,
             )
             .expect("watch_conn");
 

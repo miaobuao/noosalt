@@ -233,8 +233,7 @@ abstract interface class ClientGateway {
     required String action,
     required String targetAppId,
     String? targetSourceSpaceHex,
-    BindingScopeDto? saveBindingScope,
-    BindingMatchKindDto? saveBindingMatchKind,
+    SaveBindingSpecDto? saveBinding,
   });
 
   Future<OpenTargetDto> sysCommitSaveAs({
@@ -536,9 +535,8 @@ abstract interface class ClientGateway {
   Future<InvitationCreatedDto> membersCreateInvitation({
     required BigInt nodeId,
     required BigInt pid,
-    required MemberRoleDto role,
-    String? expectedUserHex,
-    int? maxUses,
+    required GrantableRoleDto role,
+    required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
   });
 
@@ -1011,8 +1009,7 @@ class FrbClientGateway implements ClientGateway {
     required String action,
     required String targetAppId,
     String? targetSourceSpaceHex,
-    BindingScopeDto? saveBindingScope,
-    BindingMatchKindDto? saveBindingMatchKind,
+    SaveBindingSpecDto? saveBinding,
   }) =>
       frb.sysCommitOpen(
         nodeId: nodeId,
@@ -1022,8 +1019,7 @@ class FrbClientGateway implements ClientGateway {
         action: action,
         targetAppId: targetAppId,
         targetSourceSpaceHex: targetSourceSpaceHex,
-        saveBindingScope: saveBindingScope,
-        saveBindingMatchKind: saveBindingMatchKind,
+        saveBinding: saveBinding,
       );
 
   @override
@@ -1571,17 +1567,15 @@ class FrbClientGateway implements ClientGateway {
   Future<InvitationCreatedDto> membersCreateInvitation({
     required BigInt nodeId,
     required BigInt pid,
-    required MemberRoleDto role,
-    String? expectedUserHex,
-    int? maxUses,
+    required GrantableRoleDto role,
+    required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
   }) =>
       frb.membersCreateInvitation(
         nodeId: nodeId,
         pid: pid,
         role: role,
-        expectedUserHex: expectedUserHex,
-        maxUses: maxUses,
+        audience: audience,
         expiresAtUnixSecs: expiresAtUnixSecs,
       );
 

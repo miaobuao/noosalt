@@ -25,6 +25,7 @@ pub enum KernelError {
     SubkeyRequired,
     SubkeyForbidden,
     SubkeyGenesisRefsForbidden,
+    InvalidGenesisRetentionRefs,
     SubkeyUnauthorized,
     MissingPayloadRetentionRef,
     CompressionForbiddenForObject,
@@ -39,6 +40,7 @@ pub enum KernelError {
     TakeoverAlreadyAuthorized,
     TakeoverUnauthorized,
     TakeoverOwnerStillActive,
+    TakeoverBaseNotCertified,
     InvalidRetentionPin,
 }
 

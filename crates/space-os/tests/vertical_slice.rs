@@ -5,22 +5,27 @@
 //! privileged chat/CRDT host services and ZERO legacy crate usage.
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
-    AcceptOutcome, AdmissionOrigin, DeviceIdentity, EndpointId, EnvPort, GcStepOutcome,
-    KernelError, LocalNode, ObjectLease, PhaseSecret, RecordBodyV1, RecordContextV1, RecordId,
-    RecordPayloadV1, RecordPlaintextV1, RetentionPinRequest, SignedRecordV1, StorageEpoch,
-    UserControlOp, UserControlRecordV1, UserIdentity,
+    AcceptOutcome, AdmissionOrigin, BoundedCanonicalSet, DecodeError, DeviceIdentity, Encoder,
+    EndpointId, EnvPort, GcStepOutcome, GrantableRole, InlinePayload, KernelError, LocalNode,
+    ObjectLease, PhaseSecret, RecordBodyV1, RecordContextV1, RecordId, RecordPayloadV1,
+    RecordPlaintextV1, RetentionPinRequest, SchemaVersion, SignedRecordV1, StorageEpoch,
+    UserControlOp, UserControlRecordV1, UserIdentity, WireValue,
 };
-use peer_fabric::{AreaOfInterest, FabricFacade, FabricNode, PeerCaps, StorageClass};
+use peer_fabric::{
+    AreaOfInterest, EphemeralChannel, EphemeralPayload, EphemeralTarget, FabricFacade, FabricNode,
+    ObjectScope, PeerCaps, ProtocolFlags, StorageClass,
+};
 use space_os::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BlobCompressionPreset,
-    BlobCompressionV1, CanonicalSet, DagPolicy, EphemeralClass, EphemeralPublishRequest,
-    FabricEvent, FileContentView, LogMutationOp, NodeFlags, ObjectFlags, ObjectGenesisV1,
-    RetentionRef, Role, SpaceOs, SubkeyClaimV1, TakeoverProof, TypeId, project_dir, project_file,
-    project_log,
+    BlobCompressionV1, CanonicalSet, DagPolicy, EphemeralPublishRequest, FabricEvent,
+    FileContentView, LogMutationOp, NodeFlags, ObjectFlags, ObjectGenesisV1, RetentionRef, SpaceOs,
+    SubkeyClaimV1, TakeoverProof, TypeId, project_dir, project_file, project_log,
 };
 use space_vfs::{VfsCapability, VfsError, VfsPath};
 
@@ -44,7 +49,7 @@ async fn boot_test_node(
     env: Arc<DeterministicEnv>,
 ) -> TestNode {
     let user = UserIdentity::from_seed([user_seed; 32]);
-    let device = DeviceIdentity::from_seed(user.user_id, [dev_seed; 32]);
+    let device = DeviceIdentity::from_seed(user.user_id(), [dev_seed; 32]);
     let endpoint = EndpointId::from_bytes([endpoint_tag; 32]);
     let net = hub.register_endpoint(endpoint);
     let key = Arc::new(InMemoryKey::from_seed([endpoint_tag.wrapping_add(100); 32]));
@@ -62,7 +67,7 @@ async fn boot_test_node(
         &user,
         0,
         UserControlOp::AuthorizeDevice {
-            device: device.device_id,
+            device: device.device_id(),
             hpke_pubkey: device.hpke_public_key(),
         },
     );
@@ -70,11 +75,11 @@ async fn boot_test_node(
 
     let fabric = FabricNode::boot(
         Arc::clone(&local),
-        PeerCaps {
-            storage_class: StorageClass::Durable,
-            max_frame_bytes: 48 * 1024,
-            protocol_flags: 1,
-        },
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(48 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
     )
     .await
     .expect("boot fabric");
@@ -121,13 +126,13 @@ async fn share_domain_bootstrap(
         .expect("dom exists");
     let mut parent_controls = Vec::new();
     let mut parent_secrets = Vec::new();
-    if let Some(pid) = dom_state.genesis.parent_domain {
+    if let Some(pid) = dom_state.genesis().parent_domain() {
         let pstate = owner
             .local
             .domain_state(pid)
             .expect("parent state")
             .expect("parent exists");
-        for dc in &pstate.control_records {
+        for dc in pstate.control_records() {
             parent_controls.push(dc.clone());
             let cid = dc.control_id();
             if let Some(sec) = owner.local.domain_phase_secret(pid, cid).expect("psec") {
@@ -136,7 +141,7 @@ async fn share_domain_bootstrap(
         }
     }
     let mut child_secrets = Vec::new();
-    for dc in &dom_state.control_records {
+    for dc in dom_state.control_records() {
         let cid = dc.control_id();
         if let Some(sec) = owner.local.domain_phase_secret(domain, cid).expect("csec") {
             child_secrets.push((domain, cid, sec));
@@ -157,7 +162,7 @@ async fn share_domain_bootstrap(
                 .await
                 .expect("reg psec");
         }
-        for dc in &dom_state.control_records {
+        for dc in dom_state.control_records() {
             peer.local
                 .apply_domain_control(dc.clone())
                 .await
@@ -187,12 +192,12 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     let bob = boot_test_node(&hub, 2, 22, 2, InMemoryRawStore::new(), Arc::clone(&env)).await;
 
     // Authorize Alice's second device (Dev2) for cross-device SubkeyClaimV1 verification (INV-19)
-    let alice_dev2 = DeviceIdentity::from_seed(alice.user.user_id, [12; 32]);
+    let alice_dev2 = DeviceIdentity::from_seed(alice.user.user_id(), [12; 32]);
     let auth_dev2 = UserControlRecordV1::sign(
         &alice.user,
         1,
         UserControlOp::AuthorizeDevice {
-            device: alice_dev2.device_id,
+            device: alice_dev2.device_id(),
             hpke_pubkey: alice_dev2.hpke_public_key(),
         },
     );
@@ -239,7 +244,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
             domain,
             "Team Workspace",
             "/space",
-            vec![(bob.user.user_id, Role::Editor)],
+            BTreeMap::from([(bob.user.user_id(), GrantableRole::Editor)]),
             [1; 32],
         )
         .await
@@ -319,19 +324,19 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         .list_object_records(domain, report_obj)
         .await
         .expect("recs");
-    let FileContentView::External(comp_blob) = project_file(&recs).content else {
+    let FileContentView::External(comp_blob) = project_file(&recs).into_content() else {
         panic!("expected external compressed blob");
     };
-    assert_eq!(comp_blob.total_logical_length, big_payload.len() as u64);
+    assert_eq!(comp_blob.total_logical_length(), big_payload.len() as u64);
     assert!(
-        comp_blob.total_physical_length * 4 < comp_blob.total_logical_length,
+        comp_blob.total_physical_length() * 4 < comp_blob.total_logical_length(),
         "expected > 4x Zstd compression ratio on structured text"
     );
     assert!(
         comp_blob
-            .chunks
+            .chunks()
             .iter()
-            .all(|c| c.compression == BlobCompressionV1::Zstd)
+            .all(|c| c.compression() == BlobCompressionV1::Zstd)
     );
 
     // Write identical plaintext with Policy::Off -> MUST NOT reuse compressed chunk via dedup!
@@ -350,16 +355,19 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         .list_object_records(domain, secret_obj)
         .await
         .expect("secret recs");
-    let FileContentView::External(secret_blob) = project_file(&secret_recs).content else {
+    let FileContentView::External(secret_blob) = project_file(&secret_recs).into_content() else {
         panic!("expected external uncompressed blob");
     };
     assert!(
         secret_blob
-            .chunks
+            .chunks()
             .iter()
-            .all(|c| c.compression == BlobCompressionV1::None)
+            .all(|c| c.compression() == BlobCompressionV1::None)
     );
-    assert_ne!(secret_blob.chunks[0].chunk_id, comp_blob.chunks[0].chunk_id);
+    assert_ne!(
+        secret_blob.chunks()[0].chunk_id(),
+        comp_blob.chunks()[0].chunk_id()
+    );
 
     // 3. AppendLog with attachment RetentionRef + cross-device Edit & Redact + unauthorized spoof rejection
     let (msg1_subkey, msg1_rid) = ns_a
@@ -448,9 +456,9 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         .expect("bob sync a2");
     let events = bob.os.vfs().read_log(&log_path).await.expect("read log");
     assert_eq!(events.len(), 2);
-    assert!(events[0].redacted && events[0].body.is_none());
+    assert!(events[0].is_redacted() && events[0].body().is_none());
     assert_eq!(
-        events[1].body.as_deref(),
+        events[1].body(),
         Some(b"second independent event".as_slice())
     );
 
@@ -492,7 +500,7 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
             domain,
             "Docs",
             "/space",
-            vec![(bob.user.user_id, Role::Manager)],
+            BTreeMap::from([(bob.user.user_id(), GrantableRole::Manager)]),
             [2; 32],
         )
         .await
@@ -610,16 +618,16 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
         .read_file_tips(&doc_path, None, 1)
         .await
         .expect("page 1");
-    assert_eq!(p1.items.len(), 1);
-    assert!(p1.next_cursor.is_some());
+    assert_eq!(p1.items().len(), 1);
+    assert!(p1.next_cursor().is_some());
     let p2 = alice
         .os
         .vfs()
-        .read_file_tips(&doc_path, p1.next_cursor, 1)
+        .read_file_tips(&doc_path, p1.next_cursor(), 1)
         .await
         .expect("page 2");
-    assert_eq!(p2.items.len(), 1);
-    assert!(p2.next_cursor.is_none());
+    assert_eq!(p2.items().len(), 1);
+    assert!(p2.next_cursor().is_none());
 
     // Fetch Bob's blob to Alice and verify BOTH concurrent branch blobs survive conservative GC!
     let doc_stat = alice.os.vfs().stat(&doc_path).await.expect("doc stat");
@@ -630,7 +638,7 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
         .expect("doc recs");
     let mut branch_chunks = Vec::new();
     for rec in &doc_recs {
-        for r in rec.plaintext.retained_refs.iter() {
+        for r in rec.plaintext.retained_refs().iter() {
             if let RetentionRef::Blob(b) = r {
                 branch_chunks.extend(b.chunk_ids());
             }
@@ -647,7 +655,7 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
             RetentionPinRequest {
                 pin_id: RecordId::from_bytes([0x99; 32]),
                 protected_chunks: [initial_chunk].into_iter().collect(),
-                ttl_ms: 60_000,
+                ttl_ms: NonZeroU64::new(60_000).expect("nz"),
             },
             Vec::new(),
         )
@@ -682,7 +690,7 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
             .has_blob_chunks(&[initial_chunk])
             .await
             .expect("has initial"),
-        vec![true],
+        BTreeSet::from([initial_chunk]),
         "valid RetentionPin must block GC before monotonic TTL expiry"
     );
 
@@ -706,7 +714,7 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
             .has_blob_chunks(&[initial_chunk])
             .await
             .expect("still alive post-crash"),
-        vec![true]
+        BTreeSet::from([initial_chunk])
     );
 
     // Merge branches on Alice, advance monotonic clock past both the explicit pin TTL and the
@@ -740,7 +748,7 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
             .has_blob_chunks(&[initial_chunk])
             .await
             .expect("reclaimed"),
-        vec![false]
+        BTreeSet::new()
     );
 }
 
@@ -762,10 +770,10 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
             domain_a,
             "Space A",
             "/space_a",
-            vec![
-                (bob.user.user_id, Role::Editor),
-                (carol.user.user_id, Role::Editor),
-            ],
+            BTreeMap::from([
+                (bob.user.user_id(), GrantableRole::Editor),
+                (carol.user.user_id(), GrantableRole::Editor),
+            ]),
             [3; 32],
         )
         .await
@@ -776,7 +784,7 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
             domain_b,
             "Space B",
             "/space_b",
-            vec![(bob.user.user_id, Role::Editor)],
+            BTreeMap::from([(bob.user.user_id(), GrantableRole::Editor)]),
             [4; 32],
         )
         .await
@@ -791,7 +799,7 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
             child_dm,
             "Private DM",
             "/dm",
-            vec![(bob.user.user_id, Role::Editor)],
+            BTreeMap::from([(bob.user.user_id(), GrantableRole::Editor)]),
             [5; 32],
         )
         .await
@@ -811,7 +819,7 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
     // 1. P0(Bob in Space A) -> P1(Alice revokes Bob from Space A)
     alice
         .os
-        .remove_member(domain_a, bob.user.user_id)
+        .remove_member(domain_a, bob.user.user_id())
         .await
         .expect("P1 revoke Bob");
 
@@ -838,7 +846,7 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
     // 2. P2(Alice reinvites Bob to Space A) — child_dm was offline and skips directly P0 -> P2!
     alice
         .os
-        .set_member_role(domain_a, bob.user.user_id, Role::Editor)
+        .set_member_role(domain_a, bob.user.user_id(), GrantableRole::Editor)
         .await
         .expect("P2 reinvite Bob");
 
@@ -850,7 +858,7 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
         .expect("advance child anchor P0 -> P2");
     let child_members = alice.os.domain_members(child_dm).await.expect("members");
     assert!(
-        !child_members.iter().any(|(u, _)| *u == bob.user.user_id),
+        !child_members.iter().any(|(u, _)| *u == bob.user.user_id()),
         "Assertion #9: Bob must NOT auto-restore in child domain after P0->P1(revoke)->P2(reinvite)"
     );
 
@@ -869,7 +877,7 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
             child_carol,
             "Carol Child",
             "/carol_sub",
-            vec![(alice.user.user_id, Role::Editor)],
+            BTreeMap::from([(alice.user.user_id(), GrantableRole::Editor)]),
             [6; 32],
         )
         .await
@@ -886,7 +894,7 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
     // Alice revokes Carol (sole owner of child_carol) from parent Space A
     alice
         .os
-        .remove_member(domain_a, carol.user.user_id)
+        .remove_member(domain_a, carol.user.user_id())
         .await
         .expect("revoke carol");
     let frozen_state = alice
@@ -895,7 +903,7 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
         .expect("child_carol")
         .expect("exists");
     assert!(
-        frozen_state.frozen,
+        frozen_state.is_frozen(),
         "Assertion #1: sole owner revoked in parent must deterministically Freeze child domain"
     );
     // Uncertified takeover attempt by Alice (Editor in child_carol) MUST fail!
@@ -910,7 +918,7 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
     // 4. Scoped Revocation Isolation (INV-26): revoking Bob from Space A again MUST NOT disrupt Space B!
     alice
         .os
-        .remove_member(domain_a, bob.user.user_id)
+        .remove_member(domain_a, bob.user.user_id())
         .await
         .expect("revoke bob from A");
     assert!(
@@ -961,10 +969,10 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
             domain,
             "Sync Space",
             "/space",
-            vec![
-                (bob.user.user_id, Role::Editor),
-                (viewer.user.user_id, Role::Viewer),
-            ],
+            BTreeMap::from([
+                (bob.user.user_id(), GrantableRole::Editor),
+                (viewer.user.user_id(), GrantableRole::Viewer),
+            ]),
             [7; 32],
         )
         .await
@@ -1051,14 +1059,14 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
         .fabric
         .set_area_of_interest(AreaOfInterest {
             domain,
-            objects: Some(CanonicalSet::new(vec![space.root_dir, note_obj, obj_a])),
+            scope: ObjectScope::Subset(CanonicalSet::new(vec![space.root_dir, note_obj, obj_a])),
         })
         .await
         .expect("aoi alice");
     bob.fabric
         .set_area_of_interest(AreaOfInterest {
             domain,
-            objects: Some(CanonicalSet::new(vec![space.root_dir, note_obj, obj_b])),
+            scope: ObjectScope::Subset(CanonicalSet::new(vec![space.root_dir, note_obj, obj_b])),
         })
         .await
         .expect("aoi bob");
@@ -1122,10 +1130,9 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
         .os
         .publish_ephemeral(EphemeralPublishRequest {
             domain,
-            channel: "cursor".into(),
-            class: EphemeralClass::EditDelta,
-            object: Some(note_obj),
-            payload: b"forged edit".to_vec(),
+            channel: EphemeralChannel::new("cursor").expect("ch"),
+            target: EphemeralTarget::EditDelta { object: note_obj },
+            payload: EphemeralPayload::new(b"forged edit".to_vec()).expect("payload"),
         })
         .await;
     assert!(viewer_edit.is_err(), "Viewer must be rejected on EditDelta");
@@ -1134,10 +1141,9 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
         .os
         .publish_ephemeral(EphemeralPublishRequest {
             domain,
-            channel: "presence".into(),
-            class: EphemeralClass::Presence,
-            object: None,
-            payload: b"online".to_vec(),
+            channel: EphemeralChannel::new("presence").expect("ch"),
+            target: EphemeralTarget::Presence { object: None },
+            payload: EphemeralPayload::new(b"online".to_vec()).expect("payload"),
         })
         .await
         .expect("Viewer permitted Presence");
@@ -1145,7 +1151,7 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
     let ev = tokio::time::timeout(std::time::Duration::from_millis(500), async {
         loop {
             if let Ok(FabricEvent::EphemeralReceived(msg)) = rx_alice.recv().await
-                && msg.class == EphemeralClass::Presence
+                && matches!(msg.target, EphemeralTarget::Presence { .. })
             {
                 return msg;
             }
@@ -1153,8 +1159,8 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
     })
     .await
     .expect("receive viewer presence");
-    assert_eq!(ev.payload, b"online");
-    assert_eq!(ev.author.user, viewer.user.user_id);
+    assert_eq!(ev.payload.as_slice(), b"online");
+    assert_eq!(ev.author.user, viewer.user.user_id());
 
     // Ensure PhaseSecret type stays zero-leak
     let _ps = PhaseSecret::from_bytes([1; 32]);
@@ -1170,7 +1176,7 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
     let domain = AccessDomainId::from_bytes([0xF1; 32]);
     let _space = alice
         .os
-        .create_space(domain, "GC Race", "/space", Vec::new(), [21; 32])
+        .create_space(domain, "GC Race", "/space", BTreeMap::new(), [21; 32])
         .await
         .expect("space");
 
@@ -1189,10 +1195,10 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
         .list_object_records(domain, f1_obj)
         .await
         .expect("r");
-    let FileContentView::External(v1_blob) = project_file(&v1_recs).content else {
+    let FileContentView::External(v1_blob) = project_file(&v1_recs).into_content() else {
         panic!("expected blob");
     };
-    let v1_chunk = v1_blob.chunks[0].chunk_id;
+    let v1_chunk = v1_blob.chunks()[0].chunk_id();
 
     // Overwrite f1 -> v1_chunk becomes a reclaimable candidate
     alice
@@ -1233,7 +1239,7 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
         .commit_blob_write(sid)
         .await
         .expect("commit blob");
-    let fresh_chunk = fresh_blob.chunks[0].chunk_id;
+    let fresh_chunk = fresh_blob.chunks()[0].chunk_id();
 
     // Even if we pass BOTH v1_chunk AND fresh_chunk to finish_gc_sweep, the Write/Sweep Gate MUST protect BOTH!
     let mut adversarial_candidates = reclaimable.clone();
@@ -1260,7 +1266,7 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
             .has_blob_chunks(&[v1_chunk, fresh_chunk])
             .await
             .expect("has"),
-        vec![true, true]
+        BTreeSet::from([v1_chunk, fresh_chunk])
     );
 
     // 4. Release leases -> now GC deletes v1_chunk & prunes dedup_index so re-writing v1_bytes re-stores cleanly!
@@ -1280,7 +1286,7 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
             .has_blob_chunks(&[v1_chunk])
             .await
             .expect("gone"),
-        vec![false]
+        BTreeSet::new()
     );
     // Re-writing identical v1_bytes MUST NOT dedup-hit the deleted chunk — reading back must succeed!
     let f2 = VfsPath::parse("/space/f2_rewritten.bin").expect("p");
@@ -1302,10 +1308,10 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
         .list_object_records(domain, f2_stat.object)
         .await
         .expect("f2 recs");
-    let FileContentView::External(f2_blob) = project_file(&f2_recs).content else {
+    let FileContentView::External(f2_blob) = project_file(&f2_recs).into_content() else {
         panic!("expected external blob");
     };
-    let f2_chunk = f2_blob.chunks[0].chunk_id;
+    let f2_chunk = f2_blob.chunks()[0].chunk_id();
     alice.os.vfs().remove_entry(&f2).await.expect("unlink f2");
     let _ = alice.local.step_conservative_gc(100).await.expect("gc");
     assert_eq!(
@@ -1314,7 +1320,7 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
             .has_blob_chunks(&[f2_chunk])
             .await
             .expect("unlinked gone"),
-        vec![false],
+        BTreeSet::new(),
         "P1-4.1: unlinked file outside DomainRoot closure must be reclaimed by GC"
     );
 }
@@ -1327,7 +1333,7 @@ async fn kernel_hardening_and_persist_before_commit() {
     let domain = AccessDomainId::from_bytes([0xF2; 32]);
     let _space = alice
         .os
-        .create_space(domain, "Hardening", "/space", Vec::new(), [22; 32])
+        .create_space(domain, "Hardening", "/space", BTreeMap::new(), [22; 32])
         .await
         .expect("space");
 
@@ -1336,7 +1342,7 @@ async fn kernel_hardening_and_persist_before_commit() {
         .domain_state(domain)
         .expect("dom")
         .expect("exists");
-    let phase = dom_state.head;
+    let phase = dom_state.head();
     let secret = alice
         .local
         .domain_phase_secret(domain, phase)
@@ -1356,28 +1362,28 @@ async fn kernel_hardening_and_persist_before_commit() {
         )
         .await
         .expect("write plain");
-    let forged_subkey_payload = RecordPayloadV1::Inline(b"bad".to_vec());
+    let forged_subkey_payload =
+        RecordPayloadV1::Inline(InlinePayload::new(b"bad".to_vec()).expect("inline"));
+    let forged_subkey_pt = RecordPlaintextV1::append(
+        StorageEpoch::from_unix_ms(env.wall_clock_ms()),
+        Some(SubkeyClaimV1 {
+            owner_user: alice.user.user_id(),
+            nonce: [9; 32],
+        }),
+        forged_subkey_payload,
+        BoundedCanonicalSet::empty(),
+    )
+    .expect("build append pt");
     let forged_subkey_rec = SignedRecordV1::seal_and_sign(
         RecordContextV1 {
             domain,
             object: plain_obj,
             author: alice.device.device_ref(),
             policy_phase: phase,
-            parents: CanonicalSet::new(vec![plain_gen_rid]),
+            parents: BoundedCanonicalSet::singleton(plain_gen_rid).expect("parents"),
             write_grant: None,
         },
-        &RecordPlaintextV1 {
-            storage_epoch: StorageEpoch::from_unix_ms(env.wall_clock_ms()),
-            subkey: Some(SubkeyClaimV1 {
-                owner_user: alice.user.user_id,
-                nonce: [9; 32],
-            }),
-            content_root: forged_subkey_payload.content_root(),
-            body: RecordBodyV1::Append {
-                payload: forged_subkey_payload,
-            },
-            retained_refs: CanonicalSet::default(),
-        },
+        &forged_subkey_pt,
         &secret,
         node_substrate::ObjectNonce::from_bytes([1; 24]),
         &alice.device,
@@ -1394,59 +1400,52 @@ async fn kernel_hardening_and_persist_before_commit() {
         "P0-2: Direct write policy MUST reject subkey: Some(...)"
     );
 
-    // 2. P0-2: SubkeyAuthorOnly Genesis MUST reject non-empty retained_refs!
+    // 2. P0-2: SubkeyAuthorOnly Genesis MUST reject non-empty retained_refs at BOTH construction & wire decode!
     let subkey_gen_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.dir@1").expect("tid"),
         write_policy: space_os::WritePolicy::SubkeyAuthorOnly {
             base: BaseWritePolicy::DomainEditors,
         },
-        dag_policy: DagPolicy::Mergeable {
-            max_parents_per_record: 64,
-        },
+        dag_policy: DagPolicy::mergeable(64).expect("dp"),
         flags: ObjectFlags::NONE,
-        creator_user: alice.user.user_id,
+        creator_user: alice.user.user_id(),
         creation_nonce: [77; 32],
         initial_content_root: None,
     };
-    let subkey_obj_id = subkey_gen_spec.derive_object_id(domain);
-    let smuggled_gen = SignedRecordV1::seal_and_sign(
-        RecordContextV1 {
-            domain,
-            object: subkey_obj_id,
-            author: alice.device.device_ref(),
-            policy_phase: phase,
-            parents: CanonicalSet::default(),
-            write_grant: None,
-        },
-        &RecordPlaintextV1 {
-            storage_epoch: StorageEpoch::from_unix_ms(env.wall_clock_ms()),
-            subkey: None,
-            content_root: node_substrate::derive_content_hash(&[]),
-            body: RecordBodyV1::Genesis {
-                spec: subkey_gen_spec,
-                initial_payload: None,
-            },
-            retained_refs: CanonicalSet::new(vec![RetentionRef::Object {
-                domain,
-                object: plain_obj,
-            }]),
-        },
-        &secret,
-        node_substrate::ObjectNonce::from_bytes([2; 24]),
-        &alice.device,
-    )
-    .expect("seal smuggled");
+    let smuggled_refs = BoundedCanonicalSet::singleton(RetentionRef::Object {
+        domain,
+        object: plain_obj,
+    })
+    .expect("refs");
     assert_eq!(
-        alice
-            .local
-            .admit_record_with_fabric_ops(smuggled_gen, AdmissionOrigin::Remote, Vec::new())
-            .await
-            .expect("admit"),
-        AcceptOutcome::DeterministicallyRejected(KernelError::SubkeyGenesisRefsForbidden),
-        "P0-2: SubkeyAuthorOnly Genesis MUST forbid retained_refs"
+        RecordPlaintextV1::genesis(
+            StorageEpoch::from_unix_ms(env.wall_clock_ms()),
+            subkey_gen_spec.clone(),
+            None,
+            smuggled_refs.clone(),
+        ),
+        Err(KernelError::SubkeyGenesisRefsForbidden),
+        "P0-2: SubkeyAuthorOnly Genesis MUST forbid retained_refs at construction"
+    );
+    let mut smuggled_wire = Encoder::default();
+    smuggled_wire.array(6);
+    SchemaVersion.encode(&mut smuggled_wire);
+    StorageEpoch::from_unix_ms(env.wall_clock_ms()).encode(&mut smuggled_wire);
+    smuggled_wire.option::<SubkeyClaimV1>(None);
+    node_substrate::derive_content_hash(&[]).encode(&mut smuggled_wire);
+    RecordBodyV1::Genesis {
+        spec: subkey_gen_spec,
+        initial_payload: None,
+    }
+    .encode(&mut smuggled_wire);
+    smuggled_refs.encode(&mut smuggled_wire);
+    assert_eq!(
+        RecordPlaintextV1::from_canonical_bytes(&smuggled_wire.into_bytes()),
+        Err(DecodeError::InvalidValue),
+        "P0-2: SubkeyAuthorOnly Genesis with retained_refs MUST be rejected at wire decode"
     );
 
-    // 3. P1-4.1: External(blob) WITHOUT matching RetentionRef::Blob in retained_refs MUST be DeterministicallyRejected!
+    // 3. P1-4.1: External(blob) WITHOUT matching RetentionRef::Blob MUST be rejected at BOTH construction & wire decode!
     let sid = alice
         .local
         .begin_blob_write(
@@ -1461,40 +1460,34 @@ async fn kernel_hardening_and_persist_before_commit() {
         .await
         .expect("wr");
     let (comp_blob, comp_lease) = alice.local.commit_blob_write(sid).await.expect("commit");
-    assert_eq!(comp_blob.chunks[0].compression, BlobCompressionV1::Zstd);
+    assert_eq!(comp_blob.chunks()[0].compression(), BlobCompressionV1::Zstd);
 
     let ext_payload = RecordPayloadV1::External(comp_blob.clone());
-    let missing_ref_rec = SignedRecordV1::seal_and_sign(
-        RecordContextV1 {
-            domain,
-            object: plain_obj,
-            author: alice.device.device_ref(),
-            policy_phase: phase,
-            parents: CanonicalSet::new(vec![plain_gen_rid]),
-            write_grant: None,
-        },
-        &RecordPlaintextV1 {
-            storage_epoch: StorageEpoch::from_unix_ms(env.wall_clock_ms()),
-            subkey: None,
-            content_root: ext_payload.content_root(),
-            body: RecordBodyV1::Append {
-                payload: ext_payload.clone(),
-            },
-            retained_refs: CanonicalSet::default(), // Intentionally missing Blob!
-        },
-        &secret,
-        node_substrate::ObjectNonce::from_bytes([3; 24]),
-        &alice.device,
-    )
-    .expect("seal");
     assert_eq!(
-        alice
-            .local
-            .admit_record_with_fabric_ops(missing_ref_rec, AdmissionOrigin::Remote, Vec::new())
-            .await
-            .expect("admit"),
-        AcceptOutcome::DeterministicallyRejected(KernelError::MissingPayloadRetentionRef),
-        "P1-4.1: External(blob) without retained_refs entry MUST be rejected"
+        RecordPlaintextV1::append(
+            StorageEpoch::from_unix_ms(env.wall_clock_ms()),
+            None,
+            ext_payload.clone(),
+            BoundedCanonicalSet::empty(),
+        ),
+        Err(KernelError::MissingPayloadRetentionRef),
+        "P1-4.1: External(blob) without retained_refs entry MUST be rejected at construction"
+    );
+    let mut missing_ref_wire = Encoder::default();
+    missing_ref_wire.array(6);
+    SchemaVersion.encode(&mut missing_ref_wire);
+    StorageEpoch::from_unix_ms(env.wall_clock_ms()).encode(&mut missing_ref_wire);
+    missing_ref_wire.option::<SubkeyClaimV1>(None);
+    ext_payload.content_root().encode(&mut missing_ref_wire);
+    RecordBodyV1::Append {
+        payload: ext_payload.clone(),
+    }
+    .encode(&mut missing_ref_wire);
+    BoundedCanonicalSet::<RetentionRef, 64>::empty().encode(&mut missing_ref_wire);
+    assert_eq!(
+        RecordPlaintextV1::from_canonical_bytes(&missing_ref_wire.into_bytes()),
+        Err(DecodeError::InvalidValue),
+        "P1-4.1: External(blob) without retained_refs entry MUST be rejected at wire decode"
     );
 
     // 4. P1-4.3: Immutable `NO_COMPRESS` (`ObjectFlags::NO_COMPRESSION`) enforces Off on VFS AND rejects compressed blobs in L1!
@@ -1525,35 +1518,34 @@ async fn kernel_hardening_and_persist_before_commit() {
         .list_object_records(domain, vault_obj)
         .await
         .expect("recs");
-    let FileContentView::External(vault_blob) = project_file(&vault_recs).content else {
+    let FileContentView::External(vault_blob) = project_file(&vault_recs).into_content() else {
         panic!("expected blob");
     };
     assert!(
         vault_blob
-            .chunks
+            .chunks()
             .iter()
-            .all(|c| c.compression == BlobCompressionV1::None),
+            .all(|c| c.compression() == BlobCompressionV1::None),
         "P1-4.3: NO_COMPRESS object must override Auto(High) to None"
     );
     // Malicious writer attempting to append a Zstd-compressed BlobRef to vault_obj MUST be DeterministicallyRejected at L1!
+    let downgrade_pt = RecordPlaintextV1::append(
+        StorageEpoch::from_unix_ms(env.wall_clock_ms()),
+        None,
+        ext_payload,
+        BoundedCanonicalSet::singleton(RetentionRef::Blob(comp_blob)).expect("refs"),
+    )
+    .expect("downgrade pt");
     let downgrade_rec = SignedRecordV1::seal_and_sign(
         RecordContextV1 {
             domain,
             object: vault_obj,
             author: alice.device.device_ref(),
             policy_phase: phase,
-            parents: CanonicalSet::new(vec![vault_gen_rid]),
+            parents: BoundedCanonicalSet::singleton(vault_gen_rid).expect("parents"),
             write_grant: None,
         },
-        &RecordPlaintextV1 {
-            storage_epoch: StorageEpoch::from_unix_ms(env.wall_clock_ms()),
-            subkey: None,
-            content_root: ext_payload.content_root(),
-            body: RecordBodyV1::Append {
-                payload: ext_payload,
-            },
-            retained_refs: CanonicalSet::new(vec![RetentionRef::Blob(comp_blob)]),
-        },
+        &downgrade_pt,
         &secret,
         node_substrate::ObjectNonce::from_bytes([4; 24]),
         &alice.device,
@@ -1621,26 +1613,13 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
     let domain = AccessDomainId::from_bytes([0xF3; 32]);
     let _space = alice
         .os
-        .create_space(domain, "Pin TTL", "/space", Vec::new(), [23; 32])
+        .create_space(domain, "Pin TTL", "/space", BTreeMap::new(), [23; 32])
         .await
         .expect("space");
 
-    // 1. P0-3 validation: zero TTL rejected; missing chunk rejected!
+    // 1. P0-3 validation: zero TTL unrepresentable (NonZeroU64); missing chunk rejected!
     let fake_chunk = node_substrate::BlobChunkId::from_bytes([0xEE; 32]);
-    assert!(
-        alice
-            .local
-            .pin_retention(
-                RetentionPinRequest {
-                    pin_id: RecordId::from_bytes([1; 32]),
-                    protected_chunks: Default::default(),
-                    ttl_ms: 0,
-                },
-                Vec::new(),
-            )
-            .await
-            .is_err()
-    );
+    assert!(NonZeroU64::new(0).is_none());
     assert!(
         alice
             .local
@@ -1648,7 +1627,7 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
                 RetentionPinRequest {
                     pin_id: RecordId::from_bytes([2; 32]),
                     protected_chunks: [fake_chunk].into_iter().collect(),
-                    ttl_ms: 30_000,
+                    ttl_ms: NonZeroU64::new(30_000).expect("nz"),
                 },
                 Vec::new(),
             )
@@ -1674,10 +1653,10 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
         .list_object_records(domain, obj)
         .await
         .expect("r");
-    let FileContentView::External(blob1) = project_file(&recs).content else {
+    let FileContentView::External(blob1) = project_file(&recs).into_content() else {
         panic!("expected blob");
     };
-    let pinned_chunk = blob1.chunks[0].chunk_id;
+    let pinned_chunk = blob1.chunks()[0].chunk_id();
 
     alice
         .os
@@ -1697,7 +1676,7 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
             RetentionPinRequest {
                 pin_id: RecordId::from_bytes([0x55; 32]),
                 protected_chunks: [pinned_chunk].into_iter().collect(),
-                ttl_ms: 50_000,
+                ttl_ms: NonZeroU64::new(50_000).expect("nz"),
             },
             Vec::new(),
         )
@@ -1714,7 +1693,7 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
                 RetentionPinRequest {
                     pin_id: RecordId::from_bytes([0x56; 32]),
                     protected_chunks: [pinned_chunk].into_iter().collect(),
-                    ttl_ms: 50_000,
+                    ttl_ms: NonZeroU64::new(50_000).expect("nz"),
                 },
                 Vec::new(),
             )
@@ -1732,7 +1711,7 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
             .has_blob_chunks(&[pinned_chunk])
             .await
             .expect("alive after +10y wall jump"),
-        vec![true],
+        BTreeSet::from([pinned_chunk]),
         "P1-4.2: forward wall-clock jump MUST NEVER expire RetentionPin!"
     );
     env.jump_wall_clock_ms(0);
@@ -1743,7 +1722,7 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
             .has_blob_chunks(&[pinned_chunk])
             .await
             .expect("alive after 0 wall jump"),
-        vec![true]
+        BTreeSet::from([pinned_chunk])
     );
 
     // 4. Advance true monotonic clock past 50_000ms -> cleanly expires & GC reclaims it!
@@ -1755,7 +1734,7 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
             .has_blob_chunks(&[pinned_chunk])
             .await
             .expect("reclaimed after mono ttl"),
-        vec![false]
+        BTreeSet::new()
     );
 }
 
@@ -1774,7 +1753,7 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
             domain,
             "Conflicts",
             "/space",
-            vec![(bob.user.user_id, Role::Manager)],
+            BTreeMap::from([(bob.user.user_id(), GrantableRole::Manager)]),
             [24; 32],
         )
         .await
@@ -1908,7 +1887,7 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
     assert_eq!(log_fwd.events.len(), 1);
     let ev = &log_fwd.events[0];
     assert!(
-        ev.redacted && ev.body.is_none() && ev.retained_refs.is_empty(),
+        ev.is_redacted() && ev.body().is_none() && ev.retained_refs().is_empty(),
         "P1-4.5: Monotonic Redact-Wins must prevent concurrent/late Edit from resurrecting body or retained_refs!"
     );
 }
@@ -1924,12 +1903,12 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         boot_test_node(&hub, 33, 133, 33, InMemoryRawStore::new(), Arc::clone(&env)).await;
 
     // Authorize Alice's second device (Dev2) to prove wrong-device rejection!
-    let alice_dev2 = DeviceIdentity::from_seed(alice.user.user_id, [134; 32]);
+    let alice_dev2 = DeviceIdentity::from_seed(alice.user.user_id(), [134; 32]);
     let auth_a2 = UserControlRecordV1::sign(
         &alice.user,
         1,
         UserControlOp::AuthorizeDevice {
-            device: alice_dev2.device_id,
+            device: alice_dev2.device_id(),
             hpke_pubkey: alice_dev2.hpke_public_key(),
         },
     );
@@ -1975,11 +1954,11 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
             space_id,
             "Company",
             "/space",
-            vec![
-                (carol.user.user_id, Role::Editor),
-                (dave.user.user_id, Role::Editor),
-                (outsider.user.user_id, Role::Editor),
-            ],
+            BTreeMap::from([
+                (carol.user.user_id(), GrantableRole::Editor),
+                (dave.user.user_id(), GrantableRole::Editor),
+                (outsider.user.user_id(), GrantableRole::Editor),
+            ]),
             [30; 32],
         )
         .await
@@ -2002,10 +1981,10 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
             team_id,
             "Frontend Team",
             "/team",
-            vec![
-                (alice.user.user_id, Role::Editor),
-                (dave.user.user_id, Role::Editor),
-            ],
+            BTreeMap::from([
+                (alice.user.user_id(), GrantableRole::Editor),
+                (dave.user.user_id(), GrantableRole::Editor),
+            ]),
             [31; 32],
         )
         .await
@@ -2028,7 +2007,7 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         .domain_state(team_id)
         .expect("s")
         .expect("e")
-        .head;
+        .head();
     let phase0_secret = carol
         .local
         .domain_phase_secret(team_id, team_base_control)
@@ -2065,7 +2044,7 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
             hijack_id,
             "Secret Team",
             "/secret_team",
-            vec![(alice.user.user_id, Role::Editor)],
+            BTreeMap::from([(alice.user.user_id(), GrantableRole::Editor)]),
             [32; 32],
         )
         .await
@@ -2075,7 +2054,7 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         .domain_state(hijack_id)
         .expect("s")
         .expect("e")
-        .head;
+        .head();
     share_domain_bootstrap(
         &carol,
         &[&alice, &outsider],
@@ -2094,7 +2073,7 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
             auto_id,
             "Auto Takeover",
             "/auto",
-            vec![(alice.user.user_id, Role::Editor)],
+            BTreeMap::from([(alice.user.user_id(), GrantableRole::Editor)]),
             [33; 32],
         )
         .await
@@ -2119,12 +2098,13 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         .expect("alice sync auto root_dir before takeover");
 
     // Anti-hijack check 1: Parent admin CANNOT hijack a child while Carol (Owner) is STILL active!
+    let epoch_1 = NonZeroU64::new(1).expect("nz");
     let premature_grant = alice
         .os
         .authorize_child_takeover(
             space_id,
             team_id,
-            1,
+            epoch_1,
             team_base_control,
             alice.device.device_ref(),
         )
@@ -2151,7 +2131,7 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
             .authorize_child_takeover(
                 space_id,
                 team_id,
-                1,
+                epoch_1,
                 team_base_control,
                 dave.device.device_ref(),
             )
@@ -2163,7 +2143,7 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
     // Now Alice revokes Carol from parent Space!
     alice
         .os
-        .remove_member(space_id, carol.user.user_id)
+        .remove_member(space_id, carol.user.user_id())
         .await
         .expect("revoke carol from company");
     assert!(
@@ -2172,7 +2152,7 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
             .domain_state(team_id)
             .expect("s")
             .expect("e")
-            .frozen,
+            .is_frozen(),
         "team_id must freeze once Carol is revoked from parent"
     );
 
@@ -2182,7 +2162,7 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         .authorize_child_takeover(
             space_id,
             hijack_id,
-            1,
+            epoch_1,
             hijack_base,
             outsider.device.device_ref(),
         )
@@ -2247,11 +2227,11 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         .await
         .expect("Alice Dev1 seamlessly claims Path B takeover");
     let team_after = alice.local.domain_state(team_id).expect("s").expect("e");
-    assert!(!team_after.frozen);
-    assert_eq!(team_after.owner_epoch, 1);
-    assert_eq!(team_after.current_owner, alice.user.user_id);
-    assert!(!team_after.members.contains_key(&carol.user.user_id));
-    assert!(team_after.sealed_phases.contains_key(&team_base_control));
+    assert!(!team_after.is_frozen());
+    assert_eq!(team_after.owner_epoch(), 1);
+    assert_eq!(team_after.current_owner(), alice.user.user_id());
+    assert!(!team_after.members().contains_key(&carol.user.user_id()));
+    assert!(team_after.sealed_phases().contains_key(&team_base_control));
 
     // Original team domain seamlessly continues accepting writes on original VFS path!
     let cont_path = VfsPath::parse("/team/continued.txt").expect("p");
@@ -2288,25 +2268,26 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
     // Remote post-seal adversarial injection by revoked Carol under closed Phase 0 MUST be DeterministicallyRejected
     // and NEVER pollute Alice's local_works!
     let local_works_before = alice.fabric.list_local_works().expect("lw").len();
-    let bad_payload = RecordPayloadV1::Inline(b"carol post-seal injection".to_vec());
+    let bad_payload = RecordPayloadV1::Inline(
+        InlinePayload::new(b"carol post-seal injection".to_vec()).expect("inline"),
+    );
+    let forged_post_seal_pt = RecordPlaintextV1::append(
+        StorageEpoch::from_unix_ms(env.wall_clock_ms()),
+        None,
+        bad_payload,
+        BoundedCanonicalSet::empty(),
+    )
+    .expect("forged pt");
     let forged_post_seal = SignedRecordV1::seal_and_sign(
         RecordContextV1 {
             domain: team_id,
             object: hist_obj,
             author: carol.device.device_ref(),
             policy_phase: team_base_control,
-            parents: CanonicalSet::new(vec![hist_rid]),
+            parents: BoundedCanonicalSet::singleton(hist_rid).expect("parents"),
             write_grant: None,
         },
-        &RecordPlaintextV1 {
-            storage_epoch: StorageEpoch::from_unix_ms(env.wall_clock_ms()),
-            subkey: None,
-            content_root: bad_payload.content_root(),
-            body: RecordBodyV1::Append {
-                payload: bad_payload,
-            },
-            retained_refs: CanonicalSet::default(),
-        },
+        &forged_post_seal_pt,
         &phase0_secret,
         node_substrate::ObjectNonce::from_bytes([99; 24]),
         &carol.device,

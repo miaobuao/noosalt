@@ -6,7 +6,8 @@
 //!   and offline blind `Drop` HPKE onboarding & delivery after sender shutdown.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,23 +15,24 @@ use std::time::Duration;
 
 use driver_iroh::{
     GOSSIP_CONFIG_MAX_MESSAGE_SIZE, GOSSIP_ENVELOPE_OVERHEAD_BYTES, IrohDriverConfig,
+    IrohTransportMode,
 };
 use driver_keyhost::FileKeyPort;
 use driver_storage::SqliteRawStore;
 use node_bootstrap::{
-    BootstrappedNode, NativeBootstrapConfig, NativeKeyMode, boot_native, boot_with_ports,
-    embedded_sys_apps_available,
+    BootstrapNet, BootstrappedNode, NativeBootstrapConfig, NativeKeyMode, boot_native,
+    boot_with_ports, embedded_sys_apps_available,
 };
 use node_substrate::hal::{AlpnId, EnvPort, KeyPort, RawNetPort, RawStorePort};
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryNetHub};
 use node_substrate::{
-    AccessDomainId, BlobCompressionPolicy, DeviceIdentity, EndpointId, GcStepOutcome, Role,
-    UserControlOp, UserControlRecordV1, UserIdentity,
+    AccessDomainId, BlobCompressionPolicy, DeviceIdentity, EndpointId, GcStepOutcome,
+    GrantableRole, UserControlOp, UserControlRecordV1, UserIdentity,
 };
 use peer_fabric::{
-    DropEnvelopeV1, DropPutDecision, EphemeralClass, EphemeralPublishRequest, FabricEvent,
-    FabricFacade, PEER_LINK_ALPN, StorageClass, UserDropPayloadV1, derive_domain_drop_bucket,
-    derive_user_drop_bucket,
+    DropEnvelopeV1, DropPutDecision, DropTtlMs, EphemeralChannel, EphemeralPayload,
+    EphemeralPublishRequest, EphemeralTarget, FabricEvent, FabricFacade, PEER_LINK_ALPN,
+    StorageClass, UserDropPayloadV1, derive_domain_drop_bucket, derive_user_drop_bucket,
 };
 use space_os::NodeFlags;
 use space_vfs::{VfsCapability, VfsPath};
@@ -105,7 +107,7 @@ async fn share_domain(
         .expect("dom")
         .expect("exists");
     for peer in peers {
-        for dc in &dom.control_records {
+        for dc in dom.control_records() {
             peer.local
                 .apply_domain_control(dc.clone())
                 .await
@@ -136,7 +138,7 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
     let env = Arc::new(DeterministicEnv::new(301, 1_700_000_000_000));
 
     let alice_user = UserIdentity::from_seed([11; 32]);
-    let alice_dev = DeviceIdentity::from_seed(alice_user.user_id, [111; 32]);
+    let alice_dev = DeviceIdentity::from_seed(alice_user.user_id(), [111; 32]);
     let alice_ep = EndpointId::from_bytes([11; 32]);
 
     // 1. First boot with real SqliteRawStore + real FileKeyPort.
@@ -156,11 +158,10 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
     let node1 = boot_with_ports(
         alice_dev.clone(),
         StorageClass::AlwaysOn,
-        hub.register_endpoint(alice_ep),
+        BootstrapNet::Custom(hub.register_endpoint(alice_ep)),
         Arc::clone(&sqlite) as Arc<dyn RawStorePort>,
         Arc::clone(&key_port) as Arc<dyn KeyPort>,
         Arc::clone(&env) as Arc<dyn EnvPort>,
-        None,
     )
     .await
     .expect("boot node1");
@@ -170,7 +171,7 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
         &alice_user,
         0,
         UserControlOp::AuthorizeDevice {
-            device: alice_dev.device_id,
+            device: alice_dev.device_id(),
             hpke_pubkey: alice_dev.hpke_public_key(),
         },
     );
@@ -179,13 +180,7 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
     let domain = AccessDomainId::from_bytes([0x31; 32]);
     let space = node1
         .os
-        .create_space(
-            domain,
-            "SQLite Space",
-            "/",
-            vec![(alice_user.user_id, Role::Owner)],
-            [0x51; 32],
-        )
+        .create_space(domain, "SQLite Space", "/", BTreeMap::new(), [0x51; 32])
         .await
         .expect("create space");
     let ns1 = node1.os.open_process_namespace(all_vfs_caps());
@@ -206,7 +201,7 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
         .put_pinned_opaque_chunk(
             bytes::Bytes::from_static(b"custodian-drop-blob"),
             pin_id,
-            5_000,
+            NonZeroU64::new(5_000).expect("nz"),
             Vec::new(),
         )
         .await
@@ -239,11 +234,10 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
     let node2 = boot_with_ports(
         alice_dev,
         StorageClass::AlwaysOn,
-        hub.register_endpoint(alice_ep),
+        BootstrapNet::Custom(hub.register_endpoint(alice_ep)),
         Arc::clone(&sqlite2) as Arc<dyn RawStorePort>,
         Arc::clone(&key_port2) as Arc<dyn KeyPort>,
         Arc::clone(&env) as Arc<dyn EnvPort>,
-        None,
     )
     .await
     .expect("reboot node2");
@@ -317,11 +311,11 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
     let dir = TempDirGuard::new("iroh-3node");
 
     let alice_user = UserIdentity::from_seed([21; 32]);
-    let alice_dev = DeviceIdentity::from_seed(alice_user.user_id, [211; 32]);
+    let alice_dev = DeviceIdentity::from_seed(alice_user.user_id(), [211; 32]);
     let bob_user = UserIdentity::from_seed([22; 32]);
-    let bob_dev = DeviceIdentity::from_seed(bob_user.user_id, [212; 32]);
+    let bob_dev = DeviceIdentity::from_seed(bob_user.user_id(), [212; 32]);
     let cust_user = UserIdentity::from_seed([23; 32]);
-    let cust_dev = DeviceIdentity::from_seed(cust_user.user_id, [213; 32]);
+    let cust_dev = DeviceIdentity::from_seed(cust_user.user_id(), [213; 32]);
 
     let make_cfg = |name: &str, dev: DeviceIdentity, sc: StorageClass| NativeBootstrapConfig {
         data_dir: dir.path.join(name),
@@ -331,10 +325,9 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         device: dev,
         storage_class: sc,
         iroh: IrohDriverConfig {
-            alpns: vec![AlpnId::from_bytes(PEER_LINK_ALPN)],
+            alpns: BTreeSet::from([AlpnId::try_from_bytes(PEER_LINK_ALPN).expect("alpn")]),
             secret_key_bytes: None,
-            loopback_only: true,
-            bind_addr: None,
+            transport_mode: IrohTransportMode::DirectOnly { bind_addr: None },
         },
     };
 
@@ -383,7 +376,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
             user,
             0,
             UserControlOp::AuthorizeDevice {
-                device: dev.device_id,
+                device: dev.device_id(),
                 hpke_pubkey: dev.hpke_public_key(),
             },
         );
@@ -403,11 +396,10 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
             parent_domain,
             "Real Iroh Space",
             "/",
-            vec![
-                (alice_user.user_id, Role::Owner),
-                (bob_user.user_id, Role::Editor),
-                (cust_user.user_id, Role::Viewer),
-            ],
+            BTreeMap::from([
+                (bob_user.user_id(), GrantableRole::Editor),
+                (cust_user.user_id(), GrantableRole::Viewer),
+            ]),
             [0x72; 32],
         )
         .await
@@ -485,10 +477,9 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
             tokio::runtime::Handle::current().block_on(alice_fab.publish_ephemeral(
                 EphemeralPublishRequest {
                     domain: parent_domain,
-                    channel: "presence".into(),
-                    class: EphemeralClass::Presence,
-                    object: None,
-                    payload: b"alice-online".to_vec(),
+                    channel: EphemeralChannel::new("presence").expect("ch"),
+                    target: EphemeralTarget::Presence { object: None },
+                    payload: EphemeralPayload::new(b"alice-online".to_vec()).expect("payload"),
                 },
             ))
         });
@@ -496,7 +487,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
             if matches!(
                 ev,
                 FabricEvent::EphemeralReceived(msg)
-                    if msg.domain == parent_domain && msg.payload == b"alice-online"
+                    if msg.domain == parent_domain && msg.payload.as_slice() == b"alice-online"
             ) {
                 return true;
             }
@@ -520,10 +511,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
             child_domain,
             "Real QUIC Private",
             "/priv",
-            vec![
-                (alice_user.user_id, Role::Owner),
-                (bob_user.user_id, Role::Editor),
-            ],
+            BTreeMap::from([(bob_user.user_id(), GrantableRole::Editor)]),
             [0x74; 32],
         )
         .await
@@ -543,15 +531,15 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         .domain_state(child_domain)
         .expect("st")
         .expect("ex");
-    let mut phase_secrets = Vec::new();
-    for dc in &child_state.control_records {
+    let mut phase_secrets = BTreeMap::new();
+    for dc in child_state.control_records() {
         let cid = dc.control_id();
         if let Some(sec) = alice
             .local
             .domain_phase_secret(child_domain, cid)
             .expect("s")
         {
-            phase_secrets.push((cid, *sec.expose_secret()));
+            phase_secrets.insert(cid, sec);
         }
     }
     let inv_dec = alice
@@ -559,21 +547,21 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         .send_user_drop_hpke(
             cust_ep,
             parent_domain,
-            bob_user.user_id,
+            bob_user.user_id(),
             &UserDropPayloadV1::ChildDomainInvite {
                 child_domain,
                 parent_domain,
-                domain_controls: child_state.control_records.clone(),
+                domain_controls: child_state.control_records().cloned().collect(),
                 phase_secrets,
                 root_object: Some(child_handle.root_dir),
             },
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("real QUIC send_user_drop_hpke");
     assert!(matches!(inv_dec, DropPutDecision::Accepted { .. }));
 
-    let child_bucket = derive_domain_drop_bucket(child_domain, child_state.head);
+    let child_bucket = derive_domain_drop_bucket(child_domain, child_state.head());
     let child_recs = alice.local.domain_records(child_domain).expect("recs");
     for rec in &child_recs {
         let dec = alice
@@ -583,7 +571,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
                 parent_domain,
                 child_bucket,
                 DropEnvelopeV1::DomainRecord(rec.clone()),
-                60_000,
+                DropTtlMs::new(60_000).expect("ttl"),
             )
             .await
             .expect("real QUIC drop_put");
@@ -603,7 +591,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
     alice.shutdown().await;
 
     // Bob connects ONLY to Custodian over real QUIC `subscribe_drop` and recovers Alice's secret file!
-    let bob_user_bucket = derive_user_drop_bucket(parent_domain, bob_user.user_id);
+    let bob_user_bucket = derive_user_drop_bucket(parent_domain, bob_user.user_id());
     let sub = bob
         .fabric
         .subscribe_drop(cust_ep, parent_domain, vec![bob_user_bucket, child_bucket])

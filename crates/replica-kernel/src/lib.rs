@@ -23,32 +23,36 @@ mod kani_proofs;
 pub mod recovery;
 
 pub use blob::{
-    BlobRef, ChunkDescriptor, CipherHeaderV1, CipherKind, CipherObjectV1, SealedChunk, open_chunk,
-    read_blob_range, seal_chunk,
+    BlobRef, ChunkDescriptor, ChunkEncoding, ChunkKey, CipherHeaderV1, CipherKind, CipherObjectV1,
+    MAX_BLOB_CHUNKS, MAX_ENCODED_CHUNK_BYTES, SealedChunk, open_chunk, read_blob_range, seal_chunk,
 };
 pub use causal::{
-    AcceptOutcome, AdmissionOrigin, BaseWritePolicy, DagPolicy, GcMarkCheckpoint, GcStepOutcome,
-    InboundState, Kernel, LeaseId, LocalWorkEntry, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS,
-    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1, ObjectLease,
-    ObjectState, RecordBodyV1, RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RefScope,
-    RetentionPin, RetentionRef, SignedRecordV1, SubkeyClaimV1, WritePolicy,
-    validate_external_payload_retention, validate_no_compression_flag,
+    AcceptOutcome, AdmissionOrigin, BaseWritePolicy, DagPolicy, GcMarkState, GcStepOutcome,
+    InlinePayload, Kernel, LeaseId, LocalWorkEntry, LocalWorkReason, LogParentCap,
+    MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD,
+    MergeableParentCap, ObjectFlags, ObjectGenesisV1, ObjectLease, ObjectState,
+    RecordAdmissionState, RecordBodyV1, RecordContextV1, RecordPayloadV1, RecordPlaintextV1,
+    RefScope, RetentionPin, RetentionRef, SignedRecordV1, SubkeyClaimV1, WritePolicy,
+    validate_external_payload_retention, validate_genesis_retention_refs,
+    validate_no_compression_flag,
 };
 pub use ceremony::{
-    DomainBootstrapBundle, DomainInvitationV1, GrantAudience, INVITATION_ALPN, InvitationBundleV1,
-    InvitationEntrypoint, InvitationWireReq, InvitationWireResp, JoinGrantSpec, JoinGrantState,
-    PAIRING_ALPN, PUBLIC_READ_ALPN, PairingBundleV1, PairingOfferV1, PairingWireReq,
-    PairingWireResp, RECOVERY_ALPN, RecoveryAssistBundleV1, RecoveryWireReq, RecoveryWireResp,
-    open_pairing_bootstrap, phase_secret_to_bytes, seal_pairing_bootstrap,
+    CeremonySecret, DomainBootstrapBundle, DomainInvitationV1, GrantAudience, INVITATION_ALPN,
+    InvitationBundleV1, InvitationEntrypoint, InvitationWireReq, InvitationWireResp,
+    JoinGrantLifecycle, JoinGrantSpec, JoinGrantState, PAIRING_ALPN, PUBLIC_READ_ALPN,
+    PairingBundleV1, PairingOfferV1, PairingWireReq, PairingWireResp, RECOVERY_ALPN,
+    RecoveryAssistBundleV1, RecoveryWireReq, RecoveryWireResp, open_pairing_bootstrap,
+    seal_pairing_bootstrap,
 };
 pub use domain::{
     ChildTakeoverGrant, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainState,
-    DomainVisibility, HistorySealV1, MAX_HISTORY_SEAL_CHUNKS, MAX_INLINE_SEAL_RECORDS, Role,
+    DomainTopology, DomainVisibility, GrantableRole, HistorySealV1, MAX_HISTORY_SEAL_CHUNKS,
+    MAX_INITIAL_MEMBERS, MAX_INLINE_SEAL_RECORDS, Role, SealChunkCoord, SealChunkCount,
     TakeoverProof, WriteGrantSpec, derive_history_seal_root,
 };
 pub use error::KernelError;
 pub use identity::{
-    DeviceIdentity, HandshakeAuth, HandshakeHello, MAX_HANDSHAKE_META_BYTES,
+    DeviceIdentity, DeviceStatus, HandshakeAuth, HandshakeHello, MAX_HANDSHAKE_META_BYTES,
     PeerHandshakeInitiator, PeerHandshakeResponder, UserControlOp, UserControlRecordV1,
     UserControlSigner, UserControlState, UserIdentity, VerifiedPeerLink,
 };
@@ -56,19 +60,21 @@ pub use recovery::{
     Argon2idParams, CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE, ENCRYPTED_CARD_ARMOR_PREFIX,
     EncryptedRecoveryCard, EncryptedRecoveryCardPreview, MAX_RECOVERY_HINT_BYTES,
     MIN_RECOVERY_PASSWORD_CHARS, PASSWORD_CARD_TYPE, RecoveryCard, RecoveryCardBytes,
-    RecoveryError, RecoveryMaterialBinding, RecoveryPhrase, RecoveryWords,
+    RecoveryCardScheme, RecoveryError, RecoveryHint, RecoveryMaterialBinding, RecoveryPhrase,
+    RecoveryWords,
 };
 
 // Transparent re-export of L0 pure value handles.
 pub use protocol_core::{
     AccessDomainId, AeadBox, BlobChunkId, BlobCompressionPolicy, BlobCompressionPreset,
-    BlobCompressionV1, CanonicalSet, ChunkFingerprint, ContentHash, CoreError, DecodeError,
-    Decoder, DeviceId, DeviceRef, DomainControlId, DomainIndexKey, Ed25519Signature, Encoder,
-    EndpointId, FastCdcSplit, GroupId, HpkeBox, HpkeKeyPair, HpkePublicKey, IdentityProfileId,
-    InvitationId, MAX_CHUNK_BYTES, ObjectId, ObjectNonce, OperationId, PairingCeremonyId,
-    PhaseSecret, ProtocolProfileId, RecordId, RecoveryCardId, RecoveryPublicKey, SchemaVersion,
-    SigningKeyPair, SpaceId, StorageEpoch, SubkeyId, SymmetricKey, TopicId, TypeId, UserId,
-    WireValue, WriteGrantId, aead_decrypt, aead_encrypt, derive_content_hash,
+    BlobCompressionV1, BoundedCanonicalSet, CanonicalSet, ChunkFingerprint, ChunkLogicalLen,
+    ContentHash, CoreError, DecodeError, Decoder, DeviceId, DeviceRef, DomainControlId,
+    DomainIndexKey, Ed25519Signature, Ed25519VerifyingId, Encoder, EndpointId, FastCdcSplit,
+    GroupId, HpkeBox, HpkeKeyPair, HpkePublicKey, IdentityProfileId, InvitationId, MAX_CHUNK_BYTES,
+    ObjectId, ObjectNonce, OperationId, PairingCeremonyId, PhaseSecret, ProtocolProfileId,
+    RecordId, RecoveryCardId, RecoveryPublicKey, SchemaVersion, SigningKeyPair, SpaceId,
+    StorageEpoch, SubkeyId, SymmetricKey, TopicId, TypeId, UserId, WireValue, WriteGrantId,
+    aead_decrypt, aead_decrypt_detached, aead_encrypt, derive_content_hash,
     derive_phase_secret_commit, derive_topic_keys, domain_separated_hash, hpke_seal, split_fastcdc,
     verify_ed25519,
 };

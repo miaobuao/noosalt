@@ -1,6 +1,8 @@
 //! Wave 4B security & correctness regression tests for L0-L2 Kernel & Substrate hardening.
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::collections::BTreeMap;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -8,15 +10,17 @@ use node_substrate::hal::RawStorePort;
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobCompressionPolicy,
-    CanonicalSet, DagPolicy, DeviceIdentity, DomainControlOp, DomainControlRecordV1,
-    DomainGenesisV1, DomainVisibility, EndpointId, GrantAudience, HistorySealV1, InvitationId,
-    JoinGrantSpec, KernelError, LocalNode, NodeError, ObjectFlags, ObjectGenesisV1, ObjectNonce,
-    PhaseSecret, RecordBodyV1, RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RetentionRef,
-    Role, SignedRecordV1, StorageEpoch, TakeoverProof, TypeId, UserControlOp, UserControlRecordV1,
-    UserIdentity, WriteGrantId, WriteGrantSpec, WritePolicy, derive_history_seal_root,
-    derive_phase_secret_commit,
+    BoundedCanonicalSet, DagPolicy, DeviceIdentity, DomainControlOp, DomainControlRecordV1,
+    DomainGenesisV1, DomainTopology, DomainVisibility, EndpointId, GrantAudience, GrantableRole,
+    HistorySealV1, InlinePayload, InvitationId, JoinGrantSpec, KernelError, LocalNode, NodeError,
+    ObjectFlags, ObjectGenesisV1, ObjectNonce, PhaseSecret, RecordContextV1, RecordPayloadV1,
+    RecordPlaintextV1, RetentionRef, SealChunkCoord, SealChunkCount, SignedRecordV1, StorageEpoch,
+    TakeoverProof, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WriteGrantId,
+    WriteGrantSpec, WritePolicy, derive_history_seal_root, derive_phase_secret_commit,
 };
-use peer_fabric::{DomainGenesisSpec, FabricFacade, FabricNode, PeerCaps, StorageClass};
+use peer_fabric::{
+    DomainGenesisSpec, FabricFacade, FabricNode, PeerCaps, ProtocolFlags, StorageClass,
+};
 
 async fn boot_pair(
     hub: &InMemoryNetHub,
@@ -34,7 +38,7 @@ async fn boot_pair(
     Vec<tokio::task::JoinHandle<()>>,
 ) {
     let user = UserIdentity::from_seed(user_seed);
-    let dev = DeviceIdentity::from_seed(user.user_id, dev_seed);
+    let dev = DeviceIdentity::from_seed(user.user_id(), dev_seed);
     let ep = EndpointId::from_bytes(ep_seed);
     let local = LocalNode::boot_from_store(
         dev.clone(),
@@ -49,18 +53,18 @@ async fn boot_pair(
         &user,
         0,
         UserControlOp::AuthorizeDevice {
-            device: dev.device_id,
+            device: dev.device_id(),
             hpke_pubkey: dev.hpke_public_key(),
         },
     );
     local.apply_user_control(uc).await.expect("auth self");
     let fab = FabricNode::boot(
         Arc::clone(&local),
-        PeerCaps {
-            storage_class: StorageClass::Durable,
-            max_frame_bytes: 256 * 1024,
-            protocol_flags: 1,
-        },
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(256 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
     )
     .await
     .expect("boot fabric");
@@ -84,7 +88,7 @@ async fn blob_index_key_works_with_include_history_false_and_non_rotation_ops() 
             domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![(alice_u.user_id, Role::Owner)],
+            initial_members: BTreeMap::new(),
         })
         .await
         .expect("create domain");
@@ -105,8 +109,8 @@ async fn blob_index_key_works_with_include_history_false_and_non_rotation_ops() 
         .create_invitation(
             domain,
             None,
-            Role::Editor,
-            GrantAudience::Targeted(bob_u.user_id),
+            GrantableRole::Editor,
+            GrantAudience::Targeted(bob_u.user_id()),
             None,
             None,
         )
@@ -140,12 +144,10 @@ async fn blob_index_key_works_with_include_history_false_and_non_rotation_ops() 
     let blob_p1 = alice_fab.commit_blob_write(s1).await.expect("c1");
     let obj_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.file").expect("type"),
-        dag_policy: DagPolicy::Mergeable {
-            max_parents_per_record: 16,
-        },
+        dag_policy: DagPolicy::mergeable(16).expect("cap"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
         flags: ObjectFlags::NONE,
-        creator_user: alice_u.user_id,
+        creator_user: alice_u.user_id(),
         creation_nonce: [7; 32],
         initial_content_root: Some(RecordPayloadV1::External(blob_p1.clone()).content_root()),
     };
@@ -154,7 +156,7 @@ async fn blob_index_key_works_with_include_history_false_and_non_rotation_ops() 
             domain,
             obj_spec,
             Some(RecordPayloadV1::External(blob_p1.clone())),
-            CanonicalSet::new(vec![RetentionRef::Blob(blob_p1.clone())]),
+            BoundedCanonicalSet::try_new(vec![RetentionRef::Blob(blob_p1.clone())]).expect("refs"),
         )
         .await
         .expect("create obj");
@@ -182,12 +184,10 @@ async fn blob_index_key_works_with_include_history_false_and_non_rotation_ops() 
     let blob_bob = bob_fab.commit_blob_write(sb).await.expect("cb");
     let obj_bob = ObjectGenesisV1 {
         type_id: TypeId::new("core.file").expect("type"),
-        dag_policy: DagPolicy::Mergeable {
-            max_parents_per_record: 16,
-        },
+        dag_policy: DagPolicy::mergeable(16).expect("cap"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
         flags: ObjectFlags::NONE,
-        creator_user: bob_u.user_id,
+        creator_user: bob_u.user_id(),
         creation_nonce: [8; 32],
         initial_content_root: Some(RecordPayloadV1::External(blob_bob.clone()).content_root()),
     };
@@ -196,7 +196,7 @@ async fn blob_index_key_works_with_include_history_false_and_non_rotation_ops() 
             domain,
             obj_bob,
             Some(RecordPayloadV1::External(blob_bob.clone())),
-            CanonicalSet::new(vec![RetentionRef::Blob(blob_bob.clone())]),
+            BoundedCanonicalSet::try_new(vec![RetentionRef::Blob(blob_bob.clone())]).expect("refs"),
         )
         .await
         .expect("bob obj");
@@ -225,15 +225,15 @@ async fn retire_device_preserves_historical_domain_control_replay_and_rejects_un
     let env = Arc::new(DeterministicEnv::new(4002, 1_700_000_000_000));
 
     let alice_u = UserIdentity::from_seed([0x21; 32]);
-    let dev1 = DeviceIdentity::from_seed(alice_u.user_id, [0x22; 32]);
-    let dev2 = DeviceIdentity::from_seed(alice_u.user_id, [0x23; 32]);
-    let bogus_dev = DeviceIdentity::from_seed(alice_u.user_id, [0x24; 32]);
+    let dev1 = DeviceIdentity::from_seed(alice_u.user_id(), [0x22; 32]);
+    let dev2 = DeviceIdentity::from_seed(alice_u.user_id(), [0x23; 32]);
+    let bogus_dev = DeviceIdentity::from_seed(alice_u.user_id(), [0x24; 32]);
 
     let uc0 = UserControlRecordV1::sign(
         &alice_u,
         0,
         UserControlOp::AuthorizeDevice {
-            device: dev1.device_id,
+            device: dev1.device_id(),
             hpke_pubkey: dev1.hpke_public_key(),
         },
     );
@@ -241,7 +241,7 @@ async fn retire_device_preserves_historical_domain_control_replay_and_rejects_un
         &alice_u,
         1,
         UserControlOp::AuthorizeDevice {
-            device: dev2.device_id,
+            device: dev2.device_id(),
             hpke_pubkey: dev2.hpke_public_key(),
         },
     );
@@ -249,14 +249,14 @@ async fn retire_device_preserves_historical_domain_control_replay_and_rejects_un
         &alice_u,
         2,
         UserControlOp::RetireDevice {
-            device: bogus_dev.device_id,
+            device: bogus_dev.device_id(),
         },
     );
     let uc2_retire_dev1 = UserControlRecordV1::sign(
         &alice_u,
         2,
         UserControlOp::RetireDevice {
-            device: dev1.device_id,
+            device: dev1.device_id(),
         },
     );
 
@@ -271,11 +271,10 @@ async fn retire_device_preserves_historical_domain_control_replay_and_rejects_un
             spec: DomainGenesisV1 {
                 domain: dom,
                 visibility: DomainVisibility::PrivateEncrypted,
-                parent_domain: None,
-                parent_control_anchor: None,
-                founder: alice_u.user_id,
+                topology: DomainTopology::Root,
+                founder: alice_u.user_id(),
             },
-            initial_members: vec![(alice_u.user_id, Role::Owner)],
+            initial_members: BTreeMap::new(),
         },
         &dev1,
     );
@@ -322,20 +321,20 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
     let env = Arc::new(DeterministicEnv::new(4003, 1_700_000_000_000));
 
     let u_parent = UserIdentity::from_seed([0x31; 32]);
-    let d_parent = DeviceIdentity::from_seed(u_parent.user_id, [0x41; 32]);
+    let d_parent = DeviceIdentity::from_seed(u_parent.user_id(), [0x41; 32]);
     let u_owner = UserIdentity::from_seed([0x32; 32]);
-    let d_owner = DeviceIdentity::from_seed(u_owner.user_id, [0x42; 32]);
+    let d_owner = DeviceIdentity::from_seed(u_owner.user_id(), [0x42; 32]);
     let u_succ = UserIdentity::from_seed([0x33; 32]);
-    let d_succ = DeviceIdentity::from_seed(u_succ.user_id, [0x43; 32]);
+    let d_succ = DeviceIdentity::from_seed(u_succ.user_id(), [0x43; 32]);
     let u_arb = UserIdentity::from_seed([0x34; 32]);
-    let d_arb = DeviceIdentity::from_seed(u_arb.user_id, [0x44; 32]);
+    let d_arb = DeviceIdentity::from_seed(u_arb.user_id(), [0x44; 32]);
 
     let ucs = vec![
         UserControlRecordV1::sign(
             &u_parent,
             0,
             UserControlOp::AuthorizeDevice {
-                device: d_parent.device_id,
+                device: d_parent.device_id(),
                 hpke_pubkey: d_parent.hpke_public_key(),
             },
         ),
@@ -343,7 +342,7 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
             &u_owner,
             0,
             UserControlOp::AuthorizeDevice {
-                device: d_owner.device_id,
+                device: d_owner.device_id(),
                 hpke_pubkey: d_owner.hpke_public_key(),
             },
         ),
@@ -351,7 +350,7 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
             &u_succ,
             0,
             UserControlOp::AuthorizeDevice {
-                device: d_succ.device_id,
+                device: d_succ.device_id(),
                 hpke_pubkey: d_succ.hpke_public_key(),
             },
         ),
@@ -359,7 +358,7 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
             &u_arb,
             0,
             UserControlOp::AuthorizeDevice {
-                device: d_arb.device_id,
+                device: d_arb.device_id(),
                 hpke_pubkey: d_arb.hpke_public_key(),
             },
         ),
@@ -378,16 +377,14 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
             spec: DomainGenesisV1 {
                 domain: p_dom,
                 visibility: DomainVisibility::PrivateEncrypted,
-                parent_domain: None,
-                parent_control_anchor: None,
-                founder: u_parent.user_id,
+                topology: DomainTopology::Root,
+                founder: u_parent.user_id(),
             },
-            initial_members: vec![
-                (u_parent.user_id, Role::Owner),
-                (u_owner.user_id, Role::Editor),
-                (u_succ.user_id, Role::Editor),
-                (u_arb.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([
+                (u_owner.user_id(), GrantableRole::Editor),
+                (u_succ.user_id(), GrantableRole::Editor),
+                (u_arb.user_id(), GrantableRole::Editor),
+            ]),
         },
         &d_parent,
     );
@@ -402,15 +399,16 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
             spec: DomainGenesisV1 {
                 domain: c_dom,
                 visibility: DomainVisibility::PrivateEncrypted,
-                parent_domain: Some(p_dom),
-                parent_control_anchor: Some(p0_id),
-                founder: u_owner.user_id,
+                topology: DomainTopology::ManagedChild {
+                    parent_domain: p_dom,
+                    parent_control_anchor: p0_id,
+                },
+                founder: u_owner.user_id(),
             },
-            initial_members: vec![
-                (u_owner.user_id, Role::Owner),
-                (u_succ.user_id, Role::Editor),
-                (u_arb.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([
+                (u_succ.user_id(), GrantableRole::Editor),
+                (u_arb.user_id(), GrantableRole::Editor),
+            ]),
         },
         &d_owner,
     );
@@ -435,9 +433,7 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
         0,
         None,
         DomainControlOp::RemoveMember {
-            user: u_owner.user_id,
-            seal_prev_phase: true,
-            sealed_records: CanonicalSet::default(),
+            user: u_owner.user_id(),
         },
         &d_parent,
     );
@@ -449,7 +445,7 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
         None,
         DomainControlOp::AuthorizeChildTakeover {
             child_domain: c_dom,
-            target_owner_epoch: 1,
+            target_owner_epoch: NonZeroU64::MIN,
             base_control: c1_id,
             successor: d_arb.device_ref(),
         },
@@ -466,9 +462,8 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
         Some(p2_id),
         DomainControlOp::ClaimTakeover {
             proof: TakeoverProof::DesignatedSuccessor,
-            sealed_records: CanonicalSet::default(),
         },
-        Some(HistorySealV1::Inline(CanonicalSet::default())),
+        Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
         &d_succ,
     );
     let succ_meta = DomainControlRecordV1::sign(
@@ -493,9 +488,8 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
             proof: TakeoverProof::ParentArbitration {
                 parent_grant_control: p2_id,
             },
-            sealed_records: CanonicalSet::default(),
         },
-        Some(HistorySealV1::Inline(CanonicalSet::default())),
+        Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
         &d_arb,
     );
 
@@ -542,18 +536,20 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
 
     let sa = node_a.domain_state(c_dom).expect("sa").expect("sa");
     let sb = node_b.domain_state(c_dom).expect("sb").expect("sb");
-    assert_eq!(sa.current_owner, u_arb.user_id);
-    assert_eq!(sb.current_owner, u_arb.user_id);
+    assert_eq!(sa.current_owner(), u_arb.user_id());
+    assert_eq!(sb.current_owner(), u_arb.user_id());
     assert_eq!(
-        sa.label, None,
+        sa.label(),
+        None,
         "orphaned successor label must be rolled back"
     );
     assert_eq!(
-        sb.label, None,
+        sb.label(),
+        None,
         "orphaned successor label must be rolled back"
     );
-    assert_eq!(sa.members, sb.members);
-    assert_eq!(sa.head, sb.head);
+    assert_eq!(sa.members(), sb.members());
+    assert_eq!(sa.head(), sb.head());
 
     // P1-6: Frozen child domain allows authorized takeover successor to stage SealHistoryChunk!
     let node_c = LocalNode::boot_from_store(
@@ -573,6 +569,8 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
     }
     let chunk_recs: Vec<node_substrate::RecordId> = Vec::new();
     let seal_root = derive_history_seal_root(&[chunk_recs]);
+    let total_chunks = SealChunkCount::new(1).expect("nz");
+    let coord = SealChunkCoord::new(0, total_chunks).expect("coord");
     let seal_chunk = DomainControlRecordV1::sign(
         c_dom,
         Some(c1_id),
@@ -581,9 +579,8 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
         Some(p0_id),
         DomainControlOp::SealHistoryChunk {
             seal_root,
-            chunk_index: 0,
-            total_chunks: 1,
-            records: CanonicalSet::default(),
+            coord,
+            records: BoundedCanonicalSet::default(),
         },
         &d_succ,
     );
@@ -599,11 +596,10 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
         Some(p1.control_id()),
         DomainControlOp::ClaimTakeover {
             proof: TakeoverProof::DesignatedSuccessor,
-            sealed_records: CanonicalSet::default(),
         },
         Some(HistorySealV1::Chunked {
             seal_root,
-            total_chunks: 1,
+            total_chunks,
         }),
         &d_succ,
     );
@@ -633,7 +629,7 @@ async fn locked_node_blocks_reinit_adopt_and_gc_and_commit_binds_phase_secret() 
         .await
         .expect("init identity");
     let uc0 = node
-        .user_control_records(user.user_id)
+        .user_control_records(user.user_id())
         .expect("ucs")
         .into_iter()
         .next()
@@ -654,11 +650,10 @@ async fn locked_node_blocks_reinit_adopt_and_gc_and_commit_binds_phase_secret() 
             spec: DomainGenesisV1 {
                 domain: dom,
                 visibility: DomainVisibility::PrivateEncrypted,
-                parent_domain: None,
-                parent_control_anchor: None,
-                founder: user.user_id,
+                topology: DomainTopology::Root,
+                founder: user.user_id(),
             },
-            initial_members: vec![(user.user_id, Role::Owner)],
+            initial_members: BTreeMap::new(),
         },
         None,
         Some(commit),
@@ -689,7 +684,7 @@ async fn locked_node_blocks_reinit_adopt_and_gc_and_commit_binds_phase_secret() 
     node.lock().await.expect("lock");
     assert!(node.initialize_identity(&user, [0x52; 32]).await.is_err());
     assert!(
-        node.adopt_device_identity(user.user_id, [0x52; 32], vec![uc0], Vec::new())
+        node.adopt_device_identity(user.user_id(), [0x52; 32], vec![uc0], Vec::new())
             .await
             .is_err()
     );
@@ -709,13 +704,13 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(4005, 1_700_000_000_000));
     let owner_u = UserIdentity::from_seed([0x61; 32]);
-    let owner_d = DeviceIdentity::from_seed(owner_u.user_id, [0x62; 32]);
+    let owner_d = DeviceIdentity::from_seed(owner_u.user_id(), [0x62; 32]);
     let mgr_u = UserIdentity::from_seed([0x63; 32]);
-    let mgr_d = DeviceIdentity::from_seed(mgr_u.user_id, [0x64; 32]);
+    let mgr_d = DeviceIdentity::from_seed(mgr_u.user_id(), [0x64; 32]);
     let viewer_u = UserIdentity::from_seed([0x65; 32]);
-    let viewer_d = DeviceIdentity::from_seed(viewer_u.user_id, [0x66; 32]);
+    let viewer_d = DeviceIdentity::from_seed(viewer_u.user_id(), [0x66; 32]);
     let outsider_u = UserIdentity::from_seed([0x67; 32]);
-    let outsider_d = DeviceIdentity::from_seed(outsider_u.user_id, [0x68; 32]);
+    let outsider_d = DeviceIdentity::from_seed(outsider_u.user_id(), [0x68; 32]);
 
     let node = LocalNode::boot_from_store(
         owner_d.clone(),
@@ -737,7 +732,7 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
             u,
             0,
             UserControlOp::AuthorizeDevice {
-                device: d.device_id,
+                device: d.device_id(),
                 hpke_pubkey: d.hpke_public_key(),
             },
         );
@@ -755,15 +750,13 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
             spec: DomainGenesisV1 {
                 domain: dom,
                 visibility: DomainVisibility::PrivateEncrypted,
-                parent_domain: None,
-                parent_control_anchor: None,
-                founder: owner_u.user_id,
+                topology: DomainTopology::Root,
+                founder: owner_u.user_id(),
             },
-            initial_members: vec![
-                (owner_u.user_id, Role::Owner),
-                (mgr_u.user_id, Role::Manager),
-                (viewer_u.user_id, Role::Viewer),
-            ],
+            initial_members: BTreeMap::from([
+                (mgr_u.user_id(), GrantableRole::Manager),
+                (viewer_u.user_id(), GrantableRole::Viewer),
+            ]),
         },
         &owner_d,
     );
@@ -781,8 +774,8 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
         0,
         None,
         DomainControlOp::SetMemberRole {
-            user: owner_u.user_id,
-            role: Role::Manager,
+            user: owner_u.user_id(),
+            role: GrantableRole::Manager,
         },
         &owner_d,
     );
@@ -803,8 +796,10 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
             grant: JoinGrantSpec {
                 grant_id: mgr_grant_id,
                 issuer: mgr_d.device_ref(),
-                role: Role::Manager,
-                audience: GrantAudience::Open { max_uses: Some(1) },
+                role: GrantableRole::Manager,
+                audience: GrantAudience::Open {
+                    max_uses: Some(NonZeroU32::MIN),
+                },
                 include_history: false,
                 expires_at_unix_secs: None,
             },
@@ -828,7 +823,7 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
             grant: JoinGrantSpec {
                 grant_id: viewer_grant_id,
                 issuer: mgr_d.device_ref(),
-                role: Role::Viewer,
+                role: GrantableRole::Viewer,
                 audience: GrantAudience::Open { max_uses: None },
                 include_history: false,
                 expires_at_unix_secs: None,
@@ -845,7 +840,7 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
         None,
         DomainControlOp::AdmitByGrant {
             grant_id: viewer_grant_id,
-            user: mgr_u.user_id,
+            user: mgr_u.user_id(),
         },
         &mgr_d,
     );
@@ -857,12 +852,10 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
     // P1-2: Outsider submitting bogus policy_phase MUST NOT poison PendingDependency / block GC!
     let fake_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.file").expect("type"),
-        dag_policy: DagPolicy::Mergeable {
-            max_parents_per_record: 16,
-        },
+        dag_policy: DagPolicy::mergeable(16).expect("cap"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
         flags: ObjectFlags::NONE,
-        creator_user: outsider_u.user_id,
+        creator_user: outsider_u.user_id(),
         creation_nonce: [0x6F; 32],
         initial_content_root: None,
     };
@@ -870,21 +863,18 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
         RecordContextV1 {
             domain: dom,
             object: fake_spec.derive_object_id(dom),
-            parents: CanonicalSet::default(),
+            parents: BoundedCanonicalSet::default(),
             policy_phase: node_substrate::DomainControlId::from_bytes([0xFA; 32]),
             author: outsider_d.device_ref(),
             write_grant: None,
         },
-        &RecordPlaintextV1 {
-            storage_epoch: StorageEpoch(0),
-            subkey: None,
-            content_root: node_substrate::derive_content_hash(&[]),
-            body: RecordBodyV1::Genesis {
-                spec: fake_spec,
-                initial_payload: None,
-            },
-            retained_refs: CanonicalSet::default(),
-        },
+        &RecordPlaintextV1::genesis(
+            StorageEpoch(0),
+            fake_spec,
+            None,
+            BoundedCanonicalSet::default(),
+        )
+        .expect("fake pt"),
         &sec0,
         ObjectNonce::from_bytes([0x81; 24]),
         &outsider_d,
@@ -908,12 +898,10 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
     // replaying R1 AFTER c3 MUST still admit R1!
     let obj_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.file").expect("type"),
-        dag_policy: DagPolicy::Mergeable {
-            max_parents_per_record: 16,
-        },
+        dag_policy: DagPolicy::mergeable(16).expect("cap"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::AuthorOnly),
         flags: ObjectFlags::NONE,
-        creator_user: owner_u.user_id,
+        creator_user: owner_u.user_id(),
         creation_nonce: [0x71; 32],
         initial_content_root: None,
     };
@@ -929,7 +917,7 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
             grant: WriteGrantSpec {
                 grant_id: wg_id,
                 object: oid,
-                grantee: viewer_u.user_id,
+                grantee: viewer_u.user_id(),
             },
         },
         &owner_d,
@@ -943,43 +931,42 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
         RecordContextV1 {
             domain: dom,
             object: oid,
-            parents: CanonicalSet::default(),
+            parents: BoundedCanonicalSet::default(),
             policy_phase: c2,
             author: owner_d.device_ref(),
             write_grant: None,
         },
-        &RecordPlaintextV1 {
-            storage_epoch: StorageEpoch(0),
-            subkey: None,
-            content_root: node_substrate::derive_content_hash(&[]),
-            body: RecordBodyV1::Genesis {
-                spec: obj_spec,
-                initial_payload: None,
-            },
-            retained_refs: CanonicalSet::default(),
-        },
+        &RecordPlaintextV1::genesis(
+            StorageEpoch(0),
+            obj_spec,
+            None,
+            BoundedCanonicalSet::default(),
+        )
+        .expect("r0 pt"),
         &sec0,
         ObjectNonce::from_bytes([0x82; 24]),
         &owner_d,
     )
     .expect("r0");
-    let payload1 = RecordPayloadV1::Inline(b"delegated-write-before-revoke".to_vec());
+    let payload1 = RecordPayloadV1::Inline(
+        InlinePayload::new(b"delegated-write-before-revoke".to_vec()).expect("p1"),
+    );
     let r1 = SignedRecordV1::seal_and_sign(
         RecordContextV1 {
             domain: dom,
             object: oid,
-            parents: CanonicalSet::new(vec![r0.record_id()]),
+            parents: BoundedCanonicalSet::singleton(r0.record_id()).expect("s"),
             policy_phase: c2,
             author: viewer_d.device_ref(),
             write_grant: Some(wg_id),
         },
-        &RecordPlaintextV1 {
-            storage_epoch: StorageEpoch(0),
-            subkey: None,
-            content_root: payload1.content_root(),
-            body: RecordBodyV1::Append { payload: payload1 },
-            retained_refs: CanonicalSet::default(),
-        },
+        &RecordPlaintextV1::append(
+            StorageEpoch(0),
+            None,
+            payload1,
+            BoundedCanonicalSet::default(),
+        )
+        .expect("r1 pt"),
         &sec0,
         ObjectNonce::from_bytes([0x83; 24]),
         &viewer_d,
@@ -994,10 +981,9 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
         0,
         None,
         DomainControlOp::RevokeWriteGrant { grant_id: wg_id },
-        Some(HistorySealV1::Inline(CanonicalSet::new(vec![
-            r0.record_id(),
-            r1.record_id(),
-        ]))),
+        Some(HistorySealV1::Inline(
+            BoundedCanonicalSet::try_new(vec![r0.record_id(), r1.record_id()]).expect("seal"),
+        )),
         &owner_d,
     );
     node.apply_domain_control(dc3).await.expect("c3");

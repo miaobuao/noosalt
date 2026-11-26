@@ -5,7 +5,7 @@ use peer_fabric::{FabricFacade, SpaceId};
 use serde::{Deserialize, Serialize};
 use space_vfs::{
     MemoryBackend, ReadOnlyBackend, SubtreeBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath,
-    VfsWritePolicy,
+    VfsSegment, VfsWritePolicy,
 };
 
 use super::manifest::{
@@ -19,7 +19,7 @@ use super::personal::{
     tombstone_personal_package_bookmark, upsert_personal_package_bookmark,
 };
 use super::sys_tree::SysTree;
-use crate::vfs::{LocalFsBackend, SpaceVfsBackend};
+use crate::vfs::{LocalFsBackend, SchemaVersionV1, SpaceVfsBackend};
 
 const MAX_CATALOG_SOURCE_CACHE_ENTRIES: usize = 256;
 const MAX_CACHED_ICON_DATA_URL_LEN: usize = 512 * 1024;
@@ -129,10 +129,6 @@ fn validate_and_clamp_approved_mounts(
     Ok(granted.into_values().collect())
 }
 
-fn default_schema_version() -> u64 {
-    1
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum PackageAvailabilityScope {
     Global,
@@ -157,10 +153,22 @@ pub struct UnitSummary {
     pub provides: Vec<String>,
 }
 
+/// Materialization state of an installed third-party package: makes `(materialized=true, dir=None)`
+/// and `(materialized=false, dir=Some(_))` unrepresentable.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PackageMaterialization {
+    Unmaterialized,
+    /// Versioned local staging directory under `/apps/pkg/<space>/<app_id>/` for atomic swap (D5).
+    Materialized {
+        dir: VfsSegment,
+    },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InstalledPackageRecord {
-    #[serde(default = "default_schema_version")]
-    pub schema_version: u64,
+    #[serde(default)]
+    pub schema_version: SchemaVersionV1,
     pub app_id: String,
     pub source_space_hex: String,
     pub source_path: String,
@@ -179,15 +187,26 @@ pub struct InstalledPackageRecord {
     pub approved_capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_source_meta_fingerprint: Option<String>,
-    pub materialized: bool,
-    /// Versioned local staging directory name under `/apps/pkg/<space>/<app_id>/` for atomic swap (D5).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub materialized_dir: Option<String>,
+    pub materialization: PackageMaterialization,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_icon_data_url: Option<String>,
 }
 
 impl InstalledPackageRecord {
+    pub fn is_materialized(&self) -> bool {
+        matches!(
+            self.materialization,
+            PackageMaterialization::Materialized { .. }
+        )
+    }
+
+    pub fn materialized_dir(&self) -> Option<&VfsSegment> {
+        match &self.materialization {
+            PackageMaterialization::Materialized { dir } => Some(dir),
+            PackageMaterialization::Unmaterialized => None,
+        }
+    }
+
     pub fn is_visible_in_space(&self, space_hex: &str) -> bool {
         self.availability == PackageAvailabilityScope::Global
             || self.source_space_hex == space_hex
@@ -206,21 +225,12 @@ impl InstalledPackageRecord {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 struct PackageRegistryDoc {
-    #[serde(default = "default_schema_version")]
-    schema_version: u64,
+    #[serde(default)]
+    schema_version: SchemaVersionV1,
     #[serde(default)]
     packages: Vec<InstalledPackageRecord>,
-}
-
-impl Default for PackageRegistryDoc {
-    fn default() -> Self {
-        Self {
-            schema_version: 1,
-            packages: Vec::new(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -282,7 +292,7 @@ pub(crate) async fn list_installed_unit_sources(
     let registry = load_registry(local_fs).await?;
     let mut out = Vec::new();
     for rec in registry.packages {
-        if rec.materialized
+        if rec.is_materialized()
             && rec.is_visible_in_space(&space_hex)
             && !is_reserved_system_package(&rec.app_id)
         {
@@ -334,15 +344,8 @@ fn pkg_install_root_hex(source_space_hex: &str, app_id: &str) -> Result<VfsPath,
 
 fn pkg_materialized_root(rec: &InstalledPackageRecord) -> Result<VfsPath, VfsError> {
     let base = pkg_install_root_hex(&rec.source_space_hex, &rec.app_id)?;
-    match rec
-        .materialized_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(dir) => base.join_segment(dir),
-        None => Ok(base),
-    }
+    let dir = rec.materialized_dir().ok_or(VfsError::NotFound)?;
+    Ok(base.join_validated_segment(dir))
 }
 
 fn intersect_approved_mounts(
@@ -426,10 +429,10 @@ pub(crate) async fn discover_builtin_app_ids(sys: &SysTree) -> Result<Vec<String
             && is_reserved_system_package(&entry.name)
         {
             let manifest_path = apps_dir
-                .join_segment(&entry.name)?
+                .join_validated_segment(&entry.name)
                 .join_segment("manifest.json")?;
             if backend.stat(&manifest_path).await.is_ok() {
-                ids.push(entry.name);
+                ids.push(entry.name.into_string());
             }
         }
     }
@@ -584,7 +587,7 @@ pub(crate) async fn verify_and_fingerprint_vfs_package(
                 return Err(VfsError::PermissionDenied);
             }
             let rel = if prefix.is_empty() {
-                entry.name.clone()
+                entry.name.as_str().to_owned()
             } else {
                 format!("{prefix}/{}", entry.name)
             };
@@ -607,7 +610,7 @@ pub(crate) async fn verify_and_fingerprint_vfs_package(
                 entry.size,
             ));
             if entry.kind == VfsNodeKind::Directory {
-                queue.push((dir.join_segment(&entry.name)?, rel));
+                queue.push((dir.join_validated_segment(&entry.name), rel));
             }
         }
     }
@@ -722,7 +725,7 @@ async fn load_installed_icon(
     {
         return Some(cached.clone());
     }
-    if rec.manifest.icon.is_none() || !rec.materialized {
+    if rec.manifest.icon.is_none() || !rec.is_materialized() {
         return None;
     }
     let pkg_root = pkg_materialized_root(rec).ok()?;
@@ -845,7 +848,7 @@ pub(crate) async fn reconcile_personal_packages(
             if existing.installed_at_ms > bm.installed_at_ms {
                 continue;
             }
-            existing_materialized = existing.materialized;
+            existing_materialized = existing.is_materialized();
             existing_prev_grants = Some(LocalPackageGrants {
                 availability: existing.availability,
                 enabled_spaces: existing.enabled_spaces.clone(),
@@ -971,7 +974,7 @@ pub(crate) async fn reconcile_personal_packages(
             .packages
             .retain(|r| !(r.source_space_hex == bm.source_space_hex && r.app_id == bm.app_id));
         registry.packages.push(InstalledPackageRecord {
-            schema_version: 1,
+            schema_version: SchemaVersionV1,
             app_id: bm.app_id,
             source_space_hex: bm.source_space_hex,
             source_path: bm.source_path,
@@ -984,8 +987,7 @@ pub(crate) async fn reconcile_personal_packages(
             space_approved_mounts: granted_space_mounts,
             approved_capabilities: granted_caps,
             installed_source_meta_fingerprint: current_fp,
-            materialized: false,
-            materialized_dir: None,
+            materialization: PackageMaterialization::Unmaterialized,
             cached_icon_data_url: cached_icon,
         });
         changed = true;
@@ -1057,7 +1059,7 @@ pub(crate) async fn list_catalog_packages(
                 && let Ok(parsed) =
                     read_space_source_meta_cached(&space_backend, space, &entry.name, cache).await
             {
-                space_sources.insert((space_hex.clone(), entry.name), parsed);
+                space_sources.insert((space_hex.clone(), entry.name.into_string()), parsed);
             }
         }
     }
@@ -1298,7 +1300,7 @@ async fn snapshot_verified_source_tree(
                 return Err(VfsError::PermissionDenied);
             }
             let rel = if prefix.is_empty() {
-                entry.name.clone()
+                entry.name.as_str().to_owned()
             } else {
                 format!("{prefix}/{}", entry.name)
             };
@@ -1313,7 +1315,7 @@ async fn snapshot_verified_source_tree(
                     all_files_versioned = false;
                 }
             }
-            let child_path = dir.join_segment(&entry.name)?;
+            let child_path = dir.join_validated_segment(&entry.name);
             match entry.kind {
                 VfsNodeKind::Directory => {
                     queue.push((child_path, rel.clone()));
@@ -1391,11 +1393,14 @@ async fn snapshot_verified_source_tree(
     Ok((src_mem, manifest, source_hash, meta_fp))
 }
 
-fn make_unique_stage_dir_name(fabric: &Arc<dyn FabricFacade>, source_hash: &str) -> String {
+fn make_unique_stage_dir_name(
+    fabric: &Arc<dyn FabricFacade>,
+    source_hash: &str,
+) -> Result<VfsSegment, VfsError> {
     let mut rand_bytes = [0u8; 4];
     fabric.fill_random(&mut rand_bytes);
     let prefix: String = source_hash.chars().take(20).collect();
-    format!("v-{prefix}-{}", hex::encode(rand_bytes))
+    VfsSegment::parse(&format!("v-{prefix}-{}", hex::encode(rand_bytes)))
 }
 
 async fn write_memory_tree_to_local_staged(
@@ -1432,22 +1437,21 @@ async fn write_memory_tree_to_local_staged(
 async fn prune_superseded_pkg_dirs(
     local_fs: &LocalFsBackend,
     base_root: &VfsPath,
-    active_dir_name: &str,
+    active_dir_name: &VfsSegment,
 ) {
     let Ok(entries) = local_fs.readdir(base_root).await else {
         return;
     };
     for entry in entries {
-        if entry.name == active_dir_name {
+        if &entry.name == active_dir_name {
             continue;
         }
-        if let Ok(stale) = base_root.join_segment(&entry.name) {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort post-commit cleanup of superseded package version files"
-            )]
-            let _ = local_fs.remove_tree(&stale).await;
-        }
+        let stale = base_root.join_validated_segment(&entry.name);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort post-commit cleanup of superseded package version files"
+        )]
+        let _ = local_fs.remove_tree(&stale).await;
     }
 }
 
@@ -1506,8 +1510,8 @@ pub(crate) async fn install_or_update_package(
     // D5: Write into an isolated unique versioned staging directory; NEVER wipe the currently active
     // materialized version before `save_registry` atomically switches the active pointer!
     let base_root = pkg_install_root_hex(&source_hex, app_id)?;
-    let stage_dir_name = make_unique_stage_dir_name(fabric, &source_hash);
-    let stage_root = base_root.join_segment(&stage_dir_name)?;
+    let stage_dir_name = make_unique_stage_dir_name(fabric, &source_hash)?;
+    let stage_root = base_root.join_validated_segment(&stage_dir_name);
     write_memory_tree_to_local_staged(&out_mem, local_fs, &stage_root).await?;
     let cached_icon =
         load_safe_icon_data_url(local_fs, &stage_root, manifest.icon.as_deref()).await;
@@ -1541,7 +1545,7 @@ pub(crate) async fn install_or_update_package(
     };
 
     let record = InstalledPackageRecord {
-        schema_version: 1,
+        schema_version: SchemaVersionV1,
         app_id: app_id.to_owned(),
         source_space_hex: source_hex.clone(),
         source_path: format!("/space/apps/{app_id}"),
@@ -1554,8 +1558,9 @@ pub(crate) async fn install_or_update_package(
         space_approved_mounts: space_approved_mounts.clone(),
         approved_capabilities: granted_caps.clone(),
         installed_source_meta_fingerprint: meta_fp.clone(),
-        materialized: true,
-        materialized_dir: Some(stage_dir_name.clone()),
+        materialization: PackageMaterialization::Materialized {
+            dir: stage_dir_name.clone(),
+        },
         cached_icon_data_url: cached_icon.clone(),
     };
 
@@ -1660,8 +1665,8 @@ async fn materialize_installed_package(
 
     let (out_mem, _) = build_app_sandboxed(src_mem, &VfsPath::root(), &manifest).await?;
     let base_root = pkg_install_root_hex(&rec.source_space_hex, &rec.app_id)?;
-    let stage_dir_name = make_unique_stage_dir_name(fabric, &source_hash);
-    let stage_root = base_root.join_segment(&stage_dir_name)?;
+    let stage_dir_name = make_unique_stage_dir_name(fabric, &source_hash)?;
+    let stage_root = base_root.join_validated_segment(&stage_dir_name);
     write_memory_tree_to_local_staged(&out_mem, local_fs, &stage_root).await?;
     let cached_icon =
         load_safe_icon_data_url(local_fs, &stage_root, manifest.icon.as_deref()).await;
@@ -1670,8 +1675,9 @@ async fn materialize_installed_package(
     let mut updated = rec;
     updated.manifest = manifest;
     updated.installed_source_meta_fingerprint = meta_fp;
-    updated.materialized = true;
-    updated.materialized_dir = Some(stage_dir_name.clone());
+    updated.materialization = PackageMaterialization::Materialized {
+        dir: stage_dir_name.clone(),
+    };
     updated.cached_icon_data_url = cached_icon;
     doc.packages.retain(|r| {
         !(r.source_space_hex == updated.source_space_hex && r.app_id == updated.app_id)
@@ -1787,7 +1793,7 @@ pub(crate) async fn resolve_runnable_package(
         }
     };
 
-    if !rec.materialized {
+    if !rec.is_materialized() {
         rec = materialize_installed_package(fabric, local_fs, cache, rec).await?;
     }
 

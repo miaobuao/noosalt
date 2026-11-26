@@ -4,7 +4,7 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 
-use crate::VfsPath;
+use crate::{VfsPath, VfsSegment};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub type ScopedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -31,6 +31,56 @@ pub enum VfsLogMutationOp {
     Redact,
 }
 
+/// Validated creation flags for VFS `AppendLog` nodes (Plan 9 `QTTMP` + `NO_COMPRESS`).
+/// Rejects undefined bit patterns at construction and deserialization.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct VfsLogFlags(u8);
+
+impl VfsLogFlags {
+    pub const EMPTY: Self = Self(0);
+    pub const TMP: Self = Self(0x04);
+    pub const NO_COMPRESS: Self = Self(0x08);
+    pub const VALID_MASK: u8 = Self::TMP.0 | Self::NO_COMPRESS.0;
+
+    pub const fn from_bits(bits: u8) -> Result<Self, VfsError> {
+        if (bits & !Self::VALID_MASK) != 0 {
+            return Err(VfsError::Unsupported);
+        }
+        Ok(Self(bits))
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for VfsLogFlags {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = u8::deserialize(deserializer)?;
+        Self::from_bits(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Mutually exclusive content state for a projected `AppendLog` event.
+/// Makes redacted events carrying plaintext bodies, or active events missing bodies, unrepresentable.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum VfsLogEventContent {
+    Active(Vec<u8>),
+    Redacted,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VfsLogEvent {
     pub subkey_owner_hex: String,
@@ -40,9 +90,24 @@ pub struct VfsLogEvent {
     pub storage_epoch: u64,
     pub latest_record_hex: String,
     pub active_record_hexes: Vec<String>,
-    pub body: Option<Vec<u8>>,
-    pub redacted: bool,
-    pub has_conflict: bool,
+    pub content: VfsLogEventContent,
+}
+
+impl VfsLogEvent {
+    pub fn body(&self) -> Option<&[u8]> {
+        match &self.content {
+            VfsLogEventContent::Active(bytes) => Some(bytes.as_slice()),
+            VfsLogEventContent::Redacted => None,
+        }
+    }
+
+    pub const fn is_redacted(&self) -> bool {
+        matches!(self.content, VfsLogEventContent::Redacted)
+    }
+
+    pub fn has_conflict(&self) -> bool {
+        !self.is_redacted() && self.active_record_hexes.len() > 1
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -148,7 +213,7 @@ pub struct VfsStat {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VfsDirEntry {
-    pub name: String,
+    pub name: VfsSegment,
     pub kind: VfsNodeKind,
     pub size: u64,
     pub readonly: bool,
@@ -171,11 +236,58 @@ pub struct VfsFileVersion {
     pub parent_count: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct VfsReadChunk {
-    pub data: Vec<u8>,
-    pub total_size: u64,
-    pub eof: bool,
+    data: Vec<u8>,
+    total_size: u64,
+    eof: bool,
+}
+
+impl VfsReadChunk {
+    pub fn new(data: Vec<u8>, total_size: u64, eof: bool) -> Result<Self, VfsError> {
+        if (data.len() as u64) > total_size {
+            return Err(VfsError::InvalidInput(
+                "read chunk data length exceeds total_size".into(),
+            ));
+        }
+        Ok(Self {
+            data,
+            total_size,
+            eof,
+        })
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
+    pub const fn total_size(&self) -> u64 {
+        self.total_size
+    }
+
+    pub const fn eof(&self) -> bool {
+        self.eof
+    }
+}
+
+impl<'de> Deserialize<'de> for VfsReadChunk {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawVfsReadChunk {
+            data: Vec<u8>,
+            total_size: u64,
+            eof: bool,
+        }
+        let raw = RawVfsReadChunk::deserialize(deserializer)?;
+        Self::new(raw.data, raw.total_size, raw.eof).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -264,11 +376,7 @@ pub trait VfsBackend: Send + Sync {
                     .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
                     .min(bytes.len())
             };
-            Ok(VfsReadChunk {
-                data: bytes[start..end].to_vec(),
-                total_size,
-                eof: end >= bytes.len(),
-            })
+            VfsReadChunk::new(bytes[start..end].to_vec(), total_size, end >= bytes.len())
         })
     }
 
@@ -344,7 +452,7 @@ pub trait VfsBackend: Send + Sync {
     fn create_log<'a>(
         &'a self,
         path: &'a VfsPath,
-        _flags: u8,
+        _flags: VfsLogFlags,
     ) -> ScopedFuture<'a, Result<(), VfsError>> {
         let _ = path;
         Box::pin(async { Err(VfsError::Unsupported) })

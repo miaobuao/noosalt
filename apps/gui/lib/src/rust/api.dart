@@ -375,8 +375,7 @@ Future<CommittedOpenDto> sysCommitOpen({
   required String action,
   required String targetAppId,
   String? targetSourceSpaceHex,
-  BindingScopeDto? saveBindingScope,
-  BindingMatchKindDto? saveBindingMatchKind,
+  SaveBindingSpecDto? saveBinding,
 }) => GuiBridgeLib.instance.api.crateApiSysCommitOpen(
   nodeId: nodeId,
   callerPid: callerPid,
@@ -385,8 +384,7 @@ Future<CommittedOpenDto> sysCommitOpen({
   action: action,
   targetAppId: targetAppId,
   targetSourceSpaceHex: targetSourceSpaceHex,
-  saveBindingScope: saveBindingScope,
-  saveBindingMatchKind: saveBindingMatchKind,
+  saveBinding: saveBinding,
 );
 
 Future<OpenTargetDto> sysCommitSaveAs({
@@ -888,16 +886,14 @@ Future<List<MemberDto>> membersList({
 Future<InvitationCreatedDto> membersCreateInvitation({
   required BigInt nodeId,
   required BigInt pid,
-  required MemberRoleDto role,
-  String? expectedUserHex,
-  int? maxUses,
+  required GrantableRoleDto role,
+  required GrantAudienceSpecDto audience,
   BigInt? expiresAtUnixSecs,
 }) => GuiBridgeLib.instance.api.crateApiMembersCreateInvitation(
   nodeId: nodeId,
   pid: pid,
   role: role,
-  expectedUserHex: expectedUserHex,
-  maxUses: maxUses,
+  audience: audience,
   expiresAtUnixSecs: expiresAtUnixSecs,
 );
 

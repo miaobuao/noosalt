@@ -16,18 +16,31 @@ impl From<model::ServiceConnectionInfo> for ServiceConnectionInfoDto {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BinaryAttachmentDto {
+    pub key: String,
+    pub payload: Vec<u8>,
+}
+
+impl From<model::BinaryAttachment> for BinaryAttachmentDto {
+    fn from(v: model::BinaryAttachment) -> Self {
+        Self {
+            key: v.key,
+            payload: v.payload,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceCallResponseDto {
     pub result_json: String,
-    pub binary_payload: Option<Vec<u8>>,
-    pub binary_key: Option<String>,
+    pub binary: Option<BinaryAttachmentDto>,
 }
 
 impl From<model::ServiceCallResponse> for ServiceCallResponseDto {
     fn from(v: model::ServiceCallResponse) -> Self {
         Self {
             result_json: v.result_json,
-            binary_payload: v.binary_payload,
-            binary_key: v.binary_key,
+            binary: v.binary.map(Into::into),
         }
     }
 }

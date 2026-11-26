@@ -23,22 +23,25 @@ mod kani_proofs;
 pub use blob_compression::{
     BLOB_MIN_COMPRESS_BYTES, BLOB_MIN_SAVINGS_BYTES, BLOB_PROBE_MAX_RATIO_PERCENT,
     BLOB_PROBE_SLICE_BYTES, BLOB_PROBE_THRESHOLD_BYTES, BLOB_ZSTD_MAX_WINDOW_LOG,
-    BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1, MAX_CHUNK_BYTES,
-    compress_blob_chunk, decompress_blob_chunk_exact,
+    BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1, ChunkLogicalLen,
+    CompressedChunk, MAX_CHUNK_BYTES, MAX_CHUNK_BYTES_U32, compress_blob_chunk,
+    decompress_blob_chunk_exact,
 };
 pub use cbor::{Decoder, Encoder, MAX_DECODE_PREALLOC_BYTES, SchemaVersion, WireValue};
 pub use crypto::{
-    AeadBox, DomainIndexKey, FastCdcSplit, HpkeBox, HpkeKeyPair, PhaseSecret, SigningKeyPair,
-    SymmetricKey, aead_decrypt, aead_encrypt, derive_chunk_fingerprint, derive_content_hash,
+    AEAD_TAG_BYTES, AeadBox, DomainIndexKey, FastCdcSplit, HpkeBox, HpkeKeyPair,
+    MAX_AEAD_CIPHERTEXT_BYTES, MAX_HPKE_CIPHERTEXT_BYTES, PhaseSecret, SigningKeyPair,
+    SymmetricKey, aead_decrypt, aead_decrypt_detached, aead_encrypt, derive_content_hash,
     derive_object_id, derive_phase_secret_commit, derive_record_aad, derive_record_id,
     derive_record_sig_msg, derive_subkey_id, derive_topic_keys, domain_separated_hash, hpke_seal,
     split_fastcdc, verify_ed25519,
 };
 pub use error::{CoreError, DecodeError};
 pub use ids::{
-    AccessDomainId, BlobChunkId, ByteOrderedId, CanonicalSet, ChunkFingerprint, ContentHash,
-    DeviceId, DeviceRef, DomainControlId, Ed25519Signature, EndpointId, GroupId, HpkePublicKey,
-    IdentityProfileId, InvitationId, ObjectId, ObjectNonce, OperationId, PairingCeremonyId,
-    ProtocolProfileId, RecordId, RecoveryCardId, RecoveryPublicKey, SpaceId, StorageEpoch,
-    SubkeyId, TopicId, TypeId, UserId, WriteGrantId,
+    AccessDomainId, BlobChunkId, BoundedCanonicalSet, ByteOrderedId, CanonicalSet,
+    ChunkFingerprint, ContentHash, DeviceId, DeviceRef, DomainControlId, Ed25519Signature,
+    Ed25519VerifyingId, EndpointId, GroupId, HpkePublicKey, IdentityProfileId, InvitationId,
+    ObjectId, ObjectNonce, OperationId, PairingCeremonyId, ProtocolProfileId, RecordId,
+    RecoveryCardId, RecoveryPublicKey, SpaceId, StorageEpoch, SubkeyId, TopicId, TypeId, UserId,
+    WriteGrantId,
 };

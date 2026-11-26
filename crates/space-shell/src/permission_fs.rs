@@ -50,71 +50,63 @@ impl FsOperation {
 }
 
 /// Per-execution filesystem permission policy applied by [`PermissionFsBackend`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ShellFsPolicy {
-    /// Allows mutations anywhere permitted by the underlying `Namespace`.
-    pub allow_writes: bool,
-    /// Allows mutations inside `/tmp/*` even when `allow_writes` is `false`.
-    pub allow_tmp_writes: bool,
-}
-
-impl Default for ShellFsPolicy {
-    fn default() -> Self {
-        Self::read_write()
-    }
+///
+/// The 3-variant enum eliminates the contradictory `(allow_writes: true, allow_tmp_writes: false)`
+/// state that a pair of booleans could represent.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ShellFsPolicy {
+    /// Full read-write access (subject to underlying VFS mount & write policies).
+    #[default]
+    ReadWrite,
+    /// Strict fail-closed read-only policy: denies all writes including `/tmp`.
+    ReadOnly,
+    /// Denies persistent workspace writes while allowing ephemeral writes under `/tmp`.
+    ReadOnlyWithTmp,
 }
 
 impl ShellFsPolicy {
-    const BIT_ALLOW_WRITES: u8 = 1 << 0;
-    const BIT_ALLOW_TMP_WRITES: u8 = 1 << 1;
+    const TAG_READ_ONLY: u8 = 0;
+    const TAG_READ_WRITE: u8 = 1;
+    const TAG_READ_ONLY_WITH_TMP: u8 = 2;
 
     /// Full read-write access (subject to underlying VFS mount & write policies).
     pub const fn read_write() -> Self {
-        Self {
-            allow_writes: true,
-            allow_tmp_writes: true,
-        }
+        Self::ReadWrite
     }
 
     /// Strict fail-closed read-only policy: denies all writes including `/tmp`.
     pub const fn read_only() -> Self {
-        Self {
-            allow_writes: false,
-            allow_tmp_writes: false,
-        }
+        Self::ReadOnly
     }
 
     /// Denies persistent workspace writes while allowing ephemeral writes under `/tmp`.
     pub const fn read_only_with_tmp() -> Self {
-        Self {
-            allow_writes: false,
-            allow_tmp_writes: true,
-        }
+        Self::ReadOnlyWithTmp
     }
 
     /// Returns `true` if a mutation targeting `path` is permitted by this policy.
     pub fn is_write_allowed(&self, path: &Path) -> bool {
-        if self.allow_writes {
-            return true;
+        match self {
+            Self::ReadWrite => true,
+            Self::ReadOnly => false,
+            Self::ReadOnlyWithTmp => is_tmp_path(&normalize_path(path)),
         }
-        self.allow_tmp_writes && is_tmp_path(&normalize_path(path))
     }
 
-    const fn to_bits(self) -> u8 {
-        let mut bits = 0u8;
-        if self.allow_writes {
-            bits |= Self::BIT_ALLOW_WRITES;
+    const fn to_tag(self) -> u8 {
+        match self {
+            Self::ReadOnly => Self::TAG_READ_ONLY,
+            Self::ReadWrite => Self::TAG_READ_WRITE,
+            Self::ReadOnlyWithTmp => Self::TAG_READ_ONLY_WITH_TMP,
         }
-        if self.allow_tmp_writes {
-            bits |= Self::BIT_ALLOW_TMP_WRITES;
-        }
-        bits
     }
 
-    const fn from_bits(bits: u8) -> Self {
-        Self {
-            allow_writes: (bits & Self::BIT_ALLOW_WRITES) != 0,
-            allow_tmp_writes: (bits & Self::BIT_ALLOW_TMP_WRITES) != 0,
+    const fn from_tag(tag: u8) -> Self {
+        match tag {
+            Self::TAG_READ_WRITE => Self::ReadWrite,
+            Self::TAG_READ_ONLY_WITH_TMP => Self::ReadOnlyWithTmp,
+            // Fail closed on any unexpected tag value.
+            _ => Self::ReadOnly,
         }
     }
 }
@@ -122,26 +114,26 @@ impl ShellFsPolicy {
 /// Shared atomic handle allowing per-command policy switching on a persistent `ShellSession`.
 #[derive(Clone, Debug)]
 pub struct ShellFsPolicyHandle {
-    bits: Arc<AtomicU8>,
+    tag: Arc<AtomicU8>,
 }
 
 impl ShellFsPolicyHandle {
     pub fn new(policy: ShellFsPolicy) -> Self {
         Self {
-            bits: Arc::new(AtomicU8::new(policy.to_bits())),
+            tag: Arc::new(AtomicU8::new(policy.to_tag())),
         }
     }
 
     pub fn read_write() -> Self {
-        Self::new(ShellFsPolicy::read_write())
+        Self::new(ShellFsPolicy::ReadWrite)
     }
 
     pub fn get(&self) -> ShellFsPolicy {
-        ShellFsPolicy::from_bits(self.bits.load(Ordering::SeqCst))
+        ShellFsPolicy::from_tag(self.tag.load(Ordering::SeqCst))
     }
 
     pub fn set(&self, policy: ShellFsPolicy) {
-        self.bits.store(policy.to_bits(), Ordering::SeqCst);
+        self.tag.store(policy.to_tag(), Ordering::SeqCst);
     }
 
     pub fn is_write_allowed(&self, path: &Path) -> bool {
@@ -150,9 +142,9 @@ impl ShellFsPolicyHandle {
 
     /// Temporarily overrides the policy until the returned guard is dropped.
     pub fn scoped_override(&self, policy: ShellFsPolicy) -> PolicyRestoreGuard {
-        let previous = self.bits.swap(policy.to_bits(), Ordering::SeqCst);
+        let previous = ShellFsPolicy::from_tag(self.tag.swap(policy.to_tag(), Ordering::SeqCst));
         PolicyRestoreGuard {
-            bits: Arc::clone(&self.bits),
+            tag: Arc::clone(&self.tag),
             previous,
         }
     }
@@ -160,13 +152,13 @@ impl ShellFsPolicyHandle {
 
 /// Restores the prior [`ShellFsPolicy`] when dropped (including on cancellation or panic).
 pub struct PolicyRestoreGuard {
-    bits: Arc<AtomicU8>,
-    previous: u8,
+    tag: Arc<AtomicU8>,
+    previous: ShellFsPolicy,
 }
 
 impl Drop for PolicyRestoreGuard {
     fn drop(&mut self) {
-        self.bits.store(self.previous, Ordering::SeqCst);
+        self.tag.store(self.previous.to_tag(), Ordering::SeqCst);
     }
 }
 

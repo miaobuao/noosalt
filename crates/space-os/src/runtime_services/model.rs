@@ -1,10 +1,21 @@
+use std::num::{NonZeroU32, NonZeroU64};
+
 use super::error::ClientError;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LockState {
     Locked,
-    Locking,
     Unlocked,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NodeIdentityState {
+    Uninitialized,
+    Locked,
+    Unlocked {
+        user_hex: String,
+        device_hex: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,26 +26,23 @@ pub enum MemberRole {
     Viewer,
 }
 
+/// Non-owner role that can be granted via invitations, grants, or role changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrantableRoleKind {
+    Manager,
+    Editor,
+    Viewer,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryKind {
     Directory,
     File,
     AppendLog,
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ApproverPairingPhaseKind {
-    Offered,
-    Challenged,
-    Verified,
-    Approved,
-    Rejected,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnrolleePairingPhaseKind {
-    Initialized,
     ApproverVerified,
     Enrolled,
     Rejected,
@@ -42,7 +50,6 @@ pub enum EnrolleePairingPhaseKind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InvitationPhaseKind {
-    Imported,
     Admitted,
     PendingHost,
     Rejected,
@@ -51,15 +58,12 @@ pub enum InvitationPhaseKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WatchEventKind {
     HostChanged,
-    OperationUpdated,
     DomainConverged,
-    DomainSyncProgress,
     SpaceChanged,
     ResourceUpdated,
     OutboxUpdated,
     PairingUpdated,
     InvitationUpdated,
-    PeerSynced,
     LocalRetired,
 }
 
@@ -71,12 +75,6 @@ pub enum DomainSyncPhaseKind {
     Connecting,
     SyncingMetadata,
     SyncingBodies,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GrantAudienceKind {
-    Targeted,
-    Open,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,20 +109,24 @@ pub struct RecoveryCardPreview {
     pub hint: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceStatusKind {
+    ManagementHost,
+    Active,
+    Retired,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceInfo {
     pub device_hex: String,
     pub endpoint_hex: String,
     pub is_local: bool,
-    pub is_management_host: bool,
-    pub is_retired: bool,
+    pub status: DeviceStatusKind,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagementActionResult {
-    pub executed: bool,
-    pub control_hex: Option<String>,
-    pub operation_hex: Option<String>,
+    pub control_hex: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -133,16 +135,13 @@ pub struct NodeInit {
     pub user_hex: String,
     pub device_hex: String,
     pub endpoint_hex: String,
-    pub recovery_out: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodeStatus {
     pub node_id: u64,
     pub store_hex: String,
-    pub lock_state: LockState,
-    pub user_hex: Option<String>,
-    pub device_hex: Option<String>,
+    pub identity: NodeIdentityState,
     pub endpoint_hex: String,
     pub addrs: Vec<String>,
 }
@@ -154,7 +153,7 @@ pub struct SpaceInfo {
     pub root_resource_hex: String,
     pub name: String,
     pub owner_hex: String,
-    pub role: MemberRole,
+    pub role: Option<MemberRole>,
     pub member_count: u64,
     pub crypto_ready: bool,
     pub is_personal: bool,
@@ -165,7 +164,6 @@ pub struct SpaceInfo {
 pub struct MemberInfo {
     pub user_hex: String,
     pub role: MemberRole,
-    pub is_owner: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -192,12 +190,29 @@ pub struct EnrolleePairingInfo {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PairingCandidateInfo {
+    pub user_hex: String,
+    pub device_hex: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ApproverPairingStateInfo {
+    Offered,
+    Verified {
+        candidate: PairingCandidateInfo,
+    },
+    Approved {
+        candidate: PairingCandidateInfo,
+    },
+    Rejected {
+        candidate: Option<PairingCandidateInfo>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApproverPairingInfo {
     pub ceremony_hex: String,
-    pub phase: ApproverPairingPhaseKind,
-    pub verified: bool,
-    pub candidate_user_hex: Option<String>,
-    pub candidate_device_hex: Option<String>,
+    pub state: ApproverPairingStateInfo,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -221,11 +236,25 @@ pub struct PendingInvitationInfo {
     pub domain_hex: String,
     pub space_hex: Option<String>,
     pub hint_space_name: Option<String>,
-    pub role: MemberRole,
+    pub role: GrantableRoleKind,
     pub include_history: bool,
     pub phase: InvitationPhaseKind,
-    pub expires_at_unix_secs: Option<u64>,
+    pub expires_at_unix_secs: Option<NonZeroU64>,
     pub inviter_hex: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GrantAudienceInfo {
+    Targeted { user_hex: String },
+    Open { max_uses: Option<NonZeroU32> },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrantLifecycleKind {
+    Active,
+    Revoked,
+    Exhausted,
+    Expired,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -234,16 +263,12 @@ pub struct SpaceGrantInfo {
     pub domain_hex: String,
     pub space_hex: Option<String>,
     pub issuer_hex: String,
-    pub role: MemberRole,
+    pub role: GrantableRoleKind,
     pub include_history: bool,
-    pub audience_kind: GrantAudienceKind,
-    pub target_user_hex: Option<String>,
-    pub max_uses: Option<u32>,
-    pub expires_at_unix_secs: Option<u64>,
+    pub audience: GrantAudienceInfo,
+    pub expires_at_unix_secs: Option<NonZeroU64>,
     pub uses: u32,
-    pub revoked: bool,
-    pub expired: bool,
-    pub exhausted: bool,
+    pub lifecycle: GrantLifecycleKind,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -275,10 +300,15 @@ pub struct ServiceConnectionInfo {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BinaryAttachment {
+    pub key: String,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceCallResponse {
     pub result_json: String,
-    pub binary_payload: Option<Vec<u8>>,
-    pub binary_key: Option<String>,
+    pub binary: Option<BinaryAttachment>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -327,6 +357,12 @@ pub enum VfsLogMutationOpInfo {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VfsLogEventContentInfo {
+    Active(Vec<u8>),
+    Redacted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VfsLogEventInfo {
     pub subkey_owner_hex: String,
     pub subkey_nonce_hex: String,
@@ -335,9 +371,24 @@ pub struct VfsLogEventInfo {
     pub storage_epoch: u64,
     pub latest_record_hex: String,
     pub active_record_hexes: Vec<String>,
-    pub body: Option<Vec<u8>>,
-    pub redacted: bool,
-    pub has_conflict: bool,
+    pub content: VfsLogEventContentInfo,
+}
+
+impl VfsLogEventInfo {
+    pub fn body(&self) -> Option<&[u8]> {
+        match &self.content {
+            VfsLogEventContentInfo::Active(bytes) => Some(bytes.as_slice()),
+            VfsLogEventContentInfo::Redacted => None,
+        }
+    }
+
+    pub const fn is_redacted(&self) -> bool {
+        matches!(self.content, VfsLogEventContentInfo::Redacted)
+    }
+
+    pub fn has_conflict(&self) -> bool {
+        !self.is_redacted() && self.active_record_hexes.len() > 1
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -568,6 +619,12 @@ pub enum BindingMatchKindInfo {
     MimeFamily,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SaveBindingSpec {
+    pub scope: BindingScopeKind,
+    pub match_kind: BindingMatchKindInfo,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BindingEntryInfo {
     pub scope: BindingScopeKind,
@@ -598,11 +655,23 @@ pub struct OpenHandlerCandidateInfo {
     pub match_reason: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OpenDecisionKind {
-    AutoLaunch,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageTargetInfo {
+    pub app_id: String,
+    pub source_space_hex: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OpenDecisionInfo {
+    AutoLaunch(PackageTargetInfo),
     Choose,
     NoHandler,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveOpenPreferenceInfo {
+    pub scope: BindingScopeKind,
+    pub target: PackageTargetInfo,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -613,20 +682,29 @@ pub struct OpenResolutionInfo {
     pub extension: String,
     pub action: String,
     pub writable: bool,
-    pub decision: OpenDecisionKind,
-    pub auto_app_id: Option<String>,
-    pub auto_source_space_hex: Option<String>,
-    pub active_pref_scope: Option<BindingScopeKind>,
-    pub active_pref_app_id: Option<String>,
-    pub active_pref_source_space_hex: Option<String>,
+    pub decision: OpenDecisionInfo,
+    pub active_pref: Option<ActiveOpenPreferenceInfo>,
     pub candidates: Vec<OpenHandlerCandidateInfo>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommittedOpenOutcome {
+    ReusedExisting { pid: u64 },
+    SpawnedNew(Box<LaunchedProcessInfo>),
+}
+
+impl CommittedOpenOutcome {
+    pub fn pid(&self) -> u64 {
+        match self {
+            Self::ReusedExisting { pid } => *pid,
+            Self::SpawnedNew(launched) => launched.pid,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommittedOpenInfo {
-    pub reused_existing: bool,
-    pub launched: Option<LaunchedProcessInfo>,
-    pub pid: u64,
+    pub outcome: CommittedOpenOutcome,
     pub target: OpenTargetInfo,
 }
 
@@ -684,23 +762,21 @@ pub struct ShellExecInfo {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ShellPtyStatusKind {
+pub enum ShellPtyStatusInfo {
     Idle,
-    Exited,
+    Exited { exit_code: i32 },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShellPtyOpenInfo {
     pub pty_id: u64,
-    pub status: ShellPtyStatusKind,
-    pub exit_code: Option<i32>,
+    pub status: ShellPtyStatusInfo,
     pub output: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShellPtyPollInfo {
-    pub status: ShellPtyStatusKind,
-    pub exit_code: Option<i32>,
+    pub status: ShellPtyStatusInfo,
     pub output: Vec<u8>,
 }
 
@@ -735,14 +811,24 @@ pub struct ClientPreferences {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountIdentityInfo {
+    pub user_hex: String,
+    pub device_hex: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AccountNodeState {
+    Closed,
+    Open { node_id: u64 },
+    Failed { error: ClientError },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AccountSessionInfo {
     pub account_id: String,
     pub label: Option<String>,
-    pub user_hex: Option<String>,
-    pub device_hex: Option<String>,
-    pub node_id: Option<u64>,
-    pub open_error_code: Option<super::error::ClientErrorCode>,
-    pub open_error: Option<String>,
+    pub identity: Option<AccountIdentityInfo>,
+    pub node_state: AccountNodeState,
     pub created_at_ms: u64,
 }
 

@@ -3,10 +3,11 @@
 //! (including silent Gossip drops with zero `Lagged`, network partitions, and crash/restart).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use replica_kernel::{BlobChunkId, EndpointId, TopicId};
+use replica_kernel::{BlobChunkId, EndpointId, TopicId, domain_separated_hash};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use zeroize::Zeroizing;
 
@@ -19,9 +20,8 @@ use crate::hal::{
 // ==================== In-Memory ByteStream Pair ====================
 
 struct ChannelByteStream {
-    tx: mpsc::UnboundedSender<Bytes>,
-    rx: AsyncMutex<mpsc::UnboundedReceiver<Bytes>>,
-    closed: Mutex<bool>,
+    tx: Mutex<Option<mpsc::UnboundedSender<Bytes>>>,
+    rx: AsyncMutex<Option<mpsc::UnboundedReceiver<Bytes>>>,
 }
 
 impl ChannelByteStream {
@@ -29,14 +29,12 @@ impl ChannelByteStream {
         let (tx_a, rx_b) = mpsc::unbounded_channel();
         let (tx_b, rx_a) = mpsc::unbounded_channel();
         let a = Self {
-            tx: tx_a,
-            rx: AsyncMutex::new(rx_a),
-            closed: Mutex::new(false),
+            tx: Mutex::new(Some(tx_a)),
+            rx: AsyncMutex::new(Some(rx_a)),
         };
         let b = Self {
-            tx: tx_b,
-            rx: AsyncMutex::new(rx_b),
-            closed: Mutex::new(false),
+            tx: Mutex::new(Some(tx_b)),
+            rx: AsyncMutex::new(Some(rx_b)),
         };
         (Box::new(a), Box::new(b))
     }
@@ -45,31 +43,53 @@ impl ChannelByteStream {
 impl ByteStream for ChannelByteStream {
     fn send_frame(&self, frame: Bytes) -> HalFuture<'_, Result<(), HalError>> {
         Box::pin(async move {
-            let is_closed = self.closed.lock().map(|g| *g).unwrap_or(true);
-            if is_closed {
+            let guard = self.tx.lock().map_err(|_| HalError::Closed)?;
+            let Some(tx) = guard.as_ref() else {
                 return Err(HalError::Closed);
-            }
-            self.tx.send(frame).map_err(|_| HalError::Closed)
+            };
+            tx.send(frame).map_err(|_| HalError::Closed)
         })
     }
 
     fn recv_frame(&self) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
         Box::pin(async move {
-            let mut rx = self.rx.lock().await;
-            Ok(rx.recv().await)
+            let mut rx_guard = self.rx.lock().await;
+            let Some(rx) = rx_guard.as_mut() else {
+                return Ok(None);
+            };
+            let item = rx.recv().await;
+            if item.is_none() {
+                *rx_guard = None;
+            }
+            Ok(item)
         })
     }
 
     fn close(&self) -> HalFuture<'_, ()> {
         Box::pin(async move {
-            if let Ok(mut g) = self.closed.lock() {
-                *g = true;
+            if let Ok(mut tx_guard) = self.tx.lock() {
+                // Dropping `tx` immediately unblocks the remote peer's `recv_frame()` with `Ok(None)`.
+                *tx_guard = None;
+            }
+            let mut rx_guard = self.rx.lock().await;
+            if let Some(mut rx) = rx_guard.take() {
+                rx.close();
             }
         })
     }
 }
 
 // ==================== In-Memory Raw Network Hub ====================
+
+/// Symmetric canonical pair of endpoints, making asymmetric partitions/drops unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct UnorderedEndpointPair(EndpointId, EndpointId);
+
+impl UnorderedEndpointPair {
+    fn new(a: EndpointId, b: EndpointId) -> Self {
+        if a <= b { Self(a, b) } else { Self(b, a) }
+    }
+}
 
 struct HubNode {
     mesh_tx: mpsc::UnboundedSender<MeshEvent>,
@@ -80,10 +100,10 @@ struct HubNode {
 #[derive(Default)]
 struct HubState {
     nodes: BTreeMap<EndpointId, HubNode>,
-    /// Directed pairs `(from, to)` that are currently network-partitioned (blocks streams & gossip).
-    partitioned: BTreeSet<(EndpointId, EndpointId)>,
-    /// When true for `(from, to)`, Gossip messages are SILENTLY dropped with ZERO `Lagged` event!
-    silent_gossip_drop: BTreeSet<(EndpointId, EndpointId)>,
+    /// Symmetric endpoint pairs that are currently network-partitioned (blocks streams & gossip).
+    partitioned: BTreeSet<UnorderedEndpointPair>,
+    /// When present, Gossip messages between the pair are SILENTLY dropped with ZERO `Lagged` event!
+    silent_gossip_drop: BTreeSet<UnorderedEndpointPair>,
     /// Counters for assertions (e.g. verifying zero redundant Sync streams!).
     streams_opened: BTreeMap<(EndpointId, EndpointId), u64>,
     gossip_dropped_count: u64,
@@ -124,12 +144,11 @@ impl InMemoryNetHub {
     /// Simulates bidirectional network partition between `a` and `b`.
     pub fn set_partition(&self, a: EndpointId, b: EndpointId, partitioned: bool) {
         if let Ok(mut st) = self.state.lock() {
+            let pair = UnorderedEndpointPair::new(a, b);
             if partitioned {
-                st.partitioned.insert((a, b));
-                st.partitioned.insert((b, a));
+                st.partitioned.insert(pair);
             } else {
-                st.partitioned.remove(&(a, b));
-                st.partitioned.remove(&(b, a));
+                st.partitioned.remove(&pair);
             }
         }
     }
@@ -137,12 +156,11 @@ impl InMemoryNetHub {
     /// Injects silent Gossip frame drops between `a` and `b` with ZERO `Lagged` notification!
     pub fn set_silent_gossip_drop(&self, a: EndpointId, b: EndpointId, drop: bool) {
         if let Ok(mut st) = self.state.lock() {
+            let pair = UnorderedEndpointPair::new(a, b);
             if drop {
-                st.silent_gossip_drop.insert((a, b));
-                st.silent_gossip_drop.insert((b, a));
+                st.silent_gossip_drop.insert(pair);
             } else {
-                st.silent_gossip_drop.remove(&(a, b));
-                st.silent_gossip_drop.remove(&(b, a));
+                st.silent_gossip_drop.remove(&pair);
             }
         }
     }
@@ -207,7 +225,10 @@ impl RawNetPort for InMemoryRawNet {
                     .map(|(id, _)| *id)
                     .collect();
                 for peer in peers {
-                    if st.partitioned.contains(&(self.endpoint, peer)) {
+                    if st
+                        .partitioned
+                        .contains(&UnorderedEndpointPair::new(self.endpoint, peer))
+                    {
                         continue;
                     }
                     if let Some(p) = st.nodes.get(&peer) {
@@ -254,7 +275,19 @@ impl RawNetPort for InMemoryRawNet {
                 ));
             }
             let mut deliveries = Vec::new();
-            if let Ok(mut st) = self.hub.state.lock() {
+            {
+                let mut st = self
+                    .hub
+                    .state
+                    .lock()
+                    .map_err(|_| HalError::Net("hub lock poisoned".into()))?;
+                let joined = st
+                    .nodes
+                    .get(&self.endpoint)
+                    .is_some_and(|me| me.topics.contains(&topic));
+                if !joined {
+                    return Err(HalError::Net("topic not joined".into()));
+                }
                 let peers: Vec<EndpointId> = st
                     .nodes
                     .iter()
@@ -262,10 +295,11 @@ impl RawNetPort for InMemoryRawNet {
                     .map(|(id, _)| *id)
                     .collect();
                 for peer in peers {
-                    if st.partitioned.contains(&(self.endpoint, peer)) {
+                    let pair = UnorderedEndpointPair::new(self.endpoint, peer);
+                    if st.partitioned.contains(&pair) {
                         continue;
                     }
-                    if st.silent_gossip_drop.contains(&(self.endpoint, peer)) {
+                    if st.silent_gossip_drop.contains(&pair) {
                         // Silently drop with ZERO Lagged event!
                         st.gossip_dropped_count = st.gossip_dropped_count.saturating_add(1);
                         continue;
@@ -313,7 +347,10 @@ impl RawNetPort for InMemoryRawNet {
                     .state
                     .lock()
                     .map_err(|_| HalError::Net("hub lock poisoned".into()))?;
-                if st.partitioned.contains(&(self.endpoint, peer)) {
+                if st
+                    .partitioned
+                    .contains(&UnorderedEndpointPair::new(self.endpoint, peer))
+                {
                     return Err(HalError::Net("network partitioned".into()));
                 }
                 let tx = st
@@ -363,6 +400,7 @@ struct InMemoryStoreInner {
     durable: StoreData,
     fail_next_commit: bool,
     fail_next_flush: bool,
+    fail_next_flush_after_durable: bool,
 }
 
 #[derive(Clone, Default)]
@@ -382,10 +420,17 @@ impl InMemoryRawStore {
         }
     }
 
-    /// Fault injection: makes the next `flush_durable` fail before updating `durable` (P1-4.4).
+    /// Fault injection: makes the next `flush_durable` fail before updating `durable` (P1-4.4 / P1-5).
     pub fn set_fail_next_flush(&self, fail: bool) {
         if let Ok(mut st) = self.inner.lock() {
             st.fail_next_flush = fail;
+        }
+    }
+
+    /// Fault injection: persists `live` to `durable` FIRST and THEN returns an I/O error (P1-5).
+    pub fn set_fail_next_flush_after_durable(&self, fail: bool) {
+        if let Ok(mut st) = self.inner.lock() {
+            st.fail_next_flush_after_durable = fail;
         }
     }
 
@@ -403,6 +448,7 @@ impl InMemoryRawStore {
                 durable: recovered,
                 fail_next_commit: false,
                 fail_next_flush: false,
+                fail_next_flush_after_durable: false,
             })),
         }
     }
@@ -446,6 +492,12 @@ impl RawStorePort for InMemoryRawStore {
                 return Err(HalError::Store("injected flush_durable I/O failure".into()));
             }
             st.durable = st.live.clone();
+            if st.fail_next_flush_after_durable {
+                st.fail_next_flush_after_durable = false;
+                return Err(HalError::Store(
+                    "injected post-durable flush_durable I/O error".into(),
+                ));
+            }
             Ok(())
         })
     }
@@ -485,14 +537,14 @@ impl RawStorePort for InMemoryRawStore {
         ns: KvNamespace,
         range: KeyRange,
         cursor: Option<PageCursor>,
-        limit: u32,
+        limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>> {
         Box::pin(async move {
             let st = self
                 .inner
                 .lock()
                 .map_err(|_| HalError::Store("store lock poisoned".into()))?;
-            let max_items = usize::try_from(limit.max(1)).unwrap_or(1);
+            let max_items = usize::try_from(limit.get()).unwrap_or(usize::MAX);
             let mut entries = Vec::new();
             let mut has_more = false;
             for ((entry_ns, key), val) in &st.live.kv {
@@ -510,15 +562,7 @@ impl RawStorePort for InMemoryRawStore {
                 }
                 entries.push((key.clone(), val.clone()));
             }
-            let next_cursor = if has_more {
-                entries.last().map(|(k, _)| PageCursor(k.clone()))
-            } else {
-                None
-            };
-            Ok(KvPage {
-                entries,
-                next_cursor,
-            })
+            Ok(KvPage::new(entries, has_more))
         })
     }
 
@@ -543,17 +587,21 @@ impl RawStorePort for InMemoryRawStore {
         })
     }
 
-    fn has_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<Vec<bool>, HalError>> {
+    fn has_blob_chunks(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> HalFuture<'_, Result<BTreeSet<BlobChunkId>, HalError>> {
         let ids = ids.to_vec();
         Box::pin(async move {
             let st = self
                 .inner
                 .lock()
                 .map_err(|_| HalError::Store("store lock poisoned".into()))?;
-            Ok(ids
+            let present = ids
                 .into_iter()
-                .map(|id| st.live.blobs.contains_key(&id))
-                .collect())
+                .filter(|id| st.live.blobs.contains_key(id))
+                .collect();
+            Ok(present)
         })
     }
 
@@ -584,16 +632,26 @@ impl RawStorePort for InMemoryRawStore {
 
 // ==================== In-Memory KeyPort & DeterministicEnv ====================
 
+enum InMemoryKeyState {
+    Initial(Zeroizing<[u8; 32]>),
+    Active {
+        key: Zeroizing<[u8; 32]>,
+        epoch: u64,
+    },
+    Wiped {
+        seed_commitment: [u8; 32],
+        epoch: u64,
+    },
+}
+
 pub struct InMemoryKey {
-    key: Mutex<Option<Zeroizing<[u8; 32]>>>,
-    seed: [u8; 32],
+    state: Mutex<InMemoryKeyState>,
 }
 
 impl InMemoryKey {
     pub fn from_seed(seed: [u8; 32]) -> Self {
         Self {
-            key: Mutex::new(None),
-            seed,
+            state: Mutex::new(InMemoryKeyState::Initial(Zeroizing::new(seed))),
         }
     }
 }
@@ -606,25 +664,73 @@ impl KeyPort for InMemoryKey {
     fn load_or_create_master_key(&self) -> HalFuture<'_, Result<Zeroizing<[u8; 32]>, HalError>> {
         Box::pin(async move {
             let mut guard = self
-                .key
+                .state
                 .lock()
                 .map_err(|_| HalError::Key("key lock poisoned".into()))?;
-            if let Some(k) = guard.as_ref() {
-                return Ok(k.clone());
+            let (out, next_state) = match &*guard {
+                InMemoryKeyState::Initial(seed) => (
+                    seed.clone(),
+                    Some(InMemoryKeyState::Active {
+                        key: seed.clone(),
+                        epoch: 0,
+                    }),
+                ),
+                InMemoryKeyState::Active { key, .. } => (key.clone(), None),
+                InMemoryKeyState::Wiped {
+                    seed_commitment,
+                    epoch,
+                } => {
+                    let next_epoch = epoch.saturating_add(1);
+                    let rotated = Zeroizing::new(domain_separated_hash(
+                        b"noosalt/in-memory-key-rotated/v1",
+                        &[seed_commitment, &next_epoch.to_be_bytes()],
+                    ));
+                    (
+                        rotated.clone(),
+                        Some(InMemoryKeyState::Active {
+                            key: rotated,
+                            epoch: next_epoch,
+                        }),
+                    )
+                }
+            };
+            if let Some(next) = next_state {
+                *guard = next;
             }
-            let k = Zeroizing::new(self.seed);
-            *guard = Some(k.clone());
-            Ok(k)
+            Ok(out)
         })
     }
 
     fn wipe_master_key(&self) -> HalFuture<'_, Result<(), HalError>> {
         Box::pin(async move {
             let mut guard = self
-                .key
+                .state
                 .lock()
                 .map_err(|_| HalError::Key("key lock poisoned".into()))?;
-            *guard = None;
+            let next = match &*guard {
+                InMemoryKeyState::Initial(seed) => InMemoryKeyState::Wiped {
+                    seed_commitment: domain_separated_hash(
+                        b"noosalt/in-memory-key-wipe/v1",
+                        &[&**seed],
+                    ),
+                    epoch: 0,
+                },
+                InMemoryKeyState::Active { key, epoch } => InMemoryKeyState::Wiped {
+                    seed_commitment: domain_separated_hash(
+                        b"noosalt/in-memory-key-wipe/v1",
+                        &[&**key],
+                    ),
+                    epoch: *epoch,
+                },
+                InMemoryKeyState::Wiped {
+                    seed_commitment,
+                    epoch,
+                } => InMemoryKeyState::Wiped {
+                    seed_commitment: *seed_commitment,
+                    epoch: epoch.saturating_add(1),
+                },
+            };
+            *guard = next;
             Ok(())
         })
     }

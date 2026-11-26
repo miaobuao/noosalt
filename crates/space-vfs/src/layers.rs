@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use crate::{
     ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
-    VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath, VfsReadChunk,
-    VfsStat, VfsWritePolicy,
+    VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath,
+    VfsReadChunk, VfsSegment, VfsStat, VfsWritePolicy,
 };
 
 /// Enforces strict read-only semantics on any underlying backend.
@@ -136,7 +136,7 @@ impl VfsBackend for ReadOnlyBackend {
     fn create_log<'a>(
         &'a self,
         _path: &'a VfsPath,
-        _flags: u8,
+        _flags: VfsLogFlags,
     ) -> ScopedFuture<'a, Result<(), VfsError>> {
         Box::pin(async { Err(VfsError::ReadOnly) })
     }
@@ -184,22 +184,15 @@ impl SubtreeBackend {
         Self { inner, root }
     }
 
-    fn translate(&self, rel: &VfsPath) -> Result<VfsPath, VfsError> {
-        if rel.is_root() {
-            return Ok(self.root.clone());
-        }
-        let mut out = self.root.clone();
-        for seg in rel.segments() {
-            out = out.join_segment(seg)?;
-        }
-        Ok(out)
+    fn translate(&self, rel: &VfsPath) -> VfsPath {
+        self.root.join_path(rel)
     }
 }
 
 impl VfsBackend for SubtreeBackend {
     fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             let mut st = self.inner.stat(&full).await?;
             st.path = path.clone();
             Ok(st)
@@ -211,14 +204,14 @@ impl VfsBackend for SubtreeBackend {
         path: &'a VfsPath,
     ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner.readdir(&full).await
         })
     }
 
     fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner.read(&full).await
         })
     }
@@ -229,21 +222,21 @@ impl VfsBackend for SubtreeBackend {
         data: &'a [u8],
     ) -> ScopedFuture<'a, Result<(), VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner.write(&full, data).await
         })
     }
 
     fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner.mkdir(&full).await
         })
     }
 
     fn remove<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner.remove(&full).await
         })
     }
@@ -254,8 +247,8 @@ impl VfsBackend for SubtreeBackend {
         to: &'a VfsPath,
     ) -> ScopedFuture<'a, Result<(), VfsError>> {
         Box::pin(async move {
-            let full_from = self.translate(from)?;
-            let full_to = self.translate(to)?;
+            let full_from = self.translate(from);
+            let full_to = self.translate(to);
             self.inner.rename(&full_from, &full_to).await
         })
     }
@@ -267,7 +260,7 @@ impl VfsBackend for SubtreeBackend {
         len: u64,
     ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner.read_range(&full, offset, len).await
         })
     }
@@ -279,7 +272,7 @@ impl VfsBackend for SubtreeBackend {
         expected_version_hex: Option<&'a str>,
     ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner
                 .write_cas(&full, data, expected_version_hex)
                 .await
@@ -292,7 +285,7 @@ impl VfsBackend for SubtreeBackend {
         policy: VfsWritePolicy,
     ) -> ScopedFuture<'a, Result<(), VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner.mkdir_with_policy(&full, policy).await
         })
     }
@@ -304,7 +297,7 @@ impl VfsBackend for SubtreeBackend {
         policy: VfsWritePolicy,
     ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner.write_with_policy(&full, data, policy).await
         })
     }
@@ -314,7 +307,7 @@ impl VfsBackend for SubtreeBackend {
         path: &'a VfsPath,
     ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner.file_history(&full).await
         })
     }
@@ -324,7 +317,7 @@ impl VfsBackend for SubtreeBackend {
         path: &'a VfsPath,
     ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner.read_tips(&full).await
         })
     }
@@ -335,7 +328,7 @@ impl VfsBackend for SubtreeBackend {
         version_hex: &'a str,
     ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner.read_version(&full, version_hex).await
         })
     }
@@ -347,7 +340,7 @@ impl VfsBackend for SubtreeBackend {
         data: &'a [u8],
     ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner
                 .merge_write(&full, parent_version_hexes, data)
                 .await
@@ -357,10 +350,10 @@ impl VfsBackend for SubtreeBackend {
     fn create_log<'a>(
         &'a self,
         path: &'a VfsPath,
-        flags: u8,
+        flags: VfsLogFlags,
     ) -> ScopedFuture<'a, Result<(), VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner.create_log(&full, flags).await
         })
     }
@@ -371,7 +364,7 @@ impl VfsBackend for SubtreeBackend {
         body: &'a [u8],
     ) -> ScopedFuture<'a, Result<VfsLogEvent, VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner.append_log(&full, body).await
         })
     }
@@ -385,7 +378,7 @@ impl VfsBackend for SubtreeBackend {
         op: VfsLogMutationOp,
     ) -> ScopedFuture<'a, Result<String, VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner
                 .mutate_log(&full, owner_hex, nonce_hex, parent_record_hexes, op)
                 .await
@@ -400,7 +393,7 @@ impl VfsBackend for SubtreeBackend {
         direction: VfsLogReadDirection,
     ) -> ScopedFuture<'a, Result<VfsLogReadPage, VfsError>> {
         Box::pin(async move {
-            let full = self.translate(path)?;
+            let full = self.translate(path);
             self.inner.read_log(&full, cursor, limit, direction).await
         })
     }
@@ -413,7 +406,7 @@ impl VfsBackend for SubtreeBackend {
 pub struct SingleFileBackend {
     inner: Arc<dyn VfsBackend>,
     target_path: VfsPath,
-    file_name: String,
+    file_name: VfsSegment,
     writable: bool,
 }
 
@@ -421,15 +414,19 @@ impl SingleFileBackend {
     pub fn new(
         inner: Arc<dyn VfsBackend>,
         target_path: VfsPath,
-        file_name: impl Into<String>,
+        file_name: impl AsRef<str>,
         writable: bool,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, VfsError> {
+        if target_path.is_root() {
+            return Err(VfsError::InvalidPath);
+        }
+        let file_name = VfsSegment::parse(file_name.as_ref())?;
+        Ok(Self {
             inner,
             target_path,
-            file_name: file_name.into(),
+            file_name,
             writable,
-        }
+        })
     }
 
     fn matches_file(&self, rel: &VfsPath) -> bool {
@@ -788,6 +785,21 @@ mod tests {
             VfsPath::parse("/docs/target.txt").unwrap(),
             "target.txt",
             false,
+        )
+        .unwrap();
+        assert_eq!(
+            SingleFileBackend::new(mem.clone(), VfsPath::root(), "target.txt", false).err(),
+            Some(VfsError::InvalidPath)
+        );
+        assert_eq!(
+            SingleFileBackend::new(
+                mem.clone(),
+                VfsPath::parse("/docs/target.txt").unwrap(),
+                "../escape",
+                false,
+            )
+            .err(),
+            Some(VfsError::InvalidPath)
         );
         let root_items = ro.readdir(&VfsPath::root()).await.unwrap();
         assert_eq!(root_items.len(), 1);
@@ -814,7 +826,8 @@ mod tests {
             VfsPath::parse("/docs/target.txt").unwrap(),
             "target.txt",
             true,
-        );
+        )
+        .unwrap();
         rw.write(&VfsPath::parse("/target.txt").unwrap(), b"updated")
             .await
             .unwrap();
@@ -969,7 +982,8 @@ mod tests {
             VfsPath::parse("/apps/moved/index.html").unwrap(),
             "index.html",
             true,
-        );
+        )
+        .unwrap();
         assert_eq!(
             single
                 .stat(&VfsPath::parse("/index.html").unwrap())

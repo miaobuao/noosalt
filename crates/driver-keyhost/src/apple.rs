@@ -25,7 +25,7 @@ use security_framework_sys::item::{
 use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete};
 use zeroize::Zeroizing;
 
-use crate::generate_master_key;
+use crate::{InstallationId, generate_master_key};
 
 const SERVICE_NAME: &str = "com.noosalt.master-key.v1";
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
@@ -62,14 +62,14 @@ macro_rules! sec_cf_string {
 
 /// Apple Keychain generic-password adapter for macOS and iOS.
 pub struct AppleKeychainKeyPort {
-    account: String,
+    account: InstallationId,
     gate: Mutex<()>,
 }
 
 impl AppleKeychainKeyPort {
-    pub fn new(installation_id: impl Into<String>) -> Self {
+    pub fn new(installation_id: InstallationId) -> Self {
         Self {
-            account: installation_id.into(),
+            account: installation_id,
             gate: Mutex::new(()),
         }
     }
@@ -86,7 +86,7 @@ impl AppleKeychainKeyPort {
             ),
             (
                 sec_cf_string!(kSecAttrAccount),
-                CFString::new(&self.account).into_CFType(),
+                CFString::new(self.account.as_str()).into_CFType(),
             ),
             (
                 sec_cf_string!(kSecAttrSynchronizable),
@@ -163,7 +163,7 @@ impl AppleKeychainKeyPort {
             ),
             (
                 sec_cf_string!(kSecAttrAccount),
-                CFString::new(&self.account).into_CFType(),
+                CFString::new(self.account.as_str()).into_CFType(),
             ),
             (
                 sec_cf_string!(kSecAttrSynchronizable),
@@ -228,7 +228,7 @@ impl KeyPort for AppleKeychainKeyPort {
                 ),
                 (
                     sec_cf_string!(kSecAttrAccount),
-                    CFString::new(&self.account).into_CFType(),
+                    CFString::new(self.account.as_str()).into_CFType(),
                 ),
                 (
                     sec_cf_string!(kSecAttrSynchronizable),

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -6,12 +7,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ReadOnlyBackend, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
-    VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath, VfsReadChunk,
-    VfsStat, VfsWritePolicy,
+    VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath,
+    VfsReadChunk, VfsSegment, VfsStat, VfsWritePolicy,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-pub struct HandleId(pub u64);
+#[serde(transparent)]
+pub struct HandleId(NonZeroU64);
+
+impl HandleId {
+    pub const fn new(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MountInfo {
@@ -343,14 +358,15 @@ impl Namespace {
             .root_mounts()
             .read()
             .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
-        let mut child_names: BTreeMap<String, bool> = BTreeMap::new();
+        let mut child_names: BTreeMap<VfsSegment, bool> = BTreeMap::new();
         for (mp, entry) in mounts.iter().filter(|(mp, _)| !self.is_hidden(mp)) {
             if let Some(rel) = mp.strip_prefix(path)
                 && let Some(first) = rel.segments().next()
+                && let Ok(seg) = VfsSegment::parse(first)
             {
-                let writable_child = child_names.get(first).copied().unwrap_or(false)
+                let writable_child = child_names.get(&seg).copied().unwrap_or(false)
                     || (rel.segments().count() == 1 && entry.writable);
-                child_names.insert(first.to_owned(), writable_child);
+                child_names.insert(seg, writable_child);
             }
         }
         Ok(child_names
@@ -418,7 +434,7 @@ impl Namespace {
             }
         };
         if !extra_mounts.is_empty() {
-            let mut existing: BTreeSet<String> = items.iter().map(|e| e.name.clone()).collect();
+            let mut existing: BTreeSet<VfsSegment> = items.iter().map(|e| e.name.clone()).collect();
             for m in extra_mounts {
                 if existing.insert(m.name.clone()) {
                     items.push(m);
@@ -426,11 +442,7 @@ impl Namespace {
             }
             items.sort_by(|a, b| a.name.cmp(&b.name));
         }
-        items.retain(|entry| {
-            path.join_segment(&entry.name)
-                .map(|child| !self.is_hidden(&child))
-                .unwrap_or(true)
-        });
+        items.retain(|entry| !self.is_hidden(&path.join_validated_segment(&entry.name)));
         Ok(items)
     }
 
@@ -613,7 +625,7 @@ impl Namespace {
         }
     }
 
-    pub async fn create_log(&self, path: &VfsPath, flags: u8) -> Result<(), VfsError> {
+    pub async fn create_log(&self, path: &VfsPath, flags: VfsLogFlags) -> Result<(), VfsError> {
         match self.resolve(path)? {
             ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
             ResolvedTarget::Mounted {
@@ -762,7 +774,9 @@ impl Namespace {
         if current_mount != mount_point {
             return Err(VfsError::NotFound);
         }
-        let id = HandleId(self.next_handle.fetch_add(1, Ordering::Relaxed));
+        let raw_id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        let id = HandleId::new(raw_id)
+            .ok_or_else(|| VfsError::Backend("handle id counter exhausted".into()))?;
         let mut handles = self
             .handles
             .lock()
@@ -1067,7 +1081,7 @@ mod tests {
                 .await
                 .unwrap()
                 .into_iter()
-                .map(|e| e.name)
+                .map(|e| e.name.into_string())
                 .collect();
             assert_eq!(root_names, vec!["ctx".to_owned()]);
             let mount_paths: Vec<String> = view

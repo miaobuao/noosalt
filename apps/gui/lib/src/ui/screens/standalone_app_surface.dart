@@ -78,28 +78,64 @@ class StandaloneAppSurface extends StatefulWidget {
   State<StandaloneAppSurface> createState() => StandaloneAppSurfaceState();
 }
 
+bool _canWriteSpace(SpaceSummaryDto space) =>
+    space.role != null && space.role != MemberRoleDto.viewer;
+
+sealed class _StandaloneLifecycle {
+  const _StandaloneLifecycle();
+}
+
+final class _StandaloneLoading extends _StandaloneLifecycle {
+  final BigInt? pendingPid;
+
+  const _StandaloneLoading({this.pendingPid});
+}
+
+final class _StandaloneReady extends _StandaloneLifecycle {
+  final LaunchedProcessDto appProc;
+  final HostRpcDispatcher dispatcher;
+  final AppWebSurfaceTransport transport;
+
+  const _StandaloneReady({
+    required this.appProc,
+    required this.dispatcher,
+    required this.transport,
+  });
+}
+
+final class _StandaloneFailed extends _StandaloneLifecycle {
+  final String error;
+
+  const _StandaloneFailed(this.error);
+}
+
 class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
     implements HostUiDelegate {
-  LaunchedProcessDto? _appProc;
-  BigInt? _activeAppPid;
-  HostRpcDispatcher? _dispatcher;
-  AppWebSurfaceTransport? _transport;
+  _StandaloneLifecycle _lifecycle = const _StandaloneLoading();
   List<VfsMountDto> _mounts = const [];
 
   int _modalDepth = 0;
   bool _routeCovered = false;
-  bool _loading = true;
   bool _startedInit = false;
   bool _mutatingMount = false;
-  String? _error;
   bool _disposed = false;
   int _lastSpaceEventSeq = 0;
   Map<String, String> _tokens = const {};
   Map<String, Object?> _env = const {};
   bool _isDark = false;
 
-  HostRpcDispatcher? get dispatcher => _dispatcher;
-  AppWebSurfaceTransport? get transport => _transport;
+  LaunchedProcessDto? get _appProc => switch (_lifecycle) {
+    _StandaloneReady(:final appProc) => appProc,
+    _ => null,
+  };
+  HostRpcDispatcher? get dispatcher => switch (_lifecycle) {
+    _StandaloneReady(:final dispatcher) => dispatcher,
+    _ => null,
+  };
+  AppWebSurfaceTransport? get transport => switch (_lifecycle) {
+    _StandaloneReady(:final transport) => transport,
+    _ => null,
+  };
   List<VfsMountDto> get mounts => List<VfsMountDto>.unmodifiable(_mounts);
   bool get isCovered =>
       widget.hidden ||
@@ -173,12 +209,12 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
       availableSpaces: ctrl.nodeId == widget.nodeId ? ctrl.spaces : const [],
       userHex: ctrl.statusForNode(widget.nodeId)?.userHex,
     );
-    _dispatcher?.updateDesignState(
+    dispatcher?.updateDesignState(
       tokens: _tokens,
       env: _env,
       isDark: _isDark,
     );
-    _transport?.updateDesignState(
+    transport?.updateDesignState(
       tokens: _tokens,
       env: _env,
       isDark: _isDark,
@@ -191,7 +227,7 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
     final spaceSeq = ctrl.spaceEventSeqForNode(widget.nodeId);
     if (spaceSeq != _lastSpaceEventSeq) {
       _lastSpaceEventSeq = spaceSeq;
-      _dispatcher?.broadcastSpaceChanged(_lastSpaceEventSeq);
+      dispatcher?.broadcastSpaceChanged(_lastSpaceEventSeq);
     }
     _syncDesignState(context);
     _pushHostUpdate();
@@ -200,18 +236,34 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
 
   void _pushHostUpdate({bool force = false}) {
     if (_disposed) return;
-    _dispatcher?.broadcastHostUpdate(force: force);
+    dispatcher?.broadcastHostUpdate(force: force);
   }
 
   Future<void> _closeProcess({BigInt? nodeId}) async {
-    final pid = _appProc?.pid ?? _activeAppPid;
-    final prevDispatcher = _dispatcher;
-    final prevTransport = _transport;
-    _appProc = null;
-    _activeAppPid = null;
-    _dispatcher = null;
-    _transport = null;
+    final prev = _lifecycle;
+    _lifecycle = const _StandaloneLoading();
     _mounts = const [];
+    final BigInt? pid;
+    final HostRpcDispatcher? prevDispatcher;
+    final AppWebSurfaceTransport? prevTransport;
+    switch (prev) {
+      case _StandaloneLoading(:final pendingPid):
+        pid = pendingPid;
+        prevDispatcher = null;
+        prevTransport = null;
+      case _StandaloneReady(
+        :final appProc,
+        :final dispatcher,
+        :final transport,
+      ):
+        pid = appProc.pid;
+        prevDispatcher = dispatcher;
+        prevTransport = transport;
+      case _StandaloneFailed():
+        pid = null;
+        prevDispatcher = null;
+        prevTransport = null;
+    }
 
     await prevDispatcher?.dispose();
     await prevTransport?.dispose();
@@ -239,8 +291,7 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
     if (_disposed) return;
     if (mounted) {
       setState(() {
-        _loading = true;
-        _error = null;
+        _lifecycle = const _StandaloneLoading();
       });
     }
     final targetNodeId = widget.nodeId;
@@ -256,7 +307,7 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
         await widget.controller.procKill(launched.pid, nodeId: targetNodeId);
         return;
       }
-      _activeAppPid = launched.pid;
+      _lifecycle = _StandaloneLoading(pendingPid: launched.pid);
 
       final sdkBytes = await widget.controller.readSysAsset(
         '/sys/sdk/noosalt.js',
@@ -271,7 +322,7 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
       if (_disposed ||
           widget.nodeId != targetNodeId ||
           widget.appId != targetAppId) {
-        _activeAppPid = null;
+        _lifecycle = const _StandaloneLoading();
         await widget.controller.procKill(launched.pid, nodeId: targetNodeId);
         return;
       }
@@ -302,11 +353,12 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
 
       if (!_disposed && mounted) {
         setState(() {
-          _appProc = launched;
-          _dispatcher = dispatcher;
-          _transport = transport;
+          _lifecycle = _StandaloneReady(
+            appProc: launched,
+            dispatcher: dispatcher,
+            transport: transport,
+          );
           _mounts = List<VfsMountDto>.of(launched.mounts);
-          _loading = false;
         });
       } else {
         await dispatcher.dispose();
@@ -316,8 +368,7 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
     } catch (e) {
       if (!_disposed && mounted) {
         setState(() {
-          _error = e.toString();
-          _loading = false;
+          _lifecycle = _StandaloneFailed(e.toString());
         });
       }
     }
@@ -379,12 +430,12 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
     bool? writableOverride,
   }) async {
     final proc = _appProc;
-    final dispatcher = _dispatcher;
-    if (proc == null || dispatcher == null || _mutatingMount) return;
+    final disp = dispatcher;
+    if (proc == null || disp == null || _mutatingMount) return;
     setState(() => _mutatingMount = true);
     try {
       final mountPoint = _uniqueMountPointForSpace(space);
-      final canWrite = space.role != MemberRoleDto.viewer;
+      final canWrite = _canWriteSpace(space);
       final writable = canWrite && (writableOverride ?? true);
       final updated = await widget.controller.procGrantSpaceMount(
         pid: proc.pid,
@@ -394,7 +445,7 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
         writable: writable,
         nodeId: widget.nodeId,
       );
-      dispatcher.applyRootMounts(updated);
+      disp.applyRootMounts(updated);
     } finally {
       if (mounted) {
         setState(() => _mutatingMount = false);
@@ -408,9 +459,9 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
     required bool writable,
   }) async {
     final proc = _appProc;
-    final dispatcher = _dispatcher;
-    if (proc == null || dispatcher == null || _mutatingMount) return;
-    final canWrite = space.role != MemberRoleDto.viewer;
+    final disp = dispatcher;
+    if (proc == null || disp == null || _mutatingMount) return;
+    final canWrite = _canWriteSpace(space);
     final targetWritable = canWrite && writable;
     if ((!existing.readonly) == targetWritable) return;
     setState(() => _mutatingMount = true);
@@ -429,7 +480,7 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
         writable: targetWritable,
         nodeId: widget.nodeId,
       );
-      dispatcher.applyRootMounts(updated);
+      disp.applyRootMounts(updated);
     } finally {
       if (mounted) {
         setState(() => _mutatingMount = false);
@@ -522,8 +573,8 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
 
   Future<void> _revokeMount(String mountPoint) async {
     final proc = _appProc;
-    final dispatcher = _dispatcher;
-    if (proc == null || dispatcher == null || _mutatingMount) return;
+    final disp = dispatcher;
+    if (proc == null || disp == null || _mutatingMount) return;
     setState(() => _mutatingMount = true);
     try {
       final updated = await widget.controller.procRevokeMount(
@@ -531,7 +582,7 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
         mountPoint: mountPoint,
         nodeId: widget.nodeId,
       );
-      dispatcher.applyRootMounts(updated);
+      disp.applyRootMounts(updated);
     } finally {
       if (mounted) {
         setState(() => _mutatingMount = false);
@@ -583,8 +634,7 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
         initialSpaceHex: initialSpace.spaceHex,
         initialMountPoint: suggestedMount,
         initialSubpath: spaceSubpath.isEmpty ? '/' : spaceSubpath,
-        initialWritable:
-            writable && initialSpace.role != MemberRoleDto.viewer,
+        initialWritable: writable && _canWriteSpace(initialSpace),
         computeMountPoint: _uniqueMountPointForSpace,
       ),
     );
@@ -592,8 +642,8 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
 
   Future<void> _openMountSpaceDialog() async {
     final proc = _appProc;
-    final dispatcher = _dispatcher;
-    if (proc == null || dispatcher == null || _mutatingMount) return;
+    final disp = dispatcher;
+    if (proc == null || disp == null || _mutatingMount) return;
     final spaces = _mountableSpaces();
     final l10n = AppLocalizations.of(context)!;
     if (spaces.isEmpty) {
@@ -613,7 +663,7 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
       spaceHex: defaultSpace.spaceHex,
       mountPoint: _uniqueMountPointForSpace(defaultSpace),
       spaceSubpath: '/',
-      writable: defaultSpace.role != MemberRoleDto.viewer,
+      writable: _canWriteSpace(defaultSpace),
     );
     if (result == null || _disposed || !mounted) return;
     setState(() => _mutatingMount = true);
@@ -626,7 +676,7 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
         writable: result.writable,
         nodeId: widget.nodeId,
       );
-      dispatcher.applyRootMounts(updated);
+      disp.applyRootMounts(updated);
     } finally {
       if (mounted) {
         setState(() => _mutatingMount = false);
@@ -687,14 +737,12 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
   @override
   Future<TrustedInviteResult?> showTrustedInvite({
     required String spaceName,
-    required MemberRoleDto requestedRole,
-    String? expectedUserHex,
-    int? maxUses,
+    required GrantableRoleDto requestedRole,
+    required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
     required Future<InvitationCreatedDto> Function(
-      MemberRoleDto role,
-      String? expectedUserHex,
-      int? maxUses,
+      GrantableRoleDto role,
+      GrantAudienceSpecDto audience,
       BigInt? expiresAtUnixSecs,
     )
     onConfirm,
@@ -972,21 +1020,16 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
       _routeCovered = routeCovered;
     }
 
-    final Widget surfaceBody;
-    if (_loading) {
-      surfaceBody = const Center(child: CircularProgressIndicator());
-    } else if (_error != null ||
-        _appProc == null ||
-        _dispatcher == null ||
-        _transport == null) {
-      surfaceBody = Center(
+    final Widget surfaceBody = switch (_lifecycle) {
+      _StandaloneLoading() => const Center(child: CircularProgressIndicator()),
+      _StandaloneFailed(:final error) => Center(
         child: Padding(
           padding: const EdgeInsets.all(20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                _error ?? l10n.errInternal,
+                error.isNotEmpty ? error : l10n.errInternal,
                 style: TextStyle(color: cs.error),
                 textAlign: TextAlign.center,
               ),
@@ -998,18 +1041,18 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
             ],
           ),
         ),
-      );
-    } else {
-      surfaceBody = AppWebSurface(
-        key: ValueKey('standalone_web_surface_${_appProc!.pid}'),
-        transport: _transport!,
-        dispatcher: _dispatcher!,
-        desktopProcess: _appProc!,
-        spaceHex: '',
-        isCovered: isCovered,
-        driver: widget.driver,
-      );
-    }
+      ),
+      _StandaloneReady(:final appProc, :final dispatcher, :final transport) =>
+        AppWebSurface(
+          key: ValueKey('standalone_web_surface_${appProc.pid}'),
+          transport: transport,
+          dispatcher: dispatcher,
+          desktopProcess: appProc,
+          spaceHex: '',
+          isCovered: isCovered,
+          driver: widget.driver,
+        ),
+    };
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1182,7 +1225,7 @@ class _ContextPopoverCardState extends State<_ContextPopoverCard> {
                   final mount = mountBySpaceHex[space.spaceHex];
                   final isMounted = mount != null;
                   final isRw = mount != null && !mount.readonly;
-                  final canWrite = space.role != MemberRoleDto.viewer;
+                  final canWrite = _canWriteSpace(space);
                   final isCurrent = space.spaceHex == activeHex;
 
                   return Container(
@@ -1567,7 +1610,7 @@ class _MountSpaceDialogState extends State<_MountSpaceDialog> {
     );
     setState(() {
       _selectedSpaceHex = space.spaceHex;
-      if (space.role == MemberRoleDto.viewer) {
+      if (!_canWriteSpace(space)) {
         _writable = false;
       }
       if (!_mountEdited) {
@@ -1580,7 +1623,7 @@ class _MountSpaceDialogState extends State<_MountSpaceDialog> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;
-    final canWrite = _selectedSpace.role != MemberRoleDto.viewer;
+    final canWrite = _canWriteSpace(_selectedSpace);
 
     return Dialog(
       key: const ValueKey('standalone_mount_space_dialog'),

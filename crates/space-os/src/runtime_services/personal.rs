@@ -8,17 +8,13 @@ use space_vfs::{VfsBackend, VfsError, VfsNodeKind, VfsPath, VfsWritePolicy};
 use super::bindings::{BindingsDoc, StoredBinding};
 use super::manifest::{AppManifest, ApprovedMount};
 use super::package::{PackageAvailabilityScope, parse_space_id_hex};
-use crate::vfs::SpaceVfsBackend;
+use crate::vfs::{SchemaVersionV1, SpaceVfsBackend};
 
 pub const PERSONAL_PKG_BOOKMARKS_PATH: &str = "/etc/noosalt/apps/bookmarks.json";
 pub const PERSONAL_GLOBAL_BINDINGS_PATH: &str = "/etc/noosalt/bindings/global.json";
 pub const PERSONAL_SPACE_BINDINGS_DIR: &str = "/etc/noosalt/bindings/spaces";
 pub const PERSONAL_SPACE_BOOKMARKS_PATH: &str = "/etc/noosalt/spaces/bookmarks.json";
 pub const PERSONAL_AGENT_DIR: &str = "/agent";
-
-fn default_schema_version() -> u64 {
-    1
-}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersonalPackageBookmark {
@@ -46,21 +42,12 @@ pub struct PersonalPackageBookmark {
     pub source_meta_fingerprint: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PersonalPackageBookmarksDoc {
-    #[serde(default = "default_schema_version")]
-    pub schema_version: u64,
+    #[serde(default)]
+    pub schema_version: SchemaVersionV1,
     #[serde(default)]
     pub packages: Vec<PersonalPackageBookmark>,
-}
-
-impl Default for PersonalPackageBookmarksDoc {
-    fn default() -> Self {
-        Self {
-            schema_version: 1,
-            packages: Vec::new(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -71,21 +58,12 @@ pub struct PersonalSpaceBookmark {
     pub updated_at_ms: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 struct PersonalSpaceBookmarksDoc {
-    #[serde(default = "default_schema_version")]
-    schema_version: u64,
+    #[serde(default)]
+    schema_version: SchemaVersionV1,
     #[serde(default)]
     spaces: Vec<PersonalSpaceBookmark>,
-}
-
-impl Default for PersonalSpaceBookmarksDoc {
-    fn default() -> Self {
-        Self {
-            schema_version: 1,
-            spaces: Vec::new(),
-        }
-    }
 }
 
 pub async fn ready_personal_space(
@@ -94,7 +72,7 @@ pub async fn ready_personal_space(
     let Ok(status) = fabric.status().await else {
         return Ok(None);
     };
-    let Some(user) = status.user else {
+    let Some(user) = status.user() else {
         return Ok(None);
     };
     let personal = SpaceId::personal(user);
@@ -235,7 +213,7 @@ fn merge_package_bookmarks(blobs: Vec<Vec<u8>>) -> Result<PersonalPackageBookmar
         }
     }
     Ok(PersonalPackageBookmarksDoc {
-        schema_version: 1,
+        schema_version: SchemaVersionV1,
         packages: merged.into_values().collect(),
     })
 }
@@ -270,7 +248,7 @@ pub(crate) fn merge_bindings_docs(blobs: Vec<Vec<u8>>) -> Result<BindingsDoc, Vf
         }
     }
     Ok(BindingsDoc {
-        schema_version: 1,
+        schema_version: SchemaVersionV1,
         bindings: merged.into_values().collect(),
     })
 }
@@ -298,7 +276,7 @@ fn merge_space_bookmarks(blobs: Vec<Vec<u8>>) -> Result<PersonalSpaceBookmarksDo
         }
     }
     Ok(PersonalSpaceBookmarksDoc {
-        schema_version: 1,
+        schema_version: SchemaVersionV1,
         spaces: merged.into_values().collect(),
     })
 }

@@ -11,21 +11,24 @@
 //! - P2-5: `load_or_create_sealed_seed_32` encrypts endpoint seed at rest under `KeyPort` master key.
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::collections::BTreeMap;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use node_substrate::hal::{AlpnId, KeyPort, KvNamespace, RawStorePort};
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
-    AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, CanonicalSet, DagPolicy,
-    DeviceIdentity, DomainControlOp, DomainVisibility, EndpointId, GrantAudience, LocalNode,
-    ObjectFlags, ObjectGenesisV1, PAIRING_ALPN, PairingWireReq, PairingWireResp, RecordPayloadV1,
-    RetentionRef, Role, UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
+    AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BoundedCanonicalSet, DagPolicy,
+    DeviceIdentity, DomainControlOp, DomainVisibility, EndpointId, GrantAudience, GrantableRole,
+    InlinePayload, LocalNode, ObjectFlags, ObjectGenesisV1, PAIRING_ALPN, PairingWireReq,
+    PairingWireResp, PhaseSecret, RecordPayloadV1, RetentionRef, UserControlOp,
+    UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
 };
 use peer_fabric::{
-    DEFAULT_DROP_TTL_MS, DomainGenesisSpec, DropEnvelopeV1, DropPutDecision, EphemeralClass,
-    EphemeralPublishRequest, FabricFacade, FabricNode, PeerCaps, StorageClass, UserDropPayloadV1,
-    derive_domain_drop_bucket,
+    DomainGenesisSpec, DropEnvelopeV1, DropPutDecision, DropTtlMs, EphemeralChannel,
+    EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricFacade, FabricNode, PeerCaps,
+    ProtocolFlags, StorageClass, UserDropPayloadV1, derive_domain_drop_bucket,
 };
 
 async fn boot_node(
@@ -44,7 +47,7 @@ async fn boot_node(
     Vec<tokio::task::JoinHandle<()>>,
 ) {
     let user = UserIdentity::from_seed(user_seed);
-    let dev = DeviceIdentity::from_seed(user.user_id, dev_seed);
+    let dev = DeviceIdentity::from_seed(user.user_id(), dev_seed);
     let ep = EndpointId::from_bytes(ep_seed);
     let local = LocalNode::boot_from_store(
         dev.clone(),
@@ -59,18 +62,18 @@ async fn boot_node(
         &user,
         0,
         UserControlOp::AuthorizeDevice {
-            device: dev.device_id,
+            device: dev.device_id(),
             hpke_pubkey: dev.hpke_public_key(),
         },
     );
     local.apply_user_control(uc).await.expect("auth self");
     let fab = FabricNode::boot(
         Arc::clone(&local),
-        PeerCaps {
-            storage_class: StorageClass::AlwaysOn,
-            max_frame_bytes: 256 * 1024,
-            protocol_flags: 1,
-        },
+        PeerCaps::new(
+            StorageClass::AlwaysOn,
+            NonZeroU32::new(256 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
     )
     .await
     .expect("boot fabric");
@@ -100,11 +103,11 @@ async fn boot_uninit(
     .expect("open store");
     let fab = FabricNode::boot(
         Arc::clone(&local),
-        PeerCaps {
-            storage_class: StorageClass::Durable,
-            max_frame_bytes: 256 * 1024,
-            protocol_flags: 1,
-        },
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(256 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
     )
     .await
     .expect("boot uninit fabric");
@@ -126,20 +129,20 @@ async fn cross_space_blind_drop_buckets_are_strictly_isolated_by_parent_domain()
 
     // Share UserControls so custodian recognizes Alice and Mallory.
     for uc in alice_local
-        .user_control_records(alice_u.user_id)
+        .user_control_records(alice_u.user_id())
         .expect("a uc")
     {
         cust_local.apply_user_control(uc.clone()).await.expect("c");
     }
     for uc in cust_local
-        .user_control_records(cust_u.user_id)
+        .user_control_records(cust_u.user_id())
         .expect("c uc")
     {
         alice_local.apply_user_control(uc.clone()).await.expect("a");
         mal_local.apply_user_control(uc.clone()).await.expect("m");
     }
     for uc in mal_local
-        .user_control_records(mallory_u.user_id)
+        .user_control_records(mallory_u.user_id())
         .expect("m uc")
     {
         cust_local.apply_user_control(uc.clone()).await.expect("c");
@@ -152,10 +155,7 @@ async fn cross_space_blind_drop_buckets_are_strictly_isolated_by_parent_domain()
             domain: space_x,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice_u.user_id, Role::Owner),
-                (cust_u.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([(cust_u.user_id(), GrantableRole::Editor)]),
         })
         .await
         .expect("space_x");
@@ -171,10 +171,7 @@ async fn cross_space_blind_drop_buckets_are_strictly_isolated_by_parent_domain()
             domain: space_y,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (mallory_u.user_id, Role::Owner),
-                (cust_u.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([(cust_u.user_id(), GrantableRole::Editor)]),
         })
         .await
         .expect("space_y");
@@ -187,7 +184,7 @@ async fn cross_space_blind_drop_buckets_are_strictly_isolated_by_parent_domain()
         .domain_state(space_x)
         .expect("s")
         .expect("s")
-        .head;
+        .head();
     let bucket_x = derive_domain_drop_bucket(space_x, x_head);
     let x_ctrl = alice_local
         .domain_control_records(space_x)
@@ -200,7 +197,7 @@ async fn cross_space_blind_drop_buckets_are_strictly_isolated_by_parent_domain()
             space_x,
             bucket_x,
             DropEnvelopeV1::DomainControl(x_ctrl),
-            DEFAULT_DROP_TTL_MS,
+            DropTtlMs::default_ttl(),
         )
         .await
         .expect("alice drop put");
@@ -225,7 +222,7 @@ async fn cross_space_blind_drop_buckets_are_strictly_isolated_by_parent_domain()
     assert_eq!(
         mal_fab
             .drop_cursor(cust_ep, bucket_x)
-            .map_or(0, |c| c.last_seq),
+            .map_or(0, |c| c.last_seq()),
         0,
         "Mallory under Space Y MUST NEVER receive Space X's Drop items!"
     );
@@ -234,13 +231,13 @@ async fn cross_space_blind_drop_buckets_are_strictly_isolated_by_parent_domain()
     // Also verify P2-1: Even if Alice knows Mallory from an unrelated Space (so PeerLink handshake
     // succeeds), Alice's `drop_put` refuses to disclose Space X's Drop envelope to non-member Mallory!
     for uc in mal_local
-        .user_control_records(mallory_u.user_id)
+        .user_control_records(mallory_u.user_id())
         .expect("m uc")
     {
         alice_local.apply_user_control(uc).await.expect("a knows m");
     }
     for uc in alice_local
-        .user_control_records(alice_u.user_id)
+        .user_control_records(alice_u.user_id())
         .expect("a uc")
     {
         mal_local.apply_user_control(uc).await.expect("m knows a");
@@ -256,7 +253,7 @@ async fn cross_space_blind_drop_buckets_are_strictly_isolated_by_parent_domain()
             space_x,
             bucket_x,
             DropEnvelopeV1::DomainControl(x_ctrl2),
-            DEFAULT_DROP_TTL_MS,
+            DropTtlMs::default_ttl(),
         )
         .await
         .expect("drop put check");
@@ -279,19 +276,19 @@ async fn forged_phase_secret_update_drop_is_rejected_by_owner_and_commit_checks(
     let (carol_u, _carol_d, carol_ep, carol_local, carol_fab, t_c) =
         boot_node(&hub, &env, [3; 32], [33; 32], [103; 32], [203; 32]).await;
 
-    for uc in bob_local.user_control_records(bob_u.user_id).expect("b") {
+    for uc in bob_local.user_control_records(bob_u.user_id()).expect("b") {
         alice_local.apply_user_control(uc.clone()).await.expect("a");
         carol_local.apply_user_control(uc).await.expect("c");
     }
     for uc in carol_local
-        .user_control_records(carol_u.user_id)
+        .user_control_records(carol_u.user_id())
         .expect("c")
     {
         alice_local.apply_user_control(uc.clone()).await.expect("a");
         bob_local.apply_user_control(uc).await.expect("b");
     }
     for uc in alice_local
-        .user_control_records(alice_u.user_id)
+        .user_control_records(alice_u.user_id())
         .expect("a")
     {
         bob_local.apply_user_control(uc.clone()).await.expect("b");
@@ -304,11 +301,10 @@ async fn forged_phase_secret_update_drop_is_rejected_by_owner_and_commit_checks(
             domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice_u.user_id, Role::Owner),
-                (bob_u.user_id, Role::Manager),
-                (carol_u.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([
+                (bob_u.user_id(), GrantableRole::Manager),
+                (carol_u.user_id(), GrantableRole::Editor),
+            ]),
         })
         .await
         .expect("domain");
@@ -316,7 +312,7 @@ async fn forged_phase_secret_update_drop_is_rejected_by_owner_and_commit_checks(
         .domain_state(domain)
         .expect("d")
         .expect("d")
-        .head;
+        .head();
     let controls = alice_local.domain_control_records(domain).expect("dcs");
     // Give Bob and Carol the Genesis control (WITHOUT phase secret yet on Carol).
     for dc in &controls {
@@ -331,15 +327,15 @@ async fn forged_phase_secret_update_drop_is_rejected_by_owner_and_commit_checks(
     let poison_payload = UserDropPayloadV1::PhaseSecretUpdate {
         domain,
         domain_controls: controls.clone(),
-        phase_secrets: vec![(head0, [0x99; 32])],
+        phase_secrets: BTreeMap::from([(head0, PhaseSecret::from_bytes([0x99; 32]))]),
     };
     let put = bob_fab
         .send_user_drop_hpke(
             alice_ep,
             domain,
-            carol_u.user_id,
+            carol_u.user_id(),
             &poison_payload,
-            DEFAULT_DROP_TTL_MS,
+            DropTtlMs::default_ttl(),
         )
         .await
         .expect("bob put");
@@ -349,21 +345,21 @@ async fn forged_phase_secret_update_drop_is_rejected_by_owner_and_commit_checks(
     let wrong_owner_payload = UserDropPayloadV1::PhaseSecretUpdate {
         domain,
         domain_controls: controls,
-        phase_secrets: vec![(head0, [0x88; 32])],
+        phase_secrets: BTreeMap::from([(head0, PhaseSecret::from_bytes([0x88; 32]))]),
     };
     let put2 = alice_fab
         .send_user_drop_hpke(
             bob_ep,
             domain,
-            carol_u.user_id,
+            carol_u.user_id(),
             &wrong_owner_payload,
-            DEFAULT_DROP_TTL_MS,
+            DropTtlMs::default_ttl(),
         )
         .await
         .expect("alice put");
     assert!(matches!(put2, DropPutDecision::Accepted { .. }));
 
-    let carol_bucket = peer_fabric::derive_user_drop_bucket(domain, carol_u.user_id);
+    let carol_bucket = peer_fabric::derive_user_drop_bucket(domain, carol_u.user_id());
     let h1 = carol_fab
         .subscribe_drop(alice_ep, domain, vec![carol_bucket])
         .await
@@ -421,7 +417,7 @@ async fn pairing_and_recovery_bootstrap_co_member_controls_and_child_domains() {
             domain: root_dom,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![(alice_u.user_id, Role::Owner)],
+            initial_members: BTreeMap::new(),
         })
         .await
         .expect("root");
@@ -429,8 +425,8 @@ async fn pairing_and_recovery_bootstrap_co_member_controls_and_child_domains() {
         .create_invitation(
             root_dom,
             None,
-            Role::Editor,
-            GrantAudience::Targeted(bob_u.user_id),
+            GrantableRole::Editor,
+            GrantAudience::Targeted(bob_u.user_id()),
             None,
             None,
         )
@@ -444,10 +440,7 @@ async fn pairing_and_recovery_bootstrap_co_member_controls_and_child_domains() {
             domain: child_dom,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: Some(root_dom),
-            initial_members: vec![
-                (alice_u.user_id, Role::Owner),
-                (bob_u.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([(bob_u.user_id(), GrantableRole::Editor)]),
         })
         .await
         .expect("child");
@@ -456,7 +449,7 @@ async fn pairing_and_recovery_bootstrap_co_member_controls_and_child_domains() {
     let (_ep2, local2, fab2, t_2) = boot_uninit(&hub, &env, [103; 32], [203; 32]).await;
     let offer = alice_fab.create_pairing_offer().await.expect("offer");
     // P1-10: Spoofed candidate_endpoint != inbound.peer MUST be rejected!
-    let spoof_dev = DeviceIdentity::from_seed(alice_u.user_id, [99; 32]);
+    let spoof_dev = DeviceIdentity::from_seed(alice_u.user_id(), [99; 32]);
     let fake_ep = EndpointId::from_bytes([0xFE; 32]);
     let spoof_sig = PairingWireReq::sign_join(
         &spoof_dev,
@@ -466,14 +459,17 @@ async fn pairing_and_recovery_bootstrap_co_member_controls_and_child_domains() {
     );
     let s = bob_local
         .raw_net()
-        .open_raw_stream(alice_ep, AlpnId::from_bytes(PAIRING_ALPN))
+        .open_raw_stream(
+            alice_ep,
+            AlpnId::try_from_bytes(PAIRING_ALPN).expect("alpn"),
+        )
         .await
         .expect("open spoof");
     s.send_frame(Bytes::from(
         PairingWireReq::Join {
             ceremony: offer.offer.ceremony,
-            secret: offer.offer.secret,
-            candidate_device: spoof_dev.device_id,
+            secret: offer.offer.secret.clone(),
+            candidate_device: spoof_dev.device_id(),
             candidate_hpke: spoof_dev.hpke_public_key(),
             candidate_endpoint: fake_ep,
             candidate_sig: spoof_sig,
@@ -587,7 +583,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
             domain: root,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![(alice_u.user_id, Role::Owner)],
+            initial_members: BTreeMap::new(),
         })
         .await
         .expect("root");
@@ -595,8 +591,8 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
         .create_invitation(
             root,
             None,
-            Role::Editor,
-            GrantAudience::Targeted(bob_u.user_id),
+            GrantableRole::Editor,
+            GrantAudience::Targeted(bob_u.user_id()),
             None,
             None,
         )
@@ -619,12 +615,10 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
     let blob = alice_fab.commit_blob_write(sess).await.expect("commit");
     let spec = ObjectGenesisV1 {
         type_id: node_substrate::TypeId::new("core.file").expect("t"),
-        dag_policy: DagPolicy::Mergeable {
-            max_parents_per_record: 16,
-        },
+        dag_policy: DagPolicy::mergeable(16).expect("cap"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
         flags: ObjectFlags::NONE,
-        creator_user: alice_u.user_id,
+        creator_user: alice_u.user_id(),
         creation_nonce: [0xE2; 32],
         initial_content_root: Some(RecordPayloadV1::External(blob.clone()).content_root()),
     };
@@ -633,7 +627,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
             root,
             spec,
             Some(RecordPayloadV1::External(blob.clone())),
-            CanonicalSet::new(vec![RetentionRef::Blob(blob.clone())]),
+            BoundedCanonicalSet::try_new(vec![RetentionRef::Blob(blob.clone())]).expect("refs"),
         )
         .await
         .expect("create obj");
@@ -670,10 +664,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
             domain: child,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: Some(root),
-            initial_members: vec![
-                (bob_u.user_id, Role::Owner),
-                (alice_u.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([(alice_u.user_id(), GrantableRole::Editor)]),
         })
         .await
         .expect("child");
@@ -681,9 +672,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
         .apply_domain_control(
             root,
             DomainControlOp::RemoveMember {
-                user: bob_u.user_id,
-                seal_prev_phase: true,
-                sealed_records: CanonicalSet::default(),
+                user: bob_u.user_id(),
             },
         )
         .await
@@ -695,10 +684,9 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
     let eph_err = bob_fab
         .publish_ephemeral(EphemeralPublishRequest {
             domain: child,
-            class: EphemeralClass::Presence,
-            channel: "chat.typing".into(),
-            object: None,
-            payload: b"blocked".to_vec(),
+            target: EphemeralTarget::Presence { object: None },
+            channel: EphemeralChannel::new("chat.typing").expect("ch"),
+            payload: EphemeralPayload::new(b"blocked".to_vec()).expect("p"),
         })
         .await;
     assert!(
@@ -714,7 +702,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
 /// Wave 4E: All 6 P2 + LayeredKernel gap closures:
 /// 1. Inbound L3 `EphemeralClass::EditDelta` enforces object-level `WritePolicy` & `WriteGrant`
 ///    and rejects >16 KiB payloads explicitly.
-/// 2. `DropQuotaConfig::effective_limits` enforces elastic 1/4 headroom above 4 GiB disk floor.
+/// 2. `DropQuotaPolicy::effective_limits` enforces elastic 1/4 headroom above 4 GiB disk floor.
 /// 3. `issued_invitation_secrets` survive node restart via encrypted sealed KV (and clear on lock).
 /// 4. `join_pairing_impl` rejects already-initialized nodes before binding approver state.
 #[tokio::test]
@@ -727,11 +715,11 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
     };
     use peer_fabric::FabricEvent;
     use peer_fabric::{
-        DEFAULT_DROP_DISK_FLOOR_BYTES, DropQuotaConfig, GossipFrameV1, MAX_EPHEMERAL_PAYLOAD_BYTES,
+        DEFAULT_DROP_DISK_FLOOR_BYTES, DropQuotaPolicy, GossipFrameV1, MAX_EPHEMERAL_PAYLOAD_BYTES,
     };
 
-    // --- Part 1: Elastic DropQuotaConfig ---
-    let default_q = DropQuotaConfig::default();
+    // --- Part 1: Elastic DropQuotaPolicy ---
+    let default_q = DropQuotaPolicy::ElasticDefault;
     assert_eq!(
         default_q.effective_limits(Some(3 * 1024 * 1024 * 1024)),
         (0, 0),
@@ -746,7 +734,10 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
     );
     assert_eq!(
         default_q.effective_limits(None),
-        (default_q.max_total_bytes, default_q.max_per_uploader_bytes),
+        (
+            DEFAULT_DROP_DISK_FLOOR_BYTES,
+            DEFAULT_DROP_DISK_FLOOR_BYTES / 4
+        ),
         "fallback static quota applies when disk space is unobservable"
     );
 
@@ -756,7 +747,7 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
     let alice_store = Arc::new(InMemoryRawStore::new());
     let alice_key = Arc::new(InMemoryKey::from_seed([0xA5; 32]));
     let alice_u = UserIdentity::from_seed([0x61; 32]);
-    let alice_d = DeviceIdentity::from_seed(alice_u.user_id, [0x71; 32]);
+    let alice_d = DeviceIdentity::from_seed(alice_u.user_id(), [0x71; 32]);
     let alice_ep = EndpointId::from_bytes([0x81; 32]);
     let alice_local = LocalNode::boot_from_store(
         alice_d.clone(),
@@ -772,22 +763,15 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
             &alice_u,
             0,
             UserControlOp::AuthorizeDevice {
-                device: alice_d.device_id,
+                device: alice_d.device_id(),
                 hpke_pubkey: alice_d.hpke_public_key(),
             },
         ))
         .await
         .expect("auth alice");
-    let alice_fab = FabricNode::boot(
-        Arc::clone(&alice_local),
-        PeerCaps {
-            storage_class: StorageClass::Durable,
-            max_frame_bytes: 48 * 1024,
-            protocol_flags: 1,
-        },
-    )
-    .await
-    .expect("alice fab");
+    let alice_fab = FabricNode::boot(Arc::clone(&alice_local), PeerCaps::default())
+        .await
+        .expect("alice fab");
 
     let (bob_u, bob_d, bob_ep, bob_local, bob_fab, t_bob) =
         boot_node(&hub, &env, [0x62; 32], [0x72; 32], [0x82; 32], [0xA6; 32]).await;
@@ -796,7 +780,7 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
             &bob_u,
             0,
             UserControlOp::AuthorizeDevice {
-                device: bob_d.device_id,
+                device: bob_d.device_id(),
                 hpke_pubkey: bob_d.hpke_public_key(),
             },
         ))
@@ -807,7 +791,7 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
             &alice_u,
             0,
             UserControlOp::AuthorizeDevice {
-                device: alice_d.device_id,
+                device: alice_d.device_id(),
                 hpke_pubkey: alice_d.hpke_public_key(),
             },
         ))
@@ -820,65 +804,50 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
             domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice_u.user_id, Role::Owner),
-                (bob_u.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([(bob_u.user_id(), GrantableRole::Editor)]),
         })
         .await
         .expect("create domain");
 
     // Create a ManagersOnly object in `domain`
-    let payload = RecordPayloadV1::Inline(b"admin-only".to_vec());
+    let payload = RecordPayloadV1::Inline(InlinePayload::new(b"admin-only".to_vec()).expect("p"));
     let (admin_obj, _) = alice_fab
         .create_object(
             domain,
             ObjectGenesisV1 {
                 type_id: TypeId::new("core.file@1").expect("t"),
                 write_policy: WritePolicy::Direct(BaseWritePolicy::ManagersOnly),
-                dag_policy: DagPolicy::Mergeable {
-                    max_parents_per_record: MAX_MERGEABLE_PARENTS,
-                },
+                dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("cap"),
                 flags: ObjectFlags::NONE,
-                creator_user: alice_u.user_id,
+                creator_user: alice_u.user_id(),
                 creation_nonce: [0x55; 32],
                 initial_content_root: Some(payload.content_root()),
             },
             Some(payload),
-            CanonicalSet::default(),
+            BoundedCanonicalSet::default(),
         )
         .await
         .expect("create admin_obj");
 
-    // Oversize ephemeral payload MUST explicitly return Err (never silently drop)
-    let oversize_err = alice_fab
-        .publish_ephemeral(EphemeralPublishRequest {
-            domain,
-            class: EphemeralClass::Presence,
-            channel: "big".into(),
-            object: None,
-            payload: vec![0xAB; MAX_EPHEMERAL_PAYLOAD_BYTES + 1],
-        })
-        .await;
+    // Oversize ephemeral payload is unrepresentable by construction (> 16 KiB returns explicit Err)
     assert!(
-        oversize_err.is_err(),
+        EphemeralPayload::new(vec![0xAB; MAX_EPHEMERAL_PAYLOAD_BYTES + 1]).is_err(),
         "ephemeral payload > 16 KiB must return explicit Err"
     );
 
     // Craft a valid gossip EditDelta from Bob (Role::Editor, NOT Manager) targeting admin_obj
     let dom_state = alice_local.domain_state(domain).expect("ds").expect("some");
     let phase_secret = alice_local
-        .domain_phase_secret(domain, dom_state.head)
+        .domain_phase_secret(domain, dom_state.head())
         .expect("ps")
         .expect("some");
     let (topic_id, topic_key) = derive_topic_keys(domain, &phase_secret).expect("topic keys");
 
     let bob_edit_frame = GossipFrameV1::sign_ephemeral(
         domain,
-        EphemeralClass::EditDelta,
-        "collab".into(),
-        Some(admin_obj),
-        b"unauthorized-delta".to_vec(),
+        EphemeralTarget::EditDelta { object: admin_obj },
+        EphemeralChannel::new("collab").expect("ch"),
+        EphemeralPayload::new(b"unauthorized-delta".to_vec()).expect("p"),
         &bob_d,
     );
     let boxed = aead_encrypt(
@@ -911,7 +880,7 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
                 grant: WriteGrantSpec {
                     grant_id: WriteGrantId::from_bytes([0x33; 32]),
                     object: admin_obj,
-                    grantee: bob_u.user_id,
+                    grantee: bob_u.user_id(),
                 },
             },
         )
@@ -922,7 +891,7 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
         .expect("ds2")
         .expect("some");
     let ps2 = alice_local
-        .domain_phase_secret(domain, dom_state2.head)
+        .domain_phase_secret(domain, dom_state2.head())
         .expect("ps2")
         .expect("some");
     let (topic2, key2) = derive_topic_keys(domain, &ps2).expect("topic keys 2");
@@ -945,8 +914,8 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
         .expect("process granted bob edit");
     match rx.try_recv().expect("must deliver granted EditDelta") {
         FabricEvent::EphemeralReceived(msg) => {
-            assert_eq!(msg.object, Some(admin_obj));
-            assert_eq!(msg.payload, b"unauthorized-delta");
+            assert_eq!(msg.target.object(), Some(admin_obj));
+            assert_eq!(msg.payload.as_slice(), b"unauthorized-delta");
         }
         other => panic!("expected EphemeralReceived, got {other:?}"),
     }
@@ -956,9 +925,9 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
         .create_invitation(
             domain,
             None,
-            Role::Editor,
+            GrantableRole::Editor,
             GrantAudience::Open { max_uses: None },
-            Some(2_000_000_000),
+            Some(NonZeroU64::new(2_000_000_000).expect("nz")),
             Some("PersistedSpace".into()),
         )
         .await
@@ -976,16 +945,9 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
     )
     .await
     .expect("alice reboot local");
-    let alice_fab2 = FabricNode::boot(
-        Arc::clone(&alice_local2),
-        PeerCaps {
-            storage_class: StorageClass::Durable,
-            max_frame_bytes: 48 * 1024,
-            protocol_flags: 1,
-        },
-    )
-    .await
-    .expect("alice reboot fab");
+    let alice_fab2 = FabricNode::boot(Arc::clone(&alice_local2), PeerCaps::default())
+        .await
+        .expect("alice reboot fab");
     let alice_tasks = alice_fab2.spawn_handlers();
 
     let (_, _, _, _, carol_fab, t_carol) =
@@ -1012,7 +974,7 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
     // Approver pairing entry MUST NOT have been bound to Bob!
     let active = alice_fab2.list_pairings().await.expect("list pairings");
     assert!(
-        active.iter().all(|p| p.candidate_device.is_none()),
+        active.iter().all(|p| p.state.candidate().is_none()),
         "rejected join_pairing must not bind approver slot"
     );
 

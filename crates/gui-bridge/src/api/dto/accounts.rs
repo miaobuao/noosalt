@@ -1,6 +1,6 @@
 use space_os::runtime_services::model;
 
-use super::common::{ClientErrorCodeDto, LockStateDto};
+use super::common::{ClientErrorDto, NodeIdentityStateDto};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedEncryptedRecoveryCardDto {
@@ -44,13 +44,29 @@ impl From<model::RecoveryCardPreview> for RecoveryCardPreviewDto {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceStatusDto {
+    ManagementHost,
+    Active,
+    Retired,
+}
+
+impl From<model::DeviceStatusKind> for DeviceStatusDto {
+    fn from(v: model::DeviceStatusKind) -> Self {
+        match v {
+            model::DeviceStatusKind::ManagementHost => Self::ManagementHost,
+            model::DeviceStatusKind::Active => Self::Active,
+            model::DeviceStatusKind::Retired => Self::Retired,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceInfoDto {
     pub device_hex: String,
     pub endpoint_hex: String,
     pub is_local: bool,
-    pub is_management_host: bool,
-    pub is_retired: bool,
+    pub status: DeviceStatusDto,
 }
 
 impl From<model::DeviceInfo> for DeviceInfoDto {
@@ -59,25 +75,20 @@ impl From<model::DeviceInfo> for DeviceInfoDto {
             device_hex: v.device_hex,
             endpoint_hex: v.endpoint_hex,
             is_local: v.is_local,
-            is_management_host: v.is_management_host,
-            is_retired: v.is_retired,
+            status: v.status.into(),
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagementActionResultDto {
-    pub executed: bool,
-    pub control_hex: Option<String>,
-    pub operation_hex: Option<String>,
+    pub control_hex: String,
 }
 
 impl From<model::ManagementActionResult> for ManagementActionResultDto {
     fn from(v: model::ManagementActionResult) -> Self {
         Self {
-            executed: v.executed,
             control_hex: v.control_hex,
-            operation_hex: v.operation_hex,
         }
     }
 }
@@ -88,7 +99,6 @@ pub struct NodeInitDto {
     pub user_hex: String,
     pub device_hex: String,
     pub endpoint_hex: String,
-    pub recovery_out: Option<String>,
 }
 
 impl From<model::NodeInit> for NodeInitDto {
@@ -98,7 +108,6 @@ impl From<model::NodeInit> for NodeInitDto {
             user_hex: v.user_hex,
             device_hex: v.device_hex,
             endpoint_hex: v.endpoint_hex,
-            recovery_out: v.recovery_out,
         }
     }
 }
@@ -107,7 +116,7 @@ impl From<model::NodeInit> for NodeInitDto {
 pub struct NodeStatusDto {
     pub node_id: u64,
     pub store_hex: String,
-    pub lock_state: LockStateDto,
+    pub identity_state: NodeIdentityStateDto,
     pub user_hex: Option<String>,
     pub device_hex: Option<String>,
     pub endpoint_hex: String,
@@ -116,12 +125,26 @@ pub struct NodeStatusDto {
 
 impl From<model::NodeStatus> for NodeStatusDto {
     fn from(v: model::NodeStatus) -> Self {
+        let (identity_state, user_hex, device_hex) = match v.identity {
+            model::NodeIdentityState::Uninitialized => {
+                (NodeIdentityStateDto::Uninitialized, None, None)
+            }
+            model::NodeIdentityState::Locked => (NodeIdentityStateDto::Locked, None, None),
+            model::NodeIdentityState::Unlocked {
+                user_hex,
+                device_hex,
+            } => (
+                NodeIdentityStateDto::Unlocked,
+                Some(user_hex),
+                Some(device_hex),
+            ),
+        };
         Self {
             node_id: v.node_id,
             store_hex: v.store_hex,
-            lock_state: v.lock_state.into(),
-            user_hex: v.user_hex,
-            device_hex: v.device_hex,
+            identity_state,
+            user_hex,
+            device_hex,
             endpoint_hex: v.endpoint_hex,
             addrs: v.addrs,
         }
@@ -129,27 +152,56 @@ impl From<model::NodeStatus> for NodeStatusDto {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountIdentityDto {
+    pub user_hex: String,
+    pub device_hex: String,
+}
+
+impl From<model::AccountIdentityInfo> for AccountIdentityDto {
+    fn from(v: model::AccountIdentityInfo) -> Self {
+        Self {
+            user_hex: v.user_hex,
+            device_hex: v.device_hex,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccountNodeStateKindDto {
+    Closed,
+    Open,
+    Failed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AccountSessionDto {
     pub account_id: String,
     pub label: Option<String>,
-    pub user_hex: Option<String>,
-    pub device_hex: Option<String>,
+    pub identity: Option<AccountIdentityDto>,
+    pub node_state: AccountNodeStateKindDto,
     pub node_id: Option<u64>,
-    pub open_error_code: Option<ClientErrorCodeDto>,
-    pub open_error: Option<String>,
+    pub open_error: Option<ClientErrorDto>,
     pub created_at_ms: u64,
 }
 
 impl From<model::AccountSessionInfo> for AccountSessionDto {
     fn from(v: model::AccountSessionInfo) -> Self {
+        let (node_state, node_id, open_error) = match v.node_state {
+            model::AccountNodeState::Closed => (AccountNodeStateKindDto::Closed, None, None),
+            model::AccountNodeState::Open { node_id } => {
+                (AccountNodeStateKindDto::Open, Some(node_id), None)
+            }
+            model::AccountNodeState::Failed { error } => {
+                (AccountNodeStateKindDto::Failed, None, Some(error.into()))
+            }
+        };
         Self {
             account_id: v.account_id,
             label: v.label,
-            user_hex: v.user_hex,
-            device_hex: v.device_hex,
-            node_id: v.node_id,
-            open_error_code: v.open_error_code.map(Into::into),
-            open_error: v.open_error,
+            identity: v.identity.map(Into::into),
+            node_state,
+            node_id,
+            open_error,
             created_at_ms: v.created_at_ms,
         }
     }

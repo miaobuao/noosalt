@@ -38,6 +38,47 @@ class _RecoveryCardHandoverModal extends StatefulWidget {
       _RecoveryCardHandoverModalState();
 }
 
+sealed class _HandoverPhase {
+  const _HandoverPhase();
+}
+
+final class _SetupPasswordPhase extends _HandoverPhase {
+  final bool generating;
+
+  const _SetupPasswordPhase({this.generating = false});
+}
+
+final class _ExportPreparedPhase extends _HandoverPhase {
+  final PreparedEncryptedRecoveryCardDto prepared;
+  final bool savedFile;
+  final bool copiedArmor;
+  final bool submitting;
+  final bool completed;
+
+  const _ExportPreparedPhase(
+    this.prepared, {
+    this.savedFile = false,
+    this.copiedArmor = false,
+    this.submitting = false,
+    this.completed = false,
+  });
+
+  bool get hasExported => savedFile || copiedArmor;
+
+  _ExportPreparedPhase copyWith({
+    bool? savedFile,
+    bool? copiedArmor,
+    bool? submitting,
+    bool? completed,
+  }) => _ExportPreparedPhase(
+    prepared,
+    savedFile: savedFile ?? this.savedFile,
+    copiedArmor: copiedArmor ?? this.copiedArmor,
+    submitting: submitting ?? this.submitting,
+    completed: completed ?? this.completed,
+  );
+}
+
 class _RecoveryCardHandoverModalState
     extends State<_RecoveryCardHandoverModal> {
   final TextEditingController _passwordController = TextEditingController();
@@ -46,21 +87,15 @@ class _RecoveryCardHandoverModalState
 
   bool _obscurePassword = true;
   bool _obscureConfirm = true;
-  bool _generating = false;
-  PreparedEncryptedRecoveryCardDto? _prepared;
-
-  bool _savedFile = false;
-  bool _copiedArmor = false;
-  bool _submitting = false;
-  bool _completed = false;
+  _HandoverPhase _phase = const _SetupPasswordPhase();
   String? _localError;
 
-  bool get _hasExported => _savedFile || _copiedArmor;
-
   bool get _canGenerate {
+    final phase = _phase;
+    if (phase is! _SetupPasswordPhase || phase.generating) return false;
     final pwd = _passwordController.text;
     final confirm = _confirmController.text;
-    return pwd.runes.length >= 8 && pwd == confirm && !_generating;
+    return pwd.runes.length >= 8 && pwd == confirm;
   }
 
   @override
@@ -78,12 +113,11 @@ class _RecoveryCardHandoverModalState
 
   @override
   void dispose() {
-    final prep = _prepared;
-    if (prep != null && !_completed) {
+    if (_phase case _ExportPreparedPhase(:final prepared, completed: false)) {
       unawaited(
-        widget.controller.discardPreparedRecoveryCard(prep.preparationId),
+        widget.controller.discardPreparedRecoveryCard(prepared.preparationId),
       );
-      prep.cardBytes.fillRange(0, prep.cardBytes.length, 0);
+      prepared.cardBytes.fillRange(0, prepared.cardBytes.length, 0);
     }
     _passwordController.removeListener(_onFormChanged);
     _confirmController.removeListener(_onFormChanged);
@@ -106,7 +140,7 @@ class _RecoveryCardHandoverModalState
       return;
     }
     setState(() {
-      _generating = true;
+      _phase = const _SetupPasswordPhase(generating: true);
       _localError = null;
     });
     final hintText = _hintController.text.trim();
@@ -124,18 +158,18 @@ class _RecoveryCardHandoverModalState
       return;
     }
     setState(() {
-      _generating = false;
-      if (prepared != null) {
-        _prepared = prepared;
-      }
+      _phase = prepared != null
+          ? _ExportPreparedPhase(prepared)
+          : const _SetupPasswordPhase();
     });
   }
 
   Future<void> _saveFile() async {
-    final prepared = _prepared;
-    if (prepared == null) {
+    final phase = _phase;
+    if (phase is! _ExportPreparedPhase || phase.submitting) {
       return;
     }
+    final prepared = phase.prepared;
     setState(() => _localError = null);
     final shortUser = prepared.userHex.length >= 8
         ? prepared.userHex.substring(0, 8)
@@ -151,7 +185,11 @@ class _RecoveryCardHandoverModalState
           return;
         }
         if (saved) {
-          setState(() => _savedFile = true);
+          setState(() {
+            if (_phase case final _ExportPreparedPhase current) {
+              _phase = current.copyWith(savedFile: true);
+            }
+          });
         } else {
           setState(() {
             _localError = AppLocalizations.of(context)!.recoveryCardSaveFailed;
@@ -170,7 +208,11 @@ class _RecoveryCardHandoverModalState
       if (!mounted) {
         return;
       }
-      setState(() => _savedFile = true);
+      setState(() {
+        if (_phase case final _ExportPreparedPhase current) {
+          _phase = current.copyWith(savedFile: true);
+        }
+      });
     } on ClientErrorDto catch (e) {
       if (!mounted) {
         return;
@@ -192,17 +234,21 @@ class _RecoveryCardHandoverModalState
   }
 
   Future<void> _copyArmor() async {
-    final prepared = _prepared;
-    if (prepared == null) {
+    final phase = _phase;
+    if (phase is! _ExportPreparedPhase || phase.submitting) {
       return;
     }
     setState(() => _localError = null);
-    final ok = await copyTextToClipboard(prepared.cardArmor);
+    final ok = await copyTextToClipboard(phase.prepared.cardArmor);
     if (!mounted) {
       return;
     }
     if (ok) {
-      setState(() => _copiedArmor = true);
+      setState(() {
+        if (_phase case final _ExportPreparedPhase current) {
+          _phase = current.copyWith(copiedArmor: true);
+        }
+      });
     } else {
       setState(() {
         _localError = AppLocalizations.of(context)!.recoveryCardSaveFailed;
@@ -211,29 +257,38 @@ class _RecoveryCardHandoverModalState
   }
 
   void _cancel() {
-    if (_submitting || _generating) {
-      return;
+    switch (_phase) {
+      case _SetupPasswordPhase(generating: true):
+      case _ExportPreparedPhase(submitting: true):
+        return;
+      case _SetupPasswordPhase(generating: false):
+        break;
+      case _ExportPreparedPhase(:final prepared, :final completed):
+        if (!completed) {
+          unawaited(
+            widget.controller.discardPreparedRecoveryCard(
+              prepared.preparationId,
+            ),
+          );
+          prepared.cardBytes.fillRange(0, prepared.cardBytes.length, 0);
+        }
+        _phase = const _SetupPasswordPhase();
     }
     TextInput.finishAutofillContext(shouldSave: false);
-    final prep = _prepared;
-    if (prep != null && !_completed) {
-      unawaited(
-        widget.controller.discardPreparedRecoveryCard(prep.preparationId),
-      );
-      prep.cardBytes.fillRange(0, prep.cardBytes.length, 0);
-      _prepared = null;
-    }
     widget.controller.clearError();
     Navigator.of(context).pop();
   }
 
   Future<void> _confirmAndCreate() async {
-    final prepared = _prepared;
-    if (prepared == null || !_hasExported || _submitting) {
+    final phase = _phase;
+    if (phase is! _ExportPreparedPhase ||
+        !phase.hasExported ||
+        phase.submitting) {
       return;
     }
+    final prepared = phase.prepared;
     setState(() {
-      _submitting = true;
+      _phase = phase.copyWith(submitting: true);
       _localError = null;
     });
     TextInput.finishAutofillContext();
@@ -244,11 +299,15 @@ class _RecoveryCardHandoverModalState
       return;
     }
     if (ok) {
-      _completed = true;
+      _phase = phase.copyWith(submitting: false, completed: true);
       prepared.cardBytes.fillRange(0, prepared.cardBytes.length, 0);
       Navigator.of(context).pop();
     } else {
-      setState(() => _submitting = false);
+      setState(() {
+        if (_phase case final _ExportPreparedPhase current) {
+          _phase = current.copyWith(submitting: false);
+        }
+      });
     }
   }
 
@@ -264,7 +323,9 @@ class _RecoveryCardHandoverModalState
             (ctrl.hasError
                 ? localizeClientError(l10n, ctrl.errorCode, ctrl.errorDetail)
                 : null);
-        final prepared = _prepared;
+        final phase = _phase;
+        final exportPhase = phase is _ExportPreparedPhase ? phase : null;
+        final generating = phase is _SetupPasswordPhase && phase.generating;
         final pwd = _passwordController.text;
         final confirm = _confirmController.text;
         final mismatch = confirm.isNotEmpty && pwd != confirm;
@@ -292,7 +353,7 @@ class _RecoveryCardHandoverModalState
                             ),
                             alignment: Alignment.center,
                             child: Icon(
-                              prepared == null
+                              exportPhase == null
                                   ? Icons.lock_outline_rounded
                                   : Icons.security_rounded,
                               size: 20,
@@ -302,7 +363,7 @@ class _RecoveryCardHandoverModalState
                           const SizedBox(width: 12),
                           Expanded(
                             child: Text(
-                              prepared == null
+                              exportPhase == null
                                   ? l10n.setRecoveryPasswordTitle
                                   : l10n.recoveryCardTitle,
                               style: TextStyle(
@@ -354,7 +415,7 @@ class _RecoveryCardHandoverModalState
                         ),
                       ],
                       const SizedBox(height: 14),
-                      if (prepared == null) ...[
+                      if (exportPhase == null) ...[
                         Text(
                           l10n.setRecoveryPasswordBody,
                           style: TextStyle(
@@ -378,7 +439,7 @@ class _RecoveryCardHandoverModalState
                                 autofillHints: const [
                                   AutofillHints.newPassword,
                                 ],
-                                enabled: !_generating,
+                                enabled: !generating,
                                 decoration: InputDecoration(
                                   labelText: l10n.recoveryPasswordLabel,
                                   helperText: l10n.recoveryPasswordMinHint,
@@ -405,7 +466,7 @@ class _RecoveryCardHandoverModalState
                                 autofillHints: const [
                                   AutofillHints.newPassword,
                                 ],
-                                enabled: !_generating,
+                                enabled: !generating,
                                 onSubmitted: (_) {
                                   if (_canGenerate) {
                                     unawaited(_generateEncryptedCard());
@@ -432,7 +493,7 @@ class _RecoveryCardHandoverModalState
                               TextField(
                                 key: const ValueKey('setup_recovery_hint_field'),
                                 controller: _hintController,
-                                enabled: !_generating,
+                                enabled: !generating,
                                 maxLength: 256,
                                 onSubmitted: (_) {
                                   if (_canGenerate) {
@@ -458,7 +519,7 @@ class _RecoveryCardHandoverModalState
                               key: const ValueKey(
                                 'cancel_recovery_handover_button',
                               ),
-                              onPressed: _generating ? null : _cancel,
+                              onPressed: generating ? null : _cancel,
                               child: Text(l10n.cancel),
                             ),
                             FilledButton(
@@ -469,7 +530,7 @@ class _RecoveryCardHandoverModalState
                                   ? _generateEncryptedCard
                                   : null,
                               child: Text(
-                                _generating
+                                generating
                                     ? l10n.generatingEncryptedCard
                                     : l10n.generateEncryptedCard,
                               ),
@@ -509,7 +570,7 @@ class _RecoveryCardHandoverModalState
                               ),
                               const SizedBox(height: 4),
                               SelectableText(
-                                formatHexGroups(prepared.userHex),
+                                formatHexGroups(exportPhase.prepared.userHex),
                                 maxLines: 3,
                                 style: TextStyle(
                                   color: cs.onSurface,
@@ -519,11 +580,13 @@ class _RecoveryCardHandoverModalState
                                   fontFamilyFallback: kMonoFontFallback,
                                 ),
                               ),
-                              if (prepared.hint != null &&
-                                  prepared.hint!.isNotEmpty) ...[
+                              if (exportPhase.prepared.hint != null &&
+                                  exportPhase.prepared.hint!.isNotEmpty) ...[
                                 const SizedBox(height: 8),
                                 Text(
-                                  l10n.recoveryHintDisplay(prepared.hint!),
+                                  l10n.recoveryHintDisplay(
+                                    exportPhase.prepared.hint!,
+                                  ),
                                   style: TextStyle(
                                     color: cs.onSurfaceVariant,
                                     fontSize: 12.5,
@@ -543,29 +606,31 @@ class _RecoveryCardHandoverModalState
                                 key: const ValueKey(
                                   'save_recovery_file_button',
                                 ),
-                                style: _savedFile
+                                style: exportPhase.savedFile
                                     ? FilledButton.styleFrom(
                                         backgroundColor: emeraldAccent(cs)
                                             .withValues(alpha: 0.16),
                                         foregroundColor: emeraldAccent(cs),
                                       )
                                     : null,
-                                onPressed: _submitting ? null : _saveFile,
+                                onPressed: exportPhase.submitting
+                                    ? null
+                                    : _saveFile,
                                 icon: Icon(
-                                  _savedFile
+                                  exportPhase.savedFile
                                       ? Icons.check_rounded
                                       : Icons.download_rounded,
                                   size: 18,
                                 ),
                                 label: Text(
-                                  _savedFile
+                                  exportPhase.savedFile
                                       ? l10n.recoveryFileSaved
                                       : l10n.saveRecoveryFile,
                                 ),
                               ),
                             OutlinedButton.icon(
                               key: const ValueKey('copy_recovery_armor_button'),
-                              style: _copiedArmor
+                              style: exportPhase.copiedArmor
                                   ? OutlinedButton.styleFrom(
                                       foregroundColor: emeraldAccent(cs),
                                       side: BorderSide(
@@ -574,22 +639,24 @@ class _RecoveryCardHandoverModalState
                                       ),
                                     )
                                   : null,
-                              onPressed: _submitting ? null : _copyArmor,
+                              onPressed: exportPhase.submitting
+                                  ? null
+                                  : _copyArmor,
                               icon: Icon(
-                                _copiedArmor
+                                exportPhase.copiedArmor
                                     ? Icons.check_rounded
                                     : Icons.copy_rounded,
                                 size: 18,
                               ),
                               label: Text(
-                                _copiedArmor
+                                exportPhase.copiedArmor
                                     ? l10n.copied
                                     : l10n.copyRecoveryText,
                               ),
                             ),
                           ],
                         ),
-                        if (!_hasExported) ...[
+                        if (!exportPhase.hasExported) ...[
                           const SizedBox(height: 12),
                           Text(
                             l10n.recoveryCardExportRequired,
@@ -611,14 +678,17 @@ class _RecoveryCardHandoverModalState
                               key: const ValueKey(
                                 'cancel_recovery_handover_button',
                               ),
-                              onPressed: _submitting ? null : _cancel,
+                              onPressed: exportPhase.submitting
+                                  ? null
+                                  : _cancel,
                               child: Text(l10n.cancel),
                             ),
                             FilledButton(
                               key: const ValueKey(
                                 'confirm_recovery_saved_button',
                               ),
-                              onPressed: (_hasExported && !_submitting)
+                              onPressed: (exportPhase.hasExported &&
+                                      !exportPhase.submitting)
                                   ? _confirmAndCreate
                                   : null,
                               child: Text(l10n.recoverySavedConfirm),

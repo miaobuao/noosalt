@@ -19,8 +19,8 @@ pub mod mem_hal;
 
 pub use engine::{
     AdmittedObjectRecord, BlobStorageStats, BlobWriteSessionId, FabricKv, FabricKvOp, LocalNode,
-    NodeError, RecordSummary, RecordSummaryPage, RetentionPinReceipt, RetentionPinRequest,
-    TipsQuery, UserDeviceSummary,
+    NodeError, NodeLifecycleStatus, RecordSummary, RecordSummaryPage, RetentionPinReceipt,
+    RetentionPinRequest, TipsPageLimit, TipsQuery, UserDeviceStatus, UserDeviceSummary,
 };
 pub use hal::{
     AlpnId, ByteStream, EnvPort, HalError, HalFuture, InboundRawStream, KeyHostSecurityTier,
@@ -32,69 +32,82 @@ pub use hal::{
 pub use replica_kernel::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, AeadBox, Argon2idParams, BaseWritePolicy,
     BlobChunkId, BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1, BlobRef,
-    CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE, CanonicalSet, ChildTakeoverGrant,
-    ChunkDescriptor, ChunkFingerprint, CipherHeaderV1, CipherKind, CipherObjectV1, ContentHash,
-    CoreError, DagPolicy, DecodeError, Decoder, DeviceId, DeviceIdentity, DeviceRef,
-    DomainBootstrapBundle, DomainControlId, DomainControlOp, DomainControlRecordV1,
-    DomainGenesisV1, DomainIndexKey, DomainInvitationV1, DomainState, DomainVisibility,
-    ENCRYPTED_CARD_ARMOR_PREFIX, Ed25519Signature, Encoder, EncryptedRecoveryCard,
-    EncryptedRecoveryCardPreview, EndpointId, FastCdcSplit, GcStepOutcome, GrantAudience, GroupId,
-    HandshakeAuth, HandshakeHello, HistorySealV1, HpkeBox, HpkeKeyPair, HpkePublicKey,
-    INVITATION_ALPN, IdentityProfileId, InboundState, InvitationBundleV1, InvitationEntrypoint,
-    InvitationId, InvitationWireReq, InvitationWireResp, JoinGrantSpec, JoinGrantState,
-    KernelError, LeaseId, LocalWorkEntry, MAX_CHUNK_BYTES, MAX_HISTORY_SEAL_CHUNKS,
-    MAX_INLINE_RECORD_BYTES, MAX_INLINE_SEAL_RECORDS, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS,
-    MAX_RECOVERY_HINT_BYTES, MAX_RETAINED_REFS_PER_RECORD, MIN_RECOVERY_PASSWORD_CHARS,
-    ObjectFlags, ObjectGenesisV1, ObjectId, ObjectLease, ObjectNonce, OperationId, PAIRING_ALPN,
-    PASSWORD_CARD_TYPE, PUBLIC_READ_ALPN, PairingBundleV1, PairingCeremonyId, PairingOfferV1,
-    PairingWireReq, PairingWireResp, PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret,
-    ProtocolProfileId, RECOVERY_ALPN, RecordBodyV1, RecordContextV1, RecordId, RecordPayloadV1,
+    BoundedCanonicalSet, CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE, CanonicalSet,
+    CeremonySecret, ChildTakeoverGrant, ChunkDescriptor, ChunkEncoding, ChunkFingerprint, ChunkKey,
+    ChunkLogicalLen, CipherHeaderV1, CipherKind, CipherObjectV1, ContentHash, CoreError, DagPolicy,
+    DecodeError, Decoder, DeviceId, DeviceIdentity, DeviceRef, DeviceStatus, DomainBootstrapBundle,
+    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainIndexKey,
+    DomainInvitationV1, DomainState, DomainTopology, DomainVisibility, ENCRYPTED_CARD_ARMOR_PREFIX,
+    Ed25519Signature, Ed25519VerifyingId, Encoder, EncryptedRecoveryCard,
+    EncryptedRecoveryCardPreview, EndpointId, FastCdcSplit, GcMarkState, GcStepOutcome,
+    GrantAudience, GrantableRole, GroupId, HandshakeAuth, HandshakeHello, HistorySealV1, HpkeBox,
+    HpkeKeyPair, HpkePublicKey, INVITATION_ALPN, IdentityProfileId, InlinePayload,
+    InvitationBundleV1, InvitationEntrypoint, InvitationId, InvitationWireReq, InvitationWireResp,
+    JoinGrantLifecycle, JoinGrantSpec, JoinGrantState, KernelError, LeaseId, LocalWorkEntry,
+    LocalWorkReason, LogParentCap, MAX_BLOB_CHUNKS, MAX_CHUNK_BYTES, MAX_ENCODED_CHUNK_BYTES,
+    MAX_HISTORY_SEAL_CHUNKS, MAX_INITIAL_MEMBERS, MAX_INLINE_RECORD_BYTES, MAX_INLINE_SEAL_RECORDS,
+    MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, MAX_RECOVERY_HINT_BYTES, MAX_RETAINED_REFS_PER_RECORD,
+    MIN_RECOVERY_PASSWORD_CHARS, MergeableParentCap, ObjectFlags, ObjectGenesisV1, ObjectId,
+    ObjectLease, ObjectNonce, OperationId, PAIRING_ALPN, PASSWORD_CARD_TYPE, PUBLIC_READ_ALPN,
+    PairingBundleV1, PairingCeremonyId, PairingOfferV1, PairingWireReq, PairingWireResp,
+    PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret, ProtocolProfileId, RECOVERY_ALPN,
+    RecordAdmissionState, RecordBodyV1, RecordContextV1, RecordId, RecordPayloadV1,
     RecordPlaintextV1, RecoveryAssistBundleV1, RecoveryCard, RecoveryCardBytes, RecoveryCardId,
-    RecoveryError, RecoveryMaterialBinding, RecoveryPhrase, RecoveryPublicKey, RecoveryWireReq,
-    RecoveryWireResp, RecoveryWords, RefScope, RetentionPin, RetentionRef, Role, SchemaVersion,
-    SignedRecordV1, SigningKeyPair, SpaceId, StorageEpoch, SubkeyClaimV1, SubkeyId, SymmetricKey,
-    TakeoverProof, TopicId, TypeId, UserControlOp, UserControlRecordV1, UserControlSigner,
-    UserControlState, UserId, UserIdentity, VerifiedPeerLink, WireValue, WriteGrantId,
-    WriteGrantSpec, WritePolicy, aead_decrypt, aead_encrypt, derive_content_hash,
+    RecoveryCardScheme, RecoveryError, RecoveryHint, RecoveryMaterialBinding, RecoveryPhrase,
+    RecoveryPublicKey, RecoveryWireReq, RecoveryWireResp, RecoveryWords, RefScope, RetentionPin,
+    RetentionRef, Role, SchemaVersion, SealChunkCoord, SealChunkCount, SignedRecordV1,
+    SigningKeyPair, SpaceId, StorageEpoch, SubkeyClaimV1, SubkeyId, SymmetricKey, TakeoverProof,
+    TopicId, TypeId, UserControlOp, UserControlRecordV1, UserControlSigner, UserControlState,
+    UserId, UserIdentity, VerifiedPeerLink, WireValue, WriteGrantId, WriteGrantSpec, WritePolicy,
+    aead_decrypt, aead_decrypt_detached, aead_encrypt, derive_content_hash,
     derive_history_seal_root, derive_phase_secret_commit, derive_topic_keys, domain_separated_hash,
-    hpke_seal, open_pairing_bootstrap, phase_secret_to_bytes, seal_pairing_bootstrap,
-    split_fastcdc, verify_ed25519,
+    hpke_seal, open_pairing_bootstrap, seal_pairing_bootstrap, split_fastcdc, verify_ed25519,
 };
+use zeroize::Zeroizing;
 
 /// Loads an AEAD-sealed 32-byte seed from `(ns, key)` under the OS `KeyPort` master key,
 /// or generates and seals a fresh 32-byte seed if absent (never stores endpoint keys in plaintext).
+/// AAD binds `(ns_kind, ns_bucket, key)` so ciphertexts cannot be transplanted across namespaces.
 pub async fn load_or_create_sealed_seed_32(
     store: &std::sync::Arc<dyn RawStorePort>,
     key_port: &std::sync::Arc<dyn KeyPort>,
     env: &dyn EnvPort,
     ns: KvNamespace,
     key: &[u8],
-) -> Result<[u8; 32], HalError> {
+) -> Result<Zeroizing<[u8; 32]>, HalError> {
     let master_key = key_port.load_or_create_master_key().await?;
     let sym_key = SymmetricKey::from_bytes(*master_key);
-    let mut aad = Vec::with_capacity(28 + key.len());
+    let (ns_kind, ns_bucket) = match ns {
+        KvNamespace::Kernel(b) => (0u8, b),
+        KvNamespace::Fabric(b) => (1u8, b),
+    };
+    let mut aad = Vec::with_capacity(30 + key.len());
     aad.extend_from_slice(b"noosalt/sealed-seed/v1:");
+    aad.push(ns_kind);
+    aad.push(ns_bucket);
     aad.extend_from_slice(key);
     if let Some(bytes) = store.get(ns, key).await? {
         let boxed = AeadBox::from_canonical_bytes(&bytes)
             .map_err(|_| HalError::Store("corrupt sealed 32-byte seed".into()))?;
-        let plain = aead_decrypt(&sym_key, &boxed, &aad)
-            .map_err(|_| HalError::Key("failed to unseal 32-byte seed".into()))?;
+        let plain = Zeroizing::new(
+            aead_decrypt(&sym_key, &boxed, &aad)
+                .map_err(|_| HalError::Key("failed to unseal 32-byte seed".into()))?,
+        );
         if plain.len() != 32 {
             return Err(HalError::Store(format!(
                 "corrupt unsealed 32-byte seed (got {} bytes)",
                 plain.len()
             )));
         }
-        let mut seed = [0u8; 32];
+        let mut seed = Zeroizing::new([0u8; 32]);
         seed.copy_from_slice(&plain);
         return Ok(seed);
     }
-    let mut fresh = [0u8; 32];
+    let mut fresh = Zeroizing::new([0u8; 32]);
     let mut nonce = [0u8; 24];
-    env.fill_random(&mut fresh);
+    env.fill_random(&mut *fresh);
     env.fill_random(&mut nonce);
-    let boxed = aead_encrypt(&sym_key, ObjectNonce::from_bytes(nonce), &aad, &fresh)
+    let boxed = aead_encrypt(&sym_key, ObjectNonce::from_bytes(nonce), &aad, &*fresh)
         .map_err(|_| HalError::Key("failed to seal 32-byte seed".into()))?;
     store
         .commit_batch(vec![KvWriteOp::Put {

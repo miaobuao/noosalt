@@ -32,11 +32,60 @@ class HostRpcException implements Exception {
   String toString() => '${clientErrorCodeWire(code)}: $message';
 }
 
-class LaunchDescriptor {
-  final String? launchUrl;
-  final String? attachNonce;
+sealed class LaunchDescriptor {
+  const LaunchDescriptor();
+}
 
-  const LaunchDescriptor({this.launchUrl, this.attachNonce});
+final class LaunchNone extends LaunchDescriptor {
+  const LaunchNone();
+}
+
+final class LaunchNativeUrl extends LaunchDescriptor {
+  final String launchUrl;
+
+  const LaunchNativeUrl(this.launchUrl);
+}
+
+final class LaunchWebAttach extends LaunchDescriptor {
+  final String attachNonce;
+
+  const LaunchWebAttach(this.attachNonce);
+}
+
+class _ChildProcessEntry {
+  final LaunchedProcessDto process;
+  final OpenTargetDto? initialTarget;
+
+  const _ChildProcessEntry(this.process, {this.initialTarget});
+
+  _ChildProcessEntry withProcess(LaunchedProcessDto next) =>
+      _ChildProcessEntry(next, initialTarget: initialTarget);
+}
+
+sealed class _ActiveFocusState {
+  const _ActiveFocusState();
+}
+
+final class _NoActiveFocus extends _ActiveFocusState {
+  const _NoActiveFocus();
+}
+
+final class _DesktopFocus extends _ActiveFocusState {
+  final BigInt pid;
+
+  const _DesktopFocus(this.pid);
+}
+
+final class _ChildPendingFocus extends _ActiveFocusState {
+  final BigInt pid;
+
+  const _ChildPendingFocus(this.pid);
+}
+
+final class _ChildWindowFocus extends _ActiveFocusState {
+  final ActiveWindowInfo info;
+
+  const _ChildWindowFocus(this.info);
 }
 
 class ActiveWindowInfo {
@@ -85,14 +134,12 @@ abstract interface class HostUiDelegate {
 
   Future<TrustedInviteResult?> showTrustedInvite({
     required String spaceName,
-    required MemberRoleDto requestedRole,
-    String? expectedUserHex,
-    int? maxUses,
+    required GrantableRoleDto requestedRole,
+    required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
     required Future<InvitationCreatedDto> Function(
-      MemberRoleDto role,
-      String? expectedUserHex,
-      int? maxUses,
+      GrantableRoleDto role,
+      GrantAudienceSpecDto audience,
       BigInt? expiresAtUnixSecs,
     )
     onConfirm,
@@ -140,10 +187,8 @@ class HostRpcDispatcher {
   final WebShellService _webShell = WebShellService();
   final HostHttpStreamClient _httpStreams = HostHttpStreamClient();
   LaunchedProcessDto? _desktopProc;
-  final Map<BigInt, LaunchedProcessDto> _childProcs = {};
-  final Map<BigInt, OpenTargetDto> _initialTargets = {};
-  BigInt? _activeWindowPid;
-  ActiveWindowInfo? _activeWindowInfo;
+  final Map<BigInt, _ChildProcessEntry> _children = {};
+  _ActiveFocusState _focus = const _NoActiveFocus();
   Map<String, String> _tokens = const {};
   Map<String, Object?> _env = const {};
   bool _isDark = false;
@@ -165,26 +210,37 @@ class HostRpcDispatcher {
 
   SpaceSummaryDto? get space => _space;
   LaunchedProcessDto? get desktopProc => _desktopProc;
-  BigInt? get activeWindowPid => _activeWindowPid;
-  ActiveWindowInfo? get activeWindowInfo => _activeWindowInfo;
+  BigInt? get activeWindowPid => switch (_focus) {
+    _NoActiveFocus() => null,
+    _DesktopFocus(:final pid) => pid,
+    _ChildPendingFocus(:final pid) => pid,
+    _ChildWindowFocus(:final info) => info.pid,
+  };
+  ActiveWindowInfo? get activeWindowInfo => switch (_focus) {
+    _ChildWindowFocus(:final info) => info,
+    _ => null,
+  };
   Map<String, String> get tokens => _tokens;
   Map<String, Object?> get env => _env;
   bool get isDark => _isDark;
   bool get isDisposed => _disposed;
 
-  void _setActiveWindowState(BigInt? pid, ActiveWindowInfo? info) {
-    final changed = _activeWindowPid != pid || _activeWindowInfo != info;
-    _activeWindowPid = pid;
-    _activeWindowInfo = info;
-    if (changed && !_disposed) {
-      onActiveWindowChanged?.call(info);
+  void _setFocus(_ActiveFocusState next, {bool notify = true}) {
+    final prevPid = activeWindowPid;
+    final prevInfo = activeWindowInfo;
+    _focus = next;
+    final nextPid = activeWindowPid;
+    final nextInfo = activeWindowInfo;
+    final changed = prevPid != nextPid || prevInfo != nextInfo;
+    if (notify && changed && !_disposed) {
+      onActiveWindowChanged?.call(nextInfo);
     }
   }
 
   /// Request the active Desktop WM to pop its foreground Activity back stack.
   bool requestNavigateBack() {
     final desk = _desktopProc;
-    if (_disposed || desk == null || _activeWindowPid == null) {
+    if (_disposed || desk == null || activeWindowPid == null) {
       return false;
     }
     transportDelegate.pushEvent(desk.pid, 'wm-event', <String, Object?>{
@@ -195,21 +251,21 @@ class HostRpcDispatcher {
 
   LaunchedProcessDto? processForPid(BigInt pid) {
     if (_desktopProc?.pid == pid) return _desktopProc;
-    return _childProcs[pid];
+    return _children[pid]?.process;
   }
 
-  OpenTargetDto? initialTargetForPid(BigInt pid) => _initialTargets[pid];
+  OpenTargetDto? initialTargetForPid(BigInt pid) =>
+      _children[pid]?.initialTarget;
 
   List<BigInt> get allLivePids => <BigInt>[
     if (_desktopProc != null) _desktopProc!.pid,
-    ..._childProcs.keys,
+    ..._children.keys,
   ];
 
   void registerDesktop(LaunchedProcessDto desktop) {
     _desktopProc = desktop;
-    _childProcs.clear();
-    _initialTargets.clear();
-    _setActiveWindowState(null, null);
+    _children.clear();
+    _setFocus(const _NoActiveFocus());
     _lastHostUpdateJson = null;
   }
 
@@ -279,7 +335,7 @@ class HostRpcDispatcher {
     LaunchedProcessDto proc, {
     OpenTargetDto? launchTarget,
   }) {
-    final target = launchTarget ?? _initialTargets[proc.pid];
+    final target = launchTarget ?? _children[proc.pid]?.initialTarget;
     return <String, Object?>{
       'abiVersion': 1,
       'pid': proc.pid.toInt(),
@@ -320,8 +376,10 @@ class HostRpcDispatcher {
     'entryPath': p.entryPath,
     'mounts': mountsToList(p.mounts),
     'capabilities': p.capabilities,
-    if (descriptor.launchUrl != null) 'launchUrl': descriptor.launchUrl,
-    if (descriptor.attachNonce != null) 'attachNonce': descriptor.attachNonce,
+    if (descriptor case LaunchNativeUrl(:final launchUrl))
+      'launchUrl': launchUrl,
+    if (descriptor case LaunchWebAttach(:final attachNonce))
+      'attachNonce': attachNonce,
   };
 
   ({String errorCode, String errorMessage}) encodeRpcError(Object err) {
@@ -357,9 +415,8 @@ class HostRpcDispatcher {
     _webShell.disposeAll();
     _httpStreams.disposeAll();
     final pidsToTeardown = List<BigInt>.of(allLivePids);
-    _childProcs.clear();
-    _initialTargets.clear();
-    _activeWindowPid = null;
+    _children.clear();
+    _focus = const _NoActiveFocus();
     _desktopProc = null;
     for (final pid in pidsToTeardown) {
       try {
@@ -544,16 +601,114 @@ class HostRpcDispatcher {
     MemberRoleDto.viewer => 'Viewer',
   };
 
-  String _shellPtyStatusWire(ShellPtyStatusDto s) => switch (s) {
-    ShellPtyStatusDto.idle => 'Idle',
-    ShellPtyStatusDto.exited => 'Exited',
+  String _grantableRoleWire(GrantableRoleDto r) => switch (r) {
+    GrantableRoleDto.manager => 'Manager',
+    GrantableRoleDto.editor => 'Editor',
+    GrantableRoleDto.viewer => 'Viewer',
   };
 
-  MemberRoleDto _parseInviteRole(String raw) => switch (raw) {
-    'Manager' => MemberRoleDto.manager,
-    'Editor' => MemberRoleDto.editor,
-    'Viewer' => MemberRoleDto.viewer,
+  String _grantLifecycleWire(GrantLifecycleDto l) => switch (l) {
+    GrantLifecycleDto.active => 'active',
+    GrantLifecycleDto.revoked => 'revoked',
+    GrantLifecycleDto.exhausted => 'exhausted',
+    GrantLifecycleDto.expired => 'expired',
+  };
+
+  GrantableRoleDto _parseInviteRole(String raw) => switch (raw) {
+    'Manager' => GrantableRoleDto.manager,
+    'Editor' => GrantableRoleDto.editor,
+    'Viewer' => GrantableRoleDto.viewer,
     _ => throw ArgumentError('invalid invite role: $raw'),
+  };
+
+  int? _parseOptionalPositiveInt(Object? raw, String key) {
+    if (raw == null) return null;
+    final int? parsed;
+    if (raw is int) {
+      parsed = raw;
+    } else if (raw is num) {
+      if (!raw.isFinite || raw != raw.truncateToDouble()) {
+        throw ArgumentError('$key must be a positive integer');
+      }
+      parsed = raw.toInt();
+    } else if (raw is String) {
+      parsed = int.tryParse(raw.trim());
+    } else {
+      parsed = null;
+    }
+    if (parsed == null || parsed <= 0) {
+      throw ArgumentError('$key must be a positive integer');
+    }
+    return parsed;
+  }
+
+  GrantAudienceSpecDto _parseGrantAudience(Object? raw) {
+    if (raw is! Map) {
+      throw ArgumentError('audience is required');
+    }
+    final kind = raw['kind']?.toString();
+    switch (kind) {
+      case 'targeted':
+        final targetUserHex = _optionalTrimmedString(raw['targetUserHex']);
+        if (targetUserHex == null) {
+          throw ArgumentError('targeted audience requires targetUserHex');
+        }
+        if (raw['maxUses'] != null) {
+          throw ArgumentError('targeted audience cannot specify maxUses');
+        }
+        return GrantAudienceSpecDto(
+          kind: GrantAudienceDto.targeted,
+          targetUserHex: targetUserHex,
+        );
+      case 'open':
+        if (_optionalTrimmedString(raw['targetUserHex']) != null) {
+          throw ArgumentError('open audience cannot specify targetUserHex');
+        }
+        final maxUses = _parseOptionalPositiveInt(raw['maxUses'], 'maxUses');
+        return GrantAudienceSpecDto(
+          kind: GrantAudienceDto.open,
+          maxUses: maxUses,
+        );
+      default:
+        throw ArgumentError('invalid audience kind: $kind');
+    }
+  }
+
+  Map<String, Object?> _webShellPtyStatusMap(
+    WebShellPtyStatus status,
+    Uint8List output, {
+    int? ptyId,
+  }) => switch (status) {
+    WebShellPtyIdle() => <String, Object?>{
+      'ptyId': ?ptyId,
+      'status': 'Idle',
+      'output': output,
+    },
+    WebShellPtyExited(:final exitCode) => <String, Object?>{
+      'ptyId': ?ptyId,
+      'status': 'Exited',
+      'exitCode': exitCode,
+      'output': output,
+    },
+  };
+
+  Map<String, Object?> _nativeShellPtyStatusMap(
+    ShellPtyStatusDto status,
+    int? exitCode,
+    Uint8List output, {
+    int? ptyId,
+  }) => switch (status) {
+    ShellPtyStatusDto.idle => <String, Object?>{
+      'ptyId': ?ptyId,
+      'status': 'Idle',
+      'output': output,
+    },
+    ShellPtyStatusDto.exited => <String, Object?>{
+      'ptyId': ?ptyId,
+      'status': 'Exited',
+      'exitCode': exitCode ?? 0,
+      'output': output,
+    },
   };
 
   Map<String, Object?> _mountSpecToMap(AppMountSpecDto m) => {
@@ -650,7 +805,7 @@ class HostRpcDispatcher {
         p.activeTarget != null ? openTargetToMap(p.activeTarget!) : null,
   };
 
-  Map<String, Object?> _logEventToMap(VfsLogEventDto ev) => {
+  Map<String, Object?> _logEventToMap(VfsLogEventDto ev) => <String, Object?>{
     'subkeyOwnerHex': ev.subkeyOwnerHex,
     'subkeyNonceHex': ev.subkeyNonceHex,
     'subkeyIdHex': ev.subkeyIdHex,
@@ -658,8 +813,12 @@ class HostRpcDispatcher {
     'storageEpoch': ev.storageEpoch.toInt(),
     'latestRecordHex': ev.latestRecordHex,
     'activeRecordHexes': ev.activeRecordHexes,
-    'body': ev.body,
-    'redacted': ev.redacted,
+    if (ev.redacted)
+      'redacted': true
+    else ...<String, Object?>{
+      'redacted': false,
+      'body': ev.body ?? Uint8List(0),
+    },
     'hasConflict': ev.hasConflict,
   };
 
@@ -735,12 +894,11 @@ class HostRpcDispatcher {
   Future<void> _handleKilledPids(List<BigInt> killedPids) async {
     var desktopKilled = false;
     for (final k in killedPids) {
-      _childProcs.remove(k);
-      _initialTargets.remove(k);
+      _children.remove(k);
       _webShell.invalidatePid(k);
       _httpStreams.abortAllForPid(k);
-      if (_activeWindowPid == k) {
-        _setActiveWindowState(null, null);
+      if (activeWindowPid == k) {
+        _setFocus(const _NoActiveFocus());
       }
       if (_desktopProc?.pid == k) {
         desktopKilled = true;
@@ -822,8 +980,9 @@ class HostRpcDispatcher {
   Future<Object?> dispatch(
     BigInt callerPid,
     String method,
-    Map<String, dynamic> params,
-  ) async {
+    Map<String, dynamic> params, {
+    String? connectionId,
+  }) async {
     if (_disposed) {
       throw const HostRpcException(
         ClientErrorCodeDto.sessionInvalidated,
@@ -842,13 +1001,12 @@ class HostRpcDispatcher {
     final pid = targetApp.pid;
     final desktopCanManageProcs = desk.capabilities.contains(capWm);
 
-    final rawConnId = params['__connectionId']?.toString().trim();
-    if (rawConnId != null &&
-        rawConnId.isNotEmpty &&
+    final trimmedConnId = connectionId?.trim();
+    if (trimmedConnId != null &&
+        trimmedConnId.isNotEmpty &&
         method != 'sys.connect' &&
         method != 'sys.disconnect') {
-      final forwardedParams = Map<String, dynamic>.from(params)
-        ..remove('__connectionId');
+      final forwardedParams = Map<String, dynamic>.from(params);
       Uint8List? binaryPayload;
       for (final key in const ['bytes', 'payload', 'data', 'input']) {
         if (forwardedParams.containsKey(key)) {
@@ -906,7 +1064,7 @@ class HostRpcDispatcher {
       }
       final resp = await controller.srvCall(
         pid,
-        rawConnId,
+        trimmedConnId,
         method,
         jsonEncode(forwardedParams),
         binaryPayload: binaryPayload,
@@ -914,11 +1072,12 @@ class HostRpcDispatcher {
       );
       final decodedResult =
           resp.resultJson.trim().isEmpty ? null : jsonDecode(resp.resultJson);
-      if (resp.binaryPayload != null) {
+      final binary = resp.binary;
+      if (binary != null) {
         final out = decodedResult is Map
             ? Map<String, Object?>.from(decodedResult)
             : <String, Object?>{};
-        out[resp.binaryKey ?? 'bytes'] = resp.binaryPayload!;
+        out[binary.key] = binary.payload;
         return out;
       }
       return decodedResult;
@@ -935,8 +1094,8 @@ class HostRpcDispatcher {
           sourceSpaceHex: sourceSpaceHex,
           nodeId: nodeId,
         );
-        _childProcs[launched.pid] = launched;
-        _activeWindowPid = launched.pid;
+        _children[launched.pid] = _ChildProcessEntry(launched);
+        _setFocus(_ChildPendingFocus(launched.pid), notify: false);
         final descriptor = await transportDelegate.onChildSpawned(launched);
         return buildSafeLaunchedProcessMap(launched, descriptor);
 
@@ -959,26 +1118,24 @@ class HostRpcDispatcher {
         _requireDesktopWm(callerPid, targetApp);
         final rawPid = params['pid'];
         if (rawPid == null) {
-          _setActiveWindowState(null, null);
+          _setFocus(const _NoActiveFocus());
           return null;
         }
         final nextPid = _parseOptionalBigInt(rawPid);
-        if (nextPid != null &&
-            (nextPid == desk.pid || _childProcs.containsKey(nextPid))) {
-          final child = _childProcs[nextPid];
-          final title = _optionalTrimmedString(params['title']) ??
-              child?.name ??
-              desk.name;
+        if (nextPid != null && nextPid == desk.pid) {
+          _setFocus(_DesktopFocus(desk.pid));
+        } else if (nextPid != null && _children.containsKey(nextPid)) {
+          final child = _children[nextPid]!.process;
+          final title = _optionalTrimmedString(params['title']) ?? child.name;
           final subtitle = _optionalTrimmedString(params['subtitle']);
-          _setActiveWindowState(
-            nextPid,
-            nextPid == desk.pid
-                ? null
-                : ActiveWindowInfo(
-                    pid: nextPid,
-                    title: title,
-                    subtitle: subtitle,
-                  ),
+          _setFocus(
+            _ChildWindowFocus(
+              ActiveWindowInfo(
+                pid: nextPid,
+                title: title,
+                subtitle: subtitle,
+              ),
+            ),
           );
         }
         return null;
@@ -986,7 +1143,7 @@ class HostRpcDispatcher {
       case 'wm.grantMount':
         _requireDesktopWm(callerPid, targetApp);
         final targetPid = _parseOptionalBigInt(params['targetPid']);
-        final child = targetPid != null ? _childProcs[targetPid] : null;
+        final child = targetPid != null ? _children[targetPid]?.process : null;
         if (targetPid == null || child == null) {
           throw const HostRpcException(
             ClientErrorCodeDto.notFound,
@@ -1018,9 +1175,11 @@ class HostRpcDispatcher {
           writable: spec.writable,
           nodeId: nodeId,
         );
-        final existing = _childProcs[targetPid];
+        final existing = _children[targetPid];
         if (existing != null) {
-          _childProcs[targetPid] = _withUpdatedMounts(existing, updated);
+          _children[targetPid] = existing.withProcess(
+            _withUpdatedMounts(existing.process, updated),
+          );
         }
         final mountsWire = mountsToList(updated);
         transportDelegate.pushEvent(targetPid, 'host-update', <String, Object?>{
@@ -1077,25 +1236,33 @@ class HostRpcDispatcher {
               method == 'pkg.update' ||
               summary.installStatus == PackageInstallStatusDto.updateAvailable,
         );
-        if (approval == null) {
-          return <String, Object?>{'cancelled': true};
+        switch (approval) {
+          case null:
+          case PackageUseBuiltInFallback():
+            return <String, Object?>{'status': 'cancelled'};
+          case PackageApproved(
+            :final mounts,
+            :final capabilities,
+            :final availability,
+          ):
+            final outcome = await controller.pkgInstallOrUpdate(
+              pid: pid,
+              sourceSpaceHex: sourceSpaceHex,
+              appId: appId,
+              approvedMounts: mounts,
+              approvedCapabilities: capabilities,
+              availability: availability,
+              installedAtMs: DateTime.now().millisecondsSinceEpoch,
+              expectedSourceHashHex: summary.sourceHashHex,
+              nodeId: nodeId,
+            );
+            await _handleKilledPids(outcome.killedPids);
+            return <String, Object?>{
+              'status': 'installed',
+              'summary': _packageSummaryToMap(outcome.summary),
+              'killedPids': outcome.killedPids.map((k) => k.toInt()).toList(),
+            };
         }
-        final outcome = await controller.pkgInstallOrUpdate(
-          pid: pid,
-          sourceSpaceHex: sourceSpaceHex,
-          appId: appId,
-          approvedMounts: approval.mounts,
-          approvedCapabilities: approval.capabilities,
-          availability: approval.availability,
-          installedAtMs: DateTime.now().millisecondsSinceEpoch,
-          expectedSourceHashHex: summary.sourceHashHex,
-          nodeId: nodeId,
-        );
-        await _handleKilledPids(outcome.killedPids);
-        return <String, Object?>{
-          'summary': _packageSummaryToMap(outcome.summary),
-          'killedPids': outcome.killedPids.map((k) => k.toInt()).toList(),
-        };
 
       case 'pkg.uninstall':
         _requireCapability(targetApp, capPkgManage);
@@ -1168,9 +1335,8 @@ class HostRpcDispatcher {
             'permission denied: $capIntentOpen required',
           );
         }
-        if (pid != desk.pid &&
-            _activeWindowPid != null &&
-            pid != _activeWindowPid) {
+        final focusedPid = activeWindowPid;
+        if (pid != desk.pid && focusedPid != null && pid != focusedPid) {
           throw const HostRpcException(
             ClientErrorCodeDto.permissionDenied,
             'permission denied: background window cannot steal focus',
@@ -1190,28 +1356,24 @@ class HostRpcDispatcher {
           return <String, Object?>{
             'status': 'no_handler',
             'mime': res.mime,
+            'targetName': res.fileName,
           };
         }
         final String targetAppId;
         final String? targetSourceSpaceHex;
-        BindingScopeDto? saveScope;
-        BindingMatchKindDto? saveMatchKind;
-        if (res.decision == OpenDecisionDto.autoLaunch &&
-            res.autoAppId != null) {
-          targetAppId = res.autoAppId!;
-          targetSourceSpaceHex = res.autoSourceSpaceHex;
+        SaveBindingSpecDto? saveBinding;
+        final autoTarget = res.autoTarget;
+        if (res.decision == OpenDecisionDto.autoLaunch && autoTarget != null) {
+          targetAppId = autoTarget.appId;
+          targetSourceSpaceHex = autoTarget.sourceSpaceHex;
         } else {
           final choice = await uiDelegate.showOpenWithChooser(res);
           if (choice == null) {
-            return <String, Object?>{
-              'status': 'cancelled',
-              'mime': res.mime,
-            };
+            return <String, Object?>{'status': 'cancelled'};
           }
           targetAppId = choice.appId;
           targetSourceSpaceHex = choice.sourceSpaceHex;
-          saveScope = choice.saveScope;
-          saveMatchKind = choice.saveMatchKind;
+          saveBinding = choice.saveBinding;
         }
         final committed = await controller.sysCommitOpen(
           callerPid: pid,
@@ -1220,8 +1382,7 @@ class HostRpcDispatcher {
           action: res.action,
           targetAppId: targetAppId,
           targetSourceSpaceHex: targetSourceSpaceHex,
-          saveBindingScope: saveScope,
-          saveBindingMatchKind: saveMatchKind,
+          saveBinding: saveBinding,
           nodeId: nodeId,
         );
 
@@ -1229,17 +1390,19 @@ class HostRpcDispatcher {
         Map<String, Object?> processMap;
         if (!committed.reusedExisting && committed.launched != null) {
           final launchedChild = committed.launched!;
-          _childProcs[launchedChild.pid] = launchedChild;
-          _initialTargets[launchedChild.pid] = committed.target;
+          _children[launchedChild.pid] = _ChildProcessEntry(
+            launchedChild,
+            initialTarget: committed.target,
+          );
           final descriptor = await transportDelegate.onChildSpawned(
             launchedChild,
             initialTarget: committed.target,
           );
           processMap = buildSafeLaunchedProcessMap(launchedChild, descriptor);
         } else {
-          final reusedProc = _childProcs[committed.pid];
+          final reusedProc = _children[committed.pid]?.process;
           processMap = reusedProc != null
-              ? buildSafeLaunchedProcessMap(reusedProc, const LaunchDescriptor())
+              ? buildSafeLaunchedProcessMap(reusedProc, const LaunchNone())
               : <String, Object?>{'pid': committed.pid.toInt()};
           transportDelegate.pushEvent(
             committed.pid,
@@ -1248,7 +1411,7 @@ class HostRpcDispatcher {
           );
         }
 
-        _activeWindowPid = committed.pid;
+        _setFocus(_ChildPendingFocus(committed.pid), notify: false);
         transportDelegate.pushEvent(desk.pid, 'wm-event', <String, Object?>{
           'payload': <String, Object?>{
             'kind': 'window-opened',
@@ -1371,9 +1534,11 @@ class HostRpcDispatcher {
           _desktopProc = _withUpdatedMounts(desk, updated);
           onRootMountsChanged?.call(updated);
         } else {
-          final existing = _childProcs[pid];
+          final existing = _children[pid];
           if (existing != null) {
-            _childProcs[pid] = _withUpdatedMounts(existing, updated);
+            _children[pid] = existing.withProcess(
+              _withUpdatedMounts(existing.process, updated),
+            );
           }
         }
         final mountsWire = mountsToList(updated);
@@ -1429,9 +1594,11 @@ class HostRpcDispatcher {
           _desktopProc = _withUpdatedMounts(desk, updatedSpaceMounts);
           onRootMountsChanged?.call(updatedSpaceMounts);
         } else {
-          final existing = _childProcs[pid];
+          final existing = _children[pid];
           if (existing != null) {
-            _childProcs[pid] = _withUpdatedMounts(existing, updatedSpaceMounts);
+            _children[pid] = existing.withProcess(
+              _withUpdatedMounts(existing.process, updatedSpaceMounts),
+            );
           }
         }
         final spaceMountsWire = mountsToList(updatedSpaceMounts);
@@ -1452,9 +1619,11 @@ class HostRpcDispatcher {
           _desktopProc = _withUpdatedMounts(desk, remainingMounts);
           onRootMountsChanged?.call(remainingMounts);
         } else {
-          final existing = _childProcs[pid];
+          final existing = _children[pid];
           if (existing != null) {
-            _childProcs[pid] = _withUpdatedMounts(existing, remainingMounts);
+            _children[pid] = existing.withProcess(
+              _withUpdatedMounts(existing.process, remainingMounts),
+            );
           }
         }
         final remainingWire = mountsToList(remainingMounts);
@@ -1823,10 +1992,12 @@ class HostRpcDispatcher {
       case 'vfs.readLog':
         final cursor = _optionalTrimmedString(params['cursor']);
         final limit = (params['limit'] as num?)?.toInt() ?? 50;
-        final dirRaw = params['direction']?.toString() ?? 'Forward';
-        final dir = dirRaw == 'Backward'
-            ? VfsLogReadDirectionDto.backward
-            : VfsLogReadDirectionDto.forward;
+        final rawDir = params['direction'];
+        final dir = switch (rawDir) {
+          null || 'Forward' => VfsLogReadDirectionDto.forward,
+          'Backward' => VfsLogReadDirectionDto.backward,
+          _ => throw ArgumentError('invalid log read direction: $rawDir'),
+        };
         final page = await controller.vfsReadLog(
           pid,
           _requirePathParam(params),
@@ -1885,12 +2056,11 @@ class HostRpcDispatcher {
             rows: rows,
             cols: cols,
           );
-          return <String, Object?>{
-            'ptyId': opened.ptyId,
-            'status': opened.status,
-            'exitCode': opened.exitCode,
-            'output': opened.output,
-          };
+          return _webShellPtyStatusMap(
+            opened.status,
+            opened.output,
+            ptyId: opened.ptyId,
+          );
         }
         final opened = await controller.shellPtyOpen(
           pid,
@@ -1899,12 +2069,12 @@ class HostRpcDispatcher {
           cols: cols,
           nodeId: nodeId,
         );
-        return <String, Object?>{
-          'ptyId': opened.ptyId.toInt(),
-          'status': _shellPtyStatusWire(opened.status),
-          'exitCode': opened.exitCode,
-          'output': opened.output,
-        };
+        return _nativeShellPtyStatusMap(
+          opened.status,
+          opened.exitCode,
+          opened.output,
+          ptyId: opened.ptyId.toInt(),
+        );
 
       case 'shell.ptyWrite':
         _requireCapability(targetApp, capShellExec);
@@ -1919,11 +2089,7 @@ class HostRpcDispatcher {
             ptyId.toInt(),
             inputBytes,
           );
-          return <String, Object?>{
-            'status': polled.status,
-            'exitCode': polled.exitCode,
-            'output': polled.output,
-          };
+          return _webShellPtyStatusMap(polled.status, polled.output);
         }
         final polled = await controller.shellPtyWrite(
           pid,
@@ -1931,11 +2097,11 @@ class HostRpcDispatcher {
           inputBytes,
           nodeId: nodeId,
         );
-        return <String, Object?>{
-          'status': _shellPtyStatusWire(polled.status),
-          'exitCode': polled.exitCode,
-          'output': polled.output,
-        };
+        return _nativeShellPtyStatusMap(
+          polled.status,
+          polled.exitCode,
+          polled.output,
+        );
 
       case 'shell.ptyResize':
         _requireCapability(targetApp, capShellExec);
@@ -2094,7 +2260,6 @@ class HostRpcDispatcher {
               (m) => <String, Object?>{
                 'userHex': m.userHex,
                 'role': _memberRoleWire(m.role),
-                'isOwner': m.isOwner,
               },
             )
             .toList();
@@ -2115,51 +2280,39 @@ class HostRpcDispatcher {
         if (!allowed.contains(requestedRole)) {
           throw HostRpcException(
             ClientErrorCodeDto.permissionDenied,
-            'permission denied: current role cannot invite ${_memberRoleWire(requestedRole)}',
+            'permission denied: current role cannot invite ${_grantableRoleWire(requestedRole)}',
           );
         }
-        final rawExpected = params['expectedUserHex']?.toString().trim();
-        final expectedUserHex =
-            (rawExpected == null || rawExpected.isEmpty) ? null : rawExpected;
-        final rawMaxUses = params['maxUses'];
-        final int? parsedMaxUses = rawMaxUses is int
-            ? rawMaxUses
-            : (rawMaxUses is num
-                ? rawMaxUses.toInt()
-                : int.tryParse(rawMaxUses?.toString() ?? ''));
-        final int? maxUses = expectedUserHex == null ? parsedMaxUses : null;
-        final rawExpiry = params['expiresAtUnixSecs'];
-        final BigInt? expiresAtUnixSecs = rawExpiry is int
-            ? BigInt.from(rawExpiry)
-            : (rawExpiry is num
-                ? BigInt.from(rawExpiry.toInt())
-                : (rawExpiry != null
-                    ? BigInt.tryParse(rawExpiry.toString())
-                    : null));
+        final audience = _parseGrantAudience(params['audience']);
+        final expiresAtUnixSecs = _parseOptionalNonNegativeBigInt(
+          params['expiresAtUnixSecs'],
+          'expiresAtUnixSecs',
+        );
+        if (expiresAtUnixSecs != null && expiresAtUnixSecs <= BigInt.zero) {
+          throw ArgumentError('expiresAtUnixSecs must be a positive integer');
+        }
         final res = await uiDelegate.showTrustedInvite(
           spaceName: space.name,
           requestedRole: requestedRole,
-          expectedUserHex: expectedUserHex,
-          maxUses: maxUses,
+          audience: audience,
           expiresAtUnixSecs: expiresAtUnixSecs,
-          onConfirm: (role, exp, uses, expAt) =>
+          onConfirm: (role, aud, expAt) =>
               controller.membersCreateInvitation(
                 pid: pid,
                 role: role,
-                expectedUserHex: exp,
-                maxUses: uses,
+                audience: aud,
                 expiresAtUnixSecs: expAt,
                 nodeId: nodeId,
               ),
         );
         if (res == null) {
-          return <String, Object?>{'cancelled': true};
+          return <String, Object?>{'status': 'cancelled'};
         }
         return <String, Object?>{
-          'created': true,
+          'status': 'created',
           'invitationHex': res.invitationHex,
           'domainHex': res.domainHex,
-          'role': _memberRoleWire(res.role),
+          'role': _grantableRoleWire(res.role),
           'restricted': res.restricted,
         };
 
@@ -2173,18 +2326,21 @@ class HostRpcDispatcher {
                 'domainHex': g.domainHex,
                 'spaceHex': g.spaceHex,
                 'issuerHex': g.issuerHex,
-                'role': _memberRoleWire(g.role),
+                'role': _grantableRoleWire(g.role),
                 'includeHistory': g.includeHistory,
-                'audienceKind': g.audienceKind == GrantAudienceDto.open
-                    ? 'open'
-                    : 'targeted',
-                'targetUserHex': g.targetUserHex,
-                'maxUses': g.maxUses,
+                'audience': switch (g.audienceKind) {
+                  GrantAudienceDto.open => <String, Object?>{
+                    'kind': 'open',
+                    'maxUses': g.maxUses,
+                  },
+                  GrantAudienceDto.targeted => <String, Object?>{
+                    'kind': 'targeted',
+                    'targetUserHex': g.targetUserHex ?? '',
+                  },
+                },
                 'expiresAtUnixSecs': g.expiresAtUnixSecs?.toInt(),
                 'uses': g.uses,
-                'revoked': g.revoked,
-                'expired': g.expired,
-                'exhausted': g.exhausted,
+                'lifecycle': _grantLifecycleWire(g.lifecycle),
               },
             )
             .toList();
@@ -2201,9 +2357,7 @@ class HostRpcDispatcher {
           nodeId: nodeId,
         );
         return <String, Object?>{
-          'executed': actionRes.executed,
           'controlHex': actionRes.controlHex,
-          'operationHex': actionRes.operationHex,
         };
 
       default:

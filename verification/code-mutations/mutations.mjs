@@ -16,7 +16,7 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'L1',
     invariant: 'BlobCompressionPolicy::Off MUST NEVER reuse compressed dedup chunks',
     file: 'crates/replica-kernel/src/blob.rs',
-    before: 'BlobCompressionPolicy::Off => existing.compression == BlobCompressionV1::None,',
+    before: 'BlobCompressionPolicy::Off => existing.compression() == BlobCompressionV1::None,',
     after: 'BlobCompressionPolicy::Off => true,',
     cargoArgs: ['test', '-p', 'replica-kernel', '--locked', '--lib'],
   },
@@ -65,10 +65,10 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'L1',
     invariant: 'Frozen or unrotated-revocation domains MUST block live edits',
     file: 'crates/replica-kernel/src/causal.rs',
-    before: `        if dom.frozen || dom.has_unrotated_parent_revocation(parent) {
+    before: `        if dom.is_frozen() || dom.has_unrotated_parent_revocation(parent) {
             return false;
         }`,
-    after: `        if false && (dom.frozen || dom.has_unrotated_parent_revocation(parent)) {
+    after: `        if false && (dom.is_frozen() || dom.has_unrotated_parent_revocation(parent)) {
             return false;
         }`,
     cargoArgs: ['test', '-p', 'replica-kernel', '--locked', '--lib'],

@@ -9,17 +9,19 @@
 //!   * `core.file@1`: `(causal_height DESC, RecordId DESC)`.
 //!   * `core.dir@1`: OR-Set / Rename-Wins; concurrent renames pick `(causal_height DESC, RecordId DESC)`
 //!     and expose `active_records` + `has_conflict`.
-//!   * `core.log@1`: Monotonic Redact-Wins (any valid `Redact` permanently forces `redacted = true,
-//!     body = None, retained_refs = []`); non-redacted concurrent edits pick `(causal_height DESC, RecordId DESC)`
-//!     and expose `active_records` + `has_conflict`.
+//!   * `core.log@1`: Monotonic Redact-Wins (any valid `Redact` permanently forces `LogEventContent::Redacted`);
+//!     non-redacted concurrent edits pick `(causal_height DESC, RecordId DESC)` and expose
+//!     `active_records` + `has_conflict`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::ops::Deref;
 
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BlobRef, CanonicalSet, DecodeError, Decoder, DeviceId,
     Encoder, ObjectFlags, ObjectGenesisV1, ObjectId, OpenedRecord, RecordBodyV1, RecordId,
-    RecordPayloadV1, RefScope, SchemaVersion, StorageEpoch, SubkeyClaimV1, SubkeyId, UserId,
-    WireValue, WritePolicy,
+    RecordPayloadV1, RefScope, RetentionRef, SchemaVersion, StorageEpoch, SubkeyClaimV1, SubkeyId,
+    UserId, WireValue, WritePolicy,
 };
 
 pub const TYPE_CORE_FILE: &str = "core.file@1";
@@ -49,22 +51,43 @@ impl WireValue for NodeKind {
     }
 }
 
+/// Validated L4 object node flags mirroring L1 `ObjectFlags` (`NO_ARCHIVE` / `NO_COMPRESSION`).
+/// Rejects undefined bit patterns at construction and canonical wire decoding.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-pub struct NodeFlags(pub u8);
+pub struct NodeFlags(u8);
 
 impl NodeFlags {
     pub const NONE: Self = Self(0);
     /// Maps 1:1 to Plan 9 QTTMP <-> L1 `ObjectFlags::NO_ARCHIVE`.
-    pub const TMP: Self = Self(ObjectFlags::NO_ARCHIVE.0);
+    pub const TMP: Self = Self(ObjectFlags::NO_ARCHIVE.bits());
     /// Maps 1:1 to L1 `ObjectFlags::NO_COMPRESSION` (immutable no-compress lock for sensitive files).
-    pub const NO_COMPRESS: Self = Self(ObjectFlags::NO_COMPRESSION.0);
+    pub const NO_COMPRESS: Self = Self(ObjectFlags::NO_COMPRESSION.bits());
+    pub const VALID_MASK: u8 = Self::TMP.0 | Self::NO_COMPRESS.0;
+
+    pub const fn from_bits(bits: u8) -> Result<Self, DecodeError> {
+        if (bits & !Self::VALID_MASK) != 0 {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self(bits))
+    }
+
+    pub const fn from_object_flags(flags: ObjectFlags) -> Self {
+        Self(flags.bits() & Self::VALID_MASK)
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
     pub const fn to_object_flags(self) -> ObjectFlags {
-        ObjectFlags(self.0)
+        match ObjectFlags::from_bits(self.0) {
+            Ok(flags) => flags,
+            Err(_) => ObjectFlags::NONE,
+        }
     }
 
     pub const fn is_tmp(self) -> bool {
@@ -83,9 +106,135 @@ impl WireValue for NodeFlags {
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         let raw = decoder.unsigned()?;
-        u8::try_from(raw)
-            .map(Self)
-            .map_err(|_| DecodeError::InvalidValue)
+        let bits = u8::try_from(raw).map_err(|_| DecodeError::InvalidValue)?;
+        Self::from_bits(bits)
+    }
+}
+
+/// Validated single directory entry name (`1..=255` UTF-8 bytes, not `.` / `..`, no path separators or control chars).
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct DirEntryName(String);
+
+impl DirEntryName {
+    pub const MAX_BYTES: usize = 255;
+
+    pub fn parse(raw: impl Into<String>) -> Result<Self, DecodeError> {
+        let name = raw.into();
+        if !is_valid_entry_name(&name) {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self(name))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl Deref for DirEntryName {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for DirEntryName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DirEntryName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PartialEq<str> for DirEntryName {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for DirEntryName {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for DirEntryName {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
+/// Validated non-empty Space display name (`1..=255` UTF-8 bytes, non-blank, no ASCII control characters).
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct SpaceName(String);
+
+impl SpaceName {
+    pub const MAX_BYTES: usize = 255;
+
+    pub fn parse(raw: impl Into<String>) -> Result<Self, DecodeError> {
+        let name = raw.into();
+        if name.trim().is_empty()
+            || name.len() > Self::MAX_BYTES
+            || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self(name))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl Deref for SpaceName {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SpaceName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SpaceName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PartialEq<str> for SpaceName {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for SpaceName {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for SpaceName {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
     }
 }
 
@@ -127,11 +276,48 @@ pub enum FileContentView {
     External(BlobRef),
 }
 
+static EMPTY_FILE_CONTENT: FileContentView = FileContentView::Empty;
+
+/// Projected `core.file@1` state: makes `current_record: None` with non-empty `content`/`tips`
+/// (and `current_record: Some(_)` with empty `tips`) unrepresentable.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FileProjection {
-    pub current_record: Option<RecordId>,
-    pub content: FileContentView,
-    pub tips: Vec<RecordId>,
+pub enum FileProjection {
+    Empty,
+    Present {
+        current_record: RecordId,
+        content: FileContentView,
+        tips: Vec<RecordId>,
+    },
+}
+
+impl FileProjection {
+    pub const fn current_record(&self) -> Option<RecordId> {
+        match self {
+            Self::Empty => None,
+            Self::Present { current_record, .. } => Some(*current_record),
+        }
+    }
+
+    pub fn content(&self) -> &FileContentView {
+        match self {
+            Self::Empty => &EMPTY_FILE_CONTENT,
+            Self::Present { content, .. } => content,
+        }
+    }
+
+    pub fn into_content(self) -> FileContentView {
+        match self {
+            Self::Empty => FileContentView::Empty,
+            Self::Present { content, .. } => content,
+        }
+    }
+
+    pub fn tips(&self) -> &[RecordId] {
+        match self {
+            Self::Empty => &[],
+            Self::Present { tips, .. } => tips.as_slice(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -139,13 +325,18 @@ pub struct FileVersionView {
     pub record_id: RecordId,
     pub author_user: UserId,
     pub author_device: DeviceId,
-    pub total_length: u64,
     pub parent_count: u64,
     pub content: FileContentView,
 }
 
+impl FileVersionView {
+    pub fn total_length(&self) -> u64 {
+        file_content_len(&self.content)
+    }
+}
+
 pub fn extract_object_genesis(records: &[OpenedRecord]) -> Option<ObjectGenesisV1> {
-    records.iter().find_map(|rec| match &rec.plaintext.body {
+    records.iter().find_map(|rec| match rec.plaintext.body() {
         RecordBodyV1::Genesis { spec, .. } => Some(spec.clone()),
         RecordBodyV1::Append { .. } => None,
     })
@@ -158,14 +349,14 @@ pub fn extract_base_write_policy(policy: WritePolicy) -> BaseWritePolicy {
 }
 
 pub fn extract_record_file_content(rec: &OpenedRecord) -> FileContentView {
-    match &rec.plaintext.body {
+    match rec.plaintext.body() {
         RecordBodyV1::Genesis {
             initial_payload: Some(RecordPayloadV1::Inline(bytes)),
             ..
         }
         | RecordBodyV1::Append {
             payload: RecordPayloadV1::Inline(bytes),
-        } => FileContentView::Inline(bytes.clone()),
+        } => FileContentView::Inline(bytes.as_slice().to_vec()),
         RecordBodyV1::Genesis {
             initial_payload: Some(RecordPayloadV1::External(blob)),
             ..
@@ -184,7 +375,7 @@ pub fn file_content_len(content: &FileContentView) -> u64 {
     match content {
         FileContentView::Empty => 0,
         FileContentView::Inline(bytes) => bytes.len() as u64,
-        FileContentView::External(blob) => blob.total_logical_length,
+        FileContentView::External(blob) => blob.total_logical_length(),
     }
 }
 
@@ -194,7 +385,6 @@ pub fn project_file_history(records: &[OpenedRecord]) -> Vec<FileVersionView> {
         .iter()
         .map(|rec| {
             let content = extract_record_file_content(rec);
-            let total_length = file_content_len(&content);
             let h = heights.get(&rec.record_id).copied().unwrap_or(0);
             (
                 h,
@@ -203,7 +393,6 @@ pub fn project_file_history(records: &[OpenedRecord]) -> Vec<FileVersionView> {
                     record_id: rec.record_id,
                     author_user: rec.signed.context.author.user,
                     author_device: rec.signed.context.author.device,
-                    total_length,
                     parent_count: rec.signed.context.parents.as_slice().len() as u64,
                     content,
                 },
@@ -240,17 +429,13 @@ pub fn project_file(records: &[OpenedRecord]) -> FileProjection {
 
     let tips: Vec<RecordId> = tip_recs.iter().map(|(_, rid, _)| *rid).collect();
     let Some((_, winner_id, winner)) = tip_recs.first().copied() else {
-        return FileProjection {
-            current_record: None,
-            content: FileContentView::Empty,
-            tips,
-        };
+        return FileProjection::Empty;
     };
 
     let content = extract_record_file_content(winner);
 
-    FileProjection {
-        current_record: Some(winner_id),
+    FileProjection::Present {
+        current_record: winner_id,
         content,
         tips,
     }
@@ -264,7 +449,7 @@ pub fn project_file(records: &[OpenedRecord]) -> FileProjection {
 pub enum DirOpV1 {
     CreateEntry {
         entry_subkey: SubkeyClaimV1,
-        name: String,
+        name: DirEntryName,
         target_domain: AccessDomainId,
         target_object: ObjectId,
         kind: NodeKind,
@@ -272,16 +457,16 @@ pub enum DirOpV1 {
     },
     RenameEntry {
         entry_subkey: SubkeyClaimV1,
-        name: String,
+        name: DirEntryName,
     },
     RemoveEntry {
         entry_subkey: SubkeyClaimV1,
     },
     InitializeSpace {
-        space_name: String,
+        space_name: Option<SpaceName>,
     },
     RenameSpace {
-        space_name: String,
+        space_name: SpaceName,
     },
 }
 
@@ -300,7 +485,7 @@ impl WireValue for DirOpV1 {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 entry_subkey.encode(encoder);
-                encoder.text(name);
+                encoder.text(name.as_str());
                 target_domain.encode(encoder);
                 target_object.encode(encoder);
                 kind.encode(encoder);
@@ -311,7 +496,7 @@ impl WireValue for DirOpV1 {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(1);
                 entry_subkey.encode(encoder);
-                encoder.text(name);
+                encoder.text(name.as_str());
             }
             Self::RemoveEntry { entry_subkey } => {
                 encoder.array(3);
@@ -323,13 +508,13 @@ impl WireValue for DirOpV1 {
                 encoder.array(3);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(3);
-                encoder.text(space_name);
+                encoder.text(space_name.as_deref().unwrap_or(""));
             }
             Self::RenameSpace { space_name } => {
                 encoder.array(3);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(4);
-                encoder.text(space_name);
+                encoder.text(space_name.as_str());
             }
         }
     }
@@ -341,7 +526,7 @@ impl WireValue for DirOpV1 {
         match (tag, len) {
             (0, 8) => Ok(Self::CreateEntry {
                 entry_subkey: SubkeyClaimV1::decode(decoder)?,
-                name: decoder.text(255)?,
+                name: DirEntryName::parse(decoder.text(DirEntryName::MAX_BYTES)?)?,
                 target_domain: AccessDomainId::decode(decoder)?,
                 target_object: ObjectId::decode(decoder)?,
                 kind: NodeKind::decode(decoder)?,
@@ -349,16 +534,22 @@ impl WireValue for DirOpV1 {
             }),
             (1, 4) => Ok(Self::RenameEntry {
                 entry_subkey: SubkeyClaimV1::decode(decoder)?,
-                name: decoder.text(255)?,
+                name: DirEntryName::parse(decoder.text(DirEntryName::MAX_BYTES)?)?,
             }),
             (2, 3) => Ok(Self::RemoveEntry {
                 entry_subkey: SubkeyClaimV1::decode(decoder)?,
             }),
-            (3, 3) => Ok(Self::InitializeSpace {
-                space_name: decoder.text(255)?,
-            }),
+            (3, 3) => {
+                let raw = decoder.text(SpaceName::MAX_BYTES)?;
+                let space_name = if raw.is_empty() {
+                    None
+                } else {
+                    Some(SpaceName::parse(raw)?)
+                };
+                Ok(Self::InitializeSpace { space_name })
+            }
             (4, 3) => Ok(Self::RenameSpace {
-                space_name: decoder.text(255)?,
+                space_name: SpaceName::parse(decoder.text(SpaceName::MAX_BYTES)?)?,
             }),
             _ => Err(DecodeError::InvalidValue),
         }
@@ -367,6 +558,7 @@ impl WireValue for DirOpV1 {
 
 fn is_valid_entry_name(name: &str) -> bool {
     !name.is_empty()
+        && name.len() <= DirEntryName::MAX_BYTES
         && name != "."
         && name != ".."
         && !name
@@ -378,7 +570,7 @@ fn is_valid_entry_name(name: &str) -> bool {
 pub struct DirEntryView {
     pub entry_subkey: SubkeyClaimV1,
     pub subkey_id: SubkeyId,
-    pub name: String,
+    pub name: DirEntryName,
     pub target_domain: AccessDomainId,
     pub target_object: ObjectId,
     pub kind: NodeKind,
@@ -390,7 +582,7 @@ pub struct DirEntryView {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DirProjection {
-    pub space_name: Option<String>,
+    pub space_name: Option<SpaceName>,
     pub entries: Vec<DirEntryView>,
 }
 
@@ -417,43 +609,59 @@ pub fn project_dir(
     let scope_by_rid: BTreeMap<RecordId, RefScope> =
         records.iter().map(|r| (r.record_id, r.scope)).collect();
 
-    let mut space_names: Vec<(u64, RecordId, String)> = Vec::new();
+    let mut space_names: Vec<(u64, RecordId, SpaceName)> = Vec::new();
     let mut space_superseded: BTreeSet<RecordId> = BTreeSet::new();
     let mut meta_by_subkey: BTreeMap<SubkeyId, EntryMeta> = BTreeMap::new();
-    // Active (name-bearing) records per entry subkey: `(record_id -> (height, name))`
-    let mut versions_by_subkey: BTreeMap<SubkeyId, BTreeMap<RecordId, (u64, String)>> =
-        BTreeMap::new();
+    // Active (name-bearing) records per entry subkey: `(record_id -> (height, name, retained_refs))`
+    let mut versions_by_subkey: BTreeMap<
+        SubkeyId,
+        BTreeMap<RecordId, (u64, DirEntryName, Vec<RetentionRef>)>,
+    > = BTreeMap::new();
     let mut superseded_by_subkey: BTreeMap<SubkeyId, BTreeSet<RecordId>> = BTreeMap::new();
 
     for rec in records {
-        let payload = match &rec.plaintext.body {
+        // Unconditionally mirror L1 Same-Scope Parent Supersession BEFORE decoding `DirOpV1`!
+        // Even if a Byzantine record carries invalid CBOR, illegal entry name bytes, mismatched
+        // `entry_subkey`, or missing `retained_refs`, L1 has ALREADY superseded its same-scope
+        // parents and released their old `RetentionRef` edges. Consuming them here guarantees
+        // `L4 visible ⊆ L1 retained` (no visible directory entry can ever point to GC'd data).
+        if let RefScope::Subkey(sid) = rec.scope {
+            let expected_scope = RefScope::Subkey(sid);
+            let sup = superseded_by_subkey.entry(sid).or_default();
+            for &p in rec.signed.context.parents.iter() {
+                if scope_by_rid.get(&p) == Some(&expected_scope) {
+                    sup.insert(p);
+                }
+            }
+        }
+
+        let payload = match rec.plaintext.body() {
             RecordBodyV1::Genesis {
                 initial_payload: Some(RecordPayloadV1::Inline(bytes)),
                 ..
             }
             | RecordBodyV1::Append {
                 payload: RecordPayloadV1::Inline(bytes),
-            } => bytes,
+            } => bytes.as_slice(),
             _ => continue,
         };
         let Ok(op) = DirOpV1::from_canonical_bytes(payload) else {
             continue;
         };
         let h = heights.get(&rec.record_id).copied().unwrap_or(0);
+        let retained_refs = rec.plaintext.retained_refs().as_slice().to_vec();
 
         match op {
-            DirOpV1::InitializeSpace { space_name: name } => {
-                if !name.is_empty() {
+            DirOpV1::InitializeSpace { space_name } => {
+                if let Some(name) = space_name {
                     space_names.push((h, rec.record_id, name));
                 }
             }
             DirOpV1::RenameSpace { space_name: name } => {
-                if !name.is_empty() {
-                    for &p in rec.signed.context.parents.iter() {
-                        space_superseded.insert(p);
-                    }
-                    space_names.push((h, rec.record_id, name));
+                for &p in rec.signed.context.parents.iter() {
+                    space_superseded.insert(p);
                 }
+                space_names.push((h, rec.record_id, name));
             }
             DirOpV1::CreateEntry {
                 entry_subkey,
@@ -463,7 +671,14 @@ pub fn project_dir(
                 kind,
                 flags,
             } => {
-                if !is_valid_entry_name(&name) || rec.plaintext.subkey != Some(entry_subkey) {
+                if rec.plaintext.subkey() != Some(entry_subkey) {
+                    continue;
+                }
+                let target_ref = RetentionRef::Object {
+                    domain: target_domain,
+                    object: target_object,
+                };
+                if !retained_refs.contains(&target_ref) {
                     continue;
                 }
                 let sid = entry_subkey.subkey_id(domain, dir_object);
@@ -494,37 +709,23 @@ pub fn project_dir(
                 versions_by_subkey
                     .entry(sid)
                     .or_default()
-                    .insert(rec.record_id, (h, name));
+                    .insert(rec.record_id, (h, name, retained_refs));
             }
             DirOpV1::RenameEntry { entry_subkey, name } => {
-                if !is_valid_entry_name(&name) || rec.plaintext.subkey != Some(entry_subkey) {
+                if rec.plaintext.subkey() != Some(entry_subkey) {
                     continue;
                 }
                 let sid = entry_subkey.subkey_id(domain, dir_object);
-                let expected_scope = RefScope::Subkey(sid);
-                let sup = superseded_by_subkey.entry(sid).or_default();
-                for &p in rec.signed.context.parents.iter() {
-                    if scope_by_rid.get(&p) == Some(&expected_scope) {
-                        sup.insert(p);
-                    }
-                }
                 versions_by_subkey
                     .entry(sid)
                     .or_default()
-                    .insert(rec.record_id, (h, name));
+                    .insert(rec.record_id, (h, name, retained_refs));
             }
             DirOpV1::RemoveEntry { entry_subkey } => {
-                if rec.plaintext.subkey != Some(entry_subkey) {
+                if rec.plaintext.subkey() != Some(entry_subkey) {
                     continue;
                 }
-                let sid = entry_subkey.subkey_id(domain, dir_object);
-                let expected_scope = RefScope::Subkey(sid);
-                let sup = superseded_by_subkey.entry(sid).or_default();
-                for &p in rec.signed.context.parents.iter() {
-                    if scope_by_rid.get(&p) == Some(&expected_scope) {
-                        sup.insert(p);
-                    }
-                }
+                // Same-scope parents were already unconditionally superseded above.
             }
         }
     }
@@ -538,12 +739,18 @@ pub fn project_dir(
     let mut entries = Vec::new();
     for (sid, meta) in meta_by_subkey {
         let sup = superseded_by_subkey.get(&sid);
-        let mut live: Vec<(u64, RecordId, String)> = versions_by_subkey
+        let expected_ref = RetentionRef::Object {
+            domain: meta.target_domain,
+            object: meta.target_object,
+        };
+        let mut live: Vec<(u64, RecordId, DirEntryName)> = versions_by_subkey
             .get(&sid)
             .map(|vers| {
                 vers.iter()
-                    .filter(|(rid, _)| sup.is_none_or(|s| !s.contains(rid)))
-                    .map(|(rid, (h, name))| (*h, *rid, name.clone()))
+                    .filter(|(rid, (_, _, refs))| {
+                        sup.is_none_or(|s| !s.contains(rid)) && refs.contains(&expected_ref)
+                    })
+                    .map(|(rid, (h, name, _))| (*h, *rid, name.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -656,6 +863,19 @@ impl WireValue for LogPayloadV1 {
     }
 }
 
+/// Mutually exclusive content state for a projected `core.log@1` event.
+/// Makes redacted events carrying plaintext bodies, retained refs, or conflict flags unrepresentable.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LogEventContent {
+    Active {
+        body: Vec<u8>,
+        retained_refs: Vec<RetentionRef>,
+        /// True when multiple un-superseded concurrent edits exist.
+        has_conflict: bool,
+    },
+    Redacted,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LogEventView {
     pub event_subkey: SubkeyClaimV1,
@@ -663,13 +883,36 @@ pub struct LogEventView {
     pub author: UserId,
     pub storage_epoch: StorageEpoch,
     pub latest_record: RecordId,
-    pub body: Option<Vec<u8>>,
-    pub redacted: bool,
-    pub retained_refs: Vec<peer_fabric::RetentionRef>,
     /// All un-superseded records for this event subkey.
     pub active_records: CanonicalSet<RecordId>,
-    /// True when multiple un-superseded concurrent edits exist (and event is not redacted).
-    pub has_conflict: bool,
+    pub content: LogEventContent,
+}
+
+impl LogEventView {
+    pub fn body(&self) -> Option<&[u8]> {
+        match &self.content {
+            LogEventContent::Active { body, .. } => Some(body.as_slice()),
+            LogEventContent::Redacted => None,
+        }
+    }
+
+    pub const fn is_redacted(&self) -> bool {
+        matches!(self.content, LogEventContent::Redacted)
+    }
+
+    pub const fn has_conflict(&self) -> bool {
+        match self.content {
+            LogEventContent::Active { has_conflict, .. } => has_conflict,
+            LogEventContent::Redacted => false,
+        }
+    }
+
+    pub fn retained_refs(&self) -> &[RetentionRef] {
+        match &self.content {
+            LogEventContent::Active { retained_refs, .. } => retained_refs.as_slice(),
+            LogEventContent::Redacted => &[],
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -678,7 +921,7 @@ pub struct LogProjection {
 }
 
 /// Deterministic, order-independent `core.log@1` Monotonic Redact-Wins reducer:
-/// - Any valid `Redact` permanently forces `redacted = true`, `body = None`, `retained_refs = []`;
+/// - Any valid `Redact` permanently forces `LogEventContent::Redacted`;
 ///   a late or concurrent `Edit` NEVER resurrects `body` or overwrites `retained_refs`!
 /// - Non-redacted concurrent `Edit`s select winner deterministically by `(causal_height DESC, RecordId DESC)`
 ///   and expose `active_records` + `has_conflict = true`.
@@ -693,7 +936,7 @@ pub fn project_log(
         origin_height: u64,
         origin_rid: RecordId,
         /// Content-bearing versions (`AppendEvent` / `Edit`): `(height, record_id, body, retained_refs)`
-        content_versions: Vec<(u64, RecordId, Vec<u8>, Vec<peer_fabric::RetentionRef>)>,
+        content_versions: Vec<(u64, RecordId, Vec<u8>, Vec<RetentionRef>)>,
         /// Redact versions: `(height, record_id)`
         redact_versions: Vec<(u64, RecordId)>,
         /// All valid record IDs in this event subkey
@@ -711,18 +954,18 @@ pub fn project_log(
     for rec in records {
         let RecordBodyV1::Append {
             payload: RecordPayloadV1::Inline(bytes),
-        } = &rec.plaintext.body
+        } = rec.plaintext.body()
         else {
             continue;
         };
-        let Ok(payload) = LogPayloadV1::from_canonical_bytes(bytes) else {
+        let Ok(payload) = LogPayloadV1::from_canonical_bytes(bytes.as_slice()) else {
             continue;
         };
         let h = heights.get(&rec.record_id).copied().unwrap_or(0);
 
         match payload {
             LogPayloadV1::AppendEvent { event_subkey, body } => {
-                if rec.plaintext.subkey != Some(event_subkey)
+                if rec.plaintext.subkey() != Some(event_subkey)
                     || event_subkey.owner_user != rec.signed.context.author.user
                 {
                     continue;
@@ -730,7 +973,7 @@ pub fn project_log(
                 let sid = event_subkey.subkey_id(domain, log_object);
                 let bucket = buckets.entry(sid).or_insert_with(|| EventBucket {
                     claim: event_subkey,
-                    origin_epoch: rec.plaintext.storage_epoch,
+                    origin_epoch: rec.plaintext.storage_epoch(),
                     origin_height: h,
                     origin_rid: rec.record_id,
                     content_versions: Vec::new(),
@@ -738,10 +981,10 @@ pub fn project_log(
                     all_rids: BTreeSet::new(),
                     superseded: BTreeSet::new(),
                 });
-                if (rec.plaintext.storage_epoch, h, rec.record_id)
+                if (rec.plaintext.storage_epoch(), h, rec.record_id)
                     < (bucket.origin_epoch, bucket.origin_height, bucket.origin_rid)
                 {
-                    bucket.origin_epoch = rec.plaintext.storage_epoch;
+                    bucket.origin_epoch = rec.plaintext.storage_epoch();
                     bucket.origin_height = h;
                     bucket.origin_rid = rec.record_id;
                 }
@@ -750,18 +993,18 @@ pub fn project_log(
                     h,
                     rec.record_id,
                     body,
-                    rec.plaintext.retained_refs.as_slice().to_vec(),
+                    rec.plaintext.retained_refs().as_slice().to_vec(),
                 ));
             }
             LogPayloadV1::MutateEvent { target_subkey, op } => {
-                if rec.plaintext.subkey != Some(target_subkey) {
+                if rec.plaintext.subkey() != Some(target_subkey) {
                     continue;
                 }
                 let sid = target_subkey.subkey_id(domain, log_object);
                 let expected_scope = RefScope::Subkey(sid);
                 let bucket = buckets.entry(sid).or_insert_with(|| EventBucket {
                     claim: target_subkey,
-                    origin_epoch: rec.plaintext.storage_epoch,
+                    origin_epoch: rec.plaintext.storage_epoch(),
                     origin_height: h,
                     origin_rid: rec.record_id,
                     content_versions: Vec::new(),
@@ -781,7 +1024,7 @@ pub fn project_log(
                             h,
                             rec.record_id,
                             new_body,
-                            rec.plaintext.retained_refs.as_slice().to_vec(),
+                            rec.plaintext.retained_refs().as_slice().to_vec(),
                         ));
                     }
                     LogMutationOp::Redact => {
@@ -822,20 +1065,16 @@ pub fn project_log(
                     author: bucket.claim.owner_user,
                     storage_epoch: bucket.origin_epoch,
                     latest_record: redact_rid,
-                    body: None,
-                    redacted: true,
-                    retained_refs: Vec::new(),
                     active_records,
-                    has_conflict: false,
+                    content: LogEventContent::Redacted,
                 },
             ));
         } else {
-            let mut live_edits: Vec<(u64, RecordId, Vec<u8>, Vec<peer_fabric::RetentionRef>)> =
-                bucket
-                    .content_versions
-                    .into_iter()
-                    .filter(|(_, rid, _, _)| !bucket.superseded.contains(rid))
-                    .collect();
+            let mut live_edits: Vec<(u64, RecordId, Vec<u8>, Vec<RetentionRef>)> = bucket
+                .content_versions
+                .into_iter()
+                .filter(|(_, rid, _, _)| !bucket.superseded.contains(rid))
+                .collect();
             if live_edits.is_empty() {
                 continue;
             }
@@ -852,11 +1091,12 @@ pub fn project_log(
                     author: bucket.claim.owner_user,
                     storage_epoch: bucket.origin_epoch,
                     latest_record: winner_rid,
-                    body: Some(winner_body),
-                    redacted: false,
-                    retained_refs: winner_refs,
                     active_records,
-                    has_conflict,
+                    content: LogEventContent::Active {
+                        body: winner_body,
+                        retained_refs: winner_refs,
+                        has_conflict,
+                    },
                 },
             ));
         }

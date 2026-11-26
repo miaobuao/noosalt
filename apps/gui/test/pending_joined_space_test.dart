@@ -35,8 +35,11 @@ class _FakeClientGateway implements ClientGateway {
         accounts: [
           AccountSessionDto(
             accountId: '0123456789abcdef0123456789abcdef',
-            userHex: 'user_1',
-            deviceHex: 'dev_1',
+            identity: const AccountIdentityDto(
+              userHex: 'user_1',
+              deviceHex: 'dev_1',
+            ),
+            nodeState: AccountNodeStateKindDto.open,
             nodeId: BigInt.one,
             createdAtMs: BigInt.one,
           ),
@@ -118,7 +121,7 @@ class _FakeClientGateway implements ClientGateway {
       NodeStatusDto(
         nodeId: BigInt.one,
         storeHex: 'store_1',
-        lockState: LockStateDto.unlocked,
+        identityState: NodeIdentityStateDto.unlocked,
         userHex: 'user_1',
         deviceHex: 'dev_1',
         endpointHex: 'ep_1',
@@ -164,7 +167,7 @@ class _FakeClientGateway implements ClientGateway {
     required BigInt pid,
     required String grantIdHex,
   }) async =>
-      const ManagementActionResultDto(executed: true);
+      const ManagementActionResultDto(controlHex: 'ctrl_1');
 
   @override
   Future<List<ApproverPairingDto>> listPairings({
@@ -186,7 +189,7 @@ class _FakeClientGateway implements ClientGateway {
           invitationHex: 'inv_1',
           domainHex: 'dom_pending',
           hintSpaceName: nextHintSpaceName,
-          role: MemberRoleDto.editor,
+          role: GrantableRoleDto.editor,
           includeHistory: true,
           phase: nextClaimPhase,
           inviterHex: 'inviter_1',
@@ -353,7 +356,7 @@ void main() {
   );
 
   testWidgets(
-    'desktop sidebar persisted Imported invitation shows Applying and cancels cleanly',
+    'desktop sidebar persisted PendingHost invitation shows Waiting for host approval and cancels cleanly',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
@@ -368,9 +371,9 @@ void main() {
             invitationHex: 'inv_offline',
             domainHex: 'dom_offline',
             hintSpaceName: 'Offline Space',
-            role: MemberRoleDto.editor,
+            role: GrantableRoleDto.editor,
             includeHistory: true,
-            phase: InvitationPhaseDto.imported,
+            phase: InvitationPhaseDto.pendingHost,
             inviterHex: 'inviter_1',
           ),
         ];
@@ -404,7 +407,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('Offline Space'), findsOneWidget);
-      expect(find.text('Applying…'), findsOneWidget);
+      expect(find.text('Waiting for host approval…'), findsOneWidget);
 
       await tester.tap(
         find.byKey(const ValueKey('cancel_pending_invitation_inv_offline')),
@@ -511,7 +514,7 @@ void main() {
   );
 
   testWidgets(
-    'domainSyncProgress events update space progress bar without polling listSpaces and settle on idle',
+    'watch events update space progress bar and settle on idle',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
@@ -558,7 +561,6 @@ void main() {
         findsNothing,
       );
 
-      final spacesCallsBefore = gateway.listSpacesCount;
       gateway.currentProgress = [
         DomainSyncProgressDto(
           domainHex: 'dom_alpha',
@@ -576,9 +578,9 @@ void main() {
           events: [
             WatchEventDto(
               cursor: BigInt.one,
-              kind: WatchEventKindDto.domainSyncProgress,
+              kind: WatchEventKindDto.outboxUpdated,
               domainHex: 'dom_alpha',
-              detail: 'DomainSyncProgress',
+              detail: 'OutboxUpdated',
             ),
           ],
           serviceEvents: const [],
@@ -588,7 +590,6 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(gateway.listSpacesCount, spacesCallsBefore);
       final progressFinder =
           find.byKey(const ValueKey('space_rail_progress_space_alpha'));
       expect(progressFinder, findsOneWidget);
@@ -612,9 +613,9 @@ void main() {
           events: [
             WatchEventDto(
               cursor: BigInt.two,
-              kind: WatchEventKindDto.domainSyncProgress,
+              kind: WatchEventKindDto.domainConverged,
               domainHex: 'dom_alpha',
-              detail: 'DomainSyncProgress',
+              detail: 'DomainConverged',
             ),
           ],
           serviceEvents: const [],

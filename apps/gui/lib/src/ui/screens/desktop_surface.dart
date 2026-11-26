@@ -41,18 +41,41 @@ class DesktopSurface extends StatefulWidget {
   State<DesktopSurface> createState() => DesktopSurfaceState();
 }
 
+sealed class _DesktopLifecycle {
+  const _DesktopLifecycle();
+}
+
+final class _DesktopLoading extends _DesktopLifecycle {
+  final BigInt? pendingPid;
+
+  const _DesktopLoading({this.pendingPid});
+}
+
+final class _DesktopReady extends _DesktopLifecycle {
+  final LaunchedProcessDto desktopProc;
+  final HostRpcDispatcher dispatcher;
+  final AppWebSurfaceTransport transport;
+
+  const _DesktopReady({
+    required this.desktopProc,
+    required this.dispatcher,
+    required this.transport,
+  });
+}
+
+final class _DesktopFailed extends _DesktopLifecycle {
+  final String error;
+
+  const _DesktopFailed(this.error);
+}
+
 class DesktopSurfaceState extends State<DesktopSurface>
     implements HostUiDelegate {
-  LaunchedProcessDto? _desktopProc;
-  BigInt? _activeDesktopPid;
-  HostRpcDispatcher? _dispatcher;
-  AppWebSurfaceTransport? _transport;
+  _DesktopLifecycle _lifecycle = const _DesktopLoading();
 
   int _modalDepth = 0;
   bool _routeCovered = false;
-  bool _loading = true;
   bool _startedInit = false;
-  String? _error;
   bool _disposed = false;
   int _lastSpaceEventSeq = 0;
   int _lastPackagesEventSeq = 0;
@@ -61,10 +84,16 @@ class DesktopSurfaceState extends State<DesktopSurface>
   bool _isDark = false;
   VoidCallback? _unsubServiceEvents;
 
-  HostRpcDispatcher? get dispatcher => _dispatcher;
-  AppWebSurfaceTransport? get transport => _transport;
-  bool get canNavigateBack => _dispatcher?.activeWindowPid != null;
-  bool navigateBack() => _dispatcher?.requestNavigateBack() ?? false;
+  HostRpcDispatcher? get dispatcher => switch (_lifecycle) {
+    _DesktopReady(:final dispatcher) => dispatcher,
+    _ => null,
+  };
+  AppWebSurfaceTransport? get transport => switch (_lifecycle) {
+    _DesktopReady(:final transport) => transport,
+    _ => null,
+  };
+  bool get canNavigateBack => dispatcher?.activeWindowPid != null;
+  bool navigateBack() => dispatcher?.requestNavigateBack() ?? false;
   bool get isCovered =>
       widget.hidden ||
       _modalDepth > 0 ||
@@ -88,7 +117,7 @@ class DesktopSurfaceState extends State<DesktopSurface>
 
   void _onServiceEvent(ServiceEventDto ev) {
     if (_disposed) return;
-    _dispatcher?.dispatchServiceEvent(ev);
+    dispatcher?.dispatchServiceEvent(ev);
   }
 
   void _onRootModalDepthChanged() {
@@ -139,7 +168,7 @@ class DesktopSurfaceState extends State<DesktopSurface>
       unawaited(_initDesktop());
     } else if (oldWidget.space.name != widget.space.name ||
         oldWidget.space.role != widget.space.role) {
-      _dispatcher?.updateSpace(widget.space);
+      dispatcher?.updateSpace(widget.space);
       if (mounted) {
         _syncDesignState(context);
         _pushHostUpdate();
@@ -168,12 +197,12 @@ class DesktopSurfaceState extends State<DesktopSurface>
       space: widget.space,
       userHex: widget.controller.statusForNode(widget.nodeId)?.userHex,
     );
-    _dispatcher?.updateDesignState(
+    dispatcher?.updateDesignState(
       tokens: _tokens,
       env: _env,
       isDark: _isDark,
     );
-    _transport?.updateDesignState(
+    transport?.updateDesignState(
       tokens: _tokens,
       env: _env,
       isDark: _isDark,
@@ -187,27 +216,27 @@ class DesktopSurfaceState extends State<DesktopSurface>
     final pkgSeq = ctrl.packagesEventSeqForNode(widget.nodeId);
     if (spaceSeq != _lastSpaceEventSeq) {
       _lastSpaceEventSeq = spaceSeq;
-      _dispatcher?.broadcastSpaceChanged(_lastSpaceEventSeq);
+      dispatcher?.broadcastSpaceChanged(_lastSpaceEventSeq);
     }
     if (pkgSeq != _lastPackagesEventSeq) {
       _lastPackagesEventSeq = pkgSeq;
-      _dispatcher?.broadcastPackagesChanged(_lastPackagesEventSeq);
+      dispatcher?.broadcastPackagesChanged(_lastPackagesEventSeq);
     }
     if (ctrl.nodeId == widget.nodeId &&
         ctrl.selectedSpace?.spaceHex == widget.space.spaceHex) {
       final activeSpace = ctrl.selectedSpace ?? widget.space;
-      _dispatcher?.updateSpace(activeSpace);
+      dispatcher?.updateSpace(activeSpace);
       _env = buildAppEnv(
         context,
         space: activeSpace,
         userHex: ctrl.statusForNode(widget.nodeId)?.userHex,
       );
-      _dispatcher?.updateDesignState(
+      dispatcher?.updateDesignState(
         tokens: _tokens,
         env: _env,
         isDark: _isDark,
       );
-      _transport?.updateDesignState(
+      transport?.updateDesignState(
         tokens: _tokens,
         env: _env,
         isDark: _isDark,
@@ -218,17 +247,33 @@ class DesktopSurfaceState extends State<DesktopSurface>
 
   void _pushHostUpdate({bool force = false}) {
     if (_disposed) return;
-    _dispatcher?.broadcastHostUpdate(force: force);
+    dispatcher?.broadcastHostUpdate(force: force);
   }
 
   Future<void> _closeAllProcesses({BigInt? nodeId}) async {
-    final deskPid = _desktopProc?.pid ?? _activeDesktopPid;
-    final prevDispatcher = _dispatcher;
-    final prevTransport = _transport;
-    _desktopProc = null;
-    _activeDesktopPid = null;
-    _dispatcher = null;
-    _transport = null;
+    final prev = _lifecycle;
+    _lifecycle = const _DesktopLoading();
+    final BigInt? deskPid;
+    final HostRpcDispatcher? prevDispatcher;
+    final AppWebSurfaceTransport? prevTransport;
+    switch (prev) {
+      case _DesktopLoading(:final pendingPid):
+        deskPid = pendingPid;
+        prevDispatcher = null;
+        prevTransport = null;
+      case _DesktopReady(
+        :final desktopProc,
+        :final dispatcher,
+        :final transport,
+      ):
+        deskPid = desktopProc.pid;
+        prevDispatcher = dispatcher;
+        prevTransport = transport;
+      case _DesktopFailed():
+        deskPid = null;
+        prevDispatcher = null;
+        prevTransport = null;
+    }
     if (!_disposed) {
       widget.onActiveWindowChanged?.call(null);
     }
@@ -288,8 +333,7 @@ class DesktopSurfaceState extends State<DesktopSurface>
     if (_disposed) return;
     if (mounted) {
       setState(() {
-        _loading = true;
-        _error = null;
+        _lifecycle = const _DesktopLoading();
       });
     }
     final targetSpaceHex = widget.space.spaceHex;
@@ -315,7 +359,7 @@ class DesktopSurfaceState extends State<DesktopSurface>
         await widget.controller.procKill(launched.pid, nodeId: targetNodeId);
         return;
       }
-      _activeDesktopPid = launched.pid;
+      _lifecycle = _DesktopLoading(pendingPid: launched.pid);
 
       final Uint8List sdkBytes;
       final Uint8List? loaderBytes;
@@ -323,7 +367,7 @@ class DesktopSurfaceState extends State<DesktopSurface>
       try {
         (sdkBytes, loaderBytes, uiKitBytes) = await assetsFuture;
       } catch (_) {
-        _activeDesktopPid = null;
+        _lifecycle = const _DesktopLoading();
         try {
           await widget.controller.procKill(launched.pid, nodeId: targetNodeId);
         } catch (_) {}
@@ -333,7 +377,7 @@ class DesktopSurfaceState extends State<DesktopSurface>
       if (_disposed ||
           widget.space.spaceHex != targetSpaceHex ||
           widget.nodeId != targetNodeId) {
-        _activeDesktopPid = null;
+        _lifecycle = const _DesktopLoading();
         await widget.controller.procKill(launched.pid, nodeId: targetNodeId);
         return;
       }
@@ -367,10 +411,11 @@ class DesktopSurfaceState extends State<DesktopSurface>
 
       if (!_disposed && mounted) {
         setState(() {
-          _desktopProc = launched;
-          _dispatcher = dispatcher;
-          _transport = transport;
-          _loading = false;
+          _lifecycle = _DesktopReady(
+            desktopProc: launched,
+            dispatcher: dispatcher,
+            transport: transport,
+          );
         });
       } else {
         await dispatcher.dispose();
@@ -380,8 +425,7 @@ class DesktopSurfaceState extends State<DesktopSurface>
     } catch (e) {
       if (!_disposed && mounted) {
         setState(() {
-          _error = e.toString();
-          _loading = false;
+          _lifecycle = _DesktopFailed(e.toString());
         });
       }
     }
@@ -488,14 +532,12 @@ class DesktopSurfaceState extends State<DesktopSurface>
   @override
   Future<TrustedInviteResult?> showTrustedInvite({
     required String spaceName,
-    required MemberRoleDto requestedRole,
-    String? expectedUserHex,
-    int? maxUses,
+    required GrantableRoleDto requestedRole,
+    required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
     required Future<InvitationCreatedDto> Function(
-      MemberRoleDto role,
-      String? expectedUserHex,
-      int? maxUses,
+      GrantableRoleDto role,
+      GrantAudienceSpecDto audience,
       BigInt? expiresAtUnixSecs,
     )
     onConfirm,
@@ -505,8 +547,7 @@ class DesktopSurfaceState extends State<DesktopSurface>
       context,
       spaceName: spaceName,
       requestedRole: requestedRole,
-      expectedUserHex: expectedUserHex,
-      maxUses: maxUses,
+      audience: audience,
       expiresAtUnixSecs: expiresAtUnixSecs,
       onConfirm: onConfirm,
     );
@@ -521,19 +562,14 @@ class DesktopSurfaceState extends State<DesktopSurface>
       _routeCovered = routeCovered;
     }
 
-    if (_loading) {
-      return const Center(child: CircularProgressIndicator());
-    }
-    if (_error != null ||
-        _desktopProc == null ||
-        _dispatcher == null ||
-        _transport == null) {
-      return Center(
+    return switch (_lifecycle) {
+      _DesktopLoading() => const Center(child: CircularProgressIndicator()),
+      _DesktopFailed(:final error) => Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              _error ?? l10n.errInternal,
+              error.isNotEmpty ? error : l10n.errInternal,
               style: TextStyle(color: cs.error),
               textAlign: TextAlign.center,
             ),
@@ -544,17 +580,17 @@ class DesktopSurfaceState extends State<DesktopSurface>
             ),
           ],
         ),
-      );
-    }
-
-    return AppWebSurface(
-      key: ValueKey('app_web_surface_${_desktopProc!.pid}'),
-      transport: _transport!,
-      dispatcher: _dispatcher!,
-      desktopProcess: _desktopProc!,
-      spaceHex: widget.space.spaceHex,
-      isCovered: isCovered,
-      driver: widget.driver,
-    );
+      ),
+      _DesktopReady(:final desktopProc, :final dispatcher, :final transport) =>
+        AppWebSurface(
+          key: ValueKey('app_web_surface_${desktopProc.pid}'),
+          transport: transport,
+          dispatcher: dispatcher,
+          desktopProcess: desktopProc,
+          spaceHex: widget.space.spaceHex,
+          isCovered: isCovered,
+          driver: widget.driver,
+        ),
+    };
   }
 }

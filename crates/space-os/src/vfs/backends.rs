@@ -7,28 +7,29 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use peer_fabric::{
     AccessDomainId, AppendRecordRequest, BaseWritePolicy, BlobCompressionPolicy, BlobRef,
-    BlobWriteSessionId, CanonicalSet, DagPolicy, FabricError, FabricFacade, GroupId,
-    MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, ObjectGenesisV1, ObjectId,
-    RecordId, RecordPayloadV1, RetentionRef, Role, SpaceId, SubkeyClaimV1, TipsQuery, TypeId,
-    UserId, WireValue, WritePolicy,
+    BlobWriteSessionId, BoundedCanonicalSet, DagPolicy, FabricError, FabricFacade, GroupId,
+    InlinePayload, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS,
+    MAX_RETAINED_REFS_PER_RECORD, ObjectGenesisV1, ObjectId, RecordId, RecordPayloadV1,
+    RetentionRef, Role, SpaceId, SubkeyClaimV1, TipsPageLimit, TipsQuery, TypeId, UserId,
+    WireValue, WritePolicy,
 };
 use space_vfs::{
     ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
-    VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath, VfsReadChunk,
-    VfsStat, VfsWritePolicy,
+    VfsLogEventContent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage,
+    VfsNodeKind, VfsPath, VfsReadChunk, VfsSegment, VfsStat, VfsWritePolicy,
 };
 
 use crate::projectors::{
-    DirEntryView, DirOpV1, FileContentView, LogEventView, LogMutationOp, LogPayloadV1, NodeFlags,
-    NodeKind, TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG, extract_base_write_policy,
-    extract_object_genesis, extract_record_file_content, file_content_len, project_dir,
-    project_file, project_file_history, project_log,
+    DirEntryName, DirEntryView, DirOpV1, FileContentView, LogEventContent, LogEventView,
+    LogMutationOp, LogPayloadV1, NodeFlags, NodeKind, TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG,
+    extract_base_write_policy, extract_object_genesis, extract_record_file_content,
+    file_content_len, project_dir, project_file, project_file_history, project_log,
 };
 
 pub fn map_fabric_err(err: FabricError) -> VfsError {
     match err {
         FabricError::Unauthorized => VfsError::PermissionDenied,
-        FabricError::Rejected(k) | FabricError::RoutedToLocalWork(k) => match k {
+        FabricError::Rejected(k) => match k {
             peer_fabric::KernelError::Unauthorized
             | peer_fabric::KernelError::DomainFrozen
             | peer_fabric::KernelError::DeviceRetired => VfsError::PermissionDenied,
@@ -39,6 +40,9 @@ pub fn map_fabric_err(err: FabricError) -> VfsError {
             | peer_fabric::KernelError::MissingBlobChunk => VfsError::MissingObject,
             other => VfsError::Backend(format!("{other:?}")),
         },
+        FabricError::RoutedToLocalWork(reason) => {
+            map_fabric_err(FabricError::Rejected(reason.as_kernel_error()))
+        }
         FabricError::Node(n) => match n {
             peer_fabric::NodeError::Locked => VfsError::PermissionDenied,
             peer_fabric::NodeError::Kernel(k) => map_fabric_err(FabricError::Rejected(k)),
@@ -83,6 +87,10 @@ fn parse_hex_32(raw: &str) -> Result<[u8; 32], VfsError> {
 }
 
 fn map_log_event(ev: LogEventView) -> VfsLogEvent {
+    let content = match ev.content {
+        LogEventContent::Active { body, .. } => VfsLogEventContent::Active(body),
+        LogEventContent::Redacted => VfsLogEventContent::Redacted,
+    };
     VfsLogEvent {
         subkey_owner_hex: hex::encode(ev.event_subkey.owner_user.as_bytes()),
         subkey_nonce_hex: hex::encode(ev.event_subkey.nonce),
@@ -96,9 +104,7 @@ fn map_log_event(ev: LogEventView) -> VfsLogEvent {
             .iter()
             .map(|r| hex::encode(r.as_bytes()))
             .collect(),
-        body: ev.body,
-        redacted: ev.redacted,
-        has_conflict: ev.has_conflict,
+        content,
     }
 }
 
@@ -111,15 +117,36 @@ pub struct ResolvedObjectRef {
     pub entry_id_hex: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
+enum StreamingWriteDestination {
+    CreateNew {
+        path: VfsPath,
+        write_policy: Option<VfsWritePolicy>,
+        flags: NodeFlags,
+    },
+    UpdateExisting {
+        object: ObjectId,
+        expected_version: Option<RecordId>,
+    },
+}
+
+/// Linear, non-`Clone` handle representing an active blob streaming write bound to either
+/// creating a new file or updating an existing file object. Consumed by value on `commit`/`abort`.
+#[derive(Debug)]
 pub struct SpaceStreamingWriteTarget {
-    pub domain: AccessDomainId,
-    pub target_path: Option<VfsPath>,
-    pub target_object: Option<ObjectId>,
-    pub expected_version_hex: Option<String>,
-    pub session_id: BlobWriteSessionId,
-    pub write_policy: Option<VfsWritePolicy>,
-    pub flags: NodeFlags,
+    domain: AccessDomainId,
+    session_id: BlobWriteSessionId,
+    destination: StreamingWriteDestination,
+}
+
+impl SpaceStreamingWriteTarget {
+    pub const fn domain(&self) -> AccessDomainId {
+        self.domain
+    }
+
+    pub const fn session_id(&self) -> BlobWriteSessionId {
+        self.session_id
+    }
 }
 
 /// `space_vfs::VfsBackend` bound to a single `AccessDomain` (root Space or managed child domain).
@@ -214,7 +241,9 @@ impl SpaceVfsBackend {
             .list_object_records(self.domain, root_dir)
             .await
             .map_err(map_fabric_err)?;
-        Ok(project_dir(self.domain, root_dir, &recs).space_name)
+        Ok(project_dir(self.domain, root_dir, &recs)
+            .space_name
+            .map(crate::projectors::SpaceName::into_string))
     }
 
     async fn walk(
@@ -285,9 +314,10 @@ impl SpaceVfsBackend {
     async fn resolve_parent(
         &self,
         path: &VfsPath,
-    ) -> Result<(ResolvedObjectRef, String), VfsError> {
+    ) -> Result<(ResolvedObjectRef, DirEntryName), VfsError> {
         let parent_path = path.parent().ok_or(VfsError::InvalidPath)?;
-        let name = path.file_name().ok_or(VfsError::InvalidPath)?.to_owned();
+        let raw_name = path.file_name().ok_or(VfsError::InvalidPath)?;
+        let name = DirEntryName::parse(raw_name).map_err(|_| VfsError::InvalidPath)?;
         let (parent, _) = self.walk(&parent_path).await?;
         if parent.kind != NodeKind::Dir {
             return Err(VfsError::NotADirectory);
@@ -317,8 +347,8 @@ impl SpaceVfsBackend {
             NodeKind::Dir => Ok((0, None, write_policy, creator_user_hex)),
             NodeKind::File => {
                 let proj = project_file(&recs);
-                let size = file_content_len(&proj.content);
-                let version_hex = proj.current_record.map(|r| hex::encode(r.as_bytes()));
+                let size = file_content_len(proj.content());
+                let version_hex = proj.current_record().map(|r| hex::encode(r.as_bytes()));
                 Ok((size, version_hex, write_policy, creator_user_hex))
             }
             NodeKind::AppendLog => {
@@ -345,7 +375,7 @@ impl SpaceVfsBackend {
         &self,
         dir_domain: AccessDomainId,
         dir_obj: ObjectId,
-        name: String,
+        name: DirEntryName,
         target_domain: AccessDomainId,
         target_object: ObjectId,
         kind: NodeKind,
@@ -358,11 +388,14 @@ impl SpaceVfsBackend {
                 domain: dir_domain,
                 object: dir_obj,
                 cursor: None,
-                limit: 64,
+                limit: TipsPageLimit::DEFAULT,
             })
             .await
             .map_err(map_fabric_err)?;
-        let parents = CanonicalSet::new(tips_page.items.into_iter().map(|s| s.record_id).collect());
+        let parents = BoundedCanonicalSet::try_new(
+            tips_page.items().iter().map(|s| s.record_id).collect(),
+        )
+        .map_err(|_| VfsError::InvalidInput("directory tip count exceeds parent cap".into()))?;
         let entry_subkey = SubkeyClaimV1 {
             owner_user: user,
             nonce: self.next_nonce(name.as_bytes()),
@@ -375,17 +408,22 @@ impl SpaceVfsBackend {
             kind,
             flags,
         };
-        let retained = CanonicalSet::new(vec![RetentionRef::Object {
+        let payload = RecordPayloadV1::Inline(
+            InlinePayload::new(op.to_canonical_bytes())
+                .map_err(|e| VfsError::Backend(format!("{e:?}")))?,
+        );
+        let retained = BoundedCanonicalSet::singleton(RetentionRef::Object {
             domain: target_domain,
             object: target_object,
-        }]);
+        })
+        .map_err(|_| VfsError::Backend("retention ref limit exceeded".into()))?;
         self.fabric
             .append_record(AppendRecordRequest {
                 domain: dir_domain,
                 object: dir_obj,
                 parents,
                 subkey: Some(entry_subkey),
-                payload: RecordPayloadV1::Inline(op.to_canonical_bytes()),
+                payload,
                 retained_refs: retained,
             })
             .await
@@ -397,27 +435,30 @@ impl SpaceVfsBackend {
         domain: AccessDomainId,
         data: &[u8],
         compression: BlobCompressionPolicy,
-    ) -> Result<(RecordPayloadV1, CanonicalSet<RetentionRef>), VfsError> {
+    ) -> Result<
+        (
+            RecordPayloadV1,
+            BoundedCanonicalSet<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>,
+        ),
+        VfsError,
+    > {
         if !data.is_empty()
             && data.len() <= MAX_INLINE_RECORD_BYTES
             && compression == BlobCompressionPolicy::default()
         {
+            let inline =
+                InlinePayload::from_slice(data).map_err(|e| VfsError::Backend(format!("{e:?}")))?;
             return Ok((
-                RecordPayloadV1::Inline(data.to_vec()),
-                CanonicalSet::default(),
+                RecordPayloadV1::Inline(inline),
+                BoundedCanonicalSet::empty(),
             ));
         }
         if data.is_empty() {
-            let blob = BlobRef {
-                domain,
-                total_logical_length: 0,
-                total_physical_length: 0,
-                chunks: Vec::new(),
-            };
-            return Ok((
-                RecordPayloadV1::External(blob.clone()),
-                CanonicalSet::new(vec![RetentionRef::Blob(blob)]),
-            ));
+            let blob = BlobRef::new(domain, Vec::new())
+                .map_err(|e| VfsError::Backend(format!("{e:?}")))?;
+            let retained = BoundedCanonicalSet::singleton(RetentionRef::Blob(blob.clone()))
+                .map_err(|_| VfsError::Backend("retention ref limit exceeded".into()))?;
+            return Ok((RecordPayloadV1::External(blob), retained));
         }
         let sid = self
             .fabric
@@ -433,7 +474,8 @@ impl SpaceVfsBackend {
             .commit_blob_write(sid)
             .await
             .map_err(map_fabric_err)?;
-        let retained = CanonicalSet::new(vec![RetentionRef::Blob(blob.clone())]);
+        let retained = BoundedCanonicalSet::singleton(RetentionRef::Blob(blob.clone()))
+            .map_err(|_| VfsError::Backend("retention ref limit exceeded".into()))?;
         Ok((RecordPayloadV1::External(blob), retained))
     }
 
@@ -442,11 +484,11 @@ impl SpaceVfsBackend {
             FileContentView::Empty => Ok(Vec::new()),
             FileContentView::Inline(bytes) => Ok(bytes),
             FileContentView::External(blob) => {
-                if blob.total_logical_length == 0 {
+                if blob.total_logical_length() == 0 {
                     return Ok(Vec::new());
                 }
                 self.fabric
-                    .read_blob_range(&blob, 0, blob.total_logical_length)
+                    .read_blob_range(&blob, 0, blob.total_logical_length())
                     .await
                     .map_err(map_fabric_err)
             }
@@ -460,11 +502,7 @@ impl SpaceVfsBackend {
         len: u64,
     ) -> Result<VfsReadChunk, VfsError> {
         match content {
-            FileContentView::Empty => Ok(VfsReadChunk {
-                data: Vec::new(),
-                total_size: 0,
-                eof: true,
-            }),
+            FileContentView::Empty => VfsReadChunk::new(Vec::new(), 0, true),
             FileContentView::Inline(bytes) => {
                 let total_size = bytes.len() as u64;
                 let start = usize::try_from(offset)
@@ -477,20 +515,12 @@ impl SpaceVfsBackend {
                         .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
                         .min(bytes.len())
                 };
-                Ok(VfsReadChunk {
-                    data: bytes[start..end].to_vec(),
-                    total_size,
-                    eof: end >= bytes.len(),
-                })
+                VfsReadChunk::new(bytes[start..end].to_vec(), total_size, end >= bytes.len())
             }
             FileContentView::External(blob) => {
-                let total_size = blob.total_logical_length;
+                let total_size = blob.total_logical_length();
                 if offset >= total_size {
-                    return Ok(VfsReadChunk {
-                        data: Vec::new(),
-                        total_size,
-                        eof: true,
-                    });
+                    return VfsReadChunk::new(Vec::new(), total_size, true);
                 }
                 let avail = total_size.saturating_sub(offset);
                 let req_len = if len == 0 { avail } else { len.min(avail) };
@@ -500,11 +530,7 @@ impl SpaceVfsBackend {
                     .await
                     .map_err(map_fabric_err)?;
                 let eof = offset.saturating_add(data.len() as u64) >= total_size;
-                Ok(VfsReadChunk {
-                    data,
-                    total_size,
-                    eof,
-                })
+                VfsReadChunk::new(data, total_size, eof)
             }
         }
     }
@@ -540,28 +566,34 @@ impl SpaceVfsBackend {
                     }
                 }
                 let proj = project_file(&recs);
+                let tips = proj.tips();
                 let parents = match explicit_parents {
                     Some(list) => {
                         let mut rids = Vec::with_capacity(list.len());
                         for h in list {
                             rids.push(RecordId::from_bytes(parse_hex_32(h)?));
                         }
-                        CanonicalSet::new(rids)
+                        BoundedCanonicalSet::try_new(rids).map_err(|_| {
+                            VfsError::InvalidInput("explicit parents exceed record cap".into())
+                        })?
                     }
                     None => match expected_version_hex {
                         Some(exp_hex) => {
                             // D4: Strict CAS MUST reject unresolved concurrent branches (`tips.len() != 1`)
                             // and ONLY consume the explicitly observed parent tip!
-                            if proj.tips.len() != 1 {
+                            if tips.len() != 1 {
                                 return Err(VfsError::Conflict);
                             }
-                            let observed_tip = proj.tips[0];
+                            let observed_tip = tips[0];
                             if hex::encode(observed_tip.as_bytes()) != exp_hex {
                                 return Err(VfsError::Conflict);
                             }
-                            CanonicalSet::singleton(observed_tip)
+                            BoundedCanonicalSet::singleton(observed_tip)
+                                .map_err(|_| VfsError::Backend("parent cap error".into()))?
                         }
-                        None => CanonicalSet::new(proj.tips),
+                        None => BoundedCanonicalSet::try_new(tips.to_vec()).map_err(|_| {
+                            VfsError::InvalidInput("file tips exceed parent cap".into())
+                        })?,
                     },
                 };
                 let compression = if existing.flags.is_no_compress() {
@@ -603,12 +635,12 @@ impl SpaceVfsBackend {
                     .await?;
                 let file_type =
                     TypeId::new(TYPE_CORE_FILE).map_err(|e| VfsError::Backend(e.to_string()))?;
+                let dag_policy = DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
+                    .map_err(|e| VfsError::Backend(e.to_string()))?;
                 let spec = ObjectGenesisV1 {
                     type_id: file_type,
                     write_policy: WritePolicy::Direct(vfs_policy_to_base(effective_policy)),
-                    dag_policy: DagPolicy::Mergeable {
-                        max_parents_per_record: MAX_MERGEABLE_PARENTS,
-                    },
+                    dag_policy,
                     flags: NodeFlags::NONE.to_object_flags(),
                     creator_user: user,
                     creation_nonce: self.next_nonce(path.as_str().as_bytes()),
@@ -660,14 +692,14 @@ impl SpaceVfsBackend {
             .unwrap_or(VfsWritePolicy::DomainEditors);
         let user = self.fabric.local_user().await.map_err(map_fabric_err)?;
         let dir_type = TypeId::new(TYPE_CORE_DIR).map_err(|e| VfsError::Backend(e.to_string()))?;
+        let dag_policy = DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
+            .map_err(|e| VfsError::Backend(e.to_string()))?;
         let spec = ObjectGenesisV1 {
             type_id: dir_type,
             write_policy: WritePolicy::SubkeyAuthorOnly {
                 base: vfs_policy_to_base(effective_policy),
             },
-            dag_policy: DagPolicy::Mergeable {
-                max_parents_per_record: MAX_MERGEABLE_PARENTS,
-            },
+            dag_policy,
             flags: NodeFlags::NONE.to_object_flags(),
             creator_user: user,
             creation_nonce: self.next_nonce(path.as_str().as_bytes()),
@@ -675,7 +707,7 @@ impl SpaceVfsBackend {
         };
         let (dir_obj, _) = self
             .fabric
-            .create_object(parent.domain, spec, None, CanonicalSet::default())
+            .create_object(parent.domain, spec, None, BoundedCanonicalSet::empty())
             .await
             .map_err(map_fabric_err)?;
         self.link_child_in_dir(
@@ -694,10 +726,13 @@ impl SpaceVfsBackend {
     pub async fn begin_streaming_write(
         &self,
         path: &VfsPath,
-        expected_version_hex: Option<String>,
+        expected_version_hex: Option<&str>,
         compression: BlobCompressionPolicy,
     ) -> Result<SpaceStreamingWriteTarget, VfsError> {
-        let (domain, target_object, flags) = match self.walk(path).await {
+        let expected_version = expected_version_hex
+            .map(|hex_str| parse_hex_32(hex_str).map(RecordId::from_bytes))
+            .transpose()?;
+        let (domain, destination, flags) = match self.walk(path).await {
             Ok((existing, _)) => {
                 if existing.kind == NodeKind::Dir {
                     return Err(VfsError::IsADirectory);
@@ -705,27 +740,41 @@ impl SpaceVfsBackend {
                 if existing.kind != NodeKind::File {
                     return Err(VfsError::Unsupported);
                 }
-                if let Some(ref exp_hex) = expected_version_hex {
+                if let Some(exp_rid) = expected_version {
                     let recs = self
                         .fabric
                         .list_object_records(existing.domain, existing.object)
                         .await
                         .map_err(map_fabric_err)?;
                     let proj = project_file(&recs);
-                    if proj.tips.len() != 1
-                        || hex::encode(proj.tips[0].as_bytes()) != exp_hex.as_str()
-                    {
+                    let tips = proj.tips();
+                    if tips.len() != 1 || tips[0] != exp_rid {
                         return Err(VfsError::Conflict);
                     }
                 }
-                (existing.domain, Some(existing.object), existing.flags)
+                (
+                    existing.domain,
+                    StreamingWriteDestination::UpdateExisting {
+                        object: existing.object,
+                        expected_version,
+                    },
+                    existing.flags,
+                )
             }
             Err(VfsError::NotFound) => {
-                if expected_version_hex.is_some() {
+                if expected_version.is_some() {
                     return Err(VfsError::Conflict);
                 }
                 let (parent, _) = self.resolve_parent(path).await?;
-                (parent.domain, None, NodeFlags::NONE)
+                (
+                    parent.domain,
+                    StreamingWriteDestination::CreateNew {
+                        path: path.clone(),
+                        write_policy: None,
+                        flags: NodeFlags::NONE,
+                    },
+                    NodeFlags::NONE,
+                )
             }
             Err(other) => return Err(other),
         };
@@ -744,12 +793,8 @@ impl SpaceVfsBackend {
             .map_err(map_fabric_err)?;
         Ok(SpaceStreamingWriteTarget {
             domain,
-            target_path: Some(path.clone()),
-            target_object,
-            expected_version_hex,
             session_id,
-            write_policy: None,
-            flags,
+            destination,
         })
     }
 
@@ -766,104 +811,124 @@ impl SpaceVfsBackend {
 
     pub async fn commit_streaming_write(
         &self,
-        target: &SpaceStreamingWriteTarget,
+        target: SpaceStreamingWriteTarget,
     ) -> Result<String, VfsError> {
-        let blob = self
-            .fabric
-            .commit_blob_write(target.session_id)
-            .await
-            .map_err(map_fabric_err)?;
-        let retained = CanonicalSet::new(vec![RetentionRef::Blob(blob.clone())]);
+        let SpaceStreamingWriteTarget {
+            domain,
+            session_id,
+            destination,
+        } = target;
+        let blob = match self.fabric.commit_blob_write(session_id).await {
+            Ok(blob) => blob,
+            Err(err) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort abort of failed streaming blob commit"
+                )]
+                let _ = self.fabric.abort_blob_write(session_id).await;
+                return Err(map_fabric_err(err));
+            }
+        };
+        let retained = BoundedCanonicalSet::singleton(RetentionRef::Blob(blob.clone()))
+            .map_err(|_| VfsError::Backend("retention ref limit exceeded".into()))?;
         let payload = RecordPayloadV1::External(blob);
 
-        if let Some(obj) = target.target_object {
-            let recs = self
-                .fabric
-                .list_object_records(target.domain, obj)
-                .await
-                .map_err(map_fabric_err)?;
-            let proj = project_file(&recs);
-            let parents = match target.expected_version_hex.as_deref() {
-                Some(exp_hex) => {
-                    if proj.tips.len() != 1 {
-                        return Err(VfsError::Conflict);
+        match destination {
+            StreamingWriteDestination::UpdateExisting {
+                object,
+                expected_version,
+            } => {
+                let recs = self
+                    .fabric
+                    .list_object_records(domain, object)
+                    .await
+                    .map_err(map_fabric_err)?;
+                let proj = project_file(&recs);
+                let tips = proj.tips();
+                let parents = match expected_version {
+                    Some(exp_rid) => {
+                        if tips.len() != 1 || tips[0] != exp_rid {
+                            return Err(VfsError::Conflict);
+                        }
+                        BoundedCanonicalSet::singleton(exp_rid)
+                            .map_err(|_| VfsError::Backend("parent cap error".into()))?
                     }
-                    let observed_tip = proj.tips[0];
-                    if hex::encode(observed_tip.as_bytes()) != exp_hex {
-                        return Err(VfsError::Conflict);
-                    }
-                    CanonicalSet::singleton(observed_tip)
+                    None => BoundedCanonicalSet::try_new(tips.to_vec()).map_err(|_| {
+                        VfsError::InvalidInput("file tips exceed parent cap".into())
+                    })?,
+                };
+                let rid = self
+                    .fabric
+                    .append_record(AppendRecordRequest {
+                        domain,
+                        object,
+                        parents,
+                        subkey: None,
+                        payload,
+                        retained_refs: retained,
+                    })
+                    .await
+                    .map_err(map_fabric_err)?;
+                Ok(hex::encode(rid.as_bytes()))
+            }
+            StreamingWriteDestination::CreateNew {
+                path,
+                write_policy,
+                flags,
+            } => {
+                let (parent, name) = self.resolve_parent(&path).await?;
+                let parent_recs = self
+                    .fabric
+                    .list_object_records(parent.domain, parent.object)
+                    .await
+                    .map_err(map_fabric_err)?;
+                let parent_proj = project_dir(parent.domain, parent.object, &parent_recs);
+                if parent_proj.entries.iter().any(|e| e.name == name) {
+                    return Err(VfsError::AlreadyExists);
                 }
-                None => CanonicalSet::new(proj.tips),
-            };
-            let rid = self
-                .fabric
-                .append_record(AppendRecordRequest {
-                    domain: target.domain,
-                    object: obj,
-                    parents,
-                    subkey: None,
-                    payload,
-                    retained_refs: retained,
-                })
-                .await
-                .map_err(map_fabric_err)?;
-            return Ok(hex::encode(rid.as_bytes()));
+                let (_, _, parent_policy, _) = self
+                    .object_meta(parent.domain, parent.object, NodeKind::Dir)
+                    .await?;
+                let effective_policy = write_policy
+                    .or(parent_policy)
+                    .unwrap_or(VfsWritePolicy::DomainEditors);
+                let user = self.fabric.local_user().await.map_err(map_fabric_err)?;
+                let file_type =
+                    TypeId::new(TYPE_CORE_FILE).map_err(|e| VfsError::Backend(e.to_string()))?;
+                let dag_policy = DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
+                    .map_err(|e| VfsError::Backend(e.to_string()))?;
+                let spec = ObjectGenesisV1 {
+                    type_id: file_type,
+                    write_policy: WritePolicy::Direct(vfs_policy_to_base(effective_policy)),
+                    dag_policy,
+                    flags: flags.to_object_flags(),
+                    creator_user: user,
+                    creation_nonce: self.next_nonce(path.as_str().as_bytes()),
+                    initial_content_root: Some(payload.content_root()),
+                };
+                let (file_obj, rid) = self
+                    .fabric
+                    .create_object(parent.domain, spec, Some(payload), retained)
+                    .await
+                    .map_err(map_fabric_err)?;
+                self.link_child_in_dir(
+                    parent.domain,
+                    parent.object,
+                    name,
+                    parent.domain,
+                    file_obj,
+                    NodeKind::File,
+                    flags,
+                )
+                .await?;
+                Ok(hex::encode(rid.as_bytes()))
+            }
         }
-
-        let path = target.target_path.as_ref().ok_or(VfsError::InvalidPath)?;
-        let (parent, name) = self.resolve_parent(path).await?;
-        let parent_recs = self
-            .fabric
-            .list_object_records(parent.domain, parent.object)
-            .await
-            .map_err(map_fabric_err)?;
-        let parent_proj = project_dir(parent.domain, parent.object, &parent_recs);
-        if parent_proj.entries.iter().any(|e| e.name == name) {
-            return Err(VfsError::AlreadyExists);
-        }
-        let (_, _, parent_policy, _) = self
-            .object_meta(parent.domain, parent.object, NodeKind::Dir)
-            .await?;
-        let effective_policy = target
-            .write_policy
-            .or(parent_policy)
-            .unwrap_or(VfsWritePolicy::DomainEditors);
-        let user = self.fabric.local_user().await.map_err(map_fabric_err)?;
-        let file_type =
-            TypeId::new(TYPE_CORE_FILE).map_err(|e| VfsError::Backend(e.to_string()))?;
-        let spec = ObjectGenesisV1 {
-            type_id: file_type,
-            write_policy: WritePolicy::Direct(vfs_policy_to_base(effective_policy)),
-            dag_policy: DagPolicy::Mergeable {
-                max_parents_per_record: MAX_MERGEABLE_PARENTS,
-            },
-            flags: target.flags.to_object_flags(),
-            creator_user: user,
-            creation_nonce: self.next_nonce(path.as_str().as_bytes()),
-            initial_content_root: Some(payload.content_root()),
-        };
-        let (file_obj, rid) = self
-            .fabric
-            .create_object(parent.domain, spec, Some(payload), retained)
-            .await
-            .map_err(map_fabric_err)?;
-        self.link_child_in_dir(
-            parent.domain,
-            parent.object,
-            name,
-            parent.domain,
-            file_obj,
-            NodeKind::File,
-            target.flags,
-        )
-        .await?;
-        Ok(hex::encode(rid.as_bytes()))
     }
 
     pub async fn abort_streaming_write(
         &self,
-        target: &SpaceStreamingWriteTarget,
+        target: SpaceStreamingWriteTarget,
     ) -> Result<(), VfsError> {
         self.fabric
             .abort_blob_write(target.session_id)
@@ -923,8 +988,9 @@ impl VfsBackend for SpaceVfsBackend {
                         let ro = self.is_domain_readonly(entry.target_domain).await;
                         (sz, vh, wp, cr, ro)
                     };
+                let name = VfsSegment::parse(entry.name.as_str())?;
                 out.push(VfsDirEntry {
-                    name: entry.name,
+                    name,
                     kind: node_kind_to_vfs(entry.kind),
                     size,
                     readonly,
@@ -954,7 +1020,7 @@ impl VfsBackend for SpaceVfsBackend {
                 .await
                 .map_err(map_fabric_err)?;
             let proj = project_file(&recs);
-            self.read_file_content(proj.content).await
+            self.read_file_content(proj.into_content()).await
         })
     }
 
@@ -978,7 +1044,7 @@ impl VfsBackend for SpaceVfsBackend {
                 .await
                 .map_err(map_fabric_err)?;
             let proj = project_file(&recs);
-            self.read_file_content_range(proj.content, offset, len)
+            self.read_file_content_range(proj.into_content(), offset, len)
                 .await
         })
     }
@@ -1057,14 +1123,20 @@ impl VfsBackend for SpaceVfsBackend {
             let op = DirOpV1::RemoveEntry {
                 entry_subkey: entry.entry_subkey,
             };
+            let parents = BoundedCanonicalSet::try_new(entry.active_records.as_slice().to_vec())
+                .map_err(|_| VfsError::InvalidInput("active records exceed parent cap".into()))?;
+            let payload = RecordPayloadV1::Inline(
+                InlinePayload::new(op.to_canonical_bytes())
+                    .map_err(|e| VfsError::Backend(format!("{e:?}")))?,
+            );
             self.fabric
                 .append_record(AppendRecordRequest {
                     domain: dir_domain,
                     object: dir_obj,
-                    parents: entry.active_records,
+                    parents,
                     subkey: Some(entry.entry_subkey),
-                    payload: RecordPayloadV1::Inline(op.to_canonical_bytes()),
-                    retained_refs: CanonicalSet::default(),
+                    payload,
+                    retained_refs: BoundedCanonicalSet::empty(),
                 })
                 .await
                 .map_err(map_fabric_err)?;
@@ -1104,22 +1176,29 @@ impl VfsBackend for SpaceVfsBackend {
             {
                 return Err(VfsError::AlreadyExists);
             }
+            let parents = BoundedCanonicalSet::try_new(entry.active_records.as_slice().to_vec())
+                .map_err(|_| VfsError::InvalidInput("active records exceed parent cap".into()))?;
             if src_dir_domain == dst_parent.domain && src_dir_obj == dst_parent.object {
                 let op = DirOpV1::RenameEntry {
                     entry_subkey: entry.entry_subkey,
                     name: new_name,
                 };
-                let retained = CanonicalSet::new(vec![RetentionRef::Object {
+                let payload = RecordPayloadV1::Inline(
+                    InlinePayload::new(op.to_canonical_bytes())
+                        .map_err(|e| VfsError::Backend(format!("{e:?}")))?,
+                );
+                let retained = BoundedCanonicalSet::singleton(RetentionRef::Object {
                     domain: entry.target_domain,
                     object: entry.target_object,
-                }]);
+                })
+                .map_err(|_| VfsError::Backend("retention ref limit exceeded".into()))?;
                 self.fabric
                     .append_record(AppendRecordRequest {
                         domain: src_dir_domain,
                         object: src_dir_obj,
-                        parents: entry.active_records,
+                        parents,
                         subkey: Some(entry.entry_subkey),
-                        payload: RecordPayloadV1::Inline(op.to_canonical_bytes()),
+                        payload,
                         retained_refs: retained,
                     })
                     .await
@@ -1140,14 +1219,18 @@ impl VfsBackend for SpaceVfsBackend {
             let rem = DirOpV1::RemoveEntry {
                 entry_subkey: entry.entry_subkey,
             };
+            let payload = RecordPayloadV1::Inline(
+                InlinePayload::new(rem.to_canonical_bytes())
+                    .map_err(|e| VfsError::Backend(format!("{e:?}")))?,
+            );
             self.fabric
                 .append_record(AppendRecordRequest {
                     domain: src_dir_domain,
                     object: src_dir_obj,
-                    parents: entry.active_records,
+                    parents,
                     subkey: Some(entry.entry_subkey),
-                    payload: RecordPayloadV1::Inline(rem.to_canonical_bytes()),
-                    retained_refs: CanonicalSet::default(),
+                    payload,
+                    retained_refs: BoundedCanonicalSet::empty(),
                 })
                 .await
                 .map_err(map_fabric_err)?;
@@ -1175,7 +1258,7 @@ impl VfsBackend for SpaceVfsBackend {
                     version_hex: hex::encode(v.record_id.as_bytes()),
                     author_user_hex: hex::encode(v.author_user.as_bytes()),
                     author_device_hex: hex::encode(v.author_device.as_bytes()),
-                    total_length: v.total_length,
+                    total_length: v.total_length(),
                     parent_count: v.parent_count,
                 })
                 .collect())
@@ -1197,8 +1280,9 @@ impl VfsBackend for SpaceVfsBackend {
                 .await
                 .map_err(map_fabric_err)?;
             let proj = project_file(&recs);
-            let mut out = Vec::with_capacity(proj.tips.len());
-            for tip in proj.tips {
+            let tips = proj.tips();
+            let mut out = Vec::with_capacity(tips.len());
+            for &tip in tips {
                 let size = recs
                     .iter()
                     .find(|r| r.record_id == tip)
@@ -1255,7 +1339,7 @@ impl VfsBackend for SpaceVfsBackend {
     fn create_log<'a>(
         &'a self,
         path: &'a VfsPath,
-        flags: u8,
+        flags: VfsLogFlags,
     ) -> ScopedFuture<'a, Result<(), VfsError>> {
         Box::pin(async move {
             if path.is_root() {
@@ -1280,15 +1364,16 @@ impl VfsBackend for SpaceVfsBackend {
             let user = self.fabric.local_user().await.map_err(map_fabric_err)?;
             let log_type =
                 TypeId::new(TYPE_CORE_LOG).map_err(|e| VfsError::Backend(e.to_string()))?;
-            let node_flags = NodeFlags(flags);
+            let node_flags =
+                NodeFlags::from_bits(flags.bits()).map_err(|_| VfsError::Unsupported)?;
+            let dag_policy = DagPolicy::author_chained(MAX_LOG_PARENTS)
+                .map_err(|e| VfsError::Backend(e.to_string()))?;
             let spec = ObjectGenesisV1 {
                 type_id: log_type,
                 write_policy: WritePolicy::SubkeyAuthorOnly {
                     base: parent_policy,
                 },
-                dag_policy: DagPolicy::AuthorChained {
-                    max_parents: MAX_LOG_PARENTS,
-                },
+                dag_policy,
                 flags: node_flags.to_object_flags(),
                 creator_user: user,
                 creation_nonce: self.next_nonce(path.as_str().as_bytes()),
@@ -1296,7 +1381,7 @@ impl VfsBackend for SpaceVfsBackend {
             };
             let (log_obj, _) = self
                 .fabric
-                .create_object(parent.domain, spec, None, CanonicalSet::default())
+                .create_object(parent.domain, spec, None, BoundedCanonicalSet::empty())
                 .await
                 .map_err(map_fabric_err)?;
             self.link_child_in_dir(
@@ -1344,15 +1429,19 @@ impl VfsBackend for SpaceVfsBackend {
                 event_subkey,
                 body: body.to_vec(),
             };
+            let inline = InlinePayload::new(payload.to_canonical_bytes())
+                .map_err(|e| VfsError::InvalidInput(format!("log payload invalid: {e:?}")))?;
+            let parents = BoundedCanonicalSet::singleton(parent_id)
+                .map_err(|_| VfsError::Backend("parent cap error".into()))?;
             let rid = self
                 .fabric
                 .append_record(AppendRecordRequest {
                     domain: node.domain,
                     object: node.object,
-                    parents: CanonicalSet::new(vec![parent_id]),
+                    parents,
                     subkey: Some(event_subkey),
-                    payload: RecordPayloadV1::Inline(payload.to_canonical_bytes()),
-                    retained_refs: CanonicalSet::default(),
+                    payload: RecordPayloadV1::Inline(inline),
+                    retained_refs: BoundedCanonicalSet::empty(),
                 })
                 .await
                 .map_err(map_fabric_err)?;
@@ -1366,9 +1455,7 @@ impl VfsBackend for SpaceVfsBackend {
                 storage_epoch: 0,
                 latest_record_hex: rid_hex.clone(),
                 active_record_hexes: vec![rid_hex],
-                body: Some(body.to_vec()),
-                redacted: false,
-                has_conflict: false,
+                content: VfsLogEventContent::Active(body.to_vec()),
             })
         })
     }
@@ -1390,10 +1477,12 @@ impl VfsBackend for SpaceVfsBackend {
                 owner_user: UserId::from_bytes(parse_hex_32(owner_hex)?),
                 nonce: parse_hex_32(nonce_hex)?,
             };
-            let mut parents = Vec::with_capacity(parent_record_hexes.len());
+            let mut parents_vec = Vec::with_capacity(parent_record_hexes.len());
             for h in parent_record_hexes {
-                parents.push(RecordId::from_bytes(parse_hex_32(h)?));
+                parents_vec.push(RecordId::from_bytes(parse_hex_32(h)?));
             }
+            let parents = BoundedCanonicalSet::try_new(parents_vec)
+                .map_err(|_| VfsError::InvalidInput("parent records exceed limit".into()))?;
             let log_op = match op {
                 VfsLogMutationOp::Edit(bytes) => LogMutationOp::Edit(bytes),
                 VfsLogMutationOp::Redact => LogMutationOp::Redact,
@@ -1402,15 +1491,18 @@ impl VfsBackend for SpaceVfsBackend {
                 target_subkey,
                 op: log_op,
             };
+            let inline = InlinePayload::new(payload.to_canonical_bytes()).map_err(|e| {
+                VfsError::InvalidInput(format!("log mutation payload invalid: {e:?}"))
+            })?;
             let rid = self
                 .fabric
                 .append_record(AppendRecordRequest {
                     domain: node.domain,
                     object: node.object,
-                    parents: CanonicalSet::new(parents),
+                    parents,
                     subkey: Some(target_subkey),
-                    payload: RecordPayloadV1::Inline(payload.to_canonical_bytes()),
-                    retained_refs: CanonicalSet::default(),
+                    payload: RecordPayloadV1::Inline(inline),
+                    retained_refs: BoundedCanonicalSet::empty(),
                 })
                 .await
                 .map_err(map_fabric_err)?;
@@ -1472,7 +1564,7 @@ pub struct SpaceResourceBackend {
     fabric: Arc<dyn FabricFacade>,
     domain: AccessDomainId,
     object: ObjectId,
-    file_name: String,
+    file_name: VfsSegment,
     writable: bool,
 }
 
@@ -1481,14 +1573,14 @@ impl SpaceResourceBackend {
         fabric: Arc<dyn FabricFacade>,
         domain: AccessDomainId,
         object: ObjectId,
-        file_name: impl Into<String>,
+        file_name: VfsSegment,
         writable: bool,
     ) -> Self {
         Self {
             fabric,
             domain,
             object,
-            file_name: file_name.into(),
+            file_name,
             writable,
         }
     }
@@ -1513,25 +1605,29 @@ impl SpaceResourceBackend {
 
     pub async fn begin_streaming_write(
         &self,
-        expected_version_hex: Option<String>,
+        expected_version_hex: Option<&str>,
         compression: BlobCompressionPolicy,
     ) -> Result<SpaceStreamingWriteTarget, VfsError> {
         if !self.writable {
             return Err(VfsError::ReadOnly);
         }
+        let expected_version = expected_version_hex
+            .map(|hex_str| parse_hex_32(hex_str).map(RecordId::from_bytes))
+            .transpose()?;
         let recs = self
             .fabric
             .list_object_records(self.domain, self.object)
             .await
             .map_err(map_fabric_err)?;
         let proj = project_file(&recs);
-        if let Some(ref exp_hex) = expected_version_hex
-            && (proj.tips.len() != 1 || hex::encode(proj.tips[0].as_bytes()) != exp_hex.as_str())
+        let tips = proj.tips();
+        if let Some(exp_rid) = expected_version
+            && (tips.len() != 1 || tips[0] != exp_rid)
         {
             return Err(VfsError::Conflict);
         }
         let flags = extract_object_genesis(&recs)
-            .map(|g| NodeFlags(g.flags.0))
+            .map(|g| NodeFlags::from_object_flags(g.flags))
             .unwrap_or(NodeFlags::NONE);
         let eff = if flags.is_no_compress() {
             BlobCompressionPolicy::Off
@@ -1545,12 +1641,11 @@ impl SpaceResourceBackend {
             .map_err(map_fabric_err)?;
         Ok(SpaceStreamingWriteTarget {
             domain: self.domain,
-            target_path: None,
-            target_object: Some(self.object),
-            expected_version_hex,
             session_id,
-            write_policy: None,
-            flags,
+            destination: StreamingWriteDestination::UpdateExisting {
+                object: self.object,
+                expected_version,
+            },
         })
     }
 }
@@ -1605,7 +1700,7 @@ impl VfsBackend for SpaceResourceBackend {
                 return Err(VfsError::NotFound);
             }
             let st = self
-                .stat(&VfsPath::root().join_segment(&self.file_name)?)
+                .stat(&VfsPath::root().join_validated_segment(&self.file_name))
                 .await?;
             Ok(vec![VfsDirEntry {
                 name: self.file_name.clone(),
@@ -1635,7 +1730,9 @@ impl VfsBackend for SpaceResourceBackend {
                 .await
                 .map_err(map_fabric_err)?;
             let proj = project_file(&recs);
-            self.helper_backend().read_file_content(proj.content).await
+            self.helper_backend()
+                .read_file_content(proj.into_content())
+                .await
         })
     }
 
@@ -1659,7 +1756,7 @@ impl VfsBackend for SpaceResourceBackend {
                 .map_err(map_fabric_err)?;
             let proj = project_file(&recs);
             self.helper_backend()
-                .read_file_content_range(proj.content, offset, len)
+                .read_file_content_range(proj.into_content(), offset, len)
                 .await
         })
     }
@@ -1697,21 +1794,24 @@ impl VfsBackend for SpaceResourceBackend {
                 .await
                 .map_err(map_fabric_err)?;
             let proj = project_file(&recs);
+            let tips = proj.tips();
             let parents = match expected_version_hex {
                 Some(exp_hex) => {
-                    if proj.tips.len() != 1 {
+                    if tips.len() != 1 {
                         return Err(VfsError::Conflict);
                     }
-                    let observed_tip = proj.tips[0];
+                    let observed_tip = tips[0];
                     if hex::encode(observed_tip.as_bytes()) != exp_hex {
                         return Err(VfsError::Conflict);
                     }
-                    CanonicalSet::singleton(observed_tip)
+                    BoundedCanonicalSet::singleton(observed_tip)
+                        .map_err(|_| VfsError::Backend("parent cap error".into()))?
                 }
-                None => CanonicalSet::new(proj.tips),
+                None => BoundedCanonicalSet::try_new(tips.to_vec())
+                    .map_err(|_| VfsError::InvalidInput("file tips exceed parent cap".into()))?,
             };
             let flags = extract_object_genesis(&recs)
-                .map(|g| NodeFlags(g.flags.0))
+                .map(|g| NodeFlags::from_object_flags(g.flags))
                 .unwrap_or(NodeFlags::NONE);
             let compression = if flags.is_no_compress() {
                 BlobCompressionPolicy::Off
@@ -1773,7 +1873,7 @@ impl VfsBackend for SpaceResourceBackend {
                     version_hex: hex::encode(v.record_id.as_bytes()),
                     author_user_hex: hex::encode(v.author_user.as_bytes()),
                     author_device_hex: hex::encode(v.author_device.as_bytes()),
-                    total_length: v.total_length,
+                    total_length: v.total_length(),
                     parent_count: v.parent_count,
                 })
                 .collect())
@@ -1794,8 +1894,9 @@ impl VfsBackend for SpaceResourceBackend {
                 .await
                 .map_err(map_fabric_err)?;
             let proj = project_file(&recs);
-            let mut out = Vec::with_capacity(proj.tips.len());
-            for tip in proj.tips {
+            let tips = proj.tips();
+            let mut out = Vec::with_capacity(tips.len());
+            for &tip in tips {
                 let size = recs
                     .iter()
                     .find(|r| r.record_id == tip)
@@ -1848,17 +1949,19 @@ impl VfsBackend for SpaceResourceBackend {
             if !self.matches_file(path) {
                 return Err(VfsError::PermissionDenied);
             }
-            let mut parents = Vec::with_capacity(parent_version_hexes.len());
+            let mut parents_vec = Vec::with_capacity(parent_version_hexes.len());
             for h in parent_version_hexes {
-                parents.push(RecordId::from_bytes(parse_hex_32(h)?));
+                parents_vec.push(RecordId::from_bytes(parse_hex_32(h)?));
             }
+            let parents = BoundedCanonicalSet::try_new(parents_vec)
+                .map_err(|_| VfsError::InvalidInput("parent versions exceed record cap".into()))?;
             let recs = self
                 .fabric
                 .list_object_records(self.domain, self.object)
                 .await
                 .map_err(map_fabric_err)?;
             let flags = extract_object_genesis(&recs)
-                .map(|g| NodeFlags(g.flags.0))
+                .map(|g| NodeFlags::from_object_flags(g.flags))
                 .unwrap_or(NodeFlags::NONE);
             let compression = if flags.is_no_compress() {
                 BlobCompressionPolicy::Off
@@ -1874,7 +1977,7 @@ impl VfsBackend for SpaceResourceBackend {
                 .append_record(AppendRecordRequest {
                     domain: self.domain,
                     object: self.object,
-                    parents: CanonicalSet::new(parents),
+                    parents,
                     subkey: None,
                     payload,
                     retained_refs: retained,
@@ -1975,8 +2078,9 @@ impl VfsBackend for MultiSpaceBackend {
                             && info.crypto_ready
                         {
                             let space_hex = hex::encode(dom.as_bytes());
+                            let name = VfsSegment::parse(&space_hex)?;
                             entries.push(VfsDirEntry {
-                                name: space_hex,
+                                name,
                                 kind: VfsNodeKind::Directory,
                                 size: 0,
                                 readonly: !self.writable

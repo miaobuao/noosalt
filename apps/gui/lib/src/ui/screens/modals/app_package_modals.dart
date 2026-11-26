@@ -18,39 +18,39 @@ String localizePackageInstallStatus(
   };
 }
 
-class PackageApprovalResult {
+sealed class PackageApprovalResult {
+  const PackageApprovalResult();
+}
+
+final class PackageApproved extends PackageApprovalResult {
   final List<AppMountSpecDto> mounts;
   final List<String> capabilities;
   final PackageAvailabilityDto availability;
-  final bool useBuiltInFallback;
 
-  const PackageApprovalResult({
+  const PackageApproved({
     this.mounts = const [],
     this.capabilities = const [],
     this.availability = PackageAvailabilityDto.spaceScoped,
-    this.useBuiltInFallback = false,
   });
+}
+
+final class PackageUseBuiltInFallback extends PackageApprovalResult {
+  const PackageUseBuiltInFallback();
 }
 
 String localizeAppCapability(AppLocalizations l10n, String capability) {
   return switch (capability) {
-    'com.noosalt.wm@1' || 'proc.manage' => l10n.capProcManage,
-    'com.noosalt.pkg@1:read' || 'pkg.read' => l10n.capPkgRead,
-    'com.noosalt.pkg@1:manage' || 'pkg.manage' => l10n.capPkgManage,
-    'com.noosalt.intent@1:open' || 'sys.open' => l10n.capSysOpen,
-    'com.noosalt.intent@1:save_as' || 'sys.save_as' => l10n.capSysSaveAs,
-    'com.noosalt.intent@1:pick_files' ||
-    'host.pick_files' =>
-      l10n.capHostPickFiles,
-    'com.noosalt.bindings@1' || 'prefs.manage' => l10n.capBindingsManage,
-    'com.noosalt.shell@1' || 'shell.exec' => l10n.capShellExec,
-    'com.noosalt.service@1:background' ||
-    'service.background' =>
-      l10n.capServiceBackground,
-    'com.noosalt.members@1:read' || 'members.read' => l10n.capMembersRead,
-    'com.noosalt.members@1:manage' ||
-    'members.manage' =>
-      l10n.capMembersManage,
+    'com.noosalt.wm@1' => l10n.capProcManage,
+    'com.noosalt.pkg@1:read' => l10n.capPkgRead,
+    'com.noosalt.pkg@1:manage' => l10n.capPkgManage,
+    'com.noosalt.intent@1:open' => l10n.capSysOpen,
+    'com.noosalt.intent@1:save_as' => l10n.capSysSaveAs,
+    'com.noosalt.intent@1:pick_files' => l10n.capHostPickFiles,
+    'com.noosalt.bindings@1' => l10n.capBindingsManage,
+    'com.noosalt.shell@1' => l10n.capShellExec,
+    'com.noosalt.service@1:background' => l10n.capServiceBackground,
+    'com.noosalt.members@1:read' => l10n.capMembersRead,
+    'com.noosalt.members@1:manage' => l10n.capMembersManage,
     'com.noosalt.domains@1:read' => l10n.capDomainsRead,
     'com.noosalt.domains@1:manage' => l10n.capDomainsManage,
     'com.noosalt.pubsub@1:watch' => l10n.capPubsubWatch,
@@ -549,7 +549,7 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                       TextButton(
                         key: const ValueKey('pkg_approval_fallback'),
                         onPressed: () => Navigator.of(context).pop(
-                          const PackageApprovalResult(useBuiltInFallback: true),
+                          const PackageUseBuiltInFallback(),
                         ),
                         child: Text(l10n.useBuiltInDesktop),
                       )
@@ -582,7 +582,7 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                           }
                         }
                         Navigator.of(context).pop(
-                          PackageApprovalResult(
+                          PackageApproved(
                             mounts: grantedMounts,
                             capabilities: grantedCaps,
                             availability: _availability,

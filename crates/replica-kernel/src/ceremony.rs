@@ -2,13 +2,19 @@
 //! and cold recovery assist bundles & wire frames.
 //! Zero async, zero IO, zero clocks.
 
-use protocol_core::{
-    AccessDomainId, DecodeError, Decoder, DeviceId, DeviceRef, Ed25519Signature, Encoder,
-    EndpointId, HpkeBox, HpkePublicKey, InvitationId, PairingCeremonyId, PhaseSecret,
-    SchemaVersion, SpaceId, UserId, WireValue, domain_separated_hash, hpke_seal, verify_ed25519,
-};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::num::NonZeroU32;
 
-use crate::domain::{DomainControlRecordV1, Role};
+use protocol_core::{
+    AccessDomainId, DecodeError, Decoder, DeviceId, DeviceRef, DomainControlId, Ed25519Signature,
+    Encoder, EndpointId, HpkeBox, HpkePublicKey, InvitationId, PairingCeremonyId, PhaseSecret,
+    SchemaVersion, SpaceId, SymmetricKey, UserId, WireValue, domain_separated_hash, hpke_seal,
+    verify_ed25519,
+};
+use zeroize::Zeroizing;
+
+use crate::domain::{DomainControlRecordV1, GrantableRole, Role};
 use crate::error::KernelError;
 use crate::identity::{DeviceIdentity, UserControlRecordV1};
 
@@ -26,10 +32,41 @@ const PURPOSE_DOMAIN_INVITATION: &[u8] = b"noosalt/domain-invitation/v1";
 const PURPOSE_RECOVERY_ASSIST: &[u8] = b"noosalt-recovery-assist-v1";
 const PURPOSE_RECOVERY_CHALLENGE: &[u8] = b"noosalt/recovery-challenge/v1";
 
+/// 32-byte ceremony shared secret (pairing / invitation / recovery assist):
+/// zeroized on drop, redacted in `Debug`, and constant-time equality compared.
+#[derive(Clone, Eq, PartialEq)]
+pub struct CeremonySecret(SymmetricKey);
+
+impl CeremonySecret {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(SymmetricKey::from_bytes(bytes))
+    }
+
+    pub fn expose_secret(&self) -> &[u8; 32] {
+        self.0.expose_secret()
+    }
+}
+
+impl fmt::Debug for CeremonySecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CeremonySecret([REDACTED])")
+    }
+}
+
+impl WireValue for CeremonySecret {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.bytes(self.0.expose_secret());
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(Self::from_bytes(decoder.fixed_bytes()?))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GrantAudience {
     Targeted(UserId),
-    Open { max_uses: Option<u32> },
+    Open { max_uses: Option<NonZeroU32> },
 }
 
 impl WireValue for GrantAudience {
@@ -43,7 +80,7 @@ impl WireValue for GrantAudience {
             Self::Open { max_uses } => {
                 encoder.array(2);
                 encoder.unsigned(1);
-                encode_optional_u32(encoder, *max_uses);
+                encode_optional_nonzero_u32(encoder, *max_uses);
             }
         }
     }
@@ -52,28 +89,31 @@ impl WireValue for GrantAudience {
         decoder.array(2)?;
         match decoder.unsigned()? {
             0 => Ok(Self::Targeted(UserId::decode(decoder)?)),
-            1 => decode_optional_u32(decoder).map(|max_uses| Self::Open { max_uses }),
+            1 => decode_optional_nonzero_u32(decoder).map(|max_uses| Self::Open { max_uses }),
             _ => Err(DecodeError::InvalidValue),
         }
     }
 }
 
-fn encode_optional_u32(encoder: &mut Encoder, v: Option<u32>) {
+fn encode_optional_nonzero_u32(encoder: &mut Encoder, v: Option<NonZeroU32>) {
     match v {
         Some(n) => {
             encoder.array(1);
-            encoder.unsigned(u64::from(n));
+            encoder.unsigned(u64::from(n.get()));
         }
         None => encoder.array(0),
     }
 }
 
-fn decode_optional_u32(decoder: &mut Decoder<'_>) -> Result<Option<u32>, DecodeError> {
+fn decode_optional_nonzero_u32(
+    decoder: &mut Decoder<'_>,
+) -> Result<Option<NonZeroU32>, DecodeError> {
     match decoder.bounded_array_len_max(1)? {
         0 => Ok(None),
         1 => {
             let v = u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
-            Ok(Some(v))
+            let nz = NonZeroU32::new(v).ok_or(DecodeError::InvalidValue)?;
+            Ok(Some(nz))
         }
         _ => Err(DecodeError::InvalidValue),
     }
@@ -101,10 +141,16 @@ fn decode_optional_u64(decoder: &mut Decoder<'_>) -> Result<Option<u64>, DecodeE
 pub struct JoinGrantSpec {
     pub grant_id: InvitationId,
     pub issuer: DeviceRef,
-    pub role: Role,
+    pub role: GrantableRole,
     pub include_history: bool,
     pub audience: GrantAudience,
     pub expires_at_unix_secs: Option<u64>,
+}
+
+impl JoinGrantSpec {
+    pub const fn role_as_role(&self) -> Role {
+        self.role.as_role()
+    }
 }
 
 impl WireValue for JoinGrantSpec {
@@ -114,18 +160,7 @@ impl WireValue for JoinGrantSpec {
         self.issuer.encode(encoder);
         self.role.encode(encoder);
         encoder.boolean(self.include_history);
-        match self.audience {
-            GrantAudience::Targeted(u) => {
-                encoder.array(2);
-                encoder.unsigned(0);
-                u.encode(encoder);
-            }
-            GrantAudience::Open { max_uses } => {
-                encoder.array(2);
-                encoder.unsigned(1);
-                encode_optional_u32(encoder, max_uses);
-            }
-        }
+        self.audience.encode(encoder);
         encode_optional_u64(encoder, self.expires_at_unix_secs);
     }
 
@@ -133,16 +168,9 @@ impl WireValue for JoinGrantSpec {
         decoder.array(6)?;
         let grant_id = InvitationId::decode(decoder)?;
         let issuer = DeviceRef::decode(decoder)?;
-        let role = Role::decode(decoder)?;
+        let role = GrantableRole::decode(decoder)?;
         let include_history = decoder.boolean()?;
-        decoder.array(2)?;
-        let audience = match decoder.unsigned()? {
-            0 => GrantAudience::Targeted(UserId::decode(decoder)?),
-            1 => GrantAudience::Open {
-                max_uses: decode_optional_u32(decoder)?,
-            },
-            _ => return Err(DecodeError::InvalidValue),
-        };
+        let audience = GrantAudience::decode(decoder)?;
         let expires_at_unix_secs = decode_optional_u64(decoder)?;
         Ok(Self {
             grant_id,
@@ -155,11 +183,85 @@ impl WireValue for JoinGrantSpec {
     }
 }
 
+/// Lifecycle state of an issued `JoinGrantSpec`.
+/// Prevents revoked grants from being un-revoked or usage counts from exceeding audience caps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JoinGrantLifecycle {
+    Active,
+    Exhausted,
+    Revoked,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JoinGrantState {
-    pub spec: JoinGrantSpec,
-    pub uses: u32,
-    pub revoked: bool,
+    spec: JoinGrantSpec,
+    uses: u32,
+    lifecycle: JoinGrantLifecycle,
+}
+
+impl JoinGrantState {
+    pub fn new(spec: JoinGrantSpec) -> Self {
+        Self {
+            spec,
+            uses: 0,
+            lifecycle: JoinGrantLifecycle::Active,
+        }
+    }
+
+    pub const fn spec(&self) -> &JoinGrantSpec {
+        &self.spec
+    }
+
+    pub const fn uses(&self) -> u32 {
+        self.uses
+    }
+
+    pub const fn lifecycle(&self) -> JoinGrantLifecycle {
+        self.lifecycle
+    }
+
+    pub const fn is_revoked(&self) -> bool {
+        matches!(self.lifecycle, JoinGrantLifecycle::Revoked)
+    }
+
+    pub const fn is_exhausted(&self) -> bool {
+        matches!(self.lifecycle, JoinGrantLifecycle::Exhausted)
+    }
+
+    pub fn revoke(&mut self) {
+        self.lifecycle = JoinGrantLifecycle::Revoked;
+    }
+
+    pub fn check_can_admit(&self, user: UserId) -> Result<(), KernelError> {
+        if self.lifecycle != JoinGrantLifecycle::Active {
+            return Err(KernelError::Unauthorized);
+        }
+        match self.spec.audience {
+            GrantAudience::Targeted(expected) if expected != user || self.uses >= 1 => {
+                Err(KernelError::Unauthorized)
+            }
+            GrantAudience::Open {
+                max_uses: Some(cap),
+            } if self.uses >= cap.get() => Err(KernelError::Unauthorized),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn record_admission(&mut self, user: UserId) -> Result<(), KernelError> {
+        self.check_can_admit(user)?;
+        self.uses = self.uses.saturating_add(1);
+        let now_exhausted = match self.spec.audience {
+            GrantAudience::Targeted(_) => self.uses >= 1,
+            GrantAudience::Open {
+                max_uses: Some(cap),
+            } => self.uses >= cap.get(),
+            GrantAudience::Open { max_uses: None } => false,
+        };
+        if now_exhausted {
+            self.lifecycle = JoinGrantLifecycle::Exhausted;
+        }
+        Ok(())
+    }
 }
 
 // ==================== 1. Pairing Offer & Bundle ====================
@@ -167,18 +269,20 @@ pub struct JoinGrantState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PairingOfferV1 {
     pub ceremony: PairingCeremonyId,
-    pub secret: [u8; 32],
-    pub user: UserId,
+    pub secret: CeremonySecret,
     pub approver: DeviceRef,
     pub approver_endpoint: EndpointId,
     pub signature: Ed25519Signature,
 }
 
 impl PairingOfferV1 {
+    pub const fn user(&self) -> UserId {
+        self.approver.user
+    }
+
     fn signable_bytes(
         ceremony: PairingCeremonyId,
-        secret: &[u8; 32],
-        user: UserId,
+        secret: &CeremonySecret,
         approver: DeviceRef,
         approver_endpoint: EndpointId,
     ) -> Vec<u8> {
@@ -186,8 +290,8 @@ impl PairingOfferV1 {
         enc.array(6);
         SchemaVersion.encode(&mut enc);
         ceremony.encode(&mut enc);
-        enc.bytes(secret);
-        user.encode(&mut enc);
+        secret.encode(&mut enc);
+        approver.user.encode(&mut enc);
         approver.encode(&mut enc);
         approver_endpoint.encode(&mut enc);
         enc.into_bytes()
@@ -195,23 +299,16 @@ impl PairingOfferV1 {
 
     pub fn sign(
         ceremony: PairingCeremonyId,
-        secret: [u8; 32],
+        secret: CeremonySecret,
         approver: &DeviceIdentity,
         approver_endpoint: EndpointId,
     ) -> Self {
         let approver_ref = approver.device_ref();
-        let msg = Self::signable_bytes(
-            ceremony,
-            &secret,
-            approver.user_id,
-            approver_ref,
-            approver_endpoint,
-        );
-        let signature = approver.signing_key.sign(PURPOSE_PAIRING_OFFER, &msg);
+        let msg = Self::signable_bytes(ceremony, &secret, approver_ref, approver_endpoint);
+        let signature = approver.signing_key().sign(PURPOSE_PAIRING_OFFER, &msg);
         Self {
             ceremony,
             secret,
-            user: approver.user_id,
             approver: approver_ref,
             approver_endpoint,
             signature,
@@ -219,18 +316,14 @@ impl PairingOfferV1 {
     }
 
     pub fn verify(&self) -> Result<(), KernelError> {
-        if self.approver.user != self.user {
-            return Err(KernelError::Unauthorized);
-        }
         let msg = Self::signable_bytes(
             self.ceremony,
             &self.secret,
-            self.user,
             self.approver,
             self.approver_endpoint,
         );
         verify_ed25519(
-            self.approver.device.as_bytes(),
+            &self.approver.device,
             PURPOSE_PAIRING_OFFER,
             &msg,
             &self.signature,
@@ -244,8 +337,8 @@ impl WireValue for PairingOfferV1 {
         encoder.array(7);
         SchemaVersion.encode(encoder);
         self.ceremony.encode(encoder);
-        encoder.bytes(&self.secret);
-        self.user.encode(encoder);
+        self.secret.encode(encoder);
+        self.approver.user.encode(encoder);
         self.approver.encode(encoder);
         self.approver_endpoint.encode(encoder);
         self.signature.encode(encoder);
@@ -254,13 +347,21 @@ impl WireValue for PairingOfferV1 {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         decoder.array(7)?;
         SchemaVersion::decode(decoder)?;
+        let ceremony = PairingCeremonyId::decode(decoder)?;
+        let secret = CeremonySecret::decode(decoder)?;
+        let user = UserId::decode(decoder)?;
+        let approver = DeviceRef::decode(decoder)?;
+        if user != approver.user {
+            return Err(DecodeError::InvalidValue);
+        }
+        let approver_endpoint = EndpointId::decode(decoder)?;
+        let signature = Ed25519Signature::decode(decoder)?;
         Ok(Self {
-            ceremony: PairingCeremonyId::decode(decoder)?,
-            secret: decoder.fixed_bytes()?,
-            user: UserId::decode(decoder)?,
-            approver: DeviceRef::decode(decoder)?,
-            approver_endpoint: EndpointId::decode(decoder)?,
-            signature: Ed25519Signature::decode(decoder)?,
+            ceremony,
+            secret,
+            approver,
+            approver_endpoint,
+            signature,
         })
     }
 }
@@ -341,7 +442,7 @@ pub struct DomainInvitationV1 {
     pub grant: JoinGrantSpec,
     pub domain: AccessDomainId,
     pub space: Option<SpaceId>,
-    pub secret: [u8; 32],
+    pub secret: CeremonySecret,
     pub issuer_endpoint: EndpointId,
     pub signature: Ed25519Signature,
 }
@@ -351,7 +452,7 @@ impl DomainInvitationV1 {
         grant: &JoinGrantSpec,
         domain: AccessDomainId,
         space: Option<SpaceId>,
-        secret: &[u8; 32],
+        secret: &CeremonySecret,
         issuer_endpoint: EndpointId,
     ) -> Vec<u8> {
         let mut enc = Encoder::default();
@@ -360,7 +461,7 @@ impl DomainInvitationV1 {
         grant.encode(&mut enc);
         domain.encode(&mut enc);
         enc.option(space.as_ref());
-        enc.bytes(secret);
+        secret.encode(&mut enc);
         issuer_endpoint.encode(&mut enc);
         enc.into_bytes()
     }
@@ -369,20 +470,23 @@ impl DomainInvitationV1 {
         grant: JoinGrantSpec,
         domain: AccessDomainId,
         space: Option<SpaceId>,
-        secret: [u8; 32],
+        secret: CeremonySecret,
         issuer: &DeviceIdentity,
         issuer_endpoint: EndpointId,
-    ) -> Self {
+    ) -> Result<Self, KernelError> {
+        if grant.issuer != issuer.device_ref() {
+            return Err(KernelError::Unauthorized);
+        }
         let msg = Self::signable_bytes(&grant, domain, space, &secret, issuer_endpoint);
-        let signature = issuer.signing_key.sign(PURPOSE_DOMAIN_INVITATION, &msg);
-        Self {
+        let signature = issuer.signing_key().sign(PURPOSE_DOMAIN_INVITATION, &msg);
+        Ok(Self {
             grant,
             domain,
             space,
             secret,
             issuer_endpoint,
             signature,
-        }
+        })
     }
 
     pub fn verify(&self) -> Result<(), KernelError> {
@@ -394,7 +498,7 @@ impl DomainInvitationV1 {
             self.issuer_endpoint,
         );
         verify_ed25519(
-            self.grant.issuer.device.as_bytes(),
+            &self.grant.issuer.device,
             PURPOSE_DOMAIN_INVITATION,
             &msg,
             &self.signature,
@@ -410,7 +514,7 @@ impl WireValue for DomainInvitationV1 {
         self.grant.encode(encoder);
         self.domain.encode(encoder);
         encoder.option(self.space.as_ref());
-        encoder.bytes(&self.secret);
+        self.secret.encode(encoder);
         self.issuer_endpoint.encode(encoder);
         self.signature.encode(encoder);
     }
@@ -422,7 +526,7 @@ impl WireValue for DomainInvitationV1 {
             grant: JoinGrantSpec::decode(decoder)?,
             domain: AccessDomainId::decode(decoder)?,
             space: decoder.option()?,
-            secret: decoder.fixed_bytes()?,
+            secret: CeremonySecret::decode(decoder)?,
             issuer_endpoint: EndpointId::decode(decoder)?,
             signature: Ed25519Signature::decode(decoder)?,
         })
@@ -486,7 +590,7 @@ impl WireValue for InvitationBundleV1 {
 pub struct RecoveryAssistBundleV1 {
     pub endpoint: EndpointId,
     pub addrs: Vec<String>,
-    pub assist_secret: [u8; 32],
+    pub assist_secret: CeremonySecret,
 }
 
 impl RecoveryAssistBundleV1 {
@@ -510,7 +614,7 @@ impl WireValue for RecoveryAssistBundleV1 {
         for a in &self.addrs {
             encoder.text(a);
         }
-        encoder.bytes(&self.assist_secret);
+        self.assist_secret.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
@@ -525,7 +629,7 @@ impl WireValue for RecoveryAssistBundleV1 {
         for _ in 0..len {
             addrs.push(decoder.text(256)?);
         }
-        let assist_secret: [u8; 32] = decoder.fixed_bytes()?;
+        let assist_secret = CeremonySecret::decode(decoder)?;
         Ok(Self {
             endpoint,
             addrs,
@@ -540,7 +644,7 @@ impl WireValue for RecoveryAssistBundleV1 {
 pub enum PairingWireReq {
     Join {
         ceremony: PairingCeremonyId,
-        secret: [u8; 32],
+        secret: CeremonySecret,
         candidate_device: DeviceId,
         candidate_hpke: HpkePublicKey,
         candidate_endpoint: EndpointId,
@@ -548,7 +652,7 @@ pub enum PairingWireReq {
     },
     Poll {
         ceremony: PairingCeremonyId,
-        secret: [u8; 32],
+        secret: CeremonySecret,
         candidate_device: DeviceId,
         poll_nonce: [u8; 32],
         candidate_sig: Ed25519Signature,
@@ -558,7 +662,7 @@ pub enum PairingWireReq {
 impl PairingWireReq {
     fn join_signable(
         ceremony: PairingCeremonyId,
-        secret: &[u8; 32],
+        secret: &CeremonySecret,
         candidate_device: DeviceId,
         candidate_hpke: HpkePublicKey,
         candidate_endpoint: EndpointId,
@@ -567,7 +671,7 @@ impl PairingWireReq {
         enc.array(6);
         SchemaVersion.encode(&mut enc);
         ceremony.encode(&mut enc);
-        enc.bytes(secret);
+        secret.encode(&mut enc);
         candidate_device.encode(&mut enc);
         candidate_hpke.encode(&mut enc);
         candidate_endpoint.encode(&mut enc);
@@ -577,22 +681,22 @@ impl PairingWireReq {
     pub fn sign_join(
         candidate: &DeviceIdentity,
         ceremony: PairingCeremonyId,
-        secret: &[u8; 32],
+        secret: &CeremonySecret,
         candidate_endpoint: EndpointId,
     ) -> Ed25519Signature {
         let msg = Self::join_signable(
             ceremony,
             secret,
-            candidate.device_id,
+            candidate.device_id(),
             candidate.hpke_public_key(),
             candidate_endpoint,
         );
-        candidate.signing_key.sign(PURPOSE_PAIRING_JOIN, &msg)
+        candidate.signing_key().sign(PURPOSE_PAIRING_JOIN, &msg)
     }
 
     pub fn verify_join(
         ceremony: PairingCeremonyId,
-        secret: &[u8; 32],
+        secret: &CeremonySecret,
         candidate_device: DeviceId,
         candidate_hpke: HpkePublicKey,
         candidate_endpoint: EndpointId,
@@ -605,13 +709,13 @@ impl PairingWireReq {
             candidate_hpke,
             candidate_endpoint,
         );
-        verify_ed25519(candidate_device.as_bytes(), PURPOSE_PAIRING_JOIN, &msg, sig)?;
+        verify_ed25519(&candidate_device, PURPOSE_PAIRING_JOIN, &msg, sig)?;
         Ok(())
     }
 
     fn poll_signable(
         ceremony: PairingCeremonyId,
-        secret: &[u8; 32],
+        secret: &CeremonySecret,
         candidate_device: DeviceId,
         poll_nonce: &[u8; 32],
     ) -> Vec<u8> {
@@ -619,7 +723,7 @@ impl PairingWireReq {
         enc.array(5);
         SchemaVersion.encode(&mut enc);
         ceremony.encode(&mut enc);
-        enc.bytes(secret);
+        secret.encode(&mut enc);
         candidate_device.encode(&mut enc);
         enc.bytes(poll_nonce);
         enc.into_bytes()
@@ -628,22 +732,22 @@ impl PairingWireReq {
     pub fn sign_poll(
         candidate: &DeviceIdentity,
         ceremony: PairingCeremonyId,
-        secret: &[u8; 32],
+        secret: &CeremonySecret,
         poll_nonce: &[u8; 32],
     ) -> Ed25519Signature {
-        let msg = Self::poll_signable(ceremony, secret, candidate.device_id, poll_nonce);
-        candidate.signing_key.sign(PURPOSE_PAIRING_POLL, &msg)
+        let msg = Self::poll_signable(ceremony, secret, candidate.device_id(), poll_nonce);
+        candidate.signing_key().sign(PURPOSE_PAIRING_POLL, &msg)
     }
 
     pub fn verify_poll(
         ceremony: PairingCeremonyId,
-        secret: &[u8; 32],
+        secret: &CeremonySecret,
         candidate_device: DeviceId,
         poll_nonce: &[u8; 32],
         sig: &Ed25519Signature,
     ) -> Result<(), KernelError> {
         let msg = Self::poll_signable(ceremony, secret, candidate_device, poll_nonce);
-        verify_ed25519(candidate_device.as_bytes(), PURPOSE_PAIRING_POLL, &msg, sig)?;
+        verify_ed25519(&candidate_device, PURPOSE_PAIRING_POLL, &msg, sig)?;
         Ok(())
     }
 }
@@ -663,7 +767,7 @@ impl WireValue for PairingWireReq {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 ceremony.encode(encoder);
-                encoder.bytes(secret);
+                secret.encode(encoder);
                 candidate_device.encode(encoder);
                 candidate_hpke.encode(encoder);
                 candidate_endpoint.encode(encoder);
@@ -680,7 +784,7 @@ impl WireValue for PairingWireReq {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(1);
                 ceremony.encode(encoder);
-                encoder.bytes(secret);
+                secret.encode(encoder);
                 candidate_device.encode(encoder);
                 encoder.bytes(poll_nonce);
                 candidate_sig.encode(encoder);
@@ -694,7 +798,7 @@ impl WireValue for PairingWireReq {
         match (decoder.unsigned()?, len) {
             (0, 8) => Ok(Self::Join {
                 ceremony: PairingCeremonyId::decode(decoder)?,
-                secret: decoder.fixed_bytes()?,
+                secret: CeremonySecret::decode(decoder)?,
                 candidate_device: DeviceId::decode(decoder)?,
                 candidate_hpke: HpkePublicKey::decode(decoder)?,
                 candidate_endpoint: EndpointId::decode(decoder)?,
@@ -702,7 +806,7 @@ impl WireValue for PairingWireReq {
             }),
             (1, 7) => Ok(Self::Poll {
                 ceremony: PairingCeremonyId::decode(decoder)?,
-                secret: decoder.fixed_bytes()?,
+                secret: CeremonySecret::decode(decoder)?,
                 candidate_device: DeviceId::decode(decoder)?,
                 poll_nonce: decoder.fixed_bytes()?,
                 candidate_sig: Ed25519Signature::decode(decoder)?,
@@ -712,11 +816,85 @@ impl WireValue for PairingWireReq {
     }
 }
 
-/// Domain control history + phase secrets bundle transferred on device pairing/recovery.
-pub type DomainBootstrapBundle = (
-    Vec<DomainControlRecordV1>,
-    Vec<(crate::DomainControlId, [u8; 32])>,
-);
+/// Domain control history + zeroizing phase secrets bundle transferred on device pairing/recovery.
+/// Enforces non-empty single-domain controls and duplicate-free `PhaseSecret` entries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainBootstrapBundle {
+    controls: Vec<DomainControlRecordV1>,
+    phase_secrets: BTreeMap<DomainControlId, PhaseSecret>,
+}
+
+impl DomainBootstrapBundle {
+    pub fn new(
+        controls: Vec<DomainControlRecordV1>,
+        phase_secrets: BTreeMap<DomainControlId, PhaseSecret>,
+    ) -> Result<Self, DecodeError> {
+        let Some(first) = controls.first() else {
+            return Err(DecodeError::InvalidValue);
+        };
+        let domain = first.domain;
+        if controls.iter().any(|c| c.domain != domain) {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self {
+            controls,
+            phase_secrets,
+        })
+    }
+
+    pub fn controls(&self) -> &[DomainControlRecordV1] {
+        &self.controls
+    }
+
+    pub fn phase_secrets(&self) -> &BTreeMap<DomainControlId, PhaseSecret> {
+        &self.phase_secrets
+    }
+
+    pub fn into_parts(
+        self,
+    ) -> (
+        Vec<DomainControlRecordV1>,
+        BTreeMap<DomainControlId, PhaseSecret>,
+    ) {
+        (self.controls, self.phase_secrets)
+    }
+}
+
+impl WireValue for DomainBootstrapBundle {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        encoder.array(self.controls.len() as u64);
+        for dc in &self.controls {
+            dc.encode(encoder);
+        }
+        encoder.array(self.phase_secrets.len() as u64);
+        for (cid, secret) in &self.phase_secrets {
+            encoder.array(2);
+            cid.encode(encoder);
+            encoder.bytes(secret.expose_secret());
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let clen = decoder.bounded_array_len_max(2048)?;
+        let mut ctrls = Vec::new();
+        for _ in 0..clen {
+            ctrls.push(DomainControlRecordV1::decode(decoder)?);
+        }
+        let slen = decoder.bounded_array_len_max(512)?;
+        let mut secrets = BTreeMap::new();
+        for _ in 0..slen {
+            decoder.array(2)?;
+            let cid = DomainControlId::decode(decoder)?;
+            let key: [u8; 32] = decoder.fixed_bytes()?;
+            if secrets.insert(cid, PhaseSecret::from_bytes(key)).is_some() {
+                return Err(DecodeError::NonCanonical);
+            }
+        }
+        Self::new(ctrls, secrets)
+    }
+}
 
 fn pairing_bootstrap_aad(ceremony: PairingCeremonyId, candidate_device: DeviceId) -> [u8; 32] {
     domain_separated_hash(
@@ -742,25 +920,16 @@ pub fn seal_pairing_bootstrap(
         uc.encode(&mut enc);
     }
     enc.array(domains.len() as u64);
-    for (ctrls, secrets) in domains {
-        enc.array(2);
-        enc.array(ctrls.len() as u64);
-        for dc in ctrls {
-            dc.encode(&mut enc);
-        }
-        enc.array(secrets.len() as u64);
-        for (cid, key) in secrets {
-            enc.array(2);
-            cid.encode(&mut enc);
-            enc.bytes(key);
-        }
+    for bundle in domains {
+        bundle.encode(&mut enc);
     }
+    let plain = Zeroizing::new(enc.into_bytes());
     let aad = pairing_bootstrap_aad(ceremony, candidate_device);
     let boxed = hpke_seal(
         candidate_hpke,
         PURPOSE_PAIRING_BOOTSTRAP_INFO,
         &aad,
-        &enc.into_bytes(),
+        &plain,
         ephemeral_seed,
     )?;
     Ok(boxed)
@@ -772,10 +941,11 @@ pub fn open_pairing_bootstrap(
     candidate: &DeviceIdentity,
     sealed_bootstrap: &HpkeBox,
 ) -> Result<(Vec<UserControlRecordV1>, Vec<DomainBootstrapBundle>), KernelError> {
-    let aad = pairing_bootstrap_aad(ceremony, candidate.device_id);
-    let plain = candidate
-        .hpke_key
-        .open(sealed_bootstrap, PURPOSE_PAIRING_BOOTSTRAP_INFO, &aad)?;
+    let aad = pairing_bootstrap_aad(ceremony, candidate.device_id());
+    let plain =
+        candidate
+            .hpke_key()
+            .open(sealed_bootstrap, PURPOSE_PAIRING_BOOTSTRAP_INFO, &aad)?;
     let mut decoder = Decoder::new(&plain);
     decoder.array(3)?;
     SchemaVersion::decode(&mut decoder)?;
@@ -787,21 +957,7 @@ pub fn open_pairing_bootstrap(
     let dlen = decoder.bounded_array_len_max(512)?;
     let mut domains = Vec::new();
     for _ in 0..dlen {
-        decoder.array(2)?;
-        let clen = decoder.bounded_array_len_max(2048)?;
-        let mut ctrls = Vec::new();
-        for _ in 0..clen {
-            ctrls.push(DomainControlRecordV1::decode(&mut decoder)?);
-        }
-        let slen = decoder.bounded_array_len_max(512)?;
-        let mut secrets = Vec::new();
-        for _ in 0..slen {
-            decoder.array(2)?;
-            let cid = crate::DomainControlId::decode(&mut decoder)?;
-            let key: [u8; 32] = decoder.fixed_bytes()?;
-            secrets.push((cid, key));
-        }
-        domains.push((ctrls, secrets));
+        domains.push(DomainBootstrapBundle::decode(&mut decoder)?);
     }
     decoder.finish()?;
     Ok((user_controls, domains))
@@ -875,7 +1031,7 @@ impl InvitationWireReq {
         SchemaVersion.encode(&mut enc);
         invitation.grant.grant_id.encode(&mut enc);
         invitation.domain.encode(&mut enc);
-        enc.bytes(&invitation.secret);
+        invitation.secret.encode(&mut enc);
         claimer_device.encode(&mut enc);
         claimer_endpoint.encode(&mut enc);
         enc.into_bytes()
@@ -887,7 +1043,7 @@ impl InvitationWireReq {
         claimer_endpoint: EndpointId,
     ) -> Ed25519Signature {
         let msg = Self::claim_signing_payload(invitation, claimer.device_ref(), claimer_endpoint);
-        claimer.signing_key.sign(PURPOSE_INVITATION_CLAIM, &msg)
+        claimer.signing_key().sign(PURPOSE_INVITATION_CLAIM, &msg)
     }
 
     pub fn verify_claim(&self) -> Result<(), KernelError> {
@@ -897,7 +1053,7 @@ impl InvitationWireReq {
             self.claimer_endpoint,
         );
         verify_ed25519(
-            self.claimer_device.device.as_bytes(),
+            &self.claimer_device.device,
             PURPOSE_INVITATION_CLAIM,
             &msg,
             &self.claimer_sig,
@@ -947,7 +1103,7 @@ pub enum InvitationWireResp {
     Admitted {
         member_user_controls: Vec<UserControlRecordV1>,
         domain_controls: Vec<DomainControlRecordV1>,
-        phase_secrets: Vec<(crate::DomainControlId, [u8; 32])>,
+        phase_secrets: BTreeMap<DomainControlId, PhaseSecret>,
     },
     Rejected {
         reason: String,
@@ -974,10 +1130,10 @@ impl WireValue for InvitationWireResp {
                     dc.encode(encoder);
                 }
                 encoder.array(phase_secrets.len() as u64);
-                for (cid, key) in phase_secrets {
+                for (cid, secret) in phase_secrets {
                     encoder.array(2);
                     cid.encode(encoder);
-                    encoder.bytes(key);
+                    encoder.bytes(secret.expose_secret());
                 }
             }
             Self::Rejected { reason } => {
@@ -1005,12 +1161,17 @@ impl WireValue for InvitationWireResp {
                     domain_controls.push(DomainControlRecordV1::decode(decoder)?);
                 }
                 let slen = decoder.bounded_array_len_max(512)?;
-                let mut phase_secrets = Vec::new();
+                let mut phase_secrets = BTreeMap::new();
                 for _ in 0..slen {
                     decoder.array(2)?;
-                    let cid = crate::DomainControlId::decode(decoder)?;
+                    let cid = DomainControlId::decode(decoder)?;
                     let key: [u8; 32] = decoder.fixed_bytes()?;
-                    phase_secrets.push((cid, key));
+                    if phase_secrets
+                        .insert(cid, PhaseSecret::from_bytes(key))
+                        .is_some()
+                    {
+                        return Err(DecodeError::NonCanonical);
+                    }
                 }
                 Ok(Self::Admitted {
                     member_user_controls,
@@ -1030,7 +1191,7 @@ impl WireValue for InvitationWireResp {
 pub enum RecoveryWireReq {
     Start {
         user: UserId,
-        assist_secret: [u8; 32],
+        assist_secret: CeremonySecret,
     },
     Prove {
         user: UserId,
@@ -1048,10 +1209,10 @@ impl RecoveryWireReq {
         let mut enc = Encoder::default();
         enc.array(3);
         SchemaVersion.encode(&mut enc);
-        user_identity.user_id.encode(&mut enc);
+        user_identity.user_id().encode(&mut enc);
         enc.bytes(nonce);
         user_identity
-            .root_key
+            .root_key()
             .sign(PURPOSE_RECOVERY_CHALLENGE, &enc.into_bytes())
     }
 
@@ -1066,7 +1227,7 @@ impl RecoveryWireReq {
         user.encode(&mut enc);
         enc.bytes(nonce);
         verify_ed25519(
-            user.as_bytes(),
+            &user,
             PURPOSE_RECOVERY_CHALLENGE,
             &enc.into_bytes(),
             signature,
@@ -1086,7 +1247,7 @@ impl WireValue for RecoveryWireReq {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 user.encode(encoder);
-                encoder.bytes(assist_secret);
+                assist_secret.encode(encoder);
             }
             Self::Prove {
                 user,
@@ -1114,7 +1275,7 @@ impl WireValue for RecoveryWireReq {
         match (decoder.unsigned()?, len) {
             (0, 4) => Ok(Self::Start {
                 user: UserId::decode(decoder)?,
-                assist_secret: decoder.fixed_bytes()?,
+                assist_secret: CeremonySecret::decode(decoder)?,
             }),
             (1, 6) => {
                 let user = UserId::decode(decoder)?;
@@ -1180,18 +1341,8 @@ impl WireValue for RecoveryWireResp {
                     uc.encode(encoder);
                 }
                 encoder.array(domains.len() as u64);
-                for (ctrls, secrets) in domains {
-                    encoder.array(2);
-                    encoder.array(ctrls.len() as u64);
-                    for dc in ctrls {
-                        dc.encode(encoder);
-                    }
-                    encoder.array(secrets.len() as u64);
-                    for (cid, key) in secrets {
-                        encoder.array(2);
-                        cid.encode(encoder);
-                        encoder.bytes(key);
-                    }
+                for bundle in domains {
+                    bundle.encode(encoder);
                 }
             }
             Self::Rejected { reason } => {
@@ -1228,21 +1379,7 @@ impl WireValue for RecoveryWireResp {
                 let dlen = decoder.bounded_array_len_max(512)?;
                 let mut domains = Vec::new();
                 for _ in 0..dlen {
-                    decoder.array(2)?;
-                    let clen = decoder.bounded_array_len_max(2048)?;
-                    let mut ctrls = Vec::new();
-                    for _ in 0..clen {
-                        ctrls.push(DomainControlRecordV1::decode(decoder)?);
-                    }
-                    let slen = decoder.bounded_array_len_max(512)?;
-                    let mut secrets = Vec::new();
-                    for _ in 0..slen {
-                        decoder.array(2)?;
-                        let cid = crate::DomainControlId::decode(decoder)?;
-                        let key: [u8; 32] = decoder.fixed_bytes()?;
-                        secrets.push((cid, key));
-                    }
-                    domains.push((ctrls, secrets));
+                    domains.push(DomainBootstrapBundle::decode(decoder)?);
                 }
                 Ok(Self::Recovered {
                     user_controls,
@@ -1255,8 +1392,4 @@ impl WireValue for RecoveryWireResp {
             _ => Err(DecodeError::InvalidValue),
         }
     }
-}
-
-pub fn phase_secret_to_bytes(secret: &PhaseSecret) -> [u8; 32] {
-    *secret.expose_secret()
 }

@@ -6,58 +6,33 @@ use peer_fabric::SpaceId;
 use serde::{Deserialize, Serialize};
 use space_vfs::{VfsBackend, VfsError, VfsNodeKind, VfsPath};
 
+use crate::vfs::SchemaVersionV1;
+
 pub const SPACE_MANIFEST_PATH: &str = "/etc/space.json";
 pub const SPACE_ICONS_DIR: &str = "/share/icons";
 
 const MANAGED_ICON_EXTENSIONS: &[&str] = &["svg", "png", "jpg", "jpeg", "webp"];
 
-fn default_schema_version() -> u64 {
-    1
-}
-
 /// Space-level declarative manifest stored at `/space/etc/space.json`.
 /// Only stores metadata references (such as `icon` pointing to `/space/share/icons/...`),
 /// preserving unknown future keys via `extra` when updating `schema_version = 1`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SpaceManifest {
-    #[serde(default = "default_schema_version")]
-    pub schema_version: u64,
+    #[serde(default)]
+    pub schema_version: SchemaVersionV1,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-impl Default for SpaceManifest {
-    fn default() -> Self {
-        Self {
-            schema_version: 1,
-            icon: None,
-            extra: BTreeMap::new(),
-        }
-    }
-}
-
 impl SpaceManifest {
     pub fn parse_validated(bytes: &[u8]) -> Result<Self, VfsError> {
-        let manifest: Self = serde_json::from_slice(bytes)
-            .map_err(|e| VfsError::InvalidInput(format!("invalid space.json: {e}")))?;
-        if manifest.schema_version != 1 {
-            return Err(VfsError::InvalidInput(format!(
-                "unsupported space.json schema_version {}",
-                manifest.schema_version
-            )));
-        }
-        Ok(manifest)
+        serde_json::from_slice(bytes)
+            .map_err(|e| VfsError::InvalidInput(format!("invalid space.json: {e}")))
     }
 
     pub fn to_pretty_bytes(&self) -> Result<Vec<u8>, VfsError> {
-        if self.schema_version != 1 {
-            return Err(VfsError::InvalidInput(format!(
-                "unsupported space.json schema_version {}",
-                self.schema_version
-            )));
-        }
         serde_json::to_vec_pretty(self).map_err(|e| VfsError::Backend(e.to_string()))
     }
 }
@@ -625,13 +600,35 @@ pub fn validate_and_encode_space_icon(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+enum CachedSpaceIconState {
+    Unconfigured,
+    InvalidIcon {
+        icon_path: VfsPath,
+        icon_resource_hex: Option<String>,
+        icon_version_hex: Option<String>,
+    },
+    Valid {
+        icon_path: VfsPath,
+        icon_resource_hex: Option<String>,
+        icon_version_hex: Option<String>,
+        data_url: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct CachedSpaceIcon {
     manifest_resource_hex: Option<String>,
     manifest_version_hex: Option<String>,
-    icon_path: Option<String>,
-    icon_resource_hex: Option<String>,
-    icon_version_hex: Option<String>,
-    data_url: Option<String>,
+    state: CachedSpaceIconState,
+}
+
+impl CachedSpaceIcon {
+    fn data_url(&self) -> Option<String> {
+        match &self.state {
+            CachedSpaceIconState::Valid { data_url, .. } => Some(data_url.clone()),
+            CachedSpaceIconState::Unconfigured | CachedSpaceIconState::InvalidIcon { .. } => None,
+        }
+    }
 }
 
 /// Node-scoped in-memory version cache for `/space/etc/space.json` resolved icons
@@ -684,7 +681,7 @@ pub async fn resolve_space_icon_data_url(
             return None;
         }
         Err(_) => {
-            return cache.get(space).and_then(|c| c.data_url);
+            return cache.get(space).and_then(|c| c.data_url());
         }
     };
     if manifest_stat.kind != VfsNodeKind::File {
@@ -696,17 +693,35 @@ pub async fn resolve_space_icon_data_url(
         && cached.manifest_resource_hex == manifest_stat.resource_hex
         && cached.manifest_version_hex == manifest_stat.version_hex
     {
-        match &cached.icon_path {
-            None => return None,
-            Some(raw_path) => {
-                if cached.icon_version_hex.is_some()
-                    && let Ok(icon_vfs) = VfsPath::parse(raw_path)
-                    && let Ok(icon_stat) = backend.stat(&icon_vfs).await
+        match &cached.state {
+            CachedSpaceIconState::Unconfigured => return None,
+            CachedSpaceIconState::InvalidIcon {
+                icon_path,
+                icon_resource_hex,
+                icon_version_hex,
+            } => {
+                if icon_version_hex.is_some()
+                    && let Ok(icon_stat) = backend.stat(icon_path).await
                     && icon_stat.kind == VfsNodeKind::File
-                    && icon_stat.resource_hex == cached.icon_resource_hex
-                    && icon_stat.version_hex == cached.icon_version_hex
+                    && icon_stat.resource_hex == *icon_resource_hex
+                    && icon_stat.version_hex == *icon_version_hex
                 {
-                    return cached.data_url;
+                    return None;
+                }
+            }
+            CachedSpaceIconState::Valid {
+                icon_path,
+                icon_resource_hex,
+                icon_version_hex,
+                data_url,
+            } => {
+                if icon_version_hex.is_some()
+                    && let Ok(icon_stat) = backend.stat(icon_path).await
+                    && icon_stat.kind == VfsNodeKind::File
+                    && icon_stat.resource_hex == *icon_resource_hex
+                    && icon_stat.version_hex == *icon_version_hex
+                {
+                    return Some(data_url.clone());
                 }
             }
         }
@@ -726,10 +741,7 @@ pub async fn resolve_space_icon_data_url(
             CachedSpaceIcon {
                 manifest_resource_hex: manifest_stat.resource_hex,
                 manifest_version_hex: manifest_stat.version_hex,
-                icon_path: None,
-                icon_resource_hex: None,
-                icon_version_hex: None,
-                data_url: None,
+                state: CachedSpaceIconState::Unconfigured,
             },
         );
         return None;
@@ -741,10 +753,7 @@ pub async fn resolve_space_icon_data_url(
             CachedSpaceIcon {
                 manifest_resource_hex: manifest_stat.resource_hex,
                 manifest_version_hex: manifest_stat.version_hex,
-                icon_path: None,
-                icon_resource_hex: None,
-                icon_version_hex: None,
-                data_url: None,
+                state: CachedSpaceIconState::Unconfigured,
             },
         );
         return None;
@@ -755,10 +764,7 @@ pub async fn resolve_space_icon_data_url(
             CachedSpaceIcon {
                 manifest_resource_hex: manifest_stat.resource_hex,
                 manifest_version_hex: manifest_stat.version_hex,
-                icon_path: None,
-                icon_resource_hex: None,
-                icon_version_hex: None,
-                data_url: None,
+                state: CachedSpaceIconState::Unconfigured,
             },
         );
         return None;
@@ -773,10 +779,11 @@ pub async fn resolve_space_icon_data_url(
             CachedSpaceIcon {
                 manifest_resource_hex: manifest_stat.resource_hex,
                 manifest_version_hex: manifest_stat.version_hex,
-                icon_path: Some(icon_path.as_str().to_owned()),
-                icon_resource_hex: icon_stat.resource_hex,
-                icon_version_hex: icon_stat.version_hex,
-                data_url: None,
+                state: CachedSpaceIconState::InvalidIcon {
+                    icon_path,
+                    icon_resource_hex: icon_stat.resource_hex,
+                    icon_version_hex: icon_stat.version_hex,
+                },
             },
         );
         return None;
@@ -790,15 +797,25 @@ pub async fn resolve_space_icon_data_url(
         .ok()
         .map(|(_, url)| url);
 
+    let state = match encoded.clone() {
+        Some(data_url) => CachedSpaceIconState::Valid {
+            icon_path,
+            icon_resource_hex: icon_stat.resource_hex,
+            icon_version_hex: icon_stat.version_hex,
+            data_url,
+        },
+        None => CachedSpaceIconState::InvalidIcon {
+            icon_path,
+            icon_resource_hex: icon_stat.resource_hex,
+            icon_version_hex: icon_stat.version_hex,
+        },
+    };
     cache.insert(
         space,
         CachedSpaceIcon {
             manifest_resource_hex: manifest_stat.resource_hex,
             manifest_version_hex: manifest_stat.version_hex,
-            icon_path: Some(icon_path.as_str().to_owned()),
-            icon_resource_hex: icon_stat.resource_hex,
-            icon_version_hex: icon_stat.version_hex,
-            data_url: encoded.clone(),
+            state,
         },
     );
     encoded
@@ -834,7 +851,6 @@ pub async fn set_space_icon(
 
     backend.write(&target_rel, bytes).await?;
 
-    manifest.schema_version = 1;
     manifest.icon = Some(format!("/space{}", target_rel.as_str()));
     let manifest_bytes = manifest.to_pretty_bytes()?;
     backend.write(&manifest_path, &manifest_bytes).await?;

@@ -14,8 +14,10 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
         bundleHex: bundleHex.trim(),
       );
       if (claimed.phase == InvitationPhaseDto.rejected) {
-        session.errorCode = ClientErrorCodeDto.permissionDenied;
-        session.errorDetail = claimed.phase.name;
+        session.error = ClientErrorDto(
+          code: ClientErrorCodeDto.permissionDenied,
+          message: claimed.phase.name,
+        );
         return null;
       }
       await _refreshSession(session);
@@ -38,24 +40,6 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
         session.pendingAutoSelectDomainHex = null;
         session.selectedSpace = joined;
       } else {
-        if (!session.pendingInvitations.any(
-          (p) => p.invitationHex == claimed.invitationHex,
-        )) {
-          session.pendingInvitations = [
-            ...session.pendingInvitations.where(
-              (p) => p.domainHex != claimed.domainHex,
-            ),
-            PendingInvitationDto(
-              invitationHex: claimed.invitationHex,
-              domainHex: claimed.domainHex,
-              hintSpaceName: claimed.hintSpaceName,
-              role: MemberRoleDto.viewer,
-              includeHistory: true,
-              phase: claimed.phase,
-              inviterHex: '',
-            ),
-          ];
-        }
         session.pendingAutoSelectDomainHex = claimed.domainHex;
         _triggerPulse(session);
       }
@@ -89,9 +73,8 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
 
   Future<InvitationCreatedDto> membersCreateInvitation({
     required BigInt pid,
-    required MemberRoleDto role,
-    String? expectedUserHex,
-    int? maxUses,
+    required GrantableRoleDto role,
+    required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
     BigInt? nodeId,
   }) =>
@@ -99,8 +82,7 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
         nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         role: role,
-        expectedUserHex: expectedUserHex,
-        maxUses: maxUses,
+        audience: audience,
         expiresAtUnixSecs: expiresAtUnixSecs,
       );
 

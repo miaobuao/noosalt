@@ -7,17 +7,42 @@ import '../../state/workspace_controller.dart';
 import '../screens/onboarding_view.dart';
 import '../screens/workspace_shell.dart';
 
-class WorkspaceRoutePath {
-  final String? spaceHex;
+sealed class WorkspaceRoutePath {
+  const WorkspaceRoutePath();
 
-  const WorkspaceRoutePath({this.spaceHex});
+  const factory WorkspaceRoutePath.root() = WorkspaceRootRoute;
 
-  const WorkspaceRoutePath.root() : spaceHex = null;
+  factory WorkspaceRoutePath.space(String spaceHex) = WorkspaceSpaceRoute;
+
+  String? get spaceHex => switch (this) {
+    WorkspaceRootRoute() => null,
+    WorkspaceSpaceRoute(:final spaceHex) => spaceHex,
+  };
+}
+
+final class WorkspaceRootRoute extends WorkspaceRoutePath {
+  const WorkspaceRootRoute();
 
   @override
-  bool operator ==(Object other) {
-    return other is WorkspaceRoutePath && other.spaceHex == spaceHex;
+  bool operator ==(Object other) => other is WorkspaceRootRoute;
+
+  @override
+  int get hashCode => (WorkspaceRootRoute).hashCode;
+}
+
+final class WorkspaceSpaceRoute extends WorkspaceRoutePath {
+  @override
+  final String spaceHex;
+
+  WorkspaceSpaceRoute(this.spaceHex) : assert(spaceHex.isNotEmpty) {
+    if (spaceHex.isEmpty) {
+      throw ArgumentError.value(spaceHex, 'spaceHex', 'must not be empty');
+    }
   }
+
+  @override
+  bool operator ==(Object other) =>
+      other is WorkspaceSpaceRoute && other.spaceHex == spaceHex;
 
   @override
   int get hashCode => spaceHex.hashCode;
@@ -33,20 +58,19 @@ class WorkspaceRouteInformationParser
   ) {
     final segs = routeInformation.uri.pathSegments;
     if (segs.length >= 2 && segs[0] == 'spaces' && segs[1].isNotEmpty) {
-      return SynchronousFuture(WorkspaceRoutePath(spaceHex: segs[1]));
+      return SynchronousFuture(WorkspaceSpaceRoute(segs[1]));
     }
-    return SynchronousFuture(const WorkspaceRoutePath.root());
+    return SynchronousFuture(const WorkspaceRootRoute());
   }
 
   @override
   RouteInformation? restoreRouteInformation(WorkspaceRoutePath configuration) {
-    final spaceHex = configuration.spaceHex;
-    if (spaceHex == null || spaceHex.isEmpty) {
-      return RouteInformation(uri: Uri(path: '/'));
-    }
-    return RouteInformation(
-      uri: Uri(pathSegments: ['spaces', spaceHex]),
-    );
+    return switch (configuration) {
+      WorkspaceRootRoute() => RouteInformation(uri: Uri(path: '/')),
+      WorkspaceSpaceRoute(:final spaceHex) => RouteInformation(
+        uri: Uri(pathSegments: ['spaces', spaceHex]),
+      ),
+    };
   }
 }
 

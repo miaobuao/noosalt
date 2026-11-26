@@ -15,13 +15,16 @@ pub mod permission_fs;
 pub mod session;
 pub mod vfs_adapter;
 
-pub use builtins::{AppCopyBuiltin, is_reserved_system_package, is_valid_package_id};
+pub use builtins::{
+    AppCopyBuiltin, UserAppPackageId, is_reserved_system_package, is_valid_package_id,
+};
 pub use permission_fs::{
     FsOperation, FsPermissionHook, PermissionFsBackend, ShellFsPolicy, ShellFsPolicyHandle,
 };
 pub use session::{
-    ShellOutput, ShellSession, TerminalCommandRecord, TerminalPollResult, TerminalSession,
-    TerminalStatusKind, build_noosalt_bash, build_noosalt_bash_with_policy,
+    ShellOutput, ShellSession, TerminalCommandRecord, TerminalDimensions, TerminalPollResult,
+    TerminalSession, TerminalSessionStatus, build_noosalt_bash, build_noosalt_bash_with_policy,
+    build_noosalt_bash_with_policy_and_hook,
 };
 
 #[cfg(test)]
@@ -156,13 +159,14 @@ cat /space/docs/list.txt /space/docs/out.txt
     #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
     async fn interactive_terminal_pty_executes_commands_and_captures_transcript() {
         let ns = test_namespace();
-        let mut term = TerminalSession::new(ns, None, 24, 80);
+        let mut term =
+            TerminalSession::new(ns, None, TerminalDimensions::try_from_u16(24, 80).unwrap());
         let init = term.run_until_idle().await;
-        assert_eq!(init.status, TerminalStatusKind::Idle);
+        assert_eq!(init.status, TerminalSessionStatus::Idle);
 
         term.send(b"echo hello-pty > /space/pty.txt && cat /space/pty.txt\r");
         let after = term.run_until_idle().await;
-        assert_eq!(after.status, TerminalStatusKind::Idle);
+        assert_eq!(after.status, TerminalSessionStatus::Idle);
         let records = term.take_transcript();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].exit_code, 0);
@@ -170,8 +174,10 @@ cat /space/docs/list.txt /space/docs/out.txt
 
         term.send(b"exit 7\r");
         let exited = term.run_until_idle().await;
-        assert_eq!(exited.status, TerminalStatusKind::Exited);
-        assert_eq!(exited.exit_code, Some(7));
+        assert_eq!(
+            exited.status,
+            TerminalSessionStatus::Exited { exit_code: 7 }
+        );
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -540,7 +546,7 @@ cat /space/docs/list.txt /space/docs/out.txt
         }
 
         // Session default policy is restored after scoped overrides, and cwd is preserved.
-        assert_eq!(sh.cwd.as_str(), "/space");
+        assert_eq!(sh.cwd().as_str(), "/space");
         assert_eq!(sh.policy(), ShellFsPolicy::read_write());
         let rw_after = sh
             .execute(None, "echo restored > docs/after.txt && cat docs/after.txt")

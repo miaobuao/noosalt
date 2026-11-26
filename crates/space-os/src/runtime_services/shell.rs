@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
-use space_shell::{ShellFsPolicy, ShellSession, TerminalSession, TerminalStatusKind};
+use space_shell::{
+    ShellFsPolicy, ShellSession, TerminalDimensions, TerminalSession, TerminalSessionStatus,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use space_vfs::{VfsNodeKind as CoreVfsNodeKind, VfsPath};
 
@@ -16,7 +18,7 @@ use super::host::get_node_shell_state;
 use super::host::{get_node_vfs, run_on_runtime};
 use super::manifest::CAP_SHELL_EXEC;
 #[cfg(not(target_arch = "wasm32"))]
-use super::model::ShellPtyStatusKind;
+use super::model::ShellPtyStatusInfo;
 use super::model::{ShellCommandRecordInfo, ShellExecInfo, ShellPtyOpenInfo, ShellPtyPollInfo};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -75,10 +77,10 @@ impl ShellRuntimeState {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn map_pty_status(kind: TerminalStatusKind) -> ShellPtyStatusKind {
-    match kind {
-        TerminalStatusKind::Idle => ShellPtyStatusKind::Idle,
-        TerminalStatusKind::Exited => ShellPtyStatusKind::Exited,
+fn map_pty_status(status: TerminalSessionStatus) -> ShellPtyStatusInfo {
+    match status {
+        TerminalSessionStatus::Idle => ShellPtyStatusInfo::Idle,
+        TerminalSessionStatus::Exited { exit_code } => ShellPtyStatusInfo::Exited { exit_code },
     }
 }
 
@@ -144,9 +146,9 @@ pub async fn shell_exec(
                 None => None,
             };
             let policy = if read_only {
-                ShellFsPolicy::read_only()
+                ShellFsPolicy::ReadOnly
             } else {
-                ShellFsPolicy::read_write()
+                ShellFsPolicy::ReadWrite
             };
             let out = {
                 let mut shell = shell_arc.lock().await;
@@ -215,8 +217,9 @@ pub async fn shell_pty_open(
                 }
                 None => None,
             };
-            let mut term =
-                TerminalSession::new(shell_ns, cwd_path.as_ref(), rows.max(1), cols.max(1));
+            let dims = TerminalDimensions::try_from_u16(rows.max(1), cols.max(1))
+                .ok_or_else(|| ClientError::invalid_input("invalid terminal dimensions"))?;
+            let mut term = TerminalSession::new(shell_ns, cwd_path.as_ref(), dims);
             let poll = term.run_until_idle().await;
             let pty_id = shell_state.next_pty_id.fetch_add(1, Ordering::Relaxed);
             shell_state
@@ -227,7 +230,6 @@ pub async fn shell_pty_open(
             Ok(ShellPtyOpenInfo {
                 pty_id,
                 status: map_pty_status(poll.status),
-                exit_code: poll.exit_code,
                 output: poll.output,
             })
         }
@@ -285,7 +287,6 @@ pub async fn shell_pty_write(
             };
             Ok(ShellPtyPollInfo {
                 status: map_pty_status(poll.status),
-                exit_code: poll.exit_code,
                 output: poll.output,
             })
         }
@@ -335,8 +336,10 @@ pub async fn shell_pty_resize(
                 }
                 Arc::clone(term)
             };
+            let dims = TerminalDimensions::try_from_u16(rows.max(1), cols.max(1))
+                .ok_or_else(|| ClientError::invalid_input("invalid terminal dimensions"))?;
             let term = term_arc.lock().await;
-            term.resize(rows.max(1), cols.max(1));
+            term.resize(dims);
             Ok(())
         }
     })
