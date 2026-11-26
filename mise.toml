@@ -62,7 +62,7 @@ depends = ["build-sys-apps"]
 run = "cargo nextest run --workspace --locked --profile adversarial"
 
 [tasks.test-sim]
-description = "Run deterministic multi-node chaos simulation engine (deterministic multi-node DST)"
+description = "Run deterministic multi-node chaos simulation engine"
 run = "cargo nextest run -p node-bootstrap --locked --test multi_node_dst_chaos --profile soak"
 
 [tasks.check-frontend]
@@ -150,19 +150,11 @@ depends = ["build-web"]
 run = "wrangler deploy"
 
 [tasks.check-formal]
-description = "Check LayeredKernel TLA+ protocol models (all 17 assertions + INV-17..27) and negative mutations"
+description = "Check TLA+ formal protocol models and negative mutations"
 run = [
   "node --test verification/mutation.test.mjs verification/formal/mutations.test.mjs",
   "node verification/formal/check.mjs --mutations",
 ]
-
-[tasks.check-formal-cold]
-description = "Alias for uncached LayeredKernel TLA+ formal model verification"
-run = "mise run check-formal"
-
-[tasks.check-formal]
-description = "Check TLA+ formal protocol protocol models (all 17 assertions + INV-17..27) and negative mutations"
-run = "mise run check-formal"
 
 [tasks.check-kani]
 description = "Run Kani bounded symbolic proofs for protocol-core, replica-kernel, and space-vfs"

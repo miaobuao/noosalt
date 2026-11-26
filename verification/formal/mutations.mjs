@@ -1,14 +1,14 @@
 /**
  * Focused, genuinely concurrent/distributed TLA+ protocol models.
  *
- * Restraint rule (`AGENTS.md`):
+ * Formal verification scope:
  * TLA+ is strictly reserved for asynchronous distributed protocols and concurrent
  * state-machine interleavings where model checking actually searches for counterexamples:
  *   1. ManagedSubdomainRevocation  — parent/child control chain history, child local revocation,
  *      interval revocation, pre-rotation fail-closed barrier, terminal FreezeEpoch certified base,
- *      and unified parent single-seat takeover (P0-2 + P0-3).
+ *      and unified parent single-seat takeover.
  *   2. CausalDagAndConcurrentGC    — arbitrary-order DAG admission, exact Genesis retained_refs
- *      equality (P0-1), same-scope supersession, IndeterminateCommit latch (P1-5),
+ *      equality, same-scope supersession, IndeterminateCommit latch,
  *      and concurrent step-bounded Mark/Lease/Pin/Crash/Sweep interleavings.
  *   3. SyncObligationAndDrop       — 4-party asynchronous Gossip/PeerLink/Drop obligation
  *      safety & liveness under silent drops, TTL expiry, and out-of-order cursors.
@@ -20,7 +20,7 @@ export const FORMAL_MODELS = [
   {
     id: 'managed-subdomain-revocation',
     module: 'ManagedSubdomainRevocation',
-    assertions: ['#1', '#9', 'INV-20', 'INV-21', 'P0-2', 'P0-3'],
+    assertions: ['interval-revocation', 'pre-rotation-barrier', 'certified-freeze-takeover'],
     witnesses: [
       'childFrozen = TRUE',
       'owner |-> "Cand"',
@@ -75,7 +75,7 @@ export const FORMAL_MODELS = [
   {
     id: 'causal-dag-concurrent-gc',
     module: 'CausalDagAndConcurrentGC',
-    assertions: ['#10', '#12', '#14', 'INV-22', 'INV-23', 'P0-1', 'P1-5'],
+    assertions: ['exact-genesis-refs', 'same-scope-supersession', 'conservative-gc', 'indeterminate-commit-latch'],
     witnesses: [
       'admitted = {"gA", "gB", "o1", "s1a", "s2a", "s1b"}',
       'commitIndeterminate = TRUE',
@@ -157,7 +157,7 @@ export const FORMAL_MODELS = [
   {
     id: 'sync-obligation-and-drop',
     module: 'SyncObligationAndDrop',
-    assertions: ['#3', '#4', '#5', '#13', '#16a', '#16b', 'INV-17', 'INV-18', 'INV-24', 'INV-25'],
+    assertions: ['durable-ack-closure', 'drop-ttl-coverage', 'cursor-liveness'],
     witnesses: [
       'gossipDropped = TRUE',
       'offlineState = "WindowExpired"',
