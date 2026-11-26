@@ -19,10 +19,49 @@ pub trait Ed25519VerifyingId: sealed::Ed25519VerifyingId {
     fn verifying_bytes(&self) -> &[u8; 32];
 }
 
+/// Converts a 32-byte big-endian identifier into a `(hi, lo)` pair of `u128` values.
+/// Comparing `(hi, lo)` is mathematically identical to lexicographical `[u8; 32]` order
+/// while avoiding byte-by-byte `memcmp` loops in both runtime hot paths and symbolic verification.
+#[inline]
+const fn id32_be_u128_pair(b: &[u8; 32]) -> (u128, u128) {
+    let hi = u128::from_be_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15],
+    ]);
+    let lo = u128::from_be_bytes([
+        b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23], b[24], b[25], b[26], b[27], b[28],
+        b[29], b[30], b[31],
+    ]);
+    (hi, lo)
+}
+
 macro_rules! define_id32 {
     ($name:ident) => {
-        #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+        #[derive(Clone, Copy)]
         pub struct $name([u8; 32]);
+
+        impl PartialEq for $name {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                id32_be_u128_pair(&self.0) == id32_be_u128_pair(&other.0)
+            }
+        }
+
+        impl Eq for $name {}
+
+        impl Ord for $name {
+            #[inline]
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                id32_be_u128_pair(&self.0).cmp(&id32_be_u128_pair(&other.0))
+            }
+        }
+
+        impl PartialOrd for $name {
+            #[inline]
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
 
         impl $name {
             pub const fn from_bytes(bytes: [u8; 32]) -> Self {
@@ -291,9 +330,20 @@ impl<T: Ord + WireValue> Default for CanonicalSet<T> {
 
 impl<T: Ord + WireValue> CanonicalSet<T> {
     pub fn new(mut members: Vec<T>) -> Self {
-        if members.len() > 1 {
-            members.sort();
-            members.dedup();
+        match members.len() {
+            0 | 1 => {}
+            2 => {
+                if members[0] > members[1] {
+                    members.swap(0, 1);
+                }
+                if members[0] == members[1] {
+                    members.pop();
+                }
+            }
+            _ => {
+                members.sort();
+                members.dedup();
+            }
         }
         Self(members)
     }
@@ -315,11 +365,68 @@ impl<T: Ord + WireValue> CanonicalSet<T> {
     }
 
     pub fn contains(&self, value: &T) -> bool {
-        self.0.binary_search(value).is_ok()
+        match self.0.as_slice() {
+            [] => false,
+            [a] => a == value,
+            [a, b] => a == value || b == value,
+            slice => slice.binary_search(value).is_ok(),
+        }
     }
 
     pub fn iter(&self) -> std::slice::Iter<'_, T> {
         self.0.iter()
+    }
+
+    /// Computes the set intersection of two strictly sorted, duplicate-free `CanonicalSet`s
+    /// in `O(|self| + |other|)` time while preserving strict ascending order without re-sorting.
+    pub fn intersect(&self, other: &Self) -> Self
+    where
+        T: Copy,
+    {
+        let sa = self.as_slice();
+        let sb = other.as_slice();
+        match (sa, sb) {
+            ([], _) | (_, []) => return Self(Vec::new()),
+            ([a], _) => {
+                return if other.contains(a) {
+                    Self(vec![*a])
+                } else {
+                    Self(Vec::new())
+                };
+            }
+            (_, [b]) => {
+                return if self.contains(b) {
+                    Self(vec![*b])
+                } else {
+                    Self(Vec::new())
+                };
+            }
+            ([a0, a1], [b0, b1]) => {
+                let m0 = *a0 == *b0 || *a0 == *b1;
+                let m1 = *a1 == *b0 || *a1 == *b1;
+                return match (m0, m1) {
+                    (false, false) => Self(Vec::new()),
+                    (true, false) => Self(vec![*a0]),
+                    (false, true) => Self(vec![*a1]),
+                    (true, true) => Self(vec![*a0, *a1]),
+                };
+            }
+            _ => {}
+        }
+        let mut common = Vec::with_capacity(sa.len().min(sb.len()));
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < sa.len() && j < sb.len() {
+            match sa[i].cmp(&sb[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    common.push(sa[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        Self(common)
     }
 
     pub fn decode_bounded(

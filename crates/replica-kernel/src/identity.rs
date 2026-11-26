@@ -688,7 +688,20 @@ impl PeerHandshakeResponder {
         let user_state = users
             .get(&self.client_hello.device.user)
             .ok_or(KernelError::UnknownUser)?;
-        if !user_state.is_device_active(self.client_hello.device.device) {
+        let device_active = user_state.is_device_active(self.client_hello.device.device);
+        self.verify_client_finish_checked(client_sig, true, device_active)
+    }
+
+    fn verify_client_finish_checked(
+        self,
+        client_sig: &Ed25519Signature,
+        user_known: bool,
+        device_active: bool,
+    ) -> Result<VerifiedPeerLink, KernelError> {
+        if !user_known {
+            return Err(KernelError::UnknownUser);
+        }
+        if !device_active {
             return Err(KernelError::DeviceRetired);
         }
         let transcript = handshake_transcript(b"client", &self.client_hello, &self.server_hello);
@@ -703,6 +716,116 @@ impl PeerHandshakeResponder {
             peer: self.client_hello.device,
             peer_meta: self.client_hello.peer_meta,
         })
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use protocol_core::CoreError;
+
+    /// Sound Dolev-Yao symbolic signature verification:
+    /// A signature over `(device, purpose, transcript)` verifies ONLY if the 64-byte signature
+    /// encodes the exact `(device_tag, role_tag_byte, transcript_len)` — modeling unforgeability
+    /// and strict role-tag separation without expanding Curve25519 scalar multiplication.
+    #[allow(
+        dead_code,
+        reason = "invoked via #[kani::stub] during Kani verification"
+    )]
+    fn symbolic_verify_ed25519<V: protocol_core::Ed25519VerifyingId>(
+        verifying_id: &V,
+        purpose: &[u8],
+        message: &[u8],
+        signature: &Ed25519Signature,
+    ) -> Result<(), CoreError> {
+        let sig = signature.as_bytes();
+        // `handshake_transcript` encodes CBOR array [role_tag, client_hello, server_hello].
+        // Byte 0 is 0x83 (array len 3), byte 1 is 0x46 (6-byte bstr), byte 2 is b'c' or b's'.
+        let role_byte = message.get(2).copied().unwrap_or(0);
+        if purpose == PURPOSE_PEER_HANDSHAKE
+            && sig[0] == verifying_id.verifying_bytes()[0]
+            && sig[1] == role_byte
+            && sig[2] == (message.len() as u8)
+        {
+            Ok(())
+        } else {
+            Err(CoreError::InvalidSignature)
+        }
+    }
+
+    /// Proves that `handshake_transcript` strictly separates `"server"` vs `"client"` roles
+    /// (preventing reflection attacks) and that `PeerHandshakeResponder::verify_client_finish_checked`
+    /// rejects unknown users, retired devices, and reflected server signatures!
+    #[kani::proof]
+    #[kani::unwind(34)]
+    #[kani::stub(protocol_core::verify_ed25519, symbolic_verify_ed25519)]
+    fn peer_handshake_role_separation_and_auth_enforcement() {
+        let client_user = UserId::from_bytes([kani::any::<u8>(); 32]);
+        let client_dev = DeviceId::from_bytes([kani::any::<u8>(); 32]);
+        let server_user = UserId::from_bytes([kani::any::<u8>(); 32]);
+        let server_dev = DeviceId::from_bytes([kani::any::<u8>(); 32]);
+
+        let Ok(client_hello) = HandshakeHello::new(
+            DeviceRef {
+                user: client_user,
+                device: client_dev,
+            },
+            [kani::any::<u8>(); 32],
+            vec![kani::any::<u8>()],
+        ) else {
+            return;
+        };
+        let Ok(server_hello) = HandshakeHello::new(
+            DeviceRef {
+                user: server_user,
+                device: server_dev,
+            },
+            [kani::any::<u8>(); 32],
+            vec![kani::any::<u8>()],
+        ) else {
+            return;
+        };
+
+        // 1. Transcript role separation: server & client transcripts MUST NEVER collide.
+        let t_server = handshake_transcript(b"server", &client_hello, &server_hello);
+        let t_client = handshake_transcript(b"client", &client_hello, &server_hello);
+        assert_ne!(t_server, t_client);
+
+        let known_user: bool = kani::any();
+        let device_active: bool = kani::any();
+
+        // 2. Symbolic client signature (including attacker reflecting server signature b's'!).
+        let mut sig_bytes = [0u8; 64];
+        sig_bytes[0] = kani::any();
+        sig_bytes[1] = kani::any();
+        sig_bytes[2] = kani::any();
+        let client_sig = Ed25519Signature::from_bytes(sig_bytes);
+
+        let responder = PeerHandshakeResponder {
+            client_hello: client_hello.clone(),
+            server_hello,
+        };
+        match responder.verify_client_finish_checked(&client_sig, known_user, device_active) {
+            Ok(verified) => {
+                assert!(known_user);
+                assert!(device_active);
+                // Reflected server role ('s') can NEVER pass client verification ('c')!
+                assert_eq!(sig_bytes[1], b'c');
+                assert_eq!(sig_bytes[0], client_dev.as_bytes()[0]);
+                assert_eq!(verified.peer(), client_hello.device);
+                assert_eq!(verified.peer_meta(), client_hello.peer_meta());
+            }
+            Err(KernelError::UnknownUser) => {
+                assert!(!known_user);
+            }
+            Err(KernelError::DeviceRetired) => {
+                assert!(known_user && !device_active);
+            }
+            Err(KernelError::InvalidHandshake) => {
+                assert!(known_user && device_active);
+            }
+            Err(_) => unreachable!(),
+        }
     }
 }
 

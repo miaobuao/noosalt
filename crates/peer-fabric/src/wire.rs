@@ -201,10 +201,7 @@ impl ObjectScope {
             (Self::All, Self::All) => Self::All,
             (Self::Subset(a), Self::All) => Self::Subset(a.clone()),
             (Self::All, Self::Subset(b)) => Self::Subset(b.clone()),
-            (Self::Subset(a), Self::Subset(b)) => {
-                let common: Vec<ObjectId> = a.iter().filter(|id| b.contains(id)).copied().collect();
-                Self::Subset(CanonicalSet::new(common))
-            }
+            (Self::Subset(a), Self::Subset(b)) => Self::Subset(a.intersect(b)),
         }
     }
 }

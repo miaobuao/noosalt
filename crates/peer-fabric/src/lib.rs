@@ -19,6 +19,8 @@ pub mod ceremonies;
 pub mod drop;
 pub mod engine;
 pub mod facade;
+#[cfg(kani)]
+mod kani_proofs;
 pub mod wire;
 
 pub use drop::{

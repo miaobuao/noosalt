@@ -26,7 +26,7 @@ pub trait WireValue: Sized {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError>;
 
     fn to_canonical_bytes(&self) -> Vec<u8> {
-        let mut encoder = Encoder::default();
+        let mut encoder = Encoder::with_capacity(64);
         self.encode(&mut encoder);
         encoder.into_bytes()
     }
@@ -57,22 +57,29 @@ impl Encoder {
 
     fn write_head(&mut self, major: u8, value: u64) {
         let prefix = major << 5;
-        if value <= 23 {
+        let mut tmp = [0u8; 9];
+        let n = if value <= 23 {
             let low = u8::try_from(value).unwrap_or(0);
-            self.buf.push(prefix | low);
+            tmp[0] = prefix | low;
+            1
         } else if let Ok(v) = u8::try_from(value) {
-            self.buf.push(prefix | 24);
-            self.buf.push(v);
+            tmp[0] = prefix | 24;
+            tmp[1] = v;
+            2
         } else if let Ok(v) = u16::try_from(value) {
-            self.buf.push(prefix | 25);
-            self.buf.extend_from_slice(&v.to_be_bytes());
+            tmp[0] = prefix | 25;
+            tmp[1..3].copy_from_slice(&v.to_be_bytes());
+            3
         } else if let Ok(v) = u32::try_from(value) {
-            self.buf.push(prefix | 26);
-            self.buf.extend_from_slice(&v.to_be_bytes());
+            tmp[0] = prefix | 26;
+            tmp[1..5].copy_from_slice(&v.to_be_bytes());
+            5
         } else {
-            self.buf.push(prefix | 27);
-            self.buf.extend_from_slice(&value.to_be_bytes());
-        }
+            tmp[0] = prefix | 27;
+            tmp[1..9].copy_from_slice(&value.to_be_bytes());
+            9
+        };
+        self.buf.extend_from_slice(&tmp[..n]);
     }
 
     pub fn unsigned(&mut self, value: u64) {

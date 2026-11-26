@@ -686,6 +686,10 @@ where
     Ok(SealedChunk::Fresh { object, descriptor })
 }
 
+pub(crate) fn cipher_header_aad(header: &CipherHeaderV1) -> Vec<u8> {
+    header.to_canonical_bytes()
+}
+
 /// 5-step fail-closed chunk read pipeline:
 /// 1. Binding & header validation;
 /// 2. XChaCha20-Poly1305 AEAD verification & decryption strictly BEFORE `zstd-sys`;
@@ -710,7 +714,7 @@ pub fn open_chunk(
     }
 
     // Step 2: AEAD verify & decrypt strictly BEFORE touching zstd-sys (zero ciphertext clone!)
-    let aad = object.header().to_canonical_bytes();
+    let aad = cipher_header_aad(object.header());
     let sym_key = descriptor.key().to_symmetric_key();
     let opened =
         aead_decrypt_detached(&sym_key, object.header().nonce(), object.ciphertext(), &aad)?;
