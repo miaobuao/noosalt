@@ -72,12 +72,16 @@ export function validateAllMutationAnchors(repoRoot = REPO_ROOT, mutations = COD
  */
 function createIsolatedMirror(repoRoot) {
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noosalt-code-mut-'));
-  const trackedRaw = execFileSync('git', ['ls-files', '-z'], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-    maxBuffer: 32 * 1024 * 1024,
-  });
-  const trackedFiles = trackedRaw.split('\0').filter(Boolean);
+  const trackedRaw = execFileSync(
+    'git',
+    ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+    {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+    },
+  );
+  const trackedFiles = [...new Set(trackedRaw.split('\0').filter(Boolean))];
   for (const rel of trackedFiles) {
     const src = path.join(repoRoot, rel);
     if (!existsSync(src)) continue;
