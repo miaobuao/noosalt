@@ -747,6 +747,41 @@ impl LocalNode {
         }
     }
 
+    /// Queries the underlying storage driver for observable free storage bytes, if available.
+    pub async fn available_storage_bytes(&self) -> Option<u64> {
+        self.store.available_storage_bytes().await
+    }
+
+    /// Returns `true` if this store already has an active or persisted device identity (even while locked).
+    pub async fn has_persisted_identity(&self) -> Result<bool, NodeError> {
+        if self.local_user_opt().is_some() {
+            return Ok(true);
+        }
+        Ok(self
+            .store
+            .get(NS_META, META_KEY_SEALED_DEVICE)
+            .await?
+            .is_some())
+    }
+
+    /// Evaluates object-level write authorization (`WritePolicy` + active `WriteGrant` + freeze barrier)
+    /// for live `EphemeralClass::EditDelta` validation.
+    pub fn can_user_edit_object(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+        user: UserId,
+    ) -> Result<bool, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        if !guard.unlocked {
+            return Err(NodeError::Locked);
+        }
+        Ok(guard.kernel.can_user_edit_object(domain, object, user))
+    }
+
     pub fn boot_epoch(&self) -> Result<u64, NodeError> {
         let guard = self
             .inner

@@ -813,6 +813,28 @@ impl Default for DropQuotaConfig {
     }
 }
 
+impl DropQuotaConfig {
+    /// Computes effective `(total_limit, per_uploader_limit)` honoring /// when real free disk space is observable (`Some(avail)`), reserves `DEFAULT_DROP_DISK_FLOOR_BYTES`
+    /// (4 GiB) as a hard floor and allows elastic custody up to `1/4` of headroom above that floor.
+    pub fn effective_limits(&self, available_disk: Option<u64>) -> (u64, u64) {
+        let Some(avail) = available_disk else {
+            return (self.max_total_bytes, self.max_per_uploader_bytes);
+        };
+        let elastic_total = avail.saturating_sub(DEFAULT_DROP_DISK_FLOOR_BYTES) / 4;
+        if self.max_total_bytes == DEFAULT_DROP_DISK_FLOOR_BYTES
+            && self.max_per_uploader_bytes == DEFAULT_DROP_DISK_FLOOR_BYTES / 4
+        {
+            let elastic_uploader = (elastic_total / 4).min(elastic_total);
+            (elastic_total, elastic_uploader)
+        } else {
+            (
+                self.max_total_bytes.min(elastic_total),
+                self.max_per_uploader_bytes.min(elastic_total),
+            )
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DropStoredMeta {
     pub bucket: DropBucketId,
@@ -1784,9 +1806,11 @@ impl crate::engine::FabricNode {
             });
         }
 
-        // Commitment-first quota enforcement: reject new write if capacity would be exceeded!
-        if total_active.saturating_add(byte_len) > quota.max_total_bytes
-            || uploader_active.saturating_add(byte_len) > quota.max_per_uploader_bytes
+        // Commitment-first elastic quota enforcement.
+        let available_disk = self.node.available_storage_bytes().await;
+        let (eff_total_limit, eff_uploader_limit) = quota.effective_limits(available_disk);
+        if total_active.saturating_add(byte_len) > eff_total_limit
+            || uploader_active.saturating_add(byte_len) > eff_uploader_limit
         {
             return Ok(crate::wire::PeerLinkResp::DropQuotaExceeded);
         }

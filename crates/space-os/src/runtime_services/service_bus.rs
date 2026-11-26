@@ -386,14 +386,15 @@ impl ServiceBusState {
                 };
                 let ts = now_epoch_ms();
                 for conn in &active_conns {
-                    if pm.ensure_pubsub_watch(conn.pid).is_err() {
+                    let Ok(proc_ref) = pm.ensure_pubsub_watch(conn.pid) else {
                         continue;
-                    }
+                    };
                     let Some(sub) = ws.get(&conn.connection_id) else {
                         continue;
                     };
                     let matches_domain = (sub.include_parent
-                        && conn.space.default_domain() == *domain)
+                        && conn.space.default_domain() == *domain
+                        && proc_ref.has_domain_mount(conn.space.default_domain(), false))
                         || sub.domains.contains(domain);
                     if !matches_domain {
                         continue;
@@ -421,14 +422,15 @@ impl ServiceBusState {
                 };
                 let ts = now_epoch_ms();
                 for conn in &active_conns {
-                    if pm.ensure_pubsub_watch(conn.pid).is_err() {
+                    let Ok(proc_ref) = pm.ensure_pubsub_watch(conn.pid) else {
                         continue;
-                    }
+                    };
                     let Some(sub) = ws.get(&conn.connection_id) else {
                         continue;
                     };
                     let matches_domain = (sub.include_parent
-                        && conn.space.default_domain() == *domain)
+                        && conn.space.default_domain() == *domain
+                        && proc_ref.has_domain_mount(conn.space.default_domain(), false))
                         || sub.domains.contains(domain);
                     if !matches_domain {
                         continue;
@@ -455,13 +457,16 @@ impl ServiceBusState {
                 };
                 let ts = now_epoch_ms();
                 for conn in &active_conns {
-                    if pm.ensure_pubsub_watch(conn.pid).is_err() {
+                    let Ok(proc_ref) = pm.ensure_pubsub_watch(conn.pid) else {
                         continue;
-                    }
+                    };
                     let Some(sub) = ws.get(&conn.connection_id) else {
                         continue;
                     };
-                    if sub.include_parent && conn.space.default_domain() == *parent_domain {
+                    if sub.include_parent
+                        && conn.space.default_domain() == *parent_domain
+                        && proc_ref.has_domain_mount(conn.space.default_domain(), false)
+                    {
                         let event_json = serde_json::json!({
                             "kind": "domainsChanged",
                             "parentDomainHex": hex::encode(parent_domain.as_bytes()),
@@ -1163,7 +1168,17 @@ async fn handle_pubsub_call(
             let proc_ref = pm
                 .ensure_pubsub_watch(conn.pid)
                 .map_err(|e| ClientError::from_vfs("pubsub.watch", &e))?;
-            let include_parent = opt_bool(params, "includeParent")?.unwrap_or(true);
+            let has_parent_mount = proc_ref.has_domain_mount(conn.space.default_domain(), false);
+            let include_parent = match opt_bool(params, "includeParent")? {
+                Some(true) if !has_parent_mount => {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        "parent space watch requires an active mount in the parent space",
+                    ));
+                }
+                Some(v) => v,
+                None => has_parent_mount,
+            };
             let raw_domains = opt_str_vec(params, "domains")?;
             let mut domains = BTreeSet::new();
             for dh in raw_domains {
@@ -2037,6 +2052,98 @@ mod tests {
         assert_eq!(
             delivered[0].binary_payload.as_deref(),
             Some(b"still-alive".as_slice())
+        );
+
+        // 4. Wave 4E P2-10: Revoke `/docs` too (now ZERO parent mounts remain) ->
+        //    explicit `pubsub.watch({ includeParent: true })` MUST be rejected with PermissionDenied,
+        //    default `watch({})` sets `includeParent: false`, and parent RecordAccepted is NOT delivered!
+        pm.revoke_process_mount(proc_launched.pid, "/docs")
+            .expect("revoke /docs mount");
+
+        let app_watch_id = "org.example.watchnomount";
+        let watch_root = VfsPath::parse(&format!("/apps/{app_watch_id}")).expect("p");
+        space_backend
+            .mkdir_with_policy(&watch_root, VfsWritePolicy::ManagersOnly)
+            .await
+            .expect("mkdir watch app");
+        space_backend
+            .write(
+                &watch_root.join_segment("manifest.json").expect("p"),
+                serde_json::json!({
+                    "schema_version": 1,
+                    "id": app_watch_id,
+                    "name": "WatchNoMount",
+                    "version": "1.0.0",
+                    "entry": "index.html",
+                    "capabilities": [CAP_PUBSUB_WATCH]
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .await
+            .expect("write manifest");
+        space_backend
+            .write(
+                &watch_root.join_segment("index.html").expect("p"),
+                b"<html></html>",
+            )
+            .await
+            .expect("write html");
+        pm.install_or_update_package(
+            space,
+            Some(space),
+            app_watch_id,
+            vec![],
+            vec![CAP_PUBSUB_WATCH.to_owned()],
+            PackageAvailabilityScope::SpaceScoped,
+            2_000,
+        )
+        .await
+        .expect("install watchnomount");
+        let watch_launched = pm
+            .spawn_app_from(desktop.pid, None, app_watch_id)
+            .await
+            .expect("spawn watchnomount");
+        let watch_conn = bus
+            .insert(
+                &facade,
+                watch_launched.pid,
+                space,
+                app_watch_id.to_owned(),
+                SRV_PUBSUB.to_owned(),
+            )
+            .expect("watch_conn");
+
+        let mut explicit_parent = Map::new();
+        explicit_parent.insert("includeParent".to_owned(), Value::Bool(true));
+        let watch_err = handle_pubsub_call(
+            &facade,
+            &pm,
+            &bus,
+            &watch_conn,
+            "watch",
+            &explicit_parent,
+            None,
+        )
+        .await
+        .expect_err("watch(includeParent: true) without parent space mount must fail");
+        assert_eq!(watch_err.code, ClientErrorCode::PermissionDenied);
+
+        let default_watch =
+            handle_pubsub_call(&facade, &pm, &bus, &watch_conn, "watch", &Map::new(), None)
+                .await
+                .expect("default watch without includeParent succeeds with includeParent=false");
+        let parsed_resp: Value = serde_json::from_str(&default_watch.result_json).expect("json");
+        assert_eq!(parsed_resp["includeParent"], Value::Bool(false));
+
+        let parent_rec_ev = FabricEvent::RecordAccepted {
+            domain: space.default_domain(),
+            object: note_ref.object,
+            record_id: peer_fabric::RecordId::from_bytes([0xEE; 32]),
+        };
+        assert!(
+            bus.dispatch_fabric_event(&parent_rec_ev, &pm).is_empty(),
+            "PID without parent mounts must NOT receive parent Space RecordAccepted events"
         );
 
         let _ = (endpoint, &local, &fabric);

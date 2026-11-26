@@ -161,6 +161,12 @@ pub trait RawStorePort: Send + Sync {
     fn has_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<Vec<bool>, HalError>>;
     fn delete_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<(), HalError>>;
     fn list_blob_chunk_ids(&self) -> HalFuture<'_, Result<Vec<BlobChunkId>, HalError>>;
+
+    /// Returns currently available storage bytes on the underlying volume / browser storage quota,
+    /// if observable by the driver (used by L3 Drop elastic quota: `1/4` above a 4 GiB floor).
+    fn available_storage_bytes(&self) -> HalFuture<'_, Option<u64>> {
+        Box::pin(async { None })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

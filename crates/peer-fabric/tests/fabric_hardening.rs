@@ -710,3 +710,313 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
         t.abort();
     }
 }
+
+/// Wave 4E: All 6 P2 + LayeredKernel gap closures:
+/// 1. Inbound L3 `EphemeralClass::EditDelta` enforces object-level `WritePolicy` & `WriteGrant`
+///    and rejects >16 KiB payloads explicitly.
+/// 2. `DropQuotaConfig::effective_limits` enforces elastic 1/4 headroom above 4 GiB disk floor.
+/// 3. `issued_invitation_secrets` survive node restart via encrypted sealed KV (and clear on lock).
+/// 4. `join_pairing_impl` rejects already-initialized nodes before binding approver state.
+#[tokio::test]
+async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pairing_guard() {
+    use node_substrate::hal::{EnvPort, RawStorePort};
+    use node_substrate::{
+        BaseWritePolicy, DagPolicy, GrantAudience, MAX_MERGEABLE_PARENTS, MeshEvent, ObjectFlags,
+        ObjectGenesisV1, RecordPayloadV1, TypeId, WireValue, WriteGrantId, WriteGrantSpec,
+        WritePolicy, aead_encrypt, derive_topic_keys,
+    };
+    use peer_fabric::FabricEvent;
+    use peer_fabric::{
+        DEFAULT_DROP_DISK_FLOOR_BYTES, DropQuotaConfig, GossipFrameV1, MAX_EPHEMERAL_PAYLOAD_BYTES,
+    };
+
+    // --- Part 1: Elastic DropQuotaConfig ---
+    let default_q = DropQuotaConfig::default();
+    assert_eq!(
+        default_q.effective_limits(Some(3 * 1024 * 1024 * 1024)),
+        (0, 0),
+        "available disk below 4 GiB floor MUST reject all new Drops"
+    );
+    let avail_104g = 104 * 1024 * 1024 * 1024u64;
+    let expected_total = (avail_104g - DEFAULT_DROP_DISK_FLOOR_BYTES) / 4; // 25 GiB
+    assert_eq!(
+        default_q.effective_limits(Some(avail_104g)),
+        (expected_total, expected_total / 4),
+        "elastic quota must scale to 1/4 of headroom above 4 GiB floor"
+    );
+    assert_eq!(
+        default_q.effective_limits(None),
+        (default_q.max_total_bytes, default_q.max_per_uploader_bytes),
+        "fallback static quota applies when disk space is unobservable"
+    );
+
+    // --- Part 2: L3 EditDelta object-level WritePolicy + WriteGrant + oversize reject ---
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(905, 1_770_000_000_000));
+    let alice_store = Arc::new(InMemoryRawStore::new());
+    let alice_key = Arc::new(InMemoryKey::from_seed([0xA5; 32]));
+    let alice_u = UserIdentity::from_seed([0x61; 32]);
+    let alice_d = DeviceIdentity::from_seed(alice_u.user_id, [0x71; 32]);
+    let alice_ep = EndpointId::from_bytes([0x81; 32]);
+    let alice_local = LocalNode::boot_from_store(
+        alice_d.clone(),
+        hub.register_endpoint(alice_ep),
+        Arc::clone(&alice_store) as Arc<dyn RawStorePort>,
+        Arc::clone(&alice_key) as Arc<dyn node_substrate::hal::KeyPort>,
+        env.clone() as Arc<dyn EnvPort>,
+    )
+    .await
+    .expect("alice local");
+    alice_local
+        .apply_user_control(UserControlRecordV1::sign(
+            &alice_u,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: alice_d.device_id,
+                hpke_pubkey: alice_d.hpke_public_key(),
+            },
+        ))
+        .await
+        .expect("auth alice");
+    let alice_fab = FabricNode::boot(
+        Arc::clone(&alice_local),
+        PeerCaps {
+            storage_class: StorageClass::Durable,
+            max_frame_bytes: 48 * 1024,
+            protocol_flags: 1,
+        },
+    )
+    .await
+    .expect("alice fab");
+
+    let (bob_u, bob_d, bob_ep, bob_local, bob_fab, t_bob) =
+        boot_node(&hub, &env, [0x62; 32], [0x72; 32], [0x82; 32], [0xA6; 32]).await;
+    alice_local
+        .apply_user_control(UserControlRecordV1::sign(
+            &bob_u,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: bob_d.device_id,
+                hpke_pubkey: bob_d.hpke_public_key(),
+            },
+        ))
+        .await
+        .expect("alice knows bob");
+    bob_local
+        .apply_user_control(UserControlRecordV1::sign(
+            &alice_u,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: alice_d.device_id,
+                hpke_pubkey: alice_d.hpke_public_key(),
+            },
+        ))
+        .await
+        .expect("bob knows alice");
+
+    let domain = AccessDomainId::from_bytes([0xE5; 32]);
+    alice_fab
+        .create_domain(DomainGenesisSpec {
+            domain,
+            visibility: DomainVisibility::PrivateEncrypted,
+            parent_domain: None,
+            initial_members: vec![
+                (alice_u.user_id, Role::Owner),
+                (bob_u.user_id, Role::Editor),
+            ],
+        })
+        .await
+        .expect("create domain");
+
+    // Create a ManagersOnly object in `domain`
+    let payload = RecordPayloadV1::Inline(b"admin-only".to_vec());
+    let (admin_obj, _) = alice_fab
+        .create_object(
+            domain,
+            ObjectGenesisV1 {
+                type_id: TypeId::new("core.file@1").expect("t"),
+                write_policy: WritePolicy::Direct(BaseWritePolicy::ManagersOnly),
+                dag_policy: DagPolicy::Mergeable {
+                    max_parents_per_record: MAX_MERGEABLE_PARENTS,
+                },
+                flags: ObjectFlags::NONE,
+                creator_user: alice_u.user_id,
+                creation_nonce: [0x55; 32],
+                initial_content_root: Some(payload.content_root()),
+            },
+            Some(payload),
+            CanonicalSet::default(),
+        )
+        .await
+        .expect("create admin_obj");
+
+    // Oversize ephemeral payload MUST explicitly return Err (never silently drop)
+    let oversize_err = alice_fab
+        .publish_ephemeral(EphemeralPublishRequest {
+            domain,
+            class: EphemeralClass::Presence,
+            channel: "big".into(),
+            object: None,
+            payload: vec![0xAB; MAX_EPHEMERAL_PAYLOAD_BYTES + 1],
+        })
+        .await;
+    assert!(
+        oversize_err.is_err(),
+        "ephemeral payload > 16 KiB must return explicit Err"
+    );
+
+    // Craft a valid gossip EditDelta from Bob (Role::Editor, NOT Manager) targeting admin_obj
+    let dom_state = alice_local.domain_state(domain).expect("ds").expect("some");
+    let phase_secret = alice_local
+        .domain_phase_secret(domain, dom_state.head)
+        .expect("ps")
+        .expect("some");
+    let (topic_id, topic_key) = derive_topic_keys(domain, &phase_secret).expect("topic keys");
+
+    let bob_edit_frame = GossipFrameV1::sign_ephemeral(
+        domain,
+        EphemeralClass::EditDelta,
+        "collab".into(),
+        Some(admin_obj),
+        b"unauthorized-delta".to_vec(),
+        &bob_d,
+    );
+    let boxed = aead_encrypt(
+        &topic_key,
+        node_substrate::ObjectNonce::from_bytes([0x11; 24]),
+        topic_id.as_bytes(),
+        &bob_edit_frame.to_canonical_bytes(),
+    )
+    .expect("encrypt");
+
+    let mut rx = alice_fab.watch();
+    alice_fab
+        .process_mesh_event(MeshEvent::Message {
+            topic: topic_id,
+            from: bob_ep,
+            frame: Bytes::from(boxed.to_canonical_bytes()),
+        })
+        .await
+        .expect("process bob edit");
+    assert!(
+        rx.try_recv().is_err(),
+        "L3 inbound EditDelta from non-manager targeting ManagersOnly object MUST be dropped"
+    );
+
+    // Grant Bob an explicit WriteGrant on admin_obj -> now Bob's inbound EditDelta MUST be accepted!
+    alice_fab
+        .apply_domain_control(
+            domain,
+            DomainControlOp::IssueWriteGrant {
+                grant: WriteGrantSpec {
+                    grant_id: WriteGrantId::from_bytes([0x33; 32]),
+                    object: admin_obj,
+                    grantee: bob_u.user_id,
+                },
+            },
+        )
+        .await
+        .expect("add write grant");
+    let dom_state2 = alice_local
+        .domain_state(domain)
+        .expect("ds2")
+        .expect("some");
+    let ps2 = alice_local
+        .domain_phase_secret(domain, dom_state2.head)
+        .expect("ps2")
+        .expect("some");
+    let (topic2, key2) = derive_topic_keys(domain, &ps2).expect("topic keys 2");
+    let boxed2 = aead_encrypt(
+        &key2,
+        node_substrate::ObjectNonce::from_bytes([0x22; 24]),
+        topic2.as_bytes(),
+        &bob_edit_frame.to_canonical_bytes(),
+    )
+    .expect("encrypt2");
+    // Drain DomainControlUpdated event before checking EphemeralReceived
+    while rx.try_recv().is_ok() {}
+    alice_fab
+        .process_mesh_event(MeshEvent::Message {
+            topic: topic2,
+            from: bob_ep,
+            frame: Bytes::from(boxed2.to_canonical_bytes()),
+        })
+        .await
+        .expect("process granted bob edit");
+    match rx.try_recv().expect("must deliver granted EditDelta") {
+        FabricEvent::EphemeralReceived(msg) => {
+            assert_eq!(msg.object, Some(admin_obj));
+            assert_eq!(msg.payload, b"unauthorized-delta");
+        }
+        other => panic!("expected EphemeralReceived, got {other:?}"),
+    }
+
+    // --- Part 3: Persisted issued_invitation_secrets survive Alice reboot! ---
+    let (_grant_id, invite_bundle) = alice_fab
+        .create_invitation(
+            domain,
+            None,
+            Role::Editor,
+            GrantAudience::Open { max_uses: None },
+            Some(2_000_000_000),
+            Some("PersistedSpace".into()),
+        )
+        .await
+        .expect("create invitation");
+    drop(alice_fab);
+    drop(alice_local);
+
+    // Reboot Alice on the SAME alice_store + alice_key -> invitation secret MUST be hydrated!
+    let alice_local2 = LocalNode::boot_from_store(
+        alice_d.clone(),
+        hub.register_endpoint(alice_ep),
+        alice_store as Arc<dyn RawStorePort>,
+        alice_key as Arc<dyn node_substrate::hal::KeyPort>,
+        env.clone() as Arc<dyn EnvPort>,
+    )
+    .await
+    .expect("alice reboot local");
+    let alice_fab2 = FabricNode::boot(
+        Arc::clone(&alice_local2),
+        PeerCaps {
+            storage_class: StorageClass::Durable,
+            max_frame_bytes: 48 * 1024,
+            protocol_flags: 1,
+        },
+    )
+    .await
+    .expect("alice reboot fab");
+    let alice_tasks = alice_fab2.spawn_handlers();
+
+    let (_, _, _, _, carol_fab, t_carol) =
+        boot_node(&hub, &env, [0x63; 32], [0x73; 32], [0x83; 32], [0xA7; 32]).await;
+    let claimed = carol_fab
+        .claim_invitation(invite_bundle)
+        .await
+        .expect("unexpired invitation must remain claimable after inviter restart");
+    assert_eq!(claimed.domain, domain);
+
+    // --- Part 4: join_pairing_impl rejects already-initialized node BEFORE dialing approver ---
+    let offer_bundle = alice_fab2
+        .create_pairing_offer()
+        .await
+        .expect("create pairing offer");
+    let join_err = bob_fab
+        .join_pairing(offer_bundle)
+        .await
+        .expect_err("already-initialized node must reject join_pairing immediately");
+    assert!(
+        matches!(join_err, peer_fabric::FabricError::Unauthorized),
+        "expected Unauthorized, got {join_err:?}"
+    );
+    // Approver pairing entry MUST NOT have been bound to Bob!
+    let active = alice_fab2.list_pairings().await.expect("list pairings");
+    assert!(
+        active.iter().all(|p| p.candidate_device.is_none()),
+        "rejected join_pairing must not bind approver slot"
+    );
+
+    for t in alice_tasks.into_iter().chain(t_bob).chain(t_carol) {
+        t.abort();
+    }
+}

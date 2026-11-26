@@ -65,13 +65,30 @@ const RECOVERY_ASSIST_TTL_MS: u64 = 60 * 60 * 1000;
 const MAX_ACTIVE_PAIRINGS: usize = 32;
 const PAIRING_OFFER_TTL_MS: u64 = 10 * 60 * 1000;
 const MAX_SEEN_POLL_NONCES: usize = 256;
+const MAX_PERSISTED_INVITATION_SECRETS: usize = 512;
+const SEALED_INVITATION_SECRETS_KV_KEY: &[u8] = b"fabric/ceremonies/issued_invitation_secrets/v1";
+
+/// Constant-time 32-byte secret equality (avoids short-circuit timing leaks on ceremony secrets).
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    core::hint::black_box(diff) == 0
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IssuedInvitationSecretEntry {
+    pub secret: [u8; 32],
+    pub expires_at_unix_secs: Option<u64>,
+}
 
 #[derive(Default)]
 pub(crate) struct CeremonyRuntimeState {
     pub approver_pairings: BTreeMap<PairingCeremonyId, ApproverPairingEntry>,
     pub enrollee_pairing: Option<EnrolleePairingEntry>,
     pub pending_invitations: BTreeMap<InvitationId, PendingInvitationEntry>,
-    pub issued_invitation_secrets: BTreeMap<InvitationId, [u8; 32]>,
+    pub issued_invitation_secrets: BTreeMap<InvitationId, IssuedInvitationSecretEntry>,
     /// Explicitly armed recovery-assist secrets (`secret -> expires_at_mono_ms`).
     /// Inbound `RECOVERY_ALPN` streams are rejected fail-closed unless a matching secret is active
     /// AND the caller recovers `local_user`.
@@ -79,6 +96,97 @@ pub(crate) struct CeremonyRuntimeState {
 }
 
 impl FabricNode {
+    pub(crate) async fn hydrate_issued_invitation_secrets(&self) -> Result<(), FabricError> {
+        let Some(raw) = self
+            .node
+            .get_sealed_local_kv(SEALED_INVITATION_SECRETS_KV_KEY)
+            .await?
+        else {
+            return Ok(());
+        };
+        let mut decoder = node_substrate::Decoder::new(&raw);
+        let len = decoder
+            .bounded_array_len_max(2)
+            .map_err(KernelError::from)?;
+        if len != 2 {
+            return Err(KernelError::Decode(node_substrate::DecodeError::InvalidValue).into());
+        }
+        node_substrate::SchemaVersion::decode(&mut decoder).map_err(KernelError::from)?;
+        let count = decoder
+            .bounded_array_len_max(MAX_PERSISTED_INVITATION_SECRETS)
+            .map_err(KernelError::from)?;
+        let now_secs = self.node.env().wall_clock_ms() / 1000;
+        let mut restored = BTreeMap::new();
+        for _ in 0..count {
+            decoder.array(3).map_err(KernelError::from)?;
+            let grant_id = InvitationId::decode(&mut decoder).map_err(KernelError::from)?;
+            let raw_secret = decoder.bounded_bytes(32).map_err(KernelError::from)?;
+            let secret: [u8; 32] = raw_secret
+                .try_into()
+                .map_err(|_| KernelError::Decode(node_substrate::DecodeError::InvalidValue))?;
+            let raw_exp = decoder.unsigned().map_err(KernelError::from)?;
+            let expires_at_unix_secs = (raw_exp > 0).then_some(raw_exp);
+            if expires_at_unix_secs.is_some_and(|exp| exp <= now_secs) {
+                continue;
+            }
+            restored.insert(
+                grant_id,
+                IssuedInvitationSecretEntry {
+                    secret,
+                    expires_at_unix_secs,
+                },
+            );
+        }
+        decoder.finish().map_err(KernelError::from)?;
+        let mut guard = self
+            .ceremonies
+            .lock()
+            .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+        for (k, v) in restored {
+            guard.issued_invitation_secrets.entry(k).or_insert(v);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn persist_issued_invitation_secrets(&self) -> Result<(), FabricError> {
+        let now_secs = self.node.env().wall_clock_ms() / 1000;
+        let entries: Vec<(InvitationId, IssuedInvitationSecretEntry)> = {
+            let mut guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            guard
+                .issued_invitation_secrets
+                .retain(|_, v| v.expires_at_unix_secs.is_none_or(|exp| exp > now_secs));
+            while guard.issued_invitation_secrets.len() > MAX_PERSISTED_INVITATION_SECRETS {
+                if let Some(first) = guard.issued_invitation_secrets.keys().next().copied() {
+                    guard.issued_invitation_secrets.remove(&first);
+                } else {
+                    break;
+                }
+            }
+            guard
+                .issued_invitation_secrets
+                .iter()
+                .map(|(k, v)| (*k, *v))
+                .collect()
+        };
+        let mut enc = node_substrate::Encoder::default();
+        enc.array(2);
+        node_substrate::SchemaVersion.encode(&mut enc);
+        enc.array(entries.len() as u64);
+        for (grant_id, entry) in entries {
+            enc.array(3);
+            grant_id.encode(&mut enc);
+            enc.bytes(&entry.secret);
+            enc.unsigned(entry.expires_at_unix_secs.unwrap_or(0));
+        }
+        self.node
+            .put_sealed_local_kv(SEALED_INVITATION_SECRETS_KV_KEY, &enc.into_bytes())
+            .await?;
+        Ok(())
+    }
+
     /// Collects all domain bootstrap bundles for `for_user` in topological order (root domains
     /// before managed child domains) AND all co-member `UserControlRecordV1` chains needed to
     /// replay those domains cleanly without `UnknownUser` or `MissingParentControlAnchor` (P1-1).
@@ -216,7 +324,7 @@ impl FabricNode {
                         now_mono.saturating_sub(e.created_mono_ms) < PAIRING_OFFER_TTL_MS
                     });
                     match guard.approver_pairings.get_mut(&ceremony) {
-                        Some(entry) if entry.secret == secret && !entry.consumed => {
+                        Some(entry) if ct_eq_32(&entry.secret, &secret) && !entry.consumed => {
                             let same_candidate = entry.candidate_device == Some(candidate_device)
                                 && entry.candidate_hpke == Some(candidate_hpke);
                             match entry.phase {
@@ -282,7 +390,7 @@ impl FabricNode {
                         });
                         match guard.approver_pairings.get_mut(&ceremony) {
                             Some(e)
-                                if e.secret == secret
+                                if ct_eq_32(&e.secret, &secret)
                                     && e.candidate_device == Some(candidate_device)
                                     && !e.consumed
                                     && !e.delivering =>
@@ -415,7 +523,7 @@ impl FabricNode {
             .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?
             .issued_invitation_secrets
             .get(&grant_id)
-            .is_some_and(|s| *s == req.invitation.secret);
+            .is_some_and(|s| ct_eq_32(&s.secret, &req.invitation.secret));
         if !secret_ok {
             return Err(FabricError::Unauthorized);
         }
@@ -527,7 +635,11 @@ impl FabricNode {
         let assist_authorized = local_user == Some(user)
             && self.ceremonies.lock().ok().is_some_and(|mut g| {
                 g.recovery_assist_secrets.retain(|_, exp| *exp > now);
-                g.recovery_assist_secrets.contains_key(&assist_secret)
+                let mut matched = false;
+                for stored in g.recovery_assist_secrets.keys() {
+                    matched |= ct_eq_32(stored, &assist_secret);
+                }
+                matched
             });
         if !assist_authorized {
             let rej = RecoveryWireResp::Rejected {
@@ -598,14 +710,22 @@ impl FabricNode {
                                     .into(),
                             }
                         } else {
-                            // Consume single-use assist secret atomically (re-verifying expiry!) before disclosing bundles.
+                            // Consume single-use assist secret atomically (constant-time match + expiry check) before disclosing bundles.
                             let now_prove = self.node.env().monotonic_ms();
-                            let consumed = self
-                                .ceremonies
-                                .lock()
-                                .ok()
-                                .and_then(|mut g| g.recovery_assist_secrets.remove(&assist_secret))
-                                .is_some_and(|exp| exp > now_prove);
+                            let consumed = self.ceremonies.lock().ok().is_some_and(|mut g| {
+                                let mut matched_key: Option<[u8; 32]> = None;
+                                for (&k, &exp) in &g.recovery_assist_secrets {
+                                    if ct_eq_32(&k, &assist_secret) && exp > now_prove {
+                                        matched_key = Some(k);
+                                    }
+                                }
+                                if let Some(k) = matched_key {
+                                    g.recovery_assist_secrets.remove(&k);
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
                             if !consumed {
                                 RecoveryWireResp::Rejected {
                                     reason: "recovery assist secret already used or expired".into(),
@@ -714,6 +834,9 @@ impl FabricNode {
         bundle: PairingBundleV1,
     ) -> Result<EnrolleePairingSnapshot, FabricError> {
         bundle.offer.verify()?;
+        if self.node.has_persisted_identity().await? {
+            return Err(FabricError::Unauthorized);
+        }
         let net = self.node.raw_net();
         net.add_peer_addrs(bundle.offer.approver_endpoint, bundle.addrs.clone());
         let mut dev_seed = Zeroizing::new([0u8; 32]);
@@ -989,8 +1112,15 @@ impl FabricNode {
                 .ceremonies
                 .lock()
                 .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
-            guard.issued_invitation_secrets.insert(grant_id, secret);
+            guard.issued_invitation_secrets.insert(
+                grant_id,
+                IssuedInvitationSecretEntry {
+                    secret,
+                    expires_at_unix_secs,
+                },
+            );
         }
+        self.persist_issued_invitation_secrets().await?;
         let bundle = InvitationBundleV1 {
             invitation,
             entrypoints: vec![InvitationEntrypoint {
@@ -1399,7 +1529,13 @@ mod ceremony_security_tests {
             .lock()
             .expect("lock")
             .issued_invitation_secrets
-            .insert(grant_id, secret);
+            .insert(
+                grant_id,
+                super::IssuedInvitationSecretEntry {
+                    secret,
+                    expires_at_unix_secs: grant.expires_at_unix_secs,
+                },
+            );
         let invitation =
             DomainInvitationV1::sign(grant, domain, Some(space), secret, &alice_dev, alice_ep);
         let claimer_sig = InvitationWireReq::sign_claim(&bob_dev, &invitation, bob_ep);

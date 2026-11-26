@@ -4,14 +4,16 @@
 //! - RAII `Drop` guards unconditionally clear JS event handlers and abort unfinished transactions
 //!   (zero WASM Closure UAF on error or cancellation) and close `IdbDatabase` on drop.
 //! - Verifies `tx.durability === "strict"` on every write transaction (fail closed if unsupported).
-//! - `hydrate_mirror` queues all 4 readonly requests synchronously on one transaction BEFORE
-//!   awaiting any of them, awaits `tx.oncomplete`, and fails closed on corrupt rows or length mismatch.
+//! - `hydrate_mirror` queues readonly KV + blob-key-index requests synchronously on one transaction
+//!   BEFORE awaiting any of them, awaits `tx.oncomplete`, and fails closed on corrupt rows or length
+//!   mismatch. Blob chunk payloads are NEVER hydrated into WASM linear memory at boot; `get_blob_chunk`
+//!   reads individual chunks on-demand from IndexedDB `blob_chunks`.
 //! - Serializes all IDB writes + mirror updates under an async `write_gate` (strict Persist-Before-Commit,
 //!   preventing concurrent `LocalNode`/`FabricKv` write reordering divergence).
 //! - Uses `BTreeMap::range` for `O(log N + K)` `scan_range`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;
 use std::ops::Bound;
 use std::rc::Rc;
@@ -193,7 +195,8 @@ async fn acquire_web_lock(
 #[derive(Default)]
 struct MemoryMirror {
     kv: BTreeMap<(KvNamespace, Vec<u8>), Bytes>,
-    blobs: BTreeMap<BlobChunkId, Bytes>,
+    /// Key-only index of persisted blob chunk IDs (32 bytes each; payloads stay in IndexedDB).
+    blob_ids: BTreeSet<BlobChunkId>,
 }
 
 /// Web IndexedDB (`durability: "strict"`) domain-agnostic [`RawStorePort`].
@@ -706,8 +709,9 @@ async fn hydrate_mirror(db: &IdbDatabase) -> Result<MemoryMirror, HalError> {
         .map_err(|_| HalError::Store("idb readonly hydrate tx failed".into()))?;
     let (mut tx_guard, tx_done) = observe_tx(tx);
 
-    // Queue ALL 4 requests synchronously on `tx` BEFORE awaiting any of them (prevents IDB auto-commit
-    // `TransactionInactiveError` in real browsers!).
+    // Queue ALL 3 readonly requests synchronously on `tx` BEFORE awaiting any of them (prevents IDB
+    // auto-commit `TransactionInactiveError` in real browsers!). Only blob keys (not payloads) are
+    // indexed in RAM so large files never OOM WASM linear memory on boot.
     let kv_store = tx_guard
         .tx
         .object_store(STORE_KV)
@@ -732,16 +736,10 @@ async fn hydrate_mirror(db: &IdbDatabase) -> Result<MemoryMirror, HalError> {
             .get_all_keys()
             .map_err(|_| HalError::Store("blob get_all_keys failed".into()))?,
     );
-    let (_g4, blob_vals_fut) = observe_request(
-        blob_store
-            .get_all()
-            .map_err(|_| HalError::Store("blob get_all failed".into()))?,
-    );
 
     let kv_keys_val = kv_keys_fut.await?;
     let kv_vals_val = kv_vals_fut.await?;
     let blob_keys_val = blob_keys_fut.await?;
-    let blob_vals_val = blob_vals_fut.await?;
     let tx_res = tx_done.await;
     tx_guard.finished = true;
     tx_res?;
@@ -767,12 +765,6 @@ async fn hydrate_mirror(db: &IdbDatabase) -> Result<MemoryMirror, HalError> {
     }
 
     let blob_keys = Array::from(&blob_keys_val);
-    let blob_vals = Array::from(&blob_vals_val);
-    if blob_keys.length() != blob_vals.length() {
-        return Err(HalError::Store(
-            "corrupt IDB blob_chunks key/value count mismatch".into(),
-        ));
-    }
     for i in 0..blob_keys.length() {
         let k_str = blob_keys
             .get(i)
@@ -782,14 +774,74 @@ async fn hydrate_mirror(db: &IdbDatabase) -> Result<MemoryMirror, HalError> {
         let arr32: [u8; 32] = raw
             .try_into()
             .map_err(|_| HalError::Store("invalid blob id len".into()))?;
-        let u8arr = blob_vals.get(i).dyn_into::<Uint8Array>().map_err(|_| {
-            HalError::Store("corrupt non-Uint8Array value in IDB blob_chunks".into())
-        })?;
-        mirror
-            .blobs
-            .insert(BlobChunkId::from_bytes(arr32), Bytes::from(u8arr.to_vec()));
+        mirror.blob_ids.insert(BlobChunkId::from_bytes(arr32));
     }
     Ok(mirror)
+}
+
+async fn read_blob_chunk_from_idb(
+    db: &IdbDatabase,
+    id: BlobChunkId,
+) -> Result<Option<Bytes>, HalError> {
+    let tx = db
+        .transaction_with_str_and_mode(STORE_BLOBS, IdbTransactionMode::Readonly)
+        .map_err(|_| HalError::Store("idb readonly blob tx failed".into()))?;
+    let (mut tx_guard, tx_done) = observe_tx(tx);
+    let store = tx_guard
+        .tx
+        .object_store(STORE_BLOBS)
+        .map_err(|_| HalError::Store("blob_chunks missing".into()))?;
+    let k = JsValue::from_str(&hex::encode(id.as_bytes()));
+    let (_g, req_fut) = observe_request(
+        store
+            .get(&k)
+            .map_err(|_| HalError::Store("blob get failed".into()))?,
+    );
+    let val = req_fut.await?;
+    let tx_res = tx_done.await;
+    tx_guard.finished = true;
+    tx_res?;
+    if val.is_null() || val.is_undefined() {
+        return Ok(None);
+    }
+    let u8arr = val
+        .dyn_into::<Uint8Array>()
+        .map_err(|_| HalError::Store("corrupt non-Uint8Array value in IDB blob_chunks".into()))?;
+    Ok(Some(Bytes::from(u8arr.to_vec())))
+}
+
+async fn estimate_browser_available_bytes() -> Option<u64> {
+    let global = js_sys::global();
+    let navigator = Reflect::get(&global, &JsValue::from_str("navigator")).ok()?;
+    let storage = Reflect::get(&navigator, &JsValue::from_str("storage")).ok()?;
+    if storage.is_null() || storage.is_undefined() {
+        return None;
+    }
+    let estimate_fn = Reflect::get(&storage, &JsValue::from_str("estimate"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    let promise = estimate_fn
+        .call0(&storage)
+        .ok()?
+        .dyn_into::<Promise>()
+        .ok()?;
+    let result = wasm_bindgen_futures::JsFuture::from(promise).await.ok()?;
+    let quota = Reflect::get(&result, &JsValue::from_str("quota"))
+        .ok()?
+        .as_f64()?;
+    let usage = Reflect::get(&result, &JsValue::from_str("usage"))
+        .ok()?
+        .as_f64()?;
+    if !quota.is_finite() || !usage.is_finite() || quota < 0.0 || usage < 0.0 {
+        return None;
+    }
+    let remaining = (quota - usage).max(0.0).floor();
+    if remaining >= u64::MAX as f64 {
+        Some(u64::MAX)
+    } else {
+        format!("{remaining:.0}").parse::<u64>().ok()
+    }
 }
 
 impl RawStorePort for WasmIdbRawStore {
@@ -935,20 +987,27 @@ impl RawStorePort for WasmIdbRawStore {
                 .mirror
                 .lock()
                 .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            guard.blobs.insert(id, bytes);
+            guard.blob_ids.insert(id);
             Ok(())
         });
         Box::pin(fut)
     }
 
     fn get_blob_chunk(&self, id: BlobChunkId) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
-        Box::pin(async move {
-            let guard = self
-                .mirror
-                .lock()
-                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            Ok(guard.blobs.get(&id).cloned())
-        })
+        let fut = SendWrapper::new(async move {
+            let exists = {
+                let guard = self
+                    .mirror
+                    .lock()
+                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+                guard.blob_ids.contains(&id)
+            };
+            if !exists {
+                return Ok(None);
+            }
+            read_blob_chunk_from_idb(&self.db, id).await
+        });
+        Box::pin(fut)
     }
 
     fn has_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<Vec<bool>, HalError>> {
@@ -960,7 +1019,7 @@ impl RawStorePort for WasmIdbRawStore {
                 .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
             Ok(ids_owned
                 .into_iter()
-                .map(|id| guard.blobs.contains_key(&id))
+                .map(|id| guard.blob_ids.contains(&id))
                 .collect())
         })
     }
@@ -987,7 +1046,7 @@ impl RawStorePort for WasmIdbRawStore {
                 .lock()
                 .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
             for id in ids_owned {
-                guard.blobs.remove(&id);
+                guard.blob_ids.remove(&id);
             }
             Ok(())
         });
@@ -1000,8 +1059,13 @@ impl RawStorePort for WasmIdbRawStore {
                 .mirror
                 .lock()
                 .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            Ok(guard.blobs.keys().copied().collect())
+            Ok(guard.blob_ids.iter().copied().collect())
         })
+    }
+
+    fn available_storage_bytes(&self) -> HalFuture<'_, Option<u64>> {
+        let fut = SendWrapper::new(async move { estimate_browser_available_bytes().await });
+        Box::pin(fut)
     }
 }
 
@@ -1052,8 +1116,27 @@ mod tests {
             Some(Bytes::from_static(b"hello-idb"))
         );
         assert_eq!(
+            store2
+                .has_blob_chunks(&[chunk_id, BlobChunkId::from_bytes([0x99; 32])])
+                .await
+                .expect("has_blob_chunks"),
+            vec![true, false]
+        );
+        assert_eq!(
+            store2.list_blob_chunk_ids().await.expect("list ids"),
+            vec![chunk_id]
+        );
+        assert_eq!(
             store2.get_blob_chunk(chunk_id).await.expect("get blob"),
             Some(Bytes::from_static(b"opaque-blob"))
+        );
+        store2
+            .delete_blob_chunks(&[chunk_id])
+            .await
+            .expect("delete blob");
+        assert_eq!(
+            store2.get_blob_chunk(chunk_id).await.expect("deleted"),
+            None
         );
     }
 }
