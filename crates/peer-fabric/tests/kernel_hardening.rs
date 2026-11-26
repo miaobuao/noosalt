@@ -425,6 +425,55 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
         &d_owner,
     );
     let c1_id = c1.control_id();
+    // Owner stages chunked HistorySeal BEFORE FreezeEpoch, then seals epoch 0 with a
+    // terminal certified FreezeEpoch. No further same-epoch control op is allowed afterwards.
+    let chunk_recs: Vec<node_substrate::RecordId> = Vec::new();
+    let seal_root = derive_history_seal_root(&[chunk_recs]);
+    let total_chunks = SealChunkCount::new(1).expect("nz");
+    let coord = SealChunkCoord::new(0, total_chunks).expect("coord");
+    let c_chunk = DomainControlRecordV1::sign(
+        c_dom,
+        Some(c1_id),
+        2,
+        0,
+        Some(p0_id),
+        DomainControlOp::SealHistoryChunk {
+            seal_root,
+            coord,
+            records: BoundedCanonicalSet::default(),
+        },
+        &d_owner,
+    );
+    let c_chunk_id = c_chunk.control_id();
+    let c_freeze = DomainControlRecordV1::sign_with_seal(
+        c_dom,
+        Some(c_chunk_id),
+        3,
+        0,
+        Some(p0_id),
+        DomainControlOp::FreezeEpoch {
+            designated_successor: Some(d_succ.device_ref()),
+        },
+        Some(HistorySealV1::Chunked {
+            seal_root,
+            total_chunks,
+        }),
+        &d_owner,
+    );
+    let c_freeze_id = c_freeze.control_id();
+    // Same-epoch control op AFTER FreezeEpoch MUST be hard-rejected!
+    let illegal_after_freeze = DomainControlRecordV1::sign(
+        c_dom,
+        Some(c_freeze_id),
+        4,
+        0,
+        Some(p0_id),
+        DomainControlOp::SetDomainMeta {
+            label: Some("Must Reject After FreezeEpoch".into()),
+            app_tag: None,
+        },
+        &d_owner,
+    );
 
     let p1 = DomainControlRecordV1::sign(
         p_dom,
@@ -437,6 +486,7 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
         },
         &d_parent,
     );
+    // Parent grants single-seat takeover to d_arb on the certified FreezeEpoch base `c_freeze_id`.
     let p2 = DomainControlRecordV1::sign(
         p_dom,
         Some(p1.control_id()),
@@ -446,54 +496,39 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
         DomainControlOp::AuthorizeChildTakeover {
             child_domain: c_dom,
             target_owner_epoch: NonZeroU64::MIN,
-            base_control: c1_id,
+            base_control: c_freeze_id,
             successor: d_arb.device_ref(),
         },
         &d_parent,
     );
     let p2_id = p2.control_id();
 
-    // DesignatedSuccessor claims epoch 1 and appends a label mutation in epoch 1
-    let take_succ = DomainControlRecordV1::sign_with_seal(
+    // Unilateral / wrong-device claim by advisory d_succ MUST be rejected; ONLY parent-authorized d_arb succeeds.
+    let take_wrong_succ = DomainControlRecordV1::sign_with_seal(
         c_dom,
-        Some(c1_id),
-        2,
+        Some(c_freeze_id),
+        4,
         1,
         Some(p2_id),
         DomainControlOp::ClaimTakeover {
-            proof: TakeoverProof::DesignatedSuccessor,
+            proof: TakeoverProof::new(p2_id),
         },
         Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
         &d_succ,
     );
-    let succ_meta = DomainControlRecordV1::sign(
-        c_dom,
-        Some(take_succ.control_id()),
-        3,
-        1,
-        Some(p2_id),
-        DomainControlOp::SetDomainMeta {
-            label: Some("Orphaned Successor Label".into()),
-            app_tag: None,
-        },
-        &d_succ,
-    );
     let take_arb = DomainControlRecordV1::sign_with_seal(
         c_dom,
-        Some(c1_id),
-        2,
+        Some(c_freeze_id),
+        4,
         1,
         Some(p2_id),
         DomainControlOp::ClaimTakeover {
-            proof: TakeoverProof::ParentArbitration {
-                parent_grant_control: p2_id,
-            },
+            proof: TakeoverProof::new(p2_id),
         },
         Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
         &d_arb,
     );
 
-    // Node A sees ParentArbitration directly; Node B sees DesignatedSuccessor + succ_meta, then ParentArbitration.
     let node_a = LocalNode::boot_from_store(
         d_arb.clone(),
         hub.register_endpoint(EndpointId::from_bytes([0xE1; 32])),
@@ -516,44 +551,119 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
         node_a.apply_user_control(uc.clone()).await.expect("a uc");
         node_b.apply_user_control(uc.clone()).await.expect("b uc");
     }
-    for dc in [&p0, &c0, &c1, &p1, &p2] {
+    // Order A: child FreezeEpoch arrives BEFORE parent revocation & grant.
+    for dc in [&p0, &c0, &c1, &c_chunk, &c_freeze] {
         node_a.apply_domain_control(dc.clone()).await.expect("a dc");
-        node_b.apply_domain_control(dc.clone()).await.expect("b dc");
     }
+    assert!(
+        node_a
+            .apply_domain_control(illegal_after_freeze.clone())
+            .await
+            .is_err(),
+        "FreezeEpoch MUST reject any subsequent same-epoch control op"
+    );
+    for dc in [&p1, &p2] {
+        node_a.apply_domain_control(dc.clone()).await.expect("a p");
+    }
+    assert!(
+        node_a
+            .apply_domain_control(take_wrong_succ.clone())
+            .await
+            .is_err(),
+        "wrong device (advisory d_succ != granted d_arb) MUST fail"
+    );
     node_a
         .apply_domain_control(take_arb.clone())
         .await
         .expect("a arb");
-    node_b
-        .apply_domain_control(take_succ)
-        .await
-        .expect("b succ");
-    node_b
-        .apply_domain_control(succ_meta)
-        .await
-        .expect("b meta");
+
+    // Order B: parent revocation & grant arrive BEFORE historical pre-revocation child ops (c1, c_chunk, c_freeze)!
+    for dc in [&p0, &c0, &p1, &p2, &c1, &c_chunk, &c_freeze] {
+        node_b.apply_domain_control(dc.clone()).await.expect("b dc");
+    }
+    assert!(
+        node_b
+            .apply_domain_control(illegal_after_freeze)
+            .await
+            .is_err()
+    );
+    assert!(node_b.apply_domain_control(take_wrong_succ).await.is_err());
     node_b.apply_domain_control(take_arb).await.expect("b arb");
 
     let sa = node_a.domain_state(c_dom).expect("sa").expect("sa");
     let sb = node_b.domain_state(c_dom).expect("sb").expect("sb");
     assert_eq!(sa.current_owner(), u_arb.user_id());
     assert_eq!(sb.current_owner(), u_arb.user_id());
-    assert_eq!(
-        sa.label(),
-        None,
-        "orphaned successor label must be rolled back"
-    );
-    assert_eq!(
-        sb.label(),
-        None,
-        "orphaned successor label must be rolled back"
-    );
     assert_eq!(sa.members(), sb.members());
     assert_eq!(sa.head(), sb.head());
 
-    // P1-6: Frozen child domain allows authorized takeover successor to stage SealHistoryChunk!
+    // Adversarial rollback check: child Owner removes u_arb in C1 (NO FreezeEpoch), parent
+    // revokes Owner in P1 and blindly grants takeover to u_arb on historical C0 -> MUST BE REJECTED
+    // in BOTH arrival orders (C1 before P1, and P1 before C1).
+    let c_dom_2 = AccessDomainId::from_bytes([0xC3; 32]);
+    let c2_gen = DomainControlRecordV1::sign(
+        c_dom_2,
+        None,
+        0,
+        0,
+        Some(p0_id),
+        DomainControlOp::Genesis {
+            spec: DomainGenesisV1 {
+                domain: c_dom_2,
+                visibility: DomainVisibility::PrivateEncrypted,
+                topology: DomainTopology::ManagedChild {
+                    parent_domain: p_dom,
+                    parent_control_anchor: p0_id,
+                },
+                founder: u_owner.user_id(),
+            },
+            initial_members: BTreeMap::from([(u_arb.user_id(), GrantableRole::Editor)]),
+        },
+        &d_owner,
+    );
+    let c2_gen_id = c2_gen.control_id();
+    let c2_rm_arb = DomainControlRecordV1::sign_with_seal(
+        c_dom_2,
+        Some(c2_gen_id),
+        1,
+        0,
+        Some(p0_id),
+        DomainControlOp::RemoveMember {
+            user: u_arb.user_id(),
+        },
+        Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+        &d_owner,
+    );
+    let p3_stale_grant = DomainControlRecordV1::sign(
+        p_dom,
+        Some(p2_id),
+        3,
+        0,
+        None,
+        DomainControlOp::AuthorizeChildTakeover {
+            child_domain: c_dom_2,
+            target_owner_epoch: NonZeroU64::MIN,
+            base_control: c2_gen_id,
+            successor: d_arb.device_ref(),
+        },
+        &d_parent,
+    );
+    let p3_id = p3_stale_grant.control_id();
+    let forged_rollback_takeover = DomainControlRecordV1::sign_with_seal(
+        c_dom_2,
+        Some(c2_gen_id),
+        1,
+        1,
+        Some(p3_id),
+        DomainControlOp::ClaimTakeover {
+            proof: TakeoverProof::new(p3_id),
+        },
+        Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+        &d_arb,
+    );
+
     let node_c = LocalNode::boot_from_store(
-        d_succ.clone(),
+        d_arb.clone(),
         hub.register_endpoint(EndpointId::from_bytes([0xE3; 32])),
         Arc::new(InMemoryRawStore::new()),
         Arc::new(InMemoryKey::from_seed([0xE3; 32])),
@@ -564,49 +674,32 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
     for uc in &ucs {
         node_c.apply_user_control(uc.clone()).await.expect("c uc");
     }
-    for dc in [&p0, &c0, &c1, &p1] {
+    // Even BEFORE seeing c2_rm_arb, uncertified base `c2_gen_id` MUST reject takeover!
+    for dc in [&p0, &c2_gen, &p1, &p2, &p3_stale_grant] {
         node_c.apply_domain_control(dc.clone()).await.expect("c dc");
     }
-    let chunk_recs: Vec<node_substrate::RecordId> = Vec::new();
-    let seal_root = derive_history_seal_root(&[chunk_recs]);
-    let total_chunks = SealChunkCount::new(1).expect("nz");
-    let coord = SealChunkCoord::new(0, total_chunks).expect("coord");
-    let seal_chunk = DomainControlRecordV1::sign(
-        c_dom,
-        Some(c1_id),
-        2,
-        0,
-        Some(p0_id),
-        DomainControlOp::SealHistoryChunk {
-            seal_root,
-            coord,
-            records: BoundedCanonicalSet::default(),
-        },
-        &d_succ,
+    assert!(
+        node_c
+            .apply_domain_control(forged_rollback_takeover.clone())
+            .await
+            .is_err(),
+        "uncertified historical base_control MUST be rejected even before C1 arrives"
     );
-    let chunk_cid = node_c
-        .apply_domain_control(seal_chunk)
-        .await
-        .expect("designated successor must be allowed to stage SealHistoryChunk on frozen child");
-    let chunked_takeover = DomainControlRecordV1::sign_with_seal(
-        c_dom,
-        Some(chunk_cid),
-        3,
-        1,
-        Some(p1.control_id()),
-        DomainControlOp::ClaimTakeover {
-            proof: TakeoverProof::DesignatedSuccessor,
-        },
-        Some(HistorySealV1::Chunked {
-            seal_root,
-            total_chunks,
-        }),
-        &d_succ,
-    );
+    // Historical pre-revocation C1 (anchored at P0) STILL replays cleanly after P1, preserving Frozen = true!
     node_c
-        .apply_domain_control(chunked_takeover)
+        .apply_domain_control(c2_rm_arb)
         .await
-        .expect("chunked takeover on frozen child must succeed");
+        .expect("historical pre-revocation C1 replays deterministically");
+    assert!(
+        node_c
+            .apply_domain_control(forged_rollback_takeover)
+            .await
+            .is_err(),
+        "revoked member u_arb MUST NEVER take over after C1 arrives"
+    );
+    let sc = node_c.domain_state(c_dom_2).expect("sc").expect("sc");
+    assert!(sc.is_frozen());
+    assert!(!sc.members().contains_key(&u_arb.user_id()));
 }
 
 #[tokio::test]

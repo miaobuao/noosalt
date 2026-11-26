@@ -1,7 +1,7 @@
 //! L1 AccessDomain primitive with single-level managed `parent_domain`,
 //! interval continuous membership check `(P_old, P_new]`, deterministic `Frozen`,
-//! two-tier seamless takeover (`DesignatedSuccessor` + parent blind single-seat
-//! `AuthorizeChildTakeover`), explicit `HistorySeal` record sets, permanent `DomainRoot`s,
+//! certified `FreezeEpoch` + unified parent single-seat `AuthorizeChildTakeover`,
+//! explicit `HistorySeal` record sets, permanent `DomainRoot`s,
 //! and fail-closed pre-rotation barrier.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -410,7 +410,7 @@ impl WireValue for WriteGrantSpec {
 
 /// Single unified takeover proof:
 /// every `ClaimTakeover` MUST reference the unique parent-chain `AuthorizeChildTakeover` grant.
-/// Unilateral Path A (`DesignatedSuccessor`) takeover is unrepresentable by type.
+/// Unilateral designated-successor takeover is unrepresentable by type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TakeoverProof {
     pub parent_grant_control: DomainControlId,
@@ -475,8 +475,8 @@ pub enum DomainControlOp {
     RevokeWriteGrant {
         grant_id: WriteGrantId,
     },
-    /// Optional advisory successor device preference hint for parent arbitration (P0-3:
-    /// carries ZERO independent takeover authority).
+    /// Optional advisory successor device preference hint for parent arbitration
+    /// (carries zero independent takeover authority).
     SetDesignatedSuccessor {
         successor: Option<DeviceRef>,
     },
@@ -488,7 +488,7 @@ pub enum DomainControlOp {
         successor: DeviceRef,
     },
     /// Executed on MANAGED child domain by the exact parent-authorized successor `DeviceRef`
-    /// building strictly on a certified terminal `FreezeEpoch` base (P0-2 + P0-3).
+    /// building strictly on a certified terminal `FreezeEpoch` base.
     /// Seals prior unsealed phases exclusively via `record.history_seal`.
     ClaimTakeover {
         proof: TakeoverProof,
@@ -523,7 +523,7 @@ pub enum DomainControlOp {
     },
     /// Explicit phase rotation & history seal (used on device retirement / manual key rotation, S3).
     RotatePhase,
-    /// Terminal managed-child freeze certifying a unique, non-rollbackable takeover base (P0-2):
+    /// Terminal managed-child freeze certifying a unique, non-rollbackable takeover base:
     /// atomically seals all prior unsealed phases via `record.history_seal`, freezes the child,
     /// and forbids any subsequent control op in the same `owner_epoch`.
     FreezeEpoch {
@@ -1017,7 +1017,7 @@ struct ControlEntry {
     parent_anchor: Option<DomainControlId>,
     owner_epoch: u64,
     designated_successor: Option<DeviceRef>,
-    /// True iff this entry is a terminal `DomainControlOp::FreezeEpoch` certified freeze base (P0-2).
+    /// True iff this entry is a terminal `DomainControlOp::FreezeEpoch` certified freeze base.
     is_freeze_base: bool,
 }
 
@@ -1034,7 +1034,7 @@ enum DomainTopologyState {
         frozen: bool,
         designated_successor: Option<DeviceRef>,
         owner_epoch: u64,
-        /// True once the current `owner_epoch` has been sealed by a terminal `FreezeEpoch` (P0-2).
+        /// True once the current `owner_epoch` has been sealed by a terminal `FreezeEpoch`.
         epoch_sealed_for_takeover: bool,
     },
 }
@@ -1598,7 +1598,7 @@ impl DomainState {
             return Err(KernelError::DeviceRetired);
         }
 
-        // Unified certified-freeze child takeover path (`ClaimTakeover`, LayeredKernel Rule 5).
+        // Unified certified-freeze child takeover path (`ClaimTakeover`).
         if let DomainControlOp::ClaimTakeover { proof } = record.op {
             if !replay_prefix && !user_state.is_device_active(record.author.device) {
                 return Err(KernelError::DeviceRetired);
@@ -1613,8 +1613,8 @@ impl DomainState {
             return Err(KernelError::InvalidControlChain);
         }
 
-        // Hard terminality after `FreezeEpoch` (P0-2): once an epoch is sealed as a certified
-        // freeze base, NO subsequent control record in the same `owner_epoch` is ever accepted!
+        // Hard terminality after `FreezeEpoch`: once an epoch is sealed as a certified
+        // freeze base, NO subsequent control record in the same `owner_epoch` is ever accepted.
         if self.is_epoch_sealed_for_takeover() {
             return Err(KernelError::DomainFrozen);
         }
@@ -2012,7 +2012,7 @@ impl DomainState {
             return Err(KernelError::InvalidControlChain);
         };
 
-        // Guard P0-2: Certified terminal `FreezeEpoch` head ONLY — ZERO historical suffix rollback!
+        // Certified terminal `FreezeEpoch` head ONLY — zero historical suffix rollback.
         if base_cid != self.head() || !is_epoch_sealed || !self.head_entry().is_freeze_base {
             return Err(KernelError::TakeoverBaseNotCertified);
         }
@@ -2056,7 +2056,7 @@ impl DomainState {
             return Err(KernelError::TakeoverUnauthorized);
         }
 
-        // Guard P0-3: Unified single mutual-exclusion point on parent linear control chain.
+        // Unified single mutual-exclusion point on parent linear control chain.
         let Some(target_epoch) = NonZeroU64::new(record.owner_epoch) else {
             return Err(KernelError::TakeoverUnauthorized);
         };
@@ -2368,7 +2368,7 @@ mod tests {
             assert!(child.effective_role(cand, Some(&parent)).is_none());
         }
 
-        // Exhaustive Unified Certified Takeover matrix (P0-2 + P0-3):
+        // Exhaustive Unified Certified Takeover matrix:
         // owner_revoked x has_freeze_base x grant_to_outsider x claimant
         for owner_revoked in [false, true] {
             for has_freeze_base in [false, true] {
@@ -2605,11 +2605,11 @@ mod tests {
         }
     }
 
-    /// P0-2 adversarial convergence test: child removes M in C1, parent revokes Owner in P1,
+    /// Adversarial convergence test: child removes M in C1, parent revokes Owner in P1,
     /// M submits stale C0 to blind parent admin -> MUST be rejected in BOTH arrival orders
     /// (`C1 before P1` and `P1 before C1`), and both replicas converge identically to Frozen(C1).
     #[test]
-    fn p0_2_historical_base_control_cannot_rollback_child_revocation_in_any_order() {
+    fn historical_base_control_cannot_rollback_child_revocation_in_any_order() {
         let parent_owner = UserId::from_bytes([1; 32]);
         let child_owner = UserId::from_bytes([2; 32]);
         let removed_m = UserId::from_bytes([3; 32]);
@@ -2736,11 +2736,16 @@ mod tests {
         );
 
         // Replica A: receives C1(remove M) BEFORE P1(revoke Owner), then M's takeover on C0
-        let mut pa = DomainState::from_genesis_verified(p_gen.clone(), p0, &users, None).expect("pa");
-        let mut ca = DomainState::from_genesis_verified(c_gen.clone(), c0, &users, Some(&pa)).expect("ca");
-        ca.apply_control_verified(c_rm_m.clone(), c1, &users, Some(&pa), false).expect("ca c1");
-        pa.apply_control_verified(p_rm_owner.clone(), p1, &users, None, false).expect("pa p1");
-        pa.apply_control_verified(p_blind_grant_m_on_c0.clone(), p2, &users, None, false).expect("pa p2");
+        let mut pa =
+            DomainState::from_genesis_verified(p_gen.clone(), p0, &users, None).expect("pa");
+        let mut ca =
+            DomainState::from_genesis_verified(c_gen.clone(), c0, &users, Some(&pa)).expect("ca");
+        ca.apply_control_verified(c_rm_m.clone(), c1, &users, Some(&pa), false)
+            .expect("ca c1");
+        pa.apply_control_verified(p_rm_owner.clone(), p1, &users, None, false)
+            .expect("pa p1");
+        pa.apply_control_verified(p_blind_grant_m_on_c0.clone(), p2, &users, None, false)
+            .expect("pa p2");
         assert!(ca.evaluate_parent_freeze(Some(&pa)));
         assert_eq!(
             ca.apply_control_verified(m_takeover_on_c0.clone(), c_take, &users, Some(&pa), false),
@@ -2750,8 +2755,10 @@ mod tests {
         // Replica B: receives P1 & P2 & M's takeover on C0 FIRST, then late historical C1(remove M)
         let mut pb = DomainState::from_genesis_verified(p_gen, p0, &users, None).expect("pb");
         let mut cb = DomainState::from_genesis_verified(c_gen, c0, &users, Some(&pb)).expect("cb");
-        pb.apply_control_verified(p_rm_owner, p1, &users, None, false).expect("pb p1");
-        pb.apply_control_verified(p_blind_grant_m_on_c0, p2, &users, None, false).expect("pb p2");
+        pb.apply_control_verified(p_rm_owner, p1, &users, None, false)
+            .expect("pb p1");
+        pb.apply_control_verified(p_blind_grant_m_on_c0, p2, &users, None, false)
+            .expect("pb p2");
         assert!(cb.evaluate_parent_freeze(Some(&pb)));
         // Even BEFORE C1 arrives, C0 is NOT a certified FreezeEpoch -> rejected immediately!
         assert_eq!(
@@ -2759,7 +2766,8 @@ mod tests {
             Err(KernelError::TakeoverBaseNotCertified)
         );
         // Late pre-revocation historical C1(anchor=P0) replays cleanly and keeps cb Frozen!
-        cb.apply_control_verified(c_rm_m, c1, &users, Some(&pb), false).expect("cb late c1");
+        cb.apply_control_verified(c_rm_m, c1, &users, Some(&pb), false)
+            .expect("cb late c1");
         assert!(cb.is_frozen());
 
         // Exact order-independent convergence: M removed, owner unchanged, both Frozen at C1!

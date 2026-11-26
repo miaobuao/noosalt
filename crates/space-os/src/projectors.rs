@@ -605,6 +605,12 @@ pub fn project_dir(
         origin_rid: RecordId,
     }
 
+    struct DirVersion {
+        height: u64,
+        name: DirEntryName,
+        retained_refs: Vec<RetentionRef>,
+    }
+
     let heights = compute_dag_heights(records);
     let scope_by_rid: BTreeMap<RecordId, RefScope> =
         records.iter().map(|r| (r.record_id, r.scope)).collect();
@@ -612,11 +618,9 @@ pub fn project_dir(
     let mut space_names: Vec<(u64, RecordId, SpaceName)> = Vec::new();
     let mut space_superseded: BTreeSet<RecordId> = BTreeSet::new();
     let mut meta_by_subkey: BTreeMap<SubkeyId, EntryMeta> = BTreeMap::new();
-    // Active (name-bearing) records per entry subkey: `(record_id -> (height, name, retained_refs))`
-    let mut versions_by_subkey: BTreeMap<
-        SubkeyId,
-        BTreeMap<RecordId, (u64, DirEntryName, Vec<RetentionRef>)>,
-    > = BTreeMap::new();
+    // Active (name-bearing) records per entry subkey
+    let mut versions_by_subkey: BTreeMap<SubkeyId, BTreeMap<RecordId, DirVersion>> =
+        BTreeMap::new();
     let mut superseded_by_subkey: BTreeMap<SubkeyId, BTreeSet<RecordId>> = BTreeMap::new();
 
     for rec in records {
@@ -674,12 +678,14 @@ pub fn project_dir(
                 if rec.plaintext.subkey() != Some(entry_subkey) {
                     continue;
                 }
-                let target_ref = RetentionRef::Object {
-                    domain: target_domain,
-                    object: target_object,
-                };
-                if !retained_refs.contains(&target_ref) {
-                    continue;
+                if target_domain == domain {
+                    let target_ref = RetentionRef::Object {
+                        domain: target_domain,
+                        object: target_object,
+                    };
+                    if !retained_refs.contains(&target_ref) {
+                        continue;
+                    }
                 }
                 let sid = entry_subkey.subkey_id(domain, dir_object);
                 // Deterministic metadata selection if duplicate CreateEntry ever appeared: lowest RecordId
@@ -706,20 +712,28 @@ pub fn project_dir(
                         }
                     })
                     .or_insert(candidate);
-                versions_by_subkey
-                    .entry(sid)
-                    .or_default()
-                    .insert(rec.record_id, (h, name, retained_refs));
+                versions_by_subkey.entry(sid).or_default().insert(
+                    rec.record_id,
+                    DirVersion {
+                        height: h,
+                        name,
+                        retained_refs,
+                    },
+                );
             }
             DirOpV1::RenameEntry { entry_subkey, name } => {
                 if rec.plaintext.subkey() != Some(entry_subkey) {
                     continue;
                 }
                 let sid = entry_subkey.subkey_id(domain, dir_object);
-                versions_by_subkey
-                    .entry(sid)
-                    .or_default()
-                    .insert(rec.record_id, (h, name, retained_refs));
+                versions_by_subkey.entry(sid).or_default().insert(
+                    rec.record_id,
+                    DirVersion {
+                        height: h,
+                        name,
+                        retained_refs,
+                    },
+                );
             }
             DirOpV1::RemoveEntry { entry_subkey } => {
                 if rec.plaintext.subkey() != Some(entry_subkey) {
@@ -747,10 +761,12 @@ pub fn project_dir(
             .get(&sid)
             .map(|vers| {
                 vers.iter()
-                    .filter(|(rid, (_, _, refs))| {
-                        sup.is_none_or(|s| !s.contains(rid)) && refs.contains(&expected_ref)
+                    .filter(|(rid, v)| {
+                        sup.is_none_or(|s| !s.contains(rid))
+                            && (meta.target_domain != domain
+                                || v.retained_refs.contains(&expected_ref))
                     })
-                    .map(|(rid, (h, name, _))| (*h, *rid, name.clone()))
+                    .map(|(rid, v)| (v.height, *rid, v.name.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -950,8 +966,22 @@ pub fn project_log(
         records.iter().map(|r| (r.record_id, r.scope)).collect();
 
     let mut buckets: BTreeMap<SubkeyId, EventBucket> = BTreeMap::new();
+    let mut superseded_by_subkey: BTreeMap<SubkeyId, BTreeSet<RecordId>> = BTreeMap::new();
 
     for rec in records {
+        // Unconditionally mirror L1 Same-Scope Parent Supersession BEFORE decoding `LogPayloadV1`
+        // so corrupt/mismatched records in `RefScope::Subkey(sid)` still consume their same-scope
+        // parents and guarantee `L4 visible ⊆ L1 retained`.
+        if let RefScope::Subkey(sid) = rec.scope {
+            let expected_scope = RefScope::Subkey(sid);
+            let sup = superseded_by_subkey.entry(sid).or_default();
+            for &p in rec.signed.context.parents.iter() {
+                if scope_by_rid.get(&p) == Some(&expected_scope) {
+                    sup.insert(p);
+                }
+            }
+        }
+
         let RecordBodyV1::Append {
             payload: RecordPayloadV1::Inline(bytes),
         } = rec.plaintext.body()
@@ -1001,7 +1031,6 @@ pub fn project_log(
                     continue;
                 }
                 let sid = target_subkey.subkey_id(domain, log_object);
-                let expected_scope = RefScope::Subkey(sid);
                 let bucket = buckets.entry(sid).or_insert_with(|| EventBucket {
                     claim: target_subkey,
                     origin_epoch: rec.plaintext.storage_epoch(),
@@ -1013,11 +1042,6 @@ pub fn project_log(
                     superseded: BTreeSet::new(),
                 });
                 bucket.all_rids.insert(rec.record_id);
-                for &p in rec.signed.context.parents.iter() {
-                    if scope_by_rid.get(&p) == Some(&expected_scope) {
-                        bucket.superseded.insert(p);
-                    }
-                }
                 match op {
                     LogMutationOp::Edit(new_body) => {
                         bucket.content_versions.push((
@@ -1036,7 +1060,10 @@ pub fn project_log(
     }
 
     let mut ordered: Vec<(StorageEpoch, u64, RecordId, LogEventView)> = Vec::new();
-    for (sid, bucket) in buckets {
+    for (sid, mut bucket) in buckets {
+        if let Some(sup) = superseded_by_subkey.get(&sid) {
+            bucket.superseded.extend(sup.iter().copied());
+        }
         let active_ids: Vec<RecordId> = bucket
             .all_rids
             .iter()
@@ -1106,5 +1133,258 @@ pub fn project_log(
 
     LogProjection {
         events: ordered.into_iter().map(|(_, _, _, v)| v).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peer_fabric::{
+        BoundedCanonicalSet, DeviceIdentity, DomainControlId, InlinePayload, MAX_MERGEABLE_PARENTS,
+        MAX_RETAINED_REFS_PER_RECORD, ObjectNonce, PhaseSecret, RecordContextV1, RecordPlaintextV1,
+        SignedRecordV1, UserIdentity,
+    };
+
+    struct TestFixture {
+        domain: AccessDomainId,
+        object: ObjectId,
+        dev: DeviceIdentity,
+        phase: DomainControlId,
+        secret: PhaseSecret,
+    }
+
+    impl TestFixture {
+        fn open_append(
+            &self,
+            parents: Vec<RecordId>,
+            subkey: SubkeyClaimV1,
+            inline_bytes: Vec<u8>,
+            retained_refs: Vec<RetentionRef>,
+            nonce_byte: u8,
+        ) -> OpenedRecord {
+            let pt = RecordPlaintextV1::append(
+                StorageEpoch(100 + u32::from(nonce_byte)),
+                Some(subkey),
+                RecordPayloadV1::Inline(InlinePayload::new(inline_bytes).expect("inline")),
+                BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::try_new(
+                    retained_refs,
+                )
+                .expect("refs"),
+            )
+            .expect("pt");
+            let ctx = RecordContextV1 {
+                domain: self.domain,
+                object: self.object,
+                author: self.dev.device_ref(),
+                policy_phase: self.phase,
+                parents:
+                    BoundedCanonicalSet::<RecordId, { MAX_MERGEABLE_PARENTS as usize }>::try_new(
+                        parents,
+                    )
+                    .expect("parents"),
+                write_grant: None,
+            };
+            let signed = SignedRecordV1::seal_and_sign(
+                ctx,
+                &pt,
+                &self.secret,
+                ObjectNonce::from_bytes([nonce_byte; 24]),
+                &self.dev,
+            )
+            .expect("seal");
+            let record_id = signed.record_id();
+            let scope = RefScope::Subkey(subkey.subkey_id(self.domain, self.object));
+            OpenedRecord {
+                record_id,
+                signed,
+                plaintext: pt,
+                scope,
+                causal_height: u64::from(nonce_byte),
+            }
+        }
+    }
+
+    #[test]
+    fn project_dir_unconditionally_consumes_same_scope_parents_even_on_invalid_op() {
+        let user = UserIdentity::from_seed([0x71; 32]);
+        let dev = DeviceIdentity::from_seed(user.user_id(), [0x72; 32]);
+        let domain = AccessDomainId::from_bytes([0x73; 32]);
+        let dir_obj = ObjectId::from_bytes([0x74; 32]);
+        let target_obj = ObjectId::from_bytes([0x75; 32]);
+        let fix = TestFixture {
+            domain,
+            object: dir_obj,
+            dev,
+            phase: DomainControlId::from_bytes([0x76; 32]),
+            secret: PhaseSecret::from_bytes([0x77; 32]),
+        };
+        let claim = SubkeyClaimV1 {
+            owner_user: user.user_id(),
+            nonce: [0x78; 32],
+        };
+        let other_claim = SubkeyClaimV1 {
+            owner_user: user.user_id(),
+            nonce: [0x79; 32],
+        };
+        let target_ref = RetentionRef::Object {
+            domain,
+            object: target_obj,
+        };
+
+        let create_rec = fix.open_append(
+            vec![],
+            claim,
+            DirOpV1::CreateEntry {
+                entry_subkey: claim,
+                name: DirEntryName::parse("report.txt").expect("name"),
+                target_domain: domain,
+                target_object: target_obj,
+                kind: NodeKind::File,
+                flags: NodeFlags::NONE,
+            }
+            .to_canonical_bytes(),
+            vec![target_ref.clone()],
+            1,
+        );
+        assert_eq!(
+            project_dir(domain, dir_obj, std::slice::from_ref(&create_rec))
+                .entries
+                .len(),
+            1
+        );
+
+        // Case 1: Byzantine successor in SAME subkey scope carrying malformed DirOpV1 CBOR
+        // (e.g. illegal entry name "../evil") and empty retained_refs!
+        // L1 has already superseded `create_rec` and released `target_ref`; L4 MUST NOT keep it visible!
+        let mut bad_name_enc = Encoder::default();
+        bad_name_enc.array(4);
+        SchemaVersion.encode(&mut bad_name_enc);
+        bad_name_enc.unsigned(1); // RenameEntry
+        claim.encode(&mut bad_name_enc);
+        bad_name_enc.text("../evil");
+        let bad_name_rec = fix.open_append(
+            vec![create_rec.record_id],
+            claim,
+            bad_name_enc.into_bytes(),
+            vec![],
+            2,
+        );
+        assert!(
+            project_dir(domain, dir_obj, &[create_rec.clone(), bad_name_rec])
+                .entries
+                .is_empty(),
+            "invalid DirEntryName successor must still supersede same-scope parent so L4 visible ⊆ L1 retained"
+        );
+
+        // Case 2: Byzantine successor with mismatched inner `entry_subkey` and empty retained_refs.
+        let mismatched_rec = fix.open_append(
+            vec![create_rec.record_id],
+            claim,
+            DirOpV1::RenameEntry {
+                entry_subkey: other_claim,
+                name: DirEntryName::parse("hijack.txt").expect("name"),
+            }
+            .to_canonical_bytes(),
+            vec![],
+            3,
+        );
+        assert!(
+            project_dir(domain, dir_obj, &[create_rec.clone(), mismatched_rec])
+                .entries
+                .is_empty(),
+            "mismatched entry_subkey successor must still supersede same-scope parent"
+        );
+
+        // Case 3: Byzantine `RenameEntry` with valid name & subkey, but OMITTING `RetentionRef::Object`.
+        let unretained_rename = fix.open_append(
+            vec![create_rec.record_id],
+            claim,
+            DirOpV1::RenameEntry {
+                entry_subkey: claim,
+                name: DirEntryName::parse("dangling.txt").expect("name"),
+            }
+            .to_canonical_bytes(),
+            vec![],
+            4,
+        );
+        assert!(
+            project_dir(domain, dir_obj, &[create_rec.clone(), unretained_rename])
+                .entries
+                .is_empty(),
+            "RenameEntry omitting target RetentionRef::Object must NOT remain visible"
+        );
+
+        // Case 4: Legitimate RenameEntry preserving target_ref DOES remain visible with updated name!
+        let valid_rename = fix.open_append(
+            vec![create_rec.record_id],
+            claim,
+            DirOpV1::RenameEntry {
+                entry_subkey: claim,
+                name: DirEntryName::parse("renamed.txt").expect("name"),
+            }
+            .to_canonical_bytes(),
+            vec![target_ref],
+            5,
+        );
+        let projected = project_dir(domain, dir_obj, &[create_rec, valid_rename]);
+        assert_eq!(projected.entries.len(), 1);
+        assert_eq!(projected.entries[0].name, "renamed.txt");
+    }
+
+    #[test]
+    fn project_log_unconditionally_consumes_same_scope_parents_even_on_corrupt_cbor() {
+        let user = UserIdentity::from_seed([0x81; 32]);
+        let dev = DeviceIdentity::from_seed(user.user_id(), [0x82; 32]);
+        let domain = AccessDomainId::from_bytes([0x83; 32]);
+        let log_obj = ObjectId::from_bytes([0x84; 32]);
+        let attach_obj = ObjectId::from_bytes([0x85; 32]);
+        let fix = TestFixture {
+            domain,
+            object: log_obj,
+            dev,
+            phase: DomainControlId::from_bytes([0x86; 32]),
+            secret: PhaseSecret::from_bytes([0x87; 32]),
+        };
+        let claim = SubkeyClaimV1 {
+            owner_user: user.user_id(),
+            nonce: [0x88; 32],
+        };
+        let attach_ref = RetentionRef::Object {
+            domain,
+            object: attach_obj,
+        };
+
+        let append_rec = fix.open_append(
+            vec![],
+            claim,
+            LogPayloadV1::AppendEvent {
+                event_subkey: claim,
+                body: b"hello with attachment".to_vec(),
+            }
+            .to_canonical_bytes(),
+            vec![attach_ref],
+            1,
+        );
+        assert_eq!(
+            project_log(domain, log_obj, std::slice::from_ref(&append_rec))
+                .events
+                .len(),
+            1
+        );
+
+        // Corrupt successor in same subkey scope releases `attach_ref` in L1 -> must consume `append_rec` in L4!
+        let corrupt_successor = fix.open_append(
+            vec![append_rec.record_id],
+            claim,
+            vec![0xFF, 0xFE, 0xFD],
+            vec![],
+            2,
+        );
+        assert!(
+            project_log(domain, log_obj, &[append_rec, corrupt_successor])
+                .events
+                .is_empty(),
+            "corrupt LogPayloadV1 successor must still supersede same-scope parent"
+        );
     }
 }

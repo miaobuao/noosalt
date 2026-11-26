@@ -52,6 +52,10 @@ pub enum NodeError {
     Locked,
     SessionNotFound,
     QuotaExceeded,
+    /// Storage write or `flush_durable` returned an error after a commit may have reached disk.
+    /// All further state writes and GC sweeps are hard-blocked until
+    /// `LocalNode::recover_from_store()` reconciles memory against `RawStorePort`.
+    IndeterminateCommit(String),
 }
 
 impl From<KernelError> for NodeError {
@@ -106,9 +110,11 @@ impl FabricKvOp {
 }
 
 /// Scoped L3 KV handle restricting reads and writes to `KvNamespace::Fabric`.
+/// Shares `LocalNode`'s `commit_latch` so indeterminate commit state blocks all `FabricKv` writes too.
 #[derive(Clone)]
 pub struct FabricKv {
     store: Arc<dyn RawStorePort>,
+    commit_latch: Arc<Mutex<Option<String>>>,
 }
 
 impl FabricKv {
@@ -117,9 +123,26 @@ impl FabricKv {
     }
 
     pub async fn commit(&self, ops: Vec<FabricKvOp>) -> Result<(), NodeError> {
+        if let Ok(guard) = self.commit_latch.lock()
+            && let Some(reason) = guard.as_ref()
+        {
+            return Err(NodeError::IndeterminateCommit(reason.clone()));
+        }
         let kv_ops = ops.into_iter().map(FabricKvOp::into_kv_op).collect();
-        self.store.commit_batch(kv_ops).await?;
-        self.store.flush_durable().await?;
+        if let Err(err) = self.store.commit_batch(kv_ops).await {
+            let msg = format!("fabric commit_batch indeterminate: {err}");
+            if let Ok(mut guard) = self.commit_latch.lock() {
+                *guard = Some(msg.clone());
+            }
+            return Err(NodeError::IndeterminateCommit(msg));
+        }
+        if let Err(err) = self.store.flush_durable().await {
+            let msg = format!("fabric flush_durable indeterminate: {err}");
+            if let Ok(mut guard) = self.commit_latch.lock() {
+                *guard = Some(msg.clone());
+            }
+            return Err(NodeError::IndeterminateCommit(msg));
+        }
         Ok(())
     }
 
@@ -665,8 +688,11 @@ pub struct LocalNode {
     store: Arc<dyn RawStorePort>,
     key_port: Arc<dyn KeyPort>,
     env: Arc<dyn EnvPort>,
-    /// Single Async Write/Sweep Serialization Gate (P0-1 + P1-4.4).
+    /// Single Async Write/Sweep Serialization Gate.
     write_sweep_gate: AsyncMutex<()>,
+    /// `IndeterminateCommit` fault latch: when `Some(reason)`, all writes and GC sweeps are
+    /// hard-rejected until `recover_from_store()` reconciles memory against `RawStorePort`.
+    commit_latch: Arc<Mutex<Option<String>>>,
     inner: Mutex<NodeKernelState>,
 }
 
@@ -942,6 +968,7 @@ impl LocalNode {
             key_port,
             env,
             write_sweep_gate: AsyncMutex::new(()),
+            commit_latch: Arc::new(Mutex::new(None)),
             inner: Mutex::new(NodeKernelState {
                 lifecycle,
                 store_id,
@@ -952,6 +979,164 @@ impl LocalNode {
                 quota: ChunkQuotaLedger::from_existing(chunk_physical_sizes),
             }),
         }))
+    }
+
+    /// Returns `true` when a prior persistence write/flush failed with an indeterminate outcome
+    /// and `recover_from_store()` must be called before any further writes or GC sweeps.
+    pub fn is_commit_indeterminate(&self) -> bool {
+        self.commit_latch
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(true)
+    }
+
+    fn check_commit_healthy(&self) -> Result<(), NodeError> {
+        let guard = self
+            .commit_latch
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("commit latch poisoned".into())))?;
+        if let Some(reason) = guard.as_ref() {
+            return Err(NodeError::IndeterminateCommit(reason.clone()));
+        }
+        Ok(())
+    }
+
+    fn latch_indeterminate(&self, reason: String) -> NodeError {
+        if let Ok(mut guard) = self.commit_latch.lock() {
+            *guard = Some(reason.clone());
+        }
+        NodeError::IndeterminateCommit(reason)
+    }
+
+    async fn persist_batch_durable(&self, ops: Vec<KvWriteOp>) -> Result<(), NodeError> {
+        self.check_commit_healthy()?;
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if let Err(err) = self.store.commit_batch(ops).await {
+            return Err(self.latch_indeterminate(format!("commit_batch failed: {err}")));
+        }
+        if let Err(err) = self.store.flush_durable().await {
+            return Err(
+                self.latch_indeterminate(format!("flush_durable failed after commit_batch: {err}"))
+            );
+        }
+        Ok(())
+    }
+
+    async fn flush_durable_guarded(&self) -> Result<(), NodeError> {
+        self.check_commit_healthy()?;
+        if let Err(err) = self.store.flush_durable().await {
+            return Err(self.latch_indeterminate(format!("flush_durable failed: {err}")));
+        }
+        Ok(())
+    }
+
+    /// Reconciles in-memory `Kernel`, `next_commit_seq`, `RetentionPinRoot`, and physical chunk
+    /// accounting against the authoritative state in `RawStorePort` after an `IndeterminateCommit`
+    /// error. Clears the indeterminate latch ONLY after a fresh `flush_durable`
+    /// and complete deterministic replay succeed.
+    pub async fn recover_from_store(&self) -> Result<(), NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        // 1. Establish a durable barrier on whatever is currently persisted in RawStorePort.
+        self.store.flush_durable().await?;
+
+        let (store_id, boot_epoch, master_key_opt, prev_quota_limit) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let mk = match &guard.lifecycle {
+                NodeLifecycle::Unlocked(st) => Some(st.master_key.clone()),
+                NodeLifecycle::Uninitialized | NodeLifecycle::Locked => None,
+            };
+            (
+                guard.store_id,
+                guard.boot_epoch,
+                mk,
+                guard.quota.physical_quota_bytes,
+            )
+        };
+
+        // 2. Replay authoritative NS_KERNEL_LOG in exact monotonic commit_seq order.
+        let mut kernel = Kernel::default();
+        let mut max_seq: u64 = 0;
+        let log_entries = Self::scan_all_ns(&self.store, NS_KERNEL_LOG).await?;
+        for (key, val) in log_entries {
+            if key.len() == 8 {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(&key);
+                max_seq = max_seq.max(u64::from_be_bytes(arr));
+            }
+            match KernelLogEntryV1::decode_bytes(&val)? {
+                KernelLogEntryV1::UserControl(r) => {
+                    kernel.apply_user_control(r)?;
+                }
+                KernelLogEntryV1::DomainControl(r) => {
+                    let _ = kernel.apply_domain_control(r)?;
+                }
+                KernelLogEntryV1::PhaseSecret {
+                    domain,
+                    phase,
+                    sealed,
+                } => {
+                    if let Some(mk) = master_key_opt.as_ref() {
+                        let secret = unseal_phase_secret(mk, &store_id, domain, phase, &sealed)?;
+                        kernel.register_phase_secret(domain, phase, secret)?;
+                    }
+                }
+                KernelLogEntryV1::AdmittedRecord(r) => {
+                    if master_key_opt.is_some() {
+                        let _ = kernel.accept_record(r, AdmissionOrigin::Remote);
+                    }
+                }
+                KernelLogEntryV1::LocalWork(w) => {
+                    kernel.restore_local_work(w);
+                }
+            }
+        }
+
+        // 3. Reconstruct durable RetentionPinRoot from NS_RETENTION_PIN.
+        let now_mono = self.env.monotonic_ms();
+        for (_key, val) in Self::scan_all_ns(&self.store, NS_RETENTION_PIN).await? {
+            let mut pin = decode_retention_pin(&val)?;
+            if pin.remaining_ttl_ms > 0 {
+                if pin.checkpoint_boot_epoch != boot_epoch {
+                    pin.reanchor(boot_epoch, now_mono);
+                }
+                let _ = kernel.restore_retention_pin(pin);
+            }
+        }
+
+        // 4. Reconstruct physical chunk accounting & preserve configured quota ceiling.
+        let mut chunk_physical_sizes = BTreeMap::new();
+        for cid in self.store.list_blob_chunk_ids().await? {
+            if let Some(raw) = self.store.get_blob_chunk(cid).await? {
+                chunk_physical_sizes.insert(cid, raw.len() as u64);
+            }
+        }
+        let mut rebuilt_quota = ChunkQuotaLedger::from_existing(chunk_physical_sizes);
+        rebuilt_quota.set_quota(prev_quota_limit);
+
+        // 5. Commit reconciled state and release indeterminate latch atomically.
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            if let NodeLifecycle::Unlocked(st) = &mut guard.lifecycle {
+                st.blob_sessions.clear();
+                st.dedup_index.clear();
+            }
+            guard.kernel = kernel;
+            guard.next_commit_seq = max_seq.saturating_add(1);
+            guard.quota = rebuilt_quota;
+            guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        }
+        if let Ok(mut latch) = self.commit_latch.lock() {
+            *latch = None;
+        }
+        Ok(())
     }
 
     async fn scan_all_ns(
@@ -986,6 +1171,7 @@ impl LocalNode {
     pub fn fabric_kv(&self) -> FabricKv {
         FabricKv {
             store: Arc::clone(&self.store),
+            commit_latch: Arc::clone(&self.commit_latch),
         }
     }
 
@@ -1060,6 +1246,8 @@ impl LocalNode {
 
     /// Seals and durably writes a local KV entry under the node master key in kernel-private `NS_SEALED_LOCAL_KV`.
     pub async fn put_sealed_local_kv(&self, key: &[u8], value: &[u8]) -> Result<(), NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         let (master_key, store_id) = {
             let guard = self
                 .inner
@@ -1078,19 +1266,19 @@ impl LocalNode {
         enc.array(2);
         SchemaVersion.encode(&mut enc);
         boxed.encode(&mut enc);
-        self.store
-            .commit_batch(vec![KvWriteOp::Put {
-                ns: NS_SEALED_LOCAL_KV,
-                key: key.to_vec(),
-                value: Bytes::from(enc.into_bytes()),
-            }])
-            .await?;
-        self.store.flush_durable().await?;
+        self.persist_batch_durable(vec![KvWriteOp::Put {
+            ns: NS_SEALED_LOCAL_KV,
+            key: key.to_vec(),
+            value: Bytes::from(enc.into_bytes()),
+        }])
+        .await?;
         Ok(())
     }
 
     /// Deletes a local KV entry from kernel-private `NS_SEALED_LOCAL_KV`.
     pub async fn delete_sealed_local_kv(&self, key: &[u8]) -> Result<(), NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         {
             let guard = self
                 .inner
@@ -1098,13 +1286,11 @@ impl LocalNode {
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
             let _ = guard.unlocked()?;
         }
-        self.store
-            .commit_batch(vec![KvWriteOp::Delete {
-                ns: NS_SEALED_LOCAL_KV,
-                key: key.to_vec(),
-            }])
-            .await?;
-        self.store.flush_durable().await?;
+        self.persist_batch_durable(vec![KvWriteOp::Delete {
+            ns: NS_SEALED_LOCAL_KV,
+            key: key.to_vec(),
+        }])
+        .await?;
         Ok(())
     }
 
@@ -1159,6 +1345,7 @@ impl LocalNode {
         device_seed: [u8; 32],
     ) -> Result<DeviceIdentity, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         // P0-4: Refuse identity initialization on ANY already-initialized node (even while locked!).
         if self
             .store
@@ -1233,8 +1420,7 @@ impl LocalNode {
             });
             seq = seq.saturating_add(1);
         }
-        self.store.commit_batch(ops).await?;
-        self.store.flush_durable().await?;
+        self.persist_batch_durable(ops).await?;
 
         let mut guard = self
             .inner
@@ -1263,6 +1449,7 @@ impl LocalNode {
         domains: Vec<replica_kernel::DomainBootstrapBundle>,
     ) -> Result<DeviceIdentity, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         // P0-4: Refuse adopting a new identity on ANY already-initialized node (even while locked!).
         if self
             .store
@@ -1380,8 +1567,7 @@ impl LocalNode {
             }
         }
 
-        self.store.commit_batch(ops).await?;
-        self.store.flush_durable().await?;
+        self.persist_batch_durable(ops).await?;
 
         let mut guard = self
             .inner
@@ -1407,6 +1593,7 @@ impl LocalNode {
         op: replica_kernel::UserControlOp,
     ) -> Result<UserControlRecordV1, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         let (device, mut staged, commit_seq, next_user_seq) = {
             let guard = self
                 .inner
@@ -1423,14 +1610,12 @@ impl LocalNode {
         staged.apply_user_control(record.clone())?;
 
         let value = Bytes::from(KernelLogEntryV1::UserControl(record.clone()).encode_bytes());
-        self.store
-            .commit_batch(vec![KvWriteOp::Put {
-                ns: NS_KERNEL_LOG,
-                key: commit_seq.to_be_bytes().to_vec(),
-                value,
-            }])
-            .await?;
-        self.store.flush_durable().await?;
+        self.persist_batch_durable(vec![KvWriteOp::Put {
+            ns: NS_KERNEL_LOG,
+            key: commit_seq.to_be_bytes().to_vec(),
+            value,
+        }])
+        .await?;
 
         let mut guard = self
             .inner
@@ -1667,6 +1852,7 @@ impl LocalNode {
 
     pub async fn apply_user_control(&self, record: UserControlRecordV1) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         let (mut staged, seq) = {
             let guard = self
                 .inner
@@ -1677,14 +1863,12 @@ impl LocalNode {
         staged.apply_user_control(record.clone())?;
 
         let value = Bytes::from(KernelLogEntryV1::UserControl(record).encode_bytes());
-        self.store
-            .commit_batch(vec![KvWriteOp::Put {
-                ns: NS_KERNEL_LOG,
-                key: seq.to_be_bytes().to_vec(),
-                value,
-            }])
-            .await?;
-        self.store.flush_durable().await?;
+        self.persist_batch_durable(vec![KvWriteOp::Put {
+            ns: NS_KERNEL_LOG,
+            key: seq.to_be_bytes().to_vec(),
+            value,
+        }])
+        .await?;
 
         let mut guard = self
             .inner
@@ -1710,6 +1894,7 @@ impl LocalNode {
         fabric_ops: Vec<FabricKvOp>,
     ) -> Result<DomainControlId, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         let (mut staged, seq) = {
             let guard = self
                 .inner
@@ -1727,8 +1912,7 @@ impl LocalNode {
             key: seq.to_be_bytes().to_vec(),
             value,
         });
-        self.store.commit_batch(kv_ops).await?;
-        self.store.flush_durable().await?;
+        self.persist_batch_durable(kv_ops).await?;
 
         let mut guard = self
             .inner
@@ -1787,6 +1971,7 @@ impl LocalNode {
         fabric_ops: Vec<FabricKvOp>,
     ) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         let (mut staged, seq, master_key, store_id) = {
             let guard = self
                 .inner
@@ -1820,8 +2005,7 @@ impl LocalNode {
             key: seq.to_be_bytes().to_vec(),
             value,
         });
-        self.store.commit_batch(kv_ops).await?;
-        self.store.flush_durable().await?;
+        self.persist_batch_durable(kv_ops).await?;
 
         let mut guard = self
             .inner
@@ -1860,6 +2044,7 @@ impl LocalNode {
         ops_for_outcome: impl FnOnce(&AcceptOutcome) -> Vec<FabricKvOp>,
     ) -> Result<AcceptOutcome, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         let (mut staged, seq) = {
             let guard = self
                 .inner
@@ -1900,8 +2085,7 @@ impl LocalNode {
         }
 
         if !kv_ops.is_empty() {
-            self.store.commit_batch(kv_ops).await?;
-            self.store.flush_durable().await?;
+            self.persist_batch_durable(kv_ops).await?;
         }
 
         let mut guard = self
@@ -1928,6 +2112,7 @@ impl LocalNode {
         fabric_ops: Vec<FabricKvOp>,
     ) -> Result<RetentionPinReceipt, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
 
         // Verify ALL requested chunks physically exist in RawStorePort!
         let chunk_list: Vec<BlobChunkId> = req.protected_chunks.iter().copied().collect();
@@ -1966,8 +2151,7 @@ impl LocalNode {
             key: req.pin_id.as_bytes().to_vec(),
             value: encoded,
         });
-        self.store.commit_batch(kv_ops).await?;
-        self.store.flush_durable().await?;
+        self.persist_batch_durable(kv_ops).await?;
 
         let mut guard = self
             .inner
@@ -1990,6 +2174,7 @@ impl LocalNode {
         fabric_ops: Vec<FabricKvOp>,
     ) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         let mut staged = {
             let guard = self
                 .inner
@@ -2005,8 +2190,7 @@ impl LocalNode {
             ns: NS_RETENTION_PIN,
             key: pin_id.as_bytes().to_vec(),
         });
-        self.store.commit_batch(kv_ops).await?;
-        self.store.flush_durable().await?;
+        self.persist_batch_durable(kv_ops).await?;
 
         let mut guard = self
             .inner
@@ -2026,6 +2210,7 @@ impl LocalNode {
         fabric_ops: Vec<FabricKvOp>,
     ) -> Result<usize, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         let now_mono = self.env.monotonic_ms();
         let (mut staged, boot_epoch) = {
             let guard = self
@@ -2054,8 +2239,7 @@ impl LocalNode {
         }
 
         if !kv_ops.is_empty() {
-            self.store.commit_batch(kv_ops).await?;
-            self.store.flush_durable().await?;
+            self.persist_batch_durable(kv_ops).await?;
         }
 
         let mut guard = self
@@ -2072,6 +2256,7 @@ impl LocalNode {
     /// Periodically persists monotonically elapsed TTL checkpoints for active `RetentionPin`s.
     pub async fn checkpoint_retention_pins(&self) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         let now_mono = self.env.monotonic_ms();
         let (mut staged, boot_epoch) = {
             let guard = self
@@ -2090,8 +2275,7 @@ impl LocalNode {
             })
             .collect();
         if !kv_ops.is_empty() {
-            self.store.commit_batch(kv_ops).await?;
-            self.store.flush_durable().await?;
+            self.persist_batch_durable(kv_ops).await?;
         }
         let mut guard = self
             .inner
@@ -2113,6 +2297,7 @@ impl LocalNode {
         fabric_ops: Vec<FabricKvOp>,
     ) -> Result<(BlobChunkId, RetentionPinReceipt), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         let chunk_id = BlobChunkId::from_bytes(*derive_content_hash(&bytes).as_bytes());
         let added_physical = bytes.len() as u64;
 
@@ -2152,30 +2337,13 @@ impl LocalNode {
             value: encoded_pin,
         });
 
-        // Persist opaque chunk + RetentionPin + FabricKv + flush_durable FIRST; rollback new chunk on error!
+        // Persist opaque chunk + RetentionPin + FabricKv + flush_durable FIRST.
+        // Once commit_batch is attempted, NEVER delete the chunk on flush_durable error
+        // (the pin may already be committed on disk); latch IndeterminateCommit until recovery.
         if is_new_chunk {
             self.store.put_blob_chunk(chunk_id, bytes).await?;
         }
-        if let Err(err) = self.store.commit_batch(kv_ops).await {
-            if is_new_chunk {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort rollback of unreferenced new chunk on failed commit_batch"
-                )]
-                let _ = self.store.delete_blob_chunks(&[chunk_id]).await;
-            }
-            return Err(err.into());
-        }
-        if let Err(err) = self.store.flush_durable().await {
-            if is_new_chunk {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort rollback of unreferenced new chunk on failed flush_durable"
-                )]
-                let _ = self.store.delete_blob_chunks(&[chunk_id]).await;
-            }
-            return Err(err.into());
-        }
+        self.persist_batch_durable(kv_ops).await?;
 
         let mut guard = self
             .inner
@@ -2668,8 +2836,9 @@ impl LocalNode {
 
         let blob_ref = BlobRef::new(active.domain, active.chunks)?;
 
-        // Persist final tail chunks + durability barrier covering all chunks FIRST, rolling back
-        // newly persisted tail chunks if any write or flush fails!
+        // Persist final tail chunks + durability barrier covering all chunks FIRST.
+        // On flush_durable error, latch IndeterminateCommit instead of continuing on stale memory.
+        self.check_commit_healthy()?;
         let mut written_tail_ids: Vec<BlobChunkId> = Vec::new();
         for (desc, raw) in &final_new_writes {
             if let Err(err) = self
@@ -2688,16 +2857,7 @@ impl LocalNode {
             }
             written_tail_ids.push(desc.chunk_id());
         }
-        if let Err(err) = self.store.flush_durable().await {
-            if !written_tail_ids.is_empty() {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort rollback of unreferenced tail chunks on flush_durable error"
-                )]
-                let _ = self.store.delete_blob_chunks(&written_tail_ids).await;
-            }
-            return Err(err.into());
-        }
+        self.flush_durable_guarded().await?;
 
         // Only AFTER flush_durable succeeds: commit in-memory dedup, stats, AND finalize ObjectLease!
         let lease_chunks: BTreeSet<BlobChunkId> = blob_ref.chunk_ids().into_iter().collect();
@@ -2818,6 +2978,7 @@ impl LocalNode {
 
     pub async fn put_raw_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         let obj = CipherObjectV1::from_canonical_bytes(&bytes).map_err(KernelError::from)?;
         if obj.id() != id {
             return Err(KernelError::Core(replica_kernel::CoreError::AeadDecryptFailed).into());
@@ -2833,7 +2994,7 @@ impl LocalNode {
             }
         }
         self.store.put_blob_chunk(id, bytes).await?;
-        self.store.flush_durable().await?;
+        self.flush_durable_guarded().await?;
         let mut guard = self
             .inner
             .lock()
@@ -3193,6 +3354,7 @@ impl LocalNode {
     /// Executes ONLY the lock-free resumable Mark step (no physical deletion).
     /// Call `finish_gc_sweep` with the returned candidates to perform generation-gated deletion.
     pub async fn step_gc_mark_only(&self, step_budget: usize) -> Result<GcStepOutcome, NodeError> {
+        self.check_commit_healthy()?;
         if !self.is_unlocked() {
             return Err(NodeError::Locked);
         }
@@ -3211,15 +3373,16 @@ impl LocalNode {
             .step_conservative_gc(&stored, boot_epoch, mono_ms, step_budget))
     }
 
-    /// Executes the linearized Sweep phase inside `write_sweep_gate` (P0-1):
-    /// re-verifies ALL 5 kernel retention roots (including `ObjectLease` and any commits that
-    /// occurred after Mark finished), deletes only genuinely unprotected chunks, flushes durable,
-    /// and prunes deleted chunk IDs from `dedup_index` & `storage_stats`.
+    /// Executes the linearized Sweep phase inside `write_sweep_gate`:
+    /// blocked while `IndeterminateCommit`; re-verifies ALL 5 kernel retention roots (including
+    /// `ObjectLease` and any commits that occurred after Mark finished), deletes only genuinely
+    /// unprotected chunks, flushes durable, and prunes deleted chunk IDs from `dedup_index` & `storage_stats`.
     pub async fn finish_gc_sweep(
         &self,
         candidates: &[BlobChunkId],
     ) -> Result<GcStepOutcome, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         let mono_ms = self.env.monotonic_ms();
         let (final_reclaimable, verified_gen) = {
             let guard = self
@@ -3238,8 +3401,12 @@ impl LocalNode {
         };
 
         if !final_reclaimable.is_empty() {
-            self.store.delete_blob_chunks(&final_reclaimable).await?;
-            self.store.flush_durable().await?;
+            if let Err(err) = self.store.delete_blob_chunks(&final_reclaimable).await {
+                return Err(
+                    self.latch_indeterminate(format!("gc delete_blob_chunks failed: {err}"))
+                );
+            }
+            self.flush_durable_guarded().await?;
 
             let deleted_set: BTreeSet<BlobChunkId> = final_reclaimable.iter().copied().collect();
             let mut guard = self
