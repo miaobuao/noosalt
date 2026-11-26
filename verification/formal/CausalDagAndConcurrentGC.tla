@@ -5,19 +5,19 @@ EXTENDS Integers, FiniteSets
  Core Kernel Protocol Model #2:
  True non-scripted state-space model of:
    1. Arbitrary-order Causal DAG admission (`Object` vs `Subkey` supersession,
-      exact Genesis `retained_refs` equality bound to `ObjectId` [P0-1],
+      exact Genesis `retained_refs` equality bound to `ObjectId`,
       & delayed alternate Genesis encapsulation replay idempotence);
    2. Concurrent step-bounded resumable conservative GC racing against:
       - concurrent new blob writes + `ObjectLease`,
       - `RetentionPin` under untrusted wall-clock jumps vs real monotonic TTL,
       - unresolved `PendingDependency` records,
-      - `IndeterminateCommit` latch on `flush_durable` failure after `commit_batch` [P1-5],
+      - `IndeterminateCommit` latch on `flush_durable` failure after `commit_batch`,
       - crash & restart / store recovery.
  ***************************************************************************)
 
 (* Records in causal DAG:
      "gA", "gB" : two legal encapsulations of the SAME ObjectGenesisV1 (exact blob {1})
-     "gBad"     : forged same-ObjectId Genesis smuggling extra retained_ref blob 7 (MUST BE REJECTED, P0-1)
+     "gBad"     : forged same-ObjectId Genesis smuggling extra retained_ref blob 7 (MUST BE REJECTED)
      "o1"       : Object-scoped update on gA (declares blob 2, supersedes genesis ref 1)
      "s1a"      : Subkey k1 record on gA (declares blob 3)
      "s2a"      : Subkey k2 record on gA (declares blob 4)
@@ -27,7 +27,7 @@ Records == {"gA", "gB", "gBad", "o1", "s1a", "s2a", "s1b"}
 AllBlobs == {1, 2, 3, 4, 5, 6, 7, 8}
 \* Blobs 1..4: DAG records; Blob 5: dynamically written+leased+committed during Mark;
 \* Blob 6: pinned-only chunk; Blob 7: illegal extra genesis ref;
-\* Blob 8: committed to store by commit_batch before flush_durable failed (P1-5)
+\* Blob 8: committed to store by commit_batch before flush_durable failed
 
 IsGenesis(r) == r \in {"gA", "gB", "gBad"}
 ExpectedGenesisBlobs == {1}
