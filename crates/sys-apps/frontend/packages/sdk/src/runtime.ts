@@ -1808,24 +1808,38 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         );
         return call("pkg.listInstalled", rest, undefined, callOpts);
       },
-      listCatalog: (opts) => call("pkg.listCatalog", {}, undefined, opts),
-      inspect: (appId, opts) => {
+      inspectSource: (sourcePath, opts) => {
         const { rest, callOpts } = stripCallOptions(
           opts as Record<string, unknown> | undefined,
         );
-        return call("pkg.inspect", Object.assign({ appId }, rest), undefined, callOpts);
+        return call(
+          "pkg.inspectSource",
+          Object.assign({ sourcePath }, rest),
+          undefined,
+          callOpts,
+        );
       },
-      install: (appId, opts) => {
+      installFromSource: (sourcePath, opts) => {
         const { rest, callOpts } = stripCallOptions(
           opts as Record<string, unknown> | undefined,
         );
-        return call("pkg.install", Object.assign({ appId }, rest), undefined, callOpts);
+        return call(
+          "pkg.installFromSource",
+          Object.assign({ sourcePath }, rest),
+          undefined,
+          callOpts,
+        );
       },
-      update: (appId, opts) => {
+      updateIfNotExpanded: (sourcePath, opts) => {
         const { rest, callOpts } = stripCallOptions(
           opts as Record<string, unknown> | undefined,
         );
-        return call("pkg.update", Object.assign({ appId }, rest), undefined, callOpts);
+        return call(
+          "pkg.updateIfNotExpanded",
+          Object.assign({ sourcePath }, rest),
+          undefined,
+          callOpts,
+        );
       },
       uninstall: (appId, opts) => {
         const { rest, callOpts } = stripCallOptions(

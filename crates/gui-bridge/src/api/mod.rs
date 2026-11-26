@@ -278,10 +278,6 @@ pub async fn read_sys_asset(path: String) -> Result<Vec<u8>, ClientErrorDto> {
     host::read_sys_asset(path).await.map_err(Into::into)
 }
 
-pub async fn sync_personal_state(node_id: u64) -> Result<(), ClientErrorDto> {
-    host::sync_personal_state(node_id).await.map_err(Into::into)
-}
-
 pub async fn proc_spawn_app(
     node_id: u64,
     desktop_pid: u64,
@@ -360,23 +356,13 @@ pub async fn pkg_list_installed(
         .map_err(Into::into)
 }
 
-pub async fn pkg_list_catalog(
-    node_id: u64,
-    pid: u64,
-) -> Result<Vec<PackageSummaryDto>, ClientErrorDto> {
-    host::pkg_list_catalog(node_id, pid)
-        .await
-        .map(|items| items.into_iter().map(Into::into).collect())
-        .map_err(Into::into)
-}
-
-pub async fn pkg_inspect_catalog(
+pub async fn pkg_inspect_source(
     node_id: u64,
     pid: u64,
     source_space_hex: Option<String>,
-    app_id: String,
+    source_path: String,
 ) -> Result<PackageSummaryDto, ClientErrorDto> {
-    host::pkg_inspect_catalog(node_id, pid, source_space_hex, app_id)
+    host::pkg_inspect_source(node_id, pid, source_space_hex, source_path)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -386,11 +372,11 @@ pub async fn pkg_inspect_catalog(
     clippy::too_many_arguments,
     reason = "explicit API/protocol parameters match bridge or workflow call contract"
 )]
-pub async fn pkg_install_or_update(
+pub async fn pkg_install_from_source(
     node_id: u64,
     pid: u64,
     source_space_hex: Option<String>,
-    app_id: String,
+    source_path: String,
     approved_mounts: Vec<AppMountSpecDto>,
     approved_capabilities: Vec<String>,
     availability: PackageAvailabilityDto,
@@ -398,16 +384,35 @@ pub async fn pkg_install_or_update(
     expected_source_hash_hex: Option<String>,
 ) -> Result<PackageInstallOutcomeDto, ClientErrorDto> {
     let mounts = approved_mounts.into_iter().map(Into::into).collect();
-    host::pkg_install_or_update(
+    host::pkg_install_from_source(
         node_id,
         pid,
         source_space_hex,
-        app_id,
+        source_path,
         mounts,
         approved_capabilities,
         availability.into(),
         installed_at_ms,
         expected_source_hash_hex,
+    )
+    .await
+    .map(Into::into)
+    .map_err(Into::into)
+}
+
+pub async fn pkg_update_if_not_expanded(
+    node_id: u64,
+    pid: u64,
+    source_space_hex: Option<String>,
+    source_path: String,
+    installed_at_ms: u64,
+) -> Result<PackageUpdateOutcomeDto, ClientErrorDto> {
+    host::pkg_update_if_not_expanded(
+        node_id,
+        pid,
+        source_space_hex,
+        source_path,
+        installed_at_ms,
     )
     .await
     .map(Into::into)
@@ -571,6 +576,43 @@ pub async fn bindings_clear(
     key: String,
 ) -> Result<(), ClientErrorDto> {
     host::bindings_clear(node_id, pid, scope.into(), match_kind.into(), key)
+        .await
+        .map_err(Into::into)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
+pub async fn bindings_set_privileged_contract(
+    node_id: u64,
+    space_hex: String,
+    scope: BindingScopeDto,
+    contract: String,
+    target_package_id: String,
+    target_source_space_hex: Option<String>,
+    target_unit_id: Option<String>,
+) -> Result<(), ClientErrorDto> {
+    host::bindings_set_privileged_contract(
+        node_id,
+        space_hex,
+        scope.into(),
+        contract,
+        target_package_id,
+        target_source_space_hex,
+        target_unit_id,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+pub async fn bindings_clear_privileged_contract(
+    node_id: u64,
+    space_hex: String,
+    scope: BindingScopeDto,
+    contract: String,
+) -> Result<(), ClientErrorDto> {
+    host::bindings_clear_privileged_contract(node_id, space_hex, scope.into(), contract)
         .await
         .map_err(Into::into)
 }

@@ -38,8 +38,9 @@ use super::manifest::{
 };
 use super::model::*;
 use super::open::{MatchTier, OpenDecision as CoreOpenDecision};
-use super::package::{PackageAvailabilityScope, PackageInstallStatus, PackageSummary};
-use super::personal::record_space_bookmark;
+use super::package::{
+    PackageAvailabilityScope, PackageInstallStatus, PackageSummary, UpdateIfNotExpandedOutcome,
+};
 use super::process::{
     AppProcess, CommittedOpenOutcome as ProcCommittedOpenOutcome, LaunchedProcess,
     OpenTargetInfo as ProcOpenTargetInfo, ProcessKind, ProcessManager, TargetKind,
@@ -1001,6 +1002,36 @@ fn map_fabric_event_to_watch(cursor: u64, ev: &FabricEvent) -> Option<WatchEvent
     })
 }
 
+async fn refresh_cross_space_mounts_and_prune(
+    node_id: u64,
+    fabric: &Arc<dyn FabricFacade>,
+    pm: &Arc<ProcessManager>,
+) {
+    let Ok(updated_pids) = pm.refresh_cross_space_mounts().await else {
+        return;
+    };
+    if updated_pids.is_empty() {
+        return;
+    }
+    let service_bus = get_node_service_bus(node_id).ok();
+    let streaming = get_node_streaming(node_id).ok().map(|(_, _, s)| s);
+    for pid in updated_pids {
+        if let Some(ref sb) = service_bus {
+            sb.prune_for_pid(pid, pm);
+        }
+        if let Some(ref st) = streaming
+            && let Ok(proc_ref) = pm.process(pid)
+        {
+            st.abort_stale_vfs_writes_for_pid(
+                fabric,
+                pid,
+                proc_ref.namespace.mount_revocation_epoch(),
+            )
+            .await;
+        }
+    }
+}
+
 pub fn subscribe_events(
     node_id: u64,
     _cursor: u64,
@@ -1056,10 +1087,18 @@ pub fn subscribe_events(
                     let mut watch_events = Vec::new();
                     let mut service_events = Vec::new();
                     let mut vfs_trigger_domains = BTreeSet::new();
+                    let mut refresh_mounts = false;
                     for fev in &raw_events {
                         let cur = cursor_counter.fetch_add(1, Ordering::Relaxed) + 1;
                         if let Some(we) = map_fabric_event_to_watch(cur, fev) {
                             watch_events.push(we);
+                        }
+                        if matches!(
+                            fev,
+                            FabricEvent::DomainControlUpdated { .. }
+                                | FabricEvent::InvitationUpdated
+                        ) {
+                            refresh_mounts = true;
                         }
                         if let FabricEvent::RecordAccepted { domain, .. }
                         | FabricEvent::DomainControlUpdated { domain, .. } = fev
@@ -1067,6 +1106,9 @@ pub fn subscribe_events(
                             vfs_trigger_domains.insert(*domain);
                         }
                         service_events.extend(service_bus.dispatch_fabric_event(fev, &pm));
+                    }
+                    if refresh_mounts {
+                        refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
                     }
                     for domain in vfs_trigger_domains {
                         if let Ok(Some(info)) = fabric.domain_info(domain).await
@@ -1453,15 +1495,6 @@ async fn ensure_root_space_initialized(
         crate::vfs::ensure_domain_five_partitions(fabric, domain, Some(parsed_name), owner, None)
             .await
             .map_err(|e| ClientError::from_vfs("init domain five partitions", &e))?;
-
-    let builtin_data_key = if space == SpaceId::personal(owner) {
-        format!("builtin:{}", super::manifest::PKG_AGENT)
-    } else {
-        format!("builtin:{}", super::manifest::PKG_CHAT)
-    };
-    let _ = crate::vfs::ensure_app_data_dir(fabric, domain, &builtin_data_key)
-        .await
-        .map_err(|e| ClientError::from_vfs("init builtin app data partition", &e))?;
 
     Ok(parts.domain_root)
 }
@@ -1969,22 +2002,19 @@ pub async fn create_space(node_id: u64, name: String) -> Result<SpaceInfo, Clien
             return Err(ClientError::invalid_input("invalid space name"));
         }
         let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
+        let (_, pm) = get_node_vfs(node_id)?;
         let owner = fabric
             .local_user()
             .await
             .map_err(|e| ClientError::from_fabric("create space local_user", &e))?;
         let space = SpaceId::from_bytes(rand_32()?);
         let _ = ensure_root_space_initialized(&fabric, space, trimmed, owner).await?;
+        refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
         let info = fabric
             .domain_info(space.default_domain())
             .await
             .map_err(|e| ClientError::from_fabric("create space info", &e))?
             .ok_or_else(|| ClientError::internal("created space missing"))?;
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "space is durably created; desktop bookmark metadata is best-effort"
-        )]
-        let _ = record_space_bookmark(&fabric, space, trimmed, now_epoch_ms()).await;
         Ok(build_space_info(&fabric, &icon_cache, Some(owner), info).await)
     })
     .await
@@ -2047,13 +2077,14 @@ pub async fn claim_invitation(
     bundle_hex: String,
 ) -> Result<InvitationClaimed, ClientError> {
     run_on_runtime(async move {
-        let fabric = get_node(node_id)?;
+        let (fabric, pm) = get_node_vfs(node_id)?;
         let bundle = InvitationBundleV1::from_hex(&bundle_hex)
             .map_err(|e| ClientError::invalid_input(format!("decode invitation bundle: {e:?}")))?;
         let status = fabric
             .claim_invitation(bundle)
             .await
             .map_err(|e| ClientError::from_fabric("claim invitation", &e))?;
+        refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
         Ok(InvitationClaimed {
             invitation_hex: hex::encode(status.invitation_id.as_bytes()),
             domain_hex: hex::encode(status.domain.as_bytes()),
@@ -2179,11 +2210,8 @@ pub async fn members_create_invitation(
 ) -> Result<InvitationCreated, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
-        let proc_ref = pm
-            .ensure_members_manage(pid)
-            .map_err(|e| ClientError::from_vfs("members invite", &e))?;
-        let space = proc_ref
-            .require_space()
+        let space = pm
+            .ensure_invitable_space(pid)
             .map_err(|e| ClientError::from_vfs("members invite", &e))?;
         let kernel_audience = match audience {
             GrantAudienceInfo::Targeted { user_hex } => {
@@ -2281,16 +2309,6 @@ pub async fn read_sys_asset(path: String) -> Result<Vec<u8>, ClientError> {
         VfsError::NotFound => ClientError::not_found(format!("missing sys asset '{path}'")),
         other => ClientError::from_vfs("read sys asset", &other),
     })
-}
-
-pub async fn sync_personal_state(node_id: u64) -> Result<(), ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        pm.sync_personal_state()
-            .await
-            .map_err(|e| ClientError::from_vfs("sync personal state", &e))
-    })
-    .await
 }
 
 pub async fn proc_spawn_app(
@@ -2465,31 +2483,16 @@ pub async fn pkg_list_installed(
     .await
 }
 
-pub async fn pkg_list_catalog(
-    node_id: u64,
-    pid: u64,
-) -> Result<Vec<PackageSummaryInfo>, ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        let list = pm
-            .list_catalog_packages_for_pid(pid)
-            .await
-            .map_err(|e| ClientError::from_vfs("list package catalog", &e))?;
-        Ok(list.into_iter().map(map_package_summary).collect())
-    })
-    .await
-}
-
-pub async fn pkg_inspect_catalog(
+pub async fn pkg_inspect_source(
     node_id: u64,
     pid: u64,
     source_space_hex: Option<String>,
-    app_id: String,
+    source_path: String,
 ) -> Result<PackageSummaryInfo, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
         let pkg = pm
-            .inspect_catalog_package_for_pid(pid, source_space_hex.as_deref(), &app_id)
+            .inspect_source_package_for_pid(pid, source_space_hex.as_deref(), &source_path)
             .await
             .map_err(|e| ClientError::from_vfs("inspect package", &e))?;
         Ok(map_package_summary(pkg))
@@ -2501,11 +2504,11 @@ pub async fn pkg_inspect_catalog(
     clippy::too_many_arguments,
     reason = "explicit API/protocol parameters match bridge or workflow call contract"
 )]
-pub async fn pkg_install_or_update(
+pub async fn pkg_install_from_source(
     node_id: u64,
     pid: u64,
     source_space_hex: Option<String>,
-    app_id: String,
+    source_path: String,
     approved_mounts: Vec<AppMountSpec>,
     approved_capabilities: Vec<String>,
     availability: PackageAvailabilityKind,
@@ -2523,10 +2526,10 @@ pub async fn pkg_install_or_update(
             })
             .collect();
         let outcome = pm
-            .install_or_update_package_for_pid(
+            .install_from_source_for_pid(
                 pid,
                 source_space_hex.as_deref(),
-                &app_id,
+                &source_path,
                 mounts,
                 approved_capabilities,
                 unmap_package_availability(availability),
@@ -2551,6 +2554,53 @@ pub async fn pkg_install_or_update(
         }
         Ok(PackageInstallOutcomeInfo {
             summary: map_package_summary(outcome.summary),
+            killed_pids: outcome.killed_pids,
+        })
+    })
+    .await
+}
+
+pub async fn pkg_update_if_not_expanded(
+    node_id: u64,
+    pid: u64,
+    source_space_hex: Option<String>,
+    source_path: String,
+    installed_at_ms: u64,
+) -> Result<PackageUpdateOutcomeInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let outcome = pm
+            .update_if_not_expanded_for_pid(
+                pid,
+                source_space_hex.as_deref(),
+                &source_path,
+                installed_at_ms,
+            )
+            .await
+            .map_err(|e| ClientError::from_vfs("update package", &e))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if !outcome.killed_pids.is_empty()
+            && let Ok(shell_state) = get_node_shell_state(node_id)
+        {
+            shell_state.remove_pids(&outcome.killed_pids).await;
+        }
+        if !outcome.killed_pids.is_empty() {
+            if let Ok(service_bus) = get_node_service_bus(node_id) {
+                service_bus.remove_pids(&outcome.killed_pids);
+            }
+            streaming
+                .abort_for_pids(&fabric, &outcome.killed_pids)
+                .await;
+        }
+        let (reapproval_required, summary) = match outcome.outcome {
+            UpdateIfNotExpandedOutcome::Unchanged(s) | UpdateIfNotExpandedOutcome::Updated(s) => {
+                (false, s)
+            }
+            UpdateIfNotExpandedOutcome::ReapprovalRequired(s) => (true, s),
+        };
+        Ok(PackageUpdateOutcomeInfo {
+            reapproval_required,
+            summary: map_package_summary(summary),
             killed_pids: outcome.killed_pids,
         })
     })
@@ -2962,6 +3012,62 @@ pub async fn bindings_clear(
         )
         .await
         .map_err(|e| ClientError::from_vfs("clear binding", &e))
+    })
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
+pub async fn bindings_set_privileged_contract(
+    node_id: u64,
+    space_hex: String,
+    scope: BindingScopeKind,
+    contract: String,
+    target_package_id: String,
+    target_source_space_hex: Option<String>,
+    target_unit_id: Option<String>,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        pm.set_privileged_contract_binding(
+            space,
+            unmap_binding_scope(scope),
+            &contract,
+            &target_package_id,
+            target_source_space_hex,
+            target_unit_id,
+        )
+        .await
+        .map_err(|e| ClientError::from_vfs("set privileged contract binding", &e))
+    })
+    .await
+}
+
+pub async fn bindings_clear_privileged_contract(
+    node_id: u64,
+    space_hex: String,
+    scope: BindingScopeKind,
+    contract: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        if !super::bindings::is_local_only_binding(BindingMatchKind::Contract, &contract) {
+            return Err(ClientError::invalid_input(
+                "contract is not a privileged local-only surface contract",
+            ));
+        }
+        pm.clear_binding(
+            space,
+            unmap_binding_scope(scope),
+            BindingMatchKind::Contract,
+            &contract,
+        )
+        .await
+        .map_err(|e| ClientError::from_vfs("clear privileged contract binding", &e))
     })
     .await
 }

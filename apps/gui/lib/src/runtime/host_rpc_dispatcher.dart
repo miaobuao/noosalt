@@ -1321,38 +1321,31 @@ class HostRpcDispatcher {
         );
         return installed.map(_packageSummaryToMap).toList();
 
-      case 'pkg.listCatalog':
+      case 'pkg.inspectSource':
         _requireAnyCapability(targetApp, const [capPkgRead, capPkgManage]);
-        final catalog = await controller.pkgListCatalog(pid, nodeId: nodeId);
-        return catalog.map(_packageSummaryToMap).toList();
-
-      case 'pkg.inspect':
-        _requireAnyCapability(targetApp, const [capPkgRead, capPkgManage]);
-        final appId = params['appId']?.toString() ?? '';
+        final sourcePath = params['sourcePath']?.toString() ?? '';
         final sourceSpaceHex = _optionalTrimmedString(params['sourceSpaceHex']);
-        final summary = await controller.pkgInspectCatalog(
+        final summary = await controller.pkgInspectSource(
           pid,
-          appId,
+          sourcePath,
           sourceSpaceHex: sourceSpaceHex,
           nodeId: nodeId,
         );
         return _packageSummaryToMap(summary);
 
-      case 'pkg.install':
-      case 'pkg.update':
+      case 'pkg.installFromSource':
         _requireCapability(targetApp, capPkgManage);
-        final appId = params['appId']?.toString() ?? '';
+        final sourcePath = params['sourcePath']?.toString() ?? '';
         final sourceSpaceHex = _optionalTrimmedString(params['sourceSpaceHex']);
-        final summary = await controller.pkgInspectCatalog(
+        final summary = await controller.pkgInspectSource(
           pid,
-          appId,
+          sourcePath,
           sourceSpaceHex: sourceSpaceHex,
           nodeId: nodeId,
         );
         final approval = await uiDelegate.showPackageApproval(
           summary,
           isUpdate:
-              method == 'pkg.update' ||
               summary.installStatus == PackageInstallStatusDto.updateAvailable,
         );
         switch (approval) {
@@ -1364,15 +1357,67 @@ class HostRpcDispatcher {
             :final capabilities,
             :final availability,
           ):
-            final outcome = await controller.pkgInstallOrUpdate(
+            final outcome = await controller.pkgInstallFromSource(
               pid: pid,
               sourceSpaceHex: sourceSpaceHex,
-              appId: appId,
+              sourcePath: sourcePath,
               approvedMounts: mounts,
               approvedCapabilities: capabilities,
               availability: availability,
               installedAtMs: DateTime.now().millisecondsSinceEpoch,
               expectedSourceHashHex: summary.sourceHashHex,
+              nodeId: nodeId,
+            );
+            await _handleKilledPids(outcome.killedPids);
+            return <String, Object?>{
+              'status': 'installed',
+              'summary': _packageSummaryToMap(outcome.summary),
+              'killedPids': outcome.killedPids.map((k) => k.toInt()).toList(),
+            };
+        }
+
+      case 'pkg.updateIfNotExpanded':
+        _requireCapability(targetApp, capPkgManage);
+        final sourcePath = params['sourcePath']?.toString() ?? '';
+        final sourceSpaceHex = _optionalTrimmedString(params['sourceSpaceHex']);
+        final updateOutcome = await controller.pkgUpdateIfNotExpanded(
+          pid: pid,
+          sourceSpaceHex: sourceSpaceHex,
+          sourcePath: sourcePath,
+          installedAtMs: DateTime.now().millisecondsSinceEpoch,
+          nodeId: nodeId,
+        );
+        if (!updateOutcome.reapprovalRequired) {
+          await _handleKilledPids(updateOutcome.killedPids);
+          return <String, Object?>{
+            'status': 'updated',
+            'summary': _packageSummaryToMap(updateOutcome.summary),
+            'killedPids':
+                updateOutcome.killedPids.map((k) => k.toInt()).toList(),
+          };
+        }
+        final approval = await uiDelegate.showPackageApproval(
+          updateOutcome.summary,
+          isUpdate: true,
+        );
+        switch (approval) {
+          case null:
+          case PackageUseBuiltInFallback():
+            return <String, Object?>{'status': 'cancelled'};
+          case PackageApproved(
+            :final mounts,
+            :final capabilities,
+            :final availability,
+          ):
+            final outcome = await controller.pkgInstallFromSource(
+              pid: pid,
+              sourceSpaceHex: sourceSpaceHex,
+              sourcePath: sourcePath,
+              approvedMounts: mounts,
+              approvedCapabilities: capabilities,
+              availability: availability,
+              installedAtMs: DateTime.now().millisecondsSinceEpoch,
+              expectedSourceHashHex: updateOutcome.summary.sourceHashHex,
               nodeId: nodeId,
             );
             await _handleKilledPids(outcome.killedPids);
@@ -2407,10 +2452,10 @@ class HostRpcDispatcher {
         space ??=
             controller.selectedSpace ??
             (controller.spaces.length == 1 ? controller.spaces.first : null);
-        if (space == null || space.isPersonal) {
+        if (space == null) {
           throw const HostRpcException(
             ClientErrorCodeDto.permissionDenied,
-            'personal or standalone process cannot invite external members',
+            'standalone process cannot invite external members',
           );
         }
         final requestedRole = _parseInviteRole(

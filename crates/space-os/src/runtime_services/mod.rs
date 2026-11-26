@@ -13,7 +13,6 @@ pub mod manifest;
 pub mod model;
 pub mod open;
 pub mod package;
-pub mod personal;
 pub mod process;
 pub mod service_bus;
 pub mod shell;

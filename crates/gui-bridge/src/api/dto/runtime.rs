@@ -748,6 +748,23 @@ impl From<model::PackageInstallOutcomeInfo> for PackageInstallOutcomeDto {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageUpdateOutcomeDto {
+    pub reapproval_required: bool,
+    pub summary: PackageSummaryDto,
+    pub killed_pids: Vec<u64>,
+}
+
+impl From<model::PackageUpdateOutcomeInfo> for PackageUpdateOutcomeDto {
+    fn from(v: model::PackageUpdateOutcomeInfo) -> Self {
+        Self {
+            reapproval_required: v.reapproval_required,
+            summary: v.summary.into(),
+            killed_pids: v.killed_pids,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackageUninstallOutcomeDto {
     pub removed: bool,
     pub killed_pids: Vec<u64>,

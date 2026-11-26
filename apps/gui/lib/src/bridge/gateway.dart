@@ -175,28 +175,31 @@ abstract interface class ClientGateway {
     required BigInt pid,
   });
 
-  Future<List<PackageSummaryDto>> pkgListCatalog({
-    required BigInt nodeId,
-    required BigInt pid,
-  });
-
-  Future<PackageSummaryDto> pkgInspectCatalog({
+  Future<PackageSummaryDto> pkgInspectSource({
     required BigInt nodeId,
     required BigInt pid,
     String? sourceSpaceHex,
-    required String appId,
+    required String sourcePath,
   });
 
-  Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
+  Future<PackageInstallOutcomeDto> pkgInstallFromSource({
     required BigInt nodeId,
     required BigInt pid,
     String? sourceSpaceHex,
-    required String appId,
+    required String sourcePath,
     required List<AppMountSpecDto> approvedMounts,
     required List<String> approvedCapabilities,
     required PackageAvailabilityDto availability,
     required BigInt installedAtMs,
     String? expectedSourceHashHex,
+  });
+
+  Future<PackageUpdateOutcomeDto> pkgUpdateIfNotExpanded({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? sourceSpaceHex,
+    required String sourcePath,
+    required BigInt installedAtMs,
   });
 
   Future<PackageUninstallOutcomeDto> pkgUninstall({
@@ -982,48 +985,57 @@ class FrbClientGateway implements ClientGateway {
       frb.pkgListInstalled(nodeId: nodeId, pid: pid);
 
   @override
-  Future<List<PackageSummaryDto>> pkgListCatalog({
-    required BigInt nodeId,
-    required BigInt pid,
-  }) =>
-      frb.pkgListCatalog(nodeId: nodeId, pid: pid);
-
-  @override
-  Future<PackageSummaryDto> pkgInspectCatalog({
+  Future<PackageSummaryDto> pkgInspectSource({
     required BigInt nodeId,
     required BigInt pid,
     String? sourceSpaceHex,
-    required String appId,
+    required String sourcePath,
   }) =>
-      frb.pkgInspectCatalog(
+      frb.pkgInspectSource(
         nodeId: nodeId,
         pid: pid,
         sourceSpaceHex: sourceSpaceHex,
-        appId: appId,
+        sourcePath: sourcePath,
       );
 
   @override
-  Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
+  Future<PackageInstallOutcomeDto> pkgInstallFromSource({
     required BigInt nodeId,
     required BigInt pid,
     String? sourceSpaceHex,
-    required String appId,
+    required String sourcePath,
     required List<AppMountSpecDto> approvedMounts,
     required List<String> approvedCapabilities,
     required PackageAvailabilityDto availability,
     required BigInt installedAtMs,
     String? expectedSourceHashHex,
   }) =>
-      frb.pkgInstallOrUpdate(
+      frb.pkgInstallFromSource(
         nodeId: nodeId,
         pid: pid,
         sourceSpaceHex: sourceSpaceHex,
-        appId: appId,
+        sourcePath: sourcePath,
         approvedMounts: approvedMounts,
         approvedCapabilities: approvedCapabilities,
         availability: availability,
         installedAtMs: installedAtMs,
         expectedSourceHashHex: expectedSourceHashHex,
+      );
+
+  @override
+  Future<PackageUpdateOutcomeDto> pkgUpdateIfNotExpanded({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? sourceSpaceHex,
+    required String sourcePath,
+    required BigInt installedAtMs,
+  }) =>
+      frb.pkgUpdateIfNotExpanded(
+        nodeId: nodeId,
+        pid: pid,
+        sourceSpaceHex: sourceSpaceHex,
+        sourcePath: sourcePath,
+        installedAtMs: installedAtMs,
       );
 
   @override

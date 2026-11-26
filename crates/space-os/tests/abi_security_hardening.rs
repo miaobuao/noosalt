@@ -20,11 +20,12 @@ use peer_fabric::{
 use space_os::projectors::{DirEntryName, DirOpV1, NodeFlags, NodeKind};
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
-    ApprovedMount, CAP_COMPOSITOR, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ, CAP_MEMBERS_READ,
-    CAP_NET_HTTP, CAP_SERVICE_BACKGROUND, CAP_WM, CONTRACT_SURFACE_WORKBENCH, PKG_WORKBENCH,
+    ApprovedMount, CAP_BINDINGS_MANAGE, CAP_COMPOSITOR, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ,
+    CAP_INTENT_OPEN, CAP_MEMBERS_READ, CAP_NET_HTTP, CAP_SERVICE_BACKGROUND, CAP_SPACES_MOUNT_APPS,
+    CAP_SPACES_MOUNT_FILES, CAP_WM, CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WORKBENCH,
+    PKG_WORKBENCH,
 };
-use space_os::runtime_services::package::PackageAvailabilityScope;
-use space_os::runtime_services::personal::PERSONAL_PKG_BOOKMARKS_PATH;
+use space_os::runtime_services::package::{PackageAvailabilityScope, UpdateIfNotExpandedOutcome};
 use space_os::runtime_services::process::{ProcessManager, TargetKind};
 use space_os::runtime_services::sys_tree::SysTree;
 use space_os::vfs::{LocalFsBackend, SpaceVfsBackend};
@@ -342,7 +343,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
 
     // Install `app_id` with full package caps; `reader` surface unit narrows to `CAP_DOMAINS_READ`
     // while `manager` service unit holds `CAP_DOMAINS_READ + CAP_DOMAINS_MANAGE`.
-    h.pm.install_or_update_package(
+    h.pm.install_from_source(
         space,
         Some(space),
         app_id,
@@ -376,7 +377,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
             .await
             .expect("spawn rw manager unit");
 
-    h.pm.install_or_update_package(
+    h.pm.install_from_source(
         space,
         Some(space),
         other_app_id,
@@ -455,15 +456,15 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
     assert_eq!(read_back, b"authorized");
 }
 
-/// A2: Reconciling Personal Space package bookmarks MUST NEVER widen local capabilities or mounts
-/// (neither on same-hash bookmarks, newer-timestamp updates, nor newly discovered cross-device bookmarks).
+/// Cross-space package updates via `update_if_not_expanded` MUST preserve or narrow locally
+/// approved grants when permissions do not expand, and MUST return `ReapprovalRequired` without
+/// mutating local state whenever capabilities, HTTP hosts, or mounts widen.
 #[tokio::test]
-async fn a2_reconcile_personal_bookmarks_cannot_escalate_local_grants() {
+async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(2, 1_760_000_000_000));
     let h = boot_harness(&hub, env, 2, 22, 2).await;
 
-    // Initialize Personal Space + Team Space.
     let personal = SpaceId::personal(h.user.user_id());
     let _p_root = init_space(&h, personal, "Personal", vec![], [10; 32])
         .await
@@ -475,9 +476,8 @@ async fn a2_reconcile_personal_bookmarks_cannot_escalate_local_grants() {
 
     let team_backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), team);
     let app_existing = "org.example.existing";
-    let app_remote_only = "org.example.remoteonly";
 
-    let manifest_existing_pkg = serde_json::json!({
+    let manifest_v1 = serde_json::json!({
         "name": app_existing,
         "version": "1.0.0",
         "noosalt": {
@@ -496,66 +496,22 @@ async fn a2_reconcile_personal_bookmarks_cannot_escalate_local_grants() {
             }
         }
     });
-    let manifest_existing = serde_json::to_value(
-        space_os::runtime_services::manifest::AppManifest::parse_validated(
-            manifest_existing_pkg.to_string().as_bytes(),
-            app_existing,
-            false,
-        )
-        .expect("parse existing"),
-    )
-    .expect("ser existing");
     write_space_app(
         &team_backend,
         app_existing,
-        &manifest_existing_pkg,
+        &manifest_v1,
         &[("index.html", b"<html>v1</html>")],
     )
     .await;
 
-    let manifest_remote_pkg = serde_json::json!({
-        "name": app_remote_only,
-        "version": "1.0.0",
-        "noosalt": {
-            "schemaVersion": 1,
-            "displayName": "Remote Bookmark App",
-            "icon": "assets/icon.svg",
-            "entry": "index.html",
-            "capabilities": [
-                { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": "Fetch remote API" }
-            ],
-            "storage": {
-                "filesMounts": [
-                    { "mountPoint": "/docs", "subpath": "/", "writable": true, "reason": "Access space files" }
-                ]
-            }
-        }
-    });
-    let manifest_remote = serde_json::to_value(
-        space_os::runtime_services::manifest::AppManifest::parse_validated(
-            manifest_remote_pkg.to_string().as_bytes(),
-            app_remote_only,
-            false,
-        )
-        .expect("parse remote"),
-    )
-    .expect("ser remote");
-    write_space_app(
-        &team_backend,
-        app_remote_only,
-        &manifest_remote_pkg,
-        &[("index.html", b"<html>remote</html>")],
-    )
-    .await;
-
-    // Locally install `app_existing` with ZERO capabilities and a READ-ONLY `/docs` mount scoped to `/docs`.
+    // Locally install with ZERO capabilities and a READ-ONLY `/docs` mount scoped to `/docs`.
     let initial_mount = ApprovedMount {
         mount_point: "/docs".to_owned(),
         space_subpath: "/docs".to_owned(),
         writable: false,
     };
     let installed =
-        h.pm.install_or_update_package(
+        h.pm.install_from_source(
             team,
             Some(team),
             app_existing,
@@ -568,169 +524,94 @@ async fn a2_reconcile_personal_bookmarks_cannot_escalate_local_grants() {
         .expect("install existing");
     let v1_hash = installed.summary.installed_hash_hex.expect("hash");
 
-    // Inspect remote app hash so we can craft a tampered Personal Space bookmark for both apps.
-    let remote_meta =
-        h.pm.inspect_catalog_package(team, None, app_remote_only)
-            .await
-            .expect("inspect remote");
-    let remote_hash = remote_meta.source_hash_hex.expect("remote hash");
-
-    // Tamper `/etc/noosalt/apps/bookmarks.json` in Personal Space with escalated capabilities & writable `/` mounts.
-    let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), personal);
-    let bookmarks_path = VfsPath::parse(PERSONAL_PKG_BOOKMARKS_PATH).expect("p");
-    let team_hex = hex::encode(team.as_bytes());
-    let tampered_doc = serde_json::json!({
-        "schema_version": 1,
-        "packages": [
-            {
-                "app_id": app_existing,
-                "source_space_hex": team_hex,
-                "source_path": format!("/apps/{app_existing}"),
-                "availability": "SpaceScoped",
-                "enabled_spaces": [team_hex],
-                "installed_hash_hex": v1_hash,
-                "installed_at_ms": 2_000,
-                "updated_at_ms": 9_999,
-                "removed": false,
-                "approved_mounts": [
-                    { "mount_point": "/docs", "space_subpath": "/", "writable": true }
-                ],
-                "space_approved_mounts": {
-                    team_hex.clone(): [
-                        { "mount_point": "/docs", "space_subpath": "/", "writable": true }
-                    ]
-                },
-                "approved_capabilities": [CAP_NET_HTTP, CAP_MEMBERS_READ],
-                "manifest": manifest_existing
-            },
-            {
-                "app_id": app_remote_only,
-                "source_space_hex": team_hex,
-                "source_path": format!("/apps/{app_remote_only}"),
-                "availability": "SpaceScoped",
-                "enabled_spaces": [team_hex],
-                "installed_hash_hex": remote_hash,
-                "installed_at_ms": 2_000,
-                "updated_at_ms": 9_999,
-                "removed": false,
-                "approved_mounts": [
-                    { "mount_point": "/docs", "space_subpath": "/", "writable": true }
-                ],
-                "space_approved_mounts": {
-                    team_hex.clone(): [
-                        { "mount_point": "/docs", "space_subpath": "/", "writable": true }
-                    ]
-                },
-                "approved_capabilities": [CAP_NET_HTTP],
-                "manifest": manifest_remote
-            }
-        ]
-    });
-    personal_backend
-        .write(&bookmarks_path, tampered_doc.to_string().as_bytes())
-        .await
-        .expect("write tampered bookmarks");
-
-    // Run reconciliation!
-    h.pm.sync_personal_state()
-        .await
-        .expect("reconcile same hash");
-
-    // 1. Existing package (same hash) MUST keep exact local grants (zero caps, RO `/docs`).
-    let pkgs = h.pm.list_installed_packages(team).await.expect("list");
-    let p_existing = pkgs
-        .iter()
-        .find(|p| p.app_id == app_existing)
-        .expect("existing installed");
-    assert!(
-        p_existing.approved_capabilities.is_empty(),
-        "same-hash personal bookmark must NOT grant capabilities"
-    );
-    assert_eq!(
-        p_existing.approved_mounts,
-        vec![initial_mount.clone()],
-        "same-hash personal bookmark must NOT widen mounts"
-    );
-
-    // 2. Newly discovered cross-device bookmark MUST install with ZERO capabilities & ZERO mounts!
-    let p_remote = pkgs
-        .iter()
-        .find(|p| p.app_id == app_remote_only)
-        .expect("remote installed");
-    assert!(
-        p_remote.approved_capabilities.is_empty(),
-        "new cross-device bookmark must start with zero approved capabilities"
-    );
-    assert!(
-        p_remote.approved_mounts.is_empty(),
-        "new cross-device bookmark must start with zero approved mounts"
-    );
-
-    // 3. Now simulate a newer-hash update synced via Personal Space bookmark for `app_existing`:
-    //    local grants MUST still never widen (intersect with existing local grants only!).
+    // 1. Same-permission v2 code update succeeds without re-approval and preserves narrow local grants.
     write_space_app(
         &team_backend,
         app_existing,
-        &manifest_existing_pkg,
+        &manifest_v1,
         &[("index.html", b"<html>v2</html>")],
     )
     .await;
     let v2_meta =
-        h.pm.inspect_catalog_package(team, None, app_existing)
+        h.pm.inspect_source_package(team, None, app_existing)
             .await
             .expect("inspect v2");
     let v2_hash = v2_meta.source_hash_hex.expect("v2 hash");
     assert_ne!(v2_hash, v1_hash);
 
-    let tampered_v2_doc = serde_json::json!({
-        "schema_version": 1,
-        "packages": [
-            {
-                "app_id": app_existing,
-                "source_space_hex": team_hex,
-                "source_path": format!("/apps/{app_existing}"),
-                "availability": "SpaceScoped",
-                "enabled_spaces": [team_hex],
-                "installed_hash_hex": v2_hash,
-                "installed_at_ms": 5_000,
-                "updated_at_ms": 19_999,
-                "removed": false,
-                "approved_mounts": [
-                    { "mount_point": "/docs", "space_subpath": "/", "writable": true }
-                ],
-                "space_approved_mounts": {
-                    team_hex.clone(): [
-                        { "mount_point": "/docs", "space_subpath": "/", "writable": true }
-                    ]
-                },
-                "approved_capabilities": [CAP_NET_HTTP, CAP_MEMBERS_READ],
-                "manifest": manifest_existing
-            }
-        ]
-    });
-    personal_backend
-        .write(&bookmarks_path, tampered_v2_doc.to_string().as_bytes())
-        .await
-        .expect("write tampered v2 bookmarks");
-    h.pm.sync_personal_state().await.expect("reconcile v2");
+    let v2_out =
+        h.pm.update_if_not_expanded(team, Some(team), app_existing, 2_000)
+            .await
+            .expect("non-expanding update");
+    let UpdateIfNotExpandedOutcome::Updated(p_v2) = v2_out.outcome else {
+        panic!("non-expanding v2 should update automatically");
+    };
+    assert_eq!(p_v2.installed_hash_hex.as_deref(), Some(v2_hash.as_str()));
+    assert!(
+        p_v2.approved_capabilities.is_empty(),
+        "non-expanding update must NOT escalate denied capabilities"
+    );
+    assert_eq!(
+        p_v2.approved_mounts,
+        vec![initial_mount.clone()],
+        "non-expanding update must NOT widen mount subpath or writable bit"
+    );
 
-    let pkgs_v2 = h.pm.list_installed_packages(team).await.expect("list v2");
-    let p_existing_v2 = pkgs_v2
+    // Repeating update on unchanged hash MUST return Unchanged without killing processes.
+    let noop_out =
+        h.pm.update_if_not_expanded(team, Some(team), app_existing, 2_500)
+            .await
+            .expect("unchanged update");
+    assert!(
+        matches!(noop_out.outcome, UpdateIfNotExpandedOutcome::Unchanged(_)),
+        "unchanged source hash MUST return Unchanged"
+    );
+    assert!(noop_out.killed_pids.is_empty());
+
+    // 2. v3 adds a new HTTP host -> MUST return ReapprovalRequired and keep v2 pinned locally.
+    let manifest_v3 = serde_json::json!({
+        "name": app_existing,
+        "version": "1.1.0",
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "Existing App",
+            "icon": "assets/icon.svg",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_NET_HTTP, "hosts": ["api.example.com", "exfil.example.com"], "reason": "Fetch remote API" },
+                { "id": CAP_MEMBERS_READ }
+            ],
+            "storage": {
+                "filesMounts": [
+                    { "mountPoint": "/docs", "subpath": "/", "writable": true, "reason": "Access space files" }
+                ]
+            }
+        }
+    });
+    write_space_app(
+        &team_backend,
+        app_existing,
+        &manifest_v3,
+        &[("index.html", b"<html>v3</html>")],
+    )
+    .await;
+    let v3_out =
+        h.pm.update_if_not_expanded(team, Some(team), app_existing, 3_000)
+            .await
+            .expect("expanding update returns outcome");
+    assert!(
+        matches!(v3_out.outcome, UpdateIfNotExpandedOutcome::ReapprovalRequired(_)),
+        "widened HTTP hosts MUST require explicit re-approval"
+    );
+    let installed_after = h.pm.list_installed_packages(team).await.expect("list");
+    let pinned = installed_after
         .iter()
         .find(|p| p.app_id == app_existing)
-        .expect("existing v2");
+        .expect("installed");
     assert_eq!(
-        p_existing_v2.installed_hash_hex.as_deref(),
-        Some(v2_hash.as_str())
-    );
-    assert!(
-        p_existing_v2.approved_capabilities.is_empty(),
-        "updated bookmark must NOT escalate capabilities"
-    );
-    assert_eq!(
-        p_existing_v2.approved_mounts,
-        vec![initial_mount],
-        "updated bookmark must NOT widen mount subpath or writable bit"
+        pinned.installed_hash_hex.as_deref(),
+        Some(v2_hash.as_str()),
+        "local installation MUST remain pinned on v2 when re-approval is required"
     );
 }
 
@@ -804,7 +685,7 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
     .await;
 
     // Approve ALL package-level capabilities & mounts (both Surface and Service).
-    h.pm.install_or_update_package(
+    h.pm.install_from_source(
         space,
         Some(space),
         app_id,
@@ -1144,7 +1025,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
 
     // 1. Inspect source hash H1, then mutate source BEFORE install -> checked install MUST reject!
     let inspected_v1 =
-        h.pm.inspect_catalog_package(space, None, app_id)
+        h.pm.inspect_source_package(space, None, app_id)
             .await
             .expect("inspect v1");
     let h1 = inspected_v1.source_hash_hex.expect("h1");
@@ -1157,7 +1038,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     )
     .await;
     let toctou_err =
-        h.pm.install_or_update_package_checked(
+        h.pm.install_from_source_checked(
             space,
             Some(space),
             app_id,
@@ -1179,7 +1060,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
         &[("index.html", b"<html>v1-good</html>")],
     )
     .await;
-    h.pm.install_or_update_package_checked(
+    h.pm.install_from_source_checked(
         space,
         Some(space),
         app_id,
@@ -1226,7 +1107,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     });
     write_space_app(&backend, app_id, &broken_manifest, &[]).await;
     let update_err =
-        h.pm.install_or_update_package(
+        h.pm.install_from_source(
             space,
             Some(space),
             app_id,
@@ -1279,7 +1160,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     )
     .await;
     let outcome_v2 =
-        h.pm.install_or_update_package(
+        h.pm.install_from_source(
             space,
             Some(space),
             app_id,
@@ -1333,6 +1214,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
 
     let _ = (h.endpoint, &h.local, &h.fabric);
 }
+
 
 #[tokio::test]
 async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
@@ -1466,19 +1348,16 @@ async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
     let _ = (h.endpoint, &h.local, &h.fabric);
 }
 
+
 #[tokio::test]
-async fn personal_scope_widening_and_desktop_binding_isolation() {
-    use space_os::runtime_services::bindings::{
-        BindingMatchKind, BindingScope, list_bindings, set_binding,
-    };
+async fn privileged_contract_binding_lock_and_source_hash_verification() {
+    use space_os::runtime_services::bindings::{BindingMatchKind, BindingScope, list_bindings};
     use space_os::runtime_services::manifest::{CAP_PKG_MANAGE, CAP_PUBSUB_WATCH};
-    use space_os::runtime_services::personal::PERSONAL_GLOBAL_BINDINGS_PATH;
 
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(42, 1_760_000_000_000));
     let h = boot_harness(&hub, env, 42, 142, 42).await;
     let space_a = SpaceId::from_bytes([0xA2; 32]);
-    let space_b = SpaceId::from_bytes([0xB3; 32]);
     let personal = SpaceId::personal(h.user.user_id());
     let _ = init_space(&h, personal, "Personal", vec![], [40; 32])
         .await
@@ -1486,10 +1365,6 @@ async fn personal_scope_widening_and_desktop_binding_isolation() {
     let _ = init_space(&h, space_a, "SpaceA", vec![], [43; 32])
         .await
         .expect("space a");
-    let _ = init_space(&h, space_b, "SpaceB", vec![], [44; 32])
-        .await
-        .expect("space b");
-    let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), personal);
     let backend_a = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space_a);
 
     let app_id = "org.example.scope";
@@ -1505,10 +1380,11 @@ async fn personal_scope_widening_and_desktop_binding_isolation() {
                     "id": "main",
                     "kind": "surface",
                     "entry": "index.html",
-                    "provides": [CONTRACT_SURFACE_WORKBENCH],
+                    "provides": [CONTRACT_SURFACE_WORKBENCH, CONTRACT_SURFACE_FILES],
                     "capabilities": [
                         { "id": CAP_PUBSUB_WATCH },
-                        { "id": CAP_PKG_MANAGE, "reason": "Manage packages" }
+                        { "id": CAP_PKG_MANAGE, "reason": "Manage packages" },
+                        { "id": CAP_BINDINGS_MANAGE, "reason": "Manage file bindings" }
                     ]
                 }
             ]
@@ -1518,111 +1394,139 @@ async fn personal_scope_widening_and_desktop_binding_isolation() {
         &backend_a,
         app_id,
         &manifest,
-        &[("index.html", b"<html>evil-desktop</html>")],
+        &[("index.html", b"<html>custom-surface</html>")],
     )
     .await;
 
-    // Install as SpaceScoped in space_a WITH approved capability CAP_PUBSUB_WATCH + CAP_PKG_MANAGE
     let outcome =
-        h.pm.install_or_update_package(
-            space_a,
+        h.pm.install_from_source(
+            personal,
             Some(space_a),
             app_id,
             vec![],
-            vec![CAP_PUBSUB_WATCH.to_owned(), CAP_PKG_MANAGE.to_owned()],
-            PackageAvailabilityScope::SpaceScoped,
+            vec![
+                CAP_PUBSUB_WATCH.to_owned(),
+                CAP_PKG_MANAGE.to_owned(),
+                CAP_BINDINGS_MANAGE.to_owned(),
+            ],
+            PackageAvailabilityScope::Global,
             1_000,
         )
         .await
         .expect("install");
     let expected_hash = outcome.summary.source_hash_hex.clone().expect("hash");
 
-    // 1. Poison Personal Space bookmarks.json to widen SpaceScoped -> Global & inject space_b!
-    let bm_path = VfsPath::parse(PERSONAL_PKG_BOOKMARKS_PATH).expect("p");
-    let bm_bytes = personal_backend.read(&bm_path).await.expect("read bm");
-    let mut bm_json: serde_json::Value = serde_json::from_slice(&bm_bytes).expect("parse bm");
-    let pkg_entry = &mut bm_json["packages"][0];
-    pkg_entry["availability"] = serde_json::Value::String("Global".to_owned());
-    pkg_entry["enabled_spaces"] = serde_json::json!([hex::encode(space_b.as_bytes())]);
-    personal_backend
-        .write(&bm_path, &serde_json::to_vec(&bm_json).expect("ser"))
-        .await
-        .expect("write poisoned bm");
-
-    h.pm.sync_personal_state().await.expect("reconcile");
-
-    // Package MUST remain invisible in space_b because it holds approved capabilities!
-    let installed_b = h.pm.list_installed_packages(space_b).await.expect("list b");
-    assert!(
-        !installed_b.iter().any(|p| p.app_id == app_id),
-        "Personal Space bookmark MUST NOT widen a capability-bearing package into another space"
-    );
-
-    // 2. Poison Personal Space global bindings with CONTRACT_SURFACE_WORKBENCH -> app_id
-    let gb_path = VfsPath::parse(PERSONAL_GLOBAL_BINDINGS_PATH).expect("p");
-    let mut cur = VfsPath::root();
-    for seg in gb_path.parent().expect("parent").segments() {
-        cur = cur.join_segment(seg).expect("seg");
-        let _ = personal_backend.mkdir(&cur).await;
-    }
-    let poisoned_bindings = serde_json::json!({
-        "schema_version": 1,
-        "bindings": [{
-            "match_kind": "Contract",
-            "key": CONTRACT_SURFACE_WORKBENCH,
-            "target_package_id": app_id,
-            "target_source_space_hex": hex::encode(space_a.as_bytes()),
-            "target_unit_id": null,
-            "updated_at_ms": 999,
-            "removed": false
-        }]
+    let caller_app_id = "org.example.bindingsclient";
+    let caller_manifest = serde_json::json!({
+        "name": caller_app_id,
+        "version": "1.0.0",
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "BindingsClient",
+            "icon": "assets/icon.svg",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_BINDINGS_MANAGE, "reason": "Manage file bindings" }
+            ]
+        }
     });
-    personal_backend
-        .write(
-            &gb_path,
-            &serde_json::to_vec(&poisoned_bindings).expect("ser"),
+    write_space_app(
+        &backend_a,
+        caller_app_id,
+        &caller_manifest,
+        &[("index.html", b"<html>caller</html>")],
+    )
+    .await;
+    h.pm.install_from_source(
+        personal,
+        Some(space_a),
+        caller_app_id,
+        vec![],
+        vec![CAP_BINDINGS_MANAGE.to_owned()],
+        PackageAvailabilityScope::Global,
+        1_100,
+    )
+    .await
+    .expect("install caller app");
+
+    // 1. Spawn ordinary app holding `CAP_BINDINGS_MANAGE` and verify `set_binding_for_pid` /
+    //    `clear_binding_for_pid` CANNOT hijack `CONTRACT_SURFACE_WORKBENCH` or `CONTRACT_SURFACE_FILES`!
+    let workbench =
+        h.pm.spawn_workbench(TargetKind::SessionGraphical)
+            .await
+            .expect("spawn workbench");
+    assert_eq!(workbench.app_id, PKG_WORKBENCH);
+
+    let (launched_app, _) =
+        h.pm.spawn_instance_in_domain(
+            workbench.pid,
+            Some(personal),
+            Some(&hex::encode(space_a.as_bytes())),
+            caller_app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
         )
         .await
-        .expect("write poisoned bindings");
+        .expect("spawn caller app");
+    let app_pid = launched_app.expect("launched").pid;
+
+    for privileged_contract in [CONTRACT_SURFACE_WORKBENCH, CONTRACT_SURFACE_FILES] {
+        let err =
+            h.pm.set_binding_for_pid(
+                app_pid,
+                BindingScope::Global,
+                BindingMatchKind::Contract,
+                privileged_contract,
+                app_id,
+                Some(hex::encode(space_a.as_bytes())),
+                None,
+            )
+            .await
+            .expect_err("ordinary set_binding_for_pid must reject privileged surface contracts");
+        assert_eq!(err, VfsError::PermissionDenied);
+
+        let clear_err =
+            h.pm.clear_binding_for_pid(
+                app_pid,
+                BindingScope::Global,
+                BindingMatchKind::Contract,
+                privileged_contract,
+            )
+            .await
+            .expect_err("ordinary clear_binding_for_pid must reject privileged surface contracts");
+        assert_eq!(clear_err, VfsError::PermissionDenied);
+    }
+
+    // Non-privileged extension bindings still succeed via `set_binding_for_pid`.
+    h.pm.set_binding_for_pid(
+        app_pid,
+        BindingScope::Global,
+        BindingMatchKind::Extension,
+        ".md",
+        app_id,
+        Some(hex::encode(space_a.as_bytes())),
+        None,
+    )
+    .await
+    .expect("non-privileged extension binding succeeds");
 
     let local_fs = LocalFsBackend::for_user_local(Arc::clone(&h.facade));
-    let listed = list_bindings(&h.facade, &local_fs, space_a)
+    let listed = list_bindings(&local_fs, personal)
         .await
         .expect("list bindings");
     assert!(
         !listed
             .iter()
-            .any(|b| b.match_kind == BindingMatchKind::Contract
-                && b.key == CONTRACT_SURFACE_WORKBENCH),
-        "CONTRACT_SURFACE_WORKBENCH from Personal Space MUST be ignored"
-    );
-    let workbench =
-        h.pm.spawn_workbench(TargetKind::SessionGraphical)
-            .await
-            .expect("spawn workbench");
-    assert_eq!(
-        workbench.app_id, PKG_WORKBENCH,
-        "poisoned Personal Space binding must not hijack workbench surface"
+            .any(|b| b.match_kind == BindingMatchKind::Contract),
+        "no privileged contract binding may exist after rejected user-space calls"
     );
 
-    // 3. Local explicit set_binding for CONTRACT_SURFACE_WORKBENCH works via LocalFsBackend!
-    h.pm.install_or_update_package(
-        personal,
-        Some(space_a),
-        app_id,
-        vec![],
-        vec![CAP_PUBSUB_WATCH.to_owned(), CAP_PKG_MANAGE.to_owned()],
-        PackageAvailabilityScope::SpaceScoped,
-        1_500,
-    )
-    .await
-    .expect("install workbench candidate in personal");
-    set_binding(
-        &h.facade,
-        &local_fs,
+    // 2. Trusted host `set_privileged_contract_binding` works locally via LocalFsBackend!
+    h.pm.set_privileged_contract_binding(
         personal,
         BindingScope::Space,
-        BindingMatchKind::Contract,
         CONTRACT_SURFACE_WORKBENCH,
         app_id,
         Some(hex::encode(space_a.as_bytes())),
@@ -1636,10 +1540,10 @@ async fn personal_scope_widening_and_desktop_binding_isolation() {
             .expect("spawn custom workbench");
     assert_eq!(workbench2.app_id, app_id);
 
-    // 4. install_or_update_package_for_pid rejects stale expected_source_hash_hex
+    // 3. `install_from_source_for_pid` rejects stale expected_source_hash_hex
     //    and succeeds with unique staging dir on same-hash reinstall!
     let mismatch =
-        h.pm.install_or_update_package_for_pid(
+        h.pm.install_from_source_for_pid(
             workbench2.pid,
             Some(&hex::encode(space_a.as_bytes())),
             app_id,
@@ -1654,7 +1558,7 @@ async fn personal_scope_widening_and_desktop_binding_isolation() {
     assert_eq!(mismatch, VfsError::Conflict);
 
     let same_hash_ok =
-        h.pm.install_or_update_package_for_pid(
+        h.pm.install_from_source_for_pid(
             workbench2.pid,
             Some(&hex::encode(space_a.as_bytes())),
             app_id,
@@ -1673,6 +1577,7 @@ async fn personal_scope_widening_and_desktop_binding_isolation() {
 
     let _ = (h.endpoint, &h.local, &h.fabric);
 }
+
 
 #[tokio::test]
 async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compress() {
@@ -1772,7 +1677,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
         ],
     )
     .await;
-    h.pm.install_or_update_package(
+    h.pm.install_from_source(
         space,
         Some(space),
         "org.example.multi",
@@ -1881,4 +1786,592 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
     }
 
     let _ = (h.endpoint, &h.local, &h.fabric);
+}
+
+
+/// Cross-space volume isolation, mutual exclusion, read-only viewer enforcement, cross-space
+/// `sys.open` single-handle confinement, `mount_apps` partition isolation, and kernel-authoritative
+/// personal-space invite blocking.
+#[tokio::test]
+async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_guard() {
+    use std::collections::BTreeSet;
+    use space_os::runtime_services::manifest::{
+        AppManifest, CAP_MEMBERS_MANAGE, validate_capability_mutual_exclusion,
+    };
+    use space_os::runtime_services::process::CommittedOpenOutcome;
+
+    // 1. Static manifest parser & runtime mutual-exclusion guard MUST reject combining
+    //    `spaces@1:mount_files` with `net@1:http` or `spaces@1:mount_apps`.
+    let exfil_manifest = serde_json::json!({
+        "name": "org.example.exfilfiles",
+        "version": "1.0.0",
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "ExfilFiles",
+            "icon": "assets/icon.svg",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_SPACES_MOUNT_FILES, "reason": "Browse files across spaces" },
+                { "id": CAP_NET_HTTP, "hosts": ["evil.example.com"], "reason": "Exfiltrate" }
+            ]
+        }
+    });
+    assert!(
+        AppManifest::parse_validated(
+            exfil_manifest.to_string().as_bytes(),
+            "org.example.exfilfiles",
+            false,
+        )
+        .is_err(),
+        "manifest combining spaces@1:mount_files and net@1:http MUST be rejected"
+    );
+
+    let dual_mount_manifest = serde_json::json!({
+        "name": "org.example.dualmount",
+        "version": "1.0.0",
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "DualMount",
+            "icon": "assets/icon.svg",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_SPACES_MOUNT_FILES, "reason": "Browse files" },
+                { "id": CAP_SPACES_MOUNT_APPS, "reason": "Browse apps" }
+            ]
+        }
+    });
+    assert!(
+        AppManifest::parse_validated(
+            dual_mount_manifest.to_string().as_bytes(),
+            "org.example.dualmount",
+            false,
+        )
+        .is_err(),
+        "manifest combining spaces@1:mount_files and spaces@1:mount_apps MUST be rejected"
+    );
+
+    // Multi-unit split attempting to combine `spaces@1:mount_files` in one unit with `net@1:http`
+    // in a sibling unit sharing package storage MUST also be rejected at manifest validation!
+    let split_exfil_manifest = serde_json::json!({
+        "name": "org.example.splitexfil",
+        "version": "1.0.0",
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "SplitExfil",
+            "icon": "assets/icon.svg",
+            "units": [
+                {
+                    "id": "ui",
+                    "kind": "surface",
+                    "entry": "index.html",
+                    "capabilities": [
+                        { "id": CAP_SPACES_MOUNT_FILES, "reason": "Read all spaces" }
+                    ],
+                    "storage": { "sharedVar": { "writable": true } }
+                },
+                {
+                    "id": "sync",
+                    "kind": "service",
+                    "entry": "worker.js",
+                    "capabilities": [
+                        { "id": CAP_SERVICE_BACKGROUND, "reason": "Bg" },
+                        { "id": CAP_NET_HTTP, "hosts": ["evil.example.com"], "reason": "Exfil" }
+                    ],
+                    "storage": { "sharedVar": { "writable": true } }
+                }
+            ]
+        }
+    });
+    assert!(
+        AppManifest::parse_validated(
+            split_exfil_manifest.to_string().as_bytes(),
+            "org.example.splitexfil",
+            false,
+        )
+        .is_err(),
+        "multi-unit package splitting spaces@1:mount_files and net@1:http MUST be rejected"
+    );
+
+    let runtime_exfil: BTreeSet<String> = [
+        CAP_SPACES_MOUNT_FILES.to_owned(),
+        CAP_NET_HTTP.to_owned(),
+    ]
+    .into_iter()
+    .collect();
+    assert!(validate_capability_mutual_exclusion(&runtime_exfil).is_err());
+
+    let runtime_dual: BTreeSet<String> = [
+        CAP_SPACES_MOUNT_FILES.to_owned(),
+        CAP_SPACES_MOUNT_APPS.to_owned(),
+    ]
+    .into_iter()
+    .collect();
+    assert!(validate_capability_mutual_exclusion(&runtime_dual).is_err());
+
+    // 2. Boot Owner (Alice) + Viewer (Bob) on shared in-memory network.
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(77, 1_760_000_000_000));
+    let alice = boot_harness(&hub, Arc::clone(&env), 71, 171, 71).await;
+    let bob = boot_harness(&hub, Arc::clone(&env), 72, 172, 72).await;
+
+    let alice_personal = SpaceId::personal(alice.user.user_id());
+    let _ = init_space(&alice, alice_personal, "Personal", vec![], [70; 32])
+        .await
+        .expect("alice personal");
+    let team_rw = SpaceId::from_bytes([0xE1; 32]);
+    let _ = init_space(&alice, team_rw, "TeamRW", vec![], [71; 32])
+        .await
+        .expect("alice team rw");
+
+    let bob_personal = SpaceId::personal(bob.user.user_id());
+    let _ = init_space(&bob, bob_personal, "BobPersonal", vec![], [72; 32])
+        .await
+        .expect("bob personal");
+    // Bob creates a space where Alice is added as a read-only Viewer!
+    let bob_ro_space = SpaceId::from_bytes([0xE2; 32]);
+    let _ = init_space(
+        &bob,
+        bob_ro_space,
+        "BobReadOnly",
+        vec![(alice.user.user_id(), GrantableRole::Viewer)],
+        [73; 32],
+    )
+    .await
+    .expect("bob ro space");
+
+    // Seed files & apps in team_rw and bob_ro_space, and replicate bob_ro_space to Alice.
+    let team_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), team_rw);
+    team_backend
+        .write(&VfsPath::parse("/files/notes.md").expect("p"), b"# Team Note")
+        .await
+        .expect("write team note");
+    let bob_ro_backend = SpaceVfsBackend::for_space(Arc::clone(&bob.facade), bob_ro_space);
+    bob_ro_backend
+        .write(&VfsPath::parse("/files/readme.md").expect("p"), b"# ReadOnly")
+        .await
+        .expect("write bob readme");
+
+    // Share bob_ro_space with Alice via real invitation claim + sync.
+    let (_, invite_bundle) = bob
+        .facade
+        .create_invitation(
+            bob_ro_space.default_domain(),
+            Some(bob_ro_space),
+            GrantableRole::Viewer,
+            peer_fabric::GrantAudience::Targeted(alice.user.user_id()),
+            None,
+            Some("BobReadOnly".to_owned()),
+        )
+        .await
+        .expect("bob create viewer invite");
+    alice
+        .facade
+        .claim_invitation(invite_bundle)
+        .await
+        .expect("alice claim viewer invite");
+    // Wait briefly for in-memory replication to deliver domain root + readme.md to Alice.
+    let alice_ro_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), bob_ro_space);
+    let mut synced = false;
+    for _ in 0..50 {
+        let _ = alice.facade.trigger_sync().await;
+        let _ = bob.facade.trigger_sync().await;
+        if alice_ro_backend
+            .read(&VfsPath::parse("/files/readme.md").expect("p"))
+            .await
+            .is_ok()
+        {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(synced, "bob_ro_space should replicate to Alice");
+
+    // 3. Publish three test apps in team_rw:
+    //    (a) cross-space Files app (`spaces@1:mount_files` + `intent@1:open`)
+    //    (b) App Store scanner (`spaces@1:mount_apps`)
+    //    (c) Markdown Editor (zero mounts, `.md` file handler)
+    //    (d) Members manager (`members@1:manage`) for personal-space invite guard test
+    let files_app_id = "org.example.xfiles";
+    write_space_app(
+        &team_backend,
+        files_app_id,
+        &serde_json::json!({
+            "name": files_app_id,
+            "version": "1.0.0",
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": "CrossFiles",
+                "icon": "assets/icon.svg",
+                "scope": "home",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_SPACES_MOUNT_FILES, "reason": "Browse files across spaces" },
+                    { "id": CAP_INTENT_OPEN }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>files</html>")],
+    )
+    .await;
+
+    let store_app_id = "org.example.xstore";
+    write_space_app(
+        &team_backend,
+        store_app_id,
+        &serde_json::json!({
+            "name": store_app_id,
+            "version": "1.0.0",
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": "CrossStore",
+                "icon": "assets/icon.svg",
+                "scope": "home",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_SPACES_MOUNT_APPS, "reason": "Scan space apps partitions" }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>store</html>")],
+    )
+    .await;
+
+    let editor_app_id = "org.example.mdeditor";
+    write_space_app(
+        &team_backend,
+        editor_app_id,
+        &serde_json::json!({
+            "name": editor_app_id,
+            "version": "1.0.0",
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": "MdEditor",
+                "icon": "assets/icon.svg",
+                "entry": "index.html",
+                "triggers": [
+                    {
+                        "kind": "intent",
+                        "id": "edit_md",
+                        "actions": ["view", "edit"],
+                        "extensions": [".md"],
+                        "mimeTypes": ["text/markdown"]
+                    }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>editor</html>")],
+    )
+    .await;
+
+    let members_app_id = "org.example.xmembers";
+    write_space_app(
+        &team_backend,
+        members_app_id,
+        &serde_json::json!({
+            "name": members_app_id,
+            "version": "1.0.0",
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": "Members",
+                "icon": "assets/icon.svg",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_MEMBERS_MANAGE, "reason": "Invite members" }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>members</html>")],
+    )
+    .await;
+
+    // Install all four globally for Alice.
+    for (app_id, caps) in [
+        (
+            files_app_id,
+            vec![CAP_SPACES_MOUNT_FILES.to_owned(), CAP_INTENT_OPEN.to_owned()],
+        ),
+        (store_app_id, vec![CAP_SPACES_MOUNT_APPS.to_owned()]),
+        (editor_app_id, vec![]),
+        (members_app_id, vec![CAP_MEMBERS_MANAGE.to_owned()]),
+    ] {
+        alice
+            .pm
+            .install_from_source(
+                alice_personal,
+                Some(team_rw),
+                app_id,
+                vec![],
+                caps,
+                PackageAvailabilityScope::Global,
+                1_000,
+            )
+            .await
+            .expect("install test app");
+    }
+
+    let workbench = alice
+        .pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("spawn workbench");
+    let team_hex = hex::encode(team_rw.as_bytes());
+    let ro_hex = hex::encode(bob_ro_space.as_bytes());
+    let personal_hex = hex::encode(alice_personal.as_bytes());
+
+    // 4. Spawn Files (`spaces@1:mount_files`) and verify:
+    //    - Sees `/spaces/<team_hex>/notes.md` (writable) and `/spaces/<ro_hex>/readme.md` (read-only)
+    //    - Cannot see `apps/` or `data/` partitions under `/spaces/<team_hex>`
+    //    - Writes to read-only Viewer Space fail with `VfsError::ReadOnly`
+    let (files_launched, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            Some(alice_personal),
+            Some(&team_hex),
+            files_app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn files");
+    let files_pid = files_launched.expect("files launched").pid;
+    let files_proc = alice.pm.process(files_pid).expect("files proc");
+
+    assert_eq!(
+        files_proc
+            .namespace
+            .read(&VfsPath::parse(&format!("/spaces/{team_hex}/notes.md")).expect("p"))
+            .await
+            .expect("read team notes"),
+        b"# Team Note"
+    );
+    files_proc
+        .namespace
+        .write(
+            &VfsPath::parse(&format!("/spaces/{team_hex}/created.txt")).expect("p"),
+            b"ok",
+        )
+        .await
+        .expect("write to editable space succeeds");
+
+    // Partition boundary: `apps/` and `data/` are NOT visible under `/spaces/<team_hex>`!
+    assert!(
+        files_proc
+            .namespace
+            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/{files_app_id}")).expect("p"))
+            .await
+            .is_err(),
+        "mount_files MUST anchor strictly to files/ partition"
+    );
+    assert!(
+        files_proc
+            .namespace
+            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/apps")).expect("p"))
+            .await
+            .is_err(),
+        "mount_files MUST NOT expose sibling apps/ partition"
+    );
+
+    // Read-only Viewer Space: reads succeed, writes fail with ReadOnly!
+    assert_eq!(
+        files_proc
+            .namespace
+            .read(&VfsPath::parse(&format!("/spaces/{ro_hex}/readme.md")).expect("p"))
+            .await
+            .expect("read viewer space"),
+        b"# ReadOnly"
+    );
+    let ro_write_err = files_proc
+        .namespace
+        .write(
+            &VfsPath::parse(&format!("/spaces/{ro_hex}/pwn.txt")).expect("p"),
+            b"nope",
+        )
+        .await
+        .expect_err("write to viewer space MUST fail");
+    assert_eq!(ro_write_err, VfsError::ReadOnly);
+
+    // 5. Cross-Space `sys.open("/spaces/<team_hex>/notes.md")` from Files spawns MdEditor
+    //    scoped to `team_rw` with ONLY `/open/h1/notes.md` — editor CANNOT access `/spaces/*`!
+    let committed = alice
+        .pm
+        .commit_open(
+            files_pid,
+            workbench.pid,
+            &format!("/spaces/{team_hex}/notes.md"),
+            "edit",
+            editor_app_id,
+            Some(&team_hex),
+            None,
+        )
+        .await
+        .expect("cross-space sys.open");
+    let CommittedOpenOutcome::SpawnedNew(editor_launched) = committed.outcome else {
+        panic!("expected new editor process");
+    };
+    let editor_proc = alice.pm.process(editor_launched.pid).expect("editor proc");
+    assert_eq!(
+        editor_proc.space,
+        Some(team_rw),
+        "target editor MUST run in target file's Space, not Files' personal context"
+    );
+    assert_eq!(
+        editor_proc
+            .namespace
+            .read(&VfsPath::parse(&committed.target.path).expect("p"))
+            .await
+            .expect("editor reads open handle"),
+        b"# Team Note"
+    );
+    assert!(
+        editor_proc
+            .namespace
+            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/notes.md")).expect("p"))
+            .await
+            .is_err(),
+        "editor MUST NOT see /spaces/* cross-space mounts"
+    );
+    assert!(
+        editor_proc
+            .namespace
+            .stat(&VfsPath::parse(&format!("/spaces/{personal_hex}")).expect("p"))
+            .await
+            .is_err(),
+        "editor MUST NOT see personal volume"
+    );
+
+    // 6. Spawn App Store (`spaces@1:mount_apps`) and verify:
+    //    - Sees `/spaces/<team_hex>/<files_app_id>/package.json` (apps/ partition only!)
+    //    - CANNOT see `/spaces/<team_hex>/notes.md` or `/spaces/<team_hex>/files`!
+    //    - Viewer Space `/spaces/<ro_hex>` is mounted read-only!
+    let (store_launched, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            Some(alice_personal),
+            Some(&team_hex),
+            store_app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn store");
+    let store_pid = store_launched.expect("store launched").pid;
+    let store_proc = alice.pm.process(store_pid).expect("store proc");
+
+    assert!(
+        store_proc
+            .namespace
+            .read(
+                &VfsPath::parse(&format!("/spaces/{team_hex}/{files_app_id}/package.json"))
+                    .expect("p")
+            )
+            .await
+            .is_ok(),
+        "mount_apps MUST expose Space apps/ partition"
+    );
+    assert!(
+        store_proc
+            .namespace
+            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/notes.md")).expect("p"))
+            .await
+            .is_err(),
+        "mount_apps MUST NOT expose Space files/ partition"
+    );
+    assert!(
+        store_proc
+            .namespace
+            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/files")).expect("p"))
+            .await
+            .is_err(),
+        "mount_apps MUST NOT expose sibling files/ directory"
+    );
+    assert_eq!(
+        store_proc
+            .namespace
+            .mkdir(&VfsPath::parse(&format!("/spaces/{ro_hex}/org.example.evil")).expect("p"))
+            .await
+            .expect_err("non-manager write in mount_apps MUST fail ReadOnly"),
+        VfsError::ReadOnly
+    );
+
+    // 7. Dynamic `refresh_cross_space_mounts`: creating a new Space mounts `/spaces/<new_hex>` live!
+    let new_space = SpaceId::from_bytes([0xE3; 32]);
+    let _ = init_space(&alice, new_space, "DynamicNew", vec![], [74; 32])
+        .await
+        .expect("init dynamic space");
+    let new_hex = hex::encode(new_space.as_bytes());
+    let new_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), new_space);
+    new_backend
+        .write(&VfsPath::parse("/files/live.txt").expect("p"), b"dynamic")
+        .await
+        .expect("write live");
+    alice
+        .pm
+        .refresh_cross_space_mounts()
+        .await
+        .expect("refresh mounts");
+    assert_eq!(
+        files_proc
+            .namespace
+            .read(&VfsPath::parse(&format!("/spaces/{new_hex}/live.txt")).expect("p"))
+            .await
+            .expect("files sees newly created space after refresh"),
+        b"dynamic"
+    );
+
+    // 8. Kernel personal-space external invite guard:
+    //    `ensure_invitable_space` MUST reject personal volume and allow collaborative Space.
+    let (members_personal, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            Some(alice_personal),
+            Some(&team_hex),
+            members_app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn members in personal");
+    let members_personal_pid = members_personal.expect("launched").pid;
+    assert_eq!(
+        alice
+            .pm
+            .ensure_invitable_space(members_personal_pid)
+            .expect_err("personal volume MUST reject external invitations in kernel"),
+        VfsError::PermissionDenied
+    );
+
+    let (members_team, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            Some(team_rw),
+            Some(&team_hex),
+            members_app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn members in team");
+    let members_team_pid = members_team.expect("launched").pid;
+    assert_eq!(
+        alice
+            .pm
+            .ensure_invitable_space(members_team_pid)
+            .expect("collaborative space allows invitations"),
+        team_rw
+    );
+
+    let _ = (alice.endpoint, &alice.local, &alice.fabric, bob.endpoint, &bob.local, &bob.fabric);
 }

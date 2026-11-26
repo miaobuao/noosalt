@@ -18,6 +18,14 @@
         "launchType": "singleton",
         "capabilities": [
           {
+            "id": "com.noosalt.spaces@1:mount_apps",
+            "reason": "Scan joined Space apps/ directories to discover and publish applications"
+          },
+          {
+            "id": "com.noosalt.spaces@1:read",
+            "reason": "Display source Space names alongside discoverable applications"
+          },
+          {
             "id": "com.noosalt.pkg@1:manage",
             "reason": "Install, update, and uninstall Space applications"
           },

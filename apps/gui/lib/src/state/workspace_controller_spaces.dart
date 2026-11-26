@@ -284,32 +284,23 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
         pid: pid,
       );
 
-  Future<List<PackageSummaryDto>> pkgListCatalog(
-    BigInt pid, {
-    BigInt? nodeId,
-  }) =>
-      gateway.pkgListCatalog(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-      );
-
-  Future<PackageSummaryDto> pkgInspectCatalog(
+  Future<PackageSummaryDto> pkgInspectSource(
     BigInt pid,
-    String appId, {
+    String sourcePath, {
     String? sourceSpaceHex,
     BigInt? nodeId,
   }) =>
-      gateway.pkgInspectCatalog(
+      gateway.pkgInspectSource(
         nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         sourceSpaceHex: sourceSpaceHex,
-        appId: appId,
+        sourcePath: sourcePath,
       );
 
-  Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
+  Future<PackageInstallOutcomeDto> pkgInstallFromSource({
     required BigInt pid,
     String? sourceSpaceHex,
-    required String appId,
+    required String sourcePath,
     required List<AppMountSpecDto> approvedMounts,
     List<String> approvedCapabilities = const [],
     PackageAvailabilityDto availability = PackageAvailabilityDto.spaceScoped,
@@ -318,11 +309,11 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     BigInt? nodeId,
   }) async {
     final resolvedNodeId = nodeId ?? _requireActiveNodeId();
-    final outcome = await gateway.pkgInstallOrUpdate(
+    final outcome = await gateway.pkgInstallFromSource(
       nodeId: resolvedNodeId,
       pid: pid,
       sourceSpaceHex: sourceSpaceHex,
-      appId: appId,
+      sourcePath: sourcePath,
       approvedMounts: approvedMounts,
       approvedCapabilities: approvedCapabilities,
       availability: availability,
@@ -331,6 +322,28 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     );
     sessionForNode(resolvedNodeId)?.packagesEventSeq++;
     _safeNotify();
+    return outcome;
+  }
+
+  Future<PackageUpdateOutcomeDto> pkgUpdateIfNotExpanded({
+    required BigInt pid,
+    String? sourceSpaceHex,
+    required String sourcePath,
+    required int installedAtMs,
+    BigInt? nodeId,
+  }) async {
+    final resolvedNodeId = nodeId ?? _requireActiveNodeId();
+    final outcome = await gateway.pkgUpdateIfNotExpanded(
+      nodeId: resolvedNodeId,
+      pid: pid,
+      sourceSpaceHex: sourceSpaceHex,
+      sourcePath: sourcePath,
+      installedAtMs: BigInt.from(installedAtMs),
+    );
+    if (!outcome.reapprovalRequired) {
+      sessionForNode(resolvedNodeId)?.packagesEventSeq++;
+      _safeNotify();
+    }
     return outcome;
   }
 
