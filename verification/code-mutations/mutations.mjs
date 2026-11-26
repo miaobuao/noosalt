@@ -260,4 +260,146 @@ export const CODE_SECURITY_MUTATIONS = [
       'a1_mount_child_domain_writable_requires_domains_manage_capability',
     ],
   },
+  {
+    id: 'ceremony-invitation-endpoint-binding-bypass',
+    layer: 'L3',
+    invariant: 'Inbound invitation claim MUST bind claimer_endpoint == transport_peer',
+    file: 'crates/peer-fabric/src/ceremonies.rs',
+    before: `        if req.claimer_endpoint != transport_peer {
+            return Err(FabricError::Unauthorized);
+        }`,
+    after: `        if false && req.claimer_endpoint != transport_peer {
+            return Err(FabricError::Unauthorized);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'ceremonies_adversarial_fuzz',
+      'invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz',
+    ],
+  },
+  {
+    id: 'ceremony-invitation-spec-equality-bypass',
+    layer: 'L3',
+    invariant: 'Inbound invitation claim MUST match the exact on-chain JoinGrantSpec',
+    file: 'crates/peer-fabric/src/ceremonies.rs',
+    before: `        if on_chain_grant.is_revoked() || *on_chain_grant.spec() != req.invitation.grant {
+            return Err(FabricError::Unauthorized);
+        }`,
+    after: `        if on_chain_grant.is_revoked() {
+            return Err(FabricError::Unauthorized);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'ceremonies_adversarial_fuzz',
+      'invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz',
+    ],
+  },
+  {
+    id: 'ceremony-pairing-offer-ttl-bypass',
+    layer: 'L3',
+    invariant: 'approve_pairing MUST reject expired pairing offers past PAIRING_OFFER_TTL_MS',
+    file: 'crates/peer-fabric/src/ceremonies.rs',
+    before: `            guard
+                .approver_pairings
+                .retain(|_, e| now_mono.saturating_sub(e.created_mono_ms) < PAIRING_OFFER_TTL_MS);
+            let entry = guard
+                .approver_pairings
+                .get_mut(&ceremony)
+                .ok_or(FabricError::Unauthorized)?;`,
+    after: `            let _ = now_mono;
+            let entry = guard
+                .approver_pairings
+                .get_mut(&ceremony)
+                .ok_or(FabricError::Unauthorized)?;`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'ceremonies_adversarial_fuzz',
+      'pairing_ceremony_concurrent_races_expiry_replay_and_hijack_fuzz',
+    ],
+  },
+  {
+    id: 'drop-watermark-cursor-range-bypass',
+    layer: 'L3',
+    invariant: 'Custodian Drop watermark MUST scan strictly above subscriber start_after cursor',
+    file: 'crates/peer-fabric/src/drop.rs',
+    before: `        let mut min_seq: Option<NonZeroU64> = None;
+        let mut max_seq: Option<NonZeroU64> = None;
+        if let Some(start_seq) = NonZeroU64::new(start_after.saturating_add(1)) {`,
+    after: `        let mut min_seq: Option<NonZeroU64> = None;
+        let mut max_seq: Option<NonZeroU64> = None;
+        let _ = start_after;
+        if let Some(start_seq) = NonZeroU64::new(1) {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'fabric_drop_chaos_dst',
+      'drop_heterogeneous_ttl_tail_expiry_gap_survives_partition_and_reboot',
+    ],
+  },
+  {
+    id: 'projector-log-edit-impersonation-bypass',
+    layer: 'L4',
+    invariant: 'project_log MUST reject MutateEvent::Edit from non-owner users to prevent author impersonation',
+    file: 'crates/space-os/src/projectors.rs',
+    before: `                if matches!(op, LogMutationOp::Edit(_))
+                    && target_subkey.owner_user != rec.signed.context.author.user
+                {
+                    continue;
+                }`,
+    after: `                if false
+                    && matches!(op, LogMutationOp::Edit(_))
+                    && target_subkey.owner_user != rec.signed.context.author.user
+                {
+                    continue;
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'projector_byzantine_dag_fuzz',
+      'project_log_byzantine_impersonation_and_permutation_convergence_fuzz',
+    ],
+  },
+  {
+    id: 'storage-foreign-sqlite-db-bootstrap-bypass',
+    layer: 'L2',
+    invariant: 'SqliteRawStore::open MUST refuse bootstrapping non-empty foreign SQLite databases',
+    file: 'crates/driver-storage/src/sqlite.rs',
+    before: `        if existing_objects != 0 {
+            return Err(HalError::Store(
+                "refusing to bootstrap non-empty foreign SQLite database".into(),
+            ));
+        }`,
+    after: `        if false && existing_objects != 0 {
+            return Err(HalError::Store(
+                "refusing to bootstrap non-empty foreign SQLite database".into(),
+            ));
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'driver-storage',
+      '--locked',
+      '--test',
+      'sqlite_storage_torture',
+      'sqlite_corruption_foreign_db_and_truncated_wal_torture',
+    ],
+  },
 ];

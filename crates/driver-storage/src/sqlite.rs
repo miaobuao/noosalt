@@ -44,13 +44,23 @@ impl ExclusiveDirLock {
     fn acquire(lock_path: &Path) -> Result<Self, HalError> {
         #[cfg(unix)]
         let file = {
-            use rustix::fs::{Mode, OFlags, open};
+            use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, open};
             let fd = open(
                 lock_path,
                 OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::from_raw_mode(0o600),
             )
             .map_err(|e| HalError::Store(format!("open writer lock: {e}")))?;
+            let st = fstat(&fd).map_err(|e| HalError::Store(format!("fstat writer lock: {e}")))?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Err(HalError::Store(
+                    "refusing non-regular file or symlink at writer lock path".into(),
+                ));
+            }
+            if (st.st_mode & 0o077) != 0 {
+                fchmod(&fd, Mode::from_raw_mode(0o600))
+                    .map_err(|e| HalError::Store(format!("fchmod 0o600 writer lock: {e}")))?;
+            }
             File::from(fd)
         };
         #[cfg(not(unix))]
@@ -108,7 +118,16 @@ impl SqliteRawStore {
         let lock = ExclusiveDirLock::acquire(&dir.join("substrate.lock"))?;
         let db_path = dir.join("substrate.sqlite3");
         #[cfg(unix)]
-        ensure_private_regular_file(&db_path, true)?;
+        {
+            ensure_private_regular_file(&db_path, true)?;
+            // Pre-verify `-wal` and `-shm` BEFORE opening SQLite so a pre-planted symlink
+            // can NEVER be followed or clobbered during WAL initialization!
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = db_path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                ensure_private_regular_file(Path::new(&sidecar), false)?;
+            }
+        }
         let mut conn = Connection::open_with_flags(
             &db_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -217,10 +236,19 @@ fn configure_connection(conn: &mut Connection, durable_disk: bool) -> Result<(),
 
     if app_id == 0 && user_ver == 0 {
         // Atomic schema bootstrap inside a single IMMEDIATE transaction so a crash can never
-        // leave `user_version = 1` without `kv_store` and `blob_chunks`.
+        // leave `user_version = 1` without `kv_store` and `blob_chunks`, and foreign non-empty
+        // SQLite databases (whose default application_id/user_version are 0) are rejected fail-closed.
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
+        let existing_objects: i64 = tx
+            .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+            .map_err(map_sql_err)?;
+        if existing_objects != 0 {
+            return Err(HalError::Store(
+                "refusing to bootstrap non-empty foreign SQLite database".into(),
+            ));
+        }
         tx.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS kv_store (
                  ns_kind INTEGER NOT NULL,
