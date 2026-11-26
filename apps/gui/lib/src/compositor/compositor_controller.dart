@@ -1,0 +1,1098 @@
+import 'dart:async';
+
+import '../host/trusted_host_gateway.dart';
+import 'compositor_state.dart';
+
+/// Platform-agnostic Stage transport hooks implemented by
+/// `compositor_stage_io.dart` (single native WebView + per-PID loopback origins)
+/// and `compositor_stage_web.dart` (flat opaque `srcdoc` iframes + upward MessageChannel).
+abstract interface class CompositorStageBackend {
+  Future<void> mountSurface({
+    required String surfaceId,
+    required HostLaunchedProcess process,
+    required bool isWorkbench,
+    Map<String, Object?>? launchTarget,
+  });
+
+  Future<void> unmountSurface({
+    required String surfaceId,
+    required int pid,
+  });
+
+  void applyFrame({
+    required String shellLayer,
+    required List<Map<String, Object?>> surfaces,
+    required String? focusTarget,
+  });
+
+  void focusSurface(String target);
+
+  void pushProcessEvent(int pid, String eventName, Map<String, Object?> payload);
+
+  void updateDesignTokens(Map<String, String> tokens, {required bool isDark});
+
+  void registerInterceptedShortcuts(List<Map<String, Object?>> shortcuts);
+}
+
+/// Pure compositor error carrying an explicit SDK error code (e.g. `StaleFocusGrant`).
+class CompositorRpcError implements Exception {
+  final String code;
+  final String message;
+
+  const CompositorRpcError(this.code, this.message);
+
+  @override
+  String toString() => '$code: $message';
+}
+
+/// Platform-agnostic compositor control-plane orchestrator.
+///
+/// Enforces strict layering:
+/// - Never imports `rust/` or `host/` UI widgets
+/// - Owns `CompositorStateMachine` (`controlEpoch`, `Seat`, `FocusGrant`,
+///   `overlaySession`, two-level Back arbitration, 30s crash-loop breaker)
+/// - Handles `compositor.*`, `wm.*`, `spaces.*`, `lifecycle.*`, `nav.*`,
+///   `host.openSecurityAction`, and relays runtime RPCs to `TrustedHostGateway`.
+class CompositorController {
+  final TrustedHostGateway gateway;
+  final CompositorStageBackend backend;
+  final CompositorStateMachine state = CompositorStateMachine();
+  final void Function(bool safeMode)? onSafeModeChanged;
+
+  HostLaunchedProcess? _workbenchProc;
+  bool _safeMode = false;
+  bool _disposed = false;
+
+  final Map<int, HostLaunchedProcess> _processesByPid = <int, HostLaunchedProcess>{};
+  final Map<int, String> _surfaceIdByPid = <int, String>{};
+  final Map<String, int> _pidBySurfaceId = <String, int>{};
+  final Map<String, String> _instanceIdBySurfaceId = <String, String>{};
+  final Map<String, String> _surfaceIdByInstanceId = <String, String>{};
+  final Map<String, Map<String, Object?>> _initialTargetBySurfaceId =
+      <String, Map<String, Object?>>{};
+
+  double _viewportWidth = 1280;
+  double _viewportHeight = 800;
+  int _wmSeq = 0;
+
+  final List<StreamSubscription<dynamic>> _subs = <StreamSubscription<dynamic>>[];
+
+  CompositorController({
+    required this.gateway,
+    required this.backend,
+    bool initialSafeMode = false,
+    this.onSafeModeChanged,
+  }) : _safeMode = initialSafeMode;
+
+  bool get safeMode => _safeMode;
+  int? get workbenchPid => _workbenchProc?.pid;
+
+  Map<String, Object?> buildSessionMeta(
+    HostLaunchedProcess proc, {
+    Map<String, Object?>? launchTarget,
+  }) {
+    final surfaceId = _surfaceIdByPid[proc.pid];
+    final target =
+        launchTarget ?? (surfaceId != null ? _initialTargetBySurfaceId[surfaceId] : null);
+    return <String, Object?>{
+      'abiVersion': 1,
+      'pid': proc.pid,
+      'ppid': proc.ppid,
+      'appId': proc.appId,
+      'sourceSpaceHex': proc.sourceSpaceHex,
+      'name': proc.name,
+      'iconDataUrl': proc.iconDataUrl,
+      'kind': 'Gui',
+      'builtIn': proc.builtIn,
+      'mounts': proc.mounts,
+      'capabilities': proc.capabilities,
+      'launchTarget': ?target,
+      'env': gateway.currentEnv,
+      'tokens': gateway.currentTokens,
+    };
+  }
+
+  Map<String, Object?> currentViewportWire() {
+    final formFactor = _viewportWidth < 680
+        ? 'mobile'
+        : (_viewportWidth < 1024 ? 'tablet' : 'desktop');
+    return <String, Object?>{
+      'width': _viewportWidth.round(),
+      'height': _viewportHeight.round(),
+      'safeArea': const <String, int>{
+        'top': 0,
+        'right': 0,
+        'bottom': 0,
+        'left': 0,
+      },
+      'formFactor': formFactor,
+      'viewportRevision': state.viewportRevision,
+      'controlEpoch': state.controlEpoch,
+    };
+  }
+
+  Future<void> start({bool? safeMode}) async {
+    if (_disposed) return;
+    if (safeMode != null) {
+      _safeMode = safeMode;
+    }
+    _bindGatewayStreams();
+    await _spawnAndMountWorkbench();
+  }
+
+  void _bindGatewayStreams() {
+    if (_subs.isNotEmpty) return;
+    _subs.add(
+      gateway.hostUpdates.listen((meta) {
+        if (_disposed) return;
+        backend.updateDesignTokens(gateway.currentTokens, isDark: gateway.isDark);
+        for (final pid in _processesByPid.keys) {
+          backend.pushProcessEvent(pid, 'host-update', <String, Object?>{
+            'meta': meta,
+          });
+        }
+      }),
+    );
+    _subs.add(
+      gateway.spacesUpdates.listen((spaces) {
+        if (_disposed) return;
+        final wb = _workbenchProc;
+        if (wb == null) return;
+        backend.pushProcessEvent(wb.pid, 'spaces-changed', <String, Object?>{
+          'spaces': [for (final s in spaces) s.toWireMap()],
+        });
+      }),
+    );
+    _subs.add(
+      gateway.packagesChanged.listen((seq) {
+        if (_disposed) return;
+        for (final pid in _processesByPid.keys) {
+          backend.pushProcessEvent(pid, 'packages-changed', <String, Object?>{
+            'seq': seq,
+          });
+        }
+      }),
+    );
+    _subs.add(
+      gateway.hostModalActiveStream.listen((active) {
+        if (_disposed) return;
+        if (active) {
+          final ended = state.overlaySession != null
+              ? state.terminateOverlayExternally(OverlayEndReason.hostModal)
+              : null;
+          if (ended == null) {
+            state.enterHostModal();
+          } else {
+            _pushOverlayEnded(ended);
+          }
+          backend.focusSurface(CompositorStateMachine.seatHost);
+          _pushSeatFocusChanged();
+        } else {
+          final restored = state.exitHostModal();
+          backend.focusSurface(restored);
+          _pushSeatFocusChanged();
+        }
+      }),
+    );
+    _subs.add(
+      gateway.sessionLockedStream.listen((_) {
+        if (_disposed) return;
+        state.onLockOrAccountSwitch();
+        backend.focusSurface(CompositorStateMachine.seatHost);
+        _pushSeatFocusChanged();
+      }),
+    );
+    _subs.add(
+      gateway.kernelWmEvents.listen((ev) {
+        if (_disposed) return;
+        final wb = _workbenchProc;
+        if (wb == null) return;
+        backend.pushProcessEvent(wb.pid, 'wm-instance-event', <String, Object?>{
+          'payload': ev,
+        });
+      }),
+    );
+    _subs.add(
+      gateway.derivedChildSpawns.listen((ev) {
+        if (_disposed) return;
+        unawaited(_handleDerivedChildSpawn(ev));
+      }),
+    );
+    _subs.add(
+      gateway.processEvents.listen((ev) {
+        if (_disposed) return;
+        backend.pushProcessEvent(ev.pid, ev.eventName, ev.payload);
+      }),
+    );
+  }
+
+  Future<void> _handleDerivedChildSpawn(HostDerivedSpawnEvent ev) async {
+    if (_disposed) return;
+    final proc = ev.process ?? _processesByPid[ev.pid];
+    if (proc == null) return;
+    final existingSid = _surfaceIdByPid[proc.pid];
+    final surfaceId = existingSid ?? 'surf-pid-${proc.pid}';
+    final instanceId = _instanceIdBySurfaceId[surfaceId] ?? 'inst-pid-${proc.pid}';
+    final isNew = existingSid == null && !ev.reusedExisting;
+
+    _processesByPid[proc.pid] = proc;
+    _surfaceIdByPid[proc.pid] = surfaceId;
+    _pidBySurfaceId[surfaceId] = proc.pid;
+    _instanceIdBySurfaceId[surfaceId] = instanceId;
+    _surfaceIdByInstanceId[instanceId] = surfaceId;
+    state.registerSurface(surfaceId, state: SurfaceLifecycleState.running);
+
+    if (isNew) {
+      await backend.mountSurface(
+        surfaceId: surfaceId,
+        process: proc,
+        isWorkbench: false,
+        launchTarget: ev.launchTarget,
+      );
+    }
+
+    final wb = _workbenchProc;
+    if (wb == null || _disposed) return;
+    final grant = state.issueTargetedGrant(
+      surfaceId,
+      nowMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    _wmSeq += 1;
+    final domainId = ev.domainId;
+    final sourceSurfaceId =
+        ev.callerPid != null ? _surfaceIdByPid[ev.callerPid!] : null;
+    backend.pushProcessEvent(wb.pid, 'wm-instance-event', <String, Object?>{
+      'payload': <String, Object?>{
+        'kind': isNew ? 'instance_created' : 'instance_updated',
+        'seq': _wmSeq,
+        'grantId': grant.id,
+        'controlEpoch': state.controlEpoch,
+        'instance': <String, Object?>{
+          'instanceId': instanceId,
+          'surfaceId': surfaceId,
+          'domainId': domainId,
+          'domainKind': proc.scope == 'home' ? 'home' : 'space',
+          'appId': proc.appId,
+          'sourceSpaceHex': proc.sourceSpaceHex,
+          'unitId': 'main',
+          'name': proc.name,
+          'iconDataUrl': proc.iconDataUrl,
+          'launchType': proc.launchType,
+          'role': 'window',
+          'lifecycle': <String, Object?>{'state': 'Running', 'pid': proc.pid},
+          'suspendable': false,
+          'activeTarget': ev.launchTarget,
+          'launchOrigin': <String, Object?>{
+            'kind': 'derived_open',
+            'sourceSurfaceId': ?sourceSurfaceId,
+          },
+        },
+      },
+    });
+  }
+
+  Future<void> _spawnAndMountWorkbench() async {
+    final prevWb = _workbenchProc;
+    if (prevWb != null) {
+      await backend.unmountSurface(surfaceId: 'workbench', pid: prevWb.pid);
+      _processesByPid.remove(prevWb.pid);
+      _surfaceIdByPid.remove(prevWb.pid);
+      _pidBySurfaceId.remove('workbench');
+    }
+
+    final proc = await gateway.spawnWorkbench(safeMode: _safeMode);
+    if (_disposed) return;
+    _workbenchProc = proc;
+    _processesByPid[proc.pid] = proc;
+    _surfaceIdByPid[proc.pid] = 'workbench';
+    _pidBySurfaceId['workbench'] = proc.pid;
+    state.activateNewWorkbench();
+
+    await backend.mountSurface(
+      surfaceId: 'workbench',
+      process: proc,
+      isWorkbench: true,
+    );
+    _pushViewportChanged();
+    _pushSeatFocusChanged();
+  }
+
+  Future<void> setSafeMode(bool enabled) async {
+    if (_safeMode == enabled) return;
+    _safeMode = enabled;
+    onSafeModeChanged?.call(enabled);
+    await _spawnAndMountWorkbench();
+  }
+
+  void handleViewportResized(double width, double height) {
+    if (_disposed) return;
+    if ((width - _viewportWidth).abs() < 1 &&
+        (height - _viewportHeight).abs() < 1) {
+      return;
+    }
+    _viewportWidth = width > 0 ? width : 1;
+    _viewportHeight = height > 0 ? height : 1;
+    state.bumpViewportRevision();
+    _pushViewportChanged();
+  }
+
+  void handleSurfaceInteracted(String surfaceId) {
+    if (_disposed) return;
+    state.observeExternalFocus(surfaceId);
+    final wb = _workbenchProc;
+    if (wb == null) return;
+    if (surfaceId != 'workbench') {
+      final grant = state.issueTargetedGrant(
+        surfaceId,
+        nowMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      backend.pushProcessEvent(wb.pid, 'compositor-event', <String, Object?>{
+        'payload': <String, Object?>{
+          'kind': 'surface_interacted',
+          'surfaceId': surfaceId,
+          'grantId': grant.id,
+          'controlEpoch': state.controlEpoch,
+          'seatInteractionEpoch': state.seatInteractionEpoch,
+        },
+      });
+    }
+    _pushSeatFocusChanged();
+  }
+
+  Future<void> handleContainerViolation({
+    required String surfaceId,
+    required int pid,
+    required String reason,
+  }) async {
+    if (_disposed) return;
+    await backend.unmountSurface(surfaceId: surfaceId, pid: pid);
+    _processesByPid.remove(pid);
+    _surfaceIdByPid.remove(pid);
+    if (_pidBySurfaceId[surfaceId] == pid) {
+      _pidBySurfaceId.remove(surfaceId);
+    }
+
+    if (surfaceId == 'workbench') {
+      final tripped = state.recordWorkbenchCrash(
+        DateTime.now().millisecondsSinceEpoch,
+      );
+      try {
+        await gateway.reportSurfaceCrashed(pid: pid, reason: reason);
+      } catch (_) {}
+      if (tripped && !_safeMode) {
+        _safeMode = true;
+        onSafeModeChanged?.call(true);
+      }
+      await _spawnAndMountWorkbench();
+      return;
+    }
+
+    final instanceId = _instanceIdBySurfaceId.remove(surfaceId);
+    if (instanceId != null) {
+      _surfaceIdByInstanceId.remove(instanceId);
+    }
+    try {
+      await gateway.reportSurfaceCrashed(pid: pid, reason: reason);
+    } catch (_) {
+      try {
+        await gateway.killProcess(pid: pid);
+      } catch (_) {}
+    }
+
+    final closedRes = state.onInstanceClosed(surfaceId);
+    if (closedRes.clearedDomFocus && closedRes.newSeatTarget != null) {
+      backend.focusSurface(closedRes.newSeatTarget!);
+    }
+
+    final wb = _workbenchProc;
+    if (wb != null) {
+      backend.pushProcessEvent(wb.pid, 'compositor-event', <String, Object?>{
+        'payload': <String, Object?>{
+          'kind': 'surface_crashed',
+          'surfaceId': surfaceId,
+          'instanceId': instanceId,
+          'pid': pid,
+          'reason': reason,
+          'crashLoopTripped': false,
+        },
+      });
+    }
+    _pushSeatFocusChanged();
+  }
+
+  void handleNativeKeyIntercepted(Map<String, dynamic> event) {
+    if (_disposed || state.hostModalActive) return;
+    final key = (event['key']?.toString() ?? '').toLowerCase();
+    final shortcutId = event['shortcutId']?.toString();
+    final isEscape = key == 'escape' || shortcutId == 'escape';
+
+    if (isEscape && state.overlaySession != null) {
+      final ended = state.terminateOverlayExternally(OverlayEndReason.escape);
+      if (ended != null) {
+        _pushOverlayEnded(ended);
+        if (ended.applyDomFocus) {
+          backend.focusSurface(ended.seatTarget);
+        }
+        _pushSeatFocusChanged();
+      }
+      return;
+    }
+
+    final wb = _workbenchProc;
+    if (wb == null) return;
+    if (shortcutId != null && shortcutId.isNotEmpty) {
+      final grant = state.issueWorkbenchInteractiveGrant(
+        nowMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      backend.pushProcessEvent(wb.pid, 'compositor-event', <String, Object?>{
+        'payload': <String, Object?>{
+          'kind': 'shortcut_triggered',
+          'shortcutId': shortcutId,
+          'grantId': grant.id,
+          'controlEpoch': state.controlEpoch,
+        },
+      });
+    }
+  }
+
+  /// Two-level vertical back arbitration: Focused App -> Workbench -> OS.
+  bool handleSystemBack() {
+    if (_disposed || state.hostModalActive) return false;
+    if (state.overlaySession != null) {
+      final ended = state.terminateOverlayExternally(OverlayEndReason.escape);
+      if (ended != null) {
+        _pushOverlayEnded(ended);
+        if (ended.applyDomFocus) {
+          backend.focusSurface(ended.seatTarget);
+        }
+        _pushSeatFocusChanged();
+        return true;
+      }
+    }
+    final target = state.arbitrateSystemBack();
+    switch (target) {
+      case BackDispatchTarget.focusedApp:
+        final pid = _pidBySurfaceId[state.seatTarget];
+        if (pid != null) {
+          backend.pushProcessEvent(pid, 'nav-back', const <String, Object?>{});
+          return true;
+        }
+        return false;
+      case BackDispatchTarget.workbench:
+        final wb = _workbenchProc;
+        if (wb == null) return false;
+        final grant = state.issueWorkbenchInteractiveGrant(
+          nowMs: DateTime.now().millisecondsSinceEpoch,
+        );
+        backend.pushProcessEvent(wb.pid, 'compositor-event', <String, Object?>{
+          'payload': <String, Object?>{
+            'kind': 'system_back_triggered',
+            'grantId': grant.id,
+            'controlEpoch': state.controlEpoch,
+          },
+        });
+        return true;
+      case BackDispatchTarget.systemOs:
+        return false;
+    }
+  }
+
+  Future<Object?> dispatchRpc(
+    int callerPid,
+    String method,
+    Map<String, dynamic> params, {
+    String? connectionId,
+  }) async {
+    if (_disposed) {
+      throw const CompositorRpcError('SessionInvalidated', 'compositor disposed');
+    }
+    final proc = _processesByPid[callerPid];
+    if (proc == null) {
+      throw const CompositorRpcError('SessionInvalidated', 'unknown process');
+    }
+
+    switch (method) {
+      case 'compositor.getViewport':
+        _ensureWorkbenchCaller(callerPid);
+        return currentViewportWire();
+
+      case 'compositor.commitFrame':
+        _ensureWorkbenchCaller(callerPid);
+        return _handleCommitFrame(params);
+
+      case 'compositor.registerGlobalShortcuts':
+        _ensureWorkbenchCaller(callerPid);
+        final raw = params['shortcuts'];
+        final list = <Map<String, Object?>>[
+          const <String, Object?>{'id': 'escape', 'key': 'Escape'},
+        ];
+        if (raw is List) {
+          for (final item in raw) {
+            if (item is Map) {
+              list.add(Map<String, Object?>.from(item));
+            }
+          }
+        }
+        backend.registerInterceptedShortcuts(list);
+        return null;
+
+      case 'compositor.setCanHandleBack':
+        _ensureWorkbenchCaller(callerPid);
+        state.setWorkbenchCanHandleBack(params['canHandle'] == true);
+        return null;
+
+      case 'wm.snapshot':
+        _ensureWorkbenchCaller(callerPid);
+        return _handleWmSnapshot(callerPid);
+
+      case 'wm.launch':
+        _ensureWorkbenchCaller(callerPid);
+        return _handleWmLaunch(callerPid, params);
+
+      case 'wm.close':
+        _ensureWorkbenchCaller(callerPid);
+        await _handleWmClose(callerPid, params);
+        return null;
+
+      case 'wm.resume':
+        _ensureWorkbenchCaller(callerPid);
+        return _handleWmResume(callerPid, params);
+
+      case 'spaces.list':
+        final spaces = await gateway.listSpacesForPid(pid: callerPid);
+        return [for (final s in spaces) s.toWireMap()];
+
+      case 'pkg.listInstalled':
+        final spaceHex = params['spaceHex']?.toString();
+        if (spaceHex != null &&
+            spaceHex.isNotEmpty &&
+            callerPid == _workbenchProc?.pid) {
+          return gateway.listInstalledInDomain(
+            workbenchPid: callerPid,
+            domainHex: spaceHex,
+          );
+        }
+        return gateway.dispatchKernelRpc(
+          pid: callerPid,
+          method: method,
+          params: params,
+          connectionId: connectionId,
+        );
+
+      case 'lifecycle.setSuspendable':
+        await gateway.setSuspendable(
+          pid: callerPid,
+          suspendable: params['suspendable'] == true,
+        );
+        return null;
+
+      case 'lifecycle.ackSuspend':
+        // Acknowledged checkpoint; runtime suspend orchestration completes cleanly.
+        return null;
+
+      case 'nav.setCanGoBack':
+        final sid = _surfaceIdByPid[callerPid];
+        if (sid != null) {
+          state.setAppCanGoBack(sid, params['canGoBack'] == true);
+        }
+        return null;
+
+      case 'host.openSecurityAction':
+        _ensureWorkbenchCaller(callerPid);
+        final action = params['action']?.toString() ?? '';
+        if (action.isEmpty) {
+          throw const CompositorRpcError('InvalidInput', 'action is required');
+        }
+        await gateway.openSecurityAction(action);
+        return null;
+
+      default:
+        return gateway.dispatchKernelRpc(
+          pid: callerPid,
+          method: method,
+          params: params,
+          connectionId: connectionId,
+        );
+    }
+  }
+
+  void _ensureWorkbenchCaller(int callerPid) {
+    if (_workbenchProc == null || callerPid != _workbenchProc!.pid) {
+      throw const CompositorRpcError(
+        'PermissionDenied',
+        'capability restricted to active session workbench',
+      );
+    }
+  }
+
+  Map<String, Object?> _handleCommitFrame(Map<String, dynamic> params) {
+    final controlEpoch = (params['controlEpoch'] as num?)?.toInt() ?? -1;
+    final revision = (params['revision'] as num?)?.toInt() ?? 0;
+    final viewportRevision = (params['viewportRevision'] as num?)?.toInt() ?? -1;
+    final shellLayerWire = params['shellLayer']?.toString() ?? 'bottom';
+    final shellLayer =
+        shellLayerWire == 'overlay' ? ShellLayer.overlay : ShellLayer.bottom;
+    final focusPolicyWire = params['focusPolicy']?.toString() ?? 'on_demand';
+    final shellKeyboard = switch (focusPolicyWire) {
+      'exclusive' => KeyboardInteractivity.exclusive,
+      'none' => KeyboardInteractivity.none,
+      _ => KeyboardInteractivity.onDemand,
+    };
+
+    OverlaySessionSpec? overlaySpec;
+    final rawOverlay = params['overlaySession'];
+    if (rawOverlay is Map) {
+      final sessionId = rawOverlay['sessionId']?.toString() ?? '';
+      final kindWire = rawOverlay['kind']?.toString() ?? 'menu';
+      final kind =
+          kindWire == 'drag' ? OverlaySessionKind.drag : OverlaySessionKind.menu;
+      if (sessionId.isNotEmpty) {
+        overlaySpec = OverlaySessionSpec(
+          sessionId: sessionId,
+          kind: kind,
+          grantId: rawOverlay['grantId']?.toString(),
+        );
+      }
+    }
+
+    final placements = <CompositorSurfacePlacement>[];
+    final wireSurfaces = <Map<String, Object?>>[];
+    final rawSurfaces = params['surfaces'];
+    if (rawSurfaces is List) {
+      for (final item in rawSurfaces) {
+        if (item is! Map) continue;
+        final sid = item['surfaceId']?.toString() ?? '';
+        if (sid.isEmpty) continue;
+        final visible = item['visible'] == true;
+        final rawRect = item['rect'] is Map
+            ? item['rect'] as Map<Object?, Object?>
+            : const <Object?, Object?>{};
+        final x = (rawRect['x'] as num?)?.toDouble() ?? 0;
+        final y = (rawRect['y'] as num?)?.toDouble() ?? 0;
+        final w = (rawRect['width'] as num?)?.toDouble() ?? 0;
+        final h = (rawRect['height'] as num?)?.toDouble() ?? 0;
+        final zOrder = (item['zOrder'] as num?)?.toInt() ?? 0;
+        placements.add(
+          CompositorSurfacePlacement(
+            surfaceId: sid,
+            rect: CompositorRect(x: x, y: y, width: w, height: h),
+            visible: visible,
+          ),
+        );
+        wireSurfaces.add(<String, Object?>{
+          'surfaceId': sid,
+          'visible': visible,
+          'zOrder': zOrder,
+          'rect': <String, num>{'x': x, 'y': y, 'width': w, 'height': h},
+        });
+      }
+    }
+
+    FocusProposal proposal = const PreserveFocusProposal();
+    final rawIntent = params['focusIntent'];
+    if (rawIntent is Map && rawIntent['kind'] == 'activate') {
+      final target = rawIntent['target']?.toString() ?? '';
+      final grantId = rawIntent['grantId']?.toString();
+      if (target == 'workbench') {
+        proposal = shellLayer == ShellLayer.overlay
+            ? const WorkbenchOverlayFocusProposal()
+            : WorkbenchChromeFocusProposal(grantId: grantId);
+      } else if (target.isNotEmpty) {
+        proposal = ActivateSurfaceProposal(
+          targetSurfaceId: target,
+          grantId: grantId,
+          concludingSessionId: rawIntent['concludingSessionId']?.toString(),
+        );
+      }
+    }
+
+    final frame = CompositorFrame(
+      revision: revision,
+      viewportRevision: viewportRevision,
+      surfaces: placements,
+      activeToplevel: placements.where((p) => p.visible).firstOrNull?.surfaceId,
+      keyboardTarget: proposal,
+      shellLayer: shellLayer,
+      shellKeyboard: shellKeyboard,
+      overlaySession: overlaySpec,
+    );
+
+    final CommitFrameOutcome outcome;
+    try {
+      outcome = state.commitFrame(
+        controlEpoch: controlEpoch,
+        frame: frame,
+        nowMs: DateTime.now().millisecondsSinceEpoch,
+      );
+    } on CommitFrameException catch (err) {
+      if (err.code == CommitFrameErrorCode.staleFocusGrant) {
+        throw CompositorRpcError('StaleFocusGrant', err.message);
+      }
+      throw CompositorRpcError('InvalidInput', err.message);
+    }
+
+    backend.applyFrame(
+      shellLayer: shellLayer == ShellLayer.overlay ? 'overlay' : 'bottom',
+      surfaces: wireSurfaces,
+      focusTarget: outcome.seatFocusChanged ? outcome.seatTarget : null,
+    );
+
+    if (outcome.dormantResumesRequested.isNotEmpty) {
+      for (final req in outcome.dormantResumesRequested) {
+        final instId = _instanceIdBySurfaceId[req.surfaceId];
+        if (instId != null) {
+          unawaited(_triggerDormantResume(instId, req.surfaceId));
+        }
+      }
+    }
+
+    if (outcome.seatFocusChanged) {
+      _pushSeatFocusChanged();
+    }
+
+    return <String, Object?>{
+      'accepted': true,
+      'controlEpoch': state.controlEpoch,
+      'revision': revision,
+      'activeTarget': outcome.seatTarget,
+      'seatInteractionEpoch': state.seatInteractionEpoch,
+    };
+  }
+
+  Future<Map<String, Object?>> _handleWmLaunch(
+    int workbenchPid,
+    Map<String, dynamic> params,
+  ) async {
+    final appId = params['appId']?.toString() ?? '';
+    if (appId.isEmpty) {
+      throw const CompositorRpcError('InvalidInput', 'appId is required');
+    }
+    final domainHex = params['domainHex']?.toString();
+    final sourceSpaceHex = params['sourceSpaceHex']?.toString();
+    final res = await gateway.spawnInstanceInDomain(
+      workbenchPid: workbenchPid,
+      appId: appId,
+      domainHex: domainHex,
+      sourceSpaceHex: sourceSpaceHex,
+    );
+
+    final existingPid = _pidBySurfaceId[res.surfaceId];
+    final proc =
+        res.process ??
+        (existingPid != null ? _processesByPid[existingPid] : null);
+    if (proc == null) {
+      throw const CompositorRpcError(
+        'Internal',
+        'reused instance has no mounted process',
+      );
+    }
+
+    _processesByPid[proc.pid] = proc;
+    _surfaceIdByPid[proc.pid] = res.surfaceId;
+    _pidBySurfaceId[res.surfaceId] = proc.pid;
+    _instanceIdBySurfaceId[res.surfaceId] = res.instanceId;
+    _surfaceIdByInstanceId[res.instanceId] = res.surfaceId;
+    state.registerSurface(
+      res.surfaceId,
+      state: SurfaceLifecycleState.running,
+    );
+
+    if (!res.reusedExisting) {
+      await backend.mountSurface(
+        surfaceId: res.surfaceId,
+        process: proc,
+        isWorkbench: false,
+      );
+    }
+
+    final grant = state.issueTargetedGrant(
+      res.surfaceId,
+      nowMs: DateTime.now().millisecondsSinceEpoch,
+    );
+
+    final instanceWire = <String, Object?>{
+      'instanceId': res.instanceId,
+      'surfaceId': res.surfaceId,
+      'domainId': res.domainId,
+      'domainKind': res.domainKind,
+      'appId': proc.appId,
+      'sourceSpaceHex': proc.sourceSpaceHex,
+      'unitId': 'main',
+      'name': proc.name,
+      'iconDataUrl': proc.iconDataUrl,
+      'launchType': proc.launchType,
+      'role': 'window',
+      'lifecycle': <String, Object?>{'state': 'Running', 'pid': proc.pid},
+      'suspendable': false,
+      'activeTarget': null,
+    };
+
+    _wmSeq += 1;
+    return <String, Object?>{
+      'instance': instanceWire,
+      'reusedExisting': res.reusedExisting,
+      'grantId': grant.id,
+      'controlEpoch': state.controlEpoch,
+      'wmSeq': _wmSeq,
+    };
+  }
+
+  Future<Map<String, Object?>> _handleWmSnapshot(int workbenchPid) async {
+    final snap = await gateway.sessionSnapshot(workbenchPid: workbenchPid);
+    final snapSeq = (snap['wmSeq'] as num?)?.toInt() ?? 0;
+    if (snapSeq > _wmSeq) {
+      _wmSeq = snapSeq;
+    }
+    final rawInstances = snap['instances'];
+    final normalized = <Map<String, Object?>>[];
+    if (rawInstances is List) {
+      for (final item in rawInstances) {
+        if (item is! Map) continue;
+        final m = Map<String, dynamic>.from(item);
+        final instanceId = m['instanceId']?.toString() ?? '';
+        final surfaceId = m['surfaceId']?.toString() ?? '';
+        if (instanceId.isEmpty || surfaceId.isEmpty) continue;
+
+        final rawState = m['state'] is Map
+            ? Map<String, dynamic>.from(m['state'] as Map)
+            : const <String, dynamic>{};
+        final kind = rawState['kind']?.toString().toLowerCase() ?? 'dormant';
+        final parsedPid = int.tryParse(rawState['pid']?.toString() ?? '');
+        final lifecycle = switch (kind) {
+          'running' => <String, Object?>{
+            'state': 'Running',
+            'pid': ?parsedPid,
+          },
+          'suspending' => <String, Object?>{
+            'state': 'Suspending',
+            'pid': ?parsedPid,
+            'suspendReqId': (rawState['suspendReqId'] as num?)?.toInt() ?? 0,
+          },
+          'resuming' => <String, Object?>{
+            'state': 'Resuming',
+            'opId': (rawState['opId'] as num?)?.toInt() ?? 0,
+          },
+          _ => const <String, Object?>{'state': 'Dormant'},
+        };
+
+        final lifecycleState = switch (kind) {
+          'running' => SurfaceLifecycleState.running,
+          'suspending' => SurfaceLifecycleState.suspending,
+          'resuming' => SurfaceLifecycleState.resuming,
+          _ => SurfaceLifecycleState.dormant,
+        };
+        _instanceIdBySurfaceId[surfaceId] = instanceId;
+        _surfaceIdByInstanceId[instanceId] = surfaceId;
+        if (parsedPid != null) {
+          _surfaceIdByPid[parsedPid] = surfaceId;
+          _pidBySurfaceId[surfaceId] = parsedPid;
+        }
+        state.registerSurface(surfaceId, state: lifecycleState);
+
+        final domainKind = m['domainKind']?.toString() ?? 'space';
+        final domainId =
+            m['contextDomainHex']?.toString() ??
+            m['domainId']?.toString() ??
+            '';
+        normalized.add(<String, Object?>{
+          'instanceId': instanceId,
+          'surfaceId': surfaceId,
+          'domainId': domainId,
+          'domainKind': domainKind,
+          'appId': m['appId']?.toString() ?? '',
+          'sourceSpaceHex': m['sourceSpaceHex']?.toString(),
+          'unitId': m['unitId']?.toString() ?? 'main',
+          'name': m['title']?.toString() ?? m['name']?.toString() ?? '',
+          'iconDataUrl': m['iconDataUrl']?.toString(),
+          'launchType': m['launchType']?.toString() ?? 'singleton',
+          'role': 'window',
+          'lifecycle': lifecycle,
+          'suspendable': m['suspendable'] == true,
+          'activeTarget': _initialTargetBySurfaceId[surfaceId],
+        });
+      }
+    }
+    return <String, Object?>{
+      'wmSeq': _wmSeq,
+      'instances': normalized,
+    };
+  }
+
+  Future<void> _triggerDormantResume(String instanceId, String surfaceId) async {
+    final wb = _workbenchProc;
+    if (_disposed || wb == null) return;
+    try {
+      await _handleWmResume(wb.pid, <String, dynamic>{'instanceId': instanceId});
+    } catch (_) {}
+  }
+
+  Future<void> _handleWmClose(
+    int workbenchPid,
+    Map<String, dynamic> params,
+  ) async {
+    final instanceId = params['instanceId']?.toString() ?? '';
+    if (instanceId.isEmpty) {
+      throw const CompositorRpcError('InvalidInput', 'instanceId is required');
+    }
+    final killed = await gateway.closeInstance(
+      workbenchPid: workbenchPid,
+      instanceId: instanceId,
+    );
+    final killedSet = <int>{...killed};
+    final surfaceId = _surfaceIdByInstanceId.remove(instanceId);
+    if (surfaceId != null) {
+      _instanceIdBySurfaceId.remove(surfaceId);
+      final pid = _pidBySurfaceId.remove(surfaceId);
+      if (pid != null) {
+        _processesByPid.remove(pid);
+        _surfaceIdByPid.remove(pid);
+        await backend.unmountSurface(surfaceId: surfaceId, pid: pid);
+        if (!killedSet.contains(pid)) {
+          try {
+            final extra = await gateway.killProcess(pid: pid);
+            killedSet.addAll(extra);
+          } catch (_) {}
+        }
+      }
+      final closedRes = state.onInstanceClosed(surfaceId);
+      if (closedRes.clearedDomFocus && closedRes.newSeatTarget != null) {
+        backend.focusSurface(closedRes.newSeatTarget!);
+      }
+    }
+    for (final pid in killedSet) {
+      final sid = _surfaceIdByPid.remove(pid);
+      _processesByPid.remove(pid);
+      if (sid != null) {
+        await backend.unmountSurface(surfaceId: sid, pid: pid);
+      }
+    }
+    _pushSeatFocusChanged();
+  }
+
+  Future<Map<String, Object?>> _handleWmResume(
+    int workbenchPid,
+    Map<String, dynamic> params,
+  ) async {
+    final instanceId = params['instanceId']?.toString() ?? '';
+    final surfaceId = _surfaceIdByInstanceId[instanceId];
+    final pid = surfaceId != null ? _pidBySurfaceId[surfaceId] : null;
+    final proc = pid != null ? _processesByPid[pid] : null;
+    if (surfaceId != null && proc != null) {
+      state.updateSurfaceState(surfaceId, SurfaceLifecycleState.running);
+      return <String, Object?>{
+        'instanceId': instanceId,
+        'surfaceId': surfaceId,
+        'domainId': '',
+        'domainKind': proc.scope,
+        'appId': proc.appId,
+        'unitId': 'main',
+        'name': proc.name,
+        'iconDataUrl': proc.iconDataUrl,
+        'launchType': proc.launchType,
+        'role': 'window',
+        'lifecycle': <String, Object?>{'state': 'Running', 'pid': proc.pid},
+        'suspendable': false,
+        'activeTarget': _initialTargetBySurfaceId[surfaceId],
+      };
+    }
+    // Dormant instance: consult authoritative snapshot and re-materialize via spawnInstanceInDomain.
+    final snap = await gateway.sessionSnapshot(workbenchPid: workbenchPid);
+    final rawInstances = snap['instances'];
+    if (rawInstances is List) {
+      for (final item in rawInstances) {
+        if (item is! Map) continue;
+        if (item['instanceId']?.toString() != instanceId) continue;
+        final appId = item['appId']?.toString() ?? '';
+        final domainHex = item['contextDomainHex']?.toString();
+        final domainKind = item['domainKind']?.toString() ?? 'space';
+        if (appId.isEmpty) break;
+        final launched = await _handleWmLaunch(workbenchPid, <String, dynamic>{
+          'appId': appId,
+          if (domainKind == 'space' && domainHex != null && domainHex.isNotEmpty)
+            'domainHex': domainHex,
+        });
+        final instMap = launched['instance'];
+        if (instMap is Map<String, Object?>) {
+          return instMap;
+        }
+      }
+    }
+    throw const CompositorRpcError('NotFound', 'instance not found');
+  }
+
+  void _pushViewportChanged() {
+    final wb = _workbenchProc;
+    if (wb == null) return;
+    backend.pushProcessEvent(wb.pid, 'compositor-event', <String, Object?>{
+      'payload': <String, Object?>{
+        'kind': 'viewport_changed',
+        'viewport': currentViewportWire(),
+      },
+    });
+  }
+
+  void _pushSeatFocusChanged() {
+    final target = state.seatTarget;
+    final focusedPid = target == CompositorStateMachine.seatHost
+        ? null
+        : _pidBySurfaceId[target];
+    gateway.notifyFocusedPid(focusedPid);
+    final wb = _workbenchProc;
+    if (wb == null) return;
+    backend.pushProcessEvent(wb.pid, 'compositor-event', <String, Object?>{
+      'payload': <String, Object?>{
+        'kind': 'seat_focus_changed',
+        'activeTarget': target,
+        'controlEpoch': state.controlEpoch,
+        'seatInteractionEpoch': state.seatInteractionEpoch,
+      },
+    });
+  }
+
+  void _pushOverlayEnded(OverlayEndedOutcome ended) {
+    final wb = _workbenchProc;
+    if (wb == null) return;
+    final wireReason = switch (ended.reason) {
+      OverlayEndReason.hostModal => 'host_modal',
+      OverlayEndReason.lock => 'lock',
+      OverlayEndReason.blur => 'backdrop',
+      OverlayEndReason.escape => 'escape',
+      OverlayEndReason.cancelled => 'back',
+    };
+    backend.pushProcessEvent(wb.pid, 'compositor-event', <String, Object?>{
+      'payload': <String, Object?>{
+        'kind': 'overlay_session_ended',
+        'sessionId': ended.sessionId,
+        'reason': wireReason,
+      },
+    });
+  }
+
+  ({String errorCode, String errorMessage}) encodeError(Object err) {
+    if (err is CompositorRpcError) {
+      return (errorCode: err.code, errorMessage: err.message);
+    }
+    return gateway.encodeError(err);
+  }
+
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    for (final sub in _subs) {
+      await sub.cancel();
+    }
+    _subs.clear();
+    for (final entry in List<MapEntry<int, String>>.of(_surfaceIdByPid.entries)) {
+      await backend.unmountSurface(surfaceId: entry.value, pid: entry.key);
+      try {
+        await gateway.killProcess(pid: entry.key);
+      } catch (_) {}
+    }
+    _processesByPid.clear();
+    _surfaceIdByPid.clear();
+    _pidBySurfaceId.clear();
+    _instanceIdBySurfaceId.clear();
+    _surfaceIdByInstanceId.clear();
+    _workbenchProc = null;
+  }
+}

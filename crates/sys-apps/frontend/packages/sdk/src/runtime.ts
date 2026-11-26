@@ -2,12 +2,22 @@ import type {
   AppEnv,
   BeginSaveAsOptions,
   CallOptions,
+  CompositorEvent,
+  CompositorFrameAck,
+  CompositorFrameCommit,
+  CompositorViewportInfo,
   DomainsServiceConnection,
+  GlobalShortcutSpec,
+  HostSecurityAction,
   HttpFetchResponse,
   HttpRequest,
   HttpStreamMeta,
+  InstanceId,
+  InstanceRecord,
+  InstanceWmEvent,
   LaunchedProcess,
   LaunchedProcessBase,
+  ListInstalledOptions,
   NoosaltApi,
   NoosaltErrorCode,
   NoosaltServiceConnection,
@@ -20,9 +30,11 @@ import type {
   SaveAsStreamSession,
   ServiceEvent,
   SessionMeta,
+  SessionSnapshot,
   ShellPtyOpenResult,
   ShellPtyPollResult,
   SpaceChangeEvent,
+  SpaceStatusSummary,
   VfsBeginWriteOptions,
   VfsLogEvent,
   VfsLogMutationOp,
@@ -31,6 +43,8 @@ import type {
   VfsWriteChunkAck,
   VfsWriteSession,
   WmEvent,
+  WmLaunchOptions,
+  WmLaunchResult,
 } from "./types.ts";
 import { collectTransferables } from "./transferables.ts";
 
@@ -56,6 +70,7 @@ const VALID_ERROR_CODES: ReadonlySet<NoosaltErrorCode> = new Set<NoosaltErrorCod
   "NotADirectory",
   "IsADirectory",
   "SessionInvalidated",
+  "StaleFocusGrant",
   "Cancelled",
   "Unsupported",
   "Internal",
@@ -85,6 +100,7 @@ export interface NativeBootConfig {
 
 declare const __NOOSALT_BOOT__: NativeBootConfig | undefined;
 declare const __NOOSALT_WEB_ATTACH_NONCE__: string | undefined;
+declare const __NOOSALT_STAGE_ATTACH_NONCE__: string | undefined;
 
 export interface RuntimeWebSocketLike {
   onopen: ((ev: unknown) => void) | null;
@@ -104,6 +120,7 @@ export interface RuntimeHostEnv {
   doc?: Pick<Document, "documentElement" | "head" | "getElementById" | "createElement">;
   nativeBoot?: NativeBootConfig;
   webAttachNonce?: string;
+  stageAttachNonce?: string;
   fetchImpl?: typeof fetch;
   webSocketFactory?: (url: string) => RuntimeWebSocketLike;
   messageChannelFactory?: () => { port1: MessagePort; port2: MessagePort };
@@ -388,6 +405,11 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     (typeof __NOOSALT_WEB_ATTACH_NONCE__ !== "undefined"
       ? __NOOSALT_WEB_ATTACH_NONCE__
       : undefined);
+  const stageAttachNonce =
+    hostEnv?.stageAttachNonce ??
+    (typeof __NOOSALT_STAGE_ATTACH_NONCE__ !== "undefined"
+      ? __NOOSALT_STAGE_ATTACH_NONCE__
+      : undefined);
 
   class RuntimeNoosaltError extends Error {
     readonly code: NoosaltErrorCode;
@@ -497,6 +519,12 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   const openTargetListeners = new Set<(target: OpenTarget) => void>();
   const packagesChangeListeners = new Set<(ev: PackagesChangeEvent) => void>();
   const wmEventListeners = new Set<(ev: WmEvent) => void>();
+  const wmInstanceListeners = new Set<(ev: InstanceWmEvent) => void>();
+  const compositorListeners = new Set<(ev: CompositorEvent) => void>();
+  const spacesListeners = new Set<(spaces: SpaceStatusSummary[]) => void>();
+  const beforeSuspendListeners = new Set<() => void | Promise<void>>();
+  const suspendCancelledListeners = new Set<() => void>();
+  const navBackListeners = new Set<() => void>();
   let nextStreamSeq = 1;
   const activeHttpStreams = new Map<
     string,
@@ -646,6 +674,65 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       const ev = parseWmEvent(msg.payload ?? msg);
       if (ev) {
         notifySet(wmEventListeners, ev);
+      }
+      return true;
+    }
+    if (msg.event === "wm-instance-event") {
+      const payload = isPlainRecord(msg.payload) ? msg.payload : msg;
+      if (typeof payload.kind === "string") {
+        notifySet(wmInstanceListeners, payload as unknown as InstanceWmEvent);
+      }
+      return true;
+    }
+    if (msg.event === "compositor-event") {
+      const payload = isPlainRecord(msg.payload) ? msg.payload : msg;
+      if (typeof payload.kind === "string") {
+        notifySet(compositorListeners, payload as unknown as CompositorEvent);
+      }
+      return true;
+    }
+    if (msg.event === "spaces-changed") {
+      const list = Array.isArray(msg.spaces)
+        ? (msg.spaces as SpaceStatusSummary[])
+        : [];
+      notifySet(spacesListeners, list);
+      return true;
+    }
+    if (msg.event === "lifecycle-before-suspend") {
+      const suspendReqId =
+        typeof msg.suspendReqId === "string" ? msg.suspendReqId : "";
+      const tasks: Promise<void>[] = [];
+      for (const fn of beforeSuspendListeners) {
+        try {
+          tasks.push(Promise.resolve(fn()).catch(() => {}));
+        } catch {
+          // Isolate listener errors.
+        }
+      }
+      void Promise.all(tasks).finally(() => {
+        if (suspendReqId) {
+          call("lifecycle.ackSuspend", { suspendReqId }).catch(() => {});
+        }
+      });
+      return true;
+    }
+    if (msg.event === "lifecycle-suspend-cancelled") {
+      for (const fn of suspendCancelledListeners) {
+        try {
+          fn();
+        } catch {
+          // Isolate listener errors.
+        }
+      }
+      return true;
+    }
+    if (msg.event === "nav-back") {
+      for (const fn of navBackListeners) {
+        try {
+          fn();
+        } catch {
+          // Isolate listener errors.
+        }
       }
       return true;
     }
@@ -973,6 +1060,26 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     );
     finalizeSessionInit(nativeBoot.meta || {});
     connectNativeEvents(nativeBoot);
+  } else if (stageAttachNonce) {
+    const chFactory =
+      hostEnv?.messageChannelFactory ?? (() => new MessageChannel());
+    const ch = chFactory();
+    ch.port1.onmessage = (ev: MessageEvent) => {
+      if (transport.kind !== "uninitialized") return;
+      const data = isPlainRecord(ev.data) ? ev.data : {};
+      if (data.type === "noosalt:init") {
+        attachPort(
+          ch.port1,
+          isPlainRecord(data.meta) ? (data.meta as PartialSessionMeta) : {},
+        );
+      }
+    };
+    if (typeof ch.port1.start === "function") ch.port1.start();
+    win.parent?.postMessage(
+      { type: "noosalt:stage-attach", attachNonce: stageAttachNonce },
+      "*",
+      [ch.port2],
+    );
   } else if (webAttachNonce) {
     const chFactory =
       hostEnv?.messageChannelFactory ?? (() => new MessageChannel());
@@ -1695,7 +1802,12 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       launchTarget: () => sessionMeta.launchTarget,
     },
     pkg: {
-      listInstalled: (opts) => call("pkg.listInstalled", {}, undefined, opts),
+      listInstalled: (opts?: ListInstalledOptions) => {
+        const { rest, callOpts } = stripCallOptions(
+          opts as Record<string, unknown> | undefined,
+        );
+        return call("pkg.listInstalled", rest, undefined, callOpts);
+      },
       listCatalog: (opts) => call("pkg.listCatalog", {}, undefined, opts),
       inspect: (appId, opts) => {
         const { rest, callOpts } = stripCallOptions(
@@ -1745,6 +1857,22 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       kill: (pid, opts) => call("proc.kill", { pid }, undefined, opts),
     },
     wm: {
+      snapshot: (opts) => call<SessionSnapshot>("wm.snapshot", {}, undefined, opts),
+      launch: (opts: WmLaunchOptions) => {
+        const { rest, callOpts } = stripCallOptions(
+          opts as unknown as Record<string, unknown>,
+        );
+        return call<WmLaunchResult>("wm.launch", rest, undefined, callOpts);
+      },
+      close: (instanceId: InstanceId, opts) =>
+        call<void>("wm.close", { instanceId }, undefined, opts),
+      resume: (instanceId: InstanceId, opts) =>
+        call<InstanceRecord>("wm.resume", { instanceId }, undefined, opts),
+      subscribe: (fn) => {
+        if (typeof fn !== "function") return () => {};
+        wmInstanceListeners.add(fn);
+        return () => wmInstanceListeners.delete(fn);
+      },
       setActiveWindow: (pid, opts) => {
         const { rest, callOpts } = stripCallOptions(
           opts as Record<string, unknown> | undefined,
@@ -1772,6 +1900,61 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         wmEventListeners.add(fn);
         return () => wmEventListeners.delete(fn);
       },
+    },
+    compositor: {
+      getViewport: (opts) =>
+        call<CompositorViewportInfo>("compositor.getViewport", {}, undefined, opts),
+      commitFrame: (frame: CompositorFrameCommit, opts) =>
+        call<CompositorFrameAck>(
+          "compositor.commitFrame",
+          frame as unknown as Record<string, unknown>,
+          undefined,
+          opts,
+        ),
+      registerGlobalShortcuts: (shortcuts: GlobalShortcutSpec[], opts) =>
+        call<void>("compositor.registerGlobalShortcuts", { shortcuts }, undefined, opts),
+      setCanHandleBack: (canHandle: boolean, opts) =>
+        call<void>("compositor.setCanHandleBack", { canHandle }, undefined, opts),
+      subscribe: (fn) => {
+        if (typeof fn !== "function") return () => {};
+        compositorListeners.add(fn);
+        return () => compositorListeners.delete(fn);
+      },
+    },
+    spaces: {
+      list: (opts) => call<SpaceStatusSummary[]>("spaces.list", {}, undefined, opts),
+      subscribe: (fn) => {
+        if (typeof fn !== "function") return () => {};
+        spacesListeners.add(fn);
+        return () => spacesListeners.delete(fn);
+      },
+    },
+    lifecycle: {
+      setSuspendable: (suspendable: boolean, opts) =>
+        call<void>("lifecycle.setSuspendable", { suspendable }, undefined, opts),
+      onBeforeSuspend: (fn) => {
+        if (typeof fn !== "function") return () => {};
+        beforeSuspendListeners.add(fn);
+        return () => beforeSuspendListeners.delete(fn);
+      },
+      onSuspendCancelled: (fn) => {
+        if (typeof fn !== "function") return () => {};
+        suspendCancelledListeners.add(fn);
+        return () => suspendCancelledListeners.delete(fn);
+      },
+    },
+    nav: {
+      setCanGoBack: (canGoBack: boolean, opts) =>
+        call<void>("nav.setCanGoBack", { canGoBack }, undefined, opts),
+      onBack: (fn) => {
+        if (typeof fn !== "function") return () => {};
+        navBackListeners.add(fn);
+        return () => navBackListeners.delete(fn);
+      },
+    },
+    host: {
+      openSecurityAction: (action: HostSecurityAction, opts) =>
+        call<void>("host.openSecurityAction", { action }, undefined, opts),
     },
     shell: {
       exec: (cwd, command, opts) =>

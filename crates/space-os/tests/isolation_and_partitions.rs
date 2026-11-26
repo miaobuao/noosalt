@@ -15,9 +15,10 @@ use peer_fabric::{
     StorageClass,
 };
 use space_os::projectors::project_dir;
+use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
-    AppManifest, CAP_NET_HTTP, CAP_SERVICE_BACKGROUND, CAP_WM, CONTRACT_SURFACE_DESKTOP,
-    PKG_DESKTOP, PackageRef,
+    AppManifest, CAP_COMPOSITOR, CAP_NET_HTTP, CAP_SERVICE_BACKGROUND, CAP_WM,
+    CONTRACT_SURFACE_WORKBENCH, PKG_WORKBENCH, PackageRef,
 };
 use space_os::runtime_services::model::HttpHostPolicyDecision;
 use space_os::runtime_services::package::PackageAvailabilityScope;
@@ -51,48 +52,52 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
     mem.mkdir(&VfsPath::parse("/apps").expect("p"))
         .await
         .expect("mkdir");
-    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}")).expect("p"))
+    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
         .await
         .expect("mkdir");
-    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets")).expect("p"))
+    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
         .await
         .expect("mkdir");
-    let desktop_pkg = serde_json::json!({
-        "name": PKG_DESKTOP,
+    let workbench_pkg = serde_json::json!({
+        "name": PKG_WORKBENCH,
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "Desktop",
+            "scope": "home",
+            "displayName": "Workbench",
             "icon": "assets/icon.svg",
             "units": [
                 {
                     "id": "main",
                     "kind": "surface",
                     "entry": "index.html",
-                    "provides": [CONTRACT_SURFACE_DESKTOP],
-                    "capabilities": [{ "id": CAP_WM, "reason": "Manage workspace windows" }]
+                    "provides": [CONTRACT_SURFACE_WORKBENCH],
+                    "capabilities": [
+                        { "id": CAP_WM, "reason": "Manage workspace windows" },
+                        { "id": CAP_COMPOSITOR, "reason": "Manage compositor layout" }
+                    ]
                 }
             ]
         }
     });
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/package.json")).expect("p"),
-        desktop_pkg.to_string().as_bytes(),
+        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
+        workbench_pkg.to_string().as_bytes(),
     )
     .await
-    .expect("write desktop package.json");
+    .expect("write workbench package.json");
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets/icon.svg")).expect("p"),
+        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.svg")).expect("p"),
         TEST_ICON_SVG,
     )
     .await
-    .expect("write desktop icon");
+    .expect("write workbench icon");
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/index.html")).expect("p"),
-        b"<html><body>desktop</body></html>",
+        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
+        b"<html><body>workbench</body></html>",
     )
     .await
-    .expect("write desktop html");
+    .expect("write workbench html");
     Arc::new(SysTree::new(mem, BTreeMap::new()))
 }
 
@@ -407,42 +412,67 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
         .await
         .expect("bob install A");
 
-    let desk_a = alice
+    let alice_wb = alice
         .pm
-        .spawn_desktop(space_a, TargetKind::SpaceGraphical)
+        .spawn_workbench(TargetKind::SessionGraphical)
         .await
-        .expect("desk A");
-    let desk_b = alice
+        .expect("alice wb");
+    let bob_wb = bob
         .pm
-        .spawn_desktop(space_b, TargetKind::SpaceGraphical)
+        .spawn_workbench(TargetKind::SessionGraphical)
         .await
-        .expect("desk B");
-    let bob_desk_a = bob
-        .pm
-        .spawn_desktop(space_a, TargetKind::SpaceGraphical)
-        .await
-        .expect("bob desk A");
+        .expect("bob wb");
 
-    let alice_a_ui = alice
+    let (alice_a_ui, _) = alice
         .pm
-        .spawn_app_from(desk_a.pid, None, app_id)
+        .spawn_instance_in_domain(
+            alice_wb.pid,
+            Some(space_a),
+            None,
+            app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
         .await
         .expect("alice A ui");
+    let alice_a_ui = alice_a_ui.expect("alice A ui launched");
     let (alice_a_helper_pid, _) = alice
         .pm
         .ensure_service_unit_running(space_a, None, app_id, "helper")
         .await
         .expect("alice A helper");
-    let alice_b_ui = alice
+    let (alice_b_ui, _) = alice
         .pm
-        .spawn_app_from(desk_b.pid, None, app_id)
+        .spawn_instance_in_domain(
+            alice_wb.pid,
+            Some(space_b),
+            None,
+            app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
         .await
         .expect("alice B ui");
-    let bob_a_ui = bob
+    let alice_b_ui = alice_b_ui.expect("alice B ui launched");
+    let (bob_a_ui, _) = bob
         .pm
-        .spawn_app_from(bob_desk_a.pid, None, app_id)
+        .spawn_instance_in_domain(
+            bob_wb.pid,
+            Some(space_a),
+            None,
+            app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
         .await
         .expect("bob A ui");
+    let bob_a_ui = bob_a_ui.expect("bob A ui launched");
 
     // 1. Static "*" allows public HTTPS, but loopback ALWAYS requires explicit runtime approval.
     assert_eq!(
@@ -625,11 +655,21 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
         )
         .await
         .expect("upgrade to v2");
-    let alice_a_v2 = alice
+    let (alice_a_v2, _) = alice
         .pm
-        .spawn_app_from(desk_a.pid, None, app_id)
+        .spawn_instance_in_domain(
+            alice_wb.pid,
+            Some(space_a),
+            None,
+            app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
         .await
         .expect("spawn v2");
+    let alice_a_v2 = alice_a_v2.expect("v2 launched");
     assert_ne!(
         alice_a_ui.tree_hash_hex, alice_a_v2.tree_hash_hex,
         "upgrade must advance PackageRevision"
@@ -727,16 +767,26 @@ async fn five_partition_write_policy_jail_and_deterministic_conflict_merge_with_
         )
         .await
         .expect("install files viewer");
-    let desk = alice
+    let wb = alice
         .pm
-        .spawn_desktop(space, TargetKind::SpaceGraphical)
+        .spawn_workbench(TargetKind::SessionGraphical)
         .await
-        .expect("desk");
-    let fv = alice
+        .expect("wb");
+    let (fv, _) = alice
         .pm
-        .spawn_app_from(desk.pid, None, files_app_id)
+        .spawn_instance_in_domain(
+            wb.pid,
+            Some(space),
+            None,
+            files_app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
         .await
         .expect("spawn files viewer");
+    let fv = fv.expect("files viewer launched");
     alice
         .pm
         .process(fv.pid)

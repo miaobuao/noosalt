@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <unordered_set>
 
 namespace {
 
@@ -14,8 +15,50 @@ namespace {
 struct ICoreWebView2;
 struct ICoreWebView2Controller;
 struct ICoreWebView2Environment;
+struct ICoreWebView2NavigationStartingEventArgs;
+struct ICoreWebView2NavigationStartingEventHandler;
+struct ICoreWebView2NewWindowRequestedEventArgs;
+struct ICoreWebView2NewWindowRequestedEventHandler;
 struct ICoreWebView2CreateCoreWebView2ControllerCompletedHandler;
 struct ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler;
+
+MIDL_INTERFACE("5b495469-e119-438a-9b18-7604f25f2e49")
+ICoreWebView2NavigationStartingEventArgs : public IUnknown {
+ public:
+  virtual HRESULT STDMETHODCALLTYPE get_Uri(LPWSTR* uri) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_IsUserInitiated(BOOL* is_user_initiated) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_IsRedirected(BOOL* is_redirected) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_RequestHeaders(IUnknown** request_headers) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_Cancel(BOOL* cancel) = 0;
+  virtual HRESULT STDMETHODCALLTYPE put_Cancel(BOOL cancel) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_NavigationId(UINT64* navigation_id) = 0;
+};
+
+MIDL_INTERFACE("9adbe429-f36d-432b-9ddc-f8881fbd76e3")
+ICoreWebView2NavigationStartingEventHandler : public IUnknown {
+ public:
+  virtual HRESULT STDMETHODCALLTYPE Invoke(
+      ICoreWebView2* sender,
+      ICoreWebView2NavigationStartingEventArgs* args) = 0;
+};
+
+MIDL_INTERFACE("34acb11c-fc37-4418-9132-f9c21d1eafb9")
+ICoreWebView2NewWindowRequestedEventArgs : public IUnknown {
+ public:
+  virtual HRESULT STDMETHODCALLTYPE get_Uri(LPWSTR* uri) = 0;
+  virtual HRESULT STDMETHODCALLTYPE put_NewWindow(ICoreWebView2* new_window) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_NewWindow(ICoreWebView2** new_window) = 0;
+  virtual HRESULT STDMETHODCALLTYPE put_Handled(BOOL handled) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_Handled(BOOL* handled) = 0;
+};
+
+MIDL_INTERFACE("d4c185fe-c81c-4989-97af-2d3fa7ab5651")
+ICoreWebView2NewWindowRequestedEventHandler : public IUnknown {
+ public:
+  virtual HRESULT STDMETHODCALLTYPE Invoke(
+      ICoreWebView2* sender,
+      ICoreWebView2NewWindowRequestedEventArgs* args) = 0;
+};
 
 MIDL_INTERFACE("76eceacb-0462-4d94-ac83-423a6793775e")
 ICoreWebView2 : public IUnknown {
@@ -23,6 +66,67 @@ ICoreWebView2 : public IUnknown {
   virtual HRESULT STDMETHODCALLTYPE get_Settings(IUnknown** settings) = 0;
   virtual HRESULT STDMETHODCALLTYPE get_Source(LPWSTR* uri) = 0;
   virtual HRESULT STDMETHODCALLTYPE Navigate(LPCWSTR uri) = 0;
+  virtual HRESULT STDMETHODCALLTYPE NavigateToString(LPCWSTR html_content) = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_NavigationStarting(
+      ICoreWebView2NavigationStartingEventHandler* event_handler,
+      int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_NavigationStarting(int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_ContentLoading(
+      IUnknown* event_handler, int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_ContentLoading(int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_SourceChanged(
+      IUnknown* event_handler, int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_SourceChanged(int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_HistoryChanged(
+      IUnknown* event_handler, int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_HistoryChanged(int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_NavigationCompleted(
+      IUnknown* event_handler, int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_NavigationCompleted(int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_FrameNavigationStarting(
+      ICoreWebView2NavigationStartingEventHandler* event_handler,
+      int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_FrameNavigationStarting(int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_FrameNavigationCompleted(
+      IUnknown* event_handler, int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_FrameNavigationCompleted(int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_ScriptDialogOpening(
+      IUnknown* event_handler, int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_ScriptDialogOpening(int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_PermissionRequested(
+      IUnknown* event_handler, int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_PermissionRequested(int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_ProcessFailed(
+      IUnknown* event_handler, int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_ProcessFailed(int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE AddScriptToExecuteOnDocumentCreated(
+      LPCWSTR java_script, IUnknown* handler) = 0;
+  virtual HRESULT STDMETHODCALLTYPE RemoveScriptToExecuteOnDocumentCreated(
+      LPCWSTR id) = 0;
+  virtual HRESULT STDMETHODCALLTYPE ExecuteScript(
+      LPCWSTR java_script, IUnknown* handler) = 0;
+  virtual HRESULT STDMETHODCALLTYPE CapturePreview(
+      int image_format, IUnknown* image_stream, IUnknown* handler) = 0;
+  virtual HRESULT STDMETHODCALLTYPE Reload() = 0;
+  virtual HRESULT STDMETHODCALLTYPE PostWebMessageAsJson(LPCWSTR json) = 0;
+  virtual HRESULT STDMETHODCALLTYPE PostWebMessageAsString(LPCWSTR msg) = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_WebMessageReceived(
+      IUnknown* event_handler, int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_WebMessageReceived(int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE CallDevToolsProtocolMethod(
+      LPCWSTR method_name, LPCWSTR parameters_as_json, IUnknown* handler) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_BrowserProcessId(UINT32* value) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_CanGoBack(BOOL* can_go_back) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_CanGoForward(BOOL* can_go_forward) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GoBack() = 0;
+  virtual HRESULT STDMETHODCALLTYPE GoForward() = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetDevToolsProtocolEventReceiver(
+      LPCWSTR event_name, IUnknown** receiver) = 0;
+  virtual HRESULT STDMETHODCALLTYPE Stop() = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_NewWindowRequested(
+      ICoreWebView2NewWindowRequestedEventHandler* event_handler,
+      int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_NewWindowRequested(int64_t token) = 0;
 };
 
 MIDL_INTERFACE("4d00c0d1-9434-4eb6-80cb-8df148016863")
@@ -132,11 +236,19 @@ struct NoosaltWebViewPlugin::ViewEntry {
   RECT bounds = {0, 0, 1, 1};
   bool visible = true;
   bool disposed = false;
+  int stage_port = 0;
+  std::unordered_set<int> child_ports;
+  int64_t nav_token = 0;
+  int64_t frame_nav_token = 0;
+  int64_t new_win_token = 0;
   std::wstring pending_url;
 
   ~ViewEntry() {
     disposed = true;
     if (webview != nullptr) {
+      if (nav_token != 0) webview->remove_NavigationStarting(nav_token);
+      if (frame_nav_token != 0) webview->remove_FrameNavigationStarting(frame_nav_token);
+      if (new_win_token != 0) webview->remove_NewWindowRequested(new_win_token);
       webview->Release();
       webview = nullptr;
     }
@@ -153,6 +265,131 @@ struct NoosaltWebViewPlugin::ViewEntry {
 };
 
 namespace {
+
+bool ParseStrictLocalhostPortWide(const std::wstring& uri, int* out_port) {
+  static const wchar_t kPrefix[] = L"http://localhost:";
+  const size_t prefix_len = wcslen(kPrefix);
+  if (uri.size() <= prefix_len || uri.compare(0, prefix_len, kPrefix) != 0) {
+    return false;
+  }
+  size_t i = prefix_len;
+  int port = 0;
+  size_t digits = 0;
+  while (i < uri.size() && uri[i] >= L'0' && uri[i] <= L'9') {
+    port = port * 10 + static_cast<int>(uri[i] - L'0');
+    digits += 1;
+    i += 1;
+    if (port > 65535) return false;
+  }
+  if (digits == 0 || port <= 0) return false;
+  if (i < uri.size() && uri[i] != L'/' && uri[i] != L'?' && uri[i] != L'#') {
+    return false;
+  }
+  *out_port = port;
+  return true;
+}
+
+bool IsAllowedNavigationForEntry(const NoosaltWebViewPlugin::ViewEntry* entry,
+                                 const std::wstring& uri,
+                                 bool is_main_frame) {
+  if (entry == nullptr || entry->disposed) return false;
+  if (uri == L"about:blank") return true;
+  int port = 0;
+  if (!ParseStrictLocalhostPortWide(uri, &port)) return false;
+  if (entry->stage_port == 0 && entry->child_ports.empty()) {
+    return false;
+  }
+  if (is_main_frame) {
+    return entry->stage_port > 0 && port == entry->stage_port;
+  }
+  return entry->child_ports.find(port) != entry->child_ports.end();
+}
+
+class NavigationGuardHandler final
+    : public ICoreWebView2NavigationStartingEventHandler {
+ public:
+  NavigationGuardHandler(NoosaltWebViewPlugin::ViewEntry* entry,
+                         bool is_main_frame)
+      : entry_(entry), is_main_frame_(is_main_frame) {}
+
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return static_cast<ULONG>(InterlockedIncrement(&ref_count_));
+  }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = static_cast<ULONG>(InterlockedDecrement(&ref_count_));
+    if (count == 0) delete this;
+    return count;
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (ppv == nullptr) return E_POINTER;
+    if (riid == IID_IUnknown ||
+        riid == __uuidof(ICoreWebView2NavigationStartingEventHandler)) {
+      *ppv = static_cast<ICoreWebView2NavigationStartingEventHandler*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(
+      ICoreWebView2*,
+      ICoreWebView2NavigationStartingEventArgs* args) override {
+    if (args == nullptr) return S_OK;
+    LPWSTR raw_uri = nullptr;
+    if (SUCCEEDED(args->get_Uri(&raw_uri)) && raw_uri != nullptr) {
+      std::wstring uri(raw_uri);
+      CoTaskMemFree(raw_uri);
+      if (!IsAllowedNavigationForEntry(entry_, uri, is_main_frame_)) {
+        args->put_Cancel(TRUE);
+      }
+    } else {
+      args->put_Cancel(TRUE);
+    }
+    return S_OK;
+  }
+
+ private:
+  volatile LONG ref_count_ = 1;
+  NoosaltWebViewPlugin::ViewEntry* entry_;
+  bool is_main_frame_;
+};
+
+class BlockNewWindowHandler final
+    : public ICoreWebView2NewWindowRequestedEventHandler {
+ public:
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return static_cast<ULONG>(InterlockedIncrement(&ref_count_));
+  }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = static_cast<ULONG>(InterlockedDecrement(&ref_count_));
+    if (count == 0) delete this;
+    return count;
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (ppv == nullptr) return E_POINTER;
+    if (riid == IID_IUnknown ||
+        riid == __uuidof(ICoreWebView2NewWindowRequestedEventHandler)) {
+      *ppv = static_cast<ICoreWebView2NewWindowRequestedEventHandler*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(
+      ICoreWebView2*,
+      ICoreWebView2NewWindowRequestedEventArgs* args) override {
+    if (args != nullptr) {
+      args->put_Handled(TRUE);
+    }
+    return S_OK;
+  }
+
+ private:
+  volatile LONG ref_count_ = 1;
+};
 
 class ControllerCompletedHandler final
     : public ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
@@ -195,12 +432,22 @@ class ControllerCompletedHandler final
     if (SUCCEEDED(created_controller->get_CoreWebView2(&webview)) &&
         webview != nullptr) {
       entry_->webview = webview;
+      auto* main_guard = new NavigationGuardHandler(entry_, true);
+      webview->add_NavigationStarting(main_guard, &entry_->nav_token);
+      main_guard->Release();
+      auto* frame_guard = new NavigationGuardHandler(entry_, false);
+      webview->add_FrameNavigationStarting(frame_guard, &entry_->frame_nav_token);
+      frame_guard->Release();
+      auto* popup_guard = new BlockNewWindowHandler();
+      webview->add_NewWindowRequested(popup_guard, &entry_->new_win_token);
+      popup_guard->Release();
     }
     RECT client_rect = {0, 0, entry_->bounds.right - entry_->bounds.left,
                         entry_->bounds.bottom - entry_->bounds.top};
     entry_->controller->put_Bounds(client_rect);
     entry_->controller->put_IsVisible(entry_->visible ? TRUE : FALSE);
-    if (entry_->webview != nullptr && !entry_->pending_url.empty()) {
+    if (entry_->webview != nullptr && !entry_->pending_url.empty() &&
+        IsAllowedNavigationForEntry(entry_, entry_->pending_url, true)) {
       entry_->webview->Navigate(entry_->pending_url.c_str());
     }
     return S_OK;
@@ -290,12 +537,19 @@ void NoosaltWebViewPlugin::DisposeAll() {
 
 bool NoosaltWebViewPlugin::IsLoopbackHttpUrl(const std::string& url) {
   if (url == "about:blank") return true;
-  return url.rfind("http://localhost:", 0) == 0 ||
-         url.rfind("http://localhost/", 0) == 0 || url == "http://localhost" ||
-         url.rfind("http://127.0.0.1:", 0) == 0 ||
-         url.rfind("http://127.0.0.1/", 0) == 0 || url == "http://127.0.0.1" ||
-         url.rfind("http://[::1]:", 0) == 0 ||
-         url.rfind("http://[::1]/", 0) == 0 || url == "http://[::1]";
+  static constexpr const char* kPrefix = "http://localhost:";
+  const size_t prefix_len = std::strlen(kPrefix);
+  if (url.rfind(kPrefix, 0) != 0) return false;
+  size_t pos = prefix_len;
+  if (pos >= url.size() || url[pos] < '1' || url[pos] > '9') return false;
+  int port = 0;
+  while (pos < url.size() && url[pos] >= '0' && url[pos] <= '9') {
+    port = port * 10 + (url[pos] - '0');
+    if (port > 65535) return false;
+    ++pos;
+  }
+  return pos == url.size() || url[pos] == '/' || url[pos] == '?' ||
+         url[pos] == '#';
 }
 
 std::wstring NoosaltWebViewPlugin::Utf8ToWide(const std::string& utf8) {
@@ -434,10 +688,57 @@ void NoosaltWebViewPlugin::HandleMethodCall(
       return;
     }
     ViewEntry* entry = it->second.get();
-    entry->pending_url = Utf8ToWide(url);
+    std::wstring wide_url = Utf8ToWide(url);
+    if (!IsAllowedNavigationForEntry(entry, wide_url, true)) {
+      result->Error("FORBIDDEN_URL", "URL port is not registered in stage allowlist");
+      return;
+    }
+    entry->pending_url = std::move(wide_url);
     if (entry->webview != nullptr) {
       entry->webview->Navigate(entry->pending_url.c_str());
     }
+    result->Success();
+    return;
+  }
+
+  if (method == "setAllowedLoopbackPorts") {
+    auto it = views_.find(view_id);
+    if (it != views_.end()) {
+      ViewEntry* entry = it->second.get();
+      entry->stage_port = static_cast<int>(LookupDouble(*args, "stagePort", 0));
+      entry->child_ports.clear();
+      auto cp_it = args->find(flutter::EncodableValue("childPorts"));
+      if (cp_it != args->end()) {
+        if (const auto* list =
+                std::get_if<flutter::EncodableList>(&cp_it->second)) {
+          for (const auto& item : *list) {
+            if (const auto* i32 = std::get_if<int32_t>(&item)) {
+              if (*i32 > 0) entry->child_ports.insert(*i32);
+            } else if (const auto* i64 = std::get_if<int64_t>(&item)) {
+              if (*i64 > 0) entry->child_ports.insert(static_cast<int>(*i64));
+            }
+          }
+        }
+      }
+    }
+    result->Success();
+    return;
+  }
+
+  if (method == "clearOriginData") {
+    auto it = views_.find(view_id);
+    const std::string origin = LookupString(*args, "origin");
+    if (it != views_.end() && it->second->webview != nullptr && !origin.empty()) {
+      std::string params = "{\"origin\":\"" + origin + "\",\"storageTypes\":\"all\"}";
+      std::wstring wparams = Utf8ToWide(params);
+      it->second->webview->CallDevToolsProtocolMethod(
+          L"Storage.clearDataForOrigin", wparams.c_str(), nullptr);
+    }
+    result->Success();
+    return;
+  }
+
+  if (method == "setInterceptedKeys") {
     result->Success();
     return;
   }

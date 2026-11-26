@@ -4,10 +4,63 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gui/l10n/app_localizations.dart';
+import 'package:gui/src/app_root/session_root.dart';
 import 'package:gui/src/bridge/gateway.dart';
+import 'package:gui/src/runtime/app_web_surface_driver.dart';
 import 'package:gui/src/rust/api/dto.dart';
 import 'package:gui/src/state/workspace_controller.dart';
-import 'package:gui/src/ui/screens/workspace_shell.dart';
+
+class _NoopWebSurfaceDriver implements AppWebSurfaceDriver {
+  @override
+  Future<bool> create({
+    required String viewId,
+    required Rect bounds,
+    required bool visible,
+    String? initialUrl,
+  }) async => true;
+
+  @override
+  Future<void> setBounds({required String viewId, required Rect bounds}) async {}
+
+  @override
+  Future<void> setVisible({
+    required String viewId,
+    required bool visible,
+  }) async {}
+
+  @override
+  Future<void> loadUrl({required String viewId, required String url}) async {}
+
+  @override
+  Future<void> setAllowedLoopbackPorts({
+    required String viewId,
+    required int stagePort,
+    required List<int> childPorts,
+  }) async {}
+
+  @override
+  Future<void> setInterceptedKeys({
+    required String viewId,
+    required List<Map<String, Object?>> keys,
+  }) async {}
+
+  @override
+  Future<void> clearOriginData({
+    required String viewId,
+    required String origin,
+  }) async {}
+
+  @override
+  void setNativeKeyHandler(
+    void Function(String viewId, Map<String, dynamic> event)? handler,
+  ) {}
+
+  @override
+  Future<Uint8List?> snapshot({required String viewId}) async => null;
+
+  @override
+  Future<void> dispose({required String viewId}) async {}
+}
 
 class _FakeClientGateway implements ClientGateway {
   final Stream<WatchBatchDto> _watchStream;
@@ -28,27 +81,26 @@ class _FakeClientGateway implements ClientGateway {
     String? keyFile,
     String? bindAddr,
     required bool noRelay,
-  }) async =>
-      AccountsWorkspaceDto(
-        rootDir: rootDir,
-        activeAccountId: '0123456789abcdef0123456789abcdef',
-        accounts: [
-          AccountSessionDto(
-            accountId: '0123456789abcdef0123456789abcdef',
-            identity: const AccountIdentityDto(
-              userHex: 'user_1',
-              deviceHex: 'dev_1',
-            ),
-            nodeState: AccountNodeStateKindDto.open,
-            nodeId: BigInt.one,
-            createdAtMs: BigInt.one,
-          ),
-        ],
-        preferences: const ClientPreferencesDto(
-          themeMode: ClientThemeModeDto.system,
-          locale: ClientLocaleDto.system,
+  }) async => AccountsWorkspaceDto(
+    rootDir: rootDir,
+    activeAccountId: '0123456789abcdef0123456789abcdef',
+    accounts: [
+      AccountSessionDto(
+        accountId: '0123456789abcdef0123456789abcdef',
+        identity: const AccountIdentityDto(
+          userHex: 'user_1',
+          deviceHex: 'dev_1',
         ),
-      );
+        nodeState: AccountNodeStateKindDto.open,
+        nodeId: BigInt.one,
+        createdAtMs: BigInt.one,
+      ),
+    ],
+    preferences: const ClientPreferencesDto(
+      themeMode: ClientThemeModeDto.system,
+      locale: ClientLocaleDto.system,
+    ),
+  );
 
   @override
   Future<AccountSessionDto> createAccountSlot({
@@ -57,8 +109,7 @@ class _FakeClientGateway implements ClientGateway {
     String? bindAddr,
     required bool noRelay,
     String? label,
-  }) async =>
-      throw UnimplementedError();
+  }) async => throw UnimplementedError();
 
   @override
   Future<AccountSessionDto> reopenAccount({
@@ -67,23 +118,20 @@ class _FakeClientGateway implements ClientGateway {
     String? keyFile,
     String? bindAddr,
     required bool noRelay,
-  }) async =>
-      throw UnimplementedError();
+  }) async => throw UnimplementedError();
 
   @override
   Future<String> setActiveAccount({
     required String rootDir,
     required String accountId,
-  }) async =>
-      accountId;
+  }) async => accountId;
 
   @override
   Future<String?> renameAccount({
     required String rootDir,
     required String accountId,
     String? label,
-  }) async =>
-      label;
+  }) async => label;
 
   @override
   Future<AccountsWorkspaceDto> removeAccount({
@@ -92,8 +140,7 @@ class _FakeClientGateway implements ClientGateway {
     String? keyFile,
     String? bindAddr,
     required bool noRelay,
-  }) async =>
-      throw UnimplementedError();
+  }) async => throw UnimplementedError();
 
   @override
   Future<void> closeAccountsWorkspace({required String rootDir}) async {}
@@ -102,19 +149,17 @@ class _FakeClientGateway implements ClientGateway {
   Future<ClientPreferencesDto> updateClientPreferences({
     required String rootDir,
     required ClientPreferencesDto preferences,
-  }) async =>
-      preferences;
+  }) async => preferences;
 
   @override
   Future<BundlePreviewDto> inspectPairingBundle({
     required String bundleHex,
-  }) async =>
-      const BundlePreviewDto(
-        kind: BundleKindDto.pairing,
-        idHex: 'ceremony_1',
-        userHex: 'user_1',
-        addrs: [],
-      );
+  }) async => const BundlePreviewDto(
+    kind: BundleKindDto.pairing,
+    idHex: 'ceremony_1',
+    userHex: 'user_1',
+    addrs: [],
+  );
 
   @override
   Future<NodeStatusDto> nodeStatus({required BigInt nodeId}) async =>
@@ -166,8 +211,7 @@ class _FakeClientGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
     required String grantIdHex,
-  }) async =>
-      const ManagementActionResultDto(controlHex: 'ctrl_1');
+  }) async => const ManagementActionResultDto(controlHex: 'ctrl_1');
 
   @override
   Future<List<ApproverPairingDto>> listPairings({
@@ -214,27 +258,38 @@ class _FakeClientGateway implements ClientGateway {
   }) => _watchStream;
 
   @override
-  Future<LaunchedProcessDto> procSpawnDesktop({
+  Future<LaunchedProcessDto> procSpawnWorkbench({
     required BigInt nodeId,
-    required String spaceHex,
     required TargetKindDto target,
   }) async => LaunchedProcessDto(
     pid: BigInt.two,
     kind: ProcessKindDto.gui,
-    appId: 'com.noosalt.desktop',
-    name: 'Desktop',
-    scope: DomainKindDto.space,
+    appId: 'com.noosalt.workbench',
+    name: 'Workbench',
+    scope: DomainKindDto.home,
     uiKit: true,
     launchType: LaunchTypeDto.singleton,
     builtIn: true,
     treeHashHex: '00',
     entryPath: '/index.html',
-    entryHtml: '<html></html>',
+    entryHtml: '<!doctype html><html><head></head><body>Workbench</body></html>',
     appFiles: const [],
     mounts: const [],
-    capabilities: const [],
+    capabilities: const ['com.noosalt.wm@1', 'com.noosalt.spaces@1:read'],
     httpHosts: const [],
   );
+
+  @override
+  Future<String> procSessionSnapshotJson({
+    required BigInt nodeId,
+    required BigInt workbenchPid,
+  }) async => '{"wm_seq":0,"instances":[]}';
+
+  @override
+  Future<List<SpaceSummaryDto>> procListSpacesForPid({
+    required BigInt nodeId,
+    required BigInt pid,
+  }) async => List<SpaceSummaryDto>.of(currentSpaces);
 
   @override
   Future<List<PackageSummaryDto>> pkgListInstalled({
@@ -257,12 +312,10 @@ class _FakeClientGateway implements ClientGateway {
 
 void main() {
   testWidgets(
-    'desktop sidebar renders pending invitation in space list with hint name, cancel, and clears + auto-selects on sync',
+    'pending invitation tracks PendingHost phase, clears on space convergence, and publishes updated spaces to SessionRoot',
     (tester) async {
-      tester.view.physicalSize = const Size(1280, 800);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      AppWebSurfaceDriver.testFactoryOverride = () => _NoopWebSurfaceDriver();
+      addTearDown(() => AppWebSurfaceDriver.testFactoryOverride = null);
 
       final watchController = StreamController<WatchBatchDto>.broadcast();
       addTearDown(watchController.close);
@@ -280,36 +333,33 @@ void main() {
           supportedLocales: AppLocalizations.supportedLocales,
           home: ListenableBuilder(
             listenable: controller,
-            builder: (context, _) => WorkspaceShell(controller: controller),
+            builder: (context, _) => SessionRoot(controller: controller),
           ),
         ),
       );
       await tester.pump();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 30)),
+      );
+
+      final rootState = tester.state<SessionRootState>(
+        find.byType(SessionRoot),
+      );
+      final publishedSpaces = <List<String>>[];
+      final sub = rootState.hostGateway!.spacesUpdates.listen((spaces) {
+        publishedSpaces.add([for (final s in spaces) s.spaceHex]);
+      });
+      addTearDown(sub.cancel);
 
       final joined = await controller.claimInvitation('deadbeef');
       expect(joined, isNull);
       expect(controller.pendingInvitations, hasLength(1));
       expect(controller.pendingInvitations.single.domainHex, 'dom_pending');
+      expect(controller.pendingInvitations.single.hintSpaceName, 'Collab Hint');
       expect(
         controller.pendingInvitations.single.phase,
         InvitationPhaseDto.pendingHost,
       );
-
-      await tester.pump();
-      expect(
-        find.byKey(const ValueKey('pending_space_rail_inv_1')),
-        findsOneWidget,
-      );
-      await tester.tap(find.byKey(const ValueKey('pending_space_rail_inv_1')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 250));
-
-      expect(
-        find.byKey(const ValueKey('pending_space_nav_inv_1')),
-        findsOneWidget,
-      );
-      expect(find.text('Collab Hint'), findsOneWidget);
-      expect(find.text('Waiting for host approval…'), findsOneWidget);
 
       gateway.currentSpaces = [
         SpaceSummaryDto(
@@ -346,25 +396,16 @@ void main() {
 
       expect(controller.pendingInvitations, isEmpty);
       expect(controller.selectedSpace?.spaceHex, 'space_joined');
-      expect(
-        find.byKey(const ValueKey('pending_space_nav_inv_1')),
-        findsNothing,
-      );
-      expect(find.text('Joined Collab'), findsWidgets);
+      expect(publishedSpaces.last, ['space_joined']);
 
-      controller.dispose();
+      await tester.runAsync(() async => controller.dispose());
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 
   testWidgets(
-    'desktop sidebar persisted PendingHost invitation shows Waiting for host approval and cancels cleanly',
+    'persisted PendingHost invitation loads on bootstrap and cancels cleanly',
     (tester) async {
-      tester.view.physicalSize = const Size(1280, 800);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
       final watchController = StreamController<WatchBatchDto>.broadcast();
       addTearDown(watchController.close);
       final gateway = _FakeClientGateway(watchController.stream)
@@ -385,144 +426,23 @@ void main() {
       );
       await controller.bootstrap();
 
-      await tester.pumpWidget(
-        MaterialApp(
-          locale: const Locale('en'),
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: ListenableBuilder(
-            listenable: controller,
-            builder: (context, _) => WorkspaceShell(controller: controller),
-          ),
-        ),
-      );
-      await tester.pump();
-
-      await tester.tap(
-        find.byKey(const ValueKey('pending_space_rail_inv_offline')),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 250));
-
+      expect(controller.pendingInvitations, hasLength(1));
       expect(
-        find.byKey(const ValueKey('pending_space_nav_inv_offline')),
-        findsOneWidget,
+        controller.pendingInvitations.single.hintSpaceName,
+        'Offline Space',
       );
-      expect(find.text('Offline Space'), findsOneWidget);
-      expect(find.text('Waiting for host approval…'), findsOneWidget);
 
-      await tester.tap(
-        find.byKey(const ValueKey('cancel_pending_invitation_inv_offline')),
-      );
-      await tester.pumpAndSettle();
-
+      await controller.cancelPendingInvitation('inv_offline');
       expect(gateway.cancelledInvitations, ['inv_offline']);
       expect(controller.pendingInvitations, isEmpty);
-      expect(
-        find.byKey(const ValueKey('pending_space_nav_inv_offline')),
-        findsNothing,
-      );
 
       controller.dispose();
-      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 
   testWidgets(
-    'mobile layout renders localized pending card while syncing space root',
+    'watch events update space domain sync progress and settle on idle',
     (tester) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
-      final watchController = StreamController<WatchBatchDto>.broadcast();
-      addTearDown(watchController.close);
-      final gateway = _FakeClientGateway(watchController.stream)
-        ..nextClaimPhase = InvitationPhaseDto.admitted;
-      final controller = WorkspaceController(
-        gateway: gateway,
-        dataDir: '/tmp/noosalt-gui-test-zh',
-      );
-      await controller.bootstrap();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          locale: const Locale('zh'),
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: ListenableBuilder(
-            listenable: controller,
-            builder: (context, _) => WorkspaceShell(controller: controller),
-          ),
-        ),
-      );
-      await tester.pump();
-
-      await controller.claimInvitation('cafebabe');
-      expect(controller.pendingInvitations, hasLength(1));
-      await tester.pump();
-
-      expect(
-        find.byKey(const ValueKey('pending_mobile_space_card_inv_1')),
-        findsOneWidget,
-      );
-      expect(find.text('Collab Hint'), findsOneWidget);
-      expect(find.text('正在同步空间数据…'), findsOneWidget);
-
-      gateway.currentSpaces = [
-        SpaceSummaryDto(
-          spaceHex: 'space_joined',
-          domainHex: 'dom_pending',
-          rootResourceHex: 'root_1',
-          name: 'Joined Collab',
-          ownerHex: 'owner_1',
-          role: MemberRoleDto.editor,
-          memberCount: BigInt.two,
-          cryptoReady: true,
-          isPersonal: false,
-        ),
-      ];
-      gateway.currentPending = const [];
-      watchController.add(
-        WatchBatchDto(
-          events: [
-            WatchEventDto(
-              cursor: BigInt.one,
-              kind: WatchEventKindDto.spaceChanged,
-              domainHex: 'dom_pending',
-              spaceHex: 'space_joined',
-              detail: 'SpaceChanged',
-            ),
-          ],
-          serviceEvents: const [],
-          nextCursor: BigInt.one,
-          lagged: false,
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-
-      expect(controller.pendingInvitations, isEmpty);
-      expect(controller.selectedSpace?.spaceHex, 'space_joined');
-      expect(
-        find.byKey(const ValueKey('pending_mobile_space_card_inv_1')),
-        findsNothing,
-      );
-
-      controller.dispose();
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-  );
-
-  testWidgets(
-    'watch events update space progress bar and settle on idle',
-    (tester) async {
-      tester.view.physicalSize = const Size(1280, 800);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
       final watchController = StreamController<WatchBatchDto>.broadcast();
       addTearDown(watchController.close);
       final gateway = _FakeClientGateway(watchController.stream)
@@ -545,23 +465,7 @@ void main() {
       );
       await controller.bootstrap();
 
-      await tester.pumpWidget(
-        MaterialApp(
-          locale: const Locale('en'),
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: ListenableBuilder(
-            listenable: controller,
-            builder: (context, _) => WorkspaceShell(controller: controller),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      expect(
-        find.byKey(const ValueKey('space_rail_progress_space_alpha')),
-        findsNothing,
-      );
+      expect(controller.domainSyncProgress['dom_alpha'], isNull);
 
       gateway.currentProgress = [
         DomainSyncProgressDto(
@@ -592,11 +496,11 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      final progressFinder =
-          find.byKey(const ValueKey('space_rail_progress_space_alpha'));
-      expect(progressFinder, findsOneWidget);
-      final indicator = tester.widget<LinearProgressIndicator>(progressFinder);
-      expect(indicator.value, 0.5);
+      final activeProgress = controller.domainSyncProgress['dom_alpha'];
+      expect(activeProgress, isNotNull);
+      expect(activeProgress!.phase, DomainSyncPhaseDto.syncingBodies);
+      expect(activeProgress.bytesDone, BigInt.from(512));
+      expect(activeProgress.bytesTotal, BigInt.from(1024));
 
       gateway.currentProgress = [
         DomainSyncProgressDto(
@@ -627,13 +531,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(
-        find.byKey(const ValueKey('space_rail_progress_space_alpha')),
-        findsNothing,
-      );
+      final settledProgress = controller.domainSyncProgress['dom_alpha'];
+      expect(settledProgress?.phase, DomainSyncPhaseDto.idle);
 
       controller.dispose();
-      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 }

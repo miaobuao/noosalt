@@ -1,50 +1,108 @@
 #include "noosalt_webview_plugin.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(NOOSALT_HAS_WEBKIT2GTK) && NOOSALT_HAS_WEBKIT2GTK
 #include <cairo.h>
+#include <gdk/gdkkeysyms.h>
 #include <webkit2/webkit2.h>
 #endif
 
 namespace {
 
+struct InterceptedKeySpec {
+  std::string id;
+  std::string key_lower;
+  bool meta = false;
+  bool ctrl = false;
+  bool alt = false;
+  bool shift = false;
+};
+
+struct ViewRecord {
+  std::string view_id;
+#if defined(NOOSALT_HAS_WEBKIT2GTK) && NOOSALT_HAS_WEBKIT2GTK
+  GtkWidget* widget = nullptr;
+#endif
+  int stage_port = 0;
+  std::unordered_set<int> child_ports;
+  std::vector<InterceptedKeySpec> intercepted_keys;
+};
+
 struct NoosaltWebViewPluginState {
   FlMethodChannel* channel = nullptr;
   GtkWidget* overlay_fixed = nullptr;
-#if defined(NOOSALT_HAS_WEBKIT2GTK) && NOOSALT_HAS_WEBKIT2GTK
-  std::unordered_map<std::string, GtkWidget*> views;
-#endif
+  std::unordered_map<std::string, ViewRecord> views;
 };
 
 #if defined(NOOSALT_HAS_WEBKIT2GTK) && NOOSALT_HAS_WEBKIT2GTK
 
-bool IsLoopbackHttpUri(const gchar* uri) {
+std::string ToLowerAscii(const std::string& input) {
+  std::string out = input;
+  for (char& ch : out) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return out;
+}
+
+// Parses `http://localhost:<port>/...` strictly; rejects 127.0.0.1, [::1],
+// userinfo, non-http schemes, and out-of-range ports.
+bool ParseStrictLocalhostPort(const gchar* uri, int* out_port) {
+  if (uri == nullptr) return false;
+  static constexpr const char* kPrefix = "http://localhost:";
+  const size_t prefix_len = std::strlen(kPrefix);
+  if (std::strncmp(uri, kPrefix, prefix_len) != 0) return false;
+  const char* p = uri + prefix_len;
+  if (*p < '1' || *p > '9') return false;
+  int port = 0;
+  while (*p >= '0' && *p <= '9') {
+    port = port * 10 + (*p - '0');
+    if (port > 65535) return false;
+    ++p;
+  }
+  if (*p != '\0' && *p != '/' && *p != '?' && *p != '#') {
+    return false;
+  }
+  if (out_port != nullptr) *out_port = port;
+  return true;
+}
+
+bool IsAllowedNavigationForView(const ViewRecord* view,
+                                const gchar* uri,
+                                bool is_main_frame) {
   if (uri == nullptr) return false;
   if (std::strcmp(uri, "about:blank") == 0) return true;
-  if (g_str_has_prefix(uri, "http://localhost:") ||
-      g_str_has_prefix(uri, "http://localhost/") ||
-      std::strcmp(uri, "http://localhost") == 0 ||
-      g_str_has_prefix(uri, "http://127.0.0.1:") ||
-      g_str_has_prefix(uri, "http://127.0.0.1/") ||
-      std::strcmp(uri, "http://127.0.0.1") == 0 ||
-      g_str_has_prefix(uri, "http://[::1]:") ||
-      g_str_has_prefix(uri, "http://[::1]/") ||
-      std::strcmp(uri, "http://[::1]") == 0) {
-    return true;
+  int port = 0;
+  if (!ParseStrictLocalhostPort(uri, &port)) {
+    return false;
   }
-  return false;
+  if (view == nullptr) return false;
+  if (view->stage_port == 0 && view->child_ports.empty()) {
+    return false;
+  }
+  if (is_main_frame) {
+    return view->stage_port > 0 && port == view->stage_port;
+  }
+  return view->child_ports.find(port) != view->child_ports.end();
 }
+
+struct PolicyCallbackContext {
+  NoosaltWebViewPluginState* state;
+  std::string view_id;
+};
 
 gboolean OnDecidePolicy(WebKitWebView* web_view,
                         WebKitPolicyDecision* decision,
                         WebKitPolicyDecisionType decision_type,
                         gpointer user_data) {
+  auto* ctx = static_cast<PolicyCallbackContext*>(user_data);
   if (decision_type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION ||
       decision_type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
     WebKitNavigationPolicyDecision* nav_decision =
@@ -53,12 +111,102 @@ gboolean OnDecidePolicy(WebKitWebView* web_view,
         webkit_navigation_policy_decision_get_navigation_action(nav_decision);
     WebKitURIRequest* request = webkit_navigation_action_get_request(action);
     const gchar* uri = webkit_uri_request_get_uri(request);
-    if (!IsLoopbackHttpUri(uri)) {
+
+    const bool is_new_window =
+        (decision_type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION);
+    if (is_new_window) {
+      webkit_policy_decision_ignore(decision);
+      return TRUE;
+    }
+
+    const gchar* main_uri = webkit_web_view_get_uri(web_view);
+    const bool is_main_frame =
+        (main_uri == nullptr || main_uri[0] == '\0' ||
+         webkit_navigation_policy_decision_get_frame_name(nav_decision) ==
+             nullptr);
+
+    const ViewRecord* record = nullptr;
+    if (ctx != nullptr && ctx->state != nullptr) {
+      auto it = ctx->state->views.find(ctx->view_id);
+      if (it != ctx->state->views.end()) {
+        record = &it->second;
+      }
+    }
+
+    // Permit main-frame load on stagePort and subframe load strictly on childPorts.
+    bool allowed = IsAllowedNavigationForView(record, uri, is_main_frame);
+    if (!allowed && is_main_frame && record != nullptr) {
+      // WebKit2GTK sometimes reports unnamed subframes with NULL frame_name.
+      // Only allow child_ports when main frame is already loaded on stage_port.
+      int main_port = 0;
+      if (main_uri != nullptr && ParseStrictLocalhostPort(main_uri, &main_port) &&
+          main_port == record->stage_port) {
+        allowed = IsAllowedNavigationForView(record, uri, false);
+      }
+    }
+    if (!allowed) {
       webkit_policy_decision_ignore(decision);
       return TRUE;
     }
   }
   return FALSE;
+}
+
+std::string KeyvalToLogicalName(guint keyval) {
+  if (keyval == GDK_KEY_Escape) return "escape";
+  gunichar ch = gdk_keyval_to_unicode(keyval);
+  if (ch >= 0x20 && ch < 0x7f) {
+    return std::string(1, static_cast<char>(std::tolower(static_cast<int>(ch))));
+  }
+  const gchar* name = gdk_keyval_name(keyval);
+  return name != nullptr ? ToLowerAscii(std::string(name)) : std::string();
+}
+
+gboolean OnKeyPressEvent(GtkWidget* /*widget*/,
+                         GdkEventKey* event,
+                         gpointer user_data) {
+  auto* ctx = static_cast<PolicyCallbackContext*>(user_data);
+  if (ctx == nullptr || ctx->state == nullptr || ctx->state->channel == nullptr ||
+      event == nullptr) {
+    return FALSE;
+  }
+  auto it = ctx->state->views.find(ctx->view_id);
+  if (it == ctx->state->views.end()) return FALSE;
+
+  const std::string key = KeyvalToLogicalName(event->keyval);
+  if (key.empty()) return FALSE;
+
+  const bool ctrl = (event->state & GDK_CONTROL_MASK) != 0;
+  const bool alt = (event->state & GDK_MOD1_MASK) != 0;
+  const bool shift = (event->state & GDK_SHIFT_MASK) != 0;
+  const bool meta =
+      (event->state & (GDK_SUPER_MASK | GDK_META_MASK)) != 0;
+
+  for (const auto& spec : it->second.intercepted_keys) {
+    if (spec.key_lower == key && spec.ctrl == ctrl && spec.alt == alt &&
+        spec.shift == shift && spec.meta == meta) {
+      g_autoptr(FlValue) payload = fl_value_new_map();
+      fl_value_set_string_take(payload, "viewId",
+                               fl_value_new_string(ctx->view_id.c_str()));
+      fl_value_set_string_take(payload, "shortcutId",
+                               fl_value_new_string(spec.id.c_str()));
+      fl_value_set_string_take(payload, "key",
+                               fl_value_new_string(key.c_str()));
+      fl_value_set_string_take(payload, "ctrl", fl_value_new_bool(ctrl));
+      fl_value_set_string_take(payload, "meta", fl_value_new_bool(meta));
+      fl_value_set_string_take(payload, "alt", fl_value_new_bool(alt));
+      fl_value_set_string_take(payload, "shift", fl_value_new_bool(shift));
+      fl_method_channel_invoke_method(ctx->state->channel,
+                                      "onNativeKeyIntercepted", payload,
+                                      nullptr, nullptr, nullptr);
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+void DestroyPolicyContext(gpointer data, GClosure* /*closure*/) {
+  delete static_cast<PolicyCallbackContext*>(data);
 }
 
 double GetDoubleArg(FlValue* args, const char* key, double fallback) {
@@ -69,6 +217,14 @@ double GetDoubleArg(FlValue* args, const char* key, double fallback) {
   }
   if (fl_value_get_type(val) == FL_VALUE_TYPE_INT) {
     return static_cast<double>(fl_value_get_int(val));
+  }
+  return fallback;
+}
+
+int GetIntArg(FlValue* args, const char* key, int fallback) {
+  FlValue* val = fl_value_lookup_string(args, key);
+  if (val != nullptr && fl_value_get_type(val) == FL_VALUE_TYPE_INT) {
+    return static_cast<int>(fl_value_get_int(val));
   }
   return fallback;
 }
@@ -128,7 +284,7 @@ void OnSnapshotReady(GObject* source_object,
 
 #endif  // NOOSALT_HAS_WEBKIT2GTK
 
-void HandleMethodCall(FlMethodChannel* channel,
+void HandleMethodCall(FlMethodChannel* /*channel*/,
                       FlMethodCall* method_call,
                       gpointer user_data) {
   auto* state = static_cast<NoosaltWebViewPluginState*>(user_data);
@@ -164,7 +320,9 @@ void HandleMethodCall(FlMethodChannel* channel,
     }
     auto it = state->views.find(view_id);
     if (it != state->views.end()) {
-      gtk_widget_destroy(it->second);
+      if (it->second.widget != nullptr) {
+        gtk_widget_destroy(it->second.widget);
+      }
       state->views.erase(it);
     }
 
@@ -172,18 +330,35 @@ void HandleMethodCall(FlMethodChannel* channel,
     GtkWidget* web_view = webkit_web_view_new_with_context(context);
     g_object_unref(context);
 
+    // Disable WebRTC, media streams, and DNS prefetching to prevent covert egress.
+    WebKitSettings* settings =
+        webkit_web_view_get_settings(WEBKIT_WEB_VIEW(web_view));
+    if (settings != nullptr) {
+      webkit_settings_set_enable_dns_prefetching(settings, FALSE);
+      webkit_settings_set_enable_media_stream(settings, FALSE);
+#if WEBKIT_CHECK_VERSION(2, 38, 0)
+      webkit_settings_set_enable_webrtc(settings, FALSE);
+#endif
+    }
+
     GdkRGBA transparent = {0.0, 0.0, 0.0, 0.0};
     webkit_web_view_set_background_color(WEBKIT_WEB_VIEW(web_view),
                                          &transparent);
-    g_signal_connect(web_view, "decide-policy", G_CALLBACK(OnDecidePolicy),
-                     nullptr);
+    auto* policy_ctx = new PolicyCallbackContext{state, view_id};
+    g_signal_connect_data(web_view, "decide-policy", G_CALLBACK(OnDecidePolicy),
+                          policy_ctx, DestroyPolicyContext,
+                          static_cast<GConnectFlags>(0));
+    auto* key_ctx = new PolicyCallbackContext{state, view_id};
+    g_signal_connect_data(web_view, "key-press-event",
+                          G_CALLBACK(OnKeyPressEvent), key_ctx,
+                          DestroyPolicyContext, static_cast<GConnectFlags>(0));
 
     const gint x = static_cast<gint>(std::lround(GetDoubleArg(args, "x", 0.0)));
     const gint y = static_cast<gint>(std::lround(GetDoubleArg(args, "y", 0.0)));
-    const gint w =
-        std::max<gint>(1, static_cast<gint>(std::lround(GetDoubleArg(args, "width", 1.0))));
-    const gint h =
-        std::max<gint>(1, static_cast<gint>(std::lround(GetDoubleArg(args, "height", 1.0))));
+    const gint w = std::max<gint>(
+        1, static_cast<gint>(std::lround(GetDoubleArg(args, "width", 1.0))));
+    const gint h = std::max<gint>(
+        1, static_cast<gint>(std::lround(GetDoubleArg(args, "height", 1.0))));
     const bool visible = GetBoolArg(args, "visible", true);
 
     gtk_widget_set_size_request(web_view, w, h);
@@ -193,10 +368,13 @@ void HandleMethodCall(FlMethodChannel* channel,
     } else {
       gtk_widget_hide(web_view);
     }
-    state->views[view_id] = web_view;
+    ViewRecord rec;
+    rec.view_id = view_id;
+    rec.widget = web_view;
+    state->views[view_id] = std::move(rec);
 
     const gchar* initial_url = GetStringArg(args, "initialUrl");
-    if (initial_url != nullptr && IsLoopbackHttpUri(initial_url)) {
+    if (initial_url != nullptr && ParseStrictLocalhostPort(initial_url, nullptr)) {
       webkit_web_view_load_uri(WEBKIT_WEB_VIEW(web_view), initial_url);
     }
 
@@ -209,15 +387,16 @@ void HandleMethodCall(FlMethodChannel* channel,
 
   if (std::strcmp(method, "setBounds") == 0) {
     auto it = state->views.find(view_id);
-    if (it != state->views.end() && state->overlay_fixed != nullptr) {
+    if (it != state->views.end() && it->second.widget != nullptr &&
+        state->overlay_fixed != nullptr) {
       const gint x = static_cast<gint>(std::lround(GetDoubleArg(args, "x", 0.0)));
       const gint y = static_cast<gint>(std::lround(GetDoubleArg(args, "y", 0.0)));
       const gint w = std::max<gint>(
           1, static_cast<gint>(std::lround(GetDoubleArg(args, "width", 1.0))));
       const gint h = std::max<gint>(
           1, static_cast<gint>(std::lround(GetDoubleArg(args, "height", 1.0))));
-      gtk_widget_set_size_request(it->second, w, h);
-      gtk_fixed_move(GTK_FIXED(state->overlay_fixed), it->second, x, y);
+      gtk_widget_set_size_request(it->second.widget, w, h);
+      gtk_fixed_move(GTK_FIXED(state->overlay_fixed), it->second.widget, x, y);
     }
     g_autoptr(FlValue) res = fl_value_new_null();
     g_autoptr(FlMethodResponse) resp =
@@ -228,9 +407,142 @@ void HandleMethodCall(FlMethodChannel* channel,
 
   if (std::strcmp(method, "setVisible") == 0) {
     auto it = state->views.find(view_id);
-    if (it != state->views.end()) {
+    if (it != state->views.end() && it->second.widget != nullptr) {
       const bool visible = GetBoolArg(args, "visible", true);
-      gtk_widget_set_visible(it->second, visible ? TRUE : FALSE);
+      gtk_widget_set_visible(it->second.widget, visible ? TRUE : FALSE);
+    }
+    g_autoptr(FlValue) res = fl_value_new_null();
+    g_autoptr(FlMethodResponse) resp =
+        FL_METHOD_RESPONSE(fl_method_success_response_new(res));
+    fl_method_call_respond(method_call, resp, nullptr);
+    return;
+  }
+
+  if (std::strcmp(method, "setAllowedLoopbackPorts") == 0) {
+    auto it = state->views.find(view_id);
+    if (it != state->views.end()) {
+      it->second.stage_port = GetIntArg(args, "stagePort", 0);
+      it->second.child_ports.clear();
+      FlValue* ports_val = fl_value_lookup_string(args, "childPorts");
+      if (ports_val != nullptr &&
+          fl_value_get_type(ports_val) == FL_VALUE_TYPE_LIST) {
+        const size_t len = fl_value_get_length(ports_val);
+        for (size_t i = 0; i < len; ++i) {
+          FlValue* item = fl_value_get_list_value(ports_val, i);
+          if (item != nullptr && fl_value_get_type(item) == FL_VALUE_TYPE_INT) {
+            it->second.child_ports.insert(
+                static_cast<int>(fl_value_get_int(item)));
+          }
+        }
+      }
+    }
+    g_autoptr(FlValue) res = fl_value_new_null();
+    g_autoptr(FlMethodResponse) resp =
+        FL_METHOD_RESPONSE(fl_method_success_response_new(res));
+    fl_method_call_respond(method_call, resp, nullptr);
+    return;
+  }
+
+  if (std::strcmp(method, "setInterceptedKeys") == 0) {
+    auto it = state->views.find(view_id);
+    if (it != state->views.end()) {
+      it->second.intercepted_keys.clear();
+      FlValue* keys_val = fl_value_lookup_string(args, "keys");
+      if (keys_val != nullptr &&
+          fl_value_get_type(keys_val) == FL_VALUE_TYPE_LIST) {
+        const size_t len = fl_value_get_length(keys_val);
+        for (size_t i = 0; i < len; ++i) {
+          FlValue* entry = fl_value_get_list_value(keys_val, i);
+          if (entry == nullptr ||
+              fl_value_get_type(entry) != FL_VALUE_TYPE_MAP) {
+            continue;
+          }
+          const gchar* id = GetStringArg(entry, "id");
+          const gchar* key = GetStringArg(entry, "key");
+          if (key == nullptr || key[0] == '\0') continue;
+          InterceptedKeySpec spec;
+          spec.id = id != nullptr ? std::string(id) : std::string();
+          spec.key_lower = ToLowerAscii(std::string(key));
+          spec.meta = GetBoolArg(entry, "meta", false);
+          spec.ctrl = GetBoolArg(entry, "ctrl", false);
+          spec.alt = GetBoolArg(entry, "alt", false);
+          spec.shift = GetBoolArg(entry, "shift", false);
+          it->second.intercepted_keys.push_back(std::move(spec));
+        }
+      }
+    }
+    g_autoptr(FlValue) res = fl_value_new_null();
+    g_autoptr(FlMethodResponse) resp =
+        FL_METHOD_RESPONSE(fl_method_success_response_new(res));
+    fl_method_call_respond(method_call, resp, nullptr);
+    return;
+  }
+
+  if (std::strcmp(method, "clearOriginData") == 0) {
+    auto it = state->views.find(view_id);
+    const gchar* raw_origin = GetStringArg(args, "origin");
+    if (it != state->views.end() && it->second.widget != nullptr &&
+        raw_origin != nullptr && *raw_origin != '\0') {
+      WebKitWebContext* ctx =
+          webkit_web_view_get_context(WEBKIT_WEB_VIEW(it->second.widget));
+      WebKitWebsiteDataManager* mgr =
+          ctx != nullptr ? webkit_web_context_get_website_data_manager(ctx)
+                         : nullptr;
+      if (mgr != nullptr) {
+        struct ClearOriginCtx {
+          WebKitWebsiteDataManager* mgr;
+          std::string target_domain;
+        };
+        std::string target_domain = raw_origin;
+        auto scheme_pos = target_domain.find("://");
+        if (scheme_pos != std::string::npos) {
+          target_domain = target_domain.substr(scheme_pos + 3);
+        }
+        auto slash_pos = target_domain.find('/');
+        if (slash_pos != std::string::npos) {
+          target_domain = target_domain.substr(0, slash_pos);
+        }
+        auto colon_pos = target_domain.find(':');
+        std::string target_host =
+            colon_pos != std::string::npos ? target_domain.substr(0, colon_pos)
+                                           : target_domain;
+        auto* clear_ctx = new ClearOriginCtx{
+            WEBKIT_WEBSITE_DATA_MANAGER(g_object_ref(mgr)),
+            std::move(target_host),
+        };
+        webkit_website_data_manager_fetch(
+            mgr, WEBKIT_WEBSITE_DATA_ALL, nullptr,
+            +[](GObject*, GAsyncResult* async_res, gpointer user_data) {
+              std::unique_ptr<ClearOriginCtx> c(
+                  static_cast<ClearOriginCtx*>(user_data));
+              GList* all_items = webkit_website_data_manager_fetch_finish(
+                  c->mgr, async_res, nullptr);
+              GList* matching = nullptr;
+              for (GList* l = all_items; l != nullptr; l = l->next) {
+                auto* item = static_cast<WebKitWebsiteData*>(l->data);
+                const gchar* dom = webkit_website_data_get_name(item);
+                if (dom != nullptr && c->target_domain == dom) {
+                  matching = g_list_prepend(
+                      matching, webkit_website_data_ref(item));
+                }
+              }
+              if (matching != nullptr) {
+                webkit_website_data_manager_remove(
+                    c->mgr, WEBKIT_WEBSITE_DATA_ALL, matching, nullptr, nullptr,
+                    nullptr);
+                g_list_free_full(
+                    matching,
+                    reinterpret_cast<GDestroyNotify>(webkit_website_data_unref));
+              }
+              if (all_items != nullptr) {
+                g_list_free_full(
+                    all_items,
+                    reinterpret_cast<GDestroyNotify>(webkit_website_data_unref));
+              }
+              g_object_unref(c->mgr);
+            },
+            clear_ctx);
+      }
     }
     g_autoptr(FlValue) res = fl_value_new_null();
     g_autoptr(FlMethodResponse) resp =
@@ -242,14 +554,18 @@ void HandleMethodCall(FlMethodChannel* channel,
   if (std::strcmp(method, "loadUrl") == 0) {
     auto it = state->views.find(view_id);
     const gchar* url = GetStringArg(args, "url");
-    if (it == state->views.end() || url == nullptr || !IsLoopbackHttpUri(url)) {
+    if (it == state->views.end() || it->second.widget == nullptr ||
+        url == nullptr ||
+        !IsAllowedNavigationForView(&it->second, url, true)) {
       g_autoptr(FlMethodResponse) resp = FL_METHOD_RESPONSE(
           fl_method_error_response_new(
-              "FORBIDDEN_URL", "only loopback http URLs are allowed", nullptr));
+              "FORBIDDEN_URL",
+              "only registered stage localhost http URLs are allowed",
+              nullptr));
       fl_method_call_respond(method_call, resp, nullptr);
       return;
     }
-    webkit_web_view_load_uri(WEBKIT_WEB_VIEW(it->second), url);
+    webkit_web_view_load_uri(WEBKIT_WEB_VIEW(it->second.widget), url);
     g_autoptr(FlValue) res = fl_value_new_null();
     g_autoptr(FlMethodResponse) resp =
         FL_METHOD_RESPONSE(fl_method_success_response_new(res));
@@ -259,7 +575,8 @@ void HandleMethodCall(FlMethodChannel* channel,
 
   if (std::strcmp(method, "snapshot") == 0) {
     auto it = state->views.find(view_id);
-    if (it == state->views.end() || !gtk_widget_get_visible(it->second)) {
+    if (it == state->views.end() || it->second.widget == nullptr ||
+        !gtk_widget_get_visible(it->second.widget)) {
       g_autoptr(FlValue) res = fl_value_new_null();
       g_autoptr(FlMethodResponse) resp =
           FL_METHOD_RESPONSE(fl_method_success_response_new(res));
@@ -267,7 +584,7 @@ void HandleMethodCall(FlMethodChannel* channel,
       return;
     }
     g_object_ref(method_call);
-    webkit_web_view_get_snapshot(WEBKIT_WEB_VIEW(it->second),
+    webkit_web_view_get_snapshot(WEBKIT_WEB_VIEW(it->second.widget),
                                  WEBKIT_SNAPSHOT_REGION_VISIBLE,
                                  WEBKIT_SNAPSHOT_OPTIONS_NONE, nullptr,
                                  OnSnapshotReady, method_call);
@@ -277,7 +594,9 @@ void HandleMethodCall(FlMethodChannel* channel,
   if (std::strcmp(method, "dispose") == 0) {
     auto it = state->views.find(view_id);
     if (it != state->views.end()) {
-      gtk_widget_destroy(it->second);
+      if (it->second.widget != nullptr) {
+        gtk_widget_destroy(it->second.widget);
+      }
       state->views.erase(it);
     }
     g_autoptr(FlValue) res = fl_value_new_null();
@@ -302,6 +621,9 @@ void HandleMethodCall(FlMethodChannel* channel,
   }
   if (std::strcmp(method, "setBounds") == 0 ||
       std::strcmp(method, "setVisible") == 0 ||
+      std::strcmp(method, "setAllowedLoopbackPorts") == 0 ||
+      std::strcmp(method, "setInterceptedKeys") == 0 ||
+      std::strcmp(method, "clearOriginData") == 0 ||
       std::strcmp(method, "loadUrl") == 0 ||
       std::strcmp(method, "snapshot") == 0 ||
       std::strcmp(method, "dispose") == 0) {
@@ -321,8 +643,8 @@ void DestroyPluginState(gpointer data) {
   auto* state = static_cast<NoosaltWebViewPluginState*>(data);
 #if defined(NOOSALT_HAS_WEBKIT2GTK) && NOOSALT_HAS_WEBKIT2GTK
   for (auto& entry : state->views) {
-    if (entry.second != nullptr) {
-      gtk_widget_destroy(entry.second);
+    if (entry.second.widget != nullptr) {
+      gtk_widget_destroy(entry.second.widget);
     }
   }
   state->views.clear();

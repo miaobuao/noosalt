@@ -1,9 +1,9 @@
 id: no-web-sandbox-same-origin
 language: Dart
 severity: error
-message: Top-level desktop container iframe in app_web_surface_web.dart must remain opaque-origin (never allow-same-origin).
+message: Web flat compositor stage iframes in compositor_stage_web.dart must remain opaque-origin (never allow-same-origin).
 files:
-  - apps/gui/lib/src/ui/screens/app_web_surface_web.dart
+  - apps/gui/lib/src/compositor/compositor_stage_web.dart
 rule:
   kind: string_literal
   regex: allow-same-origin

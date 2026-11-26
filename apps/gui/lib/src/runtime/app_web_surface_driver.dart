@@ -41,13 +41,56 @@ abstract interface class AppWebSurfaceDriver {
 
   Future<Uint8List?> snapshot({required String viewId});
 
+  Future<void> setAllowedLoopbackPorts({
+    required String viewId,
+    required int stagePort,
+    required List<int> childPorts,
+  });
+
+  Future<void> setInterceptedKeys({
+    required String viewId,
+    required List<Map<String, Object?>> keys,
+  });
+
+  Future<void> clearOriginData({
+    required String viewId,
+    required String origin,
+  });
+
+  void setNativeKeyHandler(
+    void Function(String viewId, Map<String, dynamic> event)? handler,
+  );
+
   Future<void> dispose({required String viewId});
 }
 
 class MethodChannelAppWebSurfaceDriver implements AppWebSurfaceDriver {
   static const MethodChannel channel = MethodChannel('noosalt_webview');
+  static void Function(String viewId, Map<String, dynamic> event)? _keyHandler;
+  static bool _handlerRegistered = false;
 
   const MethodChannelAppWebSurfaceDriver();
+
+  @override
+  void setNativeKeyHandler(
+    void Function(String viewId, Map<String, dynamic> event)? handler,
+  ) {
+    _keyHandler = handler;
+    if (!_handlerRegistered) {
+      _handlerRegistered = true;
+      channel.setMethodCallHandler((call) async {
+        if (call.method == 'onNativeKeyIntercepted') {
+          final args = call.arguments;
+          if (args is Map) {
+            final map = Map<String, dynamic>.from(args);
+            final viewId = map['viewId']?.toString() ?? '';
+            _keyHandler?.call(viewId, map);
+          }
+        }
+        return null;
+      });
+    }
+  }
 
   Map<String, Object?> _rectArgs(Rect bounds) => <String, Object?>{
     'x': bounds.left,
@@ -140,6 +183,62 @@ class MethodChannelAppWebSurfaceDriver implements AppWebSurfaceDriver {
       return null;
     } on PlatformException {
       return null;
+    }
+  }
+
+  @override
+  Future<void> setAllowedLoopbackPorts({
+    required String viewId,
+    required int stagePort,
+    required List<int> childPorts,
+  }) async {
+    try {
+      await channel.invokeMethod<void>(
+        'setAllowedLoopbackPorts',
+        <String, Object?>{
+          'viewId': viewId,
+          'stagePort': stagePort,
+          'childPorts': childPorts,
+        },
+      );
+    } on MissingPluginException {
+      // Headless environment.
+    } on PlatformException {
+      // Best-effort port allowlist sync.
+    }
+  }
+
+  @override
+  Future<void> setInterceptedKeys({
+    required String viewId,
+    required List<Map<String, Object?>> keys,
+  }) async {
+    try {
+      await channel.invokeMethod<void>('setInterceptedKeys', <String, Object?>{
+        'viewId': viewId,
+        'keys': keys,
+      });
+    } on MissingPluginException {
+      // Headless environment.
+    } on PlatformException {
+      // Best-effort key interception sync.
+    }
+  }
+
+  @override
+  Future<void> clearOriginData({
+    required String viewId,
+    required String origin,
+  }) async {
+    try {
+      await channel.invokeMethod<void>('clearOriginData', <String, Object?>{
+        'viewId': viewId,
+        'origin': origin,
+      });
+    } on MissingPluginException {
+      // Headless environment.
+    } on PlatformException {
+      // Best-effort origin data cleanup.
     }
   }
 

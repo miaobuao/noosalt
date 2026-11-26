@@ -1,6 +1,6 @@
 import { For, Show, createMemo } from "solid-js";
 import {
-  CONTRACT_SURFACE_DESKTOP,
+  CONTRACT_SURFACE_WORKBENCH,
   type PackageSummary,
 } from "@noosalt/sdk";
 import {
@@ -44,14 +44,14 @@ export function AppDetailModal(props: AppDetailModalProps) {
   const desktopUnit = createMemo(
     () =>
       (pkg()?.units || []).find((u) =>
-        (u.provides || []).includes(CONTRACT_SURFACE_DESKTOP),
+        (u.provides || []).includes(CONTRACT_SURFACE_WORKBENCH),
       ) || null,
   );
   const providesDesktop = createMemo(() => {
     const p = pkg();
     if (!p) return false;
     return (
-      (p.provides || []).includes(CONTRACT_SURFACE_DESKTOP) ||
+      (p.provides || []).includes(CONTRACT_SURFACE_WORKBENCH) ||
       desktopUnit() !== null
     );
   });

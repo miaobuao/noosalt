@@ -3,9 +3,10 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../../app_root/session_root.dart';
 import '../../state/workspace_controller.dart';
+import '../screens/file_import.dart';
 import '../screens/onboarding_view.dart';
-import '../screens/workspace_shell.dart';
 
 sealed class WorkspaceRoutePath {
   const WorkspaceRoutePath();
@@ -200,13 +201,12 @@ class WorkspaceRouterDelegate extends RouterDelegate<WorkspaceRoutePath>
                 switchInCurve: Easing.emphasizedDecelerate,
                 switchOutCurve: Easing.emphasizedAccelerate,
                 child: controller.isOnboarded
-                    ? WorkspaceShell(
+                    ? SessionRoot(
                         key: ValueKey(
-                          'workspace_shell_${controller.activeAccountId ?? 'default'}',
+                          'session_root_${controller.activeAccountId ?? 'default'}',
                         ),
                         controller: controller,
                         onImportFiles: onImportFiles,
-                        onPickSpaceIcon: onPickSpaceIcon,
                       )
                     : OnboardingView(
                         key: ValueKey(

@@ -1,0 +1,398 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+
+import '../host/trusted_host_gateway.dart';
+import '../runtime/app_web_surface_driver.dart';
+import '../runtime/local_origin_server_io.dart';
+import 'compositor_controller.dart';
+import 'stage_server_io.dart';
+
+const bool kCompositorUsesWebShell = false;
+
+/// Native Flat Compositor Stage:
+/// - Strictly 1 native WebView (`noosalt-stage`) loading `StageOriginServer`
+/// - Per-PID loopback `LocalOriginServer` (`1 pid = 1 origin = 1 iframe`)
+/// - Enforces native `setAllowedLoopbackPorts`, `setInterceptedKeys`, and `clearOriginData`
+/// - Zero `rust/` or `host/` UI widget imports
+class CompositorStage extends StatefulWidget {
+  final TrustedHostGateway gateway;
+  final bool safeMode;
+  final ValueChanged<bool>? onSafeModeChanged;
+  final ValueChanged<CompositorController?>? onControllerReady;
+  final AppWebSurfaceDriver? driver;
+
+  const CompositorStage({
+    super.key,
+    required this.gateway,
+    this.safeMode = false,
+    this.onSafeModeChanged,
+    this.onControllerReady,
+    this.driver,
+  });
+
+  @override
+  State<CompositorStage> createState() => _CompositorStageIoState();
+}
+
+class _CompositorStageIoState extends State<CompositorStage>
+    implements CompositorStageBackend {
+  static int _stageViewCounter = 1;
+
+  late final String _viewId = 'noosalt-stage-${_stageViewCounter++}';
+  late final AppWebSurfaceDriver _driver =
+      widget.driver ?? AppWebSurfaceDriver.createDefault();
+  final GlobalKey _stageKey = GlobalKey();
+
+  late CompositorController _controller;
+  StageOriginServer? _stageServer;
+  final Map<int, LocalOriginServer> _processServers = <int, LocalOriginServer>{};
+  Uint8List? _sdkJsBytes;
+  Uint8List? _uiKitCssBytes;
+
+  bool _driverActive = false;
+  bool _hostModalCovered = false;
+  Uint8List? _coveredSnapshot;
+  Rect? _lastBounds;
+  bool _disposed = false;
+  StreamSubscription<bool>? _modalSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = CompositorController(
+      gateway: widget.gateway,
+      backend: this,
+      initialSafeMode: widget.safeMode,
+      onSafeModeChanged: widget.onSafeModeChanged,
+    );
+    widget.onControllerReady?.call(_controller);
+    _driver.setNativeKeyHandler((viewId, event) {
+      if (_disposed || viewId != _viewId) return;
+      _controller.handleNativeKeyIntercepted(event);
+    });
+    _modalSub = widget.gateway.hostModalActiveStream.listen((active) {
+      if (_disposed) return;
+      unawaited(_handleCoverageChanged(active));
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_disposed && mounted) {
+        unawaited(_bootStage());
+      }
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant CompositorStage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.safeMode != widget.safeMode) {
+      unawaited(_controller.setSafeMode(widget.safeMode));
+    }
+    _scheduleBoundsSync();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    widget.onControllerReady?.call(null);
+    _driver.setNativeKeyHandler(null);
+    unawaited(_modalSub?.cancel());
+    unawaited(_teardown());
+    super.dispose();
+  }
+
+  Future<void> _teardown() async {
+    final stageServer = _stageServer;
+    _stageServer = null;
+    final servers = List<LocalOriginServer>.of(_processServers.values);
+    _processServers.clear();
+    await Future.wait(<Future<void>>[
+      _controller.dispose(),
+      for (final s in servers) s.close(),
+      if (stageServer != null) stageServer.close(),
+    ]);
+    if (_driverActive) {
+      await _driver.dispose(viewId: _viewId);
+    }
+  }
+
+  Rect _measureBounds() {
+    final renderBox =
+        _stageKey.currentContext?.findRenderObject() as RenderBox?;
+    if (renderBox == null || !renderBox.hasSize) {
+      return const Rect.fromLTWH(0, 0, 1, 1);
+    }
+    final topLeft = renderBox.localToGlobal(Offset.zero);
+    final size = renderBox.size;
+    return Rect.fromLTWH(
+      topLeft.dx,
+      topLeft.dy,
+      size.width > 0 ? size.width : 1,
+      size.height > 0 ? size.height : 1,
+    );
+  }
+
+  void _scheduleBoundsSync() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_disposed || !mounted || !_driverActive) return;
+      final bounds = _measureBounds();
+      if (_lastBounds != bounds) {
+        _lastBounds = bounds;
+        unawaited(_driver.setBounds(viewId: _viewId, bounds: bounds));
+        _controller.handleViewportResized(bounds.width, bounds.height);
+      }
+    });
+  }
+
+  Future<void> _bootStage() async {
+    _sdkJsBytes = await widget.gateway.readSysAsset('/sys/sdk/noosalt.js');
+    try {
+      _uiKitCssBytes = await widget.gateway.readSysAsset('/sys/sdk/ui.css');
+    } catch (_) {
+      _uiKitCssBytes = null;
+    }
+    if (_disposed) return;
+
+    final stage = await StageOriginServer.start(
+      onStageMessage: _onStageMessage,
+    );
+    if (_disposed) {
+      await stage.close();
+      return;
+    }
+    _stageServer = stage;
+
+    final bounds = _measureBounds();
+    final created = await _driver.create(
+      viewId: _viewId,
+      bounds: bounds,
+      visible: !_hostModalCovered,
+    );
+    if (_disposed) {
+      if (created) await _driver.dispose(viewId: _viewId);
+      return;
+    }
+    if (created) {
+      _driverActive = true;
+      _lastBounds = bounds;
+      await _syncAllowedPorts();
+      await _driver.loadUrl(viewId: _viewId, url: stage.launchUrl);
+    }
+    _controller.handleViewportResized(bounds.width, bounds.height);
+    await _controller.start(safeMode: widget.safeMode);
+  }
+
+  void _onStageMessage(Map<String, dynamic> msg) {
+    if (_disposed) return;
+    switch (msg['type']) {
+      case 'viewport_changed':
+        final w = (msg['width'] as num?)?.toDouble() ?? 0;
+        final h = (msg['height'] as num?)?.toDouble() ?? 0;
+        if (w > 0 && h > 0) {
+          _controller.handleViewportResized(w, h);
+        }
+      case 'surface_interacted':
+        final sid = msg['surfaceId']?.toString() ?? '';
+        if (sid.isNotEmpty) {
+          _controller.handleSurfaceInteracted(sid);
+        }
+      case 'container_violation':
+        final sid = msg['surfaceId']?.toString() ?? '';
+        final pid = (msg['pid'] as num?)?.toInt() ?? 0;
+        final reason = msg['reason']?.toString() ?? 'container_violation';
+        if (sid.isNotEmpty && pid > 0) {
+          unawaited(
+            _controller.handleContainerViolation(
+              surfaceId: sid,
+              pid: pid,
+              reason: reason,
+            ),
+          );
+        }
+    }
+  }
+
+  Future<void> _syncAllowedPorts() async {
+    final stage = _stageServer;
+    if (!_driverActive || stage == null) return;
+    final childPorts = [for (final s in _processServers.values) s.port];
+    await _driver.setAllowedLoopbackPorts(
+      viewId: _viewId,
+      stagePort: stage.port,
+      childPorts: childPorts,
+    );
+  }
+
+  Future<void> _handleCoverageChanged(bool covered) async {
+    if (_hostModalCovered == covered) return;
+    _hostModalCovered = covered;
+    if (!_driverActive || _disposed) return;
+    if (covered) {
+      final snap = await _driver.snapshot(viewId: _viewId);
+      if (_disposed || !_hostModalCovered) return;
+      if (mounted && snap != null && snap.isNotEmpty) {
+        setState(() => _coveredSnapshot = snap);
+      }
+      await _driver.setVisible(viewId: _viewId, visible: false);
+    } else {
+      if (mounted && _coveredSnapshot != null) {
+        setState(() => _coveredSnapshot = null);
+      }
+      final bounds = _measureBounds();
+      _lastBounds = bounds;
+      await _driver.setBounds(viewId: _viewId, bounds: bounds);
+      if (!_disposed && !_hostModalCovered) {
+        await _driver.setVisible(viewId: _viewId, visible: true);
+      }
+    }
+  }
+
+  @override
+  Future<void> mountSurface({
+    required String surfaceId,
+    required HostLaunchedProcess process,
+    required bool isWorkbench,
+    Map<String, Object?>? launchTarget,
+  }) async {
+    final stage = _stageServer;
+    final sdkBytes = _sdkJsBytes;
+    if (_disposed || stage == null || sdkBytes == null) return;
+
+    final prev = _processServers.remove(process.pid);
+    if (prev != null) {
+      await prev.close();
+    }
+
+    final server = await LocalOriginServer.startForHostProcess(
+      process: process,
+      stagePort: stage.port,
+      sdkJsBytes: sdkBytes,
+      uiKitCssBytes: _uiKitCssBytes,
+      tokens: widget.gateway.currentTokens,
+      isDark: widget.gateway.isDark,
+      sessionMetaBuilder: () =>
+          _controller.buildSessionMeta(process, launchTarget: launchTarget),
+      onRpc: (pid, method, params, {connectionId}) => _controller.dispatchRpc(
+        pid.toInt(),
+        method,
+        params,
+        connectionId: connectionId,
+      ),
+      encodeError: _controller.encodeError,
+      httpTargetPolicy: widget.gateway.httpTargetPolicyForPid(process.pid),
+    );
+    if (_disposed) {
+      await server.close();
+      return;
+    }
+
+    _processServers[process.pid] = server;
+    await _syncAllowedPorts();
+    if (_driverActive) {
+      await _driver.clearOriginData(viewId: _viewId, origin: server.origin);
+    }
+
+    stage.sendControl(<String, Object?>{
+      'type': 'mount_surface',
+      'surfaceId': surfaceId,
+      'pid': process.pid,
+      'role': isWorkbench ? 'workbench' : 'window',
+      'launchUrl': server.launchUrl,
+    });
+  }
+
+  @override
+  Future<void> unmountSurface({
+    required String surfaceId,
+    required int pid,
+  }) async {
+    _stageServer?.sendControl(<String, Object?>{
+      'type': 'unmount_surface',
+      'surfaceId': surfaceId,
+      'pid': pid,
+    });
+    final server = _processServers.remove(pid);
+    if (server != null) {
+      final origin = server.origin;
+      await server.close();
+      if (_driverActive) {
+        await _driver.clearOriginData(viewId: _viewId, origin: origin);
+      }
+      await _syncAllowedPorts();
+    }
+  }
+
+  @override
+  void applyFrame({
+    required String shellLayer,
+    required List<Map<String, Object?>> surfaces,
+    required String? focusTarget,
+  }) {
+    _stageServer?.sendControl(<String, Object?>{
+      'type': 'apply_frame',
+      'shellLayer': shellLayer,
+      'surfaces': surfaces,
+      'focusTarget': ?focusTarget,
+    });
+  }
+
+  @override
+  void focusSurface(String target) {
+    _stageServer?.sendControl(<String, Object?>{
+      'type': 'focus_surface',
+      'target': target,
+    });
+  }
+
+  @override
+  void pushProcessEvent(
+    int pid,
+    String eventName,
+    Map<String, Object?> payload,
+  ) {
+    if (_disposed) return;
+    _processServers[pid]?.pushEvent(eventName, payload);
+  }
+
+  @override
+  void updateDesignTokens(
+    Map<String, String> tokens, {
+    required bool isDark,
+  }) {
+    for (final s in _processServers.values) {
+      s.updateTokens(tokens, isDark: isDark);
+    }
+  }
+
+  @override
+  void registerInterceptedShortcuts(List<Map<String, Object?>> shortcuts) {
+    if (!_driverActive) return;
+    unawaited(_driver.setInterceptedKeys(viewId: _viewId, keys: shortcuts));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (_driverActive) {
+          _scheduleBoundsSync();
+        }
+        return SizedBox.expand(
+          key: _stageKey,
+          child: ColoredBox(
+            color: cs.surface,
+            child: _coveredSnapshot != null
+                ? Image.memory(
+                    _coveredSnapshot!,
+                    fit: BoxFit.cover,
+                    gaplessPlayback: true,
+                  )
+                : const SizedBox.expand(),
+          ),
+        );
+      },
+    );
+  }
+}

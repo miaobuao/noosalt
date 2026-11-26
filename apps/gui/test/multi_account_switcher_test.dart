@@ -3,15 +3,66 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gui/l10n/app_localizations.dart';
 import 'package:gui/main.dart';
+import 'package:gui/src/app_root/session_root.dart';
 import 'package:gui/src/bridge/gateway.dart';
+import 'package:gui/src/runtime/app_web_surface_driver.dart';
 import 'package:gui/src/rust/api/dto.dart';
 import 'package:gui/src/state/workspace_controller.dart';
-import 'package:gui/src/ui/screens/desktop_surface.dart';
-import 'package:gui/src/ui/widgets/workspace_primitives.dart';
+
+class _NoopDriver implements AppWebSurfaceDriver {
+  @override
+  Future<bool> create({
+    required String viewId,
+    required Rect bounds,
+    required bool visible,
+    String? initialUrl,
+  }) async => true;
+
+  @override
+  Future<void> setBounds({required String viewId, required Rect bounds}) async {}
+
+  @override
+  Future<void> setVisible({
+    required String viewId,
+    required bool visible,
+  }) async {}
+
+  @override
+  Future<void> loadUrl({required String viewId, required String url}) async {}
+
+  @override
+  Future<void> setAllowedLoopbackPorts({
+    required String viewId,
+    required int stagePort,
+    required List<int> childPorts,
+  }) async {}
+
+  @override
+  Future<void> setInterceptedKeys({
+    required String viewId,
+    required List<Map<String, Object?>> keys,
+  }) async {}
+
+  @override
+  Future<void> clearOriginData({
+    required String viewId,
+    required String origin,
+  }) async {}
+
+  @override
+  void setNativeKeyHandler(
+    void Function(String viewId, Map<String, dynamic> event)? handler,
+  ) {}
+
+  @override
+  Future<Uint8List?> snapshot({required String viewId}) async => null;
+
+  @override
+  Future<void> dispose({required String viewId}) async {}
+}
 
 class _AccountFixture {
   final String accountId;
@@ -51,15 +102,15 @@ class _AccountFixture {
   });
 
   AccountSessionDto toDto() => AccountSessionDto(
-        accountId: accountId,
-        label: label,
-        identity: (userHex != null && deviceHex != null)
-            ? AccountIdentityDto(userHex: userHex!, deviceHex: deviceHex!)
-            : null,
-        nodeState: AccountNodeStateKindDto.open,
-        nodeId: nodeId,
-        createdAtMs: BigInt.one,
-      );
+    accountId: accountId,
+    label: label,
+    identity: (userHex != null && deviceHex != null)
+        ? AccountIdentityDto(userHex: userHex!, deviceHex: deviceHex!)
+        : null,
+    nodeState: AccountNodeStateKindDto.open,
+    nodeId: nodeId,
+    createdAtMs: BigInt.one,
+  );
 }
 
 class _MultiAccountFakeGateway implements ClientGateway {
@@ -71,7 +122,7 @@ class _MultiAccountFakeGateway implements ClientGateway {
   final List<(BigInt nodeId, BigInt pid)> killedProcs = [];
   final List<(String accountId, String? label)> renameCalls = [];
   final List<(String spaceHex, String fileName, List<int> bytes)>
-      setSpaceIconCalls = [];
+  setSpaceIconCalls = [];
   final List<String> clearSpaceIconCalls = [];
   ClientPreferencesDto preferences = const ClientPreferencesDto(
     themeMode: ClientThemeModeDto.system,
@@ -135,8 +186,7 @@ class _MultiAccountFakeGateway implements ClientGateway {
     String? keyFile,
     String? bindAddr,
     required bool noRelay,
-  }) async =>
-      _byAccountId(accountId).toDto();
+  }) async => _byAccountId(accountId).toDto();
 
   @override
   Future<String> setActiveAccount({
@@ -153,8 +203,9 @@ class _MultiAccountFakeGateway implements ClientGateway {
     required String accountId,
     String? label,
   }) async {
-    final normalized =
-        (label == null || label.trim().isEmpty) ? null : label.trim();
+    final normalized = (label == null || label.trim().isEmpty)
+        ? null
+        : label.trim();
     renameCalls.add((accountId, normalized));
     _byAccountId(accountId).label = normalized;
     return normalized;
@@ -252,13 +303,12 @@ class _MultiAccountFakeGateway implements ClientGateway {
   @override
   Future<BundlePreviewDto> inspectRecoveryAssistBundle({
     required String bundleHex,
-  }) async =>
-      const BundlePreviewDto(
-        kind: BundleKindDto.recoveryAssist,
-        idHex: 'ep_assist',
-        userHex: null,
-        addrs: ['127.0.0.1:4433'],
-      );
+  }) async => const BundlePreviewDto(
+    kind: BundleKindDto.recoveryAssist,
+    idHex: 'ep_assist',
+    userHex: null,
+    addrs: ['127.0.0.1:4433'],
+  );
 
   @override
   Future<NodeStatusDto> nodeStatus({required BigInt nodeId}) async {
@@ -279,8 +329,7 @@ class _MultiAccountFakeGateway implements ClientGateway {
   @override
   Future<EnrolleePairingDto?> enrolleePairingStatus({
     required BigInt nodeId,
-  }) async =>
-      null;
+  }) async => null;
 
   @override
   Future<List<SpaceSummaryDto>> listSpaces({required BigInt nodeId}) async =>
@@ -289,8 +338,7 @@ class _MultiAccountFakeGateway implements ClientGateway {
   @override
   Future<List<ApproverPairingDto>> listPairings({
     required BigInt nodeId,
-  }) async =>
-      List<ApproverPairingDto>.of(_byNodeId(nodeId).pairings);
+  }) async => List<ApproverPairingDto>.of(_byNodeId(nodeId).pairings);
 
   @override
   Future<List<DeviceInfoDto>> listDevices({required BigInt nodeId}) async =>
@@ -299,14 +347,12 @@ class _MultiAccountFakeGateway implements ClientGateway {
   @override
   Future<List<PendingInvitationDto>> listPendingInvitations({
     required BigInt nodeId,
-  }) async =>
-      const [];
+  }) async => const [];
 
   @override
   Future<List<DomainSyncProgressDto>> listDomainSyncProgress({
     required BigInt nodeId,
-  }) async =>
-      const [];
+  }) async => const [];
 
   @override
   Future<BigInt> latestCursor({required BigInt nodeId}) async => BigInt.zero;
@@ -315,13 +361,11 @@ class _MultiAccountFakeGateway implements ClientGateway {
   Stream<WatchBatchDto> watchEvents({
     required BigInt nodeId,
     required BigInt cursor,
-  }) =>
-      _byNodeId(nodeId).watchStream;
+  }) => _byNodeId(nodeId).watchStream;
 
   @override
-  Future<LaunchedProcessDto> procSpawnDesktop({
+  Future<LaunchedProcessDto> procSpawnWorkbench({
     required BigInt nodeId,
-    required String spaceHex,
     required TargetKindDto target,
   }) async {
     final pid = _nextPid;
@@ -330,21 +374,33 @@ class _MultiAccountFakeGateway implements ClientGateway {
       pid: pid,
       ppid: null,
       kind: ProcessKindDto.gui,
-      appId: 'com.noosalt.desktop',
-      name: 'Desktop',
-      scope: DomainKindDto.space,
+      appId: 'com.noosalt.workbench',
+      name: 'Workbench',
+      scope: DomainKindDto.home,
       uiKit: true,
       launchType: LaunchTypeDto.singleton,
       builtIn: true,
       treeHashHex: 'tree_1',
-      entryPath: '/sys/apps/com.noosalt.desktop/index.html',
-      entryHtml: '',
+      entryPath: '/sys/apps/com.noosalt.workbench/index.html',
+      entryHtml: '<!doctype html><html><head></head><body>WB</body></html>',
       appFiles: const [],
       mounts: const [],
-      capabilities: const ['com.noosalt.wm@1'],
+      capabilities: const ['com.noosalt.wm@1', 'com.noosalt.spaces@1:read'],
       httpHosts: const [],
     );
   }
+
+  @override
+  Future<String> procSessionSnapshotJson({
+    required BigInt nodeId,
+    required BigInt workbenchPid,
+  }) async => '{"wm_seq":0,"instances":[]}';
+
+  @override
+  Future<List<SpaceSummaryDto>> procListSpacesForPid({
+    required BigInt nodeId,
+    required BigInt pid,
+  }) async => List<SpaceSummaryDto>.of(_byNodeId(nodeId).spaces);
 
   @override
   Future<List<BigInt>> procKill({
@@ -359,38 +415,7 @@ class _MultiAccountFakeGateway implements ClientGateway {
   Future<List<PackageSummaryDto>> pkgListInstalled({
     required BigInt nodeId,
     required BigInt pid,
-  }) async =>
-      const [];
-
-  @override
-  Future<List<ProcessSummaryDto>> procList({
-    required BigInt nodeId,
-    required BigInt pid,
-  }) async =>
-      const [];
-
-  @override
-  Future<List<VfsDirEntryDto>> vfsReaddir({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String path,
-    bool shellScoped = false,
-  }) async =>
-      const [];
-
-  @override
-  Future<List<PackageSummaryDto>> pkgListCatalog({
-    required BigInt nodeId,
-    required BigInt pid,
-  }) async =>
-      const [];
-
-  @override
-  Future<List<BindingEntryDto>> bindingsList({
-    required BigInt nodeId,
-    required BigInt pid,
-  }) async =>
-      const [];
+  }) async => const [];
 
   @override
   Future<Uint8List> readSysAsset({required String path}) async => Uint8List(0);
@@ -553,21 +578,24 @@ void main() {
       );
 
   testWidgets(
-    'switches accounts, shows background pairing badge, warns on duplicate identity, renames, removes with warnings & resets last slot',
+    'host.openSecurityAction opens trusted Account Switcher & Client Settings, guards duplicate identities, renames, and removes accounts cleanly',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
+      AppWebSurfaceDriver.testFactoryOverride = () => _NoopDriver();
+      addTearDown(() => AppWebSurfaceDriver.testFactoryOverride = null);
+
       String? clipboardText;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-        if (call.method == 'Clipboard.setData') {
-          clipboardText = (call.arguments as Map)['text'] as String?;
-        }
-        return null;
-      });
+            if (call.method == 'Clipboard.setData') {
+              clipboardText = (call.arguments as Map)['text'] as String?;
+            }
+            return null;
+          });
       addTearDown(() {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(SystemChannels.platform, null);
@@ -591,56 +619,13 @@ void main() {
 
       await tester.pumpWidget(ClientGuiApp(controller: controller));
       await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
 
-      // Initially Account A active -> Space A visible, desktop proc spawned on node 1.
       expect(controller.activeAccountId, acctA.accountId);
       expect(controller.spaces.single.name, 'Space A');
       expect(controller.otherAccountsPendingPairingsCount, 0);
-
-      // Collapsed desktop rail puts the account switcher in the top-left header
-      // instead of the BrandLogo and renders SpaceAvatar without standalone key chip.
-      expect(find.byKey(const ValueKey('sidebar_brand_logo')), findsNothing);
-      expect(
-        find.byKey(const ValueKey('desktop_identity_key_chip')),
-        findsNothing,
-      );
-      expect(find.byType(SpaceAvatar), findsWidgets);
-      final railSwitcherFinder = find.byKey(
-        const ValueKey('account_switcher_rail_button'),
-      );
-      expect(railSwitcherFinder, findsOneWidget);
-      expect(tester.getTopLeft(railSwitcherFinder).dy, lessThan(100));
-
-      // Expanding the sidebar keeps the profile switcher in the top-left header
-      // with alias + short identity hex underneath and no standalone bottom key chip.
-      await tester.tap(find.byKey(const ValueKey('desktop_sidebar_toggle')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('sidebar_brand_logo')), findsNothing);
-      expect(
-        find.byKey(const ValueKey('desktop_identity_key_chip')),
-        findsNothing,
-      );
-      final expandedSwitcherFinder = find.byKey(
-        const ValueKey('account_switcher_button'),
-      );
-      expect(expandedSwitcherFinder, findsOneWidget);
-      expect(tester.getTopLeft(expandedSwitcherFinder).dy, lessThan(100));
-      expect(
-        find.descendant(
-          of: expandedSwitcherFinder,
-          matching: find.text('Work'),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: expandedSwitcherFinder,
-          matching: find.text('aaaaaa…aaaaaa'),
-        ),
-        findsOneWidget,
-      );
-      await tester.tap(find.byKey(const ValueKey('desktop_sidebar_toggle')));
-      await tester.pumpAndSettle();
 
       // Background Account B receives a pairing update event while A is active.
       acctB.pairings = const [
@@ -670,11 +655,13 @@ void main() {
       await tester.pumpAndSettle();
       expect(controller.otherAccountsPendingPairingsCount, 1);
 
-      // Open Account Switcher from desktop collapsed rail, test 1-tap copy on row, then switch to Account B.
-      await tester.tap(
-        find.byKey(const ValueKey('account_switcher_rail_button')),
+      // Open trusted Account Switcher modal via HostGatewayImpl.openSecurityAction('accounts').
+      final rootState = tester.state<SessionRootState>(
+        find.byType(SessionRoot),
       );
+      unawaited(rootState.hostGateway!.openSecurityAction('accounts'));
       await tester.pumpAndSettle();
+
       expect(
         find.byKey(ValueKey('account_row_${acctA.accountId}')),
         findsOneWidget,
@@ -686,37 +673,27 @@ void main() {
       final copyAccountBBtn = find.byKey(
         ValueKey('copy_account_id_${acctB.accountId}'),
       );
-      expect(copyAccountBBtn, findsOneWidget);
       await tester.tap(copyAccountBBtn);
       await tester.pump();
       expect(clipboardText, userBHex);
-      expect(
-        find.descendant(
-          of: copyAccountBBtn,
-          matching: find.byIcon(Icons.check_rounded),
-        ),
-        findsOneWidget,
-      );
       await tester.pump(const Duration(milliseconds: 1250));
-      expect(find.text('Accounts'), findsOneWidget);
+
+      // Switch to Account B.
       await tester.tap(find.byKey(ValueKey('account_row_${acctB.accountId}')));
       await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 40)),
+      );
 
-      // Switched to B -> Space B visible & previous DesktopSurface procKill hit node 1 (NOT node 2).
       expect(controller.activeAccountId, acctB.accountId);
       expect(controller.spaces.single.name, 'Space B');
-      expect(
-        gateway.killedProcs.any((call) => call.$1 == BigInt.one),
-        isTrue,
-      );
-      expect(
-        gateway.killedProcs.any((call) => call.$1 == BigInt.two),
-        isFalse,
-      );
 
-      // Add Account -> OnboardingView shows Switch Account pill and duplicate UserId guards.
-      await tester.tap(
-        find.byKey(const ValueKey('account_switcher_rail_button')),
+      // Open Account Switcher -> Add Account -> OnboardingView duplicate UserId guards.
+      final rootStateAfterSwitch = tester.state<SessionRootState>(
+        find.byType(SessionRoot),
+      );
+      unawaited(
+        rootStateAfterSwitch.hostGateway!.openSecurityAction('accounts'),
       );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('add_account_button')));
@@ -727,7 +704,6 @@ void main() {
         findsOneWidget,
       );
 
-      // Pair Device duplicate UserId check -> shows inline notice + disables button -> one-click switch.
       await tester.tap(find.text('Pair Device'));
       await tester.pumpAndSettle();
       await tester.enterText(
@@ -744,7 +720,6 @@ void main() {
       );
       expect(pairBtn.onPressed, isNull);
 
-      // Switch to Recover tab and confirm duplicate recovery detection too.
       await tester.tap(find.text('Recover'));
       await tester.pumpAndSettle();
       await tester.enterText(
@@ -757,7 +732,6 @@ void main() {
         findsOneWidget,
       );
 
-      // Click one-click switch on duplicate notice -> lands on Account B and removes blank unused slot.
       await tester.tap(
         find.byKey(const ValueKey('switch_duplicate_account_button')),
       );
@@ -766,9 +740,10 @@ void main() {
       expect(controller.accounts.length, 2);
 
       // Rename Account B -> '工作室' then clear back to null.
-      await tester.tap(
-        find.byKey(const ValueKey('account_switcher_rail_button')),
+      final rootState2 = tester.state<SessionRootState>(
+        find.byType(SessionRoot),
       );
+      unawaited(rootState2.hostGateway!.openSecurityAction('accounts'));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(ValueKey('account_menu_${acctB.accountId}')));
       await tester.pumpAndSettle();
@@ -817,7 +792,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(controller.accounts.length, 1);
 
-      // Remove the last remaining account B -> modal closes & resets to OnboardingView on a new slot.
+      // Remove the last remaining account B -> modal closes & resets to OnboardingView.
       await tester.tap(find.byKey(ValueKey('account_menu_${acctB.accountId}')));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Remove local account'));
@@ -829,13 +804,19 @@ void main() {
 
       expect(controller.accounts.length, 1);
       expect(controller.isOnboarded, isFalse);
-      expect(find.byKey(const ValueKey('create_identity_button')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('create_identity_button')),
+        findsOneWidget,
+      );
     },
   );
 
   testWidgets(
-    'DesktopSurface teardown procKill uses captured nodeId on unmount',
+    'SessionRoot teardown procKill uses captured nodeId on unmount',
     (tester) async {
+      AppWebSurfaceDriver.testFactoryOverride = () => _NoopDriver();
+      addTearDown(() => AppWebSurfaceDriver.testFactoryOverride = null);
+
       final acctA = makeAccountA();
       final gateway = _MultiAccountFakeGateway(
         accounts: [acctA],
@@ -853,135 +834,35 @@ void main() {
           locale: const Locale('en'),
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
-          home: Scaffold(
-            body: DesktopSurface(
-              controller: controller,
-              nodeId: BigInt.from(77),
-              space: acctA.spaces.single,
-            ),
-          ),
+          home: SessionRoot(controller: controller),
         ),
       );
-      await tester.pump();
-      // Unmount DesktopSurface after spawning desktop on node 77.
+      await tester.pumpAndSettle();
+      for (var i = 0; i < 4; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+      }
       await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump();
+      await tester.pumpAndSettle();
+      for (var i = 0; i < 4 && gateway.killedProcs.isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+      }
 
       expect(
-        gateway.killedProcs.any((call) => call.$1 == BigInt.from(77)),
+        gateway.killedProcs.any((call) => call.$1 == BigInt.one),
         isTrue,
       );
     },
   );
 
   testWidgets(
-    'compact layout shows top-left profile switcher, clean top-right status and pairing header, pull-to-refresh sync, switcher copy button, and SpaceAvatar without folder icon',
+    'WorkspaceController lets Owner set and reset custom SVG Space icon, and denies Viewer',
     (tester) async {
-      tester.view.physicalSize = const Size(420, 800);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
-      String? clipboardText;
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-        if (call.method == 'Clipboard.setData') {
-          clipboardText = (call.arguments as Map)['text'] as String?;
-        }
-        return null;
-      });
-      addTearDown(() {
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(SystemChannels.platform, null);
-      });
-
-      final unnamedA = makeAccountA();
-      unnamedA.label = null;
-      final gateway = _MultiAccountFakeGateway(
-        accounts: [unnamedA, makeAccountB()],
-        activeAccountId: unnamedA.accountId,
-      );
-      final controller = WorkspaceController(
-        gateway: gateway,
-        dataDir: '/tmp/noosalt-mobile-profile-test',
-        localeOverride: const Locale('en'),
-      );
-      addTearDown(controller.dispose);
-      await controller.bootstrap();
-
-      await tester.pumpWidget(ClientGuiApp(controller: controller));
-      await tester.pumpAndSettle();
-
-      expect(find.byKey(const ValueKey('mobile_brand_logo')), findsNothing);
-      expect(
-        find.byKey(const ValueKey('mobile_identity_key_chip')),
-        findsNothing,
-      );
-      expect(find.byKey(const ValueKey('mobile_sync_button')), findsNothing);
-      expect(
-        find.byKey(const ValueKey('mobile_copy_identity_button')),
-        findsNothing,
-      );
-      expect(find.byIcon(Icons.folder_rounded), findsNothing);
-      expect(find.byType(SpaceAvatar), findsOneWidget);
-
-      final mobileSwitcherFinder = find.byKey(
-        const ValueKey('account_switcher_mobile_button'),
-      );
-      expect(mobileSwitcherFinder, findsOneWidget);
-      final topLeft = tester.getTopLeft(mobileSwitcherFinder);
-      expect(topLeft.dx, lessThan(100));
-      expect(topLeft.dy, lessThan(100));
-
-      expect(
-        find.descendant(
-          of: mobileSwitcherFinder,
-          matching: find.text('AA'),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: mobileSwitcherFinder,
-          matching: find.text('aaaaaa…aaaaaa'),
-        ),
-        findsOneWidget,
-      );
-
-      expect(
-        find.byKey(const ValueKey('mobile_spaces_refresh_indicator')),
-        findsOneWidget,
-      );
-      await tester.fling(
-        find.byType(ListView).first,
-        const Offset(0, 300),
-        1000,
-      );
-      await tester.pumpAndSettle();
-      expect(gateway.triggerSyncCount, 1);
-
-      await tester.tap(mobileSwitcherFinder);
-      await tester.pumpAndSettle();
-      expect(find.text('Accounts'), findsOneWidget);
-      final copyUnnamedBtn = find.byKey(
-        ValueKey('copy_account_id_${unnamedA.accountId}'),
-      );
-      expect(copyUnnamedBtn, findsOneWidget);
-      await tester.tap(copyUnnamedBtn);
-      await tester.pump();
-      expect(clipboardText, userAHex);
-      await tester.pump(const Duration(milliseconds: 1250));
-    },
-  );
-
-  testWidgets(
-    'Space context menu lets Owner set and reset custom SVG Space icon, and hides icon actions from Viewer',
-    (tester) async {
-      tester.view.physicalSize = const Size(1280, 800);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
       final acctA = makeAccountA();
       final acctB = makeAccountB();
       acctB.spaces = [
@@ -1011,108 +892,53 @@ void main() {
 
       const customSvg =
           '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#10B981"/></svg>';
-      await tester.pumpWidget(
-        ClientGuiApp(
-          controller: controller,
-          onPickSpaceIcon: () async => (
-            name: 'distro.svg',
-            bytes: Uint8List.fromList(utf8.encode(customSvg)),
-          ),
-        ),
+      await controller.setSpaceIcon(
+        sharedSpaceHex,
+        'distro.svg',
+        Uint8List.fromList(utf8.encode(customSvg)),
       );
-      await tester.pumpAndSettle();
-
-      // Owner menu has Set Space icon, does not have Reset before custom icon is set.
-      await tester.longPress(
-        find.byKey(const ValueKey('space_nav_item_$sharedSpaceHex')),
-      );
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('space_set_icon_menu_$sharedSpaceHex')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('space_reset_icon_menu_$sharedSpaceHex')),
-        findsNothing,
-      );
-
-      await tester.tap(
-        find.byKey(const ValueKey('space_set_icon_menu_$sharedSpaceHex')),
-      );
-      await tester.pumpAndSettle();
-
       expect(gateway.setSpaceIconCalls, hasLength(1));
       expect(gateway.setSpaceIconCalls.single.$1, sharedSpaceHex);
       expect(gateway.setSpaceIconCalls.single.$2, 'distro.svg');
       expect(
-        find.descendant(
-          of: find.byType(SpaceAvatar),
-          matching: find.byType(SvgPicture),
-        ),
-        findsAtLeastNWidgets(1),
+        controller.spaces.single.iconDataUrl,
+        startsWith('data:image/svg+xml;base64,'),
       );
 
-      // Reopen Owner menu -> Reset to default icon is now visible and clears the logo.
-      await tester.longPress(
-        find.byKey(const ValueKey('space_nav_item_$sharedSpaceHex')),
-      );
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('space_reset_icon_menu_$sharedSpaceHex')),
-        findsOneWidget,
-      );
-      await tester.tap(
-        find.byKey(const ValueKey('space_reset_icon_menu_$sharedSpaceHex')),
-      );
-      await tester.pumpAndSettle();
-
+      await controller.clearSpaceIcon(sharedSpaceHex);
       expect(gateway.clearSpaceIconCalls, [sharedSpaceHex]);
-      expect(
-        find.descendant(
-          of: find.byType(SpaceAvatar),
-          matching: find.byType(SvgPicture),
-        ),
-        findsNothing,
-      );
+      expect(controller.spaces.single.iconDataUrl, isNull);
 
-      // Switch to Viewer account -> Set / Reset icon menu actions must be hidden.
       await controller.switchAccount(acctB.accountId);
-      await tester.pumpAndSettle();
-      await tester.longPress(
-        find.byKey(const ValueKey('space_nav_item_space_viewer')),
+      final denied = await controller.setSpaceIcon(
+        'space_viewer',
+        'distro.svg',
+        Uint8List.fromList(utf8.encode(customSvg)),
       );
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('space_set_icon_menu_space_viewer')),
-        findsNothing,
-      );
-      expect(
-        find.byKey(const ValueKey('space_reset_icon_menu_space_viewer')),
-        findsNothing,
-      );
-      expect(
-        find.byKey(const ValueKey('space_safe_mode_menu_space_viewer')),
-        findsOneWidget,
-      );
+      expect(denied, isNull);
+      expect(controller.errorCode, ClientErrorCodeDto.permissionDenied);
     },
   );
 
   testWidgets(
-    'top-left profile pill centers trailing chevron outside text column and Client Settings manages account, theme, language, and danger zone on desktop & mobile',
+    'Client Settings trusted modal manages account, theme, language, storage, and danger zone on desktop & mobile',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
+      AppWebSurfaceDriver.testFactoryOverride = () => _NoopDriver();
+      addTearDown(() => AppWebSurfaceDriver.testFactoryOverride = null);
+
       String? clipboardText;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-        if (call.method == 'Clipboard.setData') {
-          clipboardText = (call.arguments as Map)['text'] as String?;
-        }
-        return null;
-      });
+            if (call.method == 'Clipboard.setData') {
+              clipboardText = (call.arguments as Map)['text'] as String?;
+            }
+            return null;
+          });
       addTearDown(() {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(SystemChannels.platform, null);
@@ -1134,63 +960,22 @@ void main() {
 
       await tester.pumpWidget(ClientGuiApp(controller: controller));
       await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
 
-      // Expand desktop sidebar and check trailing chevron placement, presence badge on avatar, & uniform 36px footer.
-      await tester.tap(find.byKey(const ValueKey('desktop_sidebar_toggle')));
+      // Open Client Settings trusted modal via HostGatewayImpl.openSecurityAction('settings').
+      final rootState = tester.state<SessionRootState>(
+        find.byType(SessionRoot),
+      );
+      unawaited(rootState.hostGateway!.openSecurityAction('settings'));
       await tester.pumpAndSettle();
 
-      expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('account_switcher_button')),
-          matching: find.byKey(const ValueKey('avatar_presence_badge')),
-        ),
-        findsOneWidget,
-      );
-      expect(find.byType(SyncBreathDot), findsOneWidget);
-
-      final desktopColumn = find.byKey(
-        const ValueKey('account_pill_text_column_desktop'),
-      );
-      final desktopChevron = find.byKey(
-        const ValueKey('account_pill_chevron_desktop'),
-      );
-      expect(desktopColumn, findsOneWidget);
-      expect(desktopChevron, findsOneWidget);
-      expect(
-        find.descendant(of: desktopColumn, matching: desktopChevron),
-        findsNothing,
-      );
-      final colRect = tester.getRect(desktopColumn);
-      final chevRect = tester.getRect(desktopChevron);
-      expect(chevRect.left, greaterThanOrEqualTo(colRect.right));
-      expect((chevRect.center.dy - colRect.center.dy).abs(), lessThan(4.0));
-
-      // Verify desktop expanded footer toolbar buttons have identical 36px height.
-      final pairingH = tester
-          .getRect(find.byKey(const ValueKey('desktop_pairing_button')))
-          .height;
-      final syncH = tester
-          .getRect(find.byKey(const ValueKey('desktop_sync_button')))
-          .height;
-      final settingsH = tester
-          .getRect(find.byKey(const ValueKey('desktop_settings_button')))
-          .height;
-      expect(pairingH, closeTo(36.0, 0.5));
-      expect(syncH, closeTo(36.0, 0.5));
-      expect(settingsH, closeTo(36.0, 0.5));
-
-      // Open Client Settings from Account Switcher footer button.
-      await tester.tap(find.byKey(const ValueKey('account_switcher_button')));
-      await tester.pumpAndSettle();
-      await tester.tap(
-        find.byKey(const ValueKey('account_switcher_settings_button')),
-      );
-      await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('client_settings_dialog')),
         findsOneWidget,
       );
-      // Verify Devices & Pairing tab in Client Settings hosts Generate Offer cleanly.
+
       await tester.tap(find.byKey(const ValueKey('settings_nav_devices')));
       await tester.pumpAndSettle();
       expect(
@@ -1200,7 +985,6 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('settings_nav_account')));
       await tester.pumpAndSettle();
 
-      // Copy Identity ID & rename account inside Account Settings.
       await tester.tap(
         find.byKey(const ValueKey('settings_copy_identity_button')),
       );
@@ -1223,7 +1007,6 @@ void main() {
       expect(gateway.renameCalls.last, (acctA.accountId, 'Studio'));
       expect(controller.activeAccount?.label, 'Studio');
 
-      // Switch to Appearance & Language -> toggle Dark theme & Chinese locale live.
       await tester.tap(find.byKey(const ValueKey('settings_nav_appearance')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('theme_option_dark')));
@@ -1247,7 +1030,6 @@ void main() {
       expect(find.text('设置'), findsOneWidget);
       expect(find.text('外观与语言'), findsAtLeastNWidgets(1));
 
-      // Switch back to English and inspect Storage & About section.
       await tester.tap(find.byKey(const ValueKey('language_option_en')));
       await tester.pumpAndSettle();
       expect(find.text('Settings'), findsOneWidget);
@@ -1263,66 +1045,10 @@ void main() {
         findsNothing,
       );
 
-      // Verify updated label rendered in sidebar pill.
-      expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('account_switcher_button')),
-          matching: find.text('Studio'),
-        ),
-        findsOneWidget,
-      );
-
-      // Reopen via desktop_settings_button and verify Danger Zone removal works.
-      await tester.tap(find.byKey(const ValueKey('desktop_settings_button')));
-      await tester.pumpAndSettle();
-      final removeBtn = find.byKey(
-        const ValueKey('settings_remove_account_button'),
-      );
-      await tester.ensureVisible(removeBtn);
-      await tester.pumpAndSettle();
-      await tester.tap(removeBtn);
-      await tester.pumpAndSettle();
-      await tester.tap(
-        find.byKey(const ValueKey('confirm_remove_account_button')),
-      );
-      await tester.pumpAndSettle();
-      expect(controller.accounts.length, 1);
-      expect(controller.activeAccountId, acctB.accountId);
-      await tester.tap(find.byKey(const ValueKey('settings_close_button')));
-      await tester.pumpAndSettle();
-
-      // Verify compact mobile pill chevron centering & full-screen mobile Settings route.
+      // Verify compact mobile full-screen Settings route.
       tester.view.physicalSize = const Size(390, 844);
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('compact_back_to_spaces')));
-      await tester.pumpAndSettle();
-
-      final mobileColumn = find.byKey(
-        const ValueKey('account_pill_text_column_mobile'),
-      );
-      final mobileChevron = find.byKey(
-        const ValueKey('account_pill_chevron_mobile'),
-      );
-      expect(mobileColumn, findsOneWidget);
-      expect(mobileChevron, findsOneWidget);
-      expect(
-        find.descendant(of: mobileColumn, matching: mobileChevron),
-        findsNothing,
-      );
-      final mColRect = tester.getRect(mobileColumn);
-      final mChevRect = tester.getRect(mobileChevron);
-      expect(mChevRect.left, greaterThanOrEqualTo(mColRect.right));
-      expect((mChevRect.center.dy - mColRect.center.dy).abs(), lessThan(4.0));
-
-      final mPairH = tester
-          .getRect(find.byKey(const ValueKey('mobile_pairing_button')))
-          .height;
-      final mSettingsH = tester
-          .getRect(find.byKey(const ValueKey('mobile_settings_button')))
-          .height;
-      expect((mPairH - mSettingsH).abs(), lessThan(0.5));
-
-      await tester.tap(find.byKey(const ValueKey('mobile_settings_button')));
+      unawaited(rootState.hostGateway!.openSecurityAction('settings'));
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('mobile_settings_scaffold')),
@@ -1332,17 +1058,18 @@ void main() {
         find.byKey(const ValueKey('settings_mobile_devices_tile')),
         findsOneWidget,
       );
-      // On mobile Settings, remove account must sit at the very bottom (below language selector).
       final mobileRemoveBtn = find.byKey(
         const ValueKey('settings_remove_account_button'),
       );
       await tester.scrollUntilVisible(
         mobileRemoveBtn,
         240,
-        scrollable: find.descendant(
-          of: find.byKey(const ValueKey('mobile_settings_scaffold')),
-          matching: find.byType(Scrollable),
-        ).first,
+        scrollable: find
+            .descendant(
+              of: find.byKey(const ValueKey('mobile_settings_scaffold')),
+              matching: find.byType(Scrollable),
+            )
+            .first,
       );
       await tester.pumpAndSettle();
       final langBottom = tester

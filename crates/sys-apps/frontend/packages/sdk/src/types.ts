@@ -138,9 +138,275 @@ export type NoosaltErrorCode =
   | "NotADirectory"
   | "IsADirectory"
   | "SessionInvalidated"
+  | "StaleFocusGrant"
   | "Cancelled"
   | "Unsupported"
   | "Internal";
+
+export type InstanceId = string;
+export type SurfaceId = string;
+export type DomainId = string;
+export type OperationId = string;
+
+export type InstanceLifecycleState =
+  | { state: "Running"; pid: number }
+  | { state: "Suspending"; pid: number; suspendReqId: string }
+  | { state: "Dormant" }
+  | { state: "Resuming"; opId: string };
+
+export type InstanceCloseReason =
+  | "user_closed"
+  | "app_requested"
+  | "domain_removed"
+  | "permission_revoked"
+  | "reapproval_required"
+  | "crashed"
+  | "session_ended";
+
+export type LaunchOrigin =
+  | { kind: "user_direct" }
+  | {
+      kind: "derived_open";
+      sourceInstanceId: InstanceId;
+      sourceSurfaceId: SurfaceId;
+      operationId: OperationId;
+    }
+  | { kind: "host_action"; operationId: OperationId };
+
+export interface InstanceRecord {
+  instanceId: InstanceId;
+  surfaceId: SurfaceId;
+  domainId: DomainId;
+  domainKind: DomainKind;
+  appId: string;
+  sourceSpaceHex?: string | null;
+  unitId: string;
+  name: string;
+  iconDataUrl?: string | null;
+  launchType: LaunchType;
+  role: "window" | "layer";
+  lifecycle: InstanceLifecycleState;
+  suspendable: boolean;
+  activeTarget: OpenTarget | null;
+  launchOrigin?: LaunchOrigin | null;
+}
+
+export interface SessionSnapshot {
+  wmSeq: number;
+  instances: InstanceRecord[];
+}
+
+export type InstanceWmEvent =
+  | {
+      seq: number;
+      kind: "instance_created";
+      instance: InstanceRecord;
+      grantId?: string | null;
+      controlEpoch?: number | null;
+    }
+  | {
+      seq: number;
+      kind: "instance_updated";
+      instance: InstanceRecord;
+      grantId?: string | null;
+      controlEpoch?: number | null;
+    }
+  | {
+      seq: number;
+      kind: "instance_state_changed";
+      instanceId: InstanceId;
+      surfaceId: SurfaceId;
+      lifecycle: InstanceLifecycleState;
+    }
+  | {
+      seq: number;
+      kind: "instance_closed";
+      instanceId: InstanceId;
+      surfaceId: SurfaceId;
+      reason: InstanceCloseReason;
+    }
+  | {
+      seq: number;
+      kind: "open_routed";
+      instanceId: InstanceId;
+      surfaceId: SurfaceId;
+      domainId: DomainId;
+      origin: LaunchOrigin;
+      grantId?: string | null;
+      controlEpoch?: number | null;
+    }
+  | {
+      seq: number;
+      kind: "session_reset";
+      snapshot: SessionSnapshot;
+    };
+
+export interface CompositorRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type ShellLayer = "bottom" | "overlay";
+export type FocusPolicy = "on_demand" | "exclusive";
+export type OverlaySessionKind = "menu" | "drag" | "modal";
+
+export interface OverlaySession {
+  sessionId: string;
+  kind: OverlaySessionKind;
+  restoreFocusOnEnd: boolean;
+  grantId?: string | null;
+}
+
+export type FocusIntent =
+  | { kind: "preserve" }
+  | {
+      kind: "activate";
+      target: SurfaceId | "workbench";
+      grantId: string;
+      controlEpoch: number;
+    };
+
+export interface SurfaceFrameSpec {
+  surfaceId: SurfaceId;
+  rect: CompositorRect;
+  visible: boolean;
+  zOrder: number;
+}
+
+export interface CompositorFrameCommit {
+  controlEpoch: number;
+  revision: number;
+  viewportRevision: number;
+  shellLayer: ShellLayer;
+  focusPolicy: FocusPolicy;
+  overlaySession?: OverlaySession | null;
+  focusIntent: FocusIntent;
+  surfaces: SurfaceFrameSpec[];
+}
+
+export interface CompositorFrameAck {
+  accepted: boolean;
+  controlEpoch: number;
+  revision: number;
+  activeTarget: SurfaceId | "workbench" | "host" | null;
+  seatInteractionEpoch: number;
+}
+
+export interface CompositorSafeArea {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export interface CompositorViewportInfo {
+  width: number;
+  height: number;
+  safeArea: CompositorSafeArea;
+  formFactor: "desktop" | "tablet" | "mobile";
+  viewportRevision: number;
+  controlEpoch: number;
+}
+
+export interface GlobalShortcutSpec {
+  id: string;
+  key: string;
+  meta?: boolean;
+  ctrl?: boolean;
+  alt?: boolean;
+  shift?: boolean;
+}
+
+export type OverlayEndReason =
+  | "escape"
+  | "back"
+  | "backdrop"
+  | "host_modal"
+  | "lock"
+  | "replaced";
+
+export type CompositorEvent =
+  | {
+      kind: "viewport_changed";
+      viewport: CompositorViewportInfo;
+    }
+  | {
+      kind: "seat_focus_changed";
+      activeTarget: SurfaceId | "workbench" | "host" | null;
+      controlEpoch: number;
+      seatInteractionEpoch: number;
+    }
+  | {
+      kind: "surface_interacted";
+      surfaceId: SurfaceId;
+      grantId: string;
+      controlEpoch: number;
+      seatInteractionEpoch: number;
+    }
+  | {
+      kind: "overlay_session_ended";
+      sessionId: string;
+      reason: OverlayEndReason;
+    }
+  | {
+      kind: "shortcut_triggered";
+      shortcutId: string;
+      grantId: string;
+      controlEpoch: number;
+    }
+  | {
+      kind: "system_back_triggered";
+      grantId: string;
+      controlEpoch: number;
+    }
+  | {
+      kind: "surface_crashed";
+      surfaceId: SurfaceId;
+      instanceId?: InstanceId | null;
+      pid?: number | null;
+      reason: string;
+      crashLoopTripped: boolean;
+    };
+
+export interface SpaceStatusSummary {
+  spaceHex: string;
+  name: string;
+  role: MemberRole;
+  canWrite: boolean;
+  isPersonal: boolean;
+  memberCount: number;
+  syncState: "synced" | "syncing" | "offline" | "idle";
+}
+
+export type HostSecurityAction =
+  | "create_space"
+  | "join_space"
+  | "accounts"
+  | "settings"
+  | "lock"
+  | "recovery";
+
+export interface WmLaunchOptions extends CallOptions {
+  appId: string;
+  domainHex?: string | null;
+  sourceSpaceHex?: string | null;
+  unitId?: string | null;
+  targetPath?: string | null;
+  focus?: boolean;
+}
+
+export interface WmLaunchResult {
+  instance: InstanceRecord;
+  reusedExisting: boolean;
+  grantId?: string | null;
+  controlEpoch?: number | null;
+}
+
+export interface ListInstalledOptions extends CallOptions {
+  spaceHex?: string | null;
+}
 
 export interface CallOptions {
   signal?: AbortSignal;
@@ -888,7 +1154,7 @@ export interface NoosaltApi {
     launchTarget: () => OpenTarget | null;
   };
   pkg: {
-    listInstalled: (opts?: CallOptions) => Promise<PackageSummary[]>;
+    listInstalled: (opts?: ListInstalledOptions) => Promise<PackageSummary[]>;
     listCatalog: (opts?: CallOptions) => Promise<PackageSummary[]>;
     inspect: (appId: string, opts?: PackageCallOptions) => Promise<PackageSummary>;
     install: (
@@ -933,6 +1199,11 @@ export interface NoosaltApi {
     kill: (pid: number, opts?: CallOptions) => Promise<number[]>;
   };
   wm: {
+    snapshot: (opts?: CallOptions) => Promise<SessionSnapshot>;
+    launch: (opts: WmLaunchOptions) => Promise<WmLaunchResult>;
+    close: (instanceId: InstanceId, opts?: CallOptions) => Promise<void>;
+    resume: (instanceId: InstanceId, opts?: CallOptions) => Promise<InstanceRecord>;
+    subscribe: (fn: (ev: InstanceWmEvent) => void) => () => void;
     setActiveWindow: (
       pid: number | null,
       opts?: { title?: string; subtitle?: string } & CallOptions,
@@ -948,6 +1219,38 @@ export interface NoosaltApi {
       },
     ) => Promise<VfsMountInfo[]>;
     onWindowEvent: (fn: (ev: WmEvent) => void) => () => void;
+  };
+  compositor: {
+    getViewport: (opts?: CallOptions) => Promise<CompositorViewportInfo>;
+    commitFrame: (
+      frame: CompositorFrameCommit,
+      opts?: CallOptions,
+    ) => Promise<CompositorFrameAck>;
+    registerGlobalShortcuts: (
+      shortcuts: GlobalShortcutSpec[],
+      opts?: CallOptions,
+    ) => Promise<void>;
+    setCanHandleBack: (canHandle: boolean, opts?: CallOptions) => Promise<void>;
+    subscribe: (fn: (ev: CompositorEvent) => void) => () => void;
+  };
+  spaces: {
+    list: (opts?: CallOptions) => Promise<SpaceStatusSummary[]>;
+    subscribe: (fn: (spaces: SpaceStatusSummary[]) => void) => () => void;
+  };
+  lifecycle: {
+    setSuspendable: (suspendable: boolean, opts?: CallOptions) => Promise<void>;
+    onBeforeSuspend: (fn: () => void | Promise<void>) => () => void;
+    onSuspendCancelled: (fn: () => void) => () => void;
+  };
+  nav: {
+    setCanGoBack: (canGoBack: boolean, opts?: CallOptions) => Promise<void>;
+    onBack: (fn: () => void) => () => void;
+  };
+  host: {
+    openSecurityAction: (
+      action: HostSecurityAction,
+      opts?: CallOptions,
+    ) => Promise<void>;
   };
   shell: {
     exec: (

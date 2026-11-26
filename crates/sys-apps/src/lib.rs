@@ -160,7 +160,7 @@ mod tests {
         let app_index = system_app_index();
         assert_eq!(app_index.len(), 9);
         for app in [
-            "com.noosalt.desktop",
+            "com.noosalt.workbench",
             "com.noosalt.files",
             "com.noosalt.chat",
             "com.noosalt.markdown",

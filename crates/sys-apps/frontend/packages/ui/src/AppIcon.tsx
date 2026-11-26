@@ -3,12 +3,12 @@ import {
   PKG_AGENT,
   PKG_APP_STORE,
   PKG_CHAT,
-  PKG_DESKTOP,
   PKG_FILES,
   PKG_MARKDOWN,
   PKG_MEMBERS,
   PKG_TERMINAL,
   PKG_TEXT_EDITOR,
+  PKG_WORKBENCH,
 } from "@noosalt/sdk";
 import {
   AppWindowIcon,
@@ -31,7 +31,7 @@ export interface AppIconProps {
 }
 
 const BUILTIN_ACCENTS: Record<string, string> = {
-  [PKG_DESKTOP]: "#3145D2",
+  [PKG_WORKBENCH]: "#3145D2",
   [PKG_FILES]: "#2563EB",
   [PKG_CHAT]: "#4F46E5",
   [PKG_MEMBERS]: "#10B981",
@@ -86,7 +86,7 @@ function BuiltinFallbackGlyph(props: { appId: string; size: number }) {
   if (props.appId === PKG_TEXT_EDITOR) {
     return <FileTextIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
   }
-  if (props.appId === PKG_DESKTOP) {
+  if (props.appId === PKG_WORKBENCH) {
     return <AppWindowIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
   }
   if (props.appId === PKG_AGENT) {

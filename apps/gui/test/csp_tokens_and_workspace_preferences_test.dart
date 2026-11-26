@@ -10,7 +10,7 @@ import 'package:gui/src/bridge/gateway.dart';
 import 'package:gui/src/runtime/local_origin_server_io.dart';
 import 'package:gui/src/rust/api/dto.dart';
 import 'package:gui/src/state/workspace_controller.dart';
-import 'package:gui/src/ui/screens/desktop_surface.dart';
+import 'package:gui/src/compositor/compositor_stage.dart';
 import 'package:gui/src/ui/theme/design_tokens.dart';
 
 class _DirectHttpOverrides extends HttpOverrides {}
@@ -153,9 +153,8 @@ class _RegressionFakeGateway implements ClientGateway {
   }
 
   @override
-  Future<LaunchedProcessDto> procSpawnDesktop({
+  Future<LaunchedProcessDto> procSpawnWorkbench({
     required BigInt nodeId,
-    required String spaceHex,
     required TargetKindDto target,
   }) async {
     spawnDesktopCalls++;
@@ -164,9 +163,9 @@ class _RegressionFakeGateway implements ClientGateway {
     return LaunchedProcessDto(
       pid: pid,
       kind: ProcessKindDto.gui,
-      appId: 'com.noosalt.desktop',
-      name: 'Desktop',
-      scope: DomainKindDto.space,
+      appId: 'com.noosalt.workbench',
+      name: 'Workbench',
+      scope: DomainKindDto.home,
       uiKit: true,
       launchType: LaunchTypeDto.singleton,
       builtIn: true,
@@ -175,10 +174,14 @@ class _RegressionFakeGateway implements ClientGateway {
       entryHtml: '<html></html>',
       appFiles: const [],
       mounts: const [],
-      capabilities: const ['com.noosalt.wm@1'],
+      capabilities: const ['com.noosalt.wm@1', 'com.noosalt.compositor@1'],
       httpHosts: const [],
     );
   }
+
+  @override
+  Future<Uint8List> readSysAsset({required String path}) async =>
+      Uint8List.fromList(const <int>[]);
 
   @override
   Future<List<PackageSummaryDto>> pkgListInstalled({
@@ -194,9 +197,6 @@ class _RegressionFakeGateway implements ClientGateway {
     procKillCalls++;
     return [pid];
   }
-
-  @override
-  Future<Uint8List> readSysAsset({required String path}) async => Uint8List(0);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -425,9 +425,13 @@ void main() {
 
       await tester.pumpWidget(ClientGuiApp(controller: controller));
       await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 30)),
+      );
+      await tester.pump();
 
-      expect(find.byType(DesktopSurface), findsOneWidget);
-      final initialState = tester.state(find.byType(DesktopSurface));
+      expect(find.byType(CompositorStage), findsOneWidget);
+      final initialState = tester.state(find.byType(CompositorStage));
       expect(gateway.spawnDesktopCalls, 1);
       expect(gateway.procKillCalls, 0);
 
@@ -435,7 +439,7 @@ void main() {
       tester.view.physicalSize = const Size(820, 800);
       await tester.pumpAndSettle();
       expect(
-        identical(tester.state(find.byType(DesktopSurface)), initialState),
+        identical(tester.state(find.byType(CompositorStage)), initialState),
         isTrue,
       );
       expect(gateway.spawnDesktopCalls, 1);
@@ -445,7 +449,7 @@ void main() {
       tester.view.physicalSize = const Size(1240, 800);
       await tester.pumpAndSettle();
       expect(
-        identical(tester.state(find.byType(DesktopSurface)), initialState),
+        identical(tester.state(find.byType(CompositorStage)), initialState),
         isTrue,
       );
       expect(gateway.spawnDesktopCalls, 1);

@@ -130,22 +130,11 @@ abstract interface class ClientGateway {
 
   Future<Uint8List> readSysAsset({required String path});
 
-  Future<LaunchedProcessDto> procSpawnDesktop({
-    required BigInt nodeId,
-    required String spaceHex,
-    required TargetKindDto target,
-  });
-
   Future<LaunchedProcessDto> procSpawnApp({
     required BigInt nodeId,
     required BigInt desktopPid,
     required String appId,
     String? sourceSpaceHex,
-  });
-
-  Future<LaunchedProcessDto> procSpawnStandaloneApp({
-    required BigInt nodeId,
-    required String appId,
   });
 
   Future<List<ProcessSummaryDto>> procList({
@@ -656,6 +645,56 @@ abstract interface class ClientGateway {
     required String domainHex,
     required String domainLocalKey,
   });
+
+  Future<LaunchedProcessDto> procSpawnWorkbench({
+    required BigInt nodeId,
+    required TargetKindDto target,
+  });
+
+  Future<String> procSessionSnapshotJson({
+    required BigInt nodeId,
+    required BigInt workbenchPid,
+  });
+
+  Future<LaunchedInstanceResultDto> procSpawnInstanceInDomain({
+    required BigInt nodeId,
+    required BigInt workbenchPid,
+    String? targetSpaceHex,
+    String? sourceSpaceHex,
+    required String appId,
+    required String launchOrigin,
+    String? sourceSurface,
+    String? focusGrant,
+    BigInt? seatEpoch,
+  });
+
+  Future<String?> procCloseInstance({
+    required BigInt nodeId,
+    required BigInt workbenchPid,
+    required String instanceId,
+  });
+
+  Future<bool> procSetSuspendable({
+    required BigInt nodeId,
+    required BigInt pid,
+    required bool suspendable,
+  });
+
+  Future<String?> procReportSurfaceCrashed({
+    required BigInt nodeId,
+    required BigInt pid,
+  });
+
+  Future<List<SpaceSummaryDto>> procListSpacesForPid({
+    required BigInt nodeId,
+    required BigInt pid,
+  });
+
+  Future<List<PackageSummaryDto>> procListInstalledInDomain({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? targetSpaceHex,
+  });
 }
 
 class FrbClientGateway implements ClientGateway {
@@ -864,18 +903,6 @@ class FrbClientGateway implements ClientGateway {
       frb.readSysAsset(path: path);
 
   @override
-  Future<LaunchedProcessDto> procSpawnDesktop({
-    required BigInt nodeId,
-    required String spaceHex,
-    required TargetKindDto target,
-  }) =>
-      frb.procSpawnDesktop(
-        nodeId: nodeId,
-        spaceHex: spaceHex,
-        target: target,
-      );
-
-  @override
   Future<LaunchedProcessDto> procSpawnApp({
     required BigInt nodeId,
     required BigInt desktopPid,
@@ -888,12 +915,6 @@ class FrbClientGateway implements ClientGateway {
         appId: appId,
         sourceSpaceHex: sourceSpaceHex,
       );
-
-  @override
-  Future<LaunchedProcessDto> procSpawnStandaloneApp({
-    required BigInt nodeId,
-    required String appId,
-  }) => frb.procSpawnStandaloneApp(nodeId: nodeId, appId: appId);
 
   @override
   Future<List<ProcessSummaryDto>> procList({
@@ -1831,5 +1852,93 @@ class FrbClientGateway implements ClientGateway {
         nodeId: nodeId,
         domainHex: domainHex,
         domainLocalKey: domainLocalKey,
+      );
+
+  @override
+  Future<LaunchedProcessDto> procSpawnWorkbench({
+    required BigInt nodeId,
+    required TargetKindDto target,
+  }) =>
+      frb.procSpawnWorkbench(nodeId: nodeId, target: target);
+
+  @override
+  Future<String> procSessionSnapshotJson({
+    required BigInt nodeId,
+    required BigInt workbenchPid,
+  }) =>
+      frb.procSessionSnapshotJson(nodeId: nodeId, workbenchPid: workbenchPid);
+
+  @override
+  Future<LaunchedInstanceResultDto> procSpawnInstanceInDomain({
+    required BigInt nodeId,
+    required BigInt workbenchPid,
+    String? targetSpaceHex,
+    String? sourceSpaceHex,
+    required String appId,
+    required String launchOrigin,
+    String? sourceSurface,
+    String? focusGrant,
+    BigInt? seatEpoch,
+  }) =>
+      frb.procSpawnInstanceInDomain(
+        nodeId: nodeId,
+        workbenchPid: workbenchPid,
+        targetSpaceHex: targetSpaceHex,
+        sourceSpaceHex: sourceSpaceHex,
+        appId: appId,
+        launchOrigin: launchOrigin,
+        sourceSurface: sourceSurface,
+        focusGrant: focusGrant,
+        seatEpoch: seatEpoch,
+      );
+
+  @override
+  Future<String?> procCloseInstance({
+    required BigInt nodeId,
+    required BigInt workbenchPid,
+    required String instanceId,
+  }) =>
+      frb.procCloseInstance(
+        nodeId: nodeId,
+        workbenchPid: workbenchPid,
+        instanceId: instanceId,
+      );
+
+  @override
+  Future<bool> procSetSuspendable({
+    required BigInt nodeId,
+    required BigInt pid,
+    required bool suspendable,
+  }) =>
+      frb.procSetSuspendable(
+        nodeId: nodeId,
+        pid: pid,
+        suspendable: suspendable,
+      );
+
+  @override
+  Future<String?> procReportSurfaceCrashed({
+    required BigInt nodeId,
+    required BigInt pid,
+  }) =>
+      frb.procReportSurfaceCrashed(nodeId: nodeId, pid: pid);
+
+  @override
+  Future<List<SpaceSummaryDto>> procListSpacesForPid({
+    required BigInt nodeId,
+    required BigInt pid,
+  }) =>
+      frb.procListSpacesForPid(nodeId: nodeId, pid: pid);
+
+  @override
+  Future<List<PackageSummaryDto>> procListInstalledInDomain({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? targetSpaceHex,
+  }) =>
+      frb.procListInstalledInDomain(
+        nodeId: nodeId,
+        pid: pid,
+        targetSpaceHex: targetSpaceHex,
       );
 }

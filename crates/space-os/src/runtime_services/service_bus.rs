@@ -1577,8 +1577,9 @@ async fn handle_pubsub_call(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::runtime_services::instances::LaunchOrigin;
     use crate::runtime_services::manifest::{
-        ApprovedMount, CAP_WM, CONTRACT_SURFACE_DESKTOP, PKG_DESKTOP,
+        ApprovedMount, CAP_COMPOSITOR, CAP_WM, CONTRACT_SURFACE_WORKBENCH, PKG_WORKBENCH,
     };
     use crate::runtime_services::package::PackageAvailabilityScope;
     use crate::runtime_services::process::TargetKind;
@@ -1658,47 +1659,51 @@ mod tests {
             .await
             .expect("mkdir");
         sys_mem
-            .mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}")).expect("p"))
+            .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
             .await
             .expect("mkdir");
         sys_mem
             .write(
-                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/package.json")).expect("p"),
+                &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
                 serde_json::json!({
-                    "name": PKG_DESKTOP,
+                    "name": PKG_WORKBENCH,
                     "version": "1.0.0",
                     "noosalt": {
                         "schemaVersion": 1,
-                        "displayName": "Desktop",
+                        "scope": "home",
+                        "displayName": "Workbench",
                         "icon": "assets/icon.svg",
                         "entry": "index.html",
-                        "provides": [CONTRACT_SURFACE_DESKTOP],
-                        "capabilities": [{ "id": CAP_WM, "reason": "Manage desktop surfaces" }]
+                        "provides": [CONTRACT_SURFACE_WORKBENCH],
+                        "capabilities": [
+                            { "id": CAP_WM, "reason": "Manage workbench surfaces" },
+                            { "id": CAP_COMPOSITOR, "reason": "Manage compositor layout" }
+                        ]
                     }
                 })
                 .to_string()
                 .as_bytes(),
             )
             .await
-            .expect("desktop manifest");
+            .expect("workbench manifest");
         sys_mem
-            .mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets")).expect("p"))
+            .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
             .await
             .expect("mkdir assets");
         sys_mem
             .write(
-                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets/icon.svg")).expect("p"),
+                &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.svg")).expect("p"),
                 b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
             )
             .await
-            .expect("desktop icon");
+            .expect("workbench icon");
         sys_mem
             .write(
-                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/index.html")).expect("p"),
-                b"<html>desktop</html>",
+                &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
+                b"<html>workbench</html>",
             )
             .await
-            .expect("desktop html");
+            .expect("workbench html");
         let pm = Arc::new(ProcessManager::with_sys_tree(
             Arc::clone(&facade),
             Arc::new(SysTree::new(sys_mem, BTreeMap::new())),
@@ -1793,18 +1798,38 @@ mod tests {
             .expect("install app");
         }
 
-        let desktop = pm
-            .spawn_desktop(space, TargetKind::SpaceGraphical)
+        let workbench = pm
+            .spawn_workbench(TargetKind::SessionGraphical)
             .await
-            .expect("desktop");
-        let watch_proc = pm
-            .spawn_app_from(desktop.pid, None, "org.example.watchonly")
+            .expect("workbench");
+        let (watch_proc, _) = pm
+            .spawn_instance_in_domain(
+                workbench.pid,
+                Some(space),
+                None,
+                "org.example.watchonly",
+                LaunchOrigin::Launcher,
+                None,
+                None,
+                None,
+            )
             .await
             .expect("watch proc");
-        let eph_proc = pm
-            .spawn_app_from(desktop.pid, None, "org.example.ephemeral")
+        let watch_proc = watch_proc.expect("watch proc launched");
+        let (eph_proc, _) = pm
+            .spawn_instance_in_domain(
+                workbench.pid,
+                Some(space),
+                None,
+                "org.example.ephemeral",
+                LaunchOrigin::Launcher,
+                None,
+                None,
+                None,
+            )
             .await
             .expect("ephemeral proc");
+        let eph_proc = eph_proc.expect("ephemeral proc launched");
 
         let bus = Arc::new(ServiceBusState::new());
         let watch_conn = bus
@@ -1994,47 +2019,51 @@ mod tests {
             .await
             .expect("mkdir");
         sys_mem
-            .mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}")).expect("p"))
+            .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
             .await
             .expect("mkdir");
         sys_mem
             .write(
-                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/package.json")).expect("p"),
+                &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
                 serde_json::json!({
-                    "name": PKG_DESKTOP,
+                    "name": PKG_WORKBENCH,
                     "version": "1.0.0",
                     "noosalt": {
                         "schemaVersion": 1,
-                        "displayName": "Desktop",
+                        "scope": "home",
+                        "displayName": "Workbench",
                         "icon": "assets/icon.svg",
                         "entry": "index.html",
-                        "provides": [CONTRACT_SURFACE_DESKTOP],
-                        "capabilities": [{ "id": CAP_WM, "reason": "Manage desktop surfaces" }]
+                        "provides": [CONTRACT_SURFACE_WORKBENCH],
+                        "capabilities": [
+                            { "id": CAP_WM, "reason": "Manage workbench surfaces" },
+                            { "id": CAP_COMPOSITOR, "reason": "Manage compositor layout" }
+                        ]
                     }
                 })
                 .to_string()
                 .as_bytes(),
             )
             .await
-            .expect("desktop manifest");
+            .expect("workbench manifest");
         sys_mem
-            .mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets")).expect("p"))
+            .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
             .await
             .expect("mkdir assets");
         sys_mem
             .write(
-                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets/icon.svg")).expect("p"),
+                &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.svg")).expect("p"),
                 b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
             )
             .await
-            .expect("desktop icon");
+            .expect("workbench icon");
         sys_mem
             .write(
-                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/index.html")).expect("p"),
-                b"<html>desktop</html>",
+                &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
+                b"<html>workbench</html>",
             )
             .await
-            .expect("desktop html");
+            .expect("workbench html");
         let pm = Arc::new(ProcessManager::with_sys_tree(
             Arc::clone(&facade),
             Arc::new(SysTree::new(sys_mem, BTreeMap::new())),
@@ -2110,10 +2139,10 @@ mod tests {
             .await
             .expect("write html");
 
-        let desktop = pm
-            .spawn_desktop(space, TargetKind::SpaceGraphical)
+        let workbench = pm
+            .spawn_workbench(TargetKind::SessionGraphical)
             .await
-            .expect("desktop");
+            .expect("workbench");
         pm.install_or_update_package(
             space,
             Some(space),
@@ -2136,10 +2165,20 @@ mod tests {
         )
         .await
         .expect("install app");
-        let proc_launched = pm
-            .spawn_app_from(desktop.pid, None, app_id)
+        let (proc_launched, _) = pm
+            .spawn_instance_in_domain(
+                workbench.pid,
+                Some(space),
+                None,
+                app_id,
+                LaunchOrigin::Launcher,
+                None,
+                None,
+                None,
+            )
             .await
             .expect("spawn app");
+        let proc_launched = proc_launched.expect("app launched");
 
         let bus = Arc::new(ServiceBusState::new());
         let conn = bus
@@ -2285,10 +2324,20 @@ mod tests {
         )
         .await
         .expect("install watchnomount");
-        let watch_launched = pm
-            .spawn_app_from(desktop.pid, None, app_watch_id)
+        let (watch_launched, _) = pm
+            .spawn_instance_in_domain(
+                workbench.pid,
+                Some(space),
+                None,
+                app_watch_id,
+                LaunchOrigin::Launcher,
+                None,
+                None,
+                None,
+            )
             .await
             .expect("spawn watchnomount");
+        let watch_launched = watch_launched.expect("watchnomount launched");
         let watch_conn = bus
             .insert(
                 &facade,
@@ -2347,7 +2396,8 @@ mod tests {
 
         use crate::SpaceOs;
         use crate::runtime_services::manifest::{
-            CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ, CAP_WM, CONTRACT_SURFACE_DESKTOP, PKG_DESKTOP,
+            CAP_COMPOSITOR, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ, CAP_WM,
+            CONTRACT_SURFACE_WORKBENCH, PKG_WORKBENCH,
         };
         use crate::runtime_services::package::PackageAvailabilityScope;
         use crate::runtime_services::process::TargetKind;
@@ -2407,33 +2457,37 @@ mod tests {
         mem.mkdir(&VfsPath::parse("/apps").expect("p"))
             .await
             .expect("mkdir");
-        mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}")).expect("p"))
+        mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
             .await
             .expect("mkdir");
-        mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets")).expect("p"))
+        mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
             .await
             .expect("mkdir");
         mem.write(
-            &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets/icon.svg")).expect("p"),
+            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.svg")).expect("p"),
             b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
         )
         .await
         .expect("icon");
         mem.write(
-            &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/package.json")).expect("p"),
+            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
             serde_json::json!({
-                "name": PKG_DESKTOP,
+                "name": PKG_WORKBENCH,
                 "version": "1.0.0",
                 "noosalt": {
                     "schemaVersion": 1,
-                    "displayName": "Desktop",
+                    "scope": "home",
+                    "displayName": "Workbench",
                     "icon": "assets/icon.svg",
                     "units": [{
                         "id": "main",
                         "kind": "surface",
                         "entry": "index.html",
-                        "provides": [CONTRACT_SURFACE_DESKTOP],
-                        "capabilities": [{ "id": CAP_WM, "reason": "Manage workspace windows" }]
+                        "provides": [CONTRACT_SURFACE_WORKBENCH],
+                        "capabilities": [
+                            { "id": CAP_WM, "reason": "Manage workspace windows" },
+                            { "id": CAP_COMPOSITOR, "reason": "Manage compositor layout" }
+                        ]
                     }]
                 }
             })
@@ -2441,13 +2495,13 @@ mod tests {
             .as_bytes(),
         )
         .await
-        .expect("desktop pkg");
+        .expect("workbench pkg");
         mem.write(
-            &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/index.html")).expect("p"),
-            b"<html>desktop</html>",
+            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
+            b"<html>workbench</html>",
         )
         .await
-        .expect("desktop html");
+        .expect("workbench html");
 
         let pm = Arc::new(ProcessManager::with_sys_tree(
             Arc::clone(&facade),
@@ -2549,22 +2603,52 @@ mod tests {
         )
         .await;
 
-        let desktop = pm
-            .spawn_desktop(space, TargetKind::SpaceGraphical)
+        let workbench = pm
+            .spawn_workbench(TargetKind::SessionGraphical)
             .await
-            .expect("desktop");
-        let manage_only = pm
-            .spawn_app_from(desktop.pid, None, "org.example.manageonly")
+            .expect("workbench");
+        let (manage_only, _) = pm
+            .spawn_instance_in_domain(
+                workbench.pid,
+                Some(space),
+                None,
+                "org.example.manageonly",
+                LaunchOrigin::Launcher,
+                None,
+                None,
+                None,
+            )
             .await
             .expect("spawn manageonly");
-        let alpha = pm
-            .spawn_app_from(desktop.pid, None, "org.example.appalpha")
+        let manage_only = manage_only.expect("manageonly launched");
+        let (alpha, _) = pm
+            .spawn_instance_in_domain(
+                workbench.pid,
+                Some(space),
+                None,
+                "org.example.appalpha",
+                LaunchOrigin::Launcher,
+                None,
+                None,
+                None,
+            )
             .await
             .expect("spawn alpha");
-        let beta = pm
-            .spawn_app_from(desktop.pid, None, "org.example.appbeta")
+        let alpha = alpha.expect("alpha launched");
+        let (beta, _) = pm
+            .spawn_instance_in_domain(
+                workbench.pid,
+                Some(space),
+                None,
+                "org.example.appbeta",
+                LaunchOrigin::Launcher,
+                None,
+                None,
+                None,
+            )
             .await
             .expect("spawn beta");
+        let beta = beta.expect("beta launched");
 
         let bus = Arc::new(ServiceBusState::new());
         let streaming = Arc::new(StreamingSessionRegistry::new());

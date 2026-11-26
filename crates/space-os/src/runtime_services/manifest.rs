@@ -14,7 +14,6 @@ use crate::vfs::SchemaVersionV1;
 
 pub const PACKAGE_MANIFEST_FILE: &str = "package.json";
 
-pub const PKG_DESKTOP: &str = "com.noosalt.desktop";
 pub const PKG_WORKBENCH: &str = "com.noosalt.workbench";
 pub const PKG_FILES: &str = "com.noosalt.files";
 pub const PKG_MARKDOWN: &str = "com.noosalt.markdown";
@@ -25,7 +24,6 @@ pub const PKG_TERMINAL: &str = "com.noosalt.terminal";
 pub const PKG_AGENT: &str = "com.noosalt.agent";
 pub const PKG_CHAT: &str = "com.noosalt.chat";
 
-pub const CONTRACT_SURFACE_DESKTOP: &str = "com.noosalt.surface.desktop@1";
 pub const CONTRACT_SURFACE_WORKBENCH: &str = "com.noosalt.surface.workbench@1";
 pub const CONTRACT_BUILDER_STATIC: &str = "com.noosalt.builder.static@1";
 pub const CONTRACT_BUILDER_TSX: &str = "com.noosalt.builder.tsx@1";

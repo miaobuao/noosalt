@@ -1,6 +1,6 @@
 import { For, Show, createMemo } from "solid-js";
 import {
-  CONTRACT_SURFACE_DESKTOP,
+  CONTRACT_SURFACE_WORKBENCH,
   type PackageSummary,
 } from "@noosalt/sdk";
 import {
@@ -60,10 +60,10 @@ export function PackageCard(props: PackageCardProps) {
 
   const desktopUnit = () =>
     (props.pkg.units || []).find((u) =>
-      (u.provides || []).includes(CONTRACT_SURFACE_DESKTOP),
+      (u.provides || []).includes(CONTRACT_SURFACE_WORKBENCH),
     ) || null;
   const providesDesktop = () =>
-    (props.pkg.provides || []).includes(CONTRACT_SURFACE_DESKTOP) ||
+    (props.pkg.provides || []).includes(CONTRACT_SURFACE_WORKBENCH) ||
     desktopUnit() !== null;
   const isReadyDesktop = () =>
     providesDesktop() &&

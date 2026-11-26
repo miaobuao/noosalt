@@ -1,0 +1,608 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:gui/src/compositor/compositor_controller.dart';
+import 'package:gui/src/compositor/compositor_state.dart';
+import 'package:gui/src/compositor/stage_page.dart';
+import 'package:gui/src/compositor/stage_server_io.dart';
+import 'package:gui/src/host/trusted_host_gateway.dart';
+import 'package:gui/src/runtime/host_http_proxy.dart';
+import 'package:gui/src/runtime/local_origin_server_io.dart';
+
+class _FakeStageBackend implements CompositorStageBackend {
+  final List<({String surfaceId, int pid, bool isWorkbench})> mounted = [];
+  final List<({String surfaceId, int pid})> unmounted = [];
+  final List<({String shellLayer, List<Map<String, Object?>> surfaces, String? focusTarget})>
+      appliedFrames = [];
+  final List<String> focusedTargets = [];
+  final List<({int pid, String eventName, Map<String, Object?> payload})> events =
+      [];
+  List<Map<String, Object?>> shortcuts = [];
+
+  @override
+  Future<void> mountSurface({
+    required String surfaceId,
+    required HostLaunchedProcess process,
+    required bool isWorkbench,
+    Map<String, Object?>? launchTarget,
+  }) async {
+    mounted.add((
+      surfaceId: surfaceId,
+      pid: process.pid,
+      isWorkbench: isWorkbench,
+    ));
+  }
+
+  @override
+  Future<void> unmountSurface({
+    required String surfaceId,
+    required int pid,
+  }) async {
+    unmounted.add((surfaceId: surfaceId, pid: pid));
+  }
+
+  @override
+  void applyFrame({
+    required String shellLayer,
+    required List<Map<String, Object?>> surfaces,
+    required String? focusTarget,
+  }) {
+    appliedFrames.add((
+      shellLayer: shellLayer,
+      surfaces: surfaces,
+      focusTarget: focusTarget,
+    ));
+  }
+
+  @override
+  void focusSurface(String target) {
+    focusedTargets.add(target);
+  }
+
+  @override
+  void pushProcessEvent(
+    int pid,
+    String eventName,
+    Map<String, Object?> payload,
+  ) {
+    events.add((pid: pid, eventName: eventName, payload: payload));
+  }
+
+  @override
+  void updateDesignTokens(
+    Map<String, String> tokens, {
+    required bool isDark,
+  }) {}
+
+  @override
+  void registerInterceptedShortcuts(List<Map<String, Object?>> shortcuts) {
+    this.shortcuts = shortcuts;
+  }
+}
+
+class _FakeHostGateway implements TrustedHostGateway {
+  int _nextPid = 10;
+  int _nextInst = 1;
+  final List<bool> spawnedSafeModes = [];
+  final List<int> crashedPids = [];
+  final List<String> closedInstances = [];
+  final List<String> openedSecurityActions = [];
+
+  final StreamController<Map<String, Object?>> _hostUpdates =
+      StreamController<Map<String, Object?>>.broadcast();
+  final StreamController<List<HostSpaceSummary>> _spacesUpdates =
+      StreamController<List<HostSpaceSummary>>.broadcast();
+  final StreamController<int> _packagesChanged =
+      StreamController<int>.broadcast();
+  final StreamController<bool> _hostModal = StreamController<bool>.broadcast();
+  final StreamController<void> _locked = StreamController<void>.broadcast();
+  final StreamController<Map<String, Object?>> _wmEvents =
+      StreamController<Map<String, Object?>>.broadcast();
+
+  void emitHostModal(bool active) => _hostModal.add(active);
+  void emitLocked() => _locked.add(null);
+
+  @override
+  Map<String, String> get currentTokens => const {'--ns-bg': '#ffffff'};
+  @override
+  Map<String, Object?> get currentEnv => const {'locale': 'en', 'isDark': false};
+  @override
+  bool get isDark => false;
+
+  @override
+  Stream<Map<String, Object?>> get hostUpdates => _hostUpdates.stream;
+  @override
+  Stream<List<HostSpaceSummary>> get spacesUpdates => _spacesUpdates.stream;
+  @override
+  Stream<int> get packagesChanged => _packagesChanged.stream;
+  @override
+  Stream<bool> get hostModalActiveStream => _hostModal.stream;
+  @override
+  Stream<void> get sessionLockedStream => _locked.stream;
+  @override
+  Stream<Map<String, Object?>> get kernelWmEvents => _wmEvents.stream;
+  @override
+  Stream<HostDerivedSpawnEvent> get derivedChildSpawns => const Stream.empty();
+  @override
+  Stream<HostProcessEvent> get processEvents => const Stream.empty();
+
+  @override
+  Future<Uint8List> readSysAsset(String path) async => Uint8List(0);
+
+  @override
+  Future<HostLaunchedProcess> spawnWorkbench({required bool safeMode}) async {
+    spawnedSafeModes.add(safeMode);
+    final pid = _nextPid++;
+    return HostLaunchedProcess(
+      pid: pid,
+      ppid: null,
+      appId: 'com.noosalt.workbench',
+      sourceSpaceHex: null,
+      name: 'Workbench',
+      iconDataUrl: null,
+      scope: 'home',
+      uiKit: true,
+      launchType: 'singleton',
+      builtIn: true,
+      treeHashHex: 'aa' * 32,
+      entryPath: 'index.html',
+      entryHtml: '<!doctype html><html><head></head><body>wb</body></html>',
+      appFiles: const [],
+      mounts: const [],
+      capabilities: const [
+        'com.noosalt.wm@1',
+        'com.noosalt.compositor@1',
+        'com.noosalt.spaces@1:read',
+      ],
+      httpHosts: const [],
+    );
+  }
+
+  @override
+  Future<Map<String, Object?>> sessionSnapshot({
+    required int workbenchPid,
+  }) async => const {'wmSeq': 1, 'instances': <Object?>[]};
+
+  @override
+  Future<HostLaunchedInstanceResult> spawnInstanceInDomain({
+    required int workbenchPid,
+    required String appId,
+    String? domainHex,
+    String? sourceSpaceHex,
+  }) async {
+    final pid = _nextPid++;
+    final instNum = _nextInst++;
+    return HostLaunchedInstanceResult(
+      instanceId: 'inst-$instNum',
+      surfaceId: 'surf-$instNum',
+      domainId: domainHex ?? 'home',
+      domainKind: domainHex == null ? 'home' : 'space',
+      reusedExisting: false,
+      process: HostLaunchedProcess(
+        pid: pid,
+        ppid: workbenchPid,
+        appId: appId,
+        sourceSpaceHex: sourceSpaceHex,
+        name: appId,
+        iconDataUrl: null,
+        scope: domainHex == null ? 'home' : 'space',
+        uiKit: true,
+        launchType: 'singleton',
+        builtIn: true,
+        treeHashHex: 'bb' * 32,
+        entryPath: 'index.html',
+        entryHtml: '<!doctype html><html><head></head><body>app</body></html>',
+        appFiles: const [],
+        mounts: const [],
+        capabilities: const [],
+        httpHosts: const [],
+      ),
+    );
+  }
+
+  @override
+  Future<List<int>> closeInstance({
+    required int workbenchPid,
+    required String instanceId,
+  }) async {
+    closedInstances.add(instanceId);
+    return const [];
+  }
+
+  @override
+  Future<void> setSuspendable({
+    required int pid,
+    required bool suspendable,
+  }) async {}
+
+  @override
+  Future<List<int>> reportSurfaceCrashed({
+    required int pid,
+    required String reason,
+  }) async {
+    crashedPids.add(pid);
+    return [pid];
+  }
+
+  @override
+  Future<List<HostSpaceSummary>> listSpacesForPid({required int pid}) async =>
+      [
+        HostSpaceSummary(
+          spaceHex: '11' * 32,
+          name: 'Personal',
+          role: 'Owner',
+          canWrite: true,
+          isPersonal: true,
+          memberCount: 1,
+          syncState: 'synced',
+        ),
+      ];
+
+  @override
+  Future<List<Map<String, Object?>>> listInstalledInDomain({
+    required int workbenchPid,
+    required String domainHex,
+  }) async => const [];
+
+  @override
+  Future<List<int>> killProcess({required int pid}) async => [pid];
+
+  @override
+  Future<Object?> dispatchKernelRpc({
+    required int pid,
+    required String method,
+    required Map<String, dynamic> params,
+    String? connectionId,
+  }) async => null;
+
+  @override
+  Future<void> openSecurityAction(String action) async {
+    openedSecurityActions.add(action);
+  }
+
+  @override
+  void notifyFocusedPid(int? pid) {}
+
+  @override
+  HostHttpTargetPolicy httpTargetPolicyForPid(int pid) =>
+      (uri, {bool isRedirect = false}) async =>
+          const HostHttpTargetDecision.deny('test');
+
+  @override
+  ({String errorCode, String errorMessage}) encodeError(Object error) =>
+      (errorCode: 'Internal', errorMessage: error.toString());
+
+  Future<void> dispose() async {
+    await _hostUpdates.close();
+    await _spacesUpdates.close();
+    await _packagesChanged.close();
+    await _hostModal.close();
+    await _locked.close();
+    await _wmEvents.close();
+  }
+}
+
+void main() {
+  group('Flat compositor stage & loopback origin hardening proofs', () {
+    test(
+      'StageOriginServer + LocalOriginServer enforce single-use boot, frame-ancestors, Origin-Agent-Cluster, static HTML/Sec-Fetch-Dest blocking, SVG sandbox, and port non-reuse',
+      () async {
+        final received = <Map<String, dynamic>>[];
+        final stage = await StageOriginServer.start(
+          onStageMessage: received.add,
+        );
+        final client = HttpClient();
+        try {
+          expect(LocalOriginServer.isActiveServerPort(stage.port), isTrue);
+
+          // 1. Single-use Stage entry + strict CSP
+          final req1 = await client.getUrl(Uri.parse(stage.launchUrl));
+          final res1 = await req1.close();
+          expect(res1.statusCode, HttpStatus.ok);
+          final csp = res1.headers.value('content-security-policy') ?? '';
+          expect(csp, contains("frame-ancestors 'none'"));
+          expect(csp, contains('frame-src http://localhost:*'));
+          expect(res1.headers.value('origin-agent-cluster'), '?1');
+          final body1 = await utf8.decodeStream(res1);
+          expect(body1, contains('noosalt-stage-root'));
+          expect(body1, contains('loadCount >= 2'));
+          expect(body1, contains('contentWindow.length > 0'));
+
+          // Second request to the same boot secret MUST be rejected (403).
+          final req2 = await client.getUrl(Uri.parse(stage.launchUrl));
+          final res2 = await req2.close();
+          expect(res2.statusCode, HttpStatus.forbidden);
+          await res2.drain<void>();
+
+          // 2. Child LocalOriginServer bound to stage.port
+          final childProc = HostLaunchedProcess(
+            pid: 42,
+            ppid: 1,
+            appId: 'com.noosalt.files',
+            sourceSpaceHex: null,
+            name: 'Files',
+            iconDataUrl: null,
+            scope: 'space',
+            uiKit: false,
+            launchType: 'singleton',
+            builtIn: true,
+            treeHashHex: 'cc' * 32,
+            entryPath: 'index.html',
+            entryHtml: '<!doctype html><html><head></head><body>ok</body></html>',
+            appFiles: [
+              HostAppBundleFile(
+                path: 'sneaky.html',
+                mime: 'text/html',
+                bytes: Uint8List.fromList(utf8.encode('<h1>x</h1>')),
+              ),
+              HostAppBundleFile(
+                path: 'assets/icon.svg',
+                mime: 'image/svg+xml',
+                bytes: Uint8List.fromList(utf8.encode('<svg></svg>')),
+              ),
+              HostAppBundleFile(
+                path: 'assets/app.js',
+                mime: 'text/javascript',
+                bytes: Uint8List.fromList(utf8.encode('console.log(1);')),
+              ),
+            ],
+            mounts: const [],
+            capabilities: const [],
+            httpHosts: const [],
+          );
+
+          final child = await LocalOriginServer.startForHostProcess(
+            process: childProc,
+            stagePort: stage.port,
+            sdkJsBytes: Uint8List.fromList(utf8.encode('// sdk')),
+            tokens: const {},
+            isDark: false,
+            sessionMetaBuilder: () => const {},
+            onRpc: (pid, method, params, {connectionId}) async => null,
+            encodeError: (err) => (errorCode: 'Internal', errorMessage: '$err'),
+          );
+          try {
+            expect(child.port, isNot(stage.port));
+            expect(child.cspHeaderValue, contains('frame-ancestors http://localhost:${stage.port}'));
+            expect(child.cspHeaderValue, contains("frame-src 'none'"));
+            expect(child.cspHeaderValue, contains("object-src 'none'"));
+
+            // Static HTML asset MUST be rejected (403).
+            final htmlReq = await client.getUrl(
+              Uri.parse('http://localhost:${child.port}/sneaky.html'),
+            );
+            final htmlRes = await htmlReq.close();
+            expect(htmlRes.statusCode, HttpStatus.forbidden);
+            await htmlRes.drain<void>();
+
+            // Navigation Sec-Fetch-Dest: document to a JS asset MUST be rejected (403).
+            final navReq = await client.getUrl(
+              Uri.parse('http://localhost:${child.port}/assets/app.js'),
+            );
+            navReq.headers.set('sec-fetch-dest', 'document');
+            final navRes = await navReq.close();
+            expect(navRes.statusCode, HttpStatus.forbidden);
+            await navRes.drain<void>();
+
+            // Normal subresource JS succeeds with Origin-Agent-Cluster: ?1.
+            final jsReq = await client.getUrl(
+              Uri.parse('http://localhost:${child.port}/assets/app.js'),
+            );
+            jsReq.headers.set('sec-fetch-dest', 'script');
+            final jsRes = await jsReq.close();
+            expect(jsRes.statusCode, HttpStatus.ok);
+            expect(jsRes.headers.value('origin-agent-cluster'), '?1');
+            await jsRes.drain<void>();
+
+            // SVG asset gets hardened sandbox CSP.
+            final svgReq = await client.getUrl(
+              Uri.parse('http://localhost:${child.port}/assets/icon.svg'),
+            );
+            svgReq.headers.set('sec-fetch-dest', 'image');
+            final svgRes = await svgReq.close();
+            expect(svgRes.statusCode, HttpStatus.ok);
+            expect(
+              svgRes.headers.value('content-security-policy'),
+              "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+            );
+            await svgRes.drain<void>();
+          } finally {
+            await child.close();
+          }
+
+          // Retired child port MUST remain marked previously used.
+          expect(LocalOriginServer.isPortPreviouslyUsed(child.port), isTrue);
+        } finally {
+          client.close(force: true);
+          await stage.close();
+        }
+      },
+    );
+
+    test(
+      'Web flat srcdoc HTML forbids document.write, allows blob workers (no child-src none), blocks nested frames (frame-src none), and self-removes bootstrap script',
+      () {
+        final html = assembleFlatWebSrcdocHtml(
+          rawHtml: '<!doctype html><html><head></head><body>hi</body></html>',
+          tokensCss: ':root { color-scheme: light; }',
+          sdkJs: 'window.__sdkLoaded = true;',
+          stageAttachNonce: 'nonce-abc-123',
+        );
+        expect(html, contains("frame-src 'none'"));
+        expect(html, isNot(contains("child-src 'none'")));
+        expect(html, isNot(contains('document.write')));
+        expect(html, contains('__NOOSALT_STAGE_ATTACH_NONCE__'));
+        expect(html, contains('document.currentScript.remove()'));
+      },
+    );
+
+    test(
+      'CompositorController enforces FocusGrant/StaleFocusGrant, host modal lock, Escape overlay close, two-level Back, and 30s crash-loop SessionRescue breaker',
+      () async {
+        final gw = _FakeHostGateway();
+        final backend = _FakeStageBackend();
+        final safeModeHistory = <bool>[];
+        final ctrl = CompositorController(
+          gateway: gw,
+          backend: backend,
+          onSafeModeChanged: safeModeHistory.add,
+        );
+        try {
+          await ctrl.start();
+          final wbPid = ctrl.workbenchPid!;
+          expect(gw.spawnedSafeModes, [false]);
+          expect(ctrl.state.controlEpoch, 1);
+
+          // Launch two instances via wm.launch
+          final r1 =
+              await ctrl.dispatchRpc(wbPid, 'wm.launch', <String, dynamic>{
+                    'appId': 'com.noosalt.files',
+                    'domainHex': '11' * 32,
+                  })
+                  as Map<String, Object?>;
+          final s1 =
+              (r1['instance'] as Map<String, Object?>)['surfaceId'] as String;
+          final grant1 = r1['grantId'] as String;
+
+          final r2 =
+              await ctrl.dispatchRpc(wbPid, 'wm.launch', <String, dynamic>{
+                    'appId': 'com.noosalt.chat',
+                    'domainHex': '11' * 32,
+                  })
+                  as Map<String, Object?>;
+          final s2 =
+              (r2['instance'] as Map<String, Object?>)['surfaceId'] as String;
+
+          // Commit frame activating s1
+          final ack1 =
+              await ctrl.dispatchRpc(
+                    wbPid,
+                    'compositor.commitFrame',
+                    <String, dynamic>{
+                      'controlEpoch': ctrl.state.controlEpoch,
+                      'revision': 1,
+                      'viewportRevision': ctrl.state.viewportRevision,
+                      'shellLayer': 'bottom',
+                      'focusPolicy': 'on_demand',
+                      'focusIntent': {
+                        'kind': 'activate',
+                        'target': s1,
+                        'grantId': grant1,
+                        'controlEpoch': ctrl.state.controlEpoch,
+                      },
+                      'surfaces': [
+                        {
+                          'surfaceId': s1,
+                          'visible': true,
+                          'zOrder': 1,
+                          'rect': {'x': 0, 'y': 0, 'width': 600, 'height': 700},
+                        },
+                        {
+                          'surfaceId': s2,
+                          'visible': true,
+                          'zOrder': 2,
+                          'rect': {
+                            'x': 600,
+                            'y': 0,
+                            'width': 600,
+                            'height': 700,
+                          },
+                        },
+                      ],
+                    },
+                  )
+                  as Map<String, Object?>;
+          expect(ack1['activeTarget'], s1);
+
+          // Simulate user clicking s2 -> advances seatInteractionEpoch, invalidating grant1!
+          ctrl.handleSurfaceInteracted(s2);
+          expect(ctrl.state.seatTarget, s2);
+
+          // Reusing stale grant1 MUST fail with StaleFocusGrant
+          await expectLater(
+            ctrl.dispatchRpc(wbPid, 'compositor.commitFrame', <String, dynamic>{
+              'controlEpoch': ctrl.state.controlEpoch,
+              'revision': 2,
+              'viewportRevision': ctrl.state.viewportRevision,
+              'shellLayer': 'bottom',
+              'focusPolicy': 'on_demand',
+              'focusIntent': {
+                'kind': 'activate',
+                'target': s1,
+                'grantId': grant1,
+                'controlEpoch': ctrl.state.controlEpoch,
+              },
+              'surfaces': [
+                {
+                  'surfaceId': s1,
+                  'visible': true,
+                  'zOrder': 1,
+                  'rect': {'x': 0, 'y': 0, 'width': 600, 'height': 700},
+                },
+                {
+                  'surfaceId': s2,
+                  'visible': true,
+                  'zOrder': 2,
+                  'rect': {'x': 600, 'y': 0, 'width': 600, 'height': 700},
+                },
+              ],
+            }),
+            throwsA(
+              isA<CompositorRpcError>().having(
+                (e) => e.code,
+                'code',
+                'StaleFocusGrant',
+              ),
+            ),
+          );
+
+          // Two-level Back arbitration: focused app s2 opts in -> receives nav-back!
+          final s2Pid = backend.mounted
+              .firstWhere((m) => m.surfaceId == s2)
+              .pid;
+          await ctrl.dispatchRpc(s2Pid, 'nav.setCanGoBack', {'canGoBack': true});
+          expect(ctrl.handleSystemBack(), isTrue);
+          expect(
+            backend.events.any(
+              (e) => e.pid == s2Pid && e.eventName == 'nav-back',
+            ),
+            isTrue,
+          );
+
+          // Host modal locks Seat to "host" and restores s2 on exit
+          gw.emitHostModal(true);
+          await Future<void>.delayed(Duration.zero);
+          expect(ctrl.state.seatTarget, CompositorStateMachine.seatHost);
+          gw.emitHostModal(false);
+          await Future<void>.delayed(Duration.zero);
+          expect(ctrl.state.seatTarget, s2);
+
+          // Two workbench crashes within 30s trip circuit breaker -> SessionRescue (safeMode=true)
+          await ctrl.handleContainerViolation(
+            surfaceId: 'workbench',
+            pid: ctrl.workbenchPid!,
+            reason: 'unexpected_reload_or_navigation',
+          );
+          expect(ctrl.safeMode, isFalse);
+          expect(ctrl.state.controlEpoch, 2);
+
+          await ctrl.handleContainerViolation(
+            surfaceId: 'workbench',
+            pid: ctrl.workbenchPid!,
+            reason: 'nested_subframe_detected',
+          );
+          expect(ctrl.safeMode, isTrue);
+          expect(safeModeHistory, [true]);
+          expect(gw.spawnedSafeModes, [false, false, true]);
+          expect(ctrl.state.controlEpoch, 3);
+        } finally {
+          await ctrl.dispose();
+          await gw.dispose();
+        }
+      },
+    );
+  });
+}

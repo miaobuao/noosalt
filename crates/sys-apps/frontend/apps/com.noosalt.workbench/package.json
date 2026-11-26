@@ -1,0 +1,59 @@
+{
+  "name": "com.noosalt.workbench",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted global session workbench with Space frames, BspTree tabs, and companion slot.",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@noosalt/sdk": "workspace:*",
+    "@noosalt/sdk-solid": "workspace:*",
+    "@noosalt/ui": "workspace:*",
+    "solid-js": "1.9.20"
+  },
+  "noosalt": {
+    "schemaVersion": 1,
+    "displayName": "Workbench",
+    "icon": "assets/icon.svg",
+    "scope": "home",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "role": "layer",
+        "entry": "index.html",
+        "uiKit": true,
+        "launchType": "singleton",
+        "exported": true,
+        "provides": ["com.noosalt.surface.workbench@1"],
+        "capabilities": [
+          {
+            "id": "com.noosalt.wm@1",
+            "reason": "Launch, focus, resume, and close application instances across spaces"
+          },
+          {
+            "id": "com.noosalt.compositor@1",
+            "reason": "Commit declarative surface geometry, transparent slots, and overlay sessions"
+          },
+          {
+            "id": "com.noosalt.spaces@1:read",
+            "reason": "Display joined spaces, roles, and sync status in the workspace sidebar"
+          },
+          {
+            "id": "com.noosalt.pkg@1:read",
+            "reason": "List installed applications per space in the launcher and quick switcher"
+          },
+          {
+            "id": "com.noosalt.intent@1:open",
+            "reason": "Route open requests to matching application instances"
+          },
+          {
+            "id": "com.noosalt.pubsub@1:watch"
+          }
+        ]
+      }
+    ]
+  }
+}

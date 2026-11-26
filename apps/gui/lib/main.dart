@@ -7,8 +7,8 @@ import 'l10n/app_localizations.dart';
 import 'src/bridge/bootstrap.dart';
 import 'src/state/workspace_controller.dart';
 import 'src/ui/navigation/workspace_route.dart';
+import 'src/ui/screens/file_import.dart';
 import 'src/ui/screens/modals.dart';
-import 'src/ui/screens/workspace_shell.dart';
 import 'src/ui/theme/app_theme.dart';
 import 'src/ui/widgets/workspace_primitives.dart';
 

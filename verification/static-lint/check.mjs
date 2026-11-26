@@ -897,27 +897,82 @@ export function checkConstantTimeSecretCompareInCeremonies(rustFiles) {
   return errors;
 }
 
-export function checkWebSandbox(dartSurfaceText, childHostText) {
+function stripDartComments(text) {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+}
+
+export function checkGuiLayerDag(dartFiles) {
   const errors = [];
-  if (!dartSurfaceText.includes("'allow-scripts'") && !dartSurfaceText.includes('"allow-scripts"')) {
-    errors.push('app_web_surface_web.dart must configure sandbox "allow-scripts"');
-  }
-  if (dartSurfaceText.includes('allow-same-origin')) {
-    errors.push('app_web_surface_web.dart must NEVER enable allow-same-origin');
-  }
-  // Ensure childHost.ts only uses allow-same-origin inside the loop-origin launchUrl branch
-  // and keeps opaque origin (`allow-scripts` without `allow-same-origin`) for srcdoc/fallback.
-  const srcdocIdx = childHostText.indexOf('iframe.srcdoc');
-  if (srcdocIdx === -1) {
-    errors.push('childHost.ts missing iframe.srcdoc sandbox branch');
-  } else {
-    const afterSrcdoc = childHostText.slice(Math.max(0, srcdocIdx - 120), srcdocIdx + 200);
-    if (afterSrcdoc.includes('allow-same-origin')) {
-      errors.push('childHost.ts must NEVER set allow-same-origin on srcdoc iframe');
+  for (const { relPath, text } of dartFiles) {
+    const code = stripDartComments(text);
+    if (relPath.startsWith('apps/gui/lib/src/host/')) {
+      if (/import\s+['"][^'"]*(?:compositor|app_root)\//.test(code)) {
+        errors.push(`${relPath}: host/ must not depend on compositor/ or app_root/`);
+      }
+      if (relPath.endsWith('host_trusted_overlay.dart') && (code.includes('com.noosalt.agent') || code.includes('_agentOpen'))) {
+        errors.push(`${relPath}: host_trusted_overlay.dart must not hardcode single-app drawer or agent state`);
+      }
     }
-    if (!afterSrcdoc.includes('allow-scripts')) {
-      errors.push('childHost.ts must set allow-scripts on srcdoc iframe');
+    if (relPath.startsWith('apps/gui/lib/src/compositor/')) {
+      if (/import\s+['"][^']*rust\//.test(code)) {
+        errors.push(`${relPath}: compositor/ must never import rust/ FRB bindings directly (use host/trusted_host_gateway.dart)`);
+      }
+      if (/import\s+['"][^']*host\/(?!trusted_host_gateway\.dart)/.test(code)) {
+        errors.push(`${relPath}: compositor/ may only import host/trusted_host_gateway.dart from host/`);
+      }
+      if (/import\s+['"][^']*ui\/screens\//.test(code)) {
+        errors.push(`${relPath}: compositor/ must never import ui/screens/`);
+      }
+      if (/\bBspTree\b|com\.noosalt\.(?:agent|files|chat|markdown|text-editor)/.test(code)) {
+        errors.push(`${relPath}: compositor/ must remain layout- and app-agnostic (no BspTree or single-app branches)`);
+      }
+      if (relPath.endsWith('compositor_stage_web.dart')) {
+        if (!code.includes("'allow-scripts'") && !code.includes('"allow-scripts"')) {
+          errors.push(`${relPath}: must configure sandbox 'allow-scripts'`);
+        }
+        if (code.includes('allow-same-origin')) {
+          errors.push(`${relPath}: must NEVER enable allow-same-origin on Web opaque iframes`);
+        }
+        if (code.includes('document.write')) {
+          errors.push(`${relPath}: must NEVER call document.write()`);
+        }
+      }
+      if (relPath.endsWith('stage_page.dart')) {
+        if (!code.includes("frame-src 'none'")) {
+          errors.push(`${relPath}: Web child CSP must include frame-src 'none'`);
+        }
+        if (code.includes("child-src 'none'")) {
+          errors.push(`${relPath}: Web child CSP must NOT set child-src 'none' (breaks isolated blob workers)`);
+        }
+        if (code.includes('document.write')) {
+          errors.push(`${relPath}: must NEVER use document.write()`);
+        }
+      }
     }
+  }
+  return errors;
+}
+
+export function checkWebSandbox(stageWebText, stagePageText) {
+  const errors = [];
+  const webCode = stripDartComments(stageWebText);
+  const pageCode = stripDartComments(stagePageText);
+  if (!webCode.includes("'allow-scripts'") && !webCode.includes('"allow-scripts"')) {
+    errors.push('compositor_stage_web.dart must configure sandbox "allow-scripts"');
+  }
+  if (webCode.includes('allow-same-origin')) {
+    errors.push('compositor_stage_web.dart must NEVER enable allow-same-origin');
+  }
+  if (webCode.includes('document.write')) {
+    errors.push('compositor_stage_web.dart must NEVER call document.write()');
+  }
+  if (!pageCode.includes("frame-src 'none'")) {
+    errors.push("stage_page.dart must set frame-src 'none' in Web child CSP");
+  }
+  if (pageCode.includes("child-src 'none'")) {
+    errors.push("stage_page.dart must NOT set child-src 'none' in Web child CSP");
   }
   return errors;
 }
@@ -1030,8 +1085,8 @@ export function runAllStaticLintChecks(repoRoot = root) {
     text: readFileSync(f, 'utf8'),
   }));
 
-  const dartSurfaceText = readFileSync(join(repoRoot, 'apps/gui/lib/src/ui/screens/app_web_surface_web.dart'), 'utf8');
-  const childHostText = readFileSync(join(appsRoot, 'com.noosalt.desktop/src/rpc/childHost.ts'), 'utf8');
+  const stageWebText = readFileSync(join(repoRoot, 'apps/gui/lib/src/compositor/compositor_stage_web.dart'), 'utf8');
+  const stagePageText = readFileSync(join(repoRoot, 'apps/gui/lib/src/compositor/stage_page.dart'), 'utf8');
 
   const rustApiTexts = walkFiles(join(repoRoot, 'crates/gui-bridge/src/api'), (f) => f.endsWith('.rs'))
     .map((f) => readFileSync(f, 'utf8'));
@@ -1060,7 +1115,8 @@ export function runAllStaticLintChecks(repoRoot = root) {
     ...checkNodeBootstrapThinness(rustFiles),
     ...checkSchemaVersion(manifests, rustFiles),
     ...checkI18nAndFlutterText({ enArbText, zhArbText, appLocales, dartFiles }),
-    ...checkWebSandbox(dartSurfaceText, childHostText),
+    ...checkGuiLayerDag(dartFiles),
+    ...checkWebSandbox(stageWebText, stagePageText),
     ...checkGeneratedDrift({
       rustApiTexts,
       frbGeneratedRustText,

@@ -278,17 +278,6 @@ pub async fn read_sys_asset(path: String) -> Result<Vec<u8>, ClientErrorDto> {
     host::read_sys_asset(path).await.map_err(Into::into)
 }
 
-pub async fn proc_spawn_desktop(
-    node_id: u64,
-    space_hex: String,
-    target: TargetKindDto,
-) -> Result<LaunchedProcessDto, ClientErrorDto> {
-    host::proc_spawn_desktop(node_id, space_hex, target.into())
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
 pub async fn sync_personal_state(node_id: u64) -> Result<(), ClientErrorDto> {
     host::sync_personal_state(node_id).await.map_err(Into::into)
 }
@@ -300,16 +289,6 @@ pub async fn proc_spawn_app(
     source_space_hex: Option<String>,
 ) -> Result<LaunchedProcessDto, ClientErrorDto> {
     host::proc_spawn_app(node_id, desktop_pid, app_id, source_space_hex)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn proc_spawn_standalone_app(
-    node_id: u64,
-    app_id: String,
-) -> Result<LaunchedProcessDto, ClientErrorDto> {
-    host::proc_spawn_standalone_app(node_id, app_id)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -1231,6 +1210,106 @@ pub async fn merge_app_data_conflicts(
 ) -> Result<u64, ClientErrorDto> {
     host::merge_app_data_conflicts(node_id, domain_hex, domain_local_key)
         .await
+        .map_err(Into::into)
+}
+
+pub async fn proc_spawn_workbench(
+    node_id: u64,
+    target: TargetKindDto,
+) -> Result<LaunchedProcessDto, ClientErrorDto> {
+    host::proc_spawn_workbench(node_id, target.into())
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn proc_session_snapshot_json(
+    node_id: u64,
+    workbench_pid: u64,
+) -> Result<String, ClientErrorDto> {
+    host::proc_session_snapshot_json(node_id, workbench_pid)
+        .await
+        .map_err(Into::into)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "FRB bridge endpoint mirrors multi-domain instance launch parameters"
+)]
+pub async fn proc_spawn_instance_in_domain(
+    node_id: u64,
+    workbench_pid: u64,
+    target_space_hex: Option<String>,
+    source_space_hex: Option<String>,
+    app_id: String,
+    launch_origin: String,
+    source_surface: Option<String>,
+    focus_grant: Option<String>,
+    seat_epoch: Option<u64>,
+) -> Result<dto::LaunchedInstanceResultDto, ClientErrorDto> {
+    host::proc_spawn_instance_in_domain(
+        node_id,
+        workbench_pid,
+        target_space_hex,
+        source_space_hex,
+        app_id,
+        launch_origin,
+        source_surface,
+        focus_grant,
+        seat_epoch,
+    )
+    .await
+    .map(Into::into)
+    .map_err(Into::into)
+}
+
+pub async fn proc_close_instance(
+    node_id: u64,
+    workbench_pid: u64,
+    instance_id: String,
+) -> Result<Option<String>, ClientErrorDto> {
+    host::proc_close_instance(node_id, workbench_pid, instance_id)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn proc_set_suspendable(
+    node_id: u64,
+    pid: u64,
+    suspendable: bool,
+) -> Result<bool, ClientErrorDto> {
+    host::proc_set_suspendable(node_id, pid, suspendable)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn proc_report_surface_crashed(
+    node_id: u64,
+    pid: u64,
+) -> Result<Option<String>, ClientErrorDto> {
+    host::proc_report_surface_crashed(node_id, pid)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn proc_list_spaces_for_pid(
+    node_id: u64,
+    pid: u64,
+) -> Result<Vec<SpaceSummaryDto>, ClientErrorDto> {
+    host::proc_list_spaces_for_pid(node_id, pid)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn proc_list_installed_in_domain(
+    node_id: u64,
+    pid: u64,
+    target_space_hex: Option<String>,
+) -> Result<Vec<PackageSummaryDto>, ClientErrorDto> {
+    host::proc_list_installed_in_domain(node_id, pid, target_space_hex)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
         .map_err(Into::into)
 }
 

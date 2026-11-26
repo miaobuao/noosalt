@@ -4,11 +4,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gui/main.dart';
+import 'package:gui/src/app_root/session_root.dart';
 import 'package:gui/src/bridge/gateway.dart';
 import 'package:gui/src/runtime/app_web_surface_driver.dart';
 import 'package:gui/src/rust/api/dto.dart';
 import 'package:gui/src/state/workspace_controller.dart';
-import 'package:gui/src/ui/screens/desktop_surface.dart';
 
 class _RecordingWebSurfaceDriver implements AppWebSurfaceDriver {
   final List<String> createdViewIds = [];
@@ -57,6 +57,30 @@ class _RecordingWebSurfaceDriver implements AppWebSurfaceDriver {
   }
 
   @override
+  Future<void> setAllowedLoopbackPorts({
+    required String viewId,
+    required int stagePort,
+    required List<int> childPorts,
+  }) async {}
+
+  @override
+  Future<void> setInterceptedKeys({
+    required String viewId,
+    required List<Map<String, Object?>> keys,
+  }) async {}
+
+  @override
+  Future<void> clearOriginData({
+    required String viewId,
+    required String origin,
+  }) async {}
+
+  @override
+  void setNativeKeyHandler(
+    void Function(String viewId, Map<String, dynamic> event)? handler,
+  ) {}
+
+  @override
   Future<Uint8List?> snapshot({required String viewId}) async {
     snapshotCalls++;
     return null;
@@ -73,8 +97,8 @@ class _RecordingClientGateway implements ClientGateway {
 
   _RecordingClientGateway(this._watchStream);
 
-  final List<TargetKindDto> spawnDesktopTargetCalls = [];
-  final List<bool> spawnDesktopForceBuiltinCalls = [];
+  final List<TargetKindDto> spawnWorkbenchTargetCalls = [];
+  final List<bool> spawnWorkbenchRescueCalls = [];
   final List<
     ({
       BigInt pid,
@@ -85,7 +109,9 @@ class _RecordingClientGateway implements ClientGateway {
   >
   inviteCalls = [];
   final List<String> revokedGrantIds = [];
-  final List<({BigInt pid, String mountPoint, String spaceSubpath, bool writable})>
+  final List<
+    ({BigInt pid, String mountPoint, String spaceSubpath, bool writable})
+  >
   grantMountCalls = [];
   List<SpaceGrantDto> grants = [
     const SpaceGrantDto(
@@ -298,32 +324,33 @@ class _RecordingClientGateway implements ClientGateway {
   }) => _watchStream;
 
   @override
-  Future<LaunchedProcessDto> procSpawnDesktop({
+  Future<LaunchedProcessDto> procSpawnWorkbench({
     required BigInt nodeId,
-    required String spaceHex,
     required TargetKindDto target,
   }) async {
-    spawnDesktopTargetCalls.add(target);
-    final forceBuiltin = target == TargetKindDto.spaceRescue;
-    spawnDesktopForceBuiltinCalls.add(forceBuiltin);
+    spawnWorkbenchTargetCalls.add(target);
+    spawnWorkbenchRescueCalls.add(target == TargetKindDto.sessionRescue);
     final pid = _nextPid;
     _nextPid += BigInt.one;
     return LaunchedProcessDto(
       pid: pid,
       kind: ProcessKindDto.gui,
-      appId: 'com.noosalt.desktop',
-      name: 'Desktop',
-      scope: DomainKindDto.space,
+      appId: 'com.noosalt.workbench',
+      name: 'Workbench',
+      scope: DomainKindDto.home,
       uiKit: true,
       launchType: LaunchTypeDto.singleton,
       builtIn: true,
       treeHashHex: '00',
       entryPath: '/app/index.html',
-      entryHtml: '<!doctype html><html><head></head><body>Desktop</body></html>',
+      entryHtml:
+          '<!doctype html><html><head></head><body>Workbench</body></html>',
       appFiles: const [],
       mounts: const [],
       capabilities: const [
         'com.noosalt.wm@1',
+        'com.noosalt.compositor@1',
+        'com.noosalt.spaces@1:read',
         'com.noosalt.pkg@1:read',
         'com.noosalt.intent@1:open',
         'com.noosalt.bindings@1',
@@ -331,6 +358,18 @@ class _RecordingClientGateway implements ClientGateway {
       httpHosts: const [],
     );
   }
+
+  @override
+  Future<String> procSessionSnapshotJson({
+    required BigInt nodeId,
+    required BigInt workbenchPid,
+  }) async => '{"wm_seq":0,"instances":[]}';
+
+  @override
+  Future<List<SpaceSummaryDto>> procListSpacesForPid({
+    required BigInt nodeId,
+    required BigInt pid,
+  }) async => [_space];
 
   @override
   Future<LaunchedProcessDto> procSpawnApp({
@@ -353,7 +392,8 @@ class _RecordingClientGateway implements ClientGateway {
       builtIn: true,
       treeHashHex: '11',
       entryPath: '/app/index.html',
-      entryHtml: '<!doctype html><html><head></head><body>SECRET_CHILD_HTML</body></html>',
+      entryHtml:
+          '<!doctype html><html><head></head><body>SECRET_CHILD_HTML</body></html>',
       appFiles: const [],
       mounts: const [],
       capabilities: appId == 'com.noosalt.members'
@@ -440,7 +480,7 @@ class _RecordingClientGateway implements ClientGateway {
 
 void main() {
   testWidgets(
-    'unified AppWebSurface boots per-pid origin, isolates invite secret in trusted modal, occludes on modals/menus, and supports Safe Mode',
+    'SessionRoot boots flat Stage WebView, isolates invite secret in trusted modal, occludes on modals, and supports Safe Mode',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 840);
       tester.view.devicePixelRatio = 1.0;
@@ -479,47 +519,41 @@ void main() {
       await tester.pumpWidget(ClientGuiApp(controller: controller));
       await tester.pumpAndSettle();
       await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 40)),
+        () => Future<void>.delayed(const Duration(milliseconds: 60)),
       );
       await tester.pump();
 
-      // 1. Outer Space top bar & outer Members button must be gone; native WebView loaded loopback URL.
+      // 1. No Flutter outer Space chrome; single native WebView loaded Stage origin URL.
       expect(
         find.byKey(const ValueKey('desktop_space_members_button')),
         findsNothing,
       );
       expect(find.widgetWithText(FilledButton, 'Members'), findsNothing);
-      expect(gateway.spawnDesktopForceBuiltinCalls, [false]);
-      expect(fakeDriver.createdViewIds, isNotEmpty);
+      expect(gateway.spawnWorkbenchRescueCalls, [false]);
+      expect(fakeDriver.createdViewIds, hasLength(1));
       expect(fakeDriver.loadedUrls, hasLength(1));
       expect(
         fakeDriver.loadedUrls.single,
-        matches(RegExp(r'^http://localhost:\d+/s/[0-9a-f]{64}/index\.html$')),
+        matches(RegExp(r'^http://localhost:\d+/stage/[0-9a-f]+/index\.html$')),
       );
 
-      final surfaceState = tester.state<DesktopSurfaceState>(
-        find.byType(DesktopSurface),
+      final rootState = tester.state<SessionRootState>(
+        find.byType(SessionRoot),
       );
-      final dispatcher = surfaceState.dispatcher!;
-      final desktopPid = dispatcher.desktopProc!.pid;
+      final dispatcher = rootState.hostGateway!.rpcDispatcher;
+      final workbenchPid = dispatcher.desktopProc!.pid;
 
-      // 2. Desktop spawns Members via HostRpcDispatcher -> opaque launchUrl ONLY (zero entryHtml/appFiles).
+      // 2. Workbench spawns Members via HostRpcDispatcher -> zero entryHtml/appFiles leaked.
       final spawned = await tester.runAsync(
-        () => dispatcher.dispatch(desktopPid, 'proc.spawn', {
+        () => dispatcher.dispatch(workbenchPid, 'proc.spawn', {
           'appId': 'com.noosalt.members',
         }),
       );
       final spawnedMap = spawned! as Map<String, Object?>;
       expect(spawnedMap.containsKey('entryHtml'), isFalse);
       expect(spawnedMap.containsKey('appFiles'), isFalse);
-      expect(
-        spawnedMap['launchUrl'],
-        matches(RegExp(r'^http://localhost:\d+/s/[0-9a-f]{64}/index\.html$')),
-      );
-      expect(spawnedMap['launchUrl'], isNot(fakeDriver.loadedUrls.single));
       final membersPid = BigInt.from(spawnedMap['pid']! as int);
 
-      // Members lists space members directly via its own authenticated pid.
       final members = await dispatcher.dispatch(membersPid, 'members.list', {});
       expect(members, hasLength(2));
 
@@ -537,7 +571,6 @@ void main() {
       expect(find.byKey(const ValueKey('trusted_invite_dialog')), findsOneWidget);
       expect(find.text('Confirm Space Invitation'), findsOneWidget);
       expect(find.text('Include existing files & history'), findsOneWidget);
-      expect(surfaceState.isCovered, isTrue);
       expect(fakeDriver.visibilityHistory.last, isFalse);
 
       await tester.tap(find.byKey(const ValueKey('trusted_invite_confirm')));
@@ -559,46 +592,40 @@ void main() {
 
       final inviteReply = (await inviteFuture)! as Map<String, Object?>;
       expect(inviteReply['status'], 'created');
-      expect(inviteReply['invitationHex'], _RecordingClientGateway._invitationHex);
+      expect(
+        inviteReply['invitationHex'],
+        _RecordingClientGateway._invitationHex,
+      );
       expect(inviteReply.toString(), isNot(contains('cafebabe')));
-      expect(surfaceState.isCovered, isFalse);
       expect(fakeDriver.visibilityHistory.last, isTrue);
 
-      // 4. Long-press Space item opens showMenu -> bumps rootModalDepth -> occludes WebView -> Safe Mode toggle.
-      await tester.longPress(
-        find.byKey(const ValueKey('space_nav_item_space_alpha')),
-      );
-      await tester.pumpAndSettle();
-      expect(controller.rootModalDepth.value, greaterThan(0));
-      expect(surfaceState.isCovered, isTrue);
-      expect(fakeDriver.visibilityHistory.last, isFalse);
-
-      await tester.tap(
-        find.byKey(const ValueKey('space_safe_mode_menu_space_alpha')),
-      );
+      // 4. Entering Safe Mode spawns SessionRescue workbench & shows HostTrustedOverlay banner.
+      rootState.setSafeMode(true);
       await tester.pumpAndSettle();
       await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 40)),
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
       await tester.pump();
 
-      expect(controller.rootModalDepth.value, 0);
-      expect(gateway.spawnDesktopForceBuiltinCalls, [false, true]);
+      expect(gateway.spawnWorkbenchRescueCalls, [false, true]);
       expect(
-        find.byKey(const ValueKey('safe_mode_banner_space_alpha')),
+        find.byKey(const ValueKey('session_safe_mode_banner')),
         findsOneWidget,
       );
 
       await tester.tap(
-        find.byKey(const ValueKey('exit_safe_mode_button_space_alpha')),
+        find.byKey(const ValueKey('exit_session_safe_mode_button')),
       );
       await tester.pumpAndSettle();
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 40)),
-      );
-      expect(gateway.spawnDesktopForceBuiltinCalls, [false, true, false]);
+      for (var i = 0; i < 4 && gateway.spawnWorkbenchRescueCalls.length < 3; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+      }
+      expect(gateway.spawnWorkbenchRescueCalls, [false, true, false]);
       expect(
-        find.byKey(const ValueKey('safe_mode_banner_space_alpha')),
+        find.byKey(const ValueKey('session_safe_mode_banner')),
         findsNothing,
       );
 
@@ -606,15 +633,18 @@ void main() {
         controller.dispose();
       });
       await tester.pumpWidget(const SizedBox.shrink());
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 30)),
-      );
+      for (var i = 0; i < 4 && fakeDriver.disposedViewIds.isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+      }
       expect(fakeDriver.disposedViewIds, isNotEmpty);
     },
   );
 
   testWidgets(
-    'Members RPC forwards Open maxUses & expiry, revokes grants, and desktop wm.grantMount confirms via trusted modal',
+    'Members RPC forwards Open maxUses & expiry, revokes grants, and wm.grantMount confirms via trusted modal',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -640,17 +670,17 @@ void main() {
       await tester.pumpWidget(ClientGuiApp(controller: controller));
       await tester.pumpAndSettle();
       await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 40)),
+        () => Future<void>.delayed(const Duration(milliseconds: 60)),
       );
 
-      final surfaceState = tester.state<DesktopSurfaceState>(
-        find.byType(DesktopSurface),
+      final rootState = tester.state<SessionRootState>(
+        find.byType(SessionRoot),
       );
-      final dispatcher = surfaceState.dispatcher!;
-      final desktopPid = dispatcher.desktopProc!.pid;
+      final dispatcher = rootState.hostGateway!.rpcDispatcher;
+      final workbenchPid = dispatcher.desktopProc!.pid;
 
       final spawned = (await tester.runAsync(
-        () => dispatcher.dispatch(desktopPid, 'proc.spawn', {
+        () => dispatcher.dispatch(workbenchPid, 'proc.spawn', {
           'appId': 'com.noosalt.members',
         }),
       ))! as Map<String, Object?>;
@@ -679,13 +709,15 @@ void main() {
       expect(gateway.inviteCalls, hasLength(1));
       expect(gateway.inviteCalls.single.audience.kind, GrantAudienceDto.open);
       expect(gateway.inviteCalls.single.audience.maxUses, isNull);
-      expect(gateway.inviteCalls.single.expiresAtUnixSecs, BigInt.from(expirySecs));
+      expect(
+        gateway.inviteCalls.single.expiresAtUnixSecs,
+        BigInt.from(expirySecs),
+      );
 
       await tester.tap(find.byKey(const ValueKey('trusted_invite_done')));
       await tester.pumpAndSettle();
       await inviteFuture;
 
-      // Revoke grant via Members RPC.
       final revokeRes = (await dispatcher.dispatch(
         membersPid,
         'members.revokeGrant',
@@ -699,8 +731,7 @@ void main() {
               as List;
       expect((updatedGrants.single as Map)['lifecycle'], 'revoked');
 
-      // Desktop triggers wm.grantMount -> trusted modal confirms -> mount granted.
-      final mountFuture = dispatcher.dispatch(desktopPid, 'wm.grantMount', {
+      final mountFuture = dispatcher.dispatch(workbenchPid, 'wm.grantMount', {
         'targetPid': membersPid.toInt(),
         'mountPoint': '/space/shared',
         'spaceSubpath': '/docs',
@@ -723,7 +754,7 @@ void main() {
       });
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 30)),
+        () => Future<void>.delayed(const Duration(milliseconds: 40)),
       );
     },
   );

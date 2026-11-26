@@ -13,8 +13,10 @@ import 'package:gui/src/runtime/local_origin_server_io.dart';
 import 'package:gui/src/rust/api/dto.dart';
 import 'package:gui/src/state/workspace_controller.dart';
 import 'package:gui/src/ui/screens/app_modals.dart';
+import 'package:gui/src/ui/screens/file_import.dart';
 import 'package:gui/src/ui/screens/settings_screen.dart';
-import 'package:gui/src/ui/screens/workspace_shell.dart';
+
+const String kPkgAgent = 'com.noosalt.agent';
 
 class _DirectHttpOverrides extends HttpOverrides {}
 
@@ -26,6 +28,7 @@ class _RecordingTransport implements HostProcessTransportDelegate {
   Future<LaunchDescriptor> onChildSpawned(
     LaunchedProcessDto launched, {
     OpenTargetDto? initialTarget,
+    BigInt? callerPid,
   }) async => const LaunchNone();
 
   @override
@@ -215,38 +218,7 @@ class _StandaloneTestGateway implements ClientGateway {
     required BigInt cursor,
   }) => _watchController.stream;
 
-  @override
-  Future<LaunchedProcessDto> procSpawnDesktop({
-    required BigInt nodeId,
-    required String spaceHex,
-    required TargetKindDto target,
-  }) async {
-    final pid = _nextPid;
-    _nextPid += BigInt.one;
-    return LaunchedProcessDto(
-      pid: pid,
-      kind: ProcessKindDto.gui,
-      appId: 'com.noosalt.desktop',
-      name: 'Desktop',
-      scope: DomainKindDto.space,
-      uiKit: true,
-      launchType: LaunchTypeDto.singleton,
-      builtIn: true,
-      treeHashHex: '00',
-      entryPath: '/app/index.html',
-      entryHtml: '<!doctype html><html><head></head><body>Desktop</body></html>',
-      appFiles: const [],
-      mounts: const [],
-      capabilities: const [capWm],
-      httpHosts: const [],
-    );
-  }
-
-  @override
-  Future<LaunchedProcessDto> procSpawnStandaloneApp({
-    required BigInt nodeId,
-    required String appId,
-  }) async {
+  Future<LaunchedProcessDto> makeAgentProcess() async {
     spawnCount++;
     final pid = _nextPid;
     _nextPid += BigInt.one;
@@ -263,7 +235,7 @@ class _StandaloneTestGateway implements ClientGateway {
     return LaunchedProcessDto(
       pid: pid,
       kind: ProcessKindDto.gui,
-      appId: appId,
+      appId: 'com.noosalt.agent',
       name: 'Agent',
       scope: DomainKindDto.home,
       uiKit: true,
@@ -922,7 +894,7 @@ void main() {
         await controller.bootstrap();
         addTearDown(controller.dispose);
 
-        final launched = await controller.procSpawnStandaloneApp(kPkgAgent);
+        final launched = await gateway.makeAgentProcess();
         final transport = _RecordingTransport();
         final mountCallbacks = <List<VfsMountDto>>[];
         final dispatcher = HostRpcDispatcher(
@@ -1042,98 +1014,6 @@ void main() {
         expect(find.byKey(const ValueKey('client_settings_dialog')), findsOneWidget);
         expect(find.byKey(const ValueKey('settings_nav_ai')), findsNothing);
         expect(find.text('AI Models'), findsNothing);
-      },
-    );
-
-    testWidgets(
-      'WorkspaceShell Standalone App drawer survives Space switch and Expand/Collapse with Plan 9 mounts intact',
-      (tester) async {
-        tester.view.physicalSize = const Size(1400, 860);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
-
-        final gateway = _StandaloneTestGateway();
-        addTearDown(gateway.dispose);
-        final controller = WorkspaceController(
-          gateway: gateway,
-          dataDir: '/tmp/noosalt_standalone_drawer_test',
-        );
-        await controller.bootstrap();
-        await controller.selectSpace(gateway.spaces[1]); // Alpha Docs
-        addTearDown(controller.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            home: WorkspaceShell(controller: controller),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        // Toggle Agent drawer open.
-        await tester.tap(
-          find.byKey(const ValueKey('desktop_agent_toggle_button')),
-        );
-        await tester.pumpAndSettle();
-
-        expect(
-          find.byKey(const ValueKey('desktop_agent_drawer_card')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const ValueKey('standalone_context_mount_bar')),
-          findsOneWidget,
-        );
-        expect(gateway.spawnCount, 1);
-
-        // Open floating Context popover and quick-mount Alpha Docs RW in 1 click!
-        await tester.tap(
-          find.byKey(const ValueKey('standalone_context_mount_bar')),
-        );
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('standalone_context_popover')),
-          findsOneWidget,
-        );
-        await tester.tap(
-          find.byKey(const ValueKey('standalone_context_mount_rw_space_alpha')),
-        );
-        await tester.pumpAndSettle();
-        // Close popover by tapping outside barrier
-        await tester.tapAt(const Offset(10, 10));
-        await tester.pumpAndSettle();
-
-        expect(find.text('Alpha Docs'), findsWidgets);
-
-        // Switch active Space from Alpha Docs -> Beta Notes.
-        await tester.tap(
-          find.byKey(const ValueKey('space_nav_item_space_beta')),
-        );
-        await tester.pumpAndSettle();
-
-        // Standalone app process MUST NOT respawn, and Alpha Docs mount MUST remain active!
-        expect(gateway.spawnCount, 1);
-        bool hasAlphaMount() => gateway.mountsByPid.values
-            .expand((m) => m)
-            .any((m) => m.mountPoint == '/ctx/alpha-docs');
-        expect(hasAlphaMount(), isTrue);
-
-        // Expand Standalone App to fullscreen and restore side panel: MUST NEVER respawn or lose mounts!
-        await tester.tap(
-          find.byKey(const ValueKey('standalone_expand_toggle_button')),
-        );
-        await tester.pumpAndSettle();
-        expect(gateway.spawnCount, 1);
-        expect(hasAlphaMount(), isTrue);
-
-        await tester.tap(
-          find.byKey(const ValueKey('standalone_expand_toggle_button')),
-        );
-        await tester.pumpAndSettle();
-        expect(gateway.spawnCount, 1);
-        expect(hasAlphaMount(), isTrue);
       },
     );
   });

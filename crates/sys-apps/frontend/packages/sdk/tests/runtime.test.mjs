@@ -448,7 +448,7 @@ test("native loopback transport uses binary framing, X-Noosalt-Token, replaceSta
       rpcUrl: "/_noosalt/rpc",
       eventsUrl: "ws://localhost:43210/_noosalt/events",
       rpcToken: "secret-rpc-token",
-      meta: { pid: 12, appId: "com.noosalt.desktop" },
+      meta: { pid: 12, appId: "com.noosalt.workbench" },
     },
     fetchImpl: mockFetch,
     webSocketFactory: (url) => {
@@ -1060,4 +1060,124 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
   assert.deepEqual(seen[1].payload, [5, 6]);
   assert.equal(seen[4].binaryKey, "data");
   assert.deepEqual(seen[4].payload, [7, 8]);
+});
+
+test("stageAttachNonce posts upward MessageChannel to window.parent and wires compositor/wm/spaces/lifecycle/nav/host APIs", async () => {
+  const port1 = createMockPort("stage-p1");
+  const port2 = { tag: "stage-p2" };
+  const parentPosted = [];
+
+  const customParent = {
+    postMessage(data, targetOrigin, transferables) {
+      parentPosted.push({ data, targetOrigin, transferables });
+    },
+  };
+  const listeners = new Map();
+  const win = {
+    parent: customParent,
+    top: customParent,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+  };
+  const doc = {
+    documentElement: { dataset: {}, lang: "", appendChild() {} },
+    head: { appendChild() {} },
+    getElementById() {
+      return null;
+    },
+    createElement(tag) {
+      return { tagName: tag.toUpperCase(), id: "", textContent: "" };
+    },
+  };
+  const stageApi = installNoosaltRuntime({
+    globalTarget: {},
+    win,
+    doc,
+    stageAttachNonce: "stage-nonce-xyz",
+    messageChannelFactory: () => ({ port1, port2 }),
+  });
+
+  assert.equal(parentPosted.length, 1);
+  assert.deepEqual(parentPosted[0].data, {
+    type: "noosalt:stage-attach",
+    attachNonce: "stage-nonce-xyz",
+  });
+  assert.deepEqual(parentPosted[0].transferables, [port2]);
+
+  port1.respond({
+    type: "noosalt:init",
+    meta: { pid: 1, appId: "com.noosalt.workbench" },
+  });
+  await stageApi.ready();
+
+  // Compositor + WM + Spaces + Lifecycle + Nav + Host + Domain-scoped pkg.listInstalled
+  const compEvents = [];
+  stageApi.compositor.subscribe((ev) => compEvents.push(ev));
+  port1.respond({
+    event: "compositor-event",
+    payload: {
+      kind: "viewport_changed",
+      viewport: {
+        width: 1280,
+        height: 800,
+        safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
+        formFactor: "desktop",
+        viewportRevision: 1,
+        controlEpoch: 2,
+      },
+    },
+  });
+  assert.equal(compEvents.length, 1);
+  assert.equal(compEvents[0].kind, "viewport_changed");
+
+  const snapP = stageApi.wm.snapshot();
+  await Promise.resolve();
+  assert.equal(port1.sent[0].payload.method, "wm.snapshot");
+  port1.respond({
+    id: port1.sent[0].payload.id,
+    ok: true,
+    result: { wmSeq: 3, instances: [] },
+  });
+  assert.deepEqual(await snapP, { wmSeq: 3, instances: [] });
+
+  const listP = stageApi.pkg.listInstalled({ spaceHex: "aa".repeat(32) });
+  await Promise.resolve();
+  assert.equal(port1.sent[1].payload.method, "pkg.listInstalled");
+  assert.deepEqual(port1.sent[1].payload.params, { spaceHex: "aa".repeat(32) });
+  port1.respond({ id: port1.sent[1].payload.id, ok: true, result: [] });
+  assert.deepEqual(await listP, []);
+
+  // Before-suspend callback triggers lifecycle.ackSuspend
+  let checkpointed = false;
+  stageApi.lifecycle.onBeforeSuspend(async () => {
+    checkpointed = true;
+  });
+  port1.respond({
+    event: "lifecycle-before-suspend",
+    suspendReqId: "susp-7",
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(checkpointed, true);
+  assert.equal(port1.sent[2].payload.method, "lifecycle.ackSuspend");
+  assert.deepEqual(port1.sent[2].payload.params, { suspendReqId: "susp-7" });
+
+  // Nav back & host action
+  let backed = false;
+  stageApi.nav.onBack(() => {
+    backed = true;
+  });
+  port1.respond({ event: "nav-back" });
+  assert.equal(backed, true);
+
+  const secP = stageApi.host.openSecurityAction("create_space");
+  await Promise.resolve();
+  assert.equal(port1.sent[3].payload.method, "host.openSecurityAction");
+  assert.deepEqual(port1.sent[3].payload.params, { action: "create_space" });
+  port1.respond({ id: port1.sent[3].payload.id, ok: true, result: null });
+  await secP;
 });
