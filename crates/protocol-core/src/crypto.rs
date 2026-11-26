@@ -13,7 +13,7 @@ use hpke::kem::X25519HkdfSha256;
 use hpke::rand_core::SeedableRng;
 use hpke::{Deserializable, Kem, OpModeR, OpModeS, Serializable};
 use sha2::Sha256;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::blob_compression::ChunkLogicalLen;
 use crate::cbor::{Decoder, Encoder, WireValue};
@@ -27,8 +27,52 @@ pub const AEAD_TAG_BYTES: usize = 16;
 pub const MAX_AEAD_CIPHERTEXT_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_HPKE_CIPHERTEXT_BYTES: usize = 4 * 1024 * 1024 + 64;
 
+/// Unrolled volatile zeroization for 32-byte key material (identical security to
+/// `Zeroizing<[u8; 32]>` without byte-loop unwinding overhead during symbolic verification).
+#[inline]
+fn zeroize_bytes32(buf: &mut [u8; 32]) {
+    buf[0].zeroize();
+    buf[1].zeroize();
+    buf[2].zeroize();
+    buf[3].zeroize();
+    buf[4].zeroize();
+    buf[5].zeroize();
+    buf[6].zeroize();
+    buf[7].zeroize();
+    buf[8].zeroize();
+    buf[9].zeroize();
+    buf[10].zeroize();
+    buf[11].zeroize();
+    buf[12].zeroize();
+    buf[13].zeroize();
+    buf[14].zeroize();
+    buf[15].zeroize();
+    buf[16].zeroize();
+    buf[17].zeroize();
+    buf[18].zeroize();
+    buf[19].zeroize();
+    buf[20].zeroize();
+    buf[21].zeroize();
+    buf[22].zeroize();
+    buf[23].zeroize();
+    buf[24].zeroize();
+    buf[25].zeroize();
+    buf[26].zeroize();
+    buf[27].zeroize();
+    buf[28].zeroize();
+    buf[29].zeroize();
+    buf[30].zeroize();
+    buf[31].zeroize();
+}
+
 #[derive(Clone)]
-pub struct SymmetricKey(Zeroizing<[u8; 32]>);
+pub struct SymmetricKey([u8; 32]);
+
+impl Drop for SymmetricKey {
+    fn drop(&mut self) {
+        zeroize_bytes32(&mut self.0);
+    }
+}
 
 impl fmt::Debug for SymmetricKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -37,18 +81,18 @@ impl fmt::Debug for SymmetricKey {
 }
 
 impl SymmetricKey {
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(Zeroizing::new(bytes))
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 
-    pub fn expose_secret(&self) -> &[u8; 32] {
+    pub const fn expose_secret(&self) -> &[u8; 32] {
         &self.0
     }
 }
 
 impl PartialEq for SymmetricKey {
     fn eq(&self, other: &Self) -> bool {
-        blake3::Hash::from_bytes(*self.0) == blake3::Hash::from_bytes(*other.0)
+        blake3::Hash::from_bytes(self.0) == blake3::Hash::from_bytes(other.0)
     }
 }
 impl Eq for SymmetricKey {}
@@ -97,6 +141,11 @@ impl DomainIndexKey {
             domain,
             key: SymmetricKey::from_bytes(bytes),
         }
+    }
+
+    #[cfg(kani)]
+    pub fn from_raw_for_kani(domain: AccessDomainId, bytes: [u8; 32]) -> Self {
+        Self::from_derived_bytes(domain, bytes)
     }
 
     /// Cryptographically derives a domain-separated `DomainIndexKey` from a `PhaseSecret`,

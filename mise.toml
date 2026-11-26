@@ -148,11 +148,13 @@ depends = ["build-web"]
 run = "wrangler deploy"
 
 [tasks.check-kani]
-description = "Run Kani bounded symbolic proofs for protocol-core, replica-kernel, and space-vfs"
+description = "Run parallel Kani bounded symbolic proofs (including Dolev-Yao stubbing) across L0-L3 and space-vfs"
 run = [
-  "cargo kani -p protocol-core",
-  "cargo kani -p replica-kernel",
-  "cargo kani -p space-vfs",
+  "cargo kani -p protocol-core -j --output-format=terse",
+  "cargo kani -p replica-kernel -j --output-format=terse -Z stubbing",
+  "cargo kani -p node-substrate -j --output-format=terse",
+  "cargo kani -p peer-fabric -j --output-format=terse",
+  "cargo kani -p space-vfs -j --output-format=terse",
 ]
 
 [tasks.check-code-mutations]

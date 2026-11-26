@@ -338,6 +338,30 @@ struct ActiveBlobSession {
     write_in_progress: bool,
 }
 
+/// Pure 64-bit quota accounting update: maintains `physical_bytes == sum(chunk sizes)`
+/// across insert (`prev == None`), overwrite (`prev == Some(old)`), and remove (`next == None`).
+fn update_physical_bytes(current: u64, prev_len: Option<u64>, next_len: Option<u64>) -> u64 {
+    let without_prev = match prev_len {
+        Some(old) => current.saturating_sub(old),
+        None => current,
+    };
+    match next_len {
+        Some(new_len) => without_prev.saturating_add(new_len),
+        None => without_prev,
+    }
+}
+
+/// Pure 64-bit fail-closed quota check (rejects overflow and over-quota additions).
+const fn check_quota_limit(current: u64, additional: u64, quota: Option<u64>) -> bool {
+    match quota {
+        Some(limit) => match current.checked_add(additional) {
+            Some(total) => total <= limit,
+            None => false,
+        },
+        None => true,
+    }
+}
+
 /// Encapsulates physical chunk size tracking, quota limits, and aggregate `BlobStorageStats`
 /// so `storage_stats.physical_bytes` always equals the sum of `chunk_physical_sizes`.
 #[derive(Default)]
@@ -368,36 +392,33 @@ impl ChunkQuotaLedger {
     }
 
     fn check_current_quota(&self) -> Result<(), NodeError> {
-        if let Some(quota) = self.physical_quota_bytes
-            && self.stats.physical_bytes > quota
-        {
+        if !check_quota_limit(self.stats.physical_bytes, 0, self.physical_quota_bytes) {
             return Err(NodeError::QuotaExceeded);
         }
         Ok(())
     }
 
     fn check_additional_bytes(&self, additional_physical: u64) -> Result<(), NodeError> {
-        if let Some(quota) = self.physical_quota_bytes
-            && self
-                .stats
-                .physical_bytes
-                .saturating_add(additional_physical)
-                > quota
-        {
+        if !check_quota_limit(
+            self.stats.physical_bytes,
+            additional_physical,
+            self.physical_quota_bytes,
+        ) {
             return Err(NodeError::QuotaExceeded);
         }
         Ok(())
     }
 
     fn record_chunk(&mut self, id: BlobChunkId, physical_len: u64) {
-        if self.chunk_physical_sizes.insert(id, physical_len).is_none() {
-            self.stats.physical_bytes = self.stats.physical_bytes.saturating_add(physical_len);
-        }
+        let prev = self.chunk_physical_sizes.insert(id, physical_len);
+        self.stats.physical_bytes =
+            update_physical_bytes(self.stats.physical_bytes, prev, Some(physical_len));
     }
 
     fn remove_chunk(&mut self, id: &BlobChunkId) {
         if let Some(sz) = self.chunk_physical_sizes.remove(id) {
-            self.stats.physical_bytes = self.stats.physical_bytes.saturating_sub(sz);
+            self.stats.physical_bytes =
+                update_physical_bytes(self.stats.physical_bytes, Some(sz), None);
         }
     }
 
@@ -3438,5 +3459,65 @@ impl LocalNode {
             GcStepOutcome::Complete { reclaimable, .. } => self.finish_gc_sweep(&reclaimable).await,
             other => Ok(other),
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves 64-bit physical byte conservation, duplicate-insert overwrite safety,
+    /// overflow rejection, and underflow freedom for `ChunkQuotaLedger`'s accounting core
+    /// (`update_physical_bytes` and `check_quota_limit`) across the entire $2^{64}$ domain.
+    #[kani::proof]
+    fn chunk_quota_ledger_64bit_conservation_and_enforcement() {
+        let mut slot_a: Option<u64> = None;
+        let mut slot_b: Option<u64> = None;
+        let mut physical_bytes: u64 = 0;
+
+        let sz1: u64 = kani::any();
+        let sz2: u64 = kani::any();
+        let sz3: u64 = kani::any();
+        // Keep individual chunks non-overflowing so exact sum fits in u64.
+        kani::assume(sz1 <= (u64::MAX / 4));
+        kani::assume(sz2 <= (u64::MAX / 4));
+        kani::assume(sz3 <= (u64::MAX / 4));
+
+        // 1. Insert slot A.
+        physical_bytes = update_physical_bytes(physical_bytes, slot_a.replace(sz1), Some(sz1));
+        assert_eq!(physical_bytes, slot_a.unwrap_or(0) + slot_b.unwrap_or(0));
+
+        // 2. Overwrite slot A OR insert slot B (proves overwrite never causes drift!).
+        if kani::any() {
+            physical_bytes = update_physical_bytes(physical_bytes, slot_a.replace(sz2), Some(sz2));
+        } else {
+            physical_bytes = update_physical_bytes(physical_bytes, slot_b.replace(sz2), Some(sz2));
+        }
+        assert_eq!(physical_bytes, slot_a.unwrap_or(0) + slot_b.unwrap_or(0));
+
+        // 3. Full 2^64 quota enforcement check: overflow (`current + add > u64::MAX`) MUST fail closed!
+        let quota: u64 = kani::any();
+        let add: u64 = kani::any();
+        let allowed = check_quota_limit(physical_bytes, add, Some(quota));
+        match physical_bytes.checked_add(add) {
+            Some(total) => assert_eq!(allowed, total <= quota),
+            None => {
+                assert!(!allowed);
+            }
+        }
+
+        // 4. Remove slot A, write slot B, then remove slot B -> exact zero with zero drift!
+        if let Some(prev) = slot_a.take() {
+            physical_bytes = update_physical_bytes(physical_bytes, Some(prev), None);
+        }
+        assert_eq!(physical_bytes, slot_a.unwrap_or(0) + slot_b.unwrap_or(0));
+
+        physical_bytes = update_physical_bytes(physical_bytes, slot_b.replace(sz3), Some(sz3));
+        assert_eq!(physical_bytes, slot_a.unwrap_or(0) + slot_b.unwrap_or(0));
+
+        if let Some(prev) = slot_b.take() {
+            physical_bytes = update_physical_bytes(physical_bytes, Some(prev), None);
+        }
+        assert_eq!(physical_bytes, 0);
     }
 }

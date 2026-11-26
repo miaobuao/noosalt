@@ -2,14 +2,17 @@
 
 use libfuzzer_sys::fuzz_target;
 use peer_fabric::{
-    DropEnvelopeV1, DropStreamFrame, DropUserEnvelopeV1, DurableAckV1, GossipFrameV1,
-    PeerLinkReq, PeerLinkResp,
+    DropEnvelopeV1, DropStreamFrame, DropUserEnvelopeV1, DurableAckV1, GossipFrameV1, PeerLinkReq,
+    PeerLinkResp,
 };
-use protocol_core::{BlobCompressionV1, WireValue, decompress_blob_chunk_exact};
+use protocol_core::{
+    BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1, ChunkLogicalLen, WireValue,
+    compress_blob_chunk, decompress_blob_chunk_exact, split_fastcdc,
+};
 use replica_kernel::{
-    CipherObjectV1, DomainControlRecordV1, DomainInvitationV1, InvitationWireReq,
-    InvitationWireResp, PairingWireReq, PairingWireResp, RecoveryWireReq, RecoveryWireResp,
-    SignedRecordV1, UserControlRecordV1,
+    CipherObjectV1, DomainControlRecordV1, DomainInvitationV1, EncryptedRecoveryCard,
+    InvitationWireReq, InvitationWireResp, PairingWireReq, PairingWireResp, RecoveryWireReq,
+    RecoveryWireResp, SignedRecordV1, UserControlRecordV1,
 };
 
 fn check_canonical<T: WireValue>(data: &[u8]) {
@@ -46,13 +49,37 @@ fuzz_target!(|data: &[u8]| {
     check_canonical::<DropEnvelopeV1>(data);
     check_canonical::<DropUserEnvelopeV1>(data);
 
+    // Encrypted recovery card binary/armor parsing must never panic and must roundtrip canonically.
+    if let Ok(card) = EncryptedRecoveryCard::from_bytes_or_armor(data) {
+        let re = card.to_bytes();
+        assert!(EncryptedRecoveryCard::from_bytes(&re).ok() == Some(card));
+    }
+
+    // FastCDC + Zstd roundtrip invariant on arbitrary payloads.
+    if !data.is_empty() && data.len() <= 65_536 {
+        let splits = split_fastcdc(data);
+        let mut cursor = 0usize;
+        for sp in splits {
+            assert_eq!(sp.offset(), cursor);
+            let slice = &data[sp.offset()..sp.offset() + sp.length()];
+            cursor += sp.length();
+            let comp = compress_blob_chunk(
+                slice,
+                BlobCompressionPolicy::Auto(BlobCompressionPreset::Fast),
+            );
+            let plain =
+                decompress_blob_chunk_exact(comp.codec(), comp.as_bytes(), sp.logical_len())
+                    .expect("valid roundtrip");
+            assert_eq!(plain.as_slice(), slice);
+        }
+        assert_eq!(cursor, data.len());
+    }
+
     // Bounded zstd decompression must never panic or expand beyond expected_len.
     if data.len() >= 2 {
-        let expected_len = u32::from(data[0]) * 64 + u32::from(data[1]);
-        let _ = decompress_blob_chunk_exact(
-            BlobCompressionV1::Zstd,
-            &data[2..],
-            expected_len,
-        );
+        let raw_len = u32::from(data[0]) * 64 + u32::from(data[1]);
+        if let Ok(expected_len) = ChunkLogicalLen::try_from_u32(raw_len) {
+            let _ = decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &data[2..], expected_len);
+        }
     }
 });

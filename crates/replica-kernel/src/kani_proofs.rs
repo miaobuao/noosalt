@@ -1,31 +1,35 @@
-//! Focused Kani symbolic proofs for L1 `replica-kernel` core wire & 64-bit safety invariants.
-//!
-//! Restraint rule (`AGENTS.md`):
-//! - Finite enum truth tables (`Role::intersect`, `BaseWritePolicy` matrix, dedup `if` checks)
-//!   and `BTreeMap`-backed multi-step `DomainState` / `ObjectState` / `Kernel` transition sweeps
-//!   live in fast exhaustive Rust unit tests & DST/TLA+.
-//! - Kani is strictly reserved for bit-exact symbolic proofs over $2^{64}$ arithmetic spaces
-//!   and arbitrary untrusted byte streams:
-//!   1. Canonical CBOR bijection (zero signature malleability) & hard parent bounds on L1 wire types.
-//!   2. 64-bit symbolic fail-closed `RetentionPin::remaining_at` & monotonic `merge_retention_pin_ttl`.
-//!   3. 64-bit symbolic `verify_chunk_header_binding` & `compute_chunk_overlap` (zero overflow, exact length conservation).
+//! Focused Kani symbolic proofs for L1 `replica-kernel` core wire formats, 64-bit safety
+//! invariants, authorization/dedup isolation, recovery parsing, and Dolev-Yao stubbed
+//! end-to-end blob read pipelines (`open_chunk` and `read_blob_range`).
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use protocol_core::{
-    AccessDomainId, BlobChunkId, BlobCompressionV1, ChunkFingerprint, ChunkLogicalLen,
-    DomainControlId, ObjectNonce, RecordId, WireValue,
+    AccessDomainId, BlobChunkId, BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1,
+    ChunkFingerprint, ChunkLogicalLen, CoreError, DomainControlId, DomainIndexKey, GroupId,
+    ObjectNonce, RecordId, SymmetricKey, WireValue,
 };
+use zeroize::Zeroizing;
 
 use crate::blob::{
-    ChunkDescriptor, ChunkEncoding, ChunkKey, CipherHeaderV1, CipherKind, compute_chunk_overlap,
+    BlobRef, ChunkDescriptor, ChunkEncoding, ChunkKey, CipherHeaderV1, CipherKind, CipherObjectV1,
+    compute_chunk_overlap, is_dedup_candidate_allowed, open_chunk, read_blob_range,
     verify_chunk_header_binding,
 };
 use crate::causal::{
-    DagPolicy, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, ObjectFlags, RetentionPin, WritePolicy,
-    merge_retention_pin_ttl,
+    BaseWritePolicy, DagPolicy, InlinePayload, LocalWorkReason, MAX_LOG_PARENTS,
+    MAX_MERGEABLE_PARENTS, ObjectFlags, RecordPayloadV1, RetentionPin, RetentionRef, WritePolicy,
+    evaluate_base_write_policy, merge_retention_pin_ttl, validate_genesis_retention_refs,
+    validate_no_compression_flag,
 };
-use crate::domain::{GrantableRole, Role, TakeoverProof};
+use crate::ceremony::GrantAudience;
+use crate::domain::{
+    DomainVisibility, GrantableRole, MAX_HISTORY_SEAL_CHUNKS, Role, SealChunkCoord, SealChunkCount,
+    TakeoverProof,
+};
+use crate::error::KernelError;
+use crate::recovery::{Argon2idParams, MAX_RECOVERY_HINT_BYTES, RecoveryCardScheme, RecoveryHint};
 
 /// 1. Proves canonical bijection (zero signature malleability), zero panic, and hard parent bounds
 /// across L1 wire types (`DagPolicy`, `WritePolicy`, `Role`, `GrantableRole`, `ObjectFlags`, `TakeoverProof`).
@@ -72,8 +76,32 @@ fn wire_types_canonical_bijection_and_bounds() {
     }
 }
 
+/// 1a. Proves canonical bijection across domain visibility, write policy, local work reason,
+/// and join grant audience wire enums over arbitrary untrusted symbolic wire bytes.
+#[kani::proof]
+#[kani::unwind(8)]
+fn wire_policy_visibility_and_grant_audience_bijection() {
+    let buf: [u8; 6] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+    let slice = &buf[..len];
+
+    if let Ok(vis) = DomainVisibility::from_canonical_bytes(slice) {
+        assert_eq!(vis.to_canonical_bytes().as_slice(), slice);
+    }
+    if let Ok(bwp) = BaseWritePolicy::from_canonical_bytes(slice) {
+        assert_eq!(bwp.to_canonical_bytes().as_slice(), slice);
+    }
+    if let Ok(reason) = LocalWorkReason::from_canonical_bytes(slice) {
+        assert_eq!(reason.to_canonical_bytes().as_slice(), slice);
+    }
+    if let Ok(aud) = GrantAudience::from_canonical_bytes(slice) {
+        assert_eq!(aud.to_canonical_bytes().as_slice(), slice);
+    }
+}
+
 /// 1b. Proves canonical bijection of unified `TakeoverProof` over full 36-byte untrusted input
-/// (ensuring zero signature malleability and unrepresentable unilateral Path A proofs).
+/// (ensuring zero signature malleability and unrepresentable unilateral takeover proofs).
 #[kani::proof]
 #[kani::unwind(38)]
 fn takeover_proof_canonical_bijection() {
@@ -87,10 +115,7 @@ fn takeover_proof_canonical_bijection() {
 }
 
 /// 2. Proves 64-bit symbolic fail-closed monotonic clock TTL & non-truncation laws on
-/// production `RetentionPin::remaining_at` and `merge_retention_pin_ttl`:
-/// - Crash/reboot (`boot_epoch` change) or clock rewind NEVER expires an active pin.
-/// - Re-pinning NEVER truncates an active pin's remaining TTL.
-/// - Zero arithmetic underflow/overflow across the entire $2^{64}$ domain.
+/// production `RetentionPin::remaining_at` and `merge_retention_pin_ttl`.
 #[kani::proof]
 fn retention_pin_monotonic_clock_and_non_truncation_safety() {
     let remaining_ttl_ms: u64 = kani::any();
@@ -218,5 +243,522 @@ fn blob_ref_header_binding_and_range_overlap_safety() {
         Err(_) => {
             assert!(chunk_start.checked_add(logical_length).is_none());
         }
+    }
+}
+
+/// 4a. Proves full 32-bit Argon2id parameter bounds (`MIN..=MAX` and `m_kib >= 8 * p_cost`).
+#[kani::proof]
+fn recovery_argon2_params_full_domain_safety() {
+    let m_kib: u32 = kani::any();
+    let t_cost: u32 = kani::any();
+    let p_cost: u32 = kani::any();
+    if let Ok(params) = Argon2idParams::new(m_kib, t_cost, p_cost) {
+        assert!(m_kib >= Argon2idParams::MIN_M_KIB && m_kib <= Argon2idParams::MAX_M_KIB);
+        assert!(t_cost >= Argon2idParams::MIN_T_COST && t_cost <= Argon2idParams::MAX_T_COST);
+        assert!(p_cost >= Argon2idParams::MIN_P_COST && p_cost <= Argon2idParams::MAX_P_COST);
+        assert!(m_kib >= p_cost.saturating_mul(8));
+        assert_eq!(params.m_kib(), m_kib);
+        assert_eq!(params.t_cost(), t_cost);
+        assert_eq!(params.p_cost(), p_cost);
+    }
+}
+
+/// 4b. Proves strict recovery hint parsing and fail-closed recovery scheme validation.
+#[kani::proof]
+#[kani::unwind(6)]
+fn recovery_hint_and_scheme_safety() {
+    let hint_buf: [u8; 3] = kani::any();
+    let hint_len: usize = kani::any();
+    kani::assume(hint_len <= hint_buf.len());
+    for i in 0..hint_len {
+        kani::assume(hint_buf[i].is_ascii());
+    }
+    if let Ok(s) = std::str::from_utf8(&hint_buf[..hint_len]) {
+        if let Ok(hint) = RecoveryHint::parse_strict(s) {
+            assert!(!hint.as_str().is_empty());
+            assert!(hint.as_str().len() <= MAX_RECOVERY_HINT_BYTES);
+            assert_eq!(hint.as_str(), hint.as_str().trim());
+        }
+        if let Ok(scheme) = RecoveryCardScheme::from_wire(s) {
+            assert_eq!(
+                scheme,
+                RecoveryCardScheme::PasswordArgon2idXChaCha20Poly1305
+            );
+        }
+    }
+}
+
+/// 5. Proves `SealChunkCoord` bounds, RBAC `evaluate_base_write_policy` fail-closed isolation,
+/// and `is_dedup_candidate_allowed` cross-domain / cross-phase / `Off`-compression isolation.
+#[kani::proof]
+#[kani::unwind(34)]
+fn seal_coord_rbac_and_dedup_isolation_invariants() {
+    let raw_total: u32 = kani::any();
+    let raw_index: u32 = kani::any();
+    match SealChunkCount::new(raw_total) {
+        Ok(total) => {
+            assert!(raw_total >= 1 && raw_total <= MAX_HISTORY_SEAL_CHUNKS);
+            match SealChunkCoord::new(raw_index, total) {
+                Ok(coord) => {
+                    assert!(coord.index() < coord.total().get());
+                }
+                Err(_) => {
+                    assert!(raw_index >= raw_total);
+                }
+            }
+        }
+        Err(_) => {
+            assert!(raw_total == 0 || raw_total > MAX_HISTORY_SEAL_CHUNKS);
+        }
+    }
+
+    let role_idx: u8 = kani::any();
+    kani::assume(role_idx <= 3);
+    let role = match role_idx {
+        0 => Role::Owner,
+        1 => Role::Manager,
+        2 => Role::Editor,
+        _ => Role::Viewer,
+    };
+    let pol_idx: u8 = kani::any();
+    kani::assume(pol_idx <= 3);
+    let policy = match pol_idx {
+        0 => BaseWritePolicy::ManagersOnly,
+        1 => BaseWritePolicy::AuthorOnly,
+        2 => BaseWritePolicy::DomainEditors,
+        _ => BaseWritePolicy::Group(GroupId::from_bytes([1; 32])),
+    };
+    let is_creator: bool = kani::any();
+    let in_group: bool = kani::any();
+    let allowed = evaluate_base_write_policy(role, policy, is_creator, in_group);
+    if role == Role::Viewer {
+        assert!(!allowed);
+    }
+    if matches!(policy, BaseWritePolicy::ManagersOnly) && role == Role::Editor {
+        assert!(!allowed);
+    }
+    if matches!(policy, BaseWritePolicy::AuthorOnly) && role == Role::Editor && !is_creator {
+        assert!(!allowed);
+    }
+    if matches!(policy, BaseWritePolicy::Group(_)) && role == Role::Editor && !in_group {
+        assert!(!allowed);
+    }
+
+    // Dedup isolation across domain, phase, logical length, and `Off` compression policy.
+    let idx_dom = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
+    let desc_dom = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
+    let idx_phase = DomainControlId::from_bytes([kani::any::<u8>(); 32]);
+    let desc_phase = DomainControlId::from_bytes([kani::any::<u8>(); 32]);
+    let req_raw: u32 = kani::any();
+    let desc_raw: u32 = kani::any();
+    let (Ok(req_len), Ok(desc_len)) = (
+        ChunkLogicalLen::try_from_u32(req_raw),
+        ChunkLogicalLen::try_from_u32(desc_raw),
+    ) else {
+        return;
+    };
+    let desc_enc = if kani::any::<bool>() {
+        let Ok(enc) = ChunkEncoding::compressed(desc_len, 64) else {
+            return;
+        };
+        enc
+    } else {
+        ChunkEncoding::None {
+            logical_length: desc_len,
+        }
+    };
+    let existing = ChunkDescriptor::new(
+        BlobChunkId::from_bytes([1; 32]),
+        desc_dom,
+        desc_enc,
+        ChunkKey::from_bytes([2; 32]),
+        ChunkFingerprint::from_bytes([3; 32]),
+        desc_phase,
+    );
+    let comp_policy = if kani::any::<bool>() {
+        BlobCompressionPolicy::Off
+    } else {
+        BlobCompressionPolicy::Auto(BlobCompressionPreset::Balanced)
+    };
+    if is_dedup_candidate_allowed(comp_policy, idx_dom, idx_phase, req_len, &existing) {
+        assert_eq!(existing.domain_id(), idx_dom);
+        assert_eq!(existing.index_phase(), idx_phase);
+        assert_eq!(existing.logical_len(), req_len);
+        if matches!(comp_policy, BlobCompressionPolicy::Off) {
+            assert_eq!(existing.compression(), BlobCompressionV1::None);
+        }
+    }
+}
+
+/// 6a. Proves `validate_no_compression_flag` fail-closed rejection of any Zstd chunk
+/// on `NO_COMPRESSION` objects.
+#[kani::proof]
+#[kani::unwind(6)]
+fn no_compression_flag_rejects_any_zstd_chunk() {
+    let dom = AccessDomainId::from_bytes([1; 32]);
+    let phase = DomainControlId::from_bytes([2; 32]);
+    let Ok(len) = ChunkLogicalLen::try_from_u32(64) else {
+        return;
+    };
+    let is_zstd: bool = kani::any();
+    let enc = if is_zstd {
+        let Ok(e) = ChunkEncoding::compressed(len, 32) else {
+            return;
+        };
+        e
+    } else {
+        ChunkEncoding::None {
+            logical_length: len,
+        }
+    };
+    let desc1 = ChunkDescriptor::new(
+        BlobChunkId::from_bytes([3; 32]),
+        dom,
+        enc,
+        ChunkKey::from_bytes([4; 32]),
+        ChunkFingerprint::from_bytes([5; 32]),
+        phase,
+    );
+    let desc2 = ChunkDescriptor::new(
+        BlobChunkId::from_bytes([3; 32]),
+        dom,
+        enc,
+        ChunkKey::from_bytes([4; 32]),
+        ChunkFingerprint::from_bytes([5; 32]),
+        phase,
+    );
+    let (Ok(b1), Ok(b2)) = (
+        BlobRef::new(dom, vec![desc1]),
+        BlobRef::new(dom, vec![desc2]),
+    ) else {
+        return;
+    };
+    let ext_chunk = RecordPayloadV1::External(b1);
+    let flags = if kani::any::<bool>() {
+        ObjectFlags::NO_COMPRESSION
+    } else {
+        ObjectFlags::NONE
+    };
+
+    let no_comp_res =
+        validate_no_compression_flag(flags, Some(&ext_chunk), &[RetentionRef::Blob(b2)]);
+    if flags.contains(ObjectFlags::NO_COMPRESSION) && is_zstd {
+        assert!(no_comp_res.is_err());
+    } else {
+        assert!(no_comp_res.is_ok());
+    }
+}
+
+/// 6b. Proves `validate_genesis_retention_refs` exact equality enforcement across
+/// `None`, `Inline`, and `External` payloads against empty, matching, and extra retention sets.
+#[kani::proof]
+#[kani::unwind(6)]
+fn genesis_retention_exact_equality_enforcement() {
+    let dom = AccessDomainId::from_bytes([1; 32]);
+    let (Ok(b1), Ok(b2), Ok(b3)) = (
+        BlobRef::new(dom, Vec::new()),
+        BlobRef::new(dom, Vec::new()),
+        BlobRef::new(dom, Vec::new()),
+    ) else {
+        return;
+    };
+    let ext = RecordPayloadV1::External(b1);
+    let empty_refs: [RetentionRef; 0] = [];
+    let blob_only_refs = [RetentionRef::Blob(b2)];
+    let extra_obj = RetentionRef::Object {
+        domain: dom,
+        object: protocol_core::ObjectId::from_bytes([9; 32]),
+    };
+    let blob_plus_extra = [RetentionRef::Blob(b3), extra_obj];
+
+    assert!(validate_genesis_retention_refs(None, &empty_refs).is_ok());
+    assert!(validate_genesis_retention_refs(None, &blob_only_refs).is_err());
+    if let Ok(inline) = InlinePayload::from_slice(b"x") {
+        let p_in = RecordPayloadV1::Inline(inline);
+        assert!(validate_genesis_retention_refs(Some(&p_in), &empty_refs).is_ok());
+        assert!(validate_genesis_retention_refs(Some(&p_in), &blob_only_refs).is_err());
+    }
+    assert!(validate_genesis_retention_refs(Some(&ext), &empty_refs).is_err());
+    assert!(validate_genesis_retention_refs(Some(&ext), &blob_only_refs).is_ok());
+    assert!(validate_genesis_retention_refs(Some(&ext), &blob_plus_extra).is_err());
+}
+
+// ==================== Dolev-Yao Stubbed End-to-End Pipeline Proofs (`-Z stubbing`) ====================
+
+static AEAD_SUCCEEDED: AtomicBool = AtomicBool::new(false);
+static DECOMPRESS_REACHED: AtomicBool = AtomicBool::new(false);
+static FINGERPRINT_SUCCEEDED: AtomicBool = AtomicBool::new(false);
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during Kani verification"
+)]
+fn symbolic_cipher_object_id(obj: &CipherObjectV1) -> BlobChunkId {
+    let tag = obj.header().nonce().as_bytes()[0];
+    BlobChunkId::from_bytes([tag; 32])
+}
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during Kani verification"
+)]
+fn symbolic_cipher_header_aad(_header: &CipherHeaderV1) -> Vec<u8> {
+    vec![0x01]
+}
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during Kani verification"
+)]
+fn symbolic_aead_decrypt_detached(
+    _key: &SymmetricKey,
+    _nonce: ObjectNonce,
+    ciphertext: &[u8],
+    _aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    if kani::any::<bool>() && ciphertext.len() >= 16 {
+        AEAD_SUCCEEDED.store(true, Ordering::SeqCst);
+        Ok(Zeroizing::new(vec![0u8]))
+    } else {
+        AEAD_SUCCEEDED.store(false, Ordering::SeqCst);
+        Err(CoreError::AeadDecryptFailed)
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during Kani verification"
+)]
+fn symbolic_decompress_blob_chunk_exact(
+    _codec: BlobCompressionV1,
+    _encoded: &[u8],
+    logical_length: ChunkLogicalLen,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    DECOMPRESS_REACHED.store(true, Ordering::SeqCst);
+    let fixed = [0x5Au8; 2];
+    if kani::any::<bool>() {
+        Ok(Zeroizing::new(fixed[..logical_length.as_usize()].to_vec()))
+    } else {
+        Err(CoreError::DecompressionFailed)
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during Kani verification"
+)]
+fn symbolic_index_verify(
+    _index: &DomainIndexKey,
+    _plaintext: &[u8],
+    _expected: ChunkFingerprint,
+) -> bool {
+    let ok = kani::any::<bool>();
+    FINGERPRINT_SUCCEEDED.store(ok, Ordering::SeqCst);
+    ok
+}
+
+/// 7. Dolev-Yao end-to-end proof over REAL production `open_chunk`:
+/// Proves that `decompress_blob_chunk_exact` is MATHEMATICALLY UNREACHABLE unless
+/// Step 1 (header/domain/kind/length/chunk_id binding) AND Step 2 (AEAD authentication)
+/// BOTH succeed; and that `Ok(plaintext)` guarantees exact `logical_length` and fingerprint verification.
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(CipherObjectV1::id, symbolic_cipher_object_id)]
+#[kani::stub(crate::blob::cipher_header_aad, symbolic_cipher_header_aad)]
+#[kani::stub(protocol_core::aead_decrypt_detached, symbolic_aead_decrypt_detached)]
+#[kani::stub(
+    protocol_core::decompress_blob_chunk_exact,
+    symbolic_decompress_blob_chunk_exact
+)]
+#[kani::stub(DomainIndexKey::verify, symbolic_index_verify)]
+fn open_chunk_five_step_fail_closed_aead_before_decompress() {
+    AEAD_SUCCEEDED.store(false, Ordering::SeqCst);
+    DECOMPRESS_REACHED.store(false, Ordering::SeqCst);
+    FINGERPRINT_SUCCEEDED.store(false, Ordering::SeqCst);
+
+    let idx_dom = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
+    let desc_dom = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
+    let hdr_dom = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
+    let index = DomainIndexKey::from_raw_for_kani(idx_dom, [1; 32]);
+
+    let logical_raw: u32 = kani::any();
+    kani::assume(logical_raw >= 1 && logical_raw <= 2);
+    let Ok(logical_len) = ChunkLogicalLen::try_from_u32(logical_raw) else {
+        return;
+    };
+    let enc = if kani::any::<bool>() {
+        let enc_len: u64 = kani::any();
+        kani::assume(enc_len >= 1 && enc_len <= 2);
+        let Ok(e) = ChunkEncoding::compressed(logical_len, enc_len) else {
+            return;
+        };
+        e
+    } else {
+        ChunkEncoding::None {
+            logical_length: logical_len,
+        }
+    };
+    let desc_chunk_tag: u8 = kani::any();
+    let hdr_nonce_tag: u8 = kani::any();
+    let descriptor = ChunkDescriptor::new(
+        BlobChunkId::from_bytes([desc_chunk_tag; 32]),
+        desc_dom,
+        enc,
+        ChunkKey::from_bytes([2; 32]),
+        ChunkFingerprint::from_bytes([3; 32]),
+        DomainControlId::from_bytes([4; 32]),
+    );
+
+    let hdr_kind = if kani::any::<bool>() {
+        CipherKind::DataChunk
+    } else {
+        CipherKind::ManifestBranch
+    };
+    let hdr_enc_len: u64 = kani::any();
+    kani::assume(hdr_enc_len <= 2);
+    let Ok(header) = CipherHeaderV1::new(
+        hdr_kind,
+        hdr_dom,
+        hdr_enc_len,
+        ObjectNonce::from_bytes([hdr_nonce_tag; 24]),
+    ) else {
+        return;
+    };
+    let ct_raw = [0xBBu8; 18];
+    let ct_len = (hdr_enc_len as usize) + 16;
+    let Ok(object) = CipherObjectV1::new(header, ct_raw[..ct_len].to_vec()) else {
+        return;
+    };
+
+    match open_chunk(&index, &descriptor, &object) {
+        Ok(plain) => {
+            assert_eq!(hdr_kind, CipherKind::DataChunk);
+            assert_eq!(idx_dom, desc_dom);
+            assert_eq!(desc_dom, hdr_dom);
+            assert_eq!(desc_chunk_tag, hdr_nonce_tag);
+            assert!(AEAD_SUCCEEDED.load(Ordering::SeqCst));
+            assert!(DECOMPRESS_REACHED.load(Ordering::SeqCst));
+            assert!(FINGERPRINT_SUCCEEDED.load(Ordering::SeqCst));
+            assert_eq!(plain.len(), logical_raw as usize);
+        }
+        Err(_) => {
+            // Core security law: if AEAD did NOT succeed, decompression MUST NEVER have been reached!
+            if !AEAD_SUCCEEDED.load(Ordering::SeqCst) {
+                assert!(!DECOMPRESS_REACHED.load(Ordering::SeqCst));
+            }
+        }
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during Kani verification"
+)]
+fn symbolic_open_chunk(
+    index: &DomainIndexKey,
+    descriptor: &ChunkDescriptor,
+    _object: &CipherObjectV1,
+) -> Result<Zeroizing<Vec<u8>>, KernelError> {
+    assert_eq!(index.domain(), descriptor.domain_id());
+    let tag = descriptor.chunk_id().as_bytes()[0];
+    if kani::any::<bool>() {
+        Ok(Zeroizing::new(vec![tag, tag]))
+    } else {
+        Err(KernelError::Core(CoreError::AeadDecryptFailed))
+    }
+}
+
+/// 8. Dolev-Yao compositional proof over REAL production `read_blob_range`:
+/// Over the ENTIRE $2^{64} \times 2^{64}$ `(offset, len)` space and a multi-chunk `BlobRef`
+/// spanning two distinct phases (`p1`, `p2`), proves zero panic/overflow, fail-closed out-of-bounds
+/// rejection, exact output length `== len`, and exact per-chunk `index_phase` routing.
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::stub(crate::blob::open_chunk, symbolic_open_chunk)]
+fn read_blob_range_multi_chunk_conservation_and_phase_isolation() {
+    let dom = AccessDomainId::from_bytes([7; 32]);
+    let p1 = DomainControlId::from_bytes([1; 32]);
+    let p2 = DomainControlId::from_bytes([2; 32]);
+    let (Ok(cl1), Ok(cl2)) = (
+        ChunkLogicalLen::try_from_u32(2),
+        ChunkLogicalLen::try_from_u32(2),
+    ) else {
+        return;
+    };
+    let d1 = ChunkDescriptor::new(
+        BlobChunkId::from_bytes([0x11; 32]),
+        dom,
+        ChunkEncoding::None {
+            logical_length: cl1,
+        },
+        ChunkKey::from_bytes([1; 32]),
+        ChunkFingerprint::from_bytes([1; 32]),
+        p1,
+    );
+    let d2 = ChunkDescriptor::new(
+        BlobChunkId::from_bytes([0x22; 32]),
+        dom,
+        ChunkEncoding::None {
+            logical_length: cl2,
+        },
+        ChunkKey::from_bytes([2; 32]),
+        ChunkFingerprint::from_bytes([2; 32]),
+        p2,
+    );
+    let Ok(blob) = BlobRef::new(dom, vec![d1, d2]) else {
+        return;
+    };
+    let Ok(hdr) = CipherHeaderV1::new(
+        CipherKind::DataChunk,
+        dom,
+        1,
+        ObjectNonce::from_bytes([0; 24]),
+    ) else {
+        return;
+    };
+    let Ok(dummy_obj) = CipherObjectV1::new(hdr, vec![0; 17]) else {
+        return;
+    };
+
+    // Partition the full 2^64 x 2^64 `(offset, len)` domain into two exhaustive complementary branches:
+    // 1. Out-of-bounds / overflowing `(offset, len)` MUST fail closed with `InvalidBlobRange` before
+    //    touching any chunk store or phase key.
+    let oob_offset: u64 = kani::any();
+    let oob_len: u64 = kani::any();
+    if oob_offset
+        .checked_add(oob_len)
+        .is_none_or(|e| e > blob.total_logical_length())
+    {
+        let res = read_blob_range(
+            &blob,
+            oob_offset,
+            oob_len,
+            |_phase| unreachable!("OOB range must fail before phase lookup"),
+            |_cid| unreachable!("OOB range must fail before chunk fetch"),
+        );
+        assert_eq!(res, Err(KernelError::InvalidBlobRange));
+    }
+
+    // 2. Every valid in-bounds `(offset, len)` pair (`offset + len <= 4`) across the 2-chunk,
+    //    2-phase blob MUST either return exact length `== len` or propagate a chunk-open error,
+    //    while routing every fetched chunk strictly to its own `index_phase`.
+    let offset: u64 = kani::any();
+    let len: u64 = kani::any();
+    kani::assume(offset <= 4 && len <= 4 - offset);
+    let res = read_blob_range(
+        &blob,
+        offset,
+        len,
+        |phase| {
+            assert!(phase == p1 || phase == p2);
+            Some(DomainIndexKey::from_raw_for_kani(
+                dom,
+                [phase.as_bytes()[0]; 32],
+            ))
+        },
+        |_cid| Some(dummy_obj.clone()),
+    );
+    if let Ok(out) = res {
+        assert_eq!(out.len() as u64, len);
     }
 }

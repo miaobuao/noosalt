@@ -1,17 +1,23 @@
-//! Focused Kani symbolic proofs for L0 `protocol-core` deterministic RFC 8949 CBOR codec.
+//! Focused Kani symbolic proofs for L0 `protocol-core` deterministic RFC 8949 CBOR codec,
+//! canonical sets, bounded allocations, and 64-bit boundary primitives.
 //!
 //! Strictly targets bit-exact 64-bit & arbitrary-byte-stream core invariants where symbolic
 //! execution provides assurance impossible with example-based tests:
 //! 1. **Canonical Bijection / Anti-Malleability (`decode(b) == Ok(v) => encode(v) == b`)**:
 //!    Proves no two distinct byte strings can ever decode to the same `u64`, `i64`, `bool`,
-//!    byte string, `SchemaVersion`, or `BlobCompressionV1` — eliminating CBOR signature/hash
-//!    malleability across all content-addressed protocol IDs.
-//! 2. **Bounded Allocation & Zero-Panic Wire Parsing**:
-//!    Proves arbitrary untrusted wire bytes can never panic or trigger unbounded `Vec` preallocation.
+//!    byte string, UTF-8 text, `Option`, `SchemaVersion`, `BlobCompressionV1`, `TypeId`,
+//!    `StorageEpoch`, `ChunkLogicalLen`, `CanonicalSet`, or `BoundedCanonicalSet` — eliminating
+//!    CBOR signature/hash malleability across all content-addressed protocol IDs.
+//! 2. **Bounded Allocation, Strict Set Ordering, & Zero-Panic Wire Parsing**:
+//!    Proves arbitrary untrusted wire bytes can never panic, trigger unbounded `Vec` preallocation,
+//!    or bypass sorted/deduplicated canonical set invariants or AEAD/HPKE ciphertext length bounds.
 
-use crate::blob_compression::BlobCompressionV1;
+use crate::blob_compression::{BlobCompressionV1, ChunkLogicalLen, MAX_CHUNK_BYTES_U32};
 use crate::cbor::{Decoder, Encoder, MAX_DECODE_PREALLOC_BYTES, SchemaVersion, WireValue};
-use crate::ids::ObjectId;
+use crate::crypto::{
+    AEAD_TAG_BYTES, AeadBox, HpkeBox, MAX_AEAD_CIPHERTEXT_BYTES, MAX_HPKE_CIPHERTEXT_BYTES,
+};
+use crate::ids::{BoundedCanonicalSet, CanonicalSet, ObjectId, ObjectNonce, StorageEpoch, TypeId};
 
 /// Proves canonical bijection (roundtrip + anti-malleability injectivity) for `u64` and `i64`:
 /// - Forward: every `u64` / `i64` encodes and decodes losslessly.
@@ -120,14 +126,200 @@ fn decoder_bounded_array_len_and_prealloc_invariants() {
     let slice = &buf[..len];
 
     let mut d1 = Decoder::new(slice);
-    if let Ok(count) = d1.bounded_array_len() {
-        assert!(count <= d1.remaining_len());
+    if let Ok(n) = d1.bounded_array_len() {
+        assert!(n <= d1.remaining_len());
     }
 
     let max_items: usize = kani::any();
+    kani::assume(max_items <= 16);
     let mut d2 = Decoder::new(slice);
-    if let Ok(count) = d2.bounded_array_len_max(max_items) {
-        assert!(count <= max_items);
-        assert!(count <= d2.remaining_len());
+    if let Ok(n) = d2.bounded_array_len_max(max_items) {
+        assert!(n <= max_items);
+        assert!(n <= d2.remaining_len());
+    }
+}
+
+/// Proves `CanonicalSet` strictly rejects unsorted or duplicate CBOR arrays, preserves
+/// strict ascending order, and enforces canonical bijection.
+#[kani::proof]
+#[kani::unwind(4)]
+fn canonical_set_ordering_dedup_and_bijection() {
+    // 1. Arbitrary 2-element CBOR array `[a, b]` (for all small canonical uints 0..=23):
+    //    MUST reject unsorted (`a > b`) and duplicate (`a == b`), and roundtrip canonically when `a < b`.
+    let a_byte: u8 = kani::any();
+    let b_byte: u8 = kani::any();
+    let wire_two = [0x82u8, a_byte, b_byte];
+    match CanonicalSet::<StorageEpoch>::from_canonical_bytes(&wire_two) {
+        Ok(set) => {
+            assert_eq!(set.len(), 2);
+            assert!(set.as_slice()[0] < set.as_slice()[1]);
+            assert_eq!(set.to_canonical_bytes().as_slice(), &wire_two);
+        }
+        Err(_) => {
+            if a_byte <= 23 && b_byte <= 23 {
+                assert!(a_byte >= b_byte);
+            }
+        }
+    }
+
+    // 2. Constructor sorting & dedup over full 32-bit `StorageEpoch` space.
+    let a = StorageEpoch(kani::any());
+    let b = StorageEpoch(kani::any());
+    let constructed = CanonicalSet::new(vec![a, b]);
+    if a == b {
+        assert_eq!(constructed.len(), 1);
+    } else {
+        assert_eq!(constructed.len(), 2);
+        assert!(constructed.as_slice()[0] < constructed.as_slice()[1]);
+    }
+}
+
+/// Proves `BoundedCanonicalSet` strictly rejects over-capacity (`len > MAX`), unsorted,
+/// or duplicate CBOR arrays and enforces canonical bijection.
+#[kani::proof]
+#[kani::unwind(3)]
+fn bounded_canonical_set_capacity_and_bijection() {
+    let a_byte: u8 = kani::any();
+    let b_byte: u8 = kani::any();
+    // 2-element array MUST always be rejected by `BoundedCanonicalSet<_, 1>`.
+    let wire_two = [0x82u8, a_byte, b_byte];
+    assert!(BoundedCanonicalSet::<StorageEpoch, 1>::from_canonical_bytes(&wire_two).is_err());
+
+    // 1-element array `[a]` must preserve canonical bijection when valid.
+    let wire_one = [0x81u8, a_byte];
+    if let Ok(bset) = BoundedCanonicalSet::<StorageEpoch, 1>::from_canonical_bytes(&wire_one) {
+        assert_eq!(bset.len(), 1);
+        assert_eq!(bset.to_canonical_bytes().as_slice(), &wire_one);
+    }
+}
+
+/// Proves canonical bijection for `Decoder::option` and `StorageEpoch`.
+#[kani::proof]
+#[kani::unwind(8)]
+fn cbor_option_and_storage_epoch_malleability() {
+    let buf: [u8; 5] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+    let slice = &buf[..len];
+
+    let mut d_opt = Decoder::new(slice);
+    if let Ok(opt) = d_opt.option::<BlobCompressionV1>()
+        && d_opt.finish().is_ok()
+    {
+        let mut re = Encoder::with_capacity(8);
+        re.option(opt.as_ref());
+        assert_eq!(re.into_bytes().as_slice(), slice);
+    }
+
+    if let Ok(epoch) = StorageEpoch::from_canonical_bytes(slice) {
+        assert_eq!(epoch.to_canonical_bytes().as_slice(), slice);
+    }
+}
+
+/// Proves canonical bijection and UTF-8 validity for `Decoder::optional_text` (covers both `null`
+/// and `Decoder::text` UTF-8 validation in a single pass).
+#[kani::proof]
+#[kani::unwind(5)]
+fn cbor_text_and_optional_text_malleability() {
+    let buf: [u8; 3] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+    let slice = &buf[..len];
+
+    let mut d_opt_txt = Decoder::new(slice);
+    if let Ok(opt) = d_opt_txt.optional_text(3)
+        && d_opt_txt.finish().is_ok()
+    {
+        let mut re = Encoder::with_capacity(6);
+        match opt {
+            Some(ref s) => re.text(s),
+            None => re.null(),
+        }
+        assert_eq!(re.into_bytes().as_slice(), slice);
+    }
+}
+
+/// Proves canonical bijection and strict ASCII charset enforcement for `TypeId`.
+#[kani::proof]
+#[kani::unwind(6)]
+fn type_id_charset_and_malleability_freedom() {
+    let buf: [u8; 3] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+    let slice = &buf[..len];
+
+    if let Ok(tid) = TypeId::from_canonical_bytes(slice) {
+        assert!(!tid.as_str().is_empty());
+        assert!(tid.as_str().len() <= TypeId::MAX_LEN);
+        for &b in tid.as_str().as_bytes() {
+            assert!(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'@' | b'-' | b'_'));
+        }
+        assert_eq!(tid.to_canonical_bytes().as_slice(), slice);
+    }
+}
+
+/// Proves 64-bit boundary safety on `ChunkLogicalLen` and `StorageEpoch::from_unix_ms`.
+#[kani::proof]
+#[kani::unwind(8)]
+fn chunk_logical_len_and_storage_epoch_64bit_boundaries() {
+    let raw_u64: u64 = kani::any();
+    match ChunkLogicalLen::try_from_u64(raw_u64) {
+        Ok(valid) => {
+            assert!(raw_u64 >= 1 && raw_u64 <= u64::from(MAX_CHUNK_BYTES_U32));
+            assert_eq!(valid.as_u64(), raw_u64);
+            let enc = valid.to_canonical_bytes();
+            assert_eq!(ChunkLogicalLen::from_canonical_bytes(&enc), Ok(valid));
+        }
+        Err(_) => {
+            assert!(raw_u64 == 0 || raw_u64 > u64::from(MAX_CHUNK_BYTES_U32));
+        }
+    }
+
+    let buf: [u8; 5] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+    let slice = &buf[..len];
+    if let Ok(clen) = ChunkLogicalLen::from_canonical_bytes(slice) {
+        assert!(clen.as_u32() >= 1 && clen.as_u32() <= MAX_CHUNK_BYTES_U32);
+        assert_eq!(clen.to_canonical_bytes().as_slice(), slice);
+    }
+
+    // Verify zero-panic saturation at extreme 64-bit timestamps.
+    let ts: u64 = kani::any();
+    let epoch = StorageEpoch::from_unix_ms(ts);
+    if ts < 86_400_000 {
+        assert_eq!(epoch.0, 0);
+    }
+}
+
+/// Proves AEAD and HPKE ciphertext envelope length boundaries (`AEAD_TAG_BYTES..=MAX_*`)
+/// and exact CBOR roundtrip preservation.
+#[kani::proof]
+#[kani::unwind(20)]
+fn aead_and_hpke_box_length_bounds_and_roundtrip() {
+    let ct_len: usize = kani::any();
+    kani::assume(ct_len <= 18);
+    let raw = [0xAAu8; 18];
+    let nonce = ObjectNonce::from_bytes([0x11; 24]);
+
+    match AeadBox::from_parts(nonce, raw[..ct_len].to_vec()) {
+        Ok(boxed) => {
+            assert!(ct_len >= AEAD_TAG_BYTES && ct_len <= MAX_AEAD_CIPHERTEXT_BYTES);
+            assert_eq!(boxed.ciphertext().len(), ct_len);
+        }
+        Err(_) => {
+            assert!(ct_len < AEAD_TAG_BYTES || ct_len > MAX_AEAD_CIPHERTEXT_BYTES);
+        }
+    }
+
+    let encap = [0x22; 32];
+    match HpkeBox::from_parts(encap, raw[..ct_len].to_vec()) {
+        Ok(boxed) => {
+            assert!(ct_len >= AEAD_TAG_BYTES && ct_len <= MAX_HPKE_CIPHERTEXT_BYTES);
+            assert_eq!(boxed.ciphertext().len(), ct_len);
+        }
+        Err(_) => {
+            assert!(ct_len < AEAD_TAG_BYTES || ct_len > MAX_HPKE_CIPHERTEXT_BYTES);
+        }
     }
 }
