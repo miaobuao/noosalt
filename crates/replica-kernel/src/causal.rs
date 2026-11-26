@@ -1145,6 +1145,55 @@ impl Kernel {
         }
     }
 
+    /// Evaluates whether `user` is currently authorized to emit live edits (`EphemeralClass::EditDelta`)
+    /// targeting `(domain, object)` under the domain's active phase, freeze/parent-block barriers,
+    /// active `WriteGrant`s, and the object's immutable Genesis `WritePolicy`.
+    pub fn can_user_edit_object(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+        user: UserId,
+    ) -> bool {
+        let Some(dom) = self.domains.get(&domain) else {
+            return false;
+        };
+        let parent = dom
+            .genesis
+            .parent_domain
+            .and_then(|pid| self.domains.get(&pid));
+        if dom.frozen || dom.has_unrotated_parent_revocation(parent) {
+            return false;
+        }
+        let Some(role) = dom.effective_role(user, parent) else {
+            return false;
+        };
+        if !role.can_edit() {
+            return false;
+        }
+        let Some(obj) = self.objects.get(&(domain, object)) else {
+            return false;
+        };
+        let genesis = &obj.genesis;
+        if dom
+            .write_grants
+            .values()
+            .any(|g| g.object == object && g.grantee == user)
+        {
+            return true;
+        }
+        let base_policy = match genesis.write_policy {
+            WritePolicy::Direct(base) | WritePolicy::SubkeyAuthorOnly { base } => base,
+        };
+        Self::check_base_write_policy(
+            dom,
+            dom.head,
+            parent,
+            base_policy,
+            user,
+            genesis.creator_user,
+        )
+    }
+
     /// Unique semantic admission entry (`Kernel::accept_record`, §3.2.5 & Stage 2A.5).
     pub fn accept_record(
         &mut self,

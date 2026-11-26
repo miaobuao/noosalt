@@ -42,8 +42,9 @@ use crate::facade::{
     FabricFuture, FabricNodeStatus, OpenedRecord, PendingInvitationSnapshot,
 };
 use crate::wire::{
-    AckCoverageKind, DurableAckV1, EphemeralClass, GossipFrameV1, PEER_LINK_ALPN, PeerCaps,
-    PeerLinkReq, PeerLinkResp, StorageClass, SyncResponsePayload, VerifiedFabricPeerLink,
+    AckCoverageKind, DurableAckV1, EphemeralClass, GossipFrameV1, MAX_EPHEMERAL_PAYLOAD_BYTES,
+    PEER_LINK_ALPN, PeerCaps, PeerLinkReq, PeerLinkResp, StorageClass, SyncResponsePayload,
+    VerifiedFabricPeerLink,
 };
 
 const FABRIC_BUCKET_OBLIGATIONS: u8 = 1;
@@ -318,6 +319,13 @@ impl FabricNode {
 
         // Recover isolated Drop custodian items, cursors, PendingDependency queue, and OfflineDeliveryObligations
         fabric.boot_drop_subsystem().await?;
+
+        // Restore encrypted persisted invitation secrets when node is unlocked.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "store may boot locked/uninitialized; unlock() hydrates secrets once unlocked"
+        )]
+        let _ = fabric.hydrate_issued_invitation_secrets().await;
 
         // Rejoin gossip topics for all recovered domains
         for domain in fabric.node.list_domains()? {
@@ -642,6 +650,12 @@ impl FabricNode {
                 net.broadcast(topic_id, Bytes::from(ann_box.to_canonical_bytes()))
                     .await
                     .map_err(|e| FabricError::Transport(e.to_string()))?;
+                return Ok(());
+            }
+            if matches!(frame, GossipFrameV1::Ephemeral { .. }) {
+                return Err(FabricError::Transport(
+                    "ephemeral gossip frame exceeds max_mesh_frame_bytes".into(),
+                ));
             }
             return Ok(());
         }
@@ -1880,9 +1894,21 @@ impl FabricNode {
                         let Some(role) = self.node.effective_role(domain, author.user)? else {
                             return Ok(followups);
                         };
-                        // EditDelta strictly rejects read-only Viewer!
-                        if class == EphemeralClass::EditDelta && !role.can_edit() {
-                            return Ok(followups);
+                        // EditDelta MUST bind an object AND pass object-level
+                        // WritePolicy / WriteGrant / freeze-barrier authorization!
+                        if class == EphemeralClass::EditDelta {
+                            if !role.can_edit() {
+                                return Ok(followups);
+                            }
+                            let Some(obj_id) = object else {
+                                return Ok(followups);
+                            };
+                            if !self
+                                .node
+                                .can_user_edit_object(domain, obj_id, author.user)?
+                            {
+                                return Ok(followups);
+                            }
                         }
                         #[expect(
                             clippy::let_underscore_must_use,
@@ -2195,6 +2221,10 @@ impl FabricFacade for FabricNode {
                 )]
                 let _ = self.node.release_object_lease(lid);
             }
+            if let Ok(mut guard) = self.ceremonies.lock() {
+                guard.issued_invitation_secrets.clear();
+                guard.recovery_assist_secrets.clear();
+            }
             for topic in stale_topics {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -2215,6 +2245,11 @@ impl FabricFacade for FabricNode {
     fn unlock(&self) -> FabricFuture<'_, Result<(), FabricError>> {
         Box::pin(async move {
             self.node.unlock().await?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort hydration of persisted invitation secrets on unlock"
+            )]
+            let _ = self.hydrate_issued_invitation_secrets().await;
             for domain in self.node.list_domains()? {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -2993,6 +3028,7 @@ impl FabricFacade for FabricNode {
             if let Ok(mut guard) = self.ceremonies.lock() {
                 guard.issued_invitation_secrets.remove(&grant_id);
             }
+            self.persist_issued_invitation_secrets().await?;
             self.apply_domain_control(domain, DomainControlOp::RevokeJoinGrant { grant_id })
                 .await
         })
@@ -3253,13 +3289,31 @@ impl FabricFacade for FabricNode {
         req: EphemeralPublishRequest,
     ) -> FabricFuture<'_, Result<(), FabricError>> {
         Box::pin(async move {
+            if req.payload.len() > MAX_EPHEMERAL_PAYLOAD_BYTES {
+                return Err(FabricError::Transport(format!(
+                    "ephemeral payload {} bytes exceeds {} byte limit",
+                    req.payload.len(),
+                    MAX_EPHEMERAL_PAYLOAD_BYTES
+                )));
+            }
             let dev = self.node.local_device()?;
             let role = self
                 .node
                 .effective_role(req.domain, dev.user_id)?
                 .ok_or(FabricError::Unauthorized)?;
-            if req.class == EphemeralClass::EditDelta && !role.can_edit() {
-                return Err(FabricError::Unauthorized);
+            if req.class == EphemeralClass::EditDelta {
+                if !role.can_edit() {
+                    return Err(FabricError::Unauthorized);
+                }
+                let Some(obj_id) = req.object else {
+                    return Err(FabricError::Unauthorized);
+                };
+                if !self
+                    .node
+                    .can_user_edit_object(req.domain, obj_id, dev.user_id)?
+                {
+                    return Err(FabricError::Unauthorized);
+                }
             }
             if self.is_domain_barrier_active(req.domain)? {
                 return Err(FabricError::Unauthorized);

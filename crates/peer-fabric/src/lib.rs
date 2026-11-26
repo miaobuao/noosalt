@@ -38,8 +38,9 @@ pub use facade::{
     PendingInvitationSnapshot,
 };
 pub use wire::{
-    AckCoverageKind, DurableAckV1, EphemeralClass, GossipFrameV1, PEER_LINK_ALPN, PeerCaps,
-    PeerLinkReq, PeerLinkResp, StorageClass, SyncResponsePayload, VerifiedFabricPeerLink,
+    AckCoverageKind, DurableAckV1, EphemeralClass, GossipFrameV1, MAX_EPHEMERAL_PAYLOAD_BYTES,
+    PEER_LINK_ALPN, PeerCaps, PeerLinkReq, PeerLinkResp, StorageClass, SyncResponsePayload,
+    VerifiedFabricPeerLink,
 };
 
 /// All L3 peer-fabric ALPNs registered on the peripheral network driver by the composition root.

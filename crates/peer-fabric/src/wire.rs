@@ -112,6 +112,9 @@ impl WireValue for EphemeralClass {
     }
 }
 
+/// Hard payload cap for `GossipFrameV1::Ephemeral`.
+pub const MAX_EPHEMERAL_PAYLOAD_BYTES: usize = 16 * 1024;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GossipFrameV1 {
     RecordPushFull(SignedRecordV1),
@@ -274,7 +277,7 @@ impl WireValue for GossipFrameV1 {
                 channel: decoder.text(128)?,
                 object: decoder.option()?,
                 author: DeviceRef::decode(decoder)?,
-                payload: decoder.bounded_bytes(16 * 1024)?,
+                payload: decoder.bounded_bytes(MAX_EPHEMERAL_PAYLOAD_BYTES)?,
                 signature: Ed25519Signature::decode(decoder)?,
             }),
             _ => Err(DecodeError::InvalidValue),

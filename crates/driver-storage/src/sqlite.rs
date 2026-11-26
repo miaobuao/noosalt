@@ -627,6 +627,21 @@ impl RawStorePort for SqliteRawStore {
             Ok(out)
         })
     }
+
+    fn available_storage_bytes(&self) -> HalFuture<'_, Option<u64>> {
+        Box::pin(async move {
+            #[cfg(unix)]
+            {
+                let dir = self.inner.lock().ok()?.dir_path.clone()?;
+                let stat = rustix::fs::statvfs(&dir).ok()?;
+                Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        })
+    }
 }
 
 #[cfg(test)]
