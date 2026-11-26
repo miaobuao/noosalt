@@ -82,7 +82,7 @@ description = "Run supply-chain, AST, architecture, i18n, and schema static lint
 run = [
   "cargo deny --offline --locked check bans licenses sources",
   "ast-grep scan",
-  "node --test verification/static-lint/check.test.mjs",
+  "node --test verification/static-lint/check.test.mjs verification/code-mutations/check.test.mjs",
   "node verification/static-lint/check.mjs",
 ]
 
@@ -170,4 +170,11 @@ run = [
   "cargo kani -p protocol-core",
   "cargo kani -p replica-kernel",
   "cargo kani -p space-vfs",
+]
+
+[tasks.check-code-mutations]
+description = "Run cross-layer Rust security code-level mutation gate (proves real tests kill deleted security checks)"
+run = [
+  "node --test verification/code-mutations/check.test.mjs",
+  "node verification/code-mutations/check.mjs",
 ]

@@ -810,6 +810,35 @@ pub enum GcStepOutcome {
 }
 
 /// Pure checks extracted for reuse by `Kernel::accept_record` and Kani proofs.
+/// Pure RBAC decision predicate for `BaseWritePolicy`.
+/// Shared directly between production admission / `EditDelta` checks and Kani symbolic verification.
+pub const fn evaluate_base_write_policy(
+    role: crate::domain::Role,
+    policy: BaseWritePolicy,
+    is_creator: bool,
+    in_group: bool,
+) -> bool {
+    if !role.can_edit() {
+        return false;
+    }
+    match policy {
+        BaseWritePolicy::ManagersOnly => role.is_manager_or_owner(),
+        BaseWritePolicy::AuthorOnly => is_creator || role.is_manager_or_owner(),
+        BaseWritePolicy::DomainEditors => true,
+        BaseWritePolicy::Group(_) => role.is_manager_or_owner() || in_group,
+    }
+}
+
+/// Pure monotonic TTL merge law for `RetentionPin` upserts:
+/// NEVER truncates an active pin's remaining monotonic TTL.
+pub const fn merge_retention_pin_ttl(existing_remaining_ms: u64, incoming_ttl_ms: u64) -> u64 {
+    if existing_remaining_ms > 0 && existing_remaining_ms > incoming_ttl_ms {
+        existing_remaining_ms
+    } else {
+        incoming_ttl_ms
+    }
+}
+
 pub fn validate_external_payload_retention(
     payload: Option<&RecordPayloadV1>,
     retained_refs: &CanonicalSet<RetentionRef>,
@@ -1127,22 +1156,21 @@ impl Kernel {
         let Some(role) = domain.effective_role_at_phase(author, phase, parent) else {
             return false;
         };
-        match policy {
-            BaseWritePolicy::ManagersOnly => role.is_manager_or_owner(),
-            BaseWritePolicy::AuthorOnly => author == creator || role.is_manager_or_owner(),
-            BaseWritePolicy::DomainEditors => role.can_edit(),
+        let in_group = match policy {
             BaseWritePolicy::Group(g) => {
                 let groups_at_phase = domain
                     .groups_by_control
                     .get(&phase)
                     .unwrap_or(&domain.groups);
-                role.is_manager_or_owner()
-                    || (role.can_edit()
-                        && groups_at_phase
-                            .get(&g)
-                            .is_some_and(|members| members.contains(&author)))
+                groups_at_phase
+                    .get(&g)
+                    .is_some_and(|members| members.contains(&author))
             }
-        }
+            BaseWritePolicy::ManagersOnly
+            | BaseWritePolicy::AuthorOnly
+            | BaseWritePolicy::DomainEditors => false,
+        };
+        evaluate_base_write_policy(role, policy, author == creator, in_group)
     }
 
     /// Evaluates whether `user` is currently authorized to emit live edits (`EphemeralClass::EditDelta`)
@@ -1821,8 +1849,9 @@ impl Kernel {
     ) -> (RetentionPin, u64) {
         if let Some(existing) = self.retention_pins.get(&incoming.pin_id) {
             let existing_rem = existing.remaining_at(current_boot_epoch, current_mono_ms);
+            incoming.remaining_ttl_ms =
+                merge_retention_pin_ttl(existing_rem, incoming.remaining_ttl_ms);
             if existing_rem > 0 {
-                incoming.remaining_ttl_ms = incoming.remaining_ttl_ms.max(existing_rem);
                 for &cid in &existing.protected_chunks {
                     incoming.protected_chunks.insert(cid);
                 }
@@ -2070,5 +2099,271 @@ impl Kernel {
             reclaimable,
             verified_generation: self.retention_root_generation,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob::ChunkDescriptor;
+    use crate::domain::{
+        DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainVisibility, Role,
+    };
+    use crate::identity::{DeviceIdentity, UserControlOp, UserControlRecordV1, UserIdentity};
+    use protocol_core::ChunkFingerprint;
+
+    #[test]
+    fn evaluate_base_write_policy_enforces_rbac_matrix_and_denies_viewer_creator() {
+        for policy in [
+            BaseWritePolicy::ManagersOnly,
+            BaseWritePolicy::AuthorOnly,
+            BaseWritePolicy::DomainEditors,
+            BaseWritePolicy::Group(GroupId::from_bytes([9; 32])),
+        ] {
+            // Viewer is NEVER authorized, even as object creator or group member.
+            assert!(!evaluate_base_write_policy(
+                Role::Viewer,
+                policy,
+                true,
+                true
+            ));
+        }
+
+        // ManagersOnly MUST reject Editors and allow Managers/Owners.
+        assert!(!evaluate_base_write_policy(
+            Role::Editor,
+            BaseWritePolicy::ManagersOnly,
+            true,
+            true
+        ));
+        assert!(evaluate_base_write_policy(
+            Role::Manager,
+            BaseWritePolicy::ManagersOnly,
+            false,
+            false
+        ));
+        assert!(evaluate_base_write_policy(
+            Role::Owner,
+            BaseWritePolicy::ManagersOnly,
+            false,
+            false
+        ));
+
+        // AuthorOnly allows creator Editor or Manager/Owner, rejects other Editors.
+        assert!(evaluate_base_write_policy(
+            Role::Editor,
+            BaseWritePolicy::AuthorOnly,
+            true,
+            false
+        ));
+        assert!(!evaluate_base_write_policy(
+            Role::Editor,
+            BaseWritePolicy::AuthorOnly,
+            false,
+            true
+        ));
+        assert!(evaluate_base_write_policy(
+            Role::Manager,
+            BaseWritePolicy::AuthorOnly,
+            false,
+            false
+        ));
+
+        // Group allows member Editor or Manager/Owner, rejects non-member Editor.
+        let group = BaseWritePolicy::Group(GroupId::from_bytes([9; 32]));
+        assert!(evaluate_base_write_policy(Role::Editor, group, false, true));
+        assert!(!evaluate_base_write_policy(
+            Role::Editor,
+            group,
+            true,
+            false
+        ));
+        assert!(evaluate_base_write_policy(
+            Role::Manager,
+            group,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn validate_no_compression_flag_and_external_payload_retention_fail_closed() {
+        let domain = AccessDomainId::from_bytes([0x33; 32]);
+        let zstd_chunk = ChunkDescriptor {
+            chunk_id: BlobChunkId::from_bytes([1; 32]),
+            domain_id: domain,
+            encoded_length: 128,
+            key: [2; 32],
+            fingerprint: ChunkFingerprint::from_bytes([3; 32]),
+            logical_length: 4096,
+            compression: BlobCompressionV1::Zstd,
+            index_phase: DomainControlId::from_bytes([4; 32]),
+        };
+        let zstd_blob = BlobRef {
+            domain,
+            total_logical_length: 4096,
+            total_physical_length: 128 + 16,
+            chunks: vec![zstd_chunk],
+        };
+        let payload = RecordPayloadV1::External(zstd_blob.clone());
+        let empty_refs = CanonicalSet::default();
+        let bound_refs = CanonicalSet::singleton(RetentionRef::Blob(zstd_blob));
+
+        assert_eq!(
+            validate_external_payload_retention(Some(&payload), &empty_refs),
+            Err(KernelError::MissingPayloadRetentionRef)
+        );
+        assert_eq!(
+            validate_external_payload_retention(Some(&payload), &bound_refs),
+            Ok(())
+        );
+        assert_eq!(
+            validate_no_compression_flag(ObjectFlags::NO_COMPRESSION, Some(&payload), &bound_refs),
+            Err(KernelError::CompressionForbiddenForObject)
+        );
+        assert_eq!(
+            validate_no_compression_flag(ObjectFlags::NONE, Some(&payload), &bound_refs),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn can_user_edit_object_blocks_frozen_and_unrotated_parent_revocation_domains() {
+        let mut kernel = Kernel::default();
+        let owner = UserIdentity::from_seed([1; 32]);
+        let member = UserIdentity::from_seed([2; 32]);
+        let owner_dev = DeviceIdentity::from_seed(owner.user_id, [11; 32]);
+        let member_dev = DeviceIdentity::from_seed(member.user_id, [12; 32]);
+
+        for (u, d) in [(&owner, &owner_dev), (&member, &member_dev)] {
+            kernel
+                .apply_user_control(UserControlRecordV1::sign(
+                    u,
+                    0,
+                    UserControlOp::AuthorizeDevice {
+                        device: d.device_id,
+                        hpke_pubkey: d.hpke_public_key(),
+                    },
+                ))
+                .expect("uc");
+        }
+
+        let parent_id = AccessDomainId::from_bytes([0xB0; 32]);
+        let child_id = AccessDomainId::from_bytes([0xC1; 32]);
+        let parent_gen = DomainControlRecordV1::sign(
+            parent_id,
+            None,
+            0,
+            0,
+            None,
+            DomainControlOp::Genesis {
+                spec: DomainGenesisV1 {
+                    domain: parent_id,
+                    visibility: DomainVisibility::PrivateEncrypted,
+                    parent_domain: None,
+                    parent_control_anchor: None,
+                    founder: owner.user_id,
+                },
+                initial_members: vec![(owner.user_id, Role::Owner), (member.user_id, Role::Editor)],
+            },
+            &owner_dev,
+        );
+        let parent_anchor = parent_gen.control_id();
+        kernel.apply_domain_control(parent_gen).expect("parent gen");
+        let parent_secret = PhaseSecret::from_bytes([0x41; 32]);
+        kernel
+            .register_phase_secret(parent_id, parent_anchor, parent_secret.clone())
+            .expect("parent secret");
+
+        let child_gen = DomainControlRecordV1::sign(
+            child_id,
+            None,
+            0,
+            0,
+            Some(parent_anchor),
+            DomainControlOp::Genesis {
+                spec: DomainGenesisV1 {
+                    domain: child_id,
+                    visibility: DomainVisibility::PrivateEncrypted,
+                    parent_domain: Some(parent_id),
+                    parent_control_anchor: Some(parent_anchor),
+                    founder: owner.user_id,
+                },
+                initial_members: vec![(owner.user_id, Role::Owner), (member.user_id, Role::Editor)],
+            },
+            &owner_dev,
+        );
+        let child_phase = child_gen.control_id();
+        kernel.apply_domain_control(child_gen).expect("child gen");
+        let child_secret = PhaseSecret::from_bytes([0x42; 32]);
+        kernel
+            .register_phase_secret(child_id, child_phase, child_secret.clone())
+            .expect("child secret");
+
+        let genesis = ObjectGenesisV1 {
+            type_id: TypeId::new("core.file@1").expect("tid"),
+            write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+            dag_policy: DagPolicy::Mergeable {
+                max_parents_per_record: 8,
+            },
+            flags: ObjectFlags::NONE,
+            creator_user: owner.user_id,
+            creation_nonce: [7; 32],
+            initial_content_root: None,
+        };
+        let obj_id = genesis.derive_object_id(child_id);
+        let context = RecordContextV1 {
+            domain: child_id,
+            object: obj_id,
+            author: owner_dev.device_ref(),
+            policy_phase: child_phase,
+            parents: CanonicalSet::default(),
+            write_grant: None,
+        };
+        let plaintext = RecordPlaintextV1 {
+            storage_epoch: StorageEpoch(0),
+            subkey: None,
+            content_root: derive_content_hash(b""),
+            body: RecordBodyV1::Genesis {
+                spec: genesis,
+                initial_payload: None,
+            },
+            retained_refs: CanonicalSet::default(),
+        };
+        let signed = SignedRecordV1::seal_and_sign(
+            context,
+            &plaintext,
+            &child_secret,
+            ObjectNonce::from_bytes([9; 24]),
+            &owner_dev,
+        )
+        .expect("seal genesis");
+        assert!(matches!(
+            kernel.accept_record(signed, AdmissionOrigin::Local),
+            AcceptOutcome::Admitted { .. }
+        ));
+
+        // Before parent revocation, Owner CAN edit the child object.
+        assert!(kernel.can_user_edit_object(child_id, obj_id, owner.user_id));
+
+        // Revoke `member` in parent -> child MUST immediately hit the pre-rotation barrier!
+        let rev = DomainControlRecordV1::sign(
+            parent_id,
+            Some(parent_anchor),
+            1,
+            0,
+            None,
+            DomainControlOp::RemoveMember {
+                user: member.user_id,
+                seal_prev_phase: true,
+                sealed_records: CanonicalSet::default(),
+            },
+            &owner_dev,
+        );
+        kernel.apply_domain_control(rev).expect("revoke member");
+        assert!(
+            !kernel.can_user_edit_object(child_id, obj_id, owner.user_id),
+            "can_user_edit_object MUST fail closed while child has unrotated parent revocation!"
+        );
     }
 }

@@ -262,6 +262,87 @@ pub struct SealedChunk {
     pub descriptor: ChunkDescriptor,
 }
 
+/// Evaluates whether an existing deduplicated `ChunkDescriptor` may be reused under `policy`,
+/// `index_domain`, `index_phase`, and `logical_length`.
+/// Enforces domain isolation, phase isolation, exact logical length match, and `Off` dedup isolation.
+pub fn is_dedup_candidate_allowed(
+    policy: BlobCompressionPolicy,
+    index_domain: AccessDomainId,
+    index_phase: DomainControlId,
+    logical_length: u64,
+    existing: &ChunkDescriptor,
+) -> bool {
+    if existing.domain_id != index_domain
+        || existing.index_phase != index_phase
+        || existing.logical_length != logical_length
+    {
+        return false;
+    }
+    match policy {
+        BlobCompressionPolicy::Off => existing.compression == BlobCompressionV1::None,
+        BlobCompressionPolicy::Auto(_) => true,
+    }
+}
+
+/// Step 1 of fail-closed `open_chunk`: validates descriptor invariants,
+/// header/domain/kind/length binding, and exact AEAD tag overhead strictly BEFORE AEAD/Zstd.
+pub fn verify_chunk_header_binding(
+    index_domain: AccessDomainId,
+    descriptor: &ChunkDescriptor,
+    header: &CipherHeaderV1,
+    ciphertext_len: usize,
+) -> Result<(), KernelError> {
+    descriptor.validate()?;
+    if header.kind != CipherKind::DataChunk
+        || header.domain_id != descriptor.domain_id
+        || descriptor.domain_id != index_domain
+        || header.encoded_length != descriptor.encoded_length
+    {
+        return Err(KernelError::Core(
+            protocol_core::CoreError::AeadDecryptFailed,
+        ));
+    }
+    let expected_ct = descriptor
+        .encoded_length
+        .checked_add(16)
+        .ok_or(KernelError::Core(
+            protocol_core::CoreError::InvalidChunkLength,
+        ))?;
+    if ciphertext_len as u64 != expected_ct {
+        return Err(KernelError::Core(
+            protocol_core::CoreError::AeadDecryptFailed,
+        ));
+    }
+    Ok(())
+}
+
+/// Computes the slice bounds `(sel_start, sel_end)` inside a chunk `[chunk_start, chunk_start + logical_length)`
+/// that intersect requested logical range `[req_start, req_end)`, failing closed on arithmetic overflow.
+pub fn compute_chunk_overlap(
+    chunk_start: u64,
+    logical_length: u64,
+    req_start: u64,
+    req_end: u64,
+) -> Result<Option<(usize, usize)>, KernelError> {
+    if logical_length == 0 || logical_length > MAX_CHUNK_BYTES {
+        return Err(KernelError::InvalidBlobRange);
+    }
+    let chunk_end = chunk_start
+        .checked_add(logical_length)
+        .ok_or(KernelError::InvalidBlobRange)?;
+    let overlap_start = chunk_start.max(req_start);
+    let overlap_end = chunk_end.min(req_end);
+    if overlap_start < overlap_end {
+        let sel_start = usize::try_from(overlap_start - chunk_start)
+            .map_err(|_| KernelError::InvalidBlobRange)?;
+        let sel_end = usize::try_from(overlap_end - chunk_start)
+            .map_err(|_| KernelError::InvalidBlobRange)?;
+        Ok(Some((sel_start, sel_end)))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Seals one FastCDC plaintext chunk with transparent Zstd compression and `Off` dedup isolation.
 pub fn seal_chunk<F>(
     index: &DomainIndexKey,
@@ -286,20 +367,18 @@ where
     // Check plaintext fingerprint dedup, enforcing LayeredKernel Off dedup isolation
     // AND phase isolation (`existing.index_phase == index_phase`)!
     if let Some(existing) = dedup_lookup(fingerprint)
-        && existing.domain_id == index.domain()
-        && existing.index_phase == index_phase
-        && existing.logical_length == logical_length
+        && is_dedup_candidate_allowed(
+            policy,
+            index.domain(),
+            index_phase,
+            logical_length,
+            &existing,
+        )
     {
-        let allowed = match policy {
-            BlobCompressionPolicy::Off => existing.compression == BlobCompressionV1::None,
-            BlobCompressionPolicy::Auto(_) => true,
-        };
-        if allowed {
-            return Ok(SealedChunk {
-                new_object: None,
-                descriptor: existing,
-            });
-        }
+        return Ok(SealedChunk {
+            new_object: None,
+            descriptor: existing,
+        });
     }
 
     let (compression, encoded) = compress_blob_chunk(plaintext, policy);
@@ -344,25 +423,14 @@ pub fn open_chunk(
     descriptor: &ChunkDescriptor,
     object: &CipherObjectV1,
 ) -> Result<Zeroizing<Vec<u8>>, KernelError> {
-    descriptor.validate()?;
-    // Step 1: Header & binding verification
-    if object.header.kind != CipherKind::DataChunk
-        || object.header.domain_id != descriptor.domain_id
-        || descriptor.domain_id != index.domain()
-        || object.header.encoded_length != descriptor.encoded_length
-        || object.id() != descriptor.chunk_id
-    {
-        return Err(KernelError::Core(
-            protocol_core::CoreError::AeadDecryptFailed,
-        ));
-    }
-    let expected_ct = descriptor
-        .encoded_length
-        .checked_add(16)
-        .ok_or(KernelError::Core(
-            protocol_core::CoreError::InvalidChunkLength,
-        ))?;
-    if object.ciphertext.len() as u64 != expected_ct {
+    // Step 1: Header & binding verification strictly BEFORE touching AEAD or zstd-sys
+    verify_chunk_header_binding(
+        index.domain(),
+        descriptor,
+        &object.header,
+        object.ciphertext.len(),
+    )?;
+    if object.id() != descriptor.chunk_id {
         return Err(KernelError::Core(
             protocol_core::CoreError::AeadDecryptFailed,
         ));
@@ -426,17 +494,13 @@ where
             .ok_or(KernelError::InvalidBlobRange)?;
         cursor = chunk_end;
 
-        let overlap_start = chunk_start.max(offset);
-        let overlap_end = chunk_end.min(end);
-        if overlap_start < overlap_end {
+        if let Some((sel_start, sel_end)) =
+            compute_chunk_overlap(chunk_start, chunk.logical_length, offset, end)?
+        {
             let index =
                 index_for_phase(chunk.index_phase).ok_or(KernelError::MissingPhaseSecret)?;
             let obj = fetch_chunk(chunk.chunk_id).ok_or(KernelError::MissingBlobChunk)?;
             let plain = open_chunk(&index, chunk, &obj)?;
-            let sel_start = usize::try_from(overlap_start - chunk_start)
-                .map_err(|_| KernelError::InvalidBlobRange)?;
-            let sel_end = usize::try_from(overlap_end - chunk_start)
-                .map_err(|_| KernelError::InvalidBlobRange)?;
             let slice = plain
                 .get(sel_start..sel_end)
                 .ok_or(KernelError::InvalidBlobRange)?;
@@ -444,4 +508,109 @@ where
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol_core::PhaseSecret;
+
+    #[test]
+    fn seal_chunk_off_policy_rejects_compressed_dedup_and_enforces_domain_phase_isolation() {
+        let domain = AccessDomainId::from_bytes([0x11; 32]);
+        let other_domain = AccessDomainId::from_bytes([0x22; 32]);
+        let phase_a = DomainControlId::from_bytes([0xAA; 32]);
+        let phase_b = DomainControlId::from_bytes([0xBB; 32]);
+        let phase_secret = PhaseSecret::from_bytes([0x55; 32]);
+        let index = DomainIndexKey::derive_from_phase_secret(domain, &phase_secret);
+        let plaintext = vec![b'A'; 4096];
+
+        let compressed = seal_chunk(
+            &index,
+            phase_a,
+            &plaintext,
+            BlobCompressionPolicy::default(),
+            |_| None,
+            [1; 32],
+            ObjectNonce::from_bytes([2; 24]),
+        )
+        .expect("seal compressed");
+        assert_eq!(compressed.descriptor.compression, BlobCompressionV1::Zstd);
+
+        // Policy::Off MUST NOT reuse an existing Zstd-compressed chunk!
+        assert!(!is_dedup_candidate_allowed(
+            BlobCompressionPolicy::Off,
+            domain,
+            phase_a,
+            plaintext.len() as u64,
+            &compressed.descriptor,
+        ));
+        let off_sealed = seal_chunk(
+            &index,
+            phase_a,
+            &plaintext,
+            BlobCompressionPolicy::Off,
+            |_| Some(compressed.descriptor.clone()),
+            [3; 32],
+            ObjectNonce::from_bytes([4; 24]),
+        )
+        .expect("seal off fresh");
+        assert!(off_sealed.new_object.is_some());
+        assert_eq!(off_sealed.descriptor.compression, BlobCompressionV1::None);
+
+        // Policy::Off MAY reuse an uncompressed chunk in the SAME domain & phase,
+        // but NEVER across different domains or phases.
+        assert!(is_dedup_candidate_allowed(
+            BlobCompressionPolicy::Off,
+            domain,
+            phase_a,
+            plaintext.len() as u64,
+            &off_sealed.descriptor,
+        ));
+        assert!(!is_dedup_candidate_allowed(
+            BlobCompressionPolicy::default(),
+            other_domain,
+            phase_a,
+            plaintext.len() as u64,
+            &off_sealed.descriptor,
+        ));
+        assert!(!is_dedup_candidate_allowed(
+            BlobCompressionPolicy::default(),
+            domain,
+            phase_b,
+            plaintext.len() as u64,
+            &off_sealed.descriptor,
+        ));
+    }
+
+    #[test]
+    fn open_chunk_header_binding_and_overlap_fail_closed() {
+        let domain = AccessDomainId::from_bytes([0x11; 32]);
+        let phase = DomainControlId::from_bytes([0xAA; 32]);
+        let desc = ChunkDescriptor {
+            chunk_id: BlobChunkId::from_bytes([1; 32]),
+            domain_id: domain,
+            encoded_length: 64,
+            key: [2; 32],
+            fingerprint: ChunkFingerprint::from_bytes([3; 32]),
+            logical_length: 64,
+            compression: BlobCompressionV1::None,
+            index_phase: phase,
+        };
+        let header = CipherHeaderV1 {
+            kind: CipherKind::DataChunk,
+            domain_id: domain,
+            encoded_length: 64,
+            nonce: ObjectNonce::from_bytes([4; 24]),
+        };
+        assert!(verify_chunk_header_binding(domain, &desc, &header, 80).is_ok());
+        assert!(verify_chunk_header_binding(domain, &desc, &header, 79).is_err());
+        assert!(
+            verify_chunk_header_binding(AccessDomainId::from_bytes([0x99; 32]), &desc, &header, 80)
+                .is_err()
+        );
+        assert_eq!(compute_chunk_overlap(100, 64, 120, 150), Ok(Some((20, 50))));
+        assert_eq!(compute_chunk_overlap(100, 64, 200, 250), Ok(None));
+        assert!(compute_chunk_overlap(u64::MAX - 10, 64, 0, 10).is_err());
+    }
 }

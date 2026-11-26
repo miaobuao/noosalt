@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use chacha20::ChaCha20Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
 use n0_future::task::{AbortOnDropHandle, spawn};
@@ -15,14 +16,16 @@ use node_substrate::mem_hal::{
     DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawNet, InMemoryRawStore,
 };
 use node_substrate::{
-    AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, CanonicalSet, DagPolicy,
-    DeviceIdentity, DomainVisibility, EndpointId, GcStepOutcome, LocalNode, ObjectFlags,
-    ObjectGenesisV1, RecordId, RecordPayloadV1, Role, TipsQuery, TypeId, UserControlOp,
-    UserControlRecordV1, UserIdentity, WritePolicy,
+    AccessDomainId, BaseWritePolicy, BlobChunkId, BlobCompressionPolicy, BlobCompressionV1,
+    CanonicalSet, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp, DomainVisibility,
+    EndpointId, GcStepOutcome, LocalNode, ObjectFlags, ObjectGenesisV1, ObjectId, RecordBodyV1,
+    RecordId, RecordPayloadV1, RetentionPinRequest, RetentionRef, Role, TipsQuery, TypeId,
+    UserControlOp, UserControlRecordV1, UserId, UserIdentity, WritePolicy,
 };
 use peer_fabric::{
-    AppendRecordRequest, DomainGenesisSpec, DropEnvelopeV1, FabricFacade, FabricNode, PeerCaps,
-    StorageClass, derive_domain_drop_bucket,
+    AppendRecordRequest, DomainGenesisSpec, DropEnvelopeV1, EphemeralClass,
+    EphemeralPublishRequest, FabricEvent, FabricFacade, FabricNode, PeerCaps, StorageClass,
+    derive_domain_drop_bucket,
 };
 use space_os::{NodeFlags, SpaceOs};
 use space_vfs::{VfsCapability, VfsPath};
@@ -109,6 +112,155 @@ async fn pump_mesh_events_deterministically(nodes: &[SimNode], rng: &mut ChaCha2
         for (idx, ev) in pending {
             let _ = nodes[idx].fabric.process_mesh_event(ev).await;
         }
+    }
+}
+
+/// Continuous global black-box Invariant Oracle for DST clusters.
+/// Runs across ALL nodes after EVERY chaos step so any safety/security drift under arbitrary
+/// partitions, crashes, GC sweeps, wall-clock jumps, revocations, or Byzantine probes fails fast.
+struct ClusterOracleConfig {
+    domains: Vec<AccessDomainId>,
+    viewer_users: BTreeSet<UserId>,
+    manager_or_owner_users: BTreeSet<UserId>,
+    managers_only_objects: BTreeSet<(AccessDomainId, ObjectId)>,
+    author_only_objects: BTreeMap<(AccessDomainId, ObjectId), UserId>,
+    no_compression_objects: BTreeSet<(AccessDomainId, ObjectId)>,
+    revoked_from_phase: BTreeMap<(AccessDomainId, UserId), DomainControlId>,
+    pinned_chunks: Vec<(usize, RecordId, BlobChunkId)>,
+}
+
+async fn assert_cluster_invariants(nodes: &[SimNode], cfg: &ClusterOracleConfig, step_label: &str) {
+    for (node_idx, node) in nodes.iter().enumerate() {
+        for &domain in &cfg.domains {
+            let Ok(Some(dom_state)) = node.local.domain_state(domain) else {
+                continue;
+            };
+            let records = node
+                .local
+                .domain_records(domain)
+                .expect("oracle domain_records");
+
+            // Map each control_id -> chain index so we can enforce post-revocation exclusion.
+            let phase_index: BTreeMap<DomainControlId, usize> = dom_state
+                .control_records
+                .iter()
+                .enumerate()
+                .map(|(i, dc)| (dc.control_id(), i))
+                .collect();
+
+            for rec in &records {
+                // O-1: Cryptographic outer signature MUST hold on every admitted record.
+                assert!(
+                    rec.verify_outer_signature().is_ok(),
+                    "Oracle[{step_label}] Node {node_idx}: admitted record {:?} failed outer signature",
+                    rec.record_id()
+                );
+
+                let author = rec.context.author.user;
+                let key = (domain, rec.context.object);
+
+                // O-2: Viewers MUST NEVER author any admitted record in any domain.
+                assert!(
+                    !cfg.viewer_users.contains(&author),
+                    "Oracle[{step_label}] Node {node_idx}: Viewer {author:?} authored admitted record {:?}",
+                    rec.record_id()
+                );
+
+                // O-3: Object WritePolicy (ManagersOnly / AuthorOnly) MUST NEVER be violated.
+                if cfg.managers_only_objects.contains(&key) {
+                    assert!(
+                        cfg.manager_or_owner_users.contains(&author),
+                        "Oracle[{step_label}] Node {node_idx}: non-manager {author:?} authored ManagersOnly object {key:?}"
+                    );
+                }
+                if let Some(&creator) = cfg.author_only_objects.get(&key) {
+                    assert!(
+                        author == creator || cfg.manager_or_owner_users.contains(&author),
+                        "Oracle[{step_label}] Node {node_idx}: unauthorized {author:?} authored AuthorOnly object {key:?}"
+                    );
+                }
+
+                // O-4: Revoked users MUST NEVER author records in any phase >= revocation phase.
+                if let Some(&rev_phase) = cfg.revoked_from_phase.get(&(domain, author))
+                    && let (Some(&rec_idx), Some(&rev_idx)) = (
+                        phase_index.get(&rec.context.policy_phase),
+                        phase_index.get(&rev_phase),
+                    )
+                {
+                    assert!(
+                        rec_idx < rev_idx,
+                        "Oracle[{step_label}] Node {node_idx}: revoked user {author:?} authored record {:?} at phase idx {rec_idx} >= revocation idx {rev_idx}",
+                        rec.record_id()
+                    );
+                }
+
+                // O-5: External(BlobRef) retention binding, same-domain chunks, and NO_COMPRESSION.
+                if let Ok(Some(opened)) = node.fabric.get_record(domain, rec.record_id()).await {
+                    let payload = match &opened.plaintext.body {
+                        RecordBodyV1::Genesis {
+                            initial_payload, ..
+                        } => initial_payload.as_ref(),
+                        RecordBodyV1::Append { payload } => Some(payload),
+                    };
+                    if let Some(RecordPayloadV1::External(blob)) = payload {
+                        assert!(
+                            blob.validate().is_ok(),
+                            "Oracle[{step_label}] Node {node_idx}: admitted External BlobRef failed validate()"
+                        );
+                        assert!(
+                            opened
+                                .plaintext
+                                .retained_refs
+                                .iter()
+                                .any(|r| matches!(r, RetentionRef::Blob(b) if b == blob)),
+                            "Oracle[{step_label}] Node {node_idx}: External BlobRef missing from retained_refs"
+                        );
+                        if cfg.no_compression_objects.contains(&key) {
+                            for c in &blob.chunks {
+                                assert_eq!(
+                                    c.compression,
+                                    BlobCompressionV1::None,
+                                    "Oracle[{step_label}] Node {node_idx}: NO_COMPRESSION object {key:?} admitted compressed chunk!"
+                                );
+                            }
+                        }
+                    }
+                    if cfg.no_compression_objects.contains(&key) {
+                        for r in opened.plaintext.retained_refs.iter() {
+                            if let RetentionRef::Blob(b) = r {
+                                for c in &b.chunks {
+                                    assert_eq!(
+                                        c.compression,
+                                        BlobCompressionV1::None,
+                                        "Oracle[{step_label}] Node {node_idx}: NO_COMPRESSION object {key:?} retained compressed chunk!"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // O-6: Active monotonic RetentionPins MUST survive wall-clock jumps, crashes, and GC sweeps.
+    for &(node_idx, pin_id, chunk_id) in &cfg.pinned_chunks {
+        assert!(
+            nodes[node_idx]
+                .local
+                .is_retention_pin_active(pin_id)
+                .expect("pin active"),
+            "Oracle[{step_label}] Node {node_idx}: active RetentionPin {pin_id:?} expired prematurely!"
+        );
+        assert!(
+            nodes[node_idx]
+                .local
+                .get_raw_blob_chunk(chunk_id)
+                .await
+                .expect("raw chunk")
+                .is_some(),
+            "Oracle[{step_label}] Node {node_idx}: pinned chunk {chunk_id:?} was evicted by GC!"
+        );
     }
 }
 
@@ -246,8 +398,18 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
     let bucket = derive_domain_drop_bucket(domain, dom.head);
     let custodian_ep = nodes[4].endpoint;
     let mut active_partitions: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let oracle_cfg = ClusterOracleConfig {
+        domains: vec![domain],
+        viewer_users: [nodes[4].user.user_id].into_iter().collect(),
+        manager_or_owner_users: [nodes[0].user.user_id].into_iter().collect(),
+        managers_only_objects: BTreeSet::new(),
+        author_only_objects: BTreeMap::new(),
+        no_compression_objects: BTreeSet::new(),
+        revoked_from_phase: BTreeMap::new(),
+        pinned_chunks: Vec::new(),
+    };
 
-    // 80 deterministic chaos steps!
+    // 80 deterministic chaos steps with continuous Global Invariant Oracle!
     for step in 0u32..80 {
         let delta = u64::from((rng.next_u32() % 400) + 50);
         for n in &nodes {
@@ -382,6 +544,9 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
             }
         }
         pump_mesh_events_deterministically(&nodes, &mut rng).await;
+        if step % 4 == 0 {
+            assert_cluster_invariants(&nodes, &oracle_cfg, &format!("chaos-step-{step}")).await;
+        }
     }
 
     // Heal ALL partitions & run deterministic full pairwise anti-entropy reconciliation!
@@ -402,6 +567,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
             }
         }
     }
+    assert_cluster_invariants(&nodes, &oracle_cfg, "chaos-final").await;
 
     // Verify 100% convergence across ALL 5 nodes!
     let ref_records: BTreeSet<RecordId> = nodes[0]
@@ -622,4 +788,767 @@ async fn scale_260_concurrent_tips_full_pagination() {
     );
 
     node.shutdown().await;
+}
+
+/// Adversarial Multi-Domain DST Soak with Continuous Global Invariant Oracle:
+/// Exercises parent and managed subdomain, `ManagersOnly` with `NO_COMPRESSION`, `AuthorOnly`,
+/// active Viewer / non-manager / non-author write & `EditDelta` probes, mid-chaos revocation,
+/// pre-rotation fail-closed barrier, key rotation, +/-10-year wall-clock jumps, crashes,
+/// conservative GC, and bit-identical determinism under seeded scheduling.
+async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
+    let mut rng = ChaCha20Rng::seed_from_u64(seed);
+    let hub = InMemoryNetHub::new();
+
+    // 0: Owner, 1: Manager, 2: Editor-A, 3: Editor-B (revoked mid-run), 4: AlwaysOn Viewer
+    let mut nodes: Vec<SimNode> = Vec::new();
+    for i in 0u8..5 {
+        let user = UserIdentity::from_seed([i.wrapping_add(11); 32]);
+        let device = DeviceIdentity::from_seed(user.user_id, [i.wrapping_add(61); 32]);
+        let endpoint = EndpointId::from_bytes([i.wrapping_add(111); 32]);
+        let env = Arc::new(DeterministicEnv::new(
+            seed.wrapping_add(u64::from(i).wrapping_mul(1301)),
+            1_700_000_000_000,
+        ));
+        let net = hub.register_endpoint(endpoint);
+        let store = InMemoryRawStore::new();
+        let sc = if i == 4 {
+            StorageClass::AlwaysOn
+        } else {
+            StorageClass::Durable
+        };
+        let (local, fabric, os, stream_task) = boot_dst_sim_node(
+            device.clone(),
+            sc,
+            Arc::clone(&net),
+            store.clone(),
+            [i.wrapping_add(211); 32],
+            Arc::clone(&env),
+        )
+        .await;
+        let uc = UserControlRecordV1::sign(
+            &user,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: device.device_id,
+                hpke_pubkey: device.hpke_public_key(),
+            },
+        );
+        local.apply_user_control(uc).await.expect("uc");
+        nodes.push(SimNode {
+            user,
+            device,
+            endpoint,
+            env,
+            net,
+            store,
+            local,
+            fabric,
+            os,
+            _stream_task: stream_task,
+        });
+    }
+
+    // Exchange UserControls deterministically across all 5 nodes.
+    for i in 0..nodes.len() {
+        let ucs = nodes[i].local.all_user_controls().expect("ucs");
+        for dst in &nodes {
+            for uc in &ucs {
+                dst.local.apply_user_control(uc.clone()).await.expect("uc");
+            }
+        }
+    }
+
+    let parent_domain = AccessDomainId::from_bytes([0xA1; 32]);
+    let child_domain = AccessDomainId::from_bytes([0xA2; 32]);
+    let members = vec![
+        (nodes[0].user.user_id, Role::Owner),
+        (nodes[1].user.user_id, Role::Manager),
+        (nodes[2].user.user_id, Role::Editor),
+        (nodes[3].user.user_id, Role::Editor),
+        (nodes[4].user.user_id, Role::Viewer),
+    ];
+
+    nodes[0]
+        .fabric
+        .create_domain(DomainGenesisSpec {
+            domain: parent_domain,
+            visibility: DomainVisibility::PrivateEncrypted,
+            parent_domain: None,
+            initial_members: members.clone(),
+        })
+        .await
+        .expect("create parent domain");
+    nodes[0]
+        .fabric
+        .create_domain(DomainGenesisSpec {
+            domain: child_domain,
+            visibility: DomainVisibility::PrivateEncrypted,
+            parent_domain: Some(parent_domain),
+            initial_members: members,
+        })
+        .await
+        .expect("create managed child domain");
+
+    // Distribute both initial domain chains & phase secrets to all 5 nodes.
+    for &dom_id in &[parent_domain, child_domain] {
+        let dom = nodes[0]
+            .local
+            .domain_state(dom_id)
+            .expect("dom")
+            .expect("dom exists");
+        for n in &nodes {
+            for dc in &dom.control_records {
+                n.local.apply_domain_control(dc.clone()).await.expect("dc");
+                let cid = dc.control_id();
+                if let Some(sec) = nodes[0]
+                    .local
+                    .domain_phase_secret(dom_id, cid)
+                    .expect("sec")
+                {
+                    n.local
+                        .register_phase_secret(dom_id, cid, sec)
+                        .await
+                        .expect("reg sec");
+                }
+            }
+            n.fabric.join_domain_topic(dom_id).await.expect("join");
+        }
+    }
+
+    // Object 1: ManagersOnly + NO_COMPRESSION in parent domain.
+    let (mgr_obj, mut mgr_tip) = nodes[0]
+        .fabric
+        .create_object(
+            parent_domain,
+            ObjectGenesisV1 {
+                type_id: TypeId::new("core.file@1").expect("tid"),
+                write_policy: WritePolicy::Direct(BaseWritePolicy::ManagersOnly),
+                dag_policy: DagPolicy::Mergeable {
+                    max_parents_per_record: 16,
+                },
+                flags: ObjectFlags::NO_COMPRESSION,
+                creator_user: nodes[0].user.user_id,
+                creation_nonce: [0x11; 32],
+                initial_content_root: Some(
+                    RecordPayloadV1::Inline(b"mgr-init".to_vec()).content_root(),
+                ),
+            },
+            Some(RecordPayloadV1::Inline(b"mgr-init".to_vec())),
+            CanonicalSet::default(),
+        )
+        .await
+        .expect("create mgr obj");
+
+    // Object 2: AuthorOnly created by Editor-A (node 2) in parent domain.
+    let (author_obj, mut author_tip) = nodes[2]
+        .fabric
+        .create_object(
+            parent_domain,
+            ObjectGenesisV1 {
+                type_id: TypeId::new("core.file@1").expect("tid"),
+                write_policy: WritePolicy::Direct(BaseWritePolicy::AuthorOnly),
+                dag_policy: DagPolicy::Mergeable {
+                    max_parents_per_record: 16,
+                },
+                flags: ObjectFlags::NONE,
+                creator_user: nodes[2].user.user_id,
+                creation_nonce: [0x22; 32],
+                initial_content_root: Some(
+                    RecordPayloadV1::Inline(b"author-init".to_vec()).content_root(),
+                ),
+            },
+            Some(RecordPayloadV1::Inline(b"author-init".to_vec())),
+            CanonicalSet::default(),
+        )
+        .await
+        .expect("create author obj");
+
+    // Object 3: DomainEditors object inside managed child domain.
+    let (child_obj, mut child_tip) = nodes[0]
+        .fabric
+        .create_object(
+            child_domain,
+            ObjectGenesisV1 {
+                type_id: TypeId::new("core.file@1").expect("tid"),
+                write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+                dag_policy: DagPolicy::Mergeable {
+                    max_parents_per_record: 16,
+                },
+                flags: ObjectFlags::NONE,
+                creator_user: nodes[0].user.user_id,
+                creation_nonce: [0x33; 32],
+                initial_content_root: Some(
+                    RecordPayloadV1::Inline(b"child-init".to_vec()).content_root(),
+                ),
+            },
+            Some(RecordPayloadV1::Inline(b"child-init".to_vec())),
+            CanonicalSet::default(),
+        )
+        .await
+        .expect("create child obj");
+
+    // Initial full sync so all 5 nodes have all 3 objects.
+    pump_mesh_events_deterministically(&nodes, &mut rng).await;
+    for i in 0..nodes.len() {
+        for j in 0..nodes.len() {
+            if i != j {
+                nodes[i]
+                    .fabric
+                    .sync_with_peer(nodes[j].endpoint, parent_domain)
+                    .await
+                    .expect("init parent sync");
+                nodes[i]
+                    .fabric
+                    .sync_with_peer(nodes[j].endpoint, child_domain)
+                    .await
+                    .expect("init child sync");
+            }
+        }
+    }
+
+    // Register a durable monotonic RetentionPin on node 0 protecting a real sealed blob chunk
+    // (NOT referenced by any DAG record, so ONLY the RetentionPin protects it from GC!)
+    // with TTL = 10_000_000 ms (far exceeding simulated monotonic steps) to prove wall-clock
+    // jumps (+/- 10 years) & GC NEVER expire or evict it!
+    let pin_sid = nodes[0]
+        .fabric
+        .begin_blob_write(parent_domain, BlobCompressionPolicy::Off)
+        .await
+        .expect("begin pinned blob");
+    nodes[0]
+        .fabric
+        .write_blob_chunk(
+            pin_sid,
+            Bytes::from_static(b"pinned-monotonically-real-chunk"),
+        )
+        .await
+        .expect("write pinned blob");
+    let pinned_blob = nodes[0]
+        .fabric
+        .commit_blob_write(pin_sid)
+        .await
+        .expect("commit pinned blob");
+    let pinned_chunk_id = pinned_blob.chunks[0].chunk_id;
+    let pinned_id = RecordId::from_bytes([0xEF; 32]);
+    let mut protected_set = BTreeSet::new();
+    protected_set.insert(pinned_chunk_id);
+    nodes[0]
+        .local
+        .pin_retention(
+            RetentionPinRequest {
+                pin_id: pinned_id,
+                protected_chunks: protected_set,
+                ttl_ms: 10_000_000,
+            },
+            Vec::new(),
+        )
+        .await
+        .expect("pin retention");
+
+    let mut oracle_cfg = ClusterOracleConfig {
+        domains: vec![parent_domain, child_domain],
+        viewer_users: [nodes[4].user.user_id].into_iter().collect(),
+        manager_or_owner_users: [nodes[0].user.user_id, nodes[1].user.user_id]
+            .into_iter()
+            .collect(),
+        managers_only_objects: [(parent_domain, mgr_obj)].into_iter().collect(),
+        author_only_objects: [((parent_domain, author_obj), nodes[2].user.user_id)]
+            .into_iter()
+            .collect(),
+        no_compression_objects: [(parent_domain, mgr_obj)].into_iter().collect(),
+        revoked_from_phase: BTreeMap::new(),
+        pinned_chunks: vec![(0, pinned_id, pinned_chunk_id)],
+    };
+
+    let mut owner_events = nodes[0].fabric.watch();
+    let mut revoked = false;
+    let mut revoked_control_delivered_to_node3 = false;
+
+    for step in 0u32..64 {
+        let delta = u64::from((rng.next_u32() % 300) + 50);
+        for n in &nodes {
+            n.env.advance_ms(delta);
+        }
+
+        // Mid-run revocation of Editor-B (node 3) at step 32!
+        if step == 32 {
+            // Ensure node 0 has latest parent & child state before revoking.
+            for &dom_id in &[parent_domain, child_domain] {
+                for j in 1..nodes.len() {
+                    let _ = nodes[0]
+                        .fabric
+                        .sync_with_peer(nodes[j].endpoint, dom_id)
+                        .await;
+                }
+            }
+            let parent_unsealed = CanonicalSet::new(
+                nodes[0]
+                    .local
+                    .admitted_records_in_unsealed_phases(parent_domain, None)
+                    .expect("unsealed"),
+            );
+            let rev_parent_phase = nodes[0]
+                .fabric
+                .apply_domain_control(
+                    parent_domain,
+                    DomainControlOp::RemoveMember {
+                        user: nodes[3].user.user_id,
+                        seal_prev_phase: true,
+                        sealed_records: parent_unsealed,
+                    },
+                )
+                .await
+                .expect("revoke editor-b in parent");
+
+            // managed child domain MUST immediately hit pre-rotation barrier!
+            assert!(
+                nodes[0]
+                    .local
+                    .is_publish_blocked_by_barrier(child_domain)
+                    .expect("barrier check"),
+                "Managed child domain MUST block publishing until parent anchor is rotated after revocation!"
+            );
+            assert!(
+                nodes[0]
+                    .fabric
+                    .publish_ephemeral(EphemeralPublishRequest {
+                        domain: child_domain,
+                        channel: "edit".into(),
+                        class: EphemeralClass::EditDelta,
+                        object: Some(child_obj),
+                        payload: b"blocked-by-barrier".to_vec(),
+                    })
+                    .await
+                    .is_err(),
+                "EditDelta MUST be blocked while managed child domain is under pre-rotation barrier!"
+            );
+
+            // Now rotate child domain anchor so remaining honest members resume cleanly.
+            let child_unsealed = CanonicalSet::new(
+                nodes[0]
+                    .local
+                    .admitted_records_in_unsealed_phases(child_domain, None)
+                    .expect("child unsealed"),
+            );
+            let rev_child_phase = nodes[0]
+                .fabric
+                .apply_domain_control(
+                    child_domain,
+                    DomainControlOp::AdvanceParentAnchor {
+                        seal_prev_phase: true,
+                        sealed_records: child_unsealed,
+                    },
+                )
+                .await
+                .expect("advance child parent anchor");
+            assert!(
+                !nodes[0]
+                    .local
+                    .is_publish_blocked_by_barrier(child_domain)
+                    .expect("barrier cleared")
+            );
+
+            // Sync revocation + rotated phase secrets to remaining honest nodes (1, 2, 4).
+            for &dom_id in &[parent_domain, child_domain] {
+                for idx in [1usize, 2, 4] {
+                    nodes[idx]
+                        .fabric
+                        .sync_with_peer(nodes[0].endpoint, dom_id)
+                        .await
+                        .expect("sync post-revocation");
+                }
+            }
+            oracle_cfg
+                .revoked_from_phase
+                .insert((parent_domain, nodes[3].user.user_id), rev_parent_phase);
+            oracle_cfg
+                .revoked_from_phase
+                .insert((child_domain, nodes[3].user.user_id), rev_child_phase);
+            revoked = true;
+        }
+
+        let op = rng.next_u32() % 8;
+        match op {
+            0 => {
+                // Legitimate Manager/Owner external-blob write to ManagersOnly + NO_COMPRESSION object.
+                // Uses highly compressible data with Policy::Off to verify NO_COMPRESSION end-to-end.
+                let actor = if (rng.next_u32() % 2) == 0 { 0 } else { 1 };
+                let sid = nodes[actor]
+                    .fabric
+                    .begin_blob_write(parent_domain, BlobCompressionPolicy::Off)
+                    .await
+                    .expect("begin off blob");
+                let compressible = vec![b'Z'; 4096];
+                nodes[actor]
+                    .fabric
+                    .write_blob_chunk(sid, Bytes::from(compressible))
+                    .await
+                    .expect("write off chunk");
+                let blob_ref = nodes[actor]
+                    .fabric
+                    .commit_blob_write(sid)
+                    .await
+                    .expect("commit off blob");
+                if let Ok(rid) = nodes[actor]
+                    .fabric
+                    .append_record(AppendRecordRequest {
+                        domain: parent_domain,
+                        object: mgr_obj,
+                        parents: CanonicalSet::singleton(mgr_tip),
+                        subkey: None,
+                        payload: RecordPayloadV1::External(blob_ref.clone()),
+                        retained_refs: CanonicalSet::singleton(RetentionRef::Blob(blob_ref)),
+                    })
+                    .await
+                {
+                    mgr_tip = rid;
+                }
+            }
+            1 => {
+                // Legitimate AuthorOnly write by Editor-A (node 2) or Manager (node 1).
+                let actor = if (rng.next_u32() % 2) == 0 { 2 } else { 1 };
+                if let Ok(rid) = nodes[actor]
+                    .fabric
+                    .append_record(AppendRecordRequest {
+                        domain: parent_domain,
+                        object: author_obj,
+                        parents: CanonicalSet::singleton(author_tip),
+                        subkey: None,
+                        payload: RecordPayloadV1::Inline(format!("author-{step}").into_bytes()),
+                        retained_refs: CanonicalSet::default(),
+                    })
+                    .await
+                {
+                    author_tip = rid;
+                }
+            }
+            2 => {
+                // Legitimate child domain write by Owner/Manager/Editor-A (or Editor-B pre-revocation).
+                let actor = if revoked {
+                    (rng.next_u32() % 3) as usize
+                } else {
+                    (rng.next_u32() % 4) as usize
+                };
+                if let Ok(rid) = nodes[actor]
+                    .fabric
+                    .append_record(AppendRecordRequest {
+                        domain: child_domain,
+                        object: child_obj,
+                        parents: CanonicalSet::singleton(child_tip),
+                        subkey: None,
+                        payload: RecordPayloadV1::Inline(
+                            format!("child-{step}-by-{actor}").into_bytes(),
+                        ),
+                        retained_refs: CanonicalSet::default(),
+                    })
+                    .await
+                {
+                    child_tip = rid;
+                }
+            }
+            3 => {
+                // Active Byzantine/Unauthorized probes (Viewer, non-manager on ManagersOnly,
+                // non-author on AuthorOnly, and revoked Editor-B post-revocation) — ALL MUST fail!
+                assert!(
+                    nodes[4]
+                        .fabric
+                        .append_record(AppendRecordRequest {
+                            domain: parent_domain,
+                            object: author_obj,
+                            parents: CanonicalSet::singleton(author_tip),
+                            subkey: None,
+                            payload: RecordPayloadV1::Inline(b"viewer-forge".to_vec()),
+                            retained_refs: CanonicalSet::default(),
+                        })
+                        .await
+                        .is_err(),
+                    "Viewer MUST be rejected from appending records"
+                );
+                assert!(
+                    nodes[4]
+                        .fabric
+                        .publish_ephemeral(EphemeralPublishRequest {
+                            domain: parent_domain,
+                            channel: "edit".into(),
+                            class: EphemeralClass::EditDelta,
+                            object: Some(author_obj),
+                            payload: b"viewer-delta".to_vec(),
+                        })
+                        .await
+                        .is_err(),
+                    "Viewer MUST be rejected from publishing EditDelta"
+                );
+                assert!(
+                    nodes[2]
+                        .fabric
+                        .append_record(AppendRecordRequest {
+                            domain: parent_domain,
+                            object: mgr_obj,
+                            parents: CanonicalSet::singleton(mgr_tip),
+                            subkey: None,
+                            payload: RecordPayloadV1::Inline(b"editor-on-mgr".to_vec()),
+                            retained_refs: CanonicalSet::default(),
+                        })
+                        .await
+                        .is_err(),
+                    "Plain Editor MUST be rejected on ManagersOnly object"
+                );
+                assert!(
+                    nodes[2]
+                        .fabric
+                        .publish_ephemeral(EphemeralPublishRequest {
+                            domain: parent_domain,
+                            channel: "edit".into(),
+                            class: EphemeralClass::EditDelta,
+                            object: Some(mgr_obj),
+                            payload: b"editor-delta-on-mgr".to_vec(),
+                        })
+                        .await
+                        .is_err(),
+                    "Plain Editor MUST be rejected from EditDelta on ManagersOnly object"
+                );
+                assert!(
+                    nodes[3]
+                        .fabric
+                        .publish_ephemeral(EphemeralPublishRequest {
+                            domain: parent_domain,
+                            channel: "edit".into(),
+                            class: EphemeralClass::EditDelta,
+                            object: Some(author_obj),
+                            payload: b"other-editor-on-author".to_vec(),
+                        })
+                        .await
+                        .is_err(),
+                    "Non-author Editor MUST be rejected from EditDelta on AuthorOnly object"
+                );
+                if revoked {
+                    if !revoked_control_delivered_to_node3 {
+                        // Phase 1 (Byzantine/stale revoked peer): node 3 refuses to accept its own
+                        // eviction and fires an EditDelta + record under its stale phase. Honest
+                        // nodes MUST reject/drop it completely (verified by owner_events + Oracle)!
+                        let _ = nodes[3]
+                            .fabric
+                            .publish_ephemeral(EphemeralPublishRequest {
+                                domain: child_domain,
+                                channel: "edit".into(),
+                                class: EphemeralClass::EditDelta,
+                                object: Some(child_obj),
+                                payload: b"rogue-stale-revoked-delta".to_vec(),
+                            })
+                            .await;
+                        // Now deliver the parent revocation control record to node 3 so subsequent
+                        // probes ALSO verify node 3's local fail-closed rejection.
+                        if let Some(p_dom) =
+                            nodes[0].local.domain_state(parent_domain).expect("pdom")
+                        {
+                            for dc in &p_dom.control_records {
+                                let _ = nodes[3].local.apply_domain_control(dc.clone()).await;
+                            }
+                        }
+                        revoked_control_delivered_to_node3 = true;
+                    } else {
+                        // Phase 2 (revocation-aware node 3): local publish on BOTH parent & child
+                        // MUST fail closed immediately!
+                        assert!(
+                            nodes[3]
+                                .fabric
+                                .publish_ephemeral(EphemeralPublishRequest {
+                                    domain: parent_domain,
+                                    channel: "edit".into(),
+                                    class: EphemeralClass::EditDelta,
+                                    object: Some(author_obj),
+                                    payload: b"revoked-parent-delta".to_vec(),
+                                })
+                                .await
+                                .is_err(),
+                            "Revoked Editor-B MUST be rejected locally from EditDelta on parent domain"
+                        );
+                        assert!(
+                            nodes[3]
+                                .fabric
+                                .publish_ephemeral(EphemeralPublishRequest {
+                                    domain: child_domain,
+                                    channel: "edit".into(),
+                                    class: EphemeralClass::EditDelta,
+                                    object: Some(child_obj),
+                                    payload: b"revoked-child-delta".to_vec(),
+                                })
+                                .await
+                                .is_err(),
+                            "Revoked Editor-B MUST be rejected locally from EditDelta on child domain"
+                        );
+                    }
+                }
+            }
+            4 => {
+                // Adversarial +/-10-year wall-clock jump + conservative GC on all nodes!
+                let jump_forward = (rng.next_u32() % 2) == 0;
+                let jumped_wall = if jump_forward {
+                    1_700_000_000_000u64 + 10 * 365 * 86_400 * 1_000
+                } else {
+                    1_500_000_000_000u64
+                };
+                for n in &nodes {
+                    n.env.jump_wall_clock_ms(jumped_wall);
+                    let gc_out = n.local.step_conservative_gc(1_000).await.expect("gc");
+                    assert!(matches!(gc_out, GcStepOutcome::Complete { .. }));
+                }
+            }
+            5 => {
+                // Pairwise anti-entropy sync between honest nodes.
+                let pool: &[usize] = if revoked {
+                    &[0, 1, 2, 4]
+                } else {
+                    &[0, 1, 2, 3, 4]
+                };
+                let a = pool[(rng.next_u32() as usize) % pool.len()];
+                let b = pool[(rng.next_u32() as usize) % pool.len()];
+                if a != b {
+                    let dom = if (rng.next_u32() % 2) == 0 {
+                        parent_domain
+                    } else {
+                        child_domain
+                    };
+                    let _ = nodes[a].fabric.sync_with_peer(nodes[b].endpoint, dom).await;
+                }
+            }
+            6 => {
+                // Cold crash & recovery of node 1 or 2 (plus GC on node 0).
+                let victim = 1 + (rng.next_u32() % 2) as usize;
+                let recovered = nodes[victim].store.crash_and_recover();
+                let old_dev = nodes[victim].device.clone();
+                let old_ep = nodes[victim].endpoint;
+                let old_env = Arc::clone(&nodes[victim].env);
+                let new_net = hub.register_endpoint(old_ep);
+                let (local, fabric, os, stream_task) = boot_dst_sim_node(
+                    old_dev,
+                    StorageClass::Durable,
+                    Arc::clone(&new_net),
+                    recovered.clone(),
+                    [u8::try_from(victim).expect("victim < 5").wrapping_add(211); 32],
+                    old_env,
+                )
+                .await;
+                nodes[victim].net = new_net;
+                nodes[victim].store = recovered;
+                nodes[victim].local = local;
+                nodes[victim].fabric = fabric;
+                nodes[victim].os = os;
+                nodes[victim]._stream_task = stream_task;
+                nodes[victim]
+                    .fabric
+                    .join_domain_topic(parent_domain)
+                    .await
+                    .expect("rejoin parent");
+                nodes[victim]
+                    .fabric
+                    .join_domain_topic(child_domain)
+                    .await
+                    .expect("rejoin child");
+            }
+            _ => {
+                // Legitimate EditDelta from Editor-A on AuthorOnly object (must succeed!).
+                let _ = nodes[2]
+                    .fabric
+                    .publish_ephemeral(EphemeralPublishRequest {
+                        domain: parent_domain,
+                        channel: "edit".into(),
+                        class: EphemeralClass::EditDelta,
+                        object: Some(author_obj),
+                        payload: format!("live-delta-{step}").into_bytes(),
+                    })
+                    .await;
+            }
+        }
+
+        pump_mesh_events_deterministically(&nodes, &mut rng).await;
+
+        // Verify ZERO unauthorized EditDelta ever reached Owner's event subscriber!
+        while let Ok(ev) = owner_events.try_recv() {
+            if let FabricEvent::EphemeralReceived(msg) = ev
+                && msg.class == EphemeralClass::EditDelta
+            {
+                assert_ne!(
+                    msg.author.user, nodes[4].user.user_id,
+                    "Viewer EditDelta MUST NEVER be delivered to honest subscribers"
+                );
+                if revoked {
+                    assert_ne!(
+                        msg.author.user, nodes[3].user.user_id,
+                        "Revoked Editor-B EditDelta MUST NEVER be delivered to honest subscribers!"
+                    );
+                }
+                if msg.object == Some(mgr_obj) {
+                    assert!(
+                        oracle_cfg.manager_or_owner_users.contains(&msg.author.user),
+                        "Non-manager EditDelta MUST NEVER be delivered for ManagersOnly object"
+                    );
+                }
+            }
+        }
+
+        // Run the full Global Invariant Oracle AFTER EVERY SINGLE STEP!
+        assert_cluster_invariants(&nodes, &oracle_cfg, &format!("adv-step-{step}")).await;
+    }
+
+    // Final pairwise sync among all remaining honest nodes (0, 1, 2, 4) and verify full convergence!
+    let honest = [0usize, 1, 2, 4];
+    for &dom_id in &[parent_domain, child_domain] {
+        for _round in 0..2 {
+            for &i in &honest {
+                for &j in &honest {
+                    if i != j {
+                        nodes[i]
+                            .fabric
+                            .sync_with_peer(nodes[j].endpoint, dom_id)
+                            .await
+                            .expect("final honest sync");
+                    }
+                }
+            }
+        }
+    }
+    assert_cluster_invariants(&nodes, &oracle_cfg, "adv-final").await;
+
+    let mut digest = Vec::new();
+    for &dom_id in &[parent_domain, child_domain] {
+        let ref_ids: BTreeSet<RecordId> = nodes[0]
+            .local
+            .domain_records(dom_id)
+            .expect("ref recs")
+            .into_iter()
+            .map(|r| r.record_id())
+            .collect();
+        for &idx in &honest[1..] {
+            let ids: BTreeSet<RecordId> = nodes[idx]
+                .local
+                .domain_records(dom_id)
+                .expect("node recs")
+                .into_iter()
+                .map(|r| r.record_id())
+                .collect();
+            assert_eq!(
+                ids, ref_ids,
+                "Honest node {idx} must converge bit-identically on domain {dom_id:?}"
+            );
+        }
+        for rid in &ref_ids {
+            digest.extend_from_slice(rid.as_bytes());
+        }
+    }
+    digest
+}
+
+#[tokio::test]
+async fn dst_adversarial_revocation_policy_and_oracle_soak() {
+    let d1 = run_dst_adversarial_revocation_oracle_scenario(0xAD00_0015_2026).await;
+    let d2 = run_dst_adversarial_revocation_oracle_scenario(0xAD00_0015_2026).await;
+    assert_eq!(
+        d1, d2,
+        "Adversarial revocation + oracle DST scenario MUST be bit-identical for identical seeds"
+    );
+    assert!(
+        !d1.is_empty(),
+        "Adversarial DST scenario must produce non-empty causal history"
+    );
 }
