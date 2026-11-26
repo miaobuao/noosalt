@@ -696,7 +696,17 @@ impl EnvPort for DeterministicEnv {
     fn sleep_ms(&self, ms: u64) -> HalFuture<'_, ()> {
         Box::pin(async move {
             self.advance_ms(ms);
-            tokio::task::yield_now().await;
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if yielded {
+                    std::task::Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
         })
     }
 }

@@ -217,12 +217,34 @@ impl Drop for WasmIdbRawStore {
     }
 }
 
+async fn acquire_web_lock_with_microtask_retry(
+    lock_name: &str,
+) -> Result<WebExclusiveLock, HalError> {
+    match acquire_web_lock(lock_name, true).await {
+        Ok(lock) => Ok(lock),
+        Err(HalError::Busy(_)) => {
+            // Releasing a dropped `WebExclusiveLock` in the same tab resolves its JS Promise on
+            // the microtask queue; drain microtasks once before failing closed as `Busy`.
+            for _ in 0..2 {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "microtask yield promise always resolves"
+                )]
+                let _ = wasm_bindgen_futures::JsFuture::from(Promise::resolve(&JsValue::UNDEFINED))
+                    .await;
+            }
+            acquire_web_lock(lock_name, true).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 impl WasmIdbRawStore {
     /// Opens or creates the IndexedDB store for `namespace` under an exclusive Web Lock
     /// and hydrates its ordered read mirror.
     pub async fn open(namespace: &str) -> Result<Self, HalError> {
         let lock_name = format!("{LOCK_PREFIX}{namespace}");
-        let lock = acquire_web_lock(&lock_name, true).await?;
+        let lock = acquire_web_lock_with_microtask_retry(&lock_name).await?;
         let name = format!("{DB_PREFIX}{namespace}");
         let db = open_idb(&name).await?;
         let db_for_vc = db.clone();
@@ -266,7 +288,7 @@ impl Drop for DeleteReqGuard {
 /// Deletes the IndexedDB database backing `namespace` under an exclusive Web Lock.
 pub async fn destroy_namespace(namespace: &str) -> Result<(), HalError> {
     let lock_name = format!("{LOCK_PREFIX}{namespace}");
-    let _lock = acquire_web_lock(&lock_name, true).await?;
+    let _lock = acquire_web_lock_with_microtask_retry(&lock_name).await?;
     let factory = idb_factory()?;
     let db_name = format!("{DB_PREFIX}{namespace}");
     let req: IdbOpenDbRequest = factory
