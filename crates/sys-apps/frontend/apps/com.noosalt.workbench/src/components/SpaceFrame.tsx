@@ -6,8 +6,10 @@ import {
   Columns2Icon,
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
+  PanelRightCloseIcon,
+  PanelRightOpenIcon,
+  PinIcon,
   SearchIcon,
-  SparklesIcon,
   XIcon,
   cn,
 } from "@noosalt/ui";
@@ -39,18 +41,19 @@ export interface SpaceFrameProps {
   compact: boolean;
   sidebarCollapsed: boolean;
   netRect: Rect;
-  hasCompanion: boolean;
-  companionOpen: boolean;
+  pinnedCount: number;
+  pinnedOpen: boolean;
   onToggleSidebar: () => void;
-  onLaunchApp: (appId: string, opts?: { split?: boolean }) => void;
+  onLaunchApp: (appId: string, opts?: { split?: boolean; pin?: boolean }) => void;
   onFocusSurface: (surfaceId: SurfaceId) => void;
+  onPinSurface: (surfaceId: SurfaceId) => void;
   onCloseSurface: (surfaceId: SurfaceId) => void;
   onCompactBack: () => void;
   onSetSplitRatio: (splitId: SplitId, ratio: number) => void;
   onMoveSurfaceToDropZone: (surfaceId: SurfaceId, targetLeafId: LeafId, zone: DropZone) => void;
   onDragSessionChange: (active: boolean) => void;
   onOpenQuickSwitcher: () => void;
-  onToggleCompanion: () => void;
+  onTogglePinnedPane: () => void;
   onWorkspaceCanvasRef: (el: HTMLDivElement | undefined) => void;
   onSlotRef: (surfaceId: SurfaceId, el: HTMLDivElement | undefined) => void;
 }
@@ -190,7 +193,20 @@ export function SpaceFrame(props: SpaceFrameProps) {
                     <span class="truncate">{instanceLabel(surfaceId)}</span>
                     <button
                       type="button"
-                      class="ml-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]"
+                      data-testid={`pin-tab-${surfaceId}`}
+                      class="flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]"
+                      title={props.dict.pinWindow}
+                      aria-label={props.dict.pinWindow}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        props.onPinSurface(surfaceId);
+                      }}
+                    >
+                      <PinIcon size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      class="flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]"
                       title={props.dict.close}
                       aria-label={props.dict.close}
                       onClick={(e) => {
@@ -359,7 +375,6 @@ export function SpaceFrame(props: SpaceFrameProps) {
           </header>
         }
       >
-        {/* Space-scoped vertical sidebar (Discord/Slack Space-First panel; auto-collapses to compact rail on tablet) */}
         <aside
           data-testid="space-app-sidebar"
           class={cn(
@@ -386,13 +401,13 @@ export function SpaceFrame(props: SpaceFrameProps) {
               class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--ns-muted)] transition-colors hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]"
               title={
                 props.sidebarCollapsed
-                  ? props.dict.expandCompanion
-                  : props.dict.collapseCompanion
+                  ? props.dict.expandSidebar
+                  : props.dict.collapseSidebar
               }
               aria-label={
                 props.sidebarCollapsed
-                  ? props.dict.expandCompanion
-                  : props.dict.collapseCompanion
+                  ? props.dict.expandSidebar
+                  : props.dict.collapseSidebar
               }
               onClick={props.onToggleSidebar}
             >
@@ -468,6 +483,19 @@ export function SpaceFrame(props: SpaceFrameProps) {
                         </button>
                         <button
                           type="button"
+                          data-testid={`pin-app-${app.appId}`}
+                          class="flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] text-[var(--ns-muted)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--ns-surface-highest)] hover:text-[var(--ns-ink)]"
+                          title={props.dict.pinWindow}
+                          aria-label={props.dict.pinWindow}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            props.onLaunchApp(app.appId, { pin: true });
+                          }}
+                        >
+                          <PinIcon size={12} />
+                        </button>
+                        <button
+                          type="button"
                           class="flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] text-[var(--ns-muted)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--ns-surface-highest)] hover:text-[var(--ns-ink)]"
                           title={props.dict.dropRight}
                           aria-label={props.dict.dropRight}
@@ -518,6 +546,18 @@ export function SpaceFrame(props: SpaceFrameProps) {
                         <button
                           type="button"
                           class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ns-muted)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--ns-surface-highest)] hover:text-[var(--ns-ink)]"
+                          title={props.dict.pinWindow}
+                          aria-label={props.dict.pinWindow}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            props.onPinSurface(inst.surfaceId);
+                          }}
+                        >
+                          <PinIcon size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ns-muted)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--ns-surface-highest)] hover:text-[var(--ns-ink)]"
                           title={props.dict.close}
                           aria-label={props.dict.close}
                           onClick={(e) => {
@@ -558,28 +598,38 @@ export function SpaceFrame(props: SpaceFrameProps) {
                 <span class="text-[10.5px] opacity-70">⌘K</span>
               </Show>
             </button>
-            <Show when={props.hasCompanion}>
+            <Show when={props.pinnedCount > 0}>
               <button
                 type="button"
-                data-testid="toggle-companion"
+                data-testid="toggle-pinned-pane"
                 class={cn(
-                  "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors",
-                  props.companionOpen
+                  "relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors",
+                  props.pinnedOpen
                     ? "bg-[var(--ns-primary-container)] text-[var(--ns-on-primary-container)]"
                     : "text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]",
                 )}
-                title={props.dict.companion}
-                aria-label={props.dict.companion}
-                onClick={props.onToggleCompanion}
+                title={
+                  props.pinnedOpen ? props.dict.collapsePinnedPane : props.dict.showPinnedPane
+                }
+                aria-label={
+                  props.pinnedOpen ? props.dict.collapsePinnedPane : props.dict.showPinnedPane
+                }
+                onClick={props.onTogglePinnedPane}
               >
-                <SparklesIcon size={15} />
+                <Show when={props.pinnedOpen} fallback={<PanelRightOpenIcon size={15} />}>
+                  <PanelRightCloseIcon size={15} />
+                </Show>
+                <Show when={!props.pinnedOpen && props.pinnedCount > 0}>
+                  <span class="absolute -top-0.5 -right-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-[var(--ns-primary)] px-1 text-[9px] font-bold text-[var(--ns-on-primary)]">
+                    {props.pinnedCount}
+                  </span>
+                </Show>
               </button>
             </Show>
           </div>
         </aside>
       </Show>
 
-      {/* Pure BSP Main Canvas (zero redundant app-pill top bar!) */}
       <div class="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-transparent">
         <Show when={!props.compact && projection().narrowFallbackActive}>
           <div

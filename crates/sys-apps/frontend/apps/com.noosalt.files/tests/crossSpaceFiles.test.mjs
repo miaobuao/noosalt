@@ -1,0 +1,395 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  activePinnedPlaces,
+  loadAndReconcilePlaces,
+  mergePlacesDocuments,
+  mutatePlacesDocument,
+  removePinnedPlace,
+  upsertPinnedPlace,
+} from "../src/storage/placesStore.ts";
+import {
+  parseVolumePath,
+  shouldWarnTrustBoundary,
+  transferCrossSpaceEntry,
+} from "../src/transfer/crossSpaceTransfer.ts";
+import {
+  computeLineDiff,
+  loadConflictTips,
+  makeConflictCopyPath,
+  resolveKeepVersion,
+  resolveManualMergeText,
+  resolveSaveBoth,
+} from "../src/conflict/fileConflict.ts";
+
+const SPACE_A = "a".repeat(64);
+const SPACE_B = "b".repeat(64);
+
+function createMultiTipMemoryVfs() {
+  const dirs = new Set([`/spaces/${SPACE_A}`, `/spaces/${SPACE_B}`, "/data"]);
+  // path -> Map<versionHex, Uint8Array> (current active tips)
+  const tipsByPath = new Map();
+  let seq = 1;
+  const openHandles = new Map();
+  const writeSessions = new Map();
+  const abortedSessions = [];
+
+  function setSingleTip(path, bytes) {
+    const ver = `ver-${String(seq++).padStart(4, "0")}`;
+    const map = new Map([[ver, new Uint8Array(bytes)]]);
+    tipsByPath.set(path, map);
+    return ver;
+  }
+
+  function addConcurrentTip(path, bytes) {
+    const ver = `ver-${String(seq++).padStart(4, "0")}`;
+    const map = tipsByPath.get(path) ?? new Map();
+    map.set(ver, new Uint8Array(bytes));
+    tipsByPath.set(path, map);
+    return ver;
+  }
+
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  return {
+    dirs,
+    tipsByPath,
+    abortedSessions,
+    addConcurrentTip,
+    async stat(path) {
+      if (dirs.has(path)) return { kind: "Directory", size: 0 };
+      const tips = tipsByPath.get(path);
+      if (tips && tips.size > 0) {
+        const first = Array.from(tips.values())[0];
+        return { kind: "File", size: first.byteLength };
+      }
+      throw new Error(`NotFound: ${path}`);
+    },
+    async readdir(path) {
+      const prefix = path.endsWith("/") ? path : `${path}/`;
+      const out = [];
+      for (const d of dirs) {
+        if (!d.startsWith(prefix)) continue;
+        const rest = d.slice(prefix.length);
+        if (!rest || rest.includes("/")) continue;
+        out.push({ name: rest, kind: "Directory", size: 0, readonly: false });
+      }
+      for (const [p, tips] of tipsByPath.entries()) {
+        if (!p.startsWith(prefix) || tips.size === 0) continue;
+        const rest = p.slice(prefix.length);
+        if (!rest || rest.includes("/")) continue;
+        const first = Array.from(tips.values())[0];
+        out.push({ name: rest, kind: "File", size: first.byteLength, readonly: false });
+      }
+      return out;
+    },
+    async mkdir(path) {
+      if (dirs.has(path)) {
+        const err = new Error("AlreadyExists");
+        err.name = "NoosaltError";
+        err.code = "AlreadyExists";
+        throw err;
+      }
+      dirs.add(path);
+    },
+    async open(path) {
+      const tips = tipsByPath.get(path);
+      if (!tips || tips.size === 0) throw new Error(`NotFound: ${path}`);
+      const id = seq++;
+      openHandles.set(id, Array.from(tips.values())[0]);
+      return id;
+    },
+    async readRange(handleId, offset, len) {
+      const bytes = openHandles.get(handleId);
+      assert.ok(bytes, `unknown handle ${handleId}`);
+      const slice = bytes.slice(offset, offset + len);
+      return {
+        data: slice,
+        totalSize: bytes.byteLength,
+        eof: offset + slice.byteLength >= bytes.byteLength,
+      };
+    },
+    async close(handleId) {
+      openHandles.delete(handleId);
+    },
+    async beginWrite(path, opts) {
+      const sessionId = `ws-${seq++}`;
+      writeSessions.set(sessionId, {
+        path,
+        totalSize: opts?.totalSize ?? null,
+        chunks: [],
+        received: 0,
+      });
+      return { sessionId, maxChunkBytes: 4, chunkBytesHint: 3 };
+    },
+    async writeChunk(sessionId, offset, data) {
+      const s = writeSessions.get(sessionId);
+      assert.ok(s);
+      assert.equal(offset, s.received);
+      s.chunks.push(new Uint8Array(data));
+      s.received += data.byteLength;
+      return { sessionId, receivedBytes: s.received };
+    },
+    async commitWrite(sessionId) {
+      const s = writeSessions.get(sessionId);
+      assert.ok(s);
+      writeSessions.delete(sessionId);
+      const out = new Uint8Array(s.received);
+      let pos = 0;
+      for (const c of s.chunks) {
+        out.set(c, pos);
+        pos += c.byteLength;
+      }
+      return setSingleTip(s.path, out);
+    },
+    async abortWrite(sessionId) {
+      writeSessions.delete(sessionId);
+      abortedSessions.push(sessionId);
+    },
+    async writeText(path, text) {
+      setSingleTip(path, encoder.encode(text));
+    },
+    async writeBytes(path, bytes) {
+      setSingleTip(path, bytes);
+    },
+    async readTips(path) {
+      const tips = tipsByPath.get(path);
+      if (!tips) return [];
+      return Array.from(tips.entries()).map(([versionHex, bytes]) => ({
+        versionHex,
+        size: bytes.byteLength,
+      }));
+    },
+    async readVersionBytes(path, versionHex) {
+      const tips = tipsByPath.get(path);
+      const bytes = tips?.get(versionHex);
+      assert.ok(bytes, `missing version ${versionHex} for ${path}`);
+      return new Uint8Array(bytes);
+    },
+    async readVersionText(path, versionHex) {
+      const bytes = await this.readVersionBytes(path, versionHex);
+      return decoder.decode(bytes);
+    },
+    async mergeWrite(path, parentVersionHexes, content) {
+      const tips = tipsByPath.get(path);
+      assert.ok(tips, `mergeWrite missing ${path}`);
+      for (const hex of parentVersionHexes) {
+        assert.ok(tips.has(hex), `parent tip ${hex} must exist`);
+      }
+      const bytes = typeof content === "string" ? encoder.encode(content) : new Uint8Array(content);
+      return setSingleTip(path, bytes);
+    },
+    async rename(from, to) {
+      const tips = tipsByPath.get(from);
+      assert.ok(tips);
+      tipsByPath.delete(from);
+      tipsByPath.set(to, tips);
+    },
+    async remove(path) {
+      tipsByPath.delete(path);
+      dirs.delete(path);
+    },
+  };
+}
+
+test("placesStore deterministically merges concurrent multi-device tips via readTips + mergeWrite", async () => {
+  const vfs = createMultiTipMemoryVfs();
+  const encoder = new TextEncoder();
+
+  // Device A pins /docs in SPACE_A; Device B concurrently pins /assets in SPACE_B.
+  const docA = upsertPinnedPlace(
+    { schemaVersion: 1, pins: [] },
+    { spaceHex: SPACE_A, relativePath: "/docs", label: "Docs" },
+    1000,
+  );
+  const docB = upsertPinnedPlace(
+    { schemaVersion: 1, pins: [] },
+    { spaceHex: SPACE_B, relativePath: "/assets", label: "Assets" },
+    1005,
+  );
+
+  vfs.addConcurrentTip("/data/places.json", encoder.encode(JSON.stringify(docA)));
+  vfs.addConcurrentTip("/data/places.json", encoder.encode(JSON.stringify(docB)));
+
+  assert.equal((await vfs.readTips("/data/places.json")).length, 2);
+
+  const reconciled = await loadAndReconcilePlaces(vfs);
+  assert.equal((await vfs.readTips("/data/places.json")).length, 1, "loadAndReconcilePlaces must merge 2 tips into 1");
+  const active = activePinnedPlaces(reconciled);
+  assert.deepEqual(
+    active.map((p) => `${p.spaceHex.slice(0, 4)}:${p.relativePath}`),
+    [`${SPACE_B.slice(0, 4)}:/assets`, `${SPACE_A.slice(0, 4)}:/docs`],
+  );
+
+  // Commutativity check
+  assert.deepEqual(mergePlacesDocuments([docA, docB]), mergePlacesDocuments([docB, docA]));
+
+  // Tombstone unpin via mutatePlacesDocument, then re-pinning in same ms / behind skewed clock MUST succeed
+  const afterRemove = await mutatePlacesDocument(vfs, (cur) =>
+    removePinnedPlace(cur, SPACE_A, "/docs", 2000),
+  );
+  assert.equal(activePinnedPlaces(afterRemove).length, 1);
+  assert.equal(activePinnedPlaces(afterRemove)[0]?.relativePath, "/assets");
+
+  const afterRepin = await mutatePlacesDocument(vfs, (cur) =>
+    upsertPinnedPlace(cur, { spaceHex: SPACE_A, relativePath: "/docs", label: "Docs" }, 1999),
+  );
+  assert.equal(activePinnedPlaces(afterRepin).length, 2, "re-pinning after tombstone must bump logical timestamp");
+
+  // Transient readVersionText I/O error MUST propagate and NEVER wipe pins via mergeWrite
+  const flakyVfs = {
+    ...vfs,
+    async readVersionText() {
+      throw new Error("transient storage I/O error");
+    },
+  };
+  await assert.rejects(() => loadAndReconcilePlaces(flakyVfs), /transient storage I\/O error/);
+  assert.equal(activePinnedPlaces(await loadAndReconcilePlaces(vfs)).length, 2);
+});
+
+test("crossSpaceTransfer streams nested directories across Space volumes and checks trust boundary", async () => {
+  const vfs = createMultiTipMemoryVfs();
+  await vfs.mkdir(`/spaces/${SPACE_A}/project`);
+  await vfs.writeBytes(`/spaces/${SPACE_A}/project/report.bin`, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]));
+
+  assert.deepEqual(parseVolumePath(`/spaces/${SPACE_A}/project/report.bin`), {
+    spaceHex: SPACE_A,
+    mountRoot: `/spaces/${SPACE_A}`,
+    relativePath: "/project/report.bin",
+    canonicalPath: `/spaces/${SPACE_A}/project/report.bin`,
+  });
+  assert.equal(shouldWarnTrustBoundary({ isPersonal: true }, { isPersonal: false }), true);
+  assert.equal(shouldWarnTrustBoundary({ isPersonal: false }, { isPersonal: true }), false);
+  assert.equal(shouldWarnTrustBoundary({ isPersonal: true }, { isPersonal: true }), false);
+  // Fail-closed when metadata is unavailable across distinct volumes
+  assert.equal(shouldWarnTrustBoundary(null, { isPersonal: false }, false), true);
+  assert.equal(shouldWarnTrustBoundary(null, null, true), false);
+
+  // Reject path traversal, self-copy with trailing slash / uppercase hex, and volume root transfer
+  await assert.rejects(
+    () =>
+      transferCrossSpaceEntry({
+        vfs,
+        mode: "copy",
+        sourcePath: `/spaces/${SPACE_A}/project`,
+        targetDir: `/spaces/${SPACE_B}`,
+        targetName: "../escape",
+      }),
+    /Invalid destination name/,
+  );
+  await assert.rejects(
+    () =>
+      transferCrossSpaceEntry({
+        vfs,
+        mode: "copy",
+        sourcePath: `/spaces/${SPACE_A.toUpperCase()}/project/`,
+        targetDir: `/spaces/${SPACE_A}`,
+      }),
+    /into itself/,
+  );
+  await assert.rejects(
+    () =>
+      transferCrossSpaceEntry({
+        vfs,
+        mode: "move",
+        sourcePath: `/spaces/${SPACE_A}`,
+        targetDir: `/spaces/${SPACE_B}`,
+      }),
+    /volume root/,
+  );
+
+  // Cross-space streaming copy
+  const copyRes = await transferCrossSpaceEntry({
+    vfs,
+    mode: "copy",
+    sourcePath: `/spaces/${SPACE_A}/project`,
+    targetDir: `/spaces/${SPACE_B}`,
+  });
+  assert.equal(copyRes.destinationPath, `/spaces/${SPACE_B}/project`);
+  assert.equal(copyRes.copiedFiles, 1);
+  assert.equal(copyRes.transferredBytes, 9);
+  const dstTips = await vfs.readTips(`/spaces/${SPACE_B}/project/report.bin`);
+  assert.equal(dstTips.length, 1);
+  const copiedBytes = await vfs.readVersionBytes(
+    `/spaces/${SPACE_B}/project/report.bin`,
+    dstTips[0].versionHex,
+  );
+  assert.deepEqual(Array.from(copiedBytes), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  // Original remains intact after copy
+  assert.equal((await vfs.readTips(`/spaces/${SPACE_A}/project/report.bin`)).length, 1);
+
+  // Cross-space streaming move removes source after verified commit
+  await transferCrossSpaceEntry({
+    vfs,
+    mode: "move",
+    sourcePath: `/spaces/${SPACE_A}/project`,
+    targetDir: `/spaces/${SPACE_B}`,
+    targetName: "moved-project",
+  });
+  assert.equal((await vfs.readTips(`/spaces/${SPACE_B}/moved-project/report.bin`)).length, 1);
+  assert.equal((await vfs.readTips(`/spaces/${SPACE_A}/project/report.bin`)).length, 0);
+  assert.equal(vfs.dirs.has(`/spaces/${SPACE_A}/project`), false);
+});
+
+test("fileConflict inspects 2 tips, computes line diff, and resolves via Keep / Save Both / Manual Merge", async () => {
+  const vfs = createMultiTipMemoryVfs();
+  const encoder = new TextEncoder();
+  const path = `/spaces/${SPACE_A}/notes.md`;
+
+  const v1 = vfs.addConcurrentTip(path, encoder.encode("line 1\nfrom device A\nline 3"));
+  const v2 = vfs.addConcurrentTip(path, encoder.encode("line 1\nfrom device B\nline 3"));
+
+  const details = await loadConflictTips(vfs, path);
+  assert.equal(details.length, 2);
+  const diff = computeLineDiff(details[0].text, details[1].text);
+  assert.deepEqual(diff, [
+    { kind: "same", text: "line 1" },
+    { kind: "removed", text: "from device A" },
+    { kind: "added", text: "from device B" },
+    { kind: "same", text: "line 3" },
+  ]);
+
+  // Save Both with 3 tips preserves EVERY non-primary tip (V2 and V3) without data loss!
+  const v3 = vfs.addConcurrentTip(path, encoder.encode("line 1\nfrom device C\nline 3"));
+  const saveBothRes = await resolveSaveBoth(vfs, path, [v1, v2, v3], v1, v2);
+  assert.equal(saveBothRes.copyPaths.length, 2);
+  assert.equal(saveBothRes.copyPath, makeConflictCopyPath(path, v2));
+  assert.equal((await vfs.readTips(path)).length, 1);
+  const copyTips = await vfs.readTips(saveBothRes.copyPaths[0]);
+  assert.equal(copyTips.length, 1);
+  assert.equal(await vfs.readVersionText(saveBothRes.copyPaths[0], copyTips[0].versionHex), "line 1\nfrom device B\nline 3");
+  const copyTips3 = await vfs.readTips(saveBothRes.copyPaths[1]);
+  assert.equal(copyTips3.length, 1);
+  assert.equal(await vfs.readVersionText(saveBothRes.copyPaths[1], copyTips3[0].versionHex), "line 1\nfrom device C\nline 3");
+
+  // Recreate 2 tips and verify Manual Merge collapses to 1 tip with merged content
+  const m1 = vfs.addConcurrentTip(path, encoder.encode("alpha"));
+  const mTips = await vfs.readTips(path);
+  assert.equal(mTips.length, 2);
+  await resolveManualMergeText(
+    vfs,
+    path,
+    mTips.map((t) => t.versionHex),
+    "merged alpha + beta",
+  );
+  const finalTips = await vfs.readTips(path);
+  assert.equal(finalTips.length, 1);
+  assert.equal(await vfs.readVersionText(path, finalTips[0].versionHex), "merged alpha + beta");
+
+  // Keep Version resolution check
+  const k2 = vfs.addConcurrentTip(path, encoder.encode("version two"));
+  const kTips = await vfs.readTips(path);
+  assert.equal(kTips.length, 2);
+  await resolveKeepVersion(
+    vfs,
+    path,
+    kTips.map((t) => t.versionHex),
+    k2,
+  );
+  const afterKeep = await vfs.readTips(path);
+  assert.equal(afterKeep.length, 1);
+  assert.equal(await vfs.readVersionText(path, afterKeep[0].versionHex), "version two");
+  assert.ok(m1);
+});

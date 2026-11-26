@@ -20,6 +20,15 @@ import {
   computeActiveChain,
   resetNavCounterForTests,
 } from "../src/layout/navStack.ts";
+import {
+  clampPinnedPaneWidth,
+  createEmptyPinnedPane,
+  focusPinnedSurface,
+  isSurfacePinned,
+  pinSurfaceToPane,
+  prunePinnedPane,
+  unpinSurfaceFromPane,
+} from "../src/layout/pinnedPane.ts";
 import { MAX_NAV_STACK_ENTRIES } from "../src/layout/types.ts";
 
 function resetAll() {
@@ -112,14 +121,14 @@ test("planOpen vertical tablet (768x980) splits vertically and 4K ultrawide (220
   assert.equal(st4k.root?.second.axis, "horizontal");
 });
 
-test("external companion slot (sourceLeaf === null) handles empty tree and existing tree splits", () => {
+test("external pinned pane (sourceLeaf === null) handles empty tree and existing tree splits", () => {
   resetAll();
   const rect = { x: 0, y: 0, width: 1200, height: 860 };
   let st = createEmptySpaceState("space-ext");
   // Empty tree -> sole root leaf
   st = planOpen(st, null, "s-doc1", rect, false);
   assert.equal(collectLeaves(st.root).length, 1);
-  // Existing tree -> splits anchor leaf without writing linkedTargetLeafId from companion
+  // Existing tree -> splits anchor leaf without writing linkedTargetLeafId from external pane
   st = planOpen(st, null, "s-doc2", rect, false);
   assert.equal(collectLeaves(st.root).length, 2);
   const doc1Leaf = findLeafContainingSurface(st.root, "s-doc1");
@@ -211,4 +220,44 @@ test("navStack: active-chain-protected eviction (Files -> 64 docs keeps Files), 
   st4 = moveSurfaceToDropZone(st4, "s-c", soleLeaf.id, "right", deskRect);
   assertLeafInvariants(st4);
   assert.equal(collectLeaves(st4.root).length, 2);
+});
+
+test("Global Pinned Pane pins/unpins arbitrary windows without polluting Space BspTree and clamps width", () => {
+  let pane = createEmptyPinnedPane();
+  assert.equal(pane.open, false);
+  assert.deepEqual(pane.tabs, []);
+
+  // Pinning Agent and Files opens pane and preserves insertion order without duplicates
+  pane = pinSurfaceToPane(pane, "s-agent");
+  pane = pinSurfaceToPane(pane, "s-files");
+  pane = pinSurfaceToPane(pane, "s-agent");
+  assert.equal(pane.open, true);
+  assert.deepEqual(pane.tabs, ["s-agent", "s-files"]);
+  assert.equal(pane.activeTab, "s-agent");
+  assert.equal(isSurfacePinned(pane, "s-files"), true);
+
+  // Focusing a tab switches activeTab cleanly
+  pane = focusPinnedSurface(pane, "s-files");
+  assert.equal(pane.activeTab, "s-files");
+
+  // Unpinning returns focus to neighbor; unpinning last tab auto-closes pane
+  pane = unpinSurfaceFromPane(pane, "s-files");
+  assert.equal(pane.open, true);
+  assert.equal(pane.activeTab, "s-agent");
+  pane = unpinSurfaceFromPane(pane, "s-agent");
+  assert.equal(pane.open, false);
+  assert.equal(pane.activeTab, null);
+
+  // Pruning stale surfaces from prior sessions removes dead tabs and closes empty pane
+  pane = pinSurfaceToPane(pinSurfaceToPane(createEmptyPinnedPane(), "s-live"), "s-dead");
+  pane = prunePinnedPane(pane, new Set(["s-live"]));
+  assert.deepEqual(pane.tabs, ["s-live"]);
+  assert.equal(pane.activeTab, "s-live");
+  pane = prunePinnedPane(pane, new Set());
+  assert.equal(pane.open, false);
+
+  // Width clamping preserves main Space canvas across narrow and wide viewports
+  assert.equal(clampPinnedPaneWidth(100, 1280), 280);
+  assert.equal(clampPinnedPaneWidth(900, 1280), Math.floor(1280 * 0.55));
+  assert.equal(clampPinnedPaneWidth(500, 768), 384);
 });

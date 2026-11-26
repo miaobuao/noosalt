@@ -1,6 +1,7 @@
 import { Show } from "solid-js";
 import type { VfsDirEntry } from "@noosalt/sdk";
 import {
+  AlertTriangleIcon,
   EditIcon,
   ExternalLinkIcon,
   EyeIcon,
@@ -19,6 +20,7 @@ export interface FileRowProps {
   isAppPkg: boolean;
   canWrite: boolean;
   selected: boolean;
+  conflictCount?: number;
   isDropTarget?: boolean;
   dict: FilesDict;
   onSelect: (fullPath: string) => void;
@@ -26,6 +28,7 @@ export interface FileRowProps {
   onOpenDir: (fullPath: string) => void;
   onOpenFile: (fullPath: string, forceChooser: boolean) => void;
   onQuickLook: (item: VfsDirEntry, fullPath: string) => void;
+  onResolveConflict?: (item: VfsDirEntry, fullPath: string) => void;
   onRename: (fullPath: string, name: string) => void;
   onDelete: (fullPath: string, name: string, isDir: boolean) => void;
   onContextMenu: (
@@ -97,6 +100,22 @@ export function FileRow(props: FileRowProps) {
         />
         <span class="ns-truncate">{props.item.name}</span>
       </button>
+
+      <Show when={(props.conflictCount ?? 0) > 1}>
+        <button
+          type="button"
+          data-testid={`conflict-badge-${props.item.name}`}
+          class="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 transition hover:bg-amber-500/20 dark:text-amber-300"
+          title={props.dict.resolveConflict}
+          onClick={(e) => {
+            e.stopPropagation();
+            props.onResolveConflict?.(props.item, props.fullPath);
+          }}
+        >
+          <AlertTriangleIcon size={11} />
+          <span>{props.dict.conflictBadge(props.conflictCount!)}</span>
+        </button>
+      </Show>
 
       <Show when={policyLabel()}>
         {(label) => (

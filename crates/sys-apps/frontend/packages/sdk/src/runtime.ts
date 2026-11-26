@@ -1035,6 +1035,16 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     if (transport.kind !== "uninitialized") return;
     transport = { kind: "port", port };
     wirePort(port);
+    const notifySurfaceInteracted = (ev: Event): void => {
+      if (!ev.isTrusted || transport.kind !== "port") return;
+      try {
+        transport.port.postMessage({ type: "noosalt:surface-interacted" });
+      } catch {
+        // Ignore notifications if the host port is closing.
+      }
+    };
+    win.addEventListener("pointerdown", notifySurfaceInteracted, true);
+    win.addEventListener("focus", notifySurfaceInteracted, true);
     finalizeSessionInit(meta);
   }
 

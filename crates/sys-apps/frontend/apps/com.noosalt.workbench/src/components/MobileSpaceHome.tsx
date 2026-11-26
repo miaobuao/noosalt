@@ -11,7 +11,6 @@ import {
   SearchIcon,
   ShieldPlusIcon,
   SlidersIcon,
-  SparklesIcon,
   UserIcon,
   XIcon,
   cn,
@@ -24,13 +23,11 @@ export interface MobileSpaceHomeProps {
   activeSpace: SpaceStatusSummary | null;
   installedApps: PackageSummary[];
   runningInstances: InstanceRecord[];
-  hasCompanion: boolean;
   onSelectSpace: (spaceHex: string) => void;
   onLaunchApp: (appId: string) => void;
   onFocusInstance: (instance: InstanceRecord) => void;
   onCloseInstance: (instanceId: string) => void;
   onOpenQuickSwitcher: () => void;
-  onToggleCompanion: () => void;
   onHostAction: (action: HostSecurityAction) => void;
 }
 
@@ -51,11 +48,11 @@ function syncDotClass(syncState?: SpaceStatusSummary["syncState"]): string {
 }
 
 /**
- * Modern Android / Material 3 Expressive App Drawer for compact viewports:
+ * Compact App Drawer for narrow viewports:
  * - Compact Space selector header + single-row utility icons
  * - Rounded search pill triggering Quick Switcher
- * - Single-row horizontal running-task chips (high density, zero vertical bloat)
- * - Borderless 4-column squircle icon grid (Pixel Launcher / Android drawer style)
+ * - Single-row horizontal running-task chips converging Space & pinned tasks
+ * - Borderless 4-column squircle icon grid
  */
 export function MobileSpaceHome(props: MobileSpaceHomeProps) {
   const runningAppIds = () => new Set(props.runningInstances.map((i) => i.appId));
@@ -89,17 +86,6 @@ export function MobileSpaceHome(props: MobileSpaceHomeProps) {
         </div>
 
         <div class="flex shrink-0 items-center gap-0.5">
-          <Show when={props.hasCompanion}>
-            <button
-              type="button"
-              class="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ns-muted)] transition-colors hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]"
-              title={props.dict.companion}
-              aria-label={props.dict.companion}
-              onClick={props.onToggleCompanion}
-            >
-              <SparklesIcon size={17} />
-            </button>
-          </Show>
           <button
             type="button"
             class="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ns-muted)] transition-colors hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]"
@@ -139,7 +125,6 @@ export function MobileSpaceHome(props: MobileSpaceHomeProps) {
         </div>
       </header>
 
-      {/* Android App Drawer Search Pill */}
       <div class="shrink-0 px-3.5 pt-1.5 pb-2.5">
         <button
           type="button"
@@ -153,7 +138,6 @@ export function MobileSpaceHome(props: MobileSpaceHomeProps) {
       </div>
 
       <div class="flex-1 overflow-y-auto px-3.5 pb-6">
-        {/* Compact single-row running chips */}
         <Show when={props.runningInstances.length > 0}>
           <section class="mb-4">
             <div class="mb-2 px-0.5 text-[10.5px] font-semibold tracking-[0.06em] text-[var(--ns-muted)] uppercase">
@@ -189,7 +173,6 @@ export function MobileSpaceHome(props: MobileSpaceHomeProps) {
           </section>
         </Show>
 
-        {/* Borderless 4-column Android App Drawer icon grid */}
         <section>
           <div class="grid grid-cols-4 gap-x-2 gap-y-4 pt-1">
             <For each={props.installedApps}>

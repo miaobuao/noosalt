@@ -420,6 +420,40 @@ class _CompositorStageWebState extends State<CompositorStage>
     return null;
   }
 
+  bool _isSurfaceDomFocused(_WebMountedSurface entry) {
+    final doc = globalContext['document'] as JSObject?;
+    final active = doc?['activeElement'] as JSObject?;
+    if (active == null) return false;
+    return _jsStrictEquals(entry.iframe, active);
+  }
+
+  bool _isHostVerifiedSurfaceInteraction(_WebMountedSurface entry) {
+    if (!entry.visible) return false;
+    final inert = (entry.iframe['inert'] as JSBoolean?)?.toDart ?? false;
+    if (inert) return false;
+    if (_isSurfaceDomFocused(entry)) return true;
+    final nav = globalContext['navigator'] as JSObject?;
+    final ua = nav?['userActivation'] as JSObject?;
+    return (ua?['isActive'] as JSBoolean?)?.toDart ?? false;
+  }
+
+  void _observePortSurfaceInteraction(int callerPid) {
+    final entry = _surfacesByPid[callerPid];
+    if (entry == null || !entry.visible) return;
+    if (_isHostVerifiedSurfaceInteraction(entry)) {
+      _controller.handleSurfaceInteracted(entry.surfaceId);
+      return;
+    }
+    Timer(Duration.zero, () {
+      if (_disposed) return;
+      final latest = _surfacesByPid[callerPid];
+      if (latest == null) return;
+      if (_isHostVerifiedSurfaceInteraction(latest)) {
+        _controller.handleSurfaceInteracted(latest.surfaceId);
+      }
+    });
+  }
+
   Future<void> _onPortRpcMessage(
     JSObject port,
     int callerPid,
@@ -428,6 +462,12 @@ class _CompositorStageWebState extends State<CompositorStage>
     if (_disposed) return;
     final dataJs = ev['data'] as JSObject?;
     if (dataJs == null || !dataJs.typeofEquals('object')) return;
+    final typeJs = dataJs['type'];
+    if (typeJs.isA<JSString>() &&
+        (typeJs as JSString).toDart == 'noosalt:surface-interacted') {
+      _observePortSurfaceInteraction(callerPid);
+      return;
+    }
     final id = dataJs['id']?.dartify();
     if (id == null) return;
     final methodJs = dataJs['method'];

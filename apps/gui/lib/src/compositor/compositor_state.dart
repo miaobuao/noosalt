@@ -359,6 +359,9 @@ class CompositorStateMachine {
     if (_hostModalActive && target != seatHost) {
       return false;
     }
+    if (_overlaySession != null && target != seatWorkbench) {
+      return false;
+    }
     if (target != seatWorkbench &&
         target != seatHost &&
         (_surfaceVisible[target] != true ||

@@ -8,10 +8,9 @@ export interface QuickSwitcherProps {
   dict: WorkbenchDict;
   spaces: SpaceStatusSummary[];
   apps: PackageSummary[];
-  companionApps: PackageSummary[];
   instances: InstanceRecord[];
   onSelectSpace: (spaceHex: string) => void;
-  onLaunchApp: (appId: string, isCompanion: boolean) => void;
+  onLaunchApp: (appId: string) => void;
   onFocusInstance: (inst: InstanceRecord) => void;
   onClose: () => void;
 }
@@ -25,7 +24,6 @@ type SwitcherItem =
       subtitle: string;
       appId: string;
       iconDataUrl?: string | null;
-      isCompanion: boolean;
     }
   | {
       kind: "instance";
@@ -69,18 +67,6 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
         subtitle: props.dict.apps,
         appId: app.appId,
         iconDataUrl: app.iconDataUrl,
-        isCompanion: false,
-      });
-    }
-    for (const app of props.companionApps) {
-      all.push({
-        kind: "app",
-        id: `comp:${app.appId}`,
-        label: app.name,
-        subtitle: props.dict.companion,
-        appId: app.appId,
-        iconDataUrl: app.iconDataUrl,
-        isCompanion: true,
       });
     }
     for (const space of props.spaces) {
@@ -112,7 +98,7 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
     if (item.kind === "space") {
       props.onSelectSpace(item.spaceHex);
     } else if (item.kind === "app") {
-      props.onLaunchApp(item.appId, item.isCompanion);
+      props.onLaunchApp(item.appId);
     } else {
       props.onFocusInstance(item.instance);
     }

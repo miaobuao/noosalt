@@ -409,5 +409,71 @@ void main() {
       sm.setWorkbenchCanHandleBack(false);
       expect(sm.arbitrateSystemBack(), BackDispatchTarget.systemOs);
     });
+
+    test('observeExternalFocus allows visible split-pane switching but blocks overlay and host modal steals', () {
+      final sm = CompositorStateMachine();
+      final ep = sm.activateNewWorkbench();
+      sm.registerSurface('s-a');
+      sm.registerSurface('s-b');
+      sm.commitFrame(
+        controlEpoch: ep,
+        nowMs: 1000,
+        frame: const CompositorFrame(
+          revision: 1,
+          viewportRevision: 1,
+          surfaces: [
+            CompositorSurfacePlacement(surfaceId: 's-a', rect: fullRect, visible: true),
+            CompositorSurfacePlacement(surfaceId: 's-b', rect: fullRect, visible: true),
+          ],
+          activeToplevel: 's-a',
+          keyboardTarget: ActivateSurfaceProposal(targetSurfaceId: 's-a'),
+          shellLayer: ShellLayer.bottom,
+        ),
+      );
+      expect(sm.seatTarget, 's-a');
+
+      // Direct iframe-to-iframe focus transition in bottom layer updates Seat and bumps epoch.
+      final epochBefore = sm.seatInteractionEpoch;
+      expect(sm.observeExternalFocus('s-b'), isTrue);
+      expect(sm.seatTarget, 's-b');
+      expect(sm.seatInteractionEpoch, greaterThan(epochBefore));
+
+      // Duplicate observation for the already-focused surface is a no-op.
+      expect(sm.observeExternalFocus('s-b'), isFalse);
+
+      // While an exclusive overlay session is active, child surfaces cannot steal focus.
+      final wbGrant = sm.issueWorkbenchInteractiveGrant(nowMs: 1010);
+      sm.commitFrame(
+        controlEpoch: ep,
+        nowMs: 1015,
+        frame: CompositorFrame(
+          revision: 2,
+          viewportRevision: 1,
+          surfaces: const [
+            CompositorSurfacePlacement(surfaceId: 's-a', rect: fullRect, visible: true),
+            CompositorSurfacePlacement(surfaceId: 's-b', rect: fullRect, visible: true),
+          ],
+          activeToplevel: 's-b',
+          keyboardTarget: const WorkbenchOverlayFocusProposal(),
+          shellLayer: ShellLayer.overlay,
+          shellKeyboard: KeyboardInteractivity.exclusive,
+          overlaySession: OverlaySessionSpec(
+            sessionId: 'ov-1',
+            kind: OverlaySessionKind.menu,
+            grantId: wbGrant.id,
+          ),
+        ),
+      );
+      expect(sm.seatTarget, CompositorStateMachine.seatWorkbench);
+      expect(sm.observeExternalFocus('s-a'), isFalse);
+      expect(sm.seatTarget, CompositorStateMachine.seatWorkbench);
+
+      // While a host modal is active, neither workbench nor child surfaces can steal focus.
+      sm.enterHostModal();
+      expect(sm.seatTarget, CompositorStateMachine.seatHost);
+      expect(sm.observeExternalFocus(CompositorStateMachine.seatWorkbench), isFalse);
+      expect(sm.observeExternalFocus('s-a'), isFalse);
+      expect(sm.seatTarget, CompositorStateMachine.seatHost);
+    });
   });
 }

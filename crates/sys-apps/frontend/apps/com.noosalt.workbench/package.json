@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Self-hosted global session workbench with Space frames, BspTree tabs, and companion slot.",
+  "description": "Self-hosted global session workbench with Space frames, BSP tabs, and a unified global pinned pane.",
   "scripts": {
     "test": "node --test tests/*.test.mjs"
   },

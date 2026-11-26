@@ -951,7 +951,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     for (const tabLabel of ["notes.md", "scratch.txt", "Text Editor"]) {
       const closeBtn = workbenchFrame
         .locator('[role="tab"]', { hasText: tabLabel })
-        .locator("button")
+        .locator('button[aria-label="Close"]')
         .first();
       if ((await closeBtn.count()) > 0) {
         await closeBtn.click();
@@ -1283,11 +1283,9 @@ async function testWebHttpEgressAndRedirectGuards(browser, baseUrl) {
       document.cookie = "noosalt_host_cookie=must_not_leak; path=/";
     });
 
-    // Open the built-in Agent companion slot via Workbench (holds com.noosalt.net@1:http).
+    // Launch the built-in Agent via Workbench (holds com.noosalt.net@1:http).
     const { workbenchFrame } = await getWorkbenchFrame(page);
-    const companionBtn = workbenchFrame.locator('[data-testid="toggle-companion"]').first();
-    await companionBtn.waitFor({ state: "visible", timeout: 20000 });
-    await companionBtn.click();
+    await launchSpaceApp(page, workbenchFrame, "com.noosalt.agent");
     const agentIframe = page.locator('iframe[data-role="window"][data-app-id="com.noosalt.agent"]').first();
     await agentIframe.waitFor({ state: "attached", timeout: 25000 });
     const agentFrameHandle = await agentIframe.elementHandle();
