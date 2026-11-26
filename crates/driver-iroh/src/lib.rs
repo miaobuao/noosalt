@@ -8,8 +8,7 @@
     )
 )]
 
-//! Peripheral `iroh` + `iroh-gossip` network driver implementing ONLY `node_substrate::hal::RawNetPort`
-//!.
+//! Peripheral `iroh` + `iroh-gossip` network driver implementing ONLY `node_substrate::hal::RawNetPort`.
 //!
 //! Strictly domain-agnostic: zero identity handshakes, zero `PeerCaps`, zero `AccessDomain`,
 //! zero hardcoded L3 ALPNs, and zero business or replication protocol knowledge.
@@ -37,7 +36,7 @@ use node_substrate::hal::{
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use zeroize::Zeroizing;
 
-/// Explicit `iroh-gossip` configured max message size.
+/// Explicit `iroh-gossip` configured max message size (64 KiB).
 pub const GOSSIP_CONFIG_MAX_MESSAGE_SIZE: usize = 64 * 1024;
 /// Conservative envelope/hyparview/AEAD overhead deducted when reporting `max_mesh_frame_bytes`.
 pub const GOSSIP_ENVELOPE_OVERHEAD_BYTES: usize = 16 * 1024;

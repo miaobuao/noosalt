@@ -423,7 +423,7 @@ pub fn domain_separated_hash(purpose: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-// ==================== LayeredKernel Domain-Separated Hash Formulas ====================
+// ==================== Domain-Separated Hash Formulas ====================
 
 pub fn derive_object_id(domain: AccessDomainId, canonical_genesis_cbor: &[u8]) -> ObjectId {
     let mut h = blake3::Hasher::new();

@@ -113,9 +113,9 @@ test("pure user-space CRDT Bundle replays AppendLog deltas, compacts CausalFront
     channel: "crdt:roadmap",
   });
 
-  await docA.applyDelta({ key: "title", value: "LayeredKernel ", hlc: 10 });
+  await docA.applyDelta({ key: "title", value: "LayeredKernel", hlc: 10 });
   await docA.applyDelta({ key: "status", value: "active", hlc: 20 });
-  assert.equal(docA.getState().entries.title?.value, "LayeredKernel ");
+  assert.equal(docA.getState().entries.title?.value, "LayeredKernel");
   assert.equal(docA.getPendingOpsSinceSnapshot(), 2);
 
   // Compact writes snapshot + CausalFrontierV1 via CAS
@@ -134,7 +134,7 @@ test("pure user-space CRDT Bundle replays AppendLog deltas, compacts CausalFront
     bundleDir: "/space/docs/roadmap.crdt",
     codec: lwwMapCrdtCodec,
   });
-  assert.equal(docB.getState().entries.title?.value, "LayeredKernel ");
+  assert.equal(docB.getState().entries.title?.value, "LayeredKernel");
   assert.equal(docB.getState().entries.status?.value, "complete");
   assert.equal(docB.getPendingOpsSinceSnapshot(), 2);
 

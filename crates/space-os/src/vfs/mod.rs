@@ -1,4 +1,4 @@
-//! Unified Plan 9 9P Capability VFS (`File | Dir | AppendLog + TMP`, LayeredKernel ).
+//! Unified Plan 9 9P Capability VFS (`File | Dir | AppendLog + TMP`).
 //! Strictly isolated: imports ONLY `crate::projectors`, `peer_fabric`, and `space_vfs`
 //! (MUST NOT import `crate::runtime_services`).
 

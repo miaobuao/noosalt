@@ -1,4 +1,4 @@
-//! L3 Event-Driven Fabric:
+//! L3 Event-Driven Fabric (backbone + isolated Drop subsystem):
 //! - Strictly depends ONLY on L2 `node-substrate` (zero `iroh`, `rusqlite`, `web-sys`,
 //!   zero direct imports of L1/L0).
 //! - Plane A: E2EE Gossip Pub/Sub (`RecordPush`, `StateDigest`, `Ephemeral::{Presence, EditDelta}`).

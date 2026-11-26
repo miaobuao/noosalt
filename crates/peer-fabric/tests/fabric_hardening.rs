@@ -1,14 +1,14 @@
-//! Wave 4C security & liveness regression tests for L3 `peer-fabric` & `node-substrate`/`node-bootstrap`:
-//! - P0-1: Cross-Space Blind `Drop` bucket isolation (Space Y cannot read/inject Space X's Drop buckets).
-//! - P0-3: Forged `PhaseSecret` poisoning rejected via `phase_secret_commit` on both `Sync` and `Drop`,
+//! Security & liveness regression tests for L3 `peer-fabric` & `node-substrate`/`node-bootstrap`:
+//! - Cross-Space Blind `Drop` bucket isolation (Space Y cannot read/inject Space X's Drop buckets).
+//! - Forged `PhaseSecret` poisoning rejected via `phase_secret_commit` on both `Sync` and `Drop`,
 //!   and `PhaseSecretUpdate` enforces `parent_domain` binding + Owner-only sender.
-//! - P1-1: Pairing & Recovery bootstrap include co-member `UserControl` chains and topologically order
+//! - Pairing & Recovery bootstrap include co-member `UserControl` chains and topologically order
 //!   root domains before managed child domains.
-//! - P1-3: Revoked/rotated node leaves stale gossip topic and cannot broadcast on barrier-blocked domains.
-//! - P1-5 & P1-6: `FetchChunks` ignores unsolicited chunk IDs, caps response byte budgets, and `Sync`
+//! - Revoked/rotated node leaves stale gossip topic and cannot broadcast on barrier-blocked domains.
+//! - `FetchChunks` ignores unsolicited chunk IDs, caps response byte budgets, and `Sync`
 //!   converges missing blob chunks from previously admitted records.
-//! - P1-10: `approve_pairing` rejects re-approving a rejected/consumed ceremony; `Join` checks `candidate_endpoint == inbound.peer`.
-//! - P2-5: `load_or_create_sealed_seed_32` encrypts endpoint seed at rest under `KeyPort` master key.
+//! - `approve_pairing` rejects re-approving a rejected/consumed ceremony; `Join` checks `candidate_endpoint == inbound.peer`.
+//! - `load_or_create_sealed_seed_32` encrypts endpoint seed at rest under `KeyPort` master key.
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::BTreeMap;
@@ -228,7 +228,7 @@ async fn cross_space_blind_drop_buckets_are_strictly_isolated_by_parent_domain()
     );
     sub_handle.abort();
 
-    // Also verify P2-1: Even if Alice knows Mallory from an unrelated Space (so PeerLink handshake
+    // Also verify: Even if Alice knows Mallory from an unrelated Space (so PeerLink handshake
     // succeeds), Alice's `drop_put` refuses to disclose Space X's Drop envelope to non-member Mallory!
     for uc in mal_local
         .user_control_records(mallory_u.user_id())
@@ -448,7 +448,7 @@ async fn pairing_and_recovery_bootstrap_co_member_controls_and_child_domains() {
     // 1. Pairing enrolls Device 2 cleanly WITH both root + child domains AND Bob's UserControl!
     let (_ep2, local2, fab2, t_2) = boot_uninit(&hub, &env, [103; 32], [203; 32]).await;
     let offer = alice_fab.create_pairing_offer().await.expect("offer");
-    // P1-10: Spoofed candidate_endpoint != inbound.peer MUST be rejected!
+    // Spoofed candidate_endpoint != inbound.peer MUST be rejected!
     let spoof_dev = DeviceIdentity::from_seed(alice_u.user_id(), [99; 32]);
     let fake_ep = EndpointId::from_bytes([0xFE; 32]);
     let spoof_sig = PairingWireReq::sign_join(
@@ -490,7 +490,7 @@ async fn pairing_and_recovery_bootstrap_co_member_controls_and_child_domains() {
         .approve_pairing(offer.offer.ceremony)
         .await
         .expect("approve2");
-    // P1-10: Re-approving an already-Approved ceremony MUST fail!
+    // Re-approving an already-Approved ceremony MUST fail!
     assert!(
         alice_fab
             .approve_pairing(offer.offer.ceremony)
@@ -530,7 +530,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(4304, 1_700_000_000_000));
 
-    // P2-5: Sealed endpoint seed encrypts at rest under OS KeyPort master key and rejects wrong key!
+    // Sealed endpoint seed encrypts at rest under OS KeyPort master key and rejects wrong key!
     let seed_store: Arc<dyn RawStorePort> = Arc::new(InMemoryRawStore::new());
     let kp1: Arc<dyn KeyPort> = Arc::new(InMemoryKey::from_seed([0x7A; 32]));
     let kp2: Arc<dyn KeyPort> = Arc::new(InMemoryKey::from_seed([0x7B; 32]));
@@ -571,7 +571,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
         .is_err()
     );
 
-    // P1-3 & P1-6: Missing blob convergence on Sync + barrier-blocked publish_ephemeral!
+    // Missing blob convergence on Sync + barrier-blocked publish_ephemeral!
     let (alice_u, _alice_d, alice_ep, alice_local, alice_fab, t_a) =
         boot_node(&hub, &env, [1; 32], [11; 32], [101; 32], [201; 32]).await;
     let (bob_u, _bob_d, bob_ep, bob_local, bob_fab, t_b) =
@@ -602,7 +602,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
     alice_fab.add_peer(bob_ep);
 
     // Alice creates an External Blob object, admits the record directly onto Bob WITHOUT the blob chunk,
-    // then Bob runs `sync_with_peer` -> P1-6 MUST backfill the missing blob chunk even though Bob already has the record!
+    // then Bob runs `sync_with_peer` -> Sync MUST backfill the missing blob chunk even though Bob already has the record!
     let payload = b"missing-blob-chunk-backfill-via-sync";
     let sess = alice_fab
         .begin_blob_write(root, BlobCompressionPolicy::Off)
@@ -657,7 +657,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
         .expect("bob now has blob chunk");
     assert_eq!(got.as_slice(), payload);
 
-    // P1-3: Child domain becomes frozen when parent removes child owner -> publish_ephemeral MUST fail closed!
+    // Child domain becomes frozen when parent removes child owner -> publish_ephemeral MUST fail closed!
     let child = AccessDomainId::from_bytes([0xE3; 32]);
     bob_fab
         .create_domain(DomainGenesisSpec {
@@ -699,7 +699,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
     }
 }
 
-/// Wave 4E: All 6 P2 + LayeredKernel gap closures:
+/// Protocol security & quota hardening regression checks:
 /// 1. Inbound L3 `EphemeralClass::EditDelta` enforces object-level `WritePolicy` & `WriteGrant`
 ///    and rejects >16 KiB payloads explicitly.
 /// 2. `DropQuotaPolicy::effective_limits` enforces elastic 1/4 headroom above 4 GiB disk floor.
@@ -718,7 +718,7 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
         DEFAULT_DROP_DISK_FLOOR_BYTES, DropQuotaPolicy, GossipFrameV1, MAX_EPHEMERAL_PAYLOAD_BYTES,
     };
 
-    // --- Part 1: Elastic DropQuotaPolicy ---
+    // --- Part 1: Elastic DropQuotaPolicy (1/4 headroom above 4 GiB floor) ---
     let default_q = DropQuotaPolicy::ElasticDefault;
     assert_eq!(
         default_q.effective_limits(Some(3 * 1024 * 1024 * 1024)),

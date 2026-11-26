@@ -1,6 +1,5 @@
-//! Stage 3 Deterministic Multi-Node DST Chaos & Scale Verification Suite
-//! (LayeredKernel Hard Acceptance Standard: identical seed + schedule => bit-identical output;
-//! Assertion #8: > 256 concurrent tips full pagination).
+//! Deterministic Multi-Node DST Chaos & Scale Verification Suite
+//! (identical seed + schedule => bit-identical output; > 256 concurrent tips full pagination).
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -654,7 +653,7 @@ async fn dst_5_node_chaos_convergence_and_bit_identical_determinism() {
     let run2 = run_dst_chaos_scenario(0x5EED_0015_2026).await;
     assert_eq!(
         run1, run2,
-        "LayeredKernel Hard Acceptance: identical seed + schedule MUST produce bit-identical state!"
+        "Deterministic DST: identical seed + schedule MUST produce bit-identical state!"
     );
 
     // Sanity check a second distinct seed also converges cleanly and produces distinct history!
@@ -662,7 +661,7 @@ async fn dst_5_node_chaos_convergence_and_bit_identical_determinism() {
     assert_ne!(run1, run3);
 }
 
-/// LayeredKernel Assertion #8: Object with 260 (> 256) valid concurrent tips MUST be completely
+/// Object with 260 (> 256) valid concurrent tips MUST be completely
 /// enumerated across pages via `FabricFacade::read_tips` with consistent `snapshot_rev`, zero
 /// duplicates, and zero omissions.
 #[tokio::test]
@@ -1086,7 +1085,7 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                 .await
                 .expect("revoke editor-b in parent");
 
-            // managed child domain MUST immediately hit pre-rotation barrier!
+            // Managed child domain MUST immediately hit the fail-closed pre-rotation barrier!
             assert!(
                 nodes[0]
                     .local

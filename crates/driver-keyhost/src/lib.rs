@@ -8,8 +8,7 @@
     )
 )]
 
-//! Peripheral platform master-key protection driver implementing ONLY `node_substrate::hal::KeyPort`
-//!.
+//! Peripheral platform master-key protection driver implementing ONLY `node_substrate::hal::KeyPort`.
 //!
 //! Strictly domain-agnostic: stores, loads, and wipes a 32-byte installation master key with
 //! platform-appropriate protection (OS Keychain / DPAPI / Web Crypto non-extractable wrapping key

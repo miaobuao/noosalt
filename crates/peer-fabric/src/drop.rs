@@ -13,9 +13,9 @@
 //! - Zero-polling bounded-channel long-lived `Drop(Subscribe)` push stream with RAII subscriber
 //!   cleanup + client-disconnect `select!`, and HOL-blocking-free durable cursor `(custodian_boot_epoch,
 //!   last_seq)` atomically coupled with `Admitted | PendingDependency | DeterministicallyRejected`
-//!   (`INV-15` / `INV-25`), never advancing cursor on dropped/transient/full-queue errors, and
+//!   never advancing cursor on dropped/transient/full-queue errors, and
 //!   triggering fallback `Sync` on `boot_epoch` change or `seq` gap (including emptied-after-expiry).
-//! - Separated `OfflineDeliveryObligation` (`INV-24`): `Durable` member peers NEVER satisfy offline
+//! - Separated `OfflineDeliveryObligation`: `Durable` member peers NEVER satisfy offline
 //!   delivery; `DurableAckV1` strictly bound to `verified.peer`, frontier, & clamped TTL; sender
 //!   reboot fails closed to `DeliveryWindowExpired`; `RecipientDelivered` requires converged scope.
 
@@ -47,9 +47,9 @@ pub const MAX_DROP_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_DROP_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Maximum permitted Drop retention TTL (7 days monotonic).
 pub const MAX_DROP_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
-/// Default custodian disk floor (4 GiB, LayeredKernel ).
+/// Default custodian disk floor (4 GiB).
 pub const DEFAULT_DROP_DISK_FLOOR_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// Hard bound on receiver durable `PendingDependency` queue (`INV-25`).
+/// Hard bound on receiver durable `PendingDependency` queue.
 pub const MAX_PENDING_DEP_QUEUE: usize = 2048;
 /// Bounded per-subscriber live push queue depth (prevents slow-client OOM).
 const SUBSCRIBER_CHANNEL_CAPACITY: usize = 256;
@@ -128,7 +128,7 @@ pub fn derive_user_drop_bucket(parent_domain: AccessDomainId, recipient: UserId)
 }
 
 /// Derives `(parent_domain, bucket)`-scoped L2 `RetentionPin` ID so distinct spaces/buckets never
-/// collide or truncate pins (Wave 4C P0-1).
+/// collide or truncate pins.
 fn derive_drop_pin_id(
     parent_domain: AccessDomainId,
     bucket: DropBucketId,
@@ -204,7 +204,7 @@ pub enum UserDropPayloadV1 {
         phase_secrets: BTreeMap<DomainControlId, PhaseSecret>,
         root_object: Option<ObjectId>,
     },
-    /// LayeredKernel asynchronous single-object `WriteGrant` delivery.
+    /// Asynchronous single-object `WriteGrant` delivery.
     WriteGrantDelivery {
         domain: AccessDomainId,
         control_record: Box<DomainControlRecordV1>,
@@ -975,7 +975,7 @@ impl WireValue for DropStreamFrame {
 /// Explicit custodian quota policy (replaces fragile sentinel equality check on `DEFAULT_DROP_DISK_FLOOR_BYTES`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DropQuotaPolicy {
-    /// LayeredKernel elastic default: 4 GiB disk floor, 1/4 headroom total, 1/4 of that per uploader.
+    /// Elastic default: 4 GiB disk floor, 1/4 headroom total, 1/4 of that per uploader.
     #[default]
     ElasticDefault,
     /// Explicit upper bounds (still bounded by elastic headroom when real disk free space is observable).
@@ -996,7 +996,8 @@ impl DropQuotaPolicy {
         }
     }
 
-    /// Computes effective `(total_limit, per_uploader_limit)` honoring /// when real free disk space is observable (`Some(avail)`), reserves `DEFAULT_DROP_DISK_FLOOR_BYTES`
+    /// Computes effective `(total_limit, per_uploader_limit)` under elastic quota policy:
+    /// when real free disk space is observable (`Some(avail)`), reserves `DEFAULT_DROP_DISK_FLOOR_BYTES`
     /// (4 GiB) as a hard floor and allows elastic custody up to `1/4` of headroom above that floor.
     pub fn effective_limits(&self, available_disk: Option<u64>) -> (u64, u64) {
         match *self {
@@ -1102,7 +1103,7 @@ pub struct CustodianCoverage {
     pub ack: VerifiedDurableAck,
     /// Sender-side monotonic clock anchor (`boot_epoch`, `monotonic_ms`).
     /// FAIL-CLOSED on sender crash/reboot: a boot_epoch mismatch yields `None` on reanchor so the
-    /// sender never assumes a custodian's window survived an unknown power-off duration (Assertion #5/#13).
+    /// sender never assumes a custodian's window survived an unknown power-off duration.
     pub anchor_boot_epoch: NonZeroU64,
     pub anchor_mono_ms: u64,
     pub remaining_ttl_ms: NonZeroU64,
@@ -1483,7 +1484,7 @@ impl Drop for SubscriberGuard<'_> {
 #[derive(Default)]
 pub(crate) struct CustodianState {
     pub quota: DropQuotaPolicy,
-    /// Custodian stored metadata strictly namespaced by `(parent_domain, bucket, seq)` (P0-1).
+    /// Custodian stored metadata strictly namespaced by `(parent_domain, bucket, seq)`.
     pub stored_items: BTreeMap<(AccessDomainId, DropBucketId, NonZeroU64), DropStoredMeta>,
     /// Next sequence number per `(parent_domain, bucket)` on custodian (starts at 1).
     pub next_seq: BTreeMap<(AccessDomainId, DropBucketId), NonZeroU64>,
@@ -1621,7 +1622,7 @@ pub(crate) struct DropSubsystemState {
     pub pending_deps: BTreeMap<RecordId, DropPendingEntry>,
     /// Optional mapping from blind bucket to local domain ID (for gap-triggered fallback `Sync`).
     pub bucket_domain_map: BTreeMap<DropBucketId, AccessDomainId>,
-    /// Sender durable `OfflineDeliveryObligation`s (`INV-24`).
+    /// Sender durable `OfflineDeliveryObligation`s.
     pub offline_obligations: BTreeMap<RecordId, OfflineDeliveryObligation>,
 }
 
@@ -1683,7 +1684,7 @@ impl crate::engine::FabricNode {
     }
 
     /// Recovers all durable Drop custodian items, seq counters, receiver cursors,
-    /// `PendingDependency` entries (`INV-25`), and `OfflineDeliveryObligation`s (`INV-24`)
+    /// `PendingDependency` entries, and `OfflineDeliveryObligation`s
     /// from `FabricKv` on boot.
     pub(crate) async fn boot_drop_subsystem(&self) -> Result<(), crate::engine::FabricError> {
         let kv = self.node.fabric_kv();
@@ -1779,7 +1780,7 @@ impl crate::engine::FabricNode {
             }
         }
 
-        // 4. Recover receiver bounded durable `PendingDependency` queue (INV-25)
+        // 4. Recover receiver bounded durable `PendingDependency` queue
         let mut pending_deps = BTreeMap::new();
         let mut cursor = None;
         loop {
@@ -2144,7 +2145,7 @@ impl crate::engine::FabricNode {
             });
         }
 
-        // Commitment-first elastic quota enforcement.
+        // Commitment-first elastic quota enforcement (1/4 headroom above 4 GiB disk floor).
         let available_disk = self.node.available_storage_bytes().await;
         let (eff_total_limit, eff_uploader_limit) = quota.effective_limits(available_disk);
         if total_active.saturating_add(byte_len) > eff_total_limit
@@ -2440,7 +2441,7 @@ impl crate::engine::FabricNode {
     ) -> Result<DropPutDecision, crate::engine::FabricError> {
         let envelope_bytes = envelope.to_canonical_bytes();
         let envelope_digest = derive_content_hash(&envelope_bytes);
-        // P2-1: Authenticate custodian FIRST and verify membership in `parent_domain` BEFORE
+        // Authenticate custodian FIRST and verify membership in `parent_domain` BEFORE
         // sending any blind envelope or bucket ID (prevents cross-Space metadata leakage!).
         let (verified, stream) = self.open_authenticated_peer_stream(custodian).await?;
         if self
@@ -2609,11 +2610,11 @@ impl crate::engine::FabricNode {
                 else {
                     break;
                 };
-                // P2-4: Reject unsolicited items for buckets not in this subscription!
+                // Reject unsolicited items for buckets not in this subscription!
                 if !subscribed_set.contains(&bucket) {
                     break;
                 }
-                // INV-25: NEVER skip an unpersisted item (`seq = N`) and advance cursor on `N+1`!
+                // NEVER skip an unpersisted item (`seq = N`) and advance cursor on `N+1`!
                 // Any transient/full-queue/lock failure breaks & closes the stream so reconnect retries `N`.
                 if fabric
                     .handle_inbound_drop_item(
@@ -2762,7 +2763,7 @@ impl crate::engine::FabricNode {
         &self,
         user_env: &DropUserEnvelopeV1,
     ) -> Result<UserPayloadApplyOutcome, crate::engine::FabricError> {
-        // P0-1: Authenticate `uploader` is an active device in `Kernel.users` AND active member of `parent_domain`!
+        // Authenticate `uploader` is an active device in `Kernel.users` AND active member of `parent_domain`!
         if !self.node.is_device_active(user_env.uploader)?
             || self
                 .node
@@ -2784,7 +2785,7 @@ impl crate::engine::FabricNode {
                 phase_secrets,
                 ..
             } => {
-                // P0-1: Strict structural & parent-domain binding BEFORE applying anything!
+                // Strict structural & parent-domain binding BEFORE applying anything!
                 if *parent_domain != user_env.parent_domain || domain_controls.is_empty() {
                     return Ok(UserPayloadApplyOutcome::Rejected);
                 }
@@ -2801,7 +2802,7 @@ impl crate::engine::FabricNode {
                     return Ok(UserPayloadApplyOutcome::Rejected);
                 }
 
-                // P0-1: Atomic pure dry-run BEFORE committing any state!
+                // Atomic pure dry-run BEFORE committing any state!
                 // Verifies the entire control chain AND confirms `uploader` is genuinely a
                 // Manager/Owner of `child_domain` with ZERO partial mutation on unauthorized invites.
                 let preview_role = match self.node.preview_domain_controls_effective_role(
@@ -2903,7 +2904,7 @@ impl crate::engine::FabricNode {
                 domain,
                 control_record,
             } => {
-                // P2-3: Enforce strict domain binding!
+                // Enforce strict domain binding!
                 if control_record.domain != *domain {
                     return Ok(UserPayloadApplyOutcome::Rejected);
                 }
@@ -2971,7 +2972,7 @@ impl crate::engine::FabricNode {
                 if domain_controls.iter().any(|dc| dc.domain != *domain) {
                     return Ok(UserPayloadApplyOutcome::Rejected);
                 }
-                // P0-3: Verify strict parent_domain binding BEFORE applying ANY domain_controls!
+                // Verify strict parent_domain binding BEFORE applying ANY domain_controls!
                 // A `PhaseSecretUpdate` delivered via `user_env.parent_domain` may ONLY target
                 // `user_env.parent_domain` itself (root) or a managed child whose `parent_domain == user_env.parent_domain`.
                 let existing_dom = self.node.domain_state(*domain)?;
@@ -3188,7 +3189,7 @@ impl crate::engine::FabricNode {
                 let pending_entry_bytes = Bytes::from(pending_entry.to_canonical_bytes());
 
                 // Single ACID L2 transaction binding Admit | PendingDependency | DeterministicallyRejected
-                // with durable cursor advance (ZERO head-of-line blocking, INV-25!).
+                // with durable cursor advance (ZERO head-of-line blocking!).
                 // If PendingDependency queue is FULL, commits NEITHER pending nor cursor -> zero silent loss!
                 let outcome = self
                     .node
@@ -3389,7 +3390,7 @@ impl crate::engine::FabricNode {
 
     /// Re-enters L1 `Kernel::accept_record` / `apply_domain_control` / `apply_user_drop_envelope`
     /// for all durably staged `PendingDependency` items in a fixed-point loop until no more
-    /// dependencies unblock (`INV-25`, supports reverse chains up to `MAX_PENDING_DEP_QUEUE`).
+    /// dependencies unblock (supports reverse chains up to `MAX_PENDING_DEP_QUEUE`).
     pub async fn drain_pending_dependencies(&self) -> Result<usize, crate::engine::FabricError> {
         let _recv_gate = self.drop_recv_gate.lock().await;
         self.drain_pending_dependencies_unlocked().await
@@ -3537,7 +3538,7 @@ impl crate::engine::FabricNode {
         Ok(admitted_total)
     }
 
-    // ==================== Separated `OfflineDeliveryObligation` (INV-24, Assertions #4, #5, #13) ====================
+    // ==================== Separated `OfflineDeliveryObligation` ====================
 
     #[allow(
         clippy::too_many_arguments,
@@ -3765,7 +3766,7 @@ impl crate::engine::FabricNode {
         Ok(changed)
     }
 
-    /// Honest `Sync` feedback hook (`INV-24`, Assertion #4 & #13):
+    /// Honest `Sync` feedback hook:
     /// - Requires `converged_in_shared`, `obl.object_in_scope(shared_objects)`, AND a verified
     ///   `DurableAckV1` signed by `verified.peer()` covering `shared_scope_root`!
     /// - If `verified.peer().user` is an `expected_recipient` of an obligation in `domain`,
@@ -3875,7 +3876,7 @@ impl crate::engine::FabricNode {
                     }
                 }
                 // Note: StorageClass::Durable / Intermittent / Ephemeral non-recipient peer
-                // intentionally leaves OfflineDeliveryObligation untouched (INV-24 / Assertion #4)!
+                // intentionally leaves OfflineDeliveryObligation untouched!
                 if dirty {
                     staged_updates.push(updated);
                 }

@@ -882,7 +882,7 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
   assert.equal(receipts.read.length, 0);
 });
 
-test("Wave 4D P1-5: messageId author-scoping, sentAtMs clamp, receipt creator check, and group kind integrity", async () => {
+test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group kind integrity", async () => {
   const alice = "aa".repeat(32);
   const bob = "bb".repeat(32);
   const carol = "cc".repeat(32);

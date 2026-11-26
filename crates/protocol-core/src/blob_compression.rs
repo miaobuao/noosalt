@@ -390,7 +390,7 @@ mod tests {
 
     #[test]
     fn real_zstd_randomized_property_roundtrip_across_sizes_and_presets() {
-        // Explicit real-libzstd property suite complementing Kani's bounded contract stub (P1-4.3).
+        // Explicit real-libzstd property suite complementing Kani's bounded contract stub.
         let sizes = [
             1usize,
             64,

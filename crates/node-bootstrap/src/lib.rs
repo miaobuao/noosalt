@@ -7,7 +7,7 @@
         clippy::let_underscore_must_use
     )
 )]
-//! Thin Composition Root (`< 300 LoC`, LayeredKernel & §7.2): wires peripheral drivers strictly
+//! Thin Composition Root (`< 300 LoC`): wires peripheral drivers strictly
 //! upward through `L2 LocalNode -> L3 FabricNode -> L4 SpaceOs`. Zero business logic.
 
 use driver_iroh::{IrohDriverConfig, IrohNetDriver};

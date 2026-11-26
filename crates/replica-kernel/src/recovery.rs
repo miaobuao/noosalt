@@ -1,5 +1,5 @@
 //! Pure synchronous portable BIP39 recovery cards & Argon2id + XChaCha20-Poly1305
-//! encrypted recovery cards.
+//! encrypted recovery cards (L1 identity root primitive).
 //! Zero async, zero OS RNG, zero IO, zero clocks.
 
 use std::fmt;

@@ -646,7 +646,7 @@ where
     let logical_len = ChunkLogicalLen::try_from_usize(plaintext.len())?;
     let fingerprint = index.fingerprint(plaintext);
 
-    // Check plaintext fingerprint dedup, enforcing LayeredKernel Off dedup isolation
+    // Check plaintext fingerprint dedup, enforcing Off compression dedup isolation
     // AND phase isolation (`existing.index_phase() == index_phase`)!
     if let Some(existing) = dedup_lookup(fingerprint)
         && is_dedup_candidate_allowed(policy, index.domain(), index_phase, logical_len, &existing)

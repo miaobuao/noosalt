@@ -145,7 +145,7 @@ ChildRemoveMember ==
     /\ UNCHANGED <<parentLog, parentGrants, childFrozen,
                    acceptedTakeovers, obsParent, publishedRecords>>
 
-(* Advisory successor preference hint (NEVER grants independent takeover authority, P0-3). *)
+(* Advisory successor preference hint (NEVER grants independent takeover authority). *)
 ChildSetDesignated ==
     /\ Len(childLog) < MaxChildLen
     /\ ~epochSealed
@@ -164,7 +164,7 @@ ChildSetDesignated ==
     /\ UNCHANGED <<parentLog, parentGrants, childRevokedUsers, childFrozen,
                    acceptedTakeovers, obsParent, publishedRecords>>
 
-(* Terminal FreezeEpoch record certifying a unique, non-rollbackable freeze base (P0-2).
+(* Terminal FreezeEpoch record certifying a unique, non-rollbackable freeze base.
    Once appended, NO further control ops of the same epoch are permitted. *)
 ChildFreezeEpoch ==
     /\ Len(childLog) < MaxChildLen
@@ -203,12 +203,12 @@ ChildAdvanceAnchor(targetAnchor) ==
     /\ UNCHANGED <<parentLog, parentGrants, childRevokedUsers, childFrozen,
                    acceptedTakeovers, obsParent, publishedRecords>>
 
-(* ==================== UNIFIED CERTIFIED TAKEOVER (P0-2 + P0-3) ==================== *)
+(* ==================== UNIFIED CERTIFIED TAKEOVER ==================== *)
 
 (* ANY user/device may attempt takeover from ANY historical baseIdx in childLog.
    Real L1 transition guards enforce:
-   - Certified terminal FreezeEpoch head (ZERO historical suffix rollback, P0-2),
-   - Unified parent single-seat authorization (ZERO Path A / Path B split, P0-3),
+   - Certified terminal FreezeEpoch head (ZERO historical suffix rollback),
+   - Unified parent single-seat authorization (ZERO dual-path split),
    - Anti-hijack membership & continuous parent membership over (baseAnchor, targetAnchor]. *)
 ChildClaimTakeover(candUser, candDev, baseIdx, targetAnchor) ==
     /\ Len(childLog) < MaxChildLen
@@ -219,7 +219,7 @@ ChildClaimTakeover(candUser, candDev, baseIdx, targetAnchor) ==
     /\ LET base == childLog[baseIdx]
            nextEpoch == base.epoch + 1
        IN /\ targetAnchor \in (base.anchor + 1)..Len(parentLog)
-          \* Guard P0-2: base_control MUST be the latest head AND a certified terminal FreezeEpoch!
+          \* Guard: base_control MUST be the latest head AND a certified terminal FreezeEpoch!
           /\ baseIdx = Len(childLog) /\ base.isFreezeBase
           \* Guard 1: Current owner must have lost continuous parent membership
           /\ ~ContinuousMember(base.owner, base.anchor, targetAnchor)
@@ -227,7 +227,7 @@ ChildClaimTakeover(candUser, candDev, baseIdx, targetAnchor) ==
           /\ candUser \in base.members
           \* Guard 3: Candidate MUST have continuous parent membership over (base.anchor, targetAnchor]
           /\ ContinuousMember(candUser, base.anchor, targetAnchor)
-          \* Guard P0-3: Unified parent single-seat authorization (advisory designated NEVER bypasses!)
+          \* Guard: Unified parent single-seat authorization (advisory designated NEVER bypasses!)
           /\ nextEpoch \in DOMAIN parentGrants /\ parentGrants[nextEpoch] = [base |-> baseIdx, user |-> candUser, dev |-> candDev]
           /\ LET survivors == { u \in base.members : ContinuousMember(u, base.anchor, targetAnchor) }
                  nextEntry == [
@@ -297,13 +297,13 @@ AuthorizedDeviceOnly ==
         e \in DOMAIN parentGrants
         /\ pair = <<parentGrants[e].user, parentGrants[e].dev>>
 
-(* INV-4 (P0-2): A member removed in child control history MUST NEVER become Owner via stale base_control! *)
+(* Invariant: A member removed in child control history MUST NEVER become Owner via stale base_control! *)
 RevokedChildMemberNeverTakeover ==
     \A u \in childRevokedUsers :
         /\ childOwner # u
         /\ \A e \in 1..MaxEpoch : \A pair \in acceptedTakeovers[e] : pair[1] # u
 
-(* INV-5 (P0-2): Terminal FreezeEpoch — no same-epoch control record can ever follow a FreezeEpoch *)
+(* Invariant: Terminal FreezeEpoch — no same-epoch control record can ever follow a FreezeEpoch *)
 NoControlOpAfterFreezeBase ==
     \A i \in 1..(Len(childLog) - 1) :
         childLog[i].isFreezeBase => childLog[i + 1].epoch > childLog[i].epoch

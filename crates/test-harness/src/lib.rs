@@ -7,7 +7,7 @@
         clippy::let_underscore_must_use
     )
 )]
-//! Test-only fault-injection HAL wrappers and inspection helpers for LayeredKernel unit tests
+//! Test-only fault-injection HAL wrappers and inspection helpers for unit and chaos tests
 //! and deterministic simulation testing (DST).
 //!
 //! Static architecture lint enforces that `test-harness` may ONLY appear in

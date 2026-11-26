@@ -50,7 +50,7 @@ BlobOf(r) ==
       [] r = "s2a" -> {4}
       [] r = "s1b" -> {}
 
-\* P0-1: Exact equality check binding Genesis retained_refs to ObjectGenesisV1.initial_content_root
+\* Exact equality check binding Genesis retained_refs to ObjectGenesisV1.initial_content_root
 GenesisRefsExact(r) ==
     ~IsGenesis(r) \/ BlobOf(r) = ExpectedGenesisBlobs
 
@@ -65,7 +65,7 @@ VARIABLES
     leasedBlobs,         \* SUBSET {5}
     dynamicCommitted,    \* SUBSET {5, 8}
     diskCommittedOnly,   \* SUBSET {8} (written to store by commit_batch, flush_durable failed!)
-    commitIndeterminate, \* BOOLEAN (P1-5 latch blocking writes & GC Sweep until RecoverFromStore)
+    commitIndeterminate, \* BOOLEAN (indeterminate commit latch blocking writes & GC Sweep until RecoverFromStore)
     pinActive,           \* BOOLEAN (protects blob 6)
     monoTickExpired,     \* BOOLEAN (true only when monotonic clock actually reached TTL)
     wallClockJumped,     \* BOOLEAN
@@ -132,7 +132,7 @@ AdmitRecord(r) ==
     /\ r \in Records
     /\ r \notin admitted
     /\ ParentsOf(r) \subseteq admitted
-    \* P0-1: Reject any Genesis whose retained_refs does not exactly match ObjectGenesisV1 commitment!
+    \* Reject any Genesis whose retained_refs does not exactly match ObjectGenesisV1 commitment!
     /\ GenesisRefsExact(r)
     /\ IF IsGenesis(r) /\ genesisApplied THEN
           \* Alternate legal encapsulation of same Genesis: idempotent, NEVER resurrects BlobOf(r)!
@@ -179,7 +179,7 @@ CommitBlob5ReleaseLease ==
                    diskCommittedOnly, commitIndeterminate,
                    pinActive, monoTickExpired, wallClockJumped, gcPhase, gcStartGen, gcVisited, gcMarkIdx, crashed>>
 
-(* ==================== P1-5: INDETERMINATE COMMIT AFTER FLUSH_DURABLE FAILURE ==================== *)
+(* ==================== INDETERMINATE COMMIT AFTER FLUSH_DURABLE FAILURE ==================== *)
 
 (* Models commit_batch succeeding (blob 8 + WAL entry written to store) followed by
    flush_durable returning an error: in-memory kernel stays at old state S, while
@@ -335,7 +335,7 @@ NoLeasedBlobDeleted ==
 NoActivePinnedBlobDeleted ==
     ActivePinnedBlobs \subseteq storedBlobs
 
-(* INV-4 (P0-1): Genesis retained_refs exact-equality — extra refs NEVER admitted regardless of arrival order *)
+(* Invariant: Genesis retained_refs exact-equality — extra refs NEVER admitted regardless of arrival order *)
 GenesisRefsOrderIndependent ==
     /\ 7 \notin LiveCausalBlobs
     /\ \A r \in admitted : IsGenesis(r) => BlobOf(r) = ExpectedGenesisBlobs
@@ -352,7 +352,7 @@ DistinctSubkeysIndependent ==
 WallClockJumpNeverExpiresPin ==
     ~monoTickExpired => (pinActive /\ 6 \in storedBlobs)
 
-(* INV-8 (P1-5): GC Sweep NEVER deletes a disk-committed blob while commit state is indeterminate *)
+(* Invariant: GC Sweep NEVER deletes a disk-committed blob while commit state is indeterminate *)
 NoDiskCommittedBlobDeleted ==
     diskCommittedOnly \subseteq storedBlobs
 

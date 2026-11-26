@@ -39,7 +39,7 @@ pub const CAP_MEMBERS_MANAGE: &str = "com.noosalt.members@1:manage";
 pub const CAP_NET_HTTP: &str = "com.noosalt.net@1:http";
 pub const CAP_HOME_AGENT: &str = "com.noosalt.home@1:agent";
 
-// LayeredKernel general `/srv` bus services & capabilities (zero single-app privileged services):
+// General `/srv` bus services & capabilities (zero single-app privileged services):
 pub const SRV_DOMAINS: &str = "com.noosalt.domains@1";
 pub const SRV_PUBSUB: &str = "com.noosalt.pubsub@1";
 pub const CAP_DOMAINS_READ: &str = "com.noosalt.domains@1:read";

@@ -2128,7 +2128,7 @@ mod tests {
             Some(b"still-alive".as_slice())
         );
 
-        // 4. Wave 4E P2-10: Revoke `/docs` too (now ZERO parent mounts remain) ->
+        // 4. Revoke `/docs` too (now ZERO parent mounts remain) ->
         //    explicit `pubsub.watch({ includeParent: true })` MUST be rejected with PermissionDenied,
         //    default `watch({})` sets `includeParent: false`, and parent RecordAccepted is NOT delivered!
         pm.revoke_process_mount(proc_launched.pid, "/docs")
