@@ -9,17 +9,18 @@ use space_vfs::{
 };
 
 use super::manifest::{
-    AppManifest, ApprovedMount, FileHandlerSpec, LaunchMode, RequestedMount, ServiceSpec,
+    AppManifest, ApprovedMount, DomainKind, FileHandlerSpec, LaunchType, MAX_PACKAGE_FILES,
+    MAX_PACKAGE_TOTAL_BYTES, PACKAGE_MANIFEST_FILE, PackageRef, RequestedMount, ServiceSpec,
     UnitActivation, UnitKind, build_app_sandboxed, collect_tree_entries, compute_app_tree_hash,
-    is_reserved_system_package, load_safe_icon_data_url, validate_app_mount_point,
-    validate_package_id,
+    is_reserved_system_package, load_safe_icon_data_url, require_valid_package_icon,
+    validate_app_mount_point, validate_package_id,
 };
 use super::personal::{
     PersonalPackageBookmark, load_personal_package_bookmarks, ready_personal_space,
     tombstone_personal_package_bookmark, upsert_personal_package_bookmark,
 };
 use super::sys_tree::SysTree;
-use crate::vfs::{LocalFsBackend, SchemaVersionV1, SpaceVfsBackend};
+use crate::vfs::{LocalFsBackend, SchemaVersionV1, SpaceVfsBackend, ensure_app_data_dir};
 
 const MAX_CATALOG_SOURCE_CACHE_ENTRIES: usize = 256;
 const MAX_CACHED_ICON_DATA_URL_LEN: usize = 512 * 1024;
@@ -149,7 +150,8 @@ pub struct UnitSummary {
     pub id: String,
     pub kind: UnitKind,
     pub activation: UnitActivation,
-    pub launch_mode: LaunchMode,
+    pub launch_type: LaunchType,
+    pub exported: bool,
     pub provides: Vec<String>,
 }
 
@@ -159,7 +161,7 @@ pub struct UnitSummary {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PackageMaterialization {
     Unmaterialized,
-    /// Versioned local staging directory under `/apps/pkg/<space>/<app_id>/` for atomic swap (D5).
+    /// Versioned local staging directory under `/apps/pkg/<space>/<app_id>/` for atomic swap.
     Materialized {
         dir: VfsSegment,
     },
@@ -177,6 +179,8 @@ pub struct InstalledPackageRecord {
     #[serde(default)]
     pub enabled_spaces: Vec<String>,
     pub installed_hash_hex: String,
+    #[serde(default)]
+    pub permission_set_hash_hex: String,
     pub installed_at_ms: u64,
     pub manifest: AppManifest,
     #[serde(default)]
@@ -242,10 +246,11 @@ pub struct PackageSummary {
     pub version: String,
     pub entry: String,
     pub icon_data_url: Option<String>,
-    pub accent: Option<String>,
+    #[serde(default)]
+    pub scope: DomainKind,
     pub description: Option<String>,
     pub ui_kit: bool,
-    pub launch_mode: LaunchMode,
+    pub launch_type: LaunchType,
     pub built_in: bool,
     #[serde(default)]
     pub availability: PackageAvailabilityScope,
@@ -253,6 +258,10 @@ pub struct PackageSummary {
     pub install_status: PackageInstallStatus,
     pub installed_hash_hex: Option<String>,
     pub source_hash_hex: Option<String>,
+    #[serde(default)]
+    pub permission_set_hash_hex: Option<String>,
+    #[serde(default)]
+    pub http_hosts: Vec<String>,
     pub requested_mounts: Vec<RequestedMount>,
     pub approved_mounts: Vec<ApprovedMount>,
     pub requested_capabilities: Vec<String>,
@@ -273,6 +282,18 @@ pub(crate) struct ResolvedRunnablePackage {
     pub approved_capabilities: Vec<String>,
     pub tree_hash_hex: String,
     pub app_backend: Arc<dyn VfsBackend>,
+}
+
+impl ResolvedRunnablePackage {
+    pub fn package_ref(&self) -> PackageRef {
+        if self.built_in {
+            PackageRef::built_in(self.app_id.clone())
+        } else if let Some(src) = self.source_space {
+            PackageRef::domain(src.default_domain(), self.app_id.clone())
+        } else {
+            PackageRef::built_in(self.app_id.clone())
+        }
+    }
 }
 
 pub(crate) struct InstalledUnitSource {
@@ -310,7 +331,7 @@ pub(crate) async fn list_installed_unit_sources(
     for app_id in discover_builtin_app_ids(sys).await? {
         let app_root = VfsPath::parse("/apps")?.join_segment(&app_id)?;
         let manifest_bytes = sys_backend
-            .read(&app_root.join_segment("manifest.json")?)
+            .read(&app_root.join_segment(PACKAGE_MANIFEST_FILE)?)
             .await?;
         let manifest = AppManifest::parse_validated(&manifest_bytes, &app_id, true)?;
         let approved_mounts = manifest
@@ -408,9 +429,20 @@ fn unit_summaries(manifest: &AppManifest) -> Vec<UnitSummary> {
             id: u.id.clone(),
             kind: u.kind,
             activation: u.activation,
-            launch_mode: u.launch_mode,
+            launch_type: u.launch_type,
+            exported: u.exported,
             provides: u.provides.clone(),
         })
+        .collect()
+}
+
+fn manifest_http_hosts(manifest: &AppManifest) -> Vec<String> {
+    manifest
+        .units
+        .iter()
+        .flat_map(super::manifest::UnitSpec::http_hosts)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect()
 }
 
@@ -430,7 +462,7 @@ pub(crate) async fn discover_builtin_app_ids(sys: &SysTree) -> Result<Vec<String
         {
             let manifest_path = apps_dir
                 .join_validated_segment(&entry.name)
-                .join_segment("manifest.json")?;
+                .join_segment(PACKAGE_MANIFEST_FILE)?;
             if backend.stat(&manifest_path).await.is_ok() {
                 ids.push(entry.name.into_string());
             }
@@ -443,11 +475,10 @@ async fn inspect_builtin_summary(sys: &SysTree, app_id: &str) -> Result<PackageS
     let app_root = VfsPath::parse("/apps")?.join_segment(app_id)?;
     let backend = sys.backend();
     let manifest_bytes = backend
-        .read(&app_root.join_segment("manifest.json")?)
+        .read(&app_root.join_segment(PACKAGE_MANIFEST_FILE)?)
         .await?;
     let manifest = AppManifest::parse_validated(&manifest_bytes, app_id, true)?;
-    let icon_data_url =
-        load_safe_icon_data_url(&**backend, &app_root, manifest.icon.as_deref()).await;
+    let icon_data_url = load_safe_icon_data_url(&**backend, &app_root, &manifest.icon).await;
     let hash_hex = sys.tree_hash_hex(app_id, &app_root).await?;
     let default_mounts: Vec<ApprovedMount> = manifest
         .requested_mounts
@@ -458,6 +489,9 @@ async fn inspect_builtin_summary(sys: &SysTree, app_id: &str) -> Result<PackageS
             writable: m.writable,
         })
         .collect();
+    let perm_hash =
+        manifest.compute_permission_set_hash(&hash_hex, &manifest.capabilities, &default_mounts);
+    let http_hosts = manifest_http_hosts(&manifest);
     let provides = manifest.all_provides();
     let units = unit_summaries(&manifest);
     Ok(PackageSummary {
@@ -467,16 +501,18 @@ async fn inspect_builtin_summary(sys: &SysTree, app_id: &str) -> Result<PackageS
         version: manifest.version,
         entry: manifest.entry,
         icon_data_url,
-        accent: manifest.accent,
+        scope: manifest.scope,
         description: manifest.description,
         ui_kit: manifest.ui_kit,
-        launch_mode: manifest.launch_mode,
+        launch_type: manifest.launch_type,
         built_in: true,
         availability: PackageAvailabilityScope::Global,
         source_path: format!("/sys/apps/{app_id}"),
         install_status: PackageInstallStatus::BuiltIn,
         installed_hash_hex: Some(hash_hex.clone()),
         source_hash_hex: Some(hash_hex),
+        permission_set_hash_hex: Some(perm_hash),
+        http_hosts,
         requested_mounts: manifest.requested_mounts,
         approved_mounts: default_mounts,
         requested_capabilities: manifest.capabilities.clone(),
@@ -494,7 +530,7 @@ fn display_source_path_for_space(
     target_space_hex: &str,
 ) -> String {
     if source_space_hex == target_space_hex {
-        format!("/space/apps/{app_id}")
+        format!("/apps/{app_id}")
     } else {
         format!("/spaces/{source_space_hex}/apps/{app_id}")
     }
@@ -524,6 +560,19 @@ fn summary_from_installed(
         ),
     };
 
+    let approved_mounts = record.approved_mounts_for_space(target_space_hex);
+    let perm_hash = if !record.permission_set_hash_hex.is_empty()
+        && status == PackageInstallStatus::Installed
+    {
+        record.permission_set_hash_hex.clone()
+    } else {
+        latest_manifest.compute_permission_set_hash(
+            &latest_hash,
+            &record.approved_capabilities,
+            &approved_mounts,
+        )
+    };
+    let http_hosts = manifest_http_hosts(&latest_manifest);
     let provides = latest_manifest.all_provides();
     let units = unit_summaries(&latest_manifest);
 
@@ -534,10 +583,10 @@ fn summary_from_installed(
         version: latest_manifest.version,
         entry: latest_manifest.entry,
         icon_data_url,
-        accent: latest_manifest.accent,
+        scope: latest_manifest.scope,
         description: latest_manifest.description,
         ui_kit: latest_manifest.ui_kit,
-        launch_mode: latest_manifest.launch_mode,
+        launch_type: latest_manifest.launch_type,
         built_in: false,
         availability: record.availability,
         source_path: display_source_path_for_space(
@@ -548,8 +597,10 @@ fn summary_from_installed(
         install_status: status,
         installed_hash_hex: Some(record.installed_hash_hex.clone()),
         source_hash_hex: Some(latest_hash),
+        permission_set_hash_hex: Some(perm_hash),
+        http_hosts,
         requested_mounts: latest_manifest.requested_mounts,
-        approved_mounts: record.approved_mounts_for_space(target_space_hex),
+        approved_mounts,
         requested_capabilities: latest_manifest.capabilities,
         approved_capabilities: record.approved_capabilities.clone(),
         file_handlers: latest_manifest.file_handlers,
@@ -655,11 +706,11 @@ pub(crate) async fn read_space_source_meta_cached(
     }
 
     let manifest_bytes = source_backend
-        .read(&app_path.join_segment("manifest.json")?)
+        .read(&app_path.join_segment(PACKAGE_MANIFEST_FILE)?)
         .await?;
     let manifest = AppManifest::parse_validated(&manifest_bytes, app_id, false)?;
     let icon_data_url =
-        load_safe_icon_data_url(source_backend, &app_path, manifest.icon.as_deref()).await;
+        Some(require_valid_package_icon(source_backend, &app_path, &manifest.icon).await?);
     let entry = SourcePackageMeta {
         meta_fingerprint: meta_fp,
         manifest,
@@ -725,11 +776,11 @@ async fn load_installed_icon(
     {
         return Some(cached.clone());
     }
-    if rec.manifest.icon.is_none() || !rec.is_materialized() {
+    if rec.manifest.icon.is_empty() || !rec.is_materialized() {
         return None;
     }
     let pkg_root = pkg_materialized_root(rec).ok()?;
-    load_safe_icon_data_url(local_fs, &pkg_root, rec.manifest.icon.as_deref()).await
+    load_safe_icon_data_url(local_fs, &pkg_root, &rec.manifest.icon).await
 }
 
 fn is_valid_hash_hex(raw: &str) -> bool {
@@ -751,6 +802,7 @@ struct LocalPackageGrants {
     approved_mounts: Vec<ApprovedMount>,
     space_approved_mounts: BTreeMap<String, Vec<ApprovedMount>>,
     approved_capabilities: Vec<String>,
+    manifest: AppManifest,
 }
 
 /// A2: Never allow editable Personal Space bookmarks to widen visibility (`SpaceScoped -> Global`
@@ -855,14 +907,11 @@ pub(crate) async fn reconcile_personal_packages(
                 approved_mounts: existing.approved_mounts.clone(),
                 space_approved_mounts: existing.space_approved_mounts.clone(),
                 approved_capabilities: existing.approved_capabilities.clone(),
+                manifest: existing.manifest.clone(),
             });
         } else {
             existing_prev_grants = None;
         }
-
-        let Ok(manifest) = bm.manifest.validate_for_package(&bm.app_id, false) else {
-            continue;
-        };
 
         if !is_space_crypto_ready(fabric, src_space).await {
             all_settled = false;
@@ -892,13 +941,28 @@ pub(crate) async fn reconcile_personal_packages(
             }
         }
 
-        let cached_icon =
-            load_safe_icon_data_url(&src_backend, &app_src, manifest.icon.as_deref()).await;
+        // Parse the authoritative `package.json` from `src_backend` rather than trusting
+        // the unverified `bm.manifest` embedded in the synced Personal Space bookmark.
+        let Ok(pkg_path) = app_src.join_segment("package.json") else {
+            all_settled = false;
+            continue;
+        };
+        let Ok(pkg_bytes) = src_backend.read(&pkg_path).await else {
+            all_settled = false;
+            continue;
+        };
+        let Ok(manifest) = AppManifest::parse_validated(&pkg_bytes, &bm.app_id, false) else {
+            all_settled = false;
+            continue;
+        };
 
-        // A2: Personal Space bookmarks are untrusted for privilege escalation!
+        let cached_icon = load_safe_icon_data_url(&src_backend, &app_src, &manifest.icon).await;
+
+        // Personal Space bookmarks are untrusted for privilege escalation:
         // - Newly discovered cross-device bookmarks start with ZERO capabilities/mounts until
         //   explicitly approved locally via `install_or_update_package`.
-        // - Existing local packages at most INTERSECT with previous locally-approved grants!
+        // - Existing local packages at most INTERSECT with previous locally-approved grants,
+        //   and any permission/host/storage expansion blocks auto-reconcile until re-approved!
         let (granted_avail, granted_spaces, granted_mounts, granted_space_mounts, granted_caps) =
             match existing_prev_grants {
                 None => (
@@ -914,7 +978,12 @@ pub(crate) async fn reconcile_personal_packages(
                     approved_mounts: prev_mounts,
                     space_approved_mounts: prev_space_mounts,
                     approved_capabilities: prev_caps,
+                    manifest: prev_manifest,
                 }) => {
+                    if prev_manifest.has_expanded_permissions(&manifest) {
+                        all_settled = false;
+                        continue;
+                    }
                     let Ok(clamped_bm_mounts) = validate_and_clamp_approved_mounts(
                         &manifest.requested_mounts,
                         bm.approved_mounts.clone(),
@@ -968,6 +1037,11 @@ pub(crate) async fn reconcile_personal_packages(
                 }
             };
 
+        let perm_hash = manifest.compute_permission_set_hash(
+            &bm.installed_hash_hex,
+            &granted_caps,
+            &granted_mounts,
+        );
         let pkg_root = pkg_install_root_hex(&bm.source_space_hex, &bm.app_id)?;
         local_fs.remove_tree(&pkg_root).await?;
         registry
@@ -981,6 +1055,7 @@ pub(crate) async fn reconcile_personal_packages(
             availability: granted_avail,
             enabled_spaces: granted_spaces,
             installed_hash_hex: bm.installed_hash_hex,
+            permission_set_hash_hex: perm_hash,
             installed_at_ms: bm.installed_at_ms,
             manifest,
             approved_mounts: granted_mounts,
@@ -1092,6 +1167,7 @@ pub(crate) async fn list_catalog_packages(
         } else {
             let provides = meta.manifest.all_provides();
             let units = unit_summaries(&meta.manifest);
+            let http_hosts = manifest_http_hosts(&meta.manifest);
             out.push(PackageSummary {
                 app_id: app_id.clone(),
                 source_space_hex: Some(src_hex.clone()),
@@ -1099,16 +1175,18 @@ pub(crate) async fn list_catalog_packages(
                 version: meta.manifest.version.clone(),
                 entry: meta.manifest.entry.clone(),
                 icon_data_url: meta.icon_data_url.clone(),
-                accent: meta.manifest.accent.clone(),
+                scope: meta.manifest.scope,
                 description: meta.manifest.description.clone(),
                 ui_kit: meta.manifest.ui_kit,
-                launch_mode: meta.manifest.launch_mode,
+                launch_type: meta.manifest.launch_type,
                 built_in: false,
                 availability: PackageAvailabilityScope::SpaceScoped,
-                source_path: format!("/space/apps/{app_id}"),
+                source_path: format!("/apps/{app_id}"),
                 install_status: PackageInstallStatus::NotInstalled,
                 installed_hash_hex: None,
                 source_hash_hex: meta.tree_hash_hex.clone(),
+                permission_set_hash_hex: None,
+                http_hosts,
                 requested_mounts: meta.manifest.requested_mounts.clone(),
                 approved_mounts: Vec::new(),
                 requested_capabilities: meta.manifest.capabilities.clone(),
@@ -1227,6 +1305,20 @@ pub(crate) async fn inspect_catalog_package(
             } else {
                 let provides = manifest.all_provides();
                 let units = unit_summaries(&manifest);
+                let http_hosts = manifest_http_hosts(&manifest);
+                let perm_hash = manifest.compute_permission_set_hash(
+                    &source_hash,
+                    &manifest.capabilities,
+                    &manifest
+                        .requested_mounts
+                        .iter()
+                        .map(|m| ApprovedMount {
+                            mount_point: m.mount_point.clone(),
+                            space_subpath: m.space_subpath.clone(),
+                            writable: m.writable,
+                        })
+                        .collect::<Vec<_>>(),
+                );
                 Ok(PackageSummary {
                     app_id: app_id.to_owned(),
                     source_space_hex: Some(source_hex.clone()),
@@ -1234,16 +1326,18 @@ pub(crate) async fn inspect_catalog_package(
                     version: manifest.version,
                     entry: manifest.entry,
                     icon_data_url: source_icon,
-                    accent: manifest.accent,
+                    scope: manifest.scope,
                     description: manifest.description,
                     ui_kit: manifest.ui_kit,
-                    launch_mode: manifest.launch_mode,
+                    launch_type: manifest.launch_type,
                     built_in: false,
                     availability: PackageAvailabilityScope::SpaceScoped,
                     source_path: display_source_path_for_space(&source_hex, app_id, &target_hex),
                     install_status: PackageInstallStatus::NotInstalled,
                     installed_hash_hex: None,
                     source_hash_hex: Some(source_hash),
+                    permission_set_hash_hex: Some(perm_hash),
+                    http_hosts,
                     requested_mounts: manifest.requested_mounts,
                     approved_mounts: Vec::new(),
                     requested_capabilities: manifest.capabilities,
@@ -1291,6 +1385,7 @@ async fn snapshot_verified_source_tree(
 
     let mut records: Vec<(String, u8, String, String, u64)> = Vec::new();
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_bytes: u64 = 0;
     let mut all_files_versioned = true;
     let mut saw_file = false;
     let mut queue = vec![(app_src.clone(), String::new())];
@@ -1325,6 +1420,12 @@ async fn snapshot_verified_source_tree(
                         Some(ver_hex) => source_backend.read_version(&child_path, ver_hex).await?,
                         None => source_backend.read(&child_path).await?,
                     };
+                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                    if files.len() >= MAX_PACKAGE_FILES || total_bytes > MAX_PACKAGE_TOTAL_BYTES {
+                        return Err(VfsError::InvalidInput(
+                            "package exceeds file count or total size limit".into(),
+                        ));
+                    }
                     files.push((rel.clone(), bytes));
                 }
                 VfsNodeKind::AppendLog => {}
@@ -1387,9 +1488,10 @@ async fn snapshot_verified_source_tree(
     }
     let source_hash = hex::encode(hasher.finalize().as_bytes());
     let manifest_bytes = src_mem
-        .read(&VfsPath::root().join_segment("manifest.json")?)
+        .read(&VfsPath::root().join_segment(PACKAGE_MANIFEST_FILE)?)
         .await?;
     let manifest = AppManifest::parse_validated(&manifest_bytes, app_id, false)?;
+    let _ = require_valid_package_icon(&*src_mem, &VfsPath::root(), &manifest.icon).await?;
     Ok((src_mem, manifest, source_hash, meta_fp))
 }
 
@@ -1514,7 +1616,7 @@ pub(crate) async fn install_or_update_package(
     let stage_root = base_root.join_validated_segment(&stage_dir_name);
     write_memory_tree_to_local_staged(&out_mem, local_fs, &stage_root).await?;
     let cached_icon =
-        load_safe_icon_data_url(local_fs, &stage_root, manifest.icon.as_deref()).await;
+        Some(require_valid_package_icon(local_fs, &stage_root, &manifest.icon).await?);
 
     let mut doc = load_registry(local_fs).await?;
     let prev = doc
@@ -1544,14 +1646,34 @@ pub(crate) async fn install_or_update_package(
         prev_source_mounts
     };
 
+    let permission_set_hash_hex =
+        manifest.compute_permission_set_hash(&source_hash, &granted_caps, &granted_mounts);
+
+    if manifest
+        .units
+        .iter()
+        .any(|u| u.storage.domain_data.is_some())
+    {
+        let pkg_ref = PackageRef::domain(source_space.default_domain(), app_id);
+        let data_key = pkg_ref.domain_local_key();
+        // Best-effort manager initialization of `data/<domainLocalKey>` in `target_space`:
+        // succeeds for Owner/Manager; ordinary Editors gracefully degrade on launch.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "non-manager users may install locally; manager initializes domain /data root"
+        )]
+        let _ = ensure_app_data_dir(fabric, target_space.default_domain(), &data_key).await;
+    }
+
     let record = InstalledPackageRecord {
         schema_version: SchemaVersionV1,
         app_id: app_id.to_owned(),
         source_space_hex: source_hex.clone(),
-        source_path: format!("/space/apps/{app_id}"),
+        source_path: format!("/apps/{app_id}"),
         availability,
         enabled_spaces: enabled_spaces.clone(),
         installed_hash_hex: source_hash.clone(),
+        permission_set_hash_hex: permission_set_hash_hex.clone(),
         installed_at_ms,
         manifest: manifest.clone(),
         approved_mounts: source_mounts.clone(),
@@ -1578,6 +1700,7 @@ pub(crate) async fn install_or_update_package(
             availability,
             enabled_spaces,
             installed_hash_hex: source_hash.clone(),
+            permission_set_hash_hex,
             installed_at_ms,
             updated_at_ms: installed_at_ms,
             removed: false,
@@ -1662,6 +1785,19 @@ async fn materialize_installed_package(
     if source_hash != rec.installed_hash_hex {
         return Err(VfsError::PermissionDenied);
     }
+    if rec.manifest.has_expanded_permissions(&manifest) {
+        return Err(VfsError::PermissionDenied);
+    }
+    let recomputed_perm_hash = manifest.compute_permission_set_hash(
+        &source_hash,
+        &rec.approved_capabilities,
+        &rec.approved_mounts,
+    );
+    if !rec.permission_set_hash_hex.is_empty()
+        && recomputed_perm_hash != rec.permission_set_hash_hex
+    {
+        return Err(VfsError::PermissionDenied);
+    }
 
     let (out_mem, _) = build_app_sandboxed(src_mem, &VfsPath::root(), &manifest).await?;
     let base_root = pkg_install_root_hex(&rec.source_space_hex, &rec.app_id)?;
@@ -1669,10 +1805,11 @@ async fn materialize_installed_package(
     let stage_root = base_root.join_validated_segment(&stage_dir_name);
     write_memory_tree_to_local_staged(&out_mem, local_fs, &stage_root).await?;
     let cached_icon =
-        load_safe_icon_data_url(local_fs, &stage_root, manifest.icon.as_deref()).await;
+        Some(require_valid_package_icon(local_fs, &stage_root, &manifest.icon).await?);
 
     let mut doc = load_registry(local_fs).await?;
     let mut updated = rec;
+    updated.permission_set_hash_hex = recomputed_perm_hash;
     updated.manifest = manifest;
     updated.installed_source_meta_fingerprint = meta_fp;
     updated.materialization = PackageMaterialization::Materialized {
@@ -1703,7 +1840,7 @@ pub(crate) async fn resolve_builtin_package(
     let app_root = VfsPath::parse("/apps")?.join_segment(app_id)?;
     let sys_backend = sys.backend();
     let manifest_bytes = sys_backend
-        .read(&app_root.join_segment("manifest.json")?)
+        .read(&app_root.join_segment(PACKAGE_MANIFEST_FILE)?)
         .await?;
     let manifest = AppManifest::parse_validated(&manifest_bytes, app_id, true)?;
     let hash_hex = sys.tree_hash_hex(app_id, &app_root).await?;

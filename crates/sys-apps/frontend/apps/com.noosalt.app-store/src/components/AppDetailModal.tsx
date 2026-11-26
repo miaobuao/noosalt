@@ -127,7 +127,6 @@ export function AppDetailModal(props: AppDetailModalProps) {
                   <AppIcon
                     appId={item().appId}
                     iconDataUrl={item().iconDataUrl}
-                    accent={item().accent}
                     size={72}
                     radius={18}
                     class="shrink-0"
@@ -393,7 +392,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
                       <div class="flex items-center justify-between gap-4 px-3.5 py-2.5">
                         <span class="text-ns-muted">{props.dict.detailLaunchMode}</span>
                         <span class="font-medium text-ns-ink">
-                          {item().launchMode === "multi_instance"
+                          {item().launchType === "multiton" || item().launchType === "specified"
                             ? props.dict.launchMulti
                             : props.dict.launchSingle}
                         </span>

@@ -20,7 +20,7 @@ import {
 } from "./chatModel.ts";
 
 export const CHAT_APP_TAG = "com.noosalt.chat";
-export const SPACE_CHANNELS_ROOT = "/space/chat/channels";
+export const SPACE_CHANNELS_ROOT = "/data/channels";
 const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const textDecoder = new TextDecoder();
 const HEX_64_RE = /^[0-9a-f]{64}$/;
@@ -174,7 +174,6 @@ async function ensureGeneralChannel(
   canWriteSpace: boolean,
 ): Promise<void> {
   if (!canWriteSpace) return;
-  await ensureDir(vfs, "/space/chat");
   await ensureDir(vfs, SPACE_CHANNELS_ROOT);
   const genDir = `${SPACE_CHANNELS_ROOT}/general`;
   await ensureDir(vfs, genDir);
@@ -206,7 +205,7 @@ export async function listAllConversations(params: {
   const memberHexes = members.map((m) => m.userHex.trim().toLowerCase());
   const out: ConversationSummary[] = [];
 
-  // 1. Space Channels under /space/chat/channels/<slug>/
+  // 1. Space Channels under /data/channels/<slug>/
   try {
     const entries = await vfs.readdir(SPACE_CHANNELS_ROOT);
     for (const entry of entries) {
@@ -350,7 +349,6 @@ export async function createSpaceChannel(params: {
   const { vfs, spaceHex, rawTitle, members } = params;
   const slug = slugifyChannelName(rawTitle);
   const title = rawTitle.trim().startsWith("#") ? rawTitle.trim() : `#${rawTitle.trim() || slug}`;
-  await ensureDir(vfs, "/space/chat");
   await ensureDir(vfs, SPACE_CHANNELS_ROOT);
   const rootPath = `${SPACE_CHANNELS_ROOT}/${slug}`;
   await ensureDir(vfs, rootPath);

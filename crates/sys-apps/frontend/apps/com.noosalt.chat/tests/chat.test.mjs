@@ -58,7 +58,7 @@ test("groupConversations pins #general first and separates DMs and private group
       kind: "SpaceChannel",
       domainHex: "dom1",
       parentSpaceHex: "space1",
-      rootPath: "/space/chat/channels/random",
+      rootPath: "/data/channels/random",
       title: "#random",
       participantUserHexes: ["aa", "bb"],
       createdAtMs: 100,
@@ -82,7 +82,7 @@ test("groupConversations pins #general first and separates DMs and private group
       kind: "SpaceChannel",
       domainHex: "dom1",
       parentSpaceHex: "space1",
-      rootPath: "/space/chat/channels/general",
+      rootPath: "/data/channels/general",
       title: "#general",
       participantUserHexes: ["aa", "bb"],
       createdAtMs: 50,
@@ -651,7 +651,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
   // 1. Multi-chunk upload & download preserving caller buffer across transferables
   const payload = new Uint8Array([10, 20, 30, 40, 50, 60, 70]);
   assert.equal(collectTransferables({ data: payload }).length, 1);
-  const upRef = await streamUploadAttachment(vfs, "/space/chat/channels/general", "m1", {
+  const upRef = await streamUploadAttachment(vfs, "/data/channels/general", "m1", {
     name: "multi.bin",
     bytes: payload,
   });
@@ -667,7 +667,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
 
   // 2. 0-byte upload & download (0 chunk calls)
   calls.length = 0;
-  const zeroRef = await streamUploadAttachment(vfs, "/space/chat/channels/general", "m2", {
+  const zeroRef = await streamUploadAttachment(vfs, "/data/channels/general", "m2", {
     name: "empty.bin",
     bytes: new Uint8Array(0),
   });
@@ -696,7 +696,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
   calls.length = 0;
   failAtUploadOffset = 3;
   await assert.rejects(
-    streamUploadAttachment(vfs, "/space/chat/channels/general", "m3", { name: "bad.bin", bytes: payload }),
+    streamUploadAttachment(vfs, "/data/channels/general", "m3", { name: "bad.bin", bytes: payload }),
     /chunk write failed/,
   );
   assert.equal(calls.some((c) => c.method === "vfs.abortWrite"), true);
@@ -721,7 +721,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
     return out;
   };
   await assert.rejects(
-    streamUploadAttachment(vfs, "/space/chat/channels/general", "m4", { name: "abort.bin", bytes: payload }, { signal: ac.signal }),
+    streamUploadAttachment(vfs, "/data/channels/general", "m4", { name: "abort.bin", bytes: payload }, { signal: ac.signal }),
     (err) => err.code === "Cancelled",
   );
   const abortCall = calls.find((c) => c.method === "vfs.abortWrite");
@@ -733,15 +733,15 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
     streamSaveAttachment(vfs, sys, {
       path: "/space/secret.txt",
       fileName: "secret.txt",
-      conversationRootPath: "/space/chat/channels/general",
+      conversationRootPath: "/data/channels/general",
     }),
     (err) => err.code === "PermissionDenied",
   );
   await assert.rejects(
     streamSaveAttachment(vfs, sys, {
-      path: "/space/chat/channels/general/attachments/../../secret.txt",
+      path: "/data/channels/general/attachments/../../secret.txt",
       fileName: "secret.txt",
-      conversationRootPath: "/space/chat/channels/general",
+      conversationRootPath: "/data/channels/general",
     }),
     (err) => err.code === "PermissionDenied",
   );
@@ -806,9 +806,9 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
   const duplicate = await createSpaceChannel({ vfs, spaceHex, rawTitle: "#Ops-Team-Overwrite", members });
 
   // D7: Space channel meta.json forging `conversationId: "priv:<dm>"` MUST NOT hijack DM ID!
-  await vfs.mkdir("/space/chat/channels/spoof");
+  await vfs.mkdir("/data/channels/spoof");
   await vfs.writeText(
-    "/space/chat/channels/spoof/meta.json",
+    "/data/channels/spoof/meta.json",
     JSON.stringify({
       schema_version: 1,
       conversationId: `priv:${childHex}`,
@@ -824,7 +824,7 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
     canWriteSpace: true,
     members,
   });
-  const spoofEntry = afterSpoof.find((c) => c.rootPath === "/space/chat/channels/spoof");
+  const spoofEntry = afterSpoof.find((c) => c.rootPath === "/data/channels/spoof");
   assert.ok(spoofEntry);
   assert.equal(spoofEntry.conversationId, "channel:spoof");
   assert.equal(

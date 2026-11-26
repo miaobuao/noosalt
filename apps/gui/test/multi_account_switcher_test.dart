@@ -332,8 +332,9 @@ class _MultiAccountFakeGateway implements ClientGateway {
       kind: ProcessKindDto.gui,
       appId: 'com.noosalt.desktop',
       name: 'Desktop',
+      scope: DomainKindDto.space,
       uiKit: true,
-      launchMode: LaunchModeDto.singleInstance,
+      launchType: LaunchTypeDto.singleton,
       builtIn: true,
       treeHashHex: 'tree_1',
       entryPath: '/sys/apps/com.noosalt.desktop/index.html',
@@ -341,6 +342,7 @@ class _MultiAccountFakeGateway implements ClientGateway {
       appFiles: const [],
       mounts: const [],
       capabilities: const ['com.noosalt.wm@1'],
+      httpHosts: const [],
     );
   }
 

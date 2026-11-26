@@ -273,7 +273,7 @@ fn copy_dir_recursive_managers_only<'a>(
 
 /// Builtin command `app-copy` clones a malleable app package directory while
 /// enforcing reverse-DNS package naming, rejecting reserved `com.noosalt.*`,
-/// validating the source `manifest.json` (`schema_version == 1`) before writing,
+/// validating the source `package.json` (`noosalt.schemaVersion == 1`) before writing,
 /// and enforcing `ManagersOnly` write policy under `/space/apps`.
 pub struct AppCopyBuiltin {
     ns: Arc<Namespace>,
@@ -369,13 +369,13 @@ impl Builtin for AppCopyBuiltin {
             ));
         }
 
-        // Validate source manifest.json (JSON object, schema_version == 1) BEFORE mutating destination.
-        let src_manifest_path = src.join("manifest.json");
+        // Validate source package.json (JSON object, noosalt.schemaVersion == 1) BEFORE mutating destination.
+        let src_manifest_path = src.join("package.json");
         let bytes = match ctx.fs.read_file(&src_manifest_path).await {
             Ok(bytes) => bytes,
             Err(e) => {
                 return Ok(ExecResult::err(
-                    format!("app-copy: failed to read manifest.json: {e}\n"),
+                    format!("app-copy: failed to read package.json: {e}\n"),
                     1,
                 ));
             }
@@ -384,36 +384,38 @@ impl Builtin for AppCopyBuiltin {
             Ok(v) => v,
             Err(e) => {
                 return Ok(ExecResult::err(
-                    format!("app-copy: invalid manifest.json: {e}\n"),
+                    format!("app-copy: invalid package.json: {e}\n"),
                     1,
                 ));
             }
         };
         let Some(obj) = json.as_object_mut() else {
             return Ok(ExecResult::err(
-                "app-copy: manifest.json root must be a JSON object\n",
+                "app-copy: package.json root must be a JSON object\n",
                 1,
             ));
         };
         if obj
-            .get("schema_version")
+            .get("noosalt")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|ns| ns.get("schemaVersion"))
             .and_then(serde_json::Value::as_u64)
             != Some(1)
         {
             return Ok(ExecResult::err(
-                "app-copy: invalid manifest.json: schema_version must be 1\n",
+                "app-copy: invalid package.json: noosalt.schemaVersion must be 1\n",
                 1,
             ));
         }
         obj.insert(
-            "id".into(),
+            "name".into(),
             serde_json::Value::String(pkg_id.as_str().to_owned()),
         );
         let updated = match serde_json::to_vec_pretty(&json) {
             Ok(bytes) => bytes,
             Err(e) => {
                 return Ok(ExecResult::err(
-                    format!("app-copy: failed to serialize manifest.json: {e}\n"),
+                    format!("app-copy: failed to serialize package.json: {e}\n"),
                     1,
                 ));
             }
@@ -431,26 +433,26 @@ impl Builtin for AppCopyBuiltin {
             return Ok(ExecResult::err(format!("app-copy: {e}\n"), 1));
         }
 
-        let manifest_path = dst.join("manifest.json");
+        let manifest_path = dst.join("package.json");
         if let Some(ref dst_vfs) = space_apps_dst {
-            let manifest_vfs = match dst_vfs.join_segment("manifest.json") {
+            let manifest_vfs = match dst_vfs.join_segment("package.json") {
                 Ok(p) => p,
                 Err(e) => {
                     return Ok(ExecResult::err(
-                        format!("app-copy: invalid manifest path: {e}\n"),
+                        format!("app-copy: invalid package.json path: {e}\n"),
                         1,
                     ));
                 }
             };
             if let Err(e) = ns_write_managers_only(&self.ns, &manifest_vfs, updated).await {
                 return Ok(ExecResult::err(
-                    format!("app-copy: failed to write manifest.json: {e}\n"),
+                    format!("app-copy: failed to write package.json: {e}\n"),
                     1,
                 ));
             }
         } else if let Err(e) = ctx.fs.write_file(&manifest_path, &updated).await {
             return Ok(ExecResult::err(
-                format!("app-copy: failed to write manifest.json: {e}\n"),
+                format!("app-copy: failed to write package.json: {e}\n"),
                 1,
             ));
         }

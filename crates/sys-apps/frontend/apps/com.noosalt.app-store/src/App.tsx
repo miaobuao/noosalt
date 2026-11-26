@@ -374,7 +374,6 @@ export function App() {
           <AppIcon
             appId={PKG_APP_STORE}
             iconDataUrl={storePkg()?.iconDataUrl}
-            accent={storePkg()?.accent ?? "#7C3AED"}
             size={28}
             radius={8}
             class="shrink-0"

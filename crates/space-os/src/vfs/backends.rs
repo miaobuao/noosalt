@@ -31,6 +31,7 @@ pub fn map_fabric_err(err: FabricError) -> VfsError {
         FabricError::Unauthorized => VfsError::PermissionDenied,
         FabricError::Rejected(k) => match k {
             peer_fabric::KernelError::Unauthorized
+            | peer_fabric::KernelError::SubkeyUnauthorized
             | peer_fabric::KernelError::DomainFrozen
             | peer_fabric::KernelError::DeviceRetired => VfsError::PermissionDenied,
             peer_fabric::KernelError::UnknownDomain | peer_fabric::KernelError::UnknownObject => {
@@ -371,7 +372,7 @@ impl SpaceVfsBackend {
         clippy::too_many_arguments,
         reason = "internal directory entry linking helper"
     )]
-    async fn link_child_in_dir(
+    pub(crate) async fn link_child_in_dir(
         &self,
         dir_domain: AccessDomainId,
         dir_obj: ObjectId,

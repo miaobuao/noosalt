@@ -461,9 +461,16 @@ pub enum TargetKindInfo {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LaunchModeKind {
-    SingleInstance,
-    MultiInstance,
+pub enum LaunchTypeKind {
+    Singleton,
+    Specified,
+    Multiton,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DomainKindInfo {
+    Space,
+    Home,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -483,7 +490,6 @@ pub enum UnitKindInfo {
 pub enum UnitActivationInfo {
     Manual,
     OnDemand,
-    Eager,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -491,7 +497,8 @@ pub struct UnitSummaryInfo {
     pub id: String,
     pub kind: UnitKindInfo,
     pub activation: UnitActivationInfo,
-    pub launch_mode: LaunchModeKind,
+    pub launch_type: LaunchTypeKind,
+    pub exported: bool,
     pub provides: Vec<String>,
 }
 
@@ -533,16 +540,18 @@ pub struct PackageSummaryInfo {
     pub version: String,
     pub entry: String,
     pub icon_data_url: Option<String>,
-    pub accent: Option<String>,
+    pub scope: DomainKindInfo,
     pub description: Option<String>,
     pub ui_kit: bool,
-    pub launch_mode: LaunchModeKind,
+    pub launch_type: LaunchTypeKind,
     pub built_in: bool,
     pub availability: PackageAvailabilityKind,
     pub source_path: String,
     pub install_status: PackageInstallStatusKind,
     pub installed_hash_hex: Option<String>,
     pub source_hash_hex: Option<String>,
+    pub permission_set_hash_hex: Option<String>,
+    pub http_hosts: Vec<String>,
     pub requested_mounts: Vec<AppMountSpec>,
     pub approved_mounts: Vec<AppMountSpec>,
     pub requested_capabilities: Vec<String>,
@@ -593,9 +602,9 @@ pub struct LaunchedProcessInfo {
     pub source_space_hex: Option<String>,
     pub name: String,
     pub icon_data_url: Option<String>,
-    pub accent: Option<String>,
+    pub scope: DomainKindInfo,
     pub ui_kit: bool,
-    pub launch_mode: LaunchModeKind,
+    pub launch_type: LaunchTypeKind,
     pub built_in: bool,
     pub tree_hash_hex: String,
     pub entry_path: String,
@@ -603,6 +612,7 @@ pub struct LaunchedProcessInfo {
     pub app_files: Vec<AppBundleFileInfo>,
     pub mounts: Vec<VfsMountInfo>,
     pub capabilities: Vec<String>,
+    pub http_hosts: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -648,11 +658,35 @@ pub struct OpenHandlerCandidateInfo {
     pub source_space_hex: Option<String>,
     pub name: String,
     pub icon_data_url: Option<String>,
-    pub accent: Option<String>,
     pub built_in: bool,
     pub handler_id: String,
     pub tier: OpenHandlerMatchTierKind,
     pub match_reason: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HttpHostPolicyDecision {
+    Allowed {
+        is_explicit_loopback: bool,
+    },
+    RequiresApproval {
+        host: String,
+        port: u16,
+        scheme: String,
+    },
+    Denied {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApprovedHttpHostInfo {
+    pub actor_hex: String,
+    pub context_domain_hex: String,
+    pub package_ref_key: String,
+    pub unit_id: String,
+    pub host: String,
+    pub port: u16,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

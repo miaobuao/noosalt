@@ -76,6 +76,14 @@ class _NoopUiDelegate implements HostUiDelegate {
     )
     onConfirm,
   }) async => null;
+
+  @override
+  Future<HttpHostApprovalResult?> showHttpHostApproval({
+    required String appName,
+    required String scheme,
+    required String host,
+    required int port,
+  }) async => null;
 }
 
 class _StandaloneTestGateway implements ClientGateway {
@@ -220,8 +228,9 @@ class _StandaloneTestGateway implements ClientGateway {
       kind: ProcessKindDto.gui,
       appId: 'com.noosalt.desktop',
       name: 'Desktop',
+      scope: DomainKindDto.space,
       uiKit: true,
-      launchMode: LaunchModeDto.singleInstance,
+      launchType: LaunchTypeDto.singleton,
       builtIn: true,
       treeHashHex: '00',
       entryPath: '/app/index.html',
@@ -229,6 +238,7 @@ class _StandaloneTestGateway implements ClientGateway {
       appFiles: const [],
       mounts: const [],
       capabilities: const [capWm],
+      httpHosts: const [],
     );
   }
 
@@ -243,9 +253,9 @@ class _StandaloneTestGateway implements ClientGateway {
     final initialMounts = <VfsMountDto>[
       const VfsMountDto(mountPoint: '/app', readonly: true, source: 'sys:agent'),
       const VfsMountDto(
-        mountPoint: '/home',
+        mountPoint: '/data',
         readonly: false,
-        source: 'personal:/agent',
+        source: 'personal:/data/builtin:com.noosalt.agent',
       ),
       const VfsMountDto(mountPoint: '/var', readonly: false, source: 'local:var'),
     ];
@@ -255,15 +265,17 @@ class _StandaloneTestGateway implements ClientGateway {
       kind: ProcessKindDto.gui,
       appId: appId,
       name: 'Agent',
+      scope: DomainKindDto.home,
       uiKit: true,
-      launchMode: LaunchModeDto.singleInstance,
+      launchType: LaunchTypeDto.singleton,
       builtIn: true,
       treeHashHex: 'aa',
       entryPath: '/app/index.html',
       entryHtml: '<!doctype html><html><head></head><body>Agent</body></html>',
       appFiles: const [],
       mounts: initialMounts,
-      capabilities: const [capNetHttp, capHomeAgent, capShellExec],
+      capabilities: const [capNetHttp, capShellExec],
+      httpHosts: const ['*'],
     );
   }
 
@@ -360,15 +372,17 @@ void main() {
             kind: ProcessKindDto.gui,
             appId: kPkgAgent,
             name: 'Agent',
+            scope: DomainKindDto.home,
             uiKit: true,
-            launchMode: LaunchModeDto.singleInstance,
+            launchType: LaunchTypeDto.singleton,
             builtIn: true,
             treeHashHex: '11',
             entryPath: '/app/index.html',
             entryHtml: '<!doctype html><html><head></head><body>Agent</body></html>',
             appFiles: const [],
             mounts: const [],
-            capabilities: const [capNetHttp, capHomeAgent],
+            capabilities: const [capNetHttp],
+            httpHosts: const ['*'],
           );
 
           final server = await LocalOriginServer.start(
@@ -380,6 +394,8 @@ void main() {
             sessionMetaBuilder: () => const {'abiVersion': 1},
             onRpc: (_, _, _, {connectionId}) async => null,
             encodeError: (e) => (errorCode: 'Internal', errorMessage: '$e'),
+            httpTargetPolicy: (uri, {bool isRedirect = false}) async =>
+                const HostHttpTargetDecision.allow(allowExplicitLoopback: true),
           );
           addTearDown(server.close);
 
@@ -434,8 +450,9 @@ void main() {
             kind: ProcessKindDto.gui,
             appId: 'com.noosalt.files',
             name: 'Files',
+            scope: DomainKindDto.space,
             uiKit: true,
-            launchMode: LaunchModeDto.singleInstance,
+            launchType: LaunchTypeDto.singleton,
             builtIn: true,
             treeHashHex: '22',
             entryPath: '/app/index.html',
@@ -443,6 +460,7 @@ void main() {
             appFiles: const [],
             mounts: const [],
             capabilities: const [],
+            httpHosts: const [],
           );
           final unprivServer = await LocalOriginServer.start(
             process: unprivProc,
@@ -559,15 +577,17 @@ void main() {
             kind: ProcessKindDto.gui,
             appId: kPkgAgent,
             name: 'Agent Proxy Test',
+            scope: DomainKindDto.home,
             uiKit: true,
-            launchMode: LaunchModeDto.singleInstance,
+            launchType: LaunchTypeDto.singleton,
             builtIn: true,
             treeHashHex: '12',
             entryPath: '/app/index.html',
             entryHtml: '<!doctype html><html><head></head><body>Agent</body></html>',
             appFiles: const [],
             mounts: const [],
-            capabilities: const [capNetHttp, capHomeAgent],
+            capabilities: const [capNetHttp],
+            httpHosts: const ['*'],
           );
 
           final server = await LocalOriginServer.start(
@@ -579,6 +599,8 @@ void main() {
             sessionMetaBuilder: () => const {'abiVersion': 1},
             onRpc: (_, _, _, {connectionId}) async => null,
             encodeError: (e) => (errorCode: 'Internal', errorMessage: '$e'),
+            httpTargetPolicy: (uri, {bool isRedirect = false}) async =>
+                const HostHttpTargetDecision.allow(allowExplicitLoopback: true),
           );
           addTearDown(server.close);
 
@@ -588,8 +610,9 @@ void main() {
               kind: ProcessKindDto.gui,
               appId: 'com.noosalt.files',
               name: 'Files',
+              scope: DomainKindDto.space,
               uiKit: true,
-              launchMode: LaunchModeDto.singleInstance,
+              launchType: LaunchTypeDto.singleton,
               builtIn: true,
               treeHashHex: '13',
               entryPath: '/app/index.html',
@@ -597,6 +620,7 @@ void main() {
               appFiles: const [],
               mounts: const [],
               capabilities: const [],
+              httpHosts: const [],
             ),
             role: const ChildOriginRole(),
             sdkJsBytes: Uint8List.fromList(utf8.encode('/* sdk */')),
@@ -704,6 +728,188 @@ void main() {
           );
           final outcome = await streamErr.future;
           expect(outcome, startsWith('PermissionDenied:'));
+        }, createHttpClient: (_) => _DirectHttpOverrides().createHttpClient(null));
+      },
+    );
+
+    test(
+      'HTTP egress enforces global unicast IP allowlist, explicit loopback approval, internal port hard-ban, and hop-by-hop redirect policy',
+      () async {
+        // 1. Global unicast IPv4/IPv6 allowlist rejects RFC1918, CGNAT, IMDS, benchmark, TEST-NET,
+        //    multicast, IPv6 ULA/link-local/NAT64/IPv4-mapped, and accepts genuine public unicast.
+        for (final privateOrReserved in [
+          '127.0.0.1',
+          '10.0.0.1',
+          '172.16.0.1',
+          '192.168.1.1',
+          '100.64.0.1',
+          '169.254.169.254',
+          '198.18.0.1',
+          '192.0.2.1',
+          '198.51.100.1',
+          '203.0.113.1',
+          '224.0.0.1',
+          '240.0.0.1',
+          '0.0.0.0',
+          '[::1]',
+          '[fc00::1]',
+          '[fd12:3456::1]',
+          '[fe80::1]',
+          '[64:ff9b::1]',
+          '[::ffff:192.168.1.1]',
+          '[::ffff:127.0.0.1]',
+          '0177.0.0.1',
+          '012.0.0.1',
+          '127.1',
+          '10.1',
+          '192.168.1',
+          '0x7f000001',
+          '2130706433',
+          'localhost',
+          'api.localhost',
+        ]) {
+          expect(
+            isPrivateOrReservedHostLiteral(privateOrReserved),
+            isTrue,
+            reason: 'Expected $privateOrReserved to be classified private/reserved',
+          );
+        }
+        for (final publicHost in [
+          '93.184.216.34',
+          '1.1.1.1',
+          '8.8.8.8',
+          '[2606:2800:220:1:248:1893:25c8:1946]',
+          'api.openai.com',
+        ]) {
+          expect(
+            isPrivateOrReservedHostLiteral(publicHost),
+            isFalse,
+            reason: 'Expected $publicHost to be classified public',
+          );
+        }
+
+        await HttpOverrides.runZoned(() async {
+          var unapprovedHits = 0;
+          final unapprovedUpstream =
+              await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => unapprovedUpstream.close(force: true));
+          unapprovedUpstream.listen((req) async {
+            unapprovedHits++;
+            req.response.statusCode = HttpStatus.ok;
+            req.response.write('should-never-be-reached');
+            await req.response.close();
+          });
+
+          final approvedUpstream =
+              await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => approvedUpstream.close(force: true));
+          approvedUpstream.listen((req) async {
+            if (req.uri.path == '/ok') {
+              req.response.statusCode = HttpStatus.ok;
+              req.response.write('approved-ok');
+              await req.response.close();
+              return;
+            }
+            if (req.uri.path == '/redir-unapproved') {
+              req.response.statusCode = HttpStatus.found;
+              req.response.headers.set(
+                HttpHeaders.locationHeader,
+                'http://127.0.0.1:${unapprovedUpstream.port}/leaked',
+              );
+              await req.response.close();
+              return;
+            }
+            req.response.statusCode = HttpStatus.notFound;
+            await req.response.close();
+          });
+
+          final appProc = LaunchedProcessDto(
+            pid: BigInt.from(709),
+            kind: ProcessKindDto.gui,
+            appId: kPkgAgent,
+            name: 'Agent Egress Policy Test',
+            scope: DomainKindDto.home,
+            uiKit: true,
+            launchType: LaunchTypeDto.singleton,
+            builtIn: true,
+            treeHashHex: '19',
+            entryPath: '/app/index.html',
+            entryHtml: '<!doctype html><html><body>Agent</body></html>',
+            appFiles: const [],
+            mounts: const [],
+            capabilities: const [capNetHttp],
+            httpHosts: const ['*'],
+          );
+
+          final approvedPorts = <int>{approvedUpstream.port};
+          var policyCallsForSelf = 0;
+          var redirectPolicyCalls = 0;
+          int? serverPort;
+          final server = await LocalOriginServer.start(
+            process: appProc,
+            role: const ChildOriginRole(),
+            sdkJsBytes: Uint8List.fromList(utf8.encode('/* sdk */')),
+            tokens: const {},
+            isDark: false,
+            sessionMetaBuilder: () => const {'abiVersion': 1},
+            onRpc: (_, _, _, {connectionId}) async => null,
+            encodeError: (e) => (errorCode: 'Internal', errorMessage: '$e'),
+            httpTargetPolicy: (uri, {bool isRedirect = false}) async {
+              if (isRedirect) redirectPolicyCalls++;
+              final p = effectiveHttpPort(uri);
+              if (serverPort != null && p == serverPort) policyCallsForSelf++;
+              if (approvedPorts.contains(p)) {
+                return const HostHttpTargetDecision.allow(
+                  allowExplicitLoopback: true,
+                );
+              }
+              return const HostHttpTargetDecision.deny('Host not approved');
+            },
+          );
+          serverPort = server.port;
+          addTearDown(server.close);
+
+          final client = HttpClient();
+          addTearDown(() => client.close(force: true));
+
+          Future<HttpClientResponse> postProxy(String url) async {
+            final r = await client.postUrl(
+              Uri.parse('${server.origin}/_noosalt/http/proxy'),
+            );
+            r.headers.set('Origin', server.origin);
+            r.headers.set('X-Noosalt-Token', server.rpcToken);
+            r.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+            r.write(jsonEncode({'url': url, 'method': 'GET'}));
+            return r.close();
+          }
+
+          // 2. Approved loopback port succeeds.
+          final okRes = await postProxy('http://127.0.0.1:${approvedUpstream.port}/ok');
+          expect(okRes.statusCode, HttpStatus.ok);
+          expect(await utf8.decodeStream(okRes), 'approved-ok');
+
+          // 3. Unapproved loopback port is rejected BEFORE any connection is made.
+          final deniedRes =
+              await postProxy('http://127.0.0.1:${unapprovedUpstream.port}/secret');
+          await deniedRes.drain<void>();
+          expect(deniedRes.statusCode, HttpStatus.forbidden);
+          expect(unapprovedHits, 0);
+
+          // 4. Hop-by-hop redirect from approved port to unapproved port is rejected with ZERO hits.
+          final redirRes = await postProxy(
+            'http://127.0.0.1:${approvedUpstream.port}/redir-unapproved',
+          );
+          await redirRes.drain<void>();
+          expect(redirRes.statusCode, HttpStatus.forbidden);
+          expect(unapprovedHits, 0);
+          expect(redirectPolicyCalls, 1);
+
+          // 5. Active internal LocalOriginServer port is permanently hard-banned BEFORE policy callback!
+          approvedPorts.add(server.port);
+          final selfRes = await postProxy('http://127.0.0.1:${server.port}/_noosalt/rpc');
+          await selfRes.drain<void>();
+          expect(selfRes.statusCode, HttpStatus.forbidden);
+          expect(policyCallsForSelf, 0);
         }, createHttpClient: (_) => _DirectHttpOverrides().createHttpClient(null));
       },
     );

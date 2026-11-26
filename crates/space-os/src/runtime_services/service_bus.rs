@@ -710,7 +710,7 @@ pub async fn srv_connect(
         })?;
         let proc_ref = match kind {
             ServiceKind::Domains => pm
-                .ensure_domains_read(pid)
+                .ensure_domains_any(pid)
                 .map_err(|e| ClientError::from_vfs("srv.connect domains", &e))?,
             ServiceKind::Pubsub => {
                 let p = pm
@@ -806,11 +806,12 @@ async fn handle_domains_call(
     let parent_domain = conn.space.default_domain();
     match method {
         "listChildren" => {
-            pm.ensure_domains_read(conn.pid)
+            let proc_ref = pm
+                .ensure_domains_read(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.listChildren", &e))?;
-            let app_tag = opt_str(params, "appTag")?;
+            let owner_tag = proc_ref.package_ref.domain_local_key();
             let children = fabric
-                .list_children(parent_domain, app_tag)
+                .list_children(parent_domain, Some(owner_tag))
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.listChildren", &e))?;
             let items: Vec<Value> = children
@@ -820,13 +821,20 @@ async fn handle_domains_call(
             Ok(ok_json(serde_json::json!({ "domains": items })))
         }
         "createChild" => {
-            pm.ensure_domains_manage(conn.pid)
+            let proc_ref = pm
+                .ensure_domains_manage(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.createChild", &e))?;
             let label = opt_str(params, "label")?;
-            let app_tag = opt_str(params, "appTag")?;
             let member_hexes = opt_str_vec(params, "memberUserHexes")?;
             let do_mount = opt_bool(params, "mount")?.unwrap_or(true);
             let mount_point = opt_str(params, "mountPoint")?;
+            // Fail-fast BEFORE creating the domain or sending invitations when mounting is requested!
+            if do_mount {
+                let _ = pm
+                    .ensure_domains_read(conn.pid)
+                    .map_err(|e| ClientError::from_vfs("domains.createChild mount precheck", &e))?;
+            }
+            let owner_tag = proc_ref.package_ref.domain_local_key();
 
             let local_user = fabric
                 .local_user()
@@ -904,15 +912,16 @@ async fn handle_domains_call(
                 )
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.createChild set_root", &e))?;
-            if label.is_some() || app_tag.is_some() {
-                fabric
-                    .apply_domain_control(
-                        child_domain,
-                        DomainControlOp::SetDomainMeta { label, app_tag },
-                    )
-                    .await
-                    .map_err(|e| ClientError::from_fabric("domains.createChild set_meta", &e))?;
-            }
+            fabric
+                .apply_domain_control(
+                    child_domain,
+                    DomainControlOp::SetDomainMeta {
+                        label,
+                        app_tag: Some(owner_tag),
+                    },
+                )
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.createChild set_meta", &e))?;
             if !invitees.is_empty() {
                 fabric
                     .invite_child_members(parent_domain, child_domain, invitees)
@@ -941,10 +950,25 @@ async fn handle_domains_call(
             )))
         }
         "mountChild" => {
-            pm.ensure_domains_read(conn.pid)
+            let proc_ref = pm
+                .ensure_domains_read(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.mountChild", &e))?;
+            let owner_tag = proc_ref.package_ref.domain_local_key();
             let domain_hex = req_str(params, "domainHex")?;
             let child_domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domainHex")?);
+            let info = fabric
+                .domain_info(child_domain)
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.mountChild info", &e))?
+                .ok_or_else(|| ClientError::not_found("unknown child domain"))?;
+            if info.parent_domain != Some(parent_domain)
+                || info.app_tag.as_deref() != Some(owner_tag.as_str())
+            {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    "child domain does not belong to this package in this space",
+                ));
+            }
             let mount_point = opt_str(params, "mountPoint")?;
             let writable = opt_bool(params, "writable")?.unwrap_or(true);
             let (mp, eff_writable) = pm
@@ -985,8 +1009,10 @@ async fn handle_domains_call(
             ))
         }
         "inviteMembers" => {
-            pm.ensure_domains_manage(conn.pid)
+            let proc_ref = pm
+                .ensure_domains_manage(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.inviteMembers", &e))?;
+            let owner_tag = proc_ref.package_ref.domain_local_key();
             let domain_hex = req_str(params, "domainHex")?;
             let child_domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domainHex")?);
             let info = fabric
@@ -994,10 +1020,12 @@ async fn handle_domains_call(
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.inviteMembers info", &e))?
                 .ok_or_else(|| ClientError::not_found("unknown child domain"))?;
-            if info.parent_domain != Some(parent_domain) {
+            if info.parent_domain != Some(parent_domain)
+                || info.app_tag.as_deref() != Some(owner_tag.as_str())
+            {
                 return Err(ClientError::new(
                     ClientErrorCode::PermissionDenied,
-                    "domain is not a child of this space",
+                    "child domain does not belong to this package in this space",
                 ));
             }
             let role = match opt_str(params, "role")?.as_deref() {
@@ -1037,8 +1065,10 @@ async fn handle_domains_call(
             Ok(ok_json(domain_snapshot_to_json(&updated, None)))
         }
         "removeMember" => {
-            pm.ensure_domains_manage(conn.pid)
+            let proc_ref = pm
+                .ensure_domains_manage(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.removeMember", &e))?;
+            let owner_tag = proc_ref.package_ref.domain_local_key();
             let domain_hex = req_str(params, "domainHex")?;
             let user_hex = req_str(params, "userHex")?;
             let child_domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domainHex")?);
@@ -1048,10 +1078,12 @@ async fn handle_domains_call(
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.removeMember info", &e))?
                 .ok_or_else(|| ClientError::not_found("unknown child domain"))?;
-            if info.parent_domain != Some(parent_domain) {
+            if info.parent_domain != Some(parent_domain)
+                || info.app_tag.as_deref() != Some(owner_tag.as_str())
+            {
                 return Err(ClientError::new(
                     ClientErrorCode::PermissionDenied,
-                    "domain is not a child of this space",
+                    "child domain does not belong to this package in this space",
                 ));
             }
             fabric
@@ -1061,8 +1093,10 @@ async fn handle_domains_call(
             Ok(ok_json(serde_json::json!({ "removed": true })))
         }
         "advanceParentAnchor" => {
-            pm.ensure_domains_manage(conn.pid)
+            let proc_ref = pm
+                .ensure_domains_manage(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.advanceParentAnchor", &e))?;
+            let owner_tag = proc_ref.package_ref.domain_local_key();
             let domain_hex = req_str(params, "domainHex")?;
             let child_domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domainHex")?);
             let info = fabric
@@ -1070,10 +1104,12 @@ async fn handle_domains_call(
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.advanceParentAnchor info", &e))?
                 .ok_or_else(|| ClientError::not_found("unknown child domain"))?;
-            if info.parent_domain != Some(parent_domain) {
+            if info.parent_domain != Some(parent_domain)
+                || info.app_tag.as_deref() != Some(owner_tag.as_str())
+            {
                 return Err(ClientError::new(
                     ClientErrorCode::PermissionDenied,
-                    "domain is not a child of this space",
+                    "child domain does not belong to this package in this space",
                 ));
             }
             let cid = fabric
@@ -1085,14 +1121,16 @@ async fn handle_domains_call(
             })))
         }
         "syncDomains" => {
-            pm.ensure_domains_read(conn.pid)
+            let proc_ref = pm
+                .ensure_domains_read(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.syncDomains", &e))?;
+            let owner_tag = proc_ref.package_ref.domain_local_key();
             fabric
                 .trigger_sync()
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.syncDomains", &e))?;
             let children = fabric
-                .list_children(parent_domain, None)
+                .list_children(parent_domain, Some(owner_tag))
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.syncDomains list", &e))?;
             let items: Vec<Value> = children
@@ -1625,21 +1663,35 @@ mod tests {
             .expect("mkdir");
         sys_mem
             .write(
-                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/manifest.json")).expect("p"),
+                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/package.json")).expect("p"),
                 serde_json::json!({
-                    "schema_version": 1,
-                    "id": PKG_DESKTOP,
-                    "name": "Desktop",
+                    "name": PKG_DESKTOP,
                     "version": "1.0.0",
-                    "entry": "index.html",
-                    "provides": [CONTRACT_SURFACE_DESKTOP],
-                    "capabilities": [CAP_WM]
+                    "noosalt": {
+                        "schemaVersion": 1,
+                        "displayName": "Desktop",
+                        "icon": "assets/icon.svg",
+                        "entry": "index.html",
+                        "provides": [CONTRACT_SURFACE_DESKTOP],
+                        "capabilities": [{ "id": CAP_WM, "reason": "Manage desktop surfaces" }]
+                    }
                 })
                 .to_string()
                 .as_bytes(),
             )
             .await
             .expect("desktop manifest");
+        sys_mem
+            .mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets")).expect("p"))
+            .await
+            .expect("mkdir assets");
+        sys_mem
+            .write(
+                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets/icon.svg")).expect("p"),
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            )
+            .await
+            .expect("desktop icon");
         sys_mem
             .write(
                 &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/index.html")).expect("p"),
@@ -1654,25 +1706,18 @@ mod tests {
 
         let space_backend = SpaceVfsBackend::for_space(Arc::clone(&facade), space);
         space_backend
-            .mkdir(&VfsPath::parse("/docs").expect("p"))
+            .mkdir(&VfsPath::parse("/files/docs").expect("p"))
             .await
             .expect("mkdir docs");
         space_backend
-            .write(&VfsPath::parse("/docs/note.md").expect("p"), b"hello")
+            .write(&VfsPath::parse("/files/docs/note.md").expect("p"), b"hello")
             .await
             .expect("write note");
         let note_ref = space_backend
-            .resolve_object_ref(&VfsPath::parse("/docs/note.md").expect("p"))
+            .resolve_object_ref(&VfsPath::parse("/files/docs/note.md").expect("p"))
             .await
             .expect("resolve note");
 
-        space_backend
-            .mkdir_with_policy(
-                &VfsPath::parse("/apps").expect("p"),
-                VfsWritePolicy::ManagersOnly,
-            )
-            .await
-            .expect("mkdir apps");
         for (app_id, caps) in [
             ("org.example.watchonly", vec![CAP_PUBSUB_WATCH]),
             ("org.example.ephemeral", vec![CAP_PUBSUB_EPHEMERAL]),
@@ -1683,18 +1728,41 @@ mod tests {
                 .await
                 .expect("mkdir app");
             space_backend
+                .mkdir_with_policy(
+                    &root.join_segment("assets").expect("p"),
+                    VfsWritePolicy::ManagersOnly,
+                )
+                .await
+                .expect("mkdir assets");
+            space_backend
                 .write(
-                    &root.join_segment("manifest.json").expect("p"),
+                    &VfsPath::parse(&format!("/apps/{app_id}/assets/icon.svg")).expect("p"),
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+                )
+                .await
+                .expect("write icon");
+            let cap_specs: Vec<serde_json::Value> = caps
+                .iter()
+                .map(|c| serde_json::json!({ "id": c }))
+                .collect();
+            space_backend
+                .write(
+                    &root.join_segment("package.json").expect("p"),
                     serde_json::json!({
-                        "schema_version": 1,
-                        "id": app_id,
                         "name": app_id,
                         "version": "1.0.0",
-                        "entry": "index.html",
-                        "capabilities": caps,
-                        "requested_mounts": [
-                            { "mount_point": "/docs", "space_subpath": "/docs", "writable": false }
-                        ]
+                        "noosalt": {
+                            "schemaVersion": 1,
+                            "displayName": app_id,
+                            "icon": "assets/icon.svg",
+                            "entry": "index.html",
+                            "capabilities": cap_specs,
+                            "storage": {
+                                "filesMounts": [
+                                    { "mountPoint": "/docs", "subpath": "/docs", "writable": false, "reason": "Read docs" }
+                                ]
+                            }
+                        }
                     })
                     .to_string()
                     .as_bytes(),
@@ -1931,21 +1999,35 @@ mod tests {
             .expect("mkdir");
         sys_mem
             .write(
-                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/manifest.json")).expect("p"),
+                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/package.json")).expect("p"),
                 serde_json::json!({
-                    "schema_version": 1,
-                    "id": PKG_DESKTOP,
-                    "name": "Desktop",
+                    "name": PKG_DESKTOP,
                     "version": "1.0.0",
-                    "entry": "index.html",
-                    "provides": [CONTRACT_SURFACE_DESKTOP],
-                    "capabilities": [CAP_WM]
+                    "noosalt": {
+                        "schemaVersion": 1,
+                        "displayName": "Desktop",
+                        "icon": "assets/icon.svg",
+                        "entry": "index.html",
+                        "provides": [CONTRACT_SURFACE_DESKTOP],
+                        "capabilities": [{ "id": CAP_WM, "reason": "Manage desktop surfaces" }]
+                    }
                 })
                 .to_string()
                 .as_bytes(),
             )
             .await
             .expect("desktop manifest");
+        sys_mem
+            .mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets")).expect("p"))
+            .await
+            .expect("mkdir assets");
+        sys_mem
+            .write(
+                &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets/icon.svg")).expect("p"),
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            )
+            .await
+            .expect("desktop icon");
         sys_mem
             .write(
                 &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/index.html")).expect("p"),
@@ -1960,50 +2042,62 @@ mod tests {
 
         let space_backend = SpaceVfsBackend::for_space(Arc::clone(&facade), space);
         space_backend
-            .mkdir(&VfsPath::parse("/docs").expect("p"))
+            .mkdir(&VfsPath::parse("/files/docs").expect("p"))
             .await
             .expect("mkdir docs");
         space_backend
-            .mkdir(&VfsPath::parse("/extra").expect("p"))
+            .mkdir(&VfsPath::parse("/files/extra").expect("p"))
             .await
             .expect("mkdir extra");
         space_backend
-            .write(&VfsPath::parse("/docs/note.md").expect("p"), b"hello")
+            .write(&VfsPath::parse("/files/docs/note.md").expect("p"), b"hello")
             .await
             .expect("write note");
         let note_ref = space_backend
-            .resolve_object_ref(&VfsPath::parse("/docs/note.md").expect("p"))
+            .resolve_object_ref(&VfsPath::parse("/files/docs/note.md").expect("p"))
             .await
             .expect("resolve note");
 
         let app_id = "org.example.ephem";
         let manifest = serde_json::json!({
-            "schema_version": 1,
-            "id": app_id,
-            "name": "Wave4DEphem",
+            "name": app_id,
             "version": "1.0.0",
-            "entry": "index.html",
-            "capabilities": [CAP_PUBSUB_EPHEMERAL],
-            "requested_mounts": [
-                { "mount_point": "/docs", "space_subpath": "/docs", "writable": true },
-                { "mount_point": "/extra", "space_subpath": "/extra", "writable": true }
-            ]
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": "Wave4DEphem",
+                "icon": "assets/icon.svg",
+                "entry": "index.html",
+                "capabilities": [{ "id": CAP_PUBSUB_EPHEMERAL }],
+                "storage": {
+                    "filesMounts": [
+                        { "mountPoint": "/docs", "subpath": "/docs", "writable": true, "reason": "Edit docs" },
+                        { "mountPoint": "/extra", "subpath": "/extra", "writable": true, "reason": "Edit extra" }
+                    ]
+                }
+            }
         });
-        space_backend
-            .mkdir_with_policy(
-                &VfsPath::parse("/apps").expect("p"),
-                VfsWritePolicy::ManagersOnly,
-            )
-            .await
-            .expect("mkdir apps");
         let app_dir = VfsPath::parse(&format!("/apps/{app_id}")).expect("p");
         space_backend
             .mkdir_with_policy(&app_dir, VfsWritePolicy::ManagersOnly)
             .await
             .expect("mkdir app");
         space_backend
+            .mkdir_with_policy(
+                &app_dir.join_segment("assets").expect("p"),
+                VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .expect("mkdir assets");
+        space_backend
             .write(
-                &app_dir.join_segment("manifest.json").expect("p"),
+                &VfsPath::parse(&format!("/apps/{app_id}/assets/icon.svg")).expect("p"),
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            )
+            .await
+            .expect("write icon");
+        space_backend
+            .write(
+                &app_dir.join_segment("package.json").expect("p"),
                 manifest.to_string().as_bytes(),
             )
             .await
@@ -2141,15 +2235,32 @@ mod tests {
             .await
             .expect("mkdir watch app");
         space_backend
+            .mkdir_with_policy(
+                &watch_root.join_segment("assets").expect("p"),
+                VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .expect("mkdir watch assets");
+        space_backend
             .write(
-                &watch_root.join_segment("manifest.json").expect("p"),
+                &VfsPath::parse(&format!("/apps/{app_watch_id}/assets/icon.svg")).expect("p"),
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            )
+            .await
+            .expect("write icon");
+        space_backend
+            .write(
+                &watch_root.join_segment("package.json").expect("p"),
                 serde_json::json!({
-                    "schema_version": 1,
-                    "id": app_watch_id,
-                    "name": "WatchNoMount",
+                    "name": app_watch_id,
                     "version": "1.0.0",
-                    "entry": "index.html",
-                    "capabilities": [CAP_PUBSUB_WATCH]
+                    "noosalt": {
+                        "schemaVersion": 1,
+                        "displayName": "WatchNoMount",
+                        "icon": "assets/icon.svg",
+                        "entry": "index.html",
+                        "capabilities": [{ "id": CAP_PUBSUB_WATCH }]
+                    }
                 })
                 .to_string()
                 .as_bytes(),
@@ -2219,6 +2330,456 @@ mod tests {
             bus.dispatch_fabric_event(&parent_rec_ev, &pm).is_empty(),
             "PID without parent mounts must NOT receive parent Space RecordAccepted events"
         );
+
+        let _ = (endpoint, &local, &fabric);
+    }
+
+    #[tokio::test]
+    async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
+        use node_substrate::mem_hal::{
+            DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore,
+        };
+        use node_substrate::{
+            DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
+        };
+        use peer_fabric::{FabricNode, PeerCaps, ProtocolFlags, StorageClass};
+        use std::num::NonZeroU32;
+
+        use crate::SpaceOs;
+        use crate::runtime_services::manifest::{
+            CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ, CAP_WM, CONTRACT_SURFACE_DESKTOP, PKG_DESKTOP,
+        };
+        use crate::runtime_services::package::PackageAvailabilityScope;
+        use crate::runtime_services::process::TargetKind;
+        use crate::runtime_services::sys_tree::SysTree;
+        use crate::vfs::SpaceVfsBackend;
+        use space_vfs::{MemoryBackend, VfsBackend, VfsWritePolicy};
+
+        let hub = InMemoryNetHub::new();
+        let env = Arc::new(DeterministicEnv::new(92, 1_760_000_000_000));
+        let user = UserIdentity::from_seed([92; 32]);
+        let device = DeviceIdentity::from_seed(user.user_id(), [192; 32]);
+        let endpoint = EndpointId::from_bytes([92; 32]);
+        let local = LocalNode::boot_from_store(
+            device.clone(),
+            hub.register_endpoint(endpoint),
+            Arc::new(InMemoryRawStore::new()),
+            Arc::new(InMemoryKey::from_seed([202; 32])),
+            env as Arc<dyn node_substrate::EnvPort>,
+        )
+        .await
+        .expect("boot local");
+        let uc = UserControlRecordV1::sign(
+            &user,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: device.device_id(),
+                hpke_pubkey: device.hpke_public_key(),
+            },
+        );
+        local.apply_user_control(uc).await.expect("auth own device");
+        let fabric = FabricNode::boot(
+            Arc::clone(&local),
+            PeerCaps::new(
+                StorageClass::Durable,
+                NonZeroU32::new(48 * 1024).expect("nz"),
+                ProtocolFlags::V1,
+            ),
+        )
+        .await
+        .expect("boot fabric");
+        let _tasks = fabric.spawn_handlers();
+        let facade: Arc<dyn FabricFacade> = Arc::clone(&fabric) as Arc<dyn FabricFacade>;
+        let os = SpaceOs::new(Arc::clone(&facade));
+        let space = SpaceId::from_bytes([0xD5; 32]);
+        let bob = UserId::from_bytes([0xBB; 32]);
+        os.create_space(
+            space.default_domain(),
+            "DomainsTest",
+            "/space",
+            BTreeMap::from([(bob, GrantableRole::Editor)]),
+            [92; 32],
+        )
+        .await
+        .expect("create space");
+
+        let mem = Arc::new(MemoryBackend::new());
+        mem.mkdir(&VfsPath::parse("/apps").expect("p"))
+            .await
+            .expect("mkdir");
+        mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}")).expect("p"))
+            .await
+            .expect("mkdir");
+        mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets")).expect("p"))
+            .await
+            .expect("mkdir");
+        mem.write(
+            &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/assets/icon.svg")).expect("p"),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        )
+        .await
+        .expect("icon");
+        mem.write(
+            &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/package.json")).expect("p"),
+            serde_json::json!({
+                "name": PKG_DESKTOP,
+                "version": "1.0.0",
+                "noosalt": {
+                    "schemaVersion": 1,
+                    "displayName": "Desktop",
+                    "icon": "assets/icon.svg",
+                    "units": [{
+                        "id": "main",
+                        "kind": "surface",
+                        "entry": "index.html",
+                        "provides": [CONTRACT_SURFACE_DESKTOP],
+                        "capabilities": [{ "id": CAP_WM, "reason": "Manage workspace windows" }]
+                    }]
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .expect("desktop pkg");
+        mem.write(
+            &VfsPath::parse(&format!("/apps/{PKG_DESKTOP}/index.html")).expect("p"),
+            b"<html>desktop</html>",
+        )
+        .await
+        .expect("desktop html");
+
+        let pm = Arc::new(ProcessManager::with_sys_tree(
+            Arc::clone(&facade),
+            Arc::new(SysTree::new(mem, BTreeMap::new())),
+        ));
+        let space_backend = SpaceVfsBackend::for_space(Arc::clone(&facade), space);
+
+        async fn install_domain_app(
+            backend: &SpaceVfsBackend,
+            pm: &ProcessManager,
+            space: SpaceId,
+            app_id: &str,
+            caps: &[&str],
+        ) {
+            let root = VfsPath::parse(&format!("/apps/{app_id}")).expect("p");
+            backend
+                .mkdir_with_policy(&root, VfsWritePolicy::ManagersOnly)
+                .await
+                .expect("mkdir app");
+            backend
+                .mkdir_with_policy(
+                    &root.join_segment("assets").expect("p"),
+                    VfsWritePolicy::ManagersOnly,
+                )
+                .await
+                .expect("mkdir assets");
+            backend
+                .write(
+                    &VfsPath::parse(&format!("/apps/{app_id}/assets/icon.svg")).expect("p"),
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+                )
+                .await
+                .expect("icon");
+            let cap_objs: Vec<Value> = caps
+                .iter()
+                .map(|c| serde_json::json!({ "id": c, "reason": "Child domain access" }))
+                .collect();
+            backend
+                .write(
+                    &root.join_segment("package.json").expect("p"),
+                    serde_json::json!({
+                        "name": app_id,
+                        "version": "1.0.0",
+                        "noosalt": {
+                            "schemaVersion": 1,
+                            "displayName": app_id,
+                            "icon": "assets/icon.svg",
+                            "entry": "index.html",
+                            "capabilities": cap_objs
+                        }
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .await
+                .expect("pkg");
+            backend
+                .write(
+                    &root.join_segment("index.html").expect("p"),
+                    b"<html></html>",
+                )
+                .await
+                .expect("html");
+            pm.install_or_update_package(
+                space,
+                Some(space),
+                app_id,
+                vec![],
+                caps.iter().map(|s| (*s).to_owned()).collect(),
+                PackageAvailabilityScope::SpaceScoped,
+                1_000,
+            )
+            .await
+            .expect("install");
+        }
+
+        install_domain_app(
+            &space_backend,
+            &pm,
+            space,
+            "org.example.manageonly",
+            &[CAP_DOMAINS_MANAGE],
+        )
+        .await;
+        install_domain_app(
+            &space_backend,
+            &pm,
+            space,
+            "org.example.appalpha",
+            &[CAP_DOMAINS_READ, CAP_DOMAINS_MANAGE],
+        )
+        .await;
+        install_domain_app(
+            &space_backend,
+            &pm,
+            space,
+            "org.example.appbeta",
+            &[CAP_DOMAINS_READ, CAP_DOMAINS_MANAGE],
+        )
+        .await;
+
+        let desktop = pm
+            .spawn_desktop(space, TargetKind::SpaceGraphical)
+            .await
+            .expect("desktop");
+        let manage_only = pm
+            .spawn_app_from(desktop.pid, None, "org.example.manageonly")
+            .await
+            .expect("spawn manageonly");
+        let alpha = pm
+            .spawn_app_from(desktop.pid, None, "org.example.appalpha")
+            .await
+            .expect("spawn alpha");
+        let beta = pm
+            .spawn_app_from(desktop.pid, None, "org.example.appbeta")
+            .await
+            .expect("spawn beta");
+
+        let bus = Arc::new(ServiceBusState::new());
+        let streaming = Arc::new(StreamingSessionRegistry::new());
+
+        // 1. manage-only process passes ensure_domains_any (:read || :manage),
+        //    but :manage MUST NOT imply :read!
+        assert!(pm.ensure_domains_any(manage_only.pid).is_ok());
+        let conn_mo = bus
+            .insert(
+                &facade,
+                manage_only.pid,
+                space,
+                "org.example.manageonly".to_owned(),
+                ServiceKind::Domains,
+            )
+            .expect("conn_mo");
+
+        assert_eq!(
+            handle_domains_call(
+                &facade,
+                &pm,
+                &bus,
+                &streaming,
+                &conn_mo,
+                "listChildren",
+                &Map::new()
+            )
+            .await
+            .expect_err("manage-only must not call listChildren")
+            .code,
+            ClientErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            handle_domains_call(
+                &facade,
+                &pm,
+                &bus,
+                &streaming,
+                &conn_mo,
+                "syncDomains",
+                &Map::new()
+            )
+            .await
+            .expect_err("manage-only must not call syncDomains")
+            .code,
+            ClientErrorCode::PermissionDenied
+        );
+
+        // createChild(mount: true) MUST fail-fast BEFORE creating any domain or sending invites!
+        let mut create_mount_params = Map::new();
+        create_mount_params.insert("label".to_owned(), Value::String("OrphanRisk".to_owned()));
+        create_mount_params.insert("mount".to_owned(), Value::Bool(true));
+        create_mount_params.insert(
+            "memberUserHexes".to_owned(),
+            serde_json::json!([hex::encode(bob.as_bytes())]),
+        );
+        assert_eq!(
+            handle_domains_call(
+                &facade,
+                &pm,
+                &bus,
+                &streaming,
+                &conn_mo,
+                "createChild",
+                &create_mount_params,
+            )
+            .await
+            .expect_err("manage-only createChild(mount: true) must fail fast")
+            .code,
+            ClientErrorCode::PermissionDenied
+        );
+        let children_after_fail = facade
+            .list_children(space.default_domain(), None)
+            .await
+            .expect("list all children");
+        assert!(
+            children_after_fail.is_empty(),
+            "failed createChild(mount: true) must leave zero orphan child domains"
+        );
+
+        // createChild(mount: false) succeeds for manage-only process!
+        let mut create_nomount = Map::new();
+        create_nomount.insert("label".to_owned(), Value::String("NoMountRoom".to_owned()));
+        create_nomount.insert("mount".to_owned(), Value::Bool(false));
+        let nomount_resp = handle_domains_call(
+            &facade,
+            &pm,
+            &bus,
+            &streaming,
+            &conn_mo,
+            "createChild",
+            &create_nomount,
+        )
+        .await
+        .expect("manage-only createChild(mount: false) succeeds");
+        let nomount_val: Value = serde_json::from_str(&nomount_resp.result_json).expect("json");
+        assert!(nomount_val["mountPoint"].is_null());
+
+        // 2. Alpha creates a child domain; Beta MUST NOT see or mutate it on ANY domains@1 method!
+        let conn_alpha = bus
+            .insert(
+                &facade,
+                alpha.pid,
+                space,
+                "org.example.appalpha".to_owned(),
+                ServiceKind::Domains,
+            )
+            .expect("conn_alpha");
+        let conn_beta = bus
+            .insert(
+                &facade,
+                beta.pid,
+                space,
+                "org.example.appbeta".to_owned(),
+                ServiceKind::Domains,
+            )
+            .expect("conn_beta");
+
+        let mut alpha_create = Map::new();
+        alpha_create.insert("label".to_owned(), Value::String("AlphaSecret".to_owned()));
+        alpha_create.insert("mount".to_owned(), Value::Bool(true));
+        let alpha_resp = handle_domains_call(
+            &facade,
+            &pm,
+            &bus,
+            &streaming,
+            &conn_alpha,
+            "createChild",
+            &alpha_create,
+        )
+        .await
+        .expect("alpha createChild");
+        let alpha_json: Value = serde_json::from_str(&alpha_resp.result_json).expect("json");
+        let alpha_domain_hex = alpha_json["domainHex"]
+            .as_str()
+            .expect("domainHex")
+            .to_owned();
+
+        // Alpha sees exactly its 1 child; Beta sees 0 on both listChildren and syncDomains!
+        let alpha_list: Value = serde_json::from_str(
+            &handle_domains_call(
+                &facade,
+                &pm,
+                &bus,
+                &streaming,
+                &conn_alpha,
+                "listChildren",
+                &Map::new(),
+            )
+            .await
+            .expect("alpha list")
+            .result_json,
+        )
+        .expect("json");
+        assert_eq!(alpha_list["domains"].as_array().expect("arr").len(), 1);
+
+        for read_method in ["listChildren", "syncDomains"] {
+            let beta_res: Value = serde_json::from_str(
+                &handle_domains_call(
+                    &facade,
+                    &pm,
+                    &bus,
+                    &streaming,
+                    &conn_beta,
+                    read_method,
+                    &Map::new(),
+                )
+                .await
+                .expect("beta read")
+                .result_json,
+            )
+            .expect("json");
+            assert!(
+                beta_res["domains"].as_array().expect("arr").is_empty(),
+                "Beta {read_method} must not see Alpha's tagged child domain"
+            );
+        }
+
+        // Beta attempting mountChild, inviteMembers, removeMember, advanceParentAnchor on Alpha's domain MUST fail!
+        let mut target_params = Map::new();
+        target_params.insert(
+            "domainHex".to_owned(),
+            Value::String(alpha_domain_hex.clone()),
+        );
+        target_params.insert(
+            "userHex".to_owned(),
+            Value::String(hex::encode(bob.as_bytes())),
+        );
+        target_params.insert(
+            "memberUserHexes".to_owned(),
+            serde_json::json!([hex::encode(bob.as_bytes())]),
+        );
+        for method in [
+            "mountChild",
+            "inviteMembers",
+            "removeMember",
+            "advanceParentAnchor",
+        ] {
+            let err = handle_domains_call(
+                &facade,
+                &pm,
+                &bus,
+                &streaming,
+                &conn_beta,
+                method,
+                &target_params,
+            )
+            .await
+            .expect_err("beta must be denied access to alpha child domain");
+            assert_eq!(
+                err.code,
+                ClientErrorCode::PermissionDenied,
+                "Beta {method} on Alpha's child domain must return PermissionDenied"
+            );
+        }
 
         let _ = (endpoint, &local, &fabric);
     }

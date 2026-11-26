@@ -58,6 +58,12 @@ class AppWebSurfaceTransport implements HostProcessTransportDelegate {
       onRpc: (pid, method, params, {connectionId}) =>
           dispatcher.dispatch(pid, method, params, connectionId: connectionId),
       encodeError: dispatcher.encodeRpcError,
+      httpTargetPolicy: (uri, {bool isRedirect = false}) =>
+          dispatcher.authorizeHttpTarget(
+            desktopProc.pid,
+            uri,
+            isRedirect: isRedirect,
+          ),
     );
     if (_disposed) {
       await server.close();
@@ -105,6 +111,12 @@ class AppWebSurfaceTransport implements HostProcessTransportDelegate {
       onRpc: (pid, method, params, {connectionId}) =>
           dispatcher.dispatch(pid, method, params, connectionId: connectionId),
       encodeError: dispatcher.encodeRpcError,
+      httpTargetPolicy: (uri, {bool isRedirect = false}) =>
+          dispatcher.authorizeHttpTarget(
+            launched.pid,
+            uri,
+            isRedirect: isRedirect,
+          ),
     );
     if (_disposed) {
       await server.close();

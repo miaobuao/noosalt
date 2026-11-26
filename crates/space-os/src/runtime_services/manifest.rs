@@ -4,6 +4,7 @@ use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use peer_fabric::{AccessDomainId, UserId};
 use serde::{Deserialize, Serialize};
 use space_vfs::{
     MemoryBackend, Namespace, SubtreeBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath,
@@ -11,7 +12,10 @@ use space_vfs::{
 
 use crate::vfs::SchemaVersionV1;
 
+pub const PACKAGE_MANIFEST_FILE: &str = "package.json";
+
 pub const PKG_DESKTOP: &str = "com.noosalt.desktop";
+pub const PKG_WORKBENCH: &str = "com.noosalt.workbench";
 pub const PKG_FILES: &str = "com.noosalt.files";
 pub const PKG_MARKDOWN: &str = "com.noosalt.markdown";
 pub const PKG_TEXT_EDITOR: &str = "com.noosalt.text-editor";
@@ -22,10 +26,13 @@ pub const PKG_AGENT: &str = "com.noosalt.agent";
 pub const PKG_CHAT: &str = "com.noosalt.chat";
 
 pub const CONTRACT_SURFACE_DESKTOP: &str = "com.noosalt.surface.desktop@1";
+pub const CONTRACT_SURFACE_WORKBENCH: &str = "com.noosalt.surface.workbench@1";
 pub const CONTRACT_BUILDER_STATIC: &str = "com.noosalt.builder.static@1";
 pub const CONTRACT_BUILDER_TSX: &str = "com.noosalt.builder.tsx@1";
 
 pub const CAP_WM: &str = "com.noosalt.wm@1";
+pub const CAP_COMPOSITOR: &str = "com.noosalt.compositor@1";
+pub const CAP_SPACES_READ: &str = "com.noosalt.spaces@1:read";
 pub const CAP_PKG_READ: &str = "com.noosalt.pkg@1:read";
 pub const CAP_PKG_MANAGE: &str = "com.noosalt.pkg@1:manage";
 pub const CAP_BINDINGS_MANAGE: &str = "com.noosalt.bindings@1";
@@ -37,7 +44,7 @@ pub const CAP_SERVICE_BACKGROUND: &str = "com.noosalt.service@1:background";
 pub const CAP_MEMBERS_READ: &str = "com.noosalt.members@1:read";
 pub const CAP_MEMBERS_MANAGE: &str = "com.noosalt.members@1:manage";
 pub const CAP_NET_HTTP: &str = "com.noosalt.net@1:http";
-pub const CAP_HOME_AGENT: &str = "com.noosalt.home@1:agent";
+pub const CAP_ACTIONS_INVOKE: &str = "com.noosalt.actions@1:invoke";
 
 // General `/srv` bus services & capabilities (zero single-app privileged services):
 pub const SRV_DOMAINS: &str = "com.noosalt.domains@1";
@@ -47,7 +54,131 @@ pub const CAP_DOMAINS_MANAGE: &str = "com.noosalt.domains@1:manage";
 pub const CAP_PUBSUB_WATCH: &str = "com.noosalt.pubsub@1:watch";
 pub const CAP_PUBSUB_EPHEMERAL: &str = "com.noosalt.pubsub@1:ephemeral";
 
+pub const MAX_PACKAGE_FILES: usize = 512;
+pub const MAX_PACKAGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+pub const MIN_TIMER_TRIGGER_INTERVAL_SECS: u64 = 300;
+pub const MAX_SERVICE_IDLE_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_SERVICE_IDLE_TIMEOUT_SECS: u64 = 60;
+pub const MAX_ONESHOT_DURATION_SECS: u64 = 120;
+
 const MAX_EVENT_TOPIC_LEN: usize = 128;
+const MAX_PACKAGE_ID_LEN: usize = 128;
+const RESERVED_APP_PREFIXES: &[&str] = &[
+    "/sys", "/local", "/open", "/app", "/var", "/dev", "/data", "/spaces", "/domains", "/ctx",
+];
+
+/// Axis 1: local authenticated account identity (never self-reported by user-space).
+pub type Actor = UserId;
+
+/// Axis 2: execution context domain (collaborative Space domain or personal Home domain).
+pub type ContextDomain = AccessDomainId;
+
+/// Homogeneous domain role for a `ContextDomain`.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum DomainKind {
+    #[default]
+    Space,
+    Home,
+}
+
+/// Axis 3: stable, globally unambiguous package provenance identity.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum PackageRef {
+    BuiltIn { id: String },
+    Domain { source: ContextDomain, id: String },
+}
+
+impl PackageRef {
+    pub fn built_in(id: impl Into<String>) -> Self {
+        Self::BuiltIn { id: id.into() }
+    }
+
+    pub fn domain(source: ContextDomain, id: impl Into<String>) -> Self {
+        Self::Domain {
+            source,
+            id: id.into(),
+        }
+    }
+
+    pub fn package_id(&self) -> &str {
+        match self {
+            Self::BuiltIn { id } | Self::Domain { id, .. } => id.as_str(),
+        }
+    }
+
+    pub fn source_domain(&self) -> Option<ContextDomain> {
+        match self {
+            Self::BuiltIn { .. } => None,
+            Self::Domain { source, .. } => Some(*source),
+        }
+    }
+
+    pub fn is_built_in(&self) -> bool {
+        matches!(self, Self::BuiltIn { .. })
+    }
+
+    /// Canonical domain-local partition / subdomain tag key:
+    /// - Built-in packages: `builtin:<pkgId>` (<= 136 bytes)
+    /// - Third-party packages: `origin:<64-hex-source-domain>:<pkgId>` (<= 200 bytes)
+    pub fn domain_local_key(&self) -> String {
+        match self {
+            Self::BuiltIn { id } => format!("builtin:{id}"),
+            Self::Domain { source, id } => {
+                format!("origin:{}:{id}", hex::encode(source.as_bytes()))
+            }
+        }
+    }
+}
+
+/// Full four-tuple authoritative subject for per-unit local state and capability grants.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct UnitSubject {
+    pub actor: Actor,
+    pub context_domain: ContextDomain,
+    pub package_ref: PackageRef,
+    pub unit_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CapabilityTier {
+    Tier0,
+    Tier1,
+    Tier2,
+}
+
+pub fn capability_tier(id: &str) -> Option<CapabilityTier> {
+    match id {
+        CAP_INTENT_OPEN | CAP_INTENT_PICK_FILES | CAP_INTENT_SAVE_AS => Some(CapabilityTier::Tier0),
+        CAP_DOMAINS_READ | CAP_DOMAINS_MANAGE | CAP_PUBSUB_WATCH | CAP_PUBSUB_EPHEMERAL
+        | CAP_MEMBERS_READ | CAP_PKG_READ => Some(CapabilityTier::Tier1),
+        CAP_NET_HTTP
+        | CAP_SHELL_EXEC
+        | CAP_MEMBERS_MANAGE
+        | CAP_PKG_MANAGE
+        | CAP_BINDINGS_MANAGE
+        | CAP_WM
+        | CAP_COMPOSITOR
+        | CAP_SPACES_READ
+        | CAP_ACTIONS_INVOKE
+        | CAP_SERVICE_BACKGROUND => Some(CapabilityTier::Tier2),
+        _ => None,
+    }
+}
+
+fn is_ui_or_control_plane_capability(id: &str) -> bool {
+    matches!(
+        id,
+        CAP_WM
+            | CAP_COMPOSITOR
+            | CAP_SPACES_READ
+            | CAP_INTENT_OPEN
+            | CAP_INTENT_PICK_FILES
+            | CAP_INTENT_SAVE_AS
+    )
+}
 
 pub fn validate_event_topic(topic: &str, allow_wildcard: bool) -> Result<(), VfsError> {
     let trimmed = topic.trim();
@@ -101,13 +232,24 @@ pub fn topic_pattern_matches(pattern: &str, topic: &str) -> bool {
     false
 }
 
-const MAX_PACKAGE_ID_LEN: usize = 128;
-const RESERVED_APP_PREFIXES: &[&str] = &[
-    "/sys", "/local", "/home", "/open", "/app", "/var", "/dev", "/spaces", "/domains",
-];
-
 fn default_builder_contract() -> String {
     CONTRACT_BUILDER_STATIC.to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_space_mount_point() -> String {
+    "/space".to_owned()
+}
+
+fn default_root_subpath() -> String {
+    "/".to_owned()
+}
+
+fn default_max_files() -> u32 {
+    1
 }
 
 pub fn validate_package_id(id: &str) -> Result<(), VfsError> {
@@ -153,12 +295,137 @@ pub fn is_reserved_system_package(id: &str) -> bool {
     id == "com.noosalt" || id.starts_with("com.noosalt.")
 }
 
+pub fn validate_semver(raw: &str) -> Result<(), VfsError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw || trimmed.len() > 64 {
+        return Err(VfsError::InvalidInput(format!(
+            "invalid package version '{raw}'"
+        )));
+    }
+    let core = trimmed.split_once('+').map_or(trimmed, |(left, _)| left);
+    let core = core.split_once('-').map_or(core, |(left, _)| left);
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3 {
+        return Err(VfsError::InvalidInput(format!(
+            "package version '{raw}' must follow SemVer MAJOR.MINOR.PATCH"
+        )));
+    }
+    for part in parts {
+        if part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return Err(VfsError::InvalidInput(format!(
+                "invalid SemVer component '{part}' in '{raw}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Validates a static `com.noosalt.net@1:http` host allowlist pattern:
+/// - `"*"` (public HTTPS wildcard only; never authorizes loopback/local/private targets)
+/// - Exact lowercase domain name (e.g. `api.openai.com`)
+/// - Single-level subdomain wildcard `*.example.com` (at least 2 base labels)
+pub fn validate_http_host_pattern(raw: &str) -> Result<String, VfsError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized == "*" {
+        return Ok("*".to_owned());
+    }
+    if normalized.is_empty()
+        || normalized.len() > 253
+        || normalized.contains('/')
+        || normalized.contains(':')
+        || normalized.contains('@')
+        || normalized.contains(' ')
+        || normalized.ends_with('.')
+    {
+        return Err(VfsError::InvalidInput(format!(
+            "invalid HTTP host allowlist pattern '{raw}'"
+        )));
+    }
+    let (is_wildcard, domain) = if let Some(rest) = normalized.strip_prefix("*.") {
+        (true, rest)
+    } else if normalized.contains('*') {
+        return Err(VfsError::InvalidInput(format!(
+            "unsupported wildcard host pattern '{raw}' (only '*' or single-level '*.example.com' allowed)"
+        )));
+    } else {
+        (false, normalized.as_str())
+    };
+    if domain == "localhost" || domain.ends_with(".localhost") {
+        return Err(VfsError::InvalidInput(format!(
+            "loopback host '{raw}' cannot appear in static allowlist; use runtime host approval"
+        )));
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return Err(VfsError::InvalidInput(format!(
+            "HTTP host pattern '{raw}' must include at least two DNS labels"
+        )));
+    }
+    if labels.iter().all(|l| l.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(VfsError::InvalidInput(format!(
+            "raw IP literal '{raw}' cannot appear in static HTTP host allowlist"
+        )));
+    }
+    if !labels.iter().all(|l| is_valid_dns_label(l)) {
+        return Err(VfsError::InvalidInput(format!(
+            "invalid DNS label in HTTP host pattern '{raw}'"
+        )));
+    }
+    if is_wildcard {
+        Ok(format!("*.{domain}"))
+    } else {
+        Ok(domain.to_owned())
+    }
+}
+
+/// Checks whether a normalized public hostname matches a validated static `hosts` allowlist pattern.
+/// Single-level wildcard `*.example.com` matches `api.example.com` but NOT `example.com` or `a.b.example.com`.
+pub fn http_host_matches_pattern(pattern: &str, host: &str) -> bool {
+    let host_norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host_norm.is_empty() {
+        return false;
+    }
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(base) = pattern.strip_prefix("*.") {
+        if let Some(prefix) = host_norm.strip_suffix(&format!(".{base}")) {
+            return !prefix.is_empty() && !prefix.contains('.');
+        }
+        return false;
+    }
+    pattern == host_norm
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LaunchMode {
+pub enum LaunchType {
     #[default]
-    SingleInstance,
-    MultiInstance,
+    Singleton,
+    Specified,
+    Multiton,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceRole {
+    #[default]
+    Toplevel,
+    Layer,
+    Embed,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -176,20 +443,60 @@ pub enum UnitActivation {
     #[default]
     Manual,
     OnDemand,
-    Eager,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentTargetKind {
+    #[default]
+    File,
+    Bundle,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionMode {
+    Foreground,
+    Background,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionEffect {
+    Read,
+    /// Fail-closed default: omitted `effect` is always treated as `write`.
+    #[default]
+    Write,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActionSpec {
+    pub id: String,
+    pub description: String,
+    pub mode: ActionMode,
+    #[serde(default)]
+    pub effect: ActionEffect,
+    #[serde(default)]
+    pub input_schema: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UnitTrigger {
+    #[serde(rename_all = "camelCase")]
     Intent {
         id: String,
+        #[serde(default)]
+        target_kind: IntentTargetKind,
         #[serde(default)]
         actions: Vec<String>,
         #[serde(default)]
         mime_types: Vec<String>,
         #[serde(default)]
         extensions: Vec<String>,
+        #[serde(default = "default_max_files")]
+        max_files: u32,
     },
     ServiceConnect {
         contract: String,
@@ -197,12 +504,78 @@ pub enum UnitTrigger {
     VfsChange {
         mount: String,
     },
+    #[serde(rename_all = "camelCase")]
     Timer {
         interval_secs: NonZeroU64,
     },
     Topic {
         topic: String,
     },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DomainDataStorageSpec {
+    #[serde(default = "default_true")]
+    pub writable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SharedVarStorageSpec {
+    #[serde(default = "default_true")]
+    pub writable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FilesMountRequest {
+    #[serde(default = "default_space_mount_point")]
+    pub mount_point: String,
+    #[serde(default = "default_root_subpath")]
+    pub subpath: String,
+    #[serde(default)]
+    pub writable: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContextMountRequest {
+    #[serde(default = "default_root_subpath")]
+    pub subpath: String,
+    #[serde(default)]
+    pub writable: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UnitStorageSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_data: Option<DomainDataStorageSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_var: Option<SharedVarStorageSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_mounts: Vec<FilesMountRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_mounts: Vec<ContextMountRequest>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CapabilityGrantSpec {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -225,11 +598,15 @@ pub struct ApprovedMount {
 pub struct FileHandlerSpec {
     pub id: String,
     #[serde(default)]
+    pub target_kind: IntentTargetKind,
+    #[serde(default)]
     pub actions: Vec<String>,
     #[serde(default)]
     pub mime_types: Vec<String>,
     #[serde(default)]
     pub extensions: Vec<String>,
+    #[serde(default = "default_max_files")]
+    pub max_files: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -241,6 +618,7 @@ pub struct ServiceSpec {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UnitSpec {
     pub id: String,
     #[serde(default)]
@@ -249,24 +627,69 @@ pub struct UnitSpec {
     #[serde(default)]
     pub ui_kit: bool,
     #[serde(default)]
-    pub launch_mode: LaunchMode,
+    pub launch_type: LaunchType,
+    #[serde(default)]
+    pub role: SurfaceRole,
+    #[serde(default)]
+    pub exported: bool,
     #[serde(default)]
     pub activation: UnitActivation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_secs: Option<u64>,
     #[serde(default)]
     pub provides: Vec<String>,
     #[serde(default)]
+    pub storage: UnitStorageSpec,
+    #[serde(default)]
+    pub capabilities: Vec<CapabilityGrantSpec>,
+    #[serde(default)]
     pub triggers: Vec<UnitTrigger>,
+    #[serde(default)]
+    pub actions: Vec<ActionSpec>,
     #[serde(default)]
     pub wants: Vec<String>,
     #[serde(default)]
     pub after: Vec<String>,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    #[serde(default)]
-    pub requested_mounts: Vec<RequestedMount>,
+}
+
+impl UnitSpec {
+    pub fn capability_ids(&self) -> Vec<String> {
+        self.capabilities
+            .iter()
+            .map(|c| c.id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    pub fn http_hosts(&self) -> Vec<String> {
+        self.capabilities
+            .iter()
+            .filter(|c| c.id == CAP_NET_HTTP)
+            .flat_map(|c| c.hosts.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    pub fn requested_mounts(&self) -> Vec<RequestedMount> {
+        self.storage
+            .files_mounts
+            .iter()
+            .map(|m| RequestedMount {
+                mount_point: m.mount_point.clone(),
+                space_subpath: m.subpath.clone(),
+                writable: m.writable,
+                reason: Some(m.reason.clone()),
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppBuildSpec {
     #[serde(default = "default_builder_contract")]
     pub builder: String,
@@ -276,6 +699,87 @@ pub struct AppBuildSpec {
     pub config: serde_json::Value,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct RawPackageJson {
+    name: String,
+    version: String,
+    #[serde(default)]
+    description: Option<String>,
+    noosalt: RawNoosaltBlock,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawUnitSpec {
+    id: String,
+    #[serde(default)]
+    kind: UnitKind,
+    entry: String,
+    #[serde(default)]
+    ui_kit: bool,
+    #[serde(default)]
+    launch_type: LaunchType,
+    #[serde(default)]
+    role: SurfaceRole,
+    #[serde(default)]
+    exported: Option<bool>,
+    #[serde(default)]
+    activation: Option<UnitActivation>,
+    #[serde(default)]
+    idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    max_duration_secs: Option<u64>,
+    #[serde(default)]
+    provides: Vec<String>,
+    #[serde(default)]
+    storage: UnitStorageSpec,
+    #[serde(default)]
+    capabilities: Vec<CapabilityGrantSpec>,
+    #[serde(default)]
+    triggers: Vec<UnitTrigger>,
+    #[serde(default)]
+    actions: Vec<ActionSpec>,
+    #[serde(default)]
+    wants: Vec<String>,
+    #[serde(default)]
+    after: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawNoosaltBlock {
+    schema_version: SchemaVersionV1,
+    display_name: String,
+    icon: String,
+    #[serde(default)]
+    scope: DomainKind,
+    #[serde(default)]
+    entry: Option<String>,
+    #[serde(default)]
+    ui_kit: Option<bool>,
+    #[serde(default)]
+    launch_type: Option<LaunchType>,
+    #[serde(default)]
+    role: Option<SurfaceRole>,
+    #[serde(default)]
+    exported: Option<bool>,
+    #[serde(default)]
+    provides: Option<Vec<String>>,
+    #[serde(default)]
+    storage: Option<UnitStorageSpec>,
+    #[serde(default)]
+    capabilities: Option<Vec<CapabilityGrantSpec>>,
+    #[serde(default)]
+    triggers: Option<Vec<UnitTrigger>>,
+    #[serde(default)]
+    actions: Option<Vec<ActionSpec>>,
+    #[serde(default)]
+    units: Option<Vec<RawUnitSpec>>,
+    #[serde(default)]
+    build: Option<AppBuildSpec>,
+}
+
+/// Normalized in-memory application manifest parsed strictly from `package.json`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AppManifest {
     #[serde(default)]
@@ -283,18 +787,20 @@ pub struct AppManifest {
     pub id: String,
     pub name: String,
     pub version: String,
+    pub icon: String,
     #[serde(default)]
-    pub entry: String,
-    #[serde(default)]
-    pub icon: Option<String>,
-    #[serde(default)]
-    pub accent: Option<String>,
+    pub scope: DomainKind,
     #[serde(default)]
     pub description: Option<String>,
+    pub entry: String,
     #[serde(default)]
     pub ui_kit: bool,
     #[serde(default)]
-    pub launch_mode: LaunchMode,
+    pub launch_type: LaunchType,
+    pub units: Vec<UnitSpec>,
+    #[serde(default)]
+    pub build: Option<AppBuildSpec>,
+    // Derived summary caches for convenient callers:
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default)]
@@ -303,10 +809,6 @@ pub struct AppManifest {
     pub file_handlers: Vec<FileHandlerSpec>,
     #[serde(default)]
     pub services: Vec<ServiceSpec>,
-    #[serde(default)]
-    pub units: Vec<UnitSpec>,
-    #[serde(default)]
-    pub build: Option<AppBuildSpec>,
 }
 
 fn normalize_handler_extensions(exts: Vec<String>) -> Vec<String> {
@@ -382,14 +884,209 @@ fn detect_unit_cycles(units: &[UnitSpec]) -> Result<(), VfsError> {
     Ok(())
 }
 
+fn validate_unit_id(id: &str) -> Result<(), VfsError> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(VfsError::InvalidInput(format!(
+            "invalid unit id '{id}' (must match [a-z0-9_-]{{1,64}})"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_and_normalize_capability(
+    cap: &mut CapabilityGrantSpec,
+    unit_kind: UnitKind,
+    unit_id: &str,
+) -> Result<(), VfsError> {
+    cap.id = cap.id.trim().to_owned();
+    let Some(tier) = capability_tier(&cap.id) else {
+        return Err(VfsError::InvalidInput(format!(
+            "unit '{unit_id}' declares unknown or disallowed capability '{}'",
+            cap.id
+        )));
+    };
+    if unit_kind != UnitKind::Surface && is_ui_or_control_plane_capability(&cap.id) {
+        return Err(VfsError::InvalidInput(format!(
+            "headless unit '{unit_id}' cannot request UI/control-plane capability '{}'",
+            cap.id
+        )));
+    }
+    cap.reason = cap
+        .reason
+        .take()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if tier == CapabilityTier::Tier2 && cap.reason.is_none() {
+        return Err(VfsError::InvalidInput(format!(
+            "unit '{unit_id}' tier-2 capability '{}' requires a non-empty reason",
+            cap.id
+        )));
+    }
+    if cap.id == CAP_NET_HTTP {
+        if cap.hosts.is_empty() {
+            return Err(VfsError::InvalidInput(format!(
+                "unit '{unit_id}' capability '{CAP_NET_HTTP}' requires a non-empty hosts allowlist"
+            )));
+        }
+        let mut normalized_hosts = BTreeSet::new();
+        for raw_host in &cap.hosts {
+            normalized_hosts.insert(validate_http_host_pattern(raw_host)?);
+        }
+        cap.hosts = normalized_hosts.into_iter().collect();
+    } else if !cap.hosts.is_empty() {
+        return Err(VfsError::InvalidInput(format!(
+            "unit '{unit_id}' capability '{}' does not accept hosts field",
+            cap.id
+        )));
+    }
+    if matches!(cap.id.as_str(), CAP_DOMAINS_READ | CAP_DOMAINS_MANAGE) {
+        match cap.scope.as_deref().map(str::trim) {
+            None | Some("") | Some("app") => {
+                cap.scope = Some("app".to_owned());
+            }
+            Some(other) => {
+                return Err(VfsError::InvalidInput(format!(
+                    "unit '{unit_id}' capability '{}' only supports scope 'app', got '{other}'",
+                    cap.id
+                )));
+            }
+        }
+    } else if cap.scope.is_some() {
+        return Err(VfsError::InvalidInput(format!(
+            "unit '{unit_id}' capability '{}' does not accept scope field",
+            cap.id
+        )));
+    }
+    Ok(())
+}
+
 impl AppManifest {
+    /// Strictly parses and validates a package's single-source-of-truth `package.json`.
     pub fn parse_validated(
         bytes: &[u8],
         expected_id: &str,
         allow_reserved_system: bool,
     ) -> Result<Self, VfsError> {
-        let manifest: Self = serde_json::from_slice(bytes)
-            .map_err(|e| VfsError::InvalidInput(format!("invalid manifest.json: {e}")))?;
+        let raw: RawPackageJson = serde_json::from_slice(bytes)
+            .map_err(|e| VfsError::InvalidInput(format!("invalid package.json: {e}")))?;
+
+        let block = raw.noosalt;
+        let has_single_unit_fields = block.entry.is_some()
+            || block.ui_kit.is_some()
+            || block.launch_type.is_some()
+            || block.role.is_some()
+            || block.exported.is_some()
+            || block.provides.is_some()
+            || block.storage.is_some()
+            || block.capabilities.is_some()
+            || block.triggers.is_some()
+            || block.actions.is_some();
+
+        let units: Vec<UnitSpec> = match block.units {
+            Some(raw_units) => {
+                if has_single_unit_fields {
+                    return Err(VfsError::InvalidInput(
+                        "package.json noosalt block cannot combine top-level single-unit fields with 'units'"
+                            .into(),
+                    ));
+                }
+                if raw_units.is_empty() {
+                    return Err(VfsError::InvalidInput(
+                        "package.json noosalt.units must not be empty".into(),
+                    ));
+                }
+                let mut primary_surface_seen = false;
+                raw_units
+                    .into_iter()
+                    .map(|u| {
+                        let default_exported =
+                            if u.kind == UnitKind::Surface && !primary_surface_seen {
+                                primary_surface_seen = true;
+                                true
+                            } else {
+                                false
+                            };
+                        let default_activation = match u.kind {
+                            UnitKind::Surface => UnitActivation::Manual,
+                            UnitKind::Service | UnitKind::Oneshot => UnitActivation::OnDemand,
+                        };
+                        UnitSpec {
+                            id: u.id,
+                            kind: u.kind,
+                            entry: u.entry,
+                            ui_kit: u.ui_kit,
+                            launch_type: u.launch_type,
+                            role: u.role,
+                            exported: u.exported.unwrap_or(default_exported),
+                            activation: u.activation.unwrap_or(default_activation),
+                            idle_timeout_secs: u.idle_timeout_secs,
+                            max_duration_secs: u.max_duration_secs,
+                            provides: u.provides,
+                            storage: u.storage,
+                            capabilities: u.capabilities,
+                            triggers: u.triggers,
+                            actions: u.actions,
+                            wants: u.wants,
+                            after: u.after,
+                        }
+                    })
+                    .collect()
+            }
+            None => {
+                let entry = block.entry.ok_or_else(|| {
+                    VfsError::InvalidInput(
+                        "package.json noosalt block must declare either 'units' or top-level 'entry'"
+                            .into(),
+                    )
+                })?;
+                vec![UnitSpec {
+                    id: "main".to_owned(),
+                    kind: UnitKind::Surface,
+                    entry,
+                    ui_kit: block.ui_kit.unwrap_or(false),
+                    launch_type: block.launch_type.unwrap_or(LaunchType::Singleton),
+                    role: block.role.unwrap_or(SurfaceRole::Toplevel),
+                    exported: block.exported.unwrap_or(true),
+                    activation: UnitActivation::Manual,
+                    idle_timeout_secs: None,
+                    max_duration_secs: None,
+                    provides: block.provides.unwrap_or_default(),
+                    storage: block.storage.unwrap_or_default(),
+                    capabilities: block.capabilities.unwrap_or_default(),
+                    triggers: block.triggers.unwrap_or_default(),
+                    actions: block.actions.unwrap_or_default(),
+                    wants: Vec::new(),
+                    after: Vec::new(),
+                }]
+            }
+        };
+
+        let manifest = Self {
+            schema_version: block.schema_version,
+            id: raw.name,
+            name: block.display_name,
+            version: raw.version,
+            icon: block.icon,
+            scope: block.scope,
+            description: raw
+                .description
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            entry: String::new(),
+            ui_kit: false,
+            launch_type: LaunchType::Singleton,
+            units,
+            build: block.build,
+            capabilities: Vec::new(),
+            requested_mounts: Vec::new(),
+            file_handlers: Vec::new(),
+            services: Vec::new(),
+        };
         manifest.validate_for_package(expected_id, allow_reserved_system)
     }
 
@@ -404,114 +1101,63 @@ impl AppManifest {
         }
 
         let trimmed_id = self.id.trim();
-        if !trimmed_id.is_empty() && trimmed_id != expected_id {
+        if trimmed_id != expected_id {
             return Err(VfsError::InvalidInput(format!(
-                "manifest id '{trimmed_id}' must match directory name '{expected_id}'"
+                "package.json name '{trimmed_id}' must match directory name '{expected_id}'"
             )));
         }
         self.id = expected_id.to_owned();
 
-        if self.name.trim().is_empty() {
+        validate_semver(&self.version)?;
+
+        self.name = self.name.trim().to_owned();
+        if self.name.is_empty() {
             return Err(VfsError::InvalidInput(
-                "manifest name must not be empty".into(),
+                "package.json noosalt.displayName must not be empty".into(),
             ));
         }
 
-        self.icon = self
-            .icon
-            .take()
-            .map(|raw| raw.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        if let Some(ref icon) = self.icon {
-            let icon_path = VfsPath::parse("/app")?.join(icon)?;
-            let ext =
-                super::content_type::normalize_extension(icon_path.file_name().unwrap_or_default());
-            if !matches!(ext.as_str(), ".svg" | ".png" | ".webp") {
-                return Err(VfsError::InvalidInput(format!(
-                    "unsupported manifest icon extension '{icon}' (expected .svg, .png, or .webp)"
-                )));
-            }
+        self.icon = self.icon.trim().to_owned();
+        if self.icon.is_empty() {
+            return Err(VfsError::InvalidInput(
+                "package.json noosalt.icon is required and must not be empty".into(),
+            ));
+        }
+        let icon_path = VfsPath::parse("/app")?.join(&self.icon)?;
+        let ext =
+            super::content_type::normalize_extension(icon_path.file_name().unwrap_or_default());
+        if !matches!(ext.as_str(), ".svg" | ".png" | ".webp") {
+            return Err(VfsError::InvalidInput(format!(
+                "unsupported package icon extension '{}' (expected .svg, .png, or .webp)",
+                self.icon
+            )));
         }
 
-        self.accent = self
-            .accent
-            .take()
-            .map(|raw| raw.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        if let Some(ref accent) = self.accent {
-            let valid = accent.len() == 7
-                && accent.starts_with('#')
-                && accent[1..].bytes().all(|b| b.is_ascii_hexdigit());
-            if !valid {
-                return Err(VfsError::InvalidInput(format!(
-                    "invalid manifest accent color '{accent}' (expected #RRGGBB)"
-                )));
+        if let Some(ref build) = self.build {
+            if build.builder.trim().is_empty() {
+                return Err(VfsError::InvalidInput(
+                    "package.json noosalt.build.builder must not be empty".into(),
+                ));
             }
-        }
-
-        for handler in &mut self.file_handlers {
-            handler.actions = normalize_lowercase_list(std::mem::take(&mut handler.actions));
-            handler.mime_types = normalize_lowercase_list(std::mem::take(&mut handler.mime_types));
-            handler.extensions =
-                normalize_handler_extensions(std::mem::take(&mut handler.extensions));
+            for entry in &build.entries {
+                let _ = VfsPath::parse("/app")?.join(entry)?;
+            }
         }
 
         if self.units.is_empty() {
-            if self.entry.trim().is_empty() {
-                return Err(VfsError::InvalidInput(
-                    "manifest must define units or entry".into(),
-                ));
-            }
-            let intent_triggers: Vec<UnitTrigger> = self
-                .file_handlers
-                .iter()
-                .map(|h| UnitTrigger::Intent {
-                    id: h.id.clone(),
-                    actions: h.actions.clone(),
-                    mime_types: h.mime_types.clone(),
-                    extensions: h.extensions.clone(),
-                })
-                .collect();
-            let mut units = vec![UnitSpec {
-                id: "main".to_owned(),
-                kind: UnitKind::Surface,
-                entry: self.entry.clone(),
-                ui_kit: self.ui_kit,
-                launch_mode: self.launch_mode,
-                activation: UnitActivation::Manual,
-                provides: Vec::new(),
-                triggers: intent_triggers,
-                wants: Vec::new(),
-                after: Vec::new(),
-                capabilities: self.capabilities.clone(),
-                requested_mounts: self.requested_mounts.clone(),
-            }];
-            for svc in &self.services {
-                units.push(UnitSpec {
-                    id: svc.id.clone(),
-                    kind: UnitKind::Service,
-                    entry: svc.entry.clone(),
-                    ui_kit: false,
-                    launch_mode: LaunchMode::SingleInstance,
-                    activation: UnitActivation::OnDemand,
-                    provides: Vec::new(),
-                    triggers: Vec::new(),
-                    wants: Vec::new(),
-                    after: Vec::new(),
-                    capabilities: Vec::new(),
-                    requested_mounts: Vec::new(),
-                });
-            }
-            self.units = units;
+            return Err(VfsError::InvalidInput(
+                "package must define at least one unit".into(),
+            ));
         }
 
         let mut seen_units = BTreeSet::new();
         let mut seen_mount_subpaths: BTreeMap<String, String> = BTreeMap::new();
         for unit in &mut self.units {
             unit.id = unit.id.trim().to_owned();
-            if unit.id.is_empty() || !seen_units.insert(unit.id.clone()) {
+            validate_unit_id(&unit.id)?;
+            if !seen_units.insert(unit.id.clone()) {
                 return Err(VfsError::InvalidInput(format!(
-                    "unit id '{}' must be non-empty and unique",
+                    "duplicate unit id '{}'",
                     unit.id
                 )));
             }
@@ -522,28 +1168,95 @@ impl AppManifest {
                 )));
             }
             let _ = VfsPath::parse("/app")?.join(&unit.entry)?;
-            for mount in &unit.requested_mounts {
-                let mp = validate_app_mount_point(&mount.mount_point)?;
-                let sub = VfsPath::parse(&mount.space_subpath)?;
-                if let Some(prev_sub) = seen_mount_subpaths.get(mp.as_str()) {
-                    if prev_sub != sub.as_str() {
+
+            match unit.kind {
+                UnitKind::Surface => {}
+                UnitKind::Service => {
+                    if unit.activation != UnitActivation::OnDemand {
                         return Err(VfsError::InvalidInput(format!(
-                            "conflicting mount_point '{}' maps to both '{}' and '{}'",
-                            mp.as_str(),
-                            prev_sub,
-                            sub.as_str()
+                            "service unit '{}' must use on_demand activation",
+                            unit.id
+                        )));
+                    }
+                    let timeout = unit
+                        .idle_timeout_secs
+                        .unwrap_or(DEFAULT_SERVICE_IDLE_TIMEOUT_SECS);
+                    if timeout == 0 || timeout > MAX_SERVICE_IDLE_TIMEOUT_SECS {
+                        return Err(VfsError::InvalidInput(format!(
+                            "service unit '{}' idleTimeoutSecs must be within 1..={MAX_SERVICE_IDLE_TIMEOUT_SECS}",
+                            unit.id
+                        )));
+                    }
+                    unit.idle_timeout_secs = Some(timeout);
+                }
+                UnitKind::Oneshot => {
+                    let max_dur = unit.max_duration_secs.unwrap_or(MAX_ONESHOT_DURATION_SECS);
+                    if max_dur == 0 || max_dur > MAX_ONESHOT_DURATION_SECS {
+                        return Err(VfsError::InvalidInput(format!(
+                            "oneshot unit '{}' maxDurationSecs must be within 1..={MAX_ONESHOT_DURATION_SECS}",
+                            unit.id
+                        )));
+                    }
+                    unit.max_duration_secs = Some(max_dur);
+                }
+            }
+
+            // Validate storage declarations:
+            for fm in &mut unit.storage.files_mounts {
+                let mp = validate_app_mount_point(&fm.mount_point)?;
+                let sub = VfsPath::parse(&fm.subpath)?;
+                fm.mount_point = mp.as_str().to_owned();
+                fm.subpath = sub.as_str().to_owned();
+                fm.reason = fm.reason.trim().to_owned();
+                if fm.reason.is_empty() {
+                    return Err(VfsError::InvalidInput(format!(
+                        "unit '{}' filesMount '{}' requires a non-empty reason",
+                        unit.id, fm.mount_point
+                    )));
+                }
+                if let Some(prev_sub) = seen_mount_subpaths.get(&fm.mount_point) {
+                    if prev_sub != &fm.subpath {
+                        return Err(VfsError::InvalidInput(format!(
+                            "conflicting mountPoint '{}' maps to both '{}' and '{}'",
+                            fm.mount_point, prev_sub, fm.subpath
                         )));
                     }
                 } else {
-                    seen_mount_subpaths.insert(mp.as_str().to_owned(), sub.as_str().to_owned());
+                    seen_mount_subpaths.insert(fm.mount_point.clone(), fm.subpath.clone());
                 }
             }
+            for cm in &mut unit.storage.context_mounts {
+                let sub = VfsPath::parse(&cm.subpath)?;
+                cm.subpath = sub.as_str().to_owned();
+                cm.reason = cm.reason.trim().to_owned();
+                if cm.reason.is_empty() {
+                    return Err(VfsError::InvalidInput(format!(
+                        "unit '{}' contextMount '{}' requires a non-empty reason",
+                        unit.id, cm.subpath
+                    )));
+                }
+            }
+
+            // Validate capabilities:
+            let mut seen_caps = BTreeSet::new();
+            for cap in &mut unit.capabilities {
+                validate_and_normalize_capability(cap, unit.kind, &unit.id)?;
+                if !seen_caps.insert(cap.id.clone()) {
+                    return Err(VfsError::InvalidInput(format!(
+                        "unit '{}' declares duplicate capability '{}'",
+                        unit.id, cap.id
+                    )));
+                }
+            }
+
             unit.provides = unit
                 .provides
                 .iter()
                 .map(|p| p.trim().to_owned())
                 .filter(|p| !p.is_empty())
                 .collect();
+
+            // Validate triggers:
             for trigger in &mut unit.triggers {
                 match trigger {
                     UnitTrigger::Intent {
@@ -551,10 +1264,17 @@ impl AppManifest {
                         actions,
                         mime_types,
                         extensions,
+                        max_files,
+                        ..
                     } => {
                         if id.trim().is_empty() {
                             return Err(VfsError::InvalidInput(
                                 "intent trigger id must not be empty".into(),
+                            ));
+                        }
+                        if *max_files == 0 {
+                            return Err(VfsError::InvalidInput(
+                                "intent trigger maxFiles must be >= 1".into(),
                             ));
                         }
                         *actions = normalize_lowercase_list(std::mem::take(actions));
@@ -575,7 +1295,14 @@ impl AppManifest {
                             ));
                         }
                     }
-                    UnitTrigger::Timer { .. } => {}
+                    UnitTrigger::Timer { interval_secs } => {
+                        if interval_secs.get() < MIN_TIMER_TRIGGER_INTERVAL_SECS {
+                            return Err(VfsError::InvalidInput(format!(
+                                "unit '{}' timer intervalSecs must be >= {MIN_TIMER_TRIGGER_INTERVAL_SECS}",
+                                unit.id
+                            )));
+                        }
+                    }
                     UnitTrigger::Topic { topic } => {
                         let normalized = topic.trim().to_owned();
                         validate_event_topic(&normalized, true)?;
@@ -583,18 +1310,43 @@ impl AppManifest {
                     }
                 }
             }
+
+            // Validate declarative actions:
+            let mut seen_actions = BTreeSet::new();
+            for action in &mut unit.actions {
+                action.id = action.id.trim().to_owned();
+                action.description = action.description.trim().to_owned();
+                if action.id.is_empty() || !seen_actions.insert(action.id.clone()) {
+                    return Err(VfsError::InvalidInput(format!(
+                        "unit '{}' action id '{}' must be non-empty and unique",
+                        unit.id, action.id
+                    )));
+                }
+                if action.description.is_empty() {
+                    return Err(VfsError::InvalidInput(format!(
+                        "unit '{}' action '{}' must include a non-empty description",
+                        unit.id, action.id
+                    )));
+                }
+                if unit.kind == UnitKind::Surface && action.mode == ActionMode::Background {
+                    return Err(VfsError::InvalidInput(format!(
+                        "surface unit '{}' cannot declare background action '{}'",
+                        unit.id, action.id
+                    )));
+                }
+            }
         }
 
         detect_unit_cycles(&self.units)?;
 
         if let Some(primary) = self.primary_surface_unit().cloned() {
-            if self.entry.trim().is_empty() {
-                self.entry = primary.entry.clone();
-            }
+            self.entry = primary.entry;
             self.ui_kit = primary.ui_kit;
-            self.launch_mode = primary.launch_mode;
-        } else if self.entry.trim().is_empty() {
+            self.launch_type = primary.launch_type;
+        } else {
             self.entry = self.units[0].entry.clone();
+            self.ui_kit = false;
+            self.launch_type = self.units[0].launch_type;
         }
         self.capabilities = self.all_capabilities();
         self.requested_mounts = self.all_requested_mounts();
@@ -633,21 +1385,43 @@ impl AppManifest {
     pub fn all_capabilities(&self) -> Vec<String> {
         self.units
             .iter()
-            .flat_map(|u| u.capabilities.iter().cloned())
+            .flat_map(|u| u.capabilities.iter().map(|c| c.id.clone()))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
     }
 
+    pub fn all_capability_specs(&self) -> Vec<CapabilityGrantSpec> {
+        let mut by_id: BTreeMap<String, CapabilityGrantSpec> = BTreeMap::new();
+        for cap in self.units.iter().flat_map(|u| u.capabilities.iter()) {
+            by_id
+                .entry(cap.id.clone())
+                .and_modify(|existing| {
+                    let mut merged_hosts: BTreeSet<String> =
+                        existing.hosts.iter().cloned().collect();
+                    merged_hosts.extend(cap.hosts.iter().cloned());
+                    existing.hosts = merged_hosts.into_iter().collect();
+                    if existing.reason.is_none() {
+                        existing.reason = cap.reason.clone();
+                    }
+                    if existing.scope.is_none() {
+                        existing.scope = cap.scope.clone();
+                    }
+                })
+                .or_insert_with(|| cap.clone());
+        }
+        by_id.into_values().collect()
+    }
+
     pub fn all_requested_mounts(&self) -> Vec<RequestedMount> {
         let mut by_mp: BTreeMap<String, RequestedMount> = BTreeMap::new();
-        for m in self.units.iter().flat_map(|u| u.requested_mounts.iter()) {
+        for m in self.units.iter().flat_map(UnitSpec::requested_mounts) {
             by_mp
                 .entry(m.mount_point.clone())
                 .and_modify(|prev| {
                     prev.writable |= m.writable;
                 })
-                .or_insert_with(|| m.clone());
+                .or_insert(m);
         }
         by_mp.into_values().collect()
     }
@@ -661,16 +1435,20 @@ impl AppManifest {
             for trig in &unit.triggers {
                 if let UnitTrigger::Intent {
                     id,
+                    target_kind,
                     actions,
                     mime_types,
                     extensions,
+                    max_files,
                 } = trig
                 {
                     out.push(FileHandlerSpec {
                         id: id.clone(),
+                        target_kind: *target_kind,
                         actions: actions.clone(),
                         mime_types: mime_types.clone(),
                         extensions: extensions.clone(),
+                        max_files: *max_files,
                     });
                 }
             }
@@ -686,15 +1464,10 @@ impl AppManifest {
     }
 
     pub fn derived_services(&self) -> Vec<ServiceSpec> {
-        let legacy_triggers: BTreeMap<&str, &[String]> = self
-            .services
-            .iter()
-            .map(|s| (s.id.as_str(), s.triggers.as_slice()))
-            .collect();
         self.service_units()
             .into_iter()
             .map(|unit| {
-                let mut triggers: Vec<String> = unit
+                let triggers: Vec<String> = unit
                     .triggers
                     .iter()
                     .map(|t| match t {
@@ -707,11 +1480,6 @@ impl AppManifest {
                         UnitTrigger::Topic { topic } => format!("topic:{topic}"),
                     })
                     .collect();
-                if triggers.is_empty()
-                    && let Some(prev) = legacy_triggers.get(unit.id.as_str())
-                {
-                    triggers = prev.to_vec();
-                }
                 ServiceSpec {
                     id: unit.id.clone(),
                     entry: unit.entry.clone(),
@@ -719,6 +1487,185 @@ impl AppManifest {
                 }
             })
             .collect()
+    }
+
+    /// Computes a deterministic BLAKE3 digest binding a `PackageRevision` (`tree_hash_hex`)
+    /// together with the structured permission surface (every capability's `id`, `scope`, sorted
+    /// `hosts`, plus every unit's `storage` grants and approved space mounts).
+    pub fn compute_permission_set_hash(
+        &self,
+        package_revision_hex: &str,
+        approved_capabilities: &[String],
+        approved_mounts: &[ApprovedMount],
+    ) -> String {
+        let approved_cap_set: BTreeSet<&str> =
+            approved_capabilities.iter().map(String::as_str).collect();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"noosalt-permission-set-v1\0");
+        hasher.update(package_revision_hex.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(match self.scope {
+            DomainKind::Space => b"space\0",
+            DomainKind::Home => b"home\0",
+        });
+
+        let mut sorted_units: Vec<&UnitSpec> = self.units.iter().collect();
+        sorted_units.sort_by(|a, b| a.id.cmp(&b.id));
+        for unit in sorted_units {
+            hasher.update(b"U\0");
+            hasher.update(unit.id.as_bytes());
+            hasher.update(if unit.exported { b":exp\0" } else { b":int\0" });
+            if let Some(ref dd) = unit.storage.domain_data {
+                hasher.update(b"DD:");
+                hasher.update(if dd.writable { b"rw\0" } else { b"ro\0" });
+            }
+            if let Some(ref sv) = unit.storage.shared_var {
+                hasher.update(b"SV:");
+                hasher.update(if sv.writable { b"rw\0" } else { b"ro\0" });
+            }
+            let mut cm_sorted: Vec<(&str, bool)> = unit
+                .storage
+                .context_mounts
+                .iter()
+                .map(|c| (c.subpath.as_str(), c.writable))
+                .collect();
+            cm_sorted.sort();
+            for (sub, w) in cm_sorted {
+                hasher.update(b"CM:");
+                hasher.update(sub.as_bytes());
+                hasher.update(if w { b":rw\0" } else { b":ro\0" });
+            }
+            let mut caps_sorted: Vec<&CapabilityGrantSpec> = unit
+                .capabilities
+                .iter()
+                .filter(|c| approved_cap_set.contains(c.id.as_str()))
+                .collect();
+            caps_sorted.sort_by(|a, b| a.id.cmp(&b.id));
+            for cap in caps_sorted {
+                hasher.update(b"C:");
+                hasher.update(cap.id.as_bytes());
+                hasher.update(b":");
+                hasher.update(cap.scope.as_deref().unwrap_or("").as_bytes());
+                hasher.update(b":[");
+                let hosts: BTreeSet<&str> = cap.hosts.iter().map(String::as_str).collect();
+                for h in hosts {
+                    hasher.update(h.as_bytes());
+                    hasher.update(b",");
+                }
+                hasher.update(b"]\0");
+            }
+        }
+
+        let mut sorted_mounts: Vec<(&str, &str, bool)> = approved_mounts
+            .iter()
+            .map(|m| (m.mount_point.as_str(), m.space_subpath.as_str(), m.writable))
+            .collect();
+        sorted_mounts.sort();
+        for (mp, sub, w) in sorted_mounts {
+            hasher.update(b"M:");
+            hasher.update(mp.as_bytes());
+            hasher.update(b"=");
+            hasher.update(sub.as_bytes());
+            hasher.update(if w { b":rw\0" } else { b":ro\0" });
+        }
+
+        hex::encode(hasher.finalize().as_bytes())
+    }
+
+    /// Returns `true` when `incoming` widens any unit's capabilities, static HTTP host allowlist,
+    /// `exported` exposure (when holding grants), `domainData` / `sharedVar` / `contextMounts`
+    /// grants, or `filesMounts` relative to `self`.
+    pub fn has_expanded_permissions(&self, incoming: &Self) -> bool {
+        if self.scope != incoming.scope {
+            return true;
+        }
+        let prev_units: BTreeMap<&str, &UnitSpec> =
+            self.units.iter().map(|u| (u.id.as_str(), u)).collect();
+        for inc_unit in &incoming.units {
+            let inc_has_any_grant = !inc_unit.capabilities.is_empty()
+                || inc_unit.storage.domain_data.is_some()
+                || inc_unit.storage.shared_var.is_some()
+                || !inc_unit.storage.files_mounts.is_empty()
+                || !inc_unit.storage.context_mounts.is_empty();
+            let Some(old_unit) = prev_units.get(inc_unit.id.as_str()) else {
+                if inc_has_any_grant {
+                    return true;
+                }
+                continue;
+            };
+            if !old_unit.exported && inc_unit.exported && inc_has_any_grant {
+                return true;
+            }
+            let old_caps: BTreeMap<&str, &CapabilityGrantSpec> = old_unit
+                .capabilities
+                .iter()
+                .map(|c| (c.id.as_str(), c))
+                .collect();
+            for inc_cap in &inc_unit.capabilities {
+                let Some(old_cap) = old_caps.get(inc_cap.id.as_str()) else {
+                    return true;
+                };
+                if old_cap.scope != inc_cap.scope {
+                    return true;
+                }
+                let old_hosts: BTreeSet<&str> = old_cap.hosts.iter().map(String::as_str).collect();
+                for h in &inc_cap.hosts {
+                    if !old_hosts.contains(h.as_str()) {
+                        return true;
+                    }
+                }
+            }
+            let old_dd = old_unit.storage.domain_data.as_ref().map(|d| d.writable);
+            let inc_dd = inc_unit.storage.domain_data.as_ref().map(|d| d.writable);
+            if inc_dd > old_dd {
+                return true;
+            }
+            let old_sv = old_unit.storage.shared_var.as_ref().map(|d| d.writable);
+            let inc_sv = inc_unit.storage.shared_var.as_ref().map(|d| d.writable);
+            if inc_sv > old_sv {
+                return true;
+            }
+            let old_files: BTreeMap<&str, (&str, bool)> = old_unit
+                .storage
+                .files_mounts
+                .iter()
+                .map(|m| (m.mount_point.as_str(), (m.subpath.as_str(), m.writable)))
+                .collect();
+            for inc_m in &inc_unit.storage.files_mounts {
+                let Some(&(old_sub, old_w)) = old_files.get(inc_m.mount_point.as_str()) else {
+                    return true;
+                };
+                if inc_m.writable && !old_w {
+                    return true;
+                }
+                let Ok(old_p) = VfsPath::parse(old_sub) else {
+                    return true;
+                };
+                let Ok(inc_p) = VfsPath::parse(&inc_m.subpath) else {
+                    return true;
+                };
+                if inc_p.strip_prefix(&old_p).is_none() {
+                    return true;
+                }
+            }
+            for inc_cm in &inc_unit.storage.context_mounts {
+                let Ok(inc_p) = VfsPath::parse(&inc_cm.subpath) else {
+                    return true;
+                };
+                let covered = old_unit.storage.context_mounts.iter().any(|old_cm| {
+                    if inc_cm.writable && !old_cm.writable {
+                        return false;
+                    }
+                    VfsPath::parse(&old_cm.subpath)
+                        .ok()
+                        .is_some_and(|old_p| inc_p.strip_prefix(&old_p).is_some())
+                });
+                if !covered {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -751,8 +1698,15 @@ pub(crate) async fn collect_tree_entries(
     let prefix = rel.as_str().trim_start_matches('/').to_owned();
     let mut files = Vec::new();
     collect_tree_file_paths(backend, rel, prefix, &mut files).await?;
+    if files.len() > MAX_PACKAGE_FILES {
+        return Err(VfsError::InvalidInput(format!(
+            "package file count {} exceeds maximum {MAX_PACKAGE_FILES}",
+            files.len()
+        )));
+    }
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let mut total_bytes: u64 = 0;
     out.reserve(files.len());
     for chunk in files.chunks(MAX_CONCURRENT_READS) {
         let mut futs: Vec<_> = chunk
@@ -789,7 +1743,14 @@ pub(crate) async fn collect_tree_entries(
             let res = res_opt.ok_or_else(|| {
                 VfsError::Backend("concurrent VFS read completed without result".into())
             })?;
-            out.push((rel_path.clone(), res?));
+            let bytes = res?;
+            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            if total_bytes > MAX_PACKAGE_TOTAL_BYTES {
+                return Err(VfsError::InvalidInput(format!(
+                    "package total size exceeds maximum {MAX_PACKAGE_TOTAL_BYTES} bytes"
+                )));
+            }
+            out.push((rel_path.clone(), bytes));
         }
     }
     Ok(())
@@ -815,6 +1776,11 @@ fn collect_tree_file_paths<'a>(
                 collect_tree_file_paths(backend, &child_full, child_rel, out).await?;
             } else {
                 out.push((child_rel, child_full));
+                if out.len() > MAX_PACKAGE_FILES {
+                    return Err(VfsError::InvalidInput(format!(
+                        "package file count exceeds maximum {MAX_PACKAGE_FILES}"
+                    )));
+                }
             }
         }
         Ok(())
@@ -829,10 +1795,17 @@ pub async fn compute_app_tree_hash(
     let mut files = Vec::new();
     collect_tree_file_paths(backend, app_root, String::new(), &mut files).await?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut total_bytes: u64 = 0;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"noosalt-app-tree-v1\0");
     for (rel, full_path) in files {
         let bytes = backend.read(&full_path).await?;
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if total_bytes > MAX_PACKAGE_TOTAL_BYTES {
+            return Err(VfsError::InvalidInput(format!(
+                "package total size exceeds maximum {MAX_PACKAGE_TOTAL_BYTES} bytes"
+            )));
+        }
         hasher.update(b"F\0");
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
@@ -862,6 +1835,7 @@ pub async fn build_app_sandboxed(
     let src_root = VfsPath::parse("/src")?;
     let mut queue = vec![src_root];
     let mut dirs_to_create = BTreeSet::new();
+    let mut total_bytes: u64 = 0;
     while let Some(cur) = queue.pop() {
         let mut entries = build_ns.readdir(&cur).await?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -880,6 +1854,13 @@ pub async fn build_app_sandboxed(
                 queue.push(src_child);
             } else {
                 let data = build_ns.read(&src_child).await?;
+                total_bytes = total_bytes.saturating_add(data.len() as u64);
+                if files.len() >= MAX_PACKAGE_FILES || total_bytes > MAX_PACKAGE_TOTAL_BYTES {
+                    build_ns.invalidate();
+                    return Err(VfsError::InvalidInput(
+                        "package exceeds file count or total size limit".into(),
+                    ));
+                }
                 files.push((out_child, data));
             }
         }
@@ -904,10 +1885,14 @@ pub async fn build_app_sandboxed(
         let unit_out = VfsPath::parse("/out")?.join(&unit.entry)?;
         let _ = build_ns.stat(&unit_out).await?;
     }
-    if let Some(ref icon) = manifest.icon {
-        let icon_out = VfsPath::parse("/out")?.join(icon)?;
-        let _ = build_ns.stat(&icon_out).await?;
+    let icon_out = VfsPath::parse("/out")?.join(&manifest.icon)?;
+    let icon_bytes = build_ns.read(&icon_out).await?;
+    let icon_name = icon_out.file_name().unwrap_or_default();
+    if icon_bytes.is_empty() || icon_bytes.len() > MAX_ICON_BYTES {
+        build_ns.invalidate();
+        return Err(VfsError::InvalidInput("package icon size invalid".into()));
     }
+    super::space_meta::validate_and_encode_icon(icon_name, &icon_bytes)?;
     build_ns.invalidate();
     Ok((out_mem, hex::encode(hasher.finalize().as_bytes())))
 }
@@ -934,9 +1919,9 @@ pub(crate) fn guess_bundle_mime(rel_path: &str, bytes: &[u8]) -> String {
 pub(crate) async fn load_safe_icon_data_url(
     backend: &dyn VfsBackend,
     app_root: &VfsPath,
-    icon_rel: Option<&str>,
+    icon_rel: &str,
 ) -> Option<String> {
-    let rel = icon_rel?.trim();
+    let rel = icon_rel.trim();
     if rel.is_empty() {
         return None;
     }
@@ -949,4 +1934,26 @@ pub(crate) async fn load_safe_icon_data_url(
     super::space_meta::validate_and_encode_icon(file_name, &bytes)
         .ok()
         .map(|(_, url)| url)
+}
+
+pub(crate) async fn require_valid_package_icon(
+    backend: &dyn VfsBackend,
+    app_root: &VfsPath,
+    icon_rel: &str,
+) -> Result<String, VfsError> {
+    let rel = icon_rel.trim();
+    if rel.is_empty() {
+        return Err(VfsError::InvalidInput(
+            "package icon path cannot be empty".into(),
+        ));
+    }
+    let icon_path = app_root.join(rel)?;
+    let file_name = icon_path.file_name().unwrap_or_default();
+    let bytes = backend.read(&icon_path).await?;
+    if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
+        return Err(VfsError::InvalidInput(
+            "package icon size out of bounds".into(),
+        ));
+    }
+    super::space_meta::validate_and_encode_icon(file_name, &bytes).map(|(_, url)| url)
 }

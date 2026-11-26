@@ -229,7 +229,6 @@ class _OpenWithChooserDialogState extends State<_OpenWithChooserDialog> {
                                 AppIconBadge(
                                   appId: c.appId,
                                   iconDataUrl: c.iconDataUrl,
-                                  accent: c.accent,
                                   size: 26,
                                 ),
                                 const SizedBox(width: 10),

@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use base64::Engine;
 use peer_fabric::SpaceId;
 use serde::{Deserialize, Serialize};
-use space_vfs::{VfsBackend, VfsError, VfsNodeKind, VfsPath};
+use space_vfs::{VfsBackend, VfsError, VfsNodeKind, VfsPath, VfsWritePolicy};
 
 use crate::vfs::SchemaVersionV1;
 
@@ -13,8 +13,8 @@ pub const SPACE_ICONS_DIR: &str = "/share/icons";
 
 const MANAGED_ICON_EXTENSIONS: &[&str] = &["svg", "png", "jpg", "jpeg", "webp"];
 
-/// Space-level declarative manifest stored at `/space/etc/space.json`.
-/// Only stores metadata references (such as `icon` pointing to `/space/share/icons/...`),
+/// Space-level declarative manifest stored at `/etc/space.json` on the domain's physical root.
+/// Only stores metadata references (such as `icon` pointing to `/share/icons/...`),
 /// preserving unknown future keys via `extra` when updating `schema_version = 1`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SpaceManifest {
@@ -37,24 +37,26 @@ impl SpaceManifest {
     }
 }
 
-/// Resolve a `space.json` `icon` field into a normalized path relative to `/space`.
-/// Accepts `/space/share/icons/logo.svg`, `/share/icons/logo.svg`, or `share/icons/logo.svg`.
+/// Resolve a `space.json` `icon` field into a normalized path relative to the domain physical root.
+/// Accepts `/share/icons/logo.svg` or `share/icons/logo.svg` (strictly anchored inside `/share/`).
 pub fn resolve_space_icon_path(raw: &str) -> Option<VfsPath> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "/space" || trimmed == "/space/" {
+    if trimmed.is_empty() {
         return None;
     }
-    let normalized_storage;
-    let rel = if let Some(rest) = trimmed.strip_prefix("/space/") {
-        format!("/{rest}")
-    } else if trimmed.starts_with('/') {
+    let rel = if trimmed.starts_with('/') {
         trimmed.to_owned()
     } else {
-        normalized_storage = format!("/{trimmed}");
-        normalized_storage
+        format!("/{trimmed}")
     };
     let parsed = VfsPath::parse(&rel).ok()?;
-    if parsed.is_root() { None } else { Some(parsed) }
+    let share_root = VfsPath::parse("/share").ok()?;
+    let under_share = parsed.strip_prefix(&share_root)?;
+    if under_share.is_root() {
+        None
+    } else {
+        Some(parsed)
+    }
 }
 
 fn is_managed_icon_path(path: &VfsPath) -> bool {
@@ -660,7 +662,10 @@ impl SpaceIconCache {
 }
 
 async fn ensure_space_dir(backend: &dyn VfsBackend, path: &VfsPath) -> Result<(), VfsError> {
-    match backend.mkdir(path).await {
+    match backend
+        .mkdir_with_policy(path, VfsWritePolicy::ManagersOnly)
+        .await
+    {
         Ok(()) | Err(VfsError::AlreadyExists) => Ok(()),
         Err(err) => Err(err),
     }
@@ -821,8 +826,8 @@ pub async fn resolve_space_icon_data_url(
     encoded
 }
 
-/// Write a validated Space icon into `/space/share/icons/logo.<ext>` and update
-/// `/space/etc/space.json` (`schema_version = 1`), cleaning up any stale managed logo file.
+/// Write a validated Space icon into `/share/icons/logo.<ext>` and update
+/// `/etc/space.json` (`schema_version = 1`), cleaning up any stale managed logo file.
 pub async fn set_space_icon(
     space: SpaceId,
     backend: &dyn VfsBackend,
@@ -849,11 +854,19 @@ pub async fn set_space_icon(
     ensure_space_dir(backend, &VfsPath::parse(SPACE_ICONS_DIR)?).await?;
     ensure_space_dir(backend, &VfsPath::parse("/etc")?).await?;
 
-    backend.write(&target_rel, bytes).await?;
+    let _ = backend
+        .write_with_policy(&target_rel, bytes, VfsWritePolicy::ManagersOnly)
+        .await?;
 
-    manifest.icon = Some(format!("/space{}", target_rel.as_str()));
+    manifest.icon = Some(target_rel.as_str().to_owned());
     let manifest_bytes = manifest.to_pretty_bytes()?;
-    backend.write(&manifest_path, &manifest_bytes).await?;
+    let _ = backend
+        .write_with_policy(
+            &manifest_path,
+            &manifest_bytes,
+            VfsWritePolicy::ManagersOnly,
+        )
+        .await?;
 
     if let Some(old_path) = previous_managed {
         match backend.remove(&old_path).await {
@@ -1039,20 +1052,22 @@ mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn resolves_space_icon_paths_and_rejects_traversal() {
         assert_eq!(
-            resolve_space_icon_path("/space/share/icons/logo.svg")
+            resolve_space_icon_path("/share/icons/logo.svg")
                 .unwrap()
                 .as_str(),
             "/share/icons/logo.svg"
         );
         assert_eq!(
-            resolve_space_icon_path("branding/arch.png")
+            resolve_space_icon_path("share/icons/arch.png")
                 .unwrap()
                 .as_str(),
-            "/branding/arch.png"
+            "/share/icons/arch.png"
         );
         assert!(resolve_space_icon_path("").is_none());
-        assert!(resolve_space_icon_path("/space").is_none());
-        assert!(resolve_space_icon_path("/space/../etc/passwd").is_none());
+        assert!(resolve_space_icon_path("/share").is_none());
+        assert!(resolve_space_icon_path("/space/share/icons/logo.svg").is_none());
+        assert!(resolve_space_icon_path("/etc/space.json").is_none());
+        assert!(resolve_space_icon_path("/share/../etc/passwd").is_none());
         assert!(resolve_space_icon_path("../secret.png").is_none());
     }
 
@@ -1066,10 +1081,16 @@ mod tests {
         assert_eq!(resolve_space_icon_data_url(space, &mem, &cache).await, None);
 
         // Seed existing extra keys in /etc/space.json.
-        mem.mkdir(&VfsPath::parse("/etc").unwrap()).await.unwrap();
-        mem.write(
+        mem.mkdir_with_policy(
+            &VfsPath::parse("/etc").unwrap(),
+            VfsWritePolicy::ManagersOnly,
+        )
+        .await
+        .unwrap();
+        mem.write_with_policy(
             &VfsPath::parse(SPACE_MANIFEST_PATH).unwrap(),
             br#"{"schema_version":1,"description":"Arch collab","theme":"cobalt"}"#,
+            VfsWritePolicy::ManagersOnly,
         )
         .await
         .unwrap();
@@ -1088,10 +1109,7 @@ mod tests {
             .await
             .unwrap();
         let manifest = SpaceManifest::parse_validated(&manifest_raw).unwrap();
-        assert_eq!(
-            manifest.icon.as_deref(),
-            Some("/space/share/icons/logo.svg")
-        );
+        assert_eq!(manifest.icon.as_deref(), Some("/share/icons/logo.svg"));
         assert_eq!(
             manifest.extra.get("description").and_then(|v| v.as_str()),
             Some("Arch collab")
@@ -1135,7 +1153,7 @@ mod tests {
         // Removing custom icon when no extra keys remain deletes /etc/space.json too.
         mem.write(
             &VfsPath::parse(SPACE_MANIFEST_PATH).unwrap(),
-            br#"{"schema_version":1,"icon":"/space/share/icons/custom.jpg"}"#,
+            br#"{"schema_version":1,"icon":"/share/icons/custom.jpg"}"#,
         )
         .await
         .unwrap();

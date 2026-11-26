@@ -210,6 +210,7 @@ class LocalOriginServer {
   final Map<String, Object?> Function() _sessionMetaBuilder;
   final LocalOriginRpcHandler _onRpc;
   final LocalOriginErrorEncoder _encodeError;
+  final HostHttpTargetPolicy? _httpTargetPolicy;
 
   final Map<String, AppBundleFileDto> _filesByRelPath = {};
   final Set<WebSocket> _authenticatedSockets = {};
@@ -240,6 +241,7 @@ class LocalOriginServer {
     required this._sessionMetaBuilder,
     required this._onRpc,
     required this._encodeError,
+    this._httpTargetPolicy,
   }) {
     _activePorts.add(port);
     _allowedHosts = <String>{
@@ -303,6 +305,7 @@ class LocalOriginServer {
     required Map<String, Object?> Function() sessionMetaBuilder,
     required LocalOriginRpcHandler onRpc,
     required LocalOriginErrorEncoder encodeError,
+    HostHttpTargetPolicy? httpTargetPolicy,
   }) async {
     final v4 = await HttpServer.bind(
       InternetAddress.loopbackIPv4,
@@ -338,6 +341,7 @@ class LocalOriginServer {
       sessionMetaBuilder: sessionMetaBuilder,
       onRpc: onRpc,
       encodeError: encodeError,
+      httpTargetPolicy: httpTargetPolicy,
     );
   }
 
@@ -694,6 +698,7 @@ class LocalOriginServer {
         client: client,
         request: prepared,
         body: envelope.containsKey('body') ? envelope['body'] : null,
+        targetPolicy: _httpTargetPolicy,
         isCancelled: () => _closed,
       );
       if (_closed) return;

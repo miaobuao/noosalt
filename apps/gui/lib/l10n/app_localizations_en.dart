@@ -1172,7 +1172,21 @@ class AppLocalizationsEn extends AppLocalizations {
   String get capNetHttp => 'Send outbound HTTP requests via Host proxy';
 
   @override
-  String get capHomeAgent => 'Sync encrypted Agent data in Personal Space';
+  String get httpHostApprovalTitle => 'Allow network access?';
+
+  @override
+  String httpHostApprovalSubtitle(String app, String endpoint) {
+    return '$app wants to connect to $endpoint.';
+  }
+
+  @override
+  String get httpHostApprovalAllowOnce => 'Allow once';
+
+  @override
+  String get httpHostApprovalAlwaysAllow => 'Always allow';
+
+  @override
+  String get httpHostApprovalDeny => 'Deny';
 
   @override
   String standaloneContextCount(int count) {

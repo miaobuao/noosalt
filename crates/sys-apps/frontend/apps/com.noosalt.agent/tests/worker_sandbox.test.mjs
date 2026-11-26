@@ -154,7 +154,7 @@ function createVmWorkerFactory({ omitAddEventListener = false } = {}) {
 
 function createMinimalPluginEnv(initialFiles = []) {
   const files = new Map(initialFiles);
-  const dirs = new Set(["/ctx", "/ctx/work", "/home", "/home/sessions", "/home/extensions", "/var", "/var/sessions"]);
+  const dirs = new Set(["/ctx", "/ctx/work", "/data", "/data/sessions", "/data/extensions", "/var", "/var/sessions"]);
 
   const vfs = {
     async mounts() {

@@ -284,7 +284,7 @@ export function useAgentState() {
   );
   const mountsReady = createMemo(() => Array.isArray(meta().mounts));
   const hasHomeMount = createMemo(() =>
-    (meta().mounts ?? []).some((m) => m.mountPoint === "/home"),
+    (meta().mounts ?? []).some((m) => m.mountPoint === "/data"),
   );
   const spaceNamesByHex = createMemo<Record<string, string>>(() => {
     const map: Record<string, string> = {};
@@ -1561,7 +1561,7 @@ export function useAgentState() {
       if (disposed) return;
 
       setSidebarPrefOpen(prefs.sidebarOpen);
-      const hasHome = (initMeta.mounts ?? []).some((m) => m.mountPoint === "/home");
+      const hasHome = (initMeta.mounts ?? []).some((m) => m.mountPoint === "/data");
       k.require(TOKENS.config).setHasHomeMount(hasHome);
       if (!userSelectedStorage) {
         const target: SessionStorageMode = hasHome ? "home" : "local";

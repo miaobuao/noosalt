@@ -792,7 +792,7 @@ export function createUserExtensionsPlugin(
       const discover = async (): Promise<LoadedExtensionInfo[]> => {
         unloadAll();
         if (config.hasHomeMount()) {
-          const dir = "/home/extensions";
+          const dir = "/data/extensions";
           let entries: Array<{ name: string; kind: string }> = [];
           try {
             entries = await vfs.readdir(dir);
@@ -842,7 +842,7 @@ export function createUserExtensionsPlugin(
       const offReload = tools.registerCommand({
         name: "/reload",
         usage: "/reload",
-        description: "Reload user JS extensions (/home/extensions/*.js) & Skills",
+        description: "Reload user JS extensions (/data/extensions/*.js) & Skills",
         pluginId: "feature:userExtensions",
         handler: async () => {
           const list = await discover();

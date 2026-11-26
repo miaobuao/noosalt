@@ -71,7 +71,6 @@ export function MobileSpaceHome(props: MobileSpaceHomeProps) {
           <AppIcon
             appId={app.appId}
             iconDataUrl={app.iconDataUrl}
-            accent={app.accent}
             size={28}
             radius={8}
           />
@@ -165,7 +164,6 @@ export function MobileSpaceHome(props: MobileSpaceHomeProps) {
                             <AppIcon
                               appId={pane.appId}
                               iconDataUrl={pane.launch().iconDataUrl}
-                              accent={pane.launch().accent}
                               size={18}
                               radius={5}
                             />

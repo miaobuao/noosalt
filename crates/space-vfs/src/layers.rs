@@ -853,7 +853,7 @@ mod tests {
     async fn static_tree_and_subtree_work_without_embedded_assets() {
         let tree = Arc::new(
             StaticTreeBackend::from_assets(&[
-                ("/apps/demo/manifest.json", b"{}" as &[u8]),
+                ("/apps/demo/package.json", b"{}" as &[u8]),
                 ("/sdk/noosalt.js", b"console.log(1)"),
             ])
             .unwrap(),
@@ -867,7 +867,7 @@ mod tests {
         assert_eq!(apps[0].kind, VfsNodeKind::Directory);
         let sub = SubtreeBackend::new(tree, VfsPath::parse("/apps/demo").unwrap());
         assert_eq!(
-            sub.read(&VfsPath::parse("/manifest.json").unwrap())
+            sub.read(&VfsPath::parse("/package.json").unwrap())
                 .await
                 .unwrap(),
             b"{}"

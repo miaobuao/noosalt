@@ -1,11 +1,11 @@
 const READABLE_ROOTS = [
   "/ctx",
   "/sys/skills",
-  "/home/skills",
-  "/home/extensions",
-  "/home/attachments",
+  "/data/skills",
+  "/data/extensions",
+  "/data/attachments",
   "/var/attachments",
-  "/home/plans",
+  "/data/plans",
   "/var/plans",
   "/var/spill",
 ] as const;
@@ -52,8 +52,8 @@ export function normalizeCtxFilePath(rawPath: string): string {
 
 /**
  * Allows read-only inspection of built-in skills (`/sys/skills/*`), user global
- * skills (`/home/skills/*`), and user extensions (`/home/extensions/*`) in addition
- * to `/ctx/*`, while keeping `/home/config/*` and `/home/sessions/*` strictly jailed.
+ * skills (`/data/skills/*`), and user extensions (`/data/extensions/*`) in addition
+ * to `/ctx/*`, while keeping `/data/config/*` and `/data/sessions/*` strictly jailed.
  */
 export function normalizeReadablePath(rawPath: string): string {
   const clean = sanitizeAbsolutePath(rawPath);
@@ -61,25 +61,25 @@ export function normalizeReadablePath(rawPath: string): string {
     return clean;
   }
   throw new Error(
-    `Access denied: read path "${clean}" is outside allowed /ctx/*, /sys/skills/*, /home/(skills|extensions|attachments|plans)/*, and /var/(attachments|plans|spill)/* roots.`,
+    `Access denied: read path "${clean}" is outside allowed /ctx/*, /sys/skills/*, /data/(skills|extensions|attachments|plans)/*, and /var/(attachments|plans|spill)/* roots.`,
   );
 }
 
 /**
- * Allows self-bootstrapping writes/edits to `/home/extensions/*.js` and
- * `/home/skills/<name>/SKILL.md` (subject to normal tool approval!), while
- * keeping `/home/config/*` and `/home/sessions/*` strictly unreachable.
+ * Allows self-bootstrapping writes/edits to `/data/extensions/*.js` and
+ * `/data/skills/<name>/SKILL.md` (subject to normal tool approval!), while
+ * keeping `/data/config/*` and `/data/sessions/*` strictly unreachable.
  */
 export function normalizeWritablePath(rawPath: string): string {
   const clean = sanitizeAbsolutePath(rawPath);
   if (
     clean.startsWith("/ctx/") ||
-    (clean.startsWith("/home/extensions/") && clean.endsWith(".js")) ||
-    /^\/home\/skills\/[^/]+\/SKILL\.md$/.test(clean)
+    (clean.startsWith("/data/extensions/") && clean.endsWith(".js")) ||
+    /^\/data\/skills\/[^/]+\/SKILL\.md$/.test(clean)
   ) {
     return clean;
   }
   throw new Error(
-    `Access denied: write path "${clean}" must be inside /ctx/*, /home/extensions/*.js, or /home/skills/<name>/SKILL.md.`,
+    `Access denied: write path "${clean}" must be inside /ctx/*, /data/extensions/*.js, or /data/skills/<name>/SKILL.md.`,
   );
 }

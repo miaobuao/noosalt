@@ -522,7 +522,21 @@
   "standaloneSelectSpaceLabel": "目标空间",
   "standaloneNoMountableSpaces": "请先创建或加入一个协作空间。",
   "capNetHttp": "通过宿主代理发起外部 HTTP 请求",
-  "capHomeAgent": "在个人空间中端到端加密同步智能体数据",
+  "httpHostApprovalTitle": "允许访问网络地址？",
+  "httpHostApprovalSubtitle": "{app} 请求连接至 {endpoint}。",
+  "@httpHostApprovalSubtitle": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      },
+      "endpoint": {
+        "type": "String"
+      }
+    }
+  },
+  "httpHostApprovalAllowOnce": "仅本次允许",
+  "httpHostApprovalAlwaysAllow": "始终允许",
+  "httpHostApprovalDeny": "拒绝",
   "standaloneContextCount": "{count, plural, =0{上下文} other{{count} 个空间}}",
   "@standaloneContextCount": {
     "placeholders": {

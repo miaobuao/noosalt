@@ -1,8 +1,41 @@
 {
-  "name": "@noosalt/app-desktop",
+  "name": "com.noosalt.desktop",
   "version": "0.1.0",
+  "description": "Self-hosted Space Desktop window manager and process host",
   "private": true,
   "type": "module",
+  "noosalt": {
+    "schemaVersion": 1,
+    "displayName": "Desktop",
+    "icon": "assets/icon.svg",
+    "scope": "space",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "entry": "index.html",
+        "uiKit": true,
+        "launchType": "singleton",
+        "provides": ["com.noosalt.surface.desktop@1"],
+        "capabilities": [
+          {
+            "id": "com.noosalt.wm@1",
+            "reason": "Manage running application surfaces inside the Space workspace"
+          },
+          {
+            "id": "com.noosalt.pkg@1:read"
+          },
+          {
+            "id": "com.noosalt.intent@1:open"
+          },
+          {
+            "id": "com.noosalt.bindings@1",
+            "reason": "Resolve default handlers when opening files and contracts"
+          }
+        ]
+      }
+    ]
+  },
   "dependencies": {
     "@noosalt/sdk": "workspace:*",
     "@noosalt/sdk-solid": "workspace:*",

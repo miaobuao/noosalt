@@ -30,16 +30,33 @@ impl From<AppMountSpecDto> for model::AppMountSpec {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LaunchModeDto {
-    SingleInstance,
-    MultiInstance,
+pub enum LaunchTypeDto {
+    Singleton,
+    Specified,
+    Multiton,
 }
 
-impl From<model::LaunchModeKind> for LaunchModeDto {
-    fn from(v: model::LaunchModeKind) -> Self {
+impl From<model::LaunchTypeKind> for LaunchTypeDto {
+    fn from(v: model::LaunchTypeKind) -> Self {
         match v {
-            model::LaunchModeKind::SingleInstance => Self::SingleInstance,
-            model::LaunchModeKind::MultiInstance => Self::MultiInstance,
+            model::LaunchTypeKind::Singleton => Self::Singleton,
+            model::LaunchTypeKind::Specified => Self::Specified,
+            model::LaunchTypeKind::Multiton => Self::Multiton,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DomainKindDto {
+    Space,
+    Home,
+}
+
+impl From<model::DomainKindInfo> for DomainKindDto {
+    fn from(v: model::DomainKindInfo) -> Self {
+        match v {
+            model::DomainKindInfo::Space => Self::Space,
+            model::DomainKindInfo::Home => Self::Home,
         }
     }
 }
@@ -150,7 +167,6 @@ impl From<model::UnitKindInfo> for UnitKindDto {
 pub enum UnitActivationDto {
     Manual,
     OnDemand,
-    Eager,
 }
 
 impl From<model::UnitActivationInfo> for UnitActivationDto {
@@ -158,7 +174,6 @@ impl From<model::UnitActivationInfo> for UnitActivationDto {
         match v {
             model::UnitActivationInfo::Manual => Self::Manual,
             model::UnitActivationInfo::OnDemand => Self::OnDemand,
-            model::UnitActivationInfo::Eager => Self::Eager,
         }
     }
 }
@@ -168,7 +183,8 @@ pub struct UnitSummaryDto {
     pub id: String,
     pub kind: UnitKindDto,
     pub activation: UnitActivationDto,
-    pub launch_mode: LaunchModeDto,
+    pub launch_type: LaunchTypeDto,
+    pub exported: bool,
     pub provides: Vec<String>,
 }
 
@@ -178,7 +194,8 @@ impl From<model::UnitSummaryInfo> for UnitSummaryDto {
             id: v.id,
             kind: v.kind.into(),
             activation: v.activation.into(),
-            launch_mode: v.launch_mode.into(),
+            launch_type: v.launch_type.into(),
+            exported: v.exported,
             provides: v.provides,
         }
     }
@@ -217,16 +234,18 @@ pub struct PackageSummaryDto {
     pub version: String,
     pub entry: String,
     pub icon_data_url: Option<String>,
-    pub accent: Option<String>,
+    pub scope: DomainKindDto,
     pub description: Option<String>,
     pub ui_kit: bool,
-    pub launch_mode: LaunchModeDto,
+    pub launch_type: LaunchTypeDto,
     pub built_in: bool,
     pub availability: PackageAvailabilityDto,
     pub source_path: String,
     pub install_status: PackageInstallStatusDto,
     pub installed_hash_hex: Option<String>,
     pub source_hash_hex: Option<String>,
+    pub permission_set_hash_hex: Option<String>,
+    pub http_hosts: Vec<String>,
     pub requested_mounts: Vec<AppMountSpecDto>,
     pub approved_mounts: Vec<AppMountSpecDto>,
     pub requested_capabilities: Vec<String>,
@@ -246,16 +265,18 @@ impl From<model::PackageSummaryInfo> for PackageSummaryDto {
             version: v.version,
             entry: v.entry,
             icon_data_url: v.icon_data_url,
-            accent: v.accent,
+            scope: v.scope.into(),
             description: v.description,
             ui_kit: v.ui_kit,
-            launch_mode: v.launch_mode.into(),
+            launch_type: v.launch_type.into(),
             built_in: v.built_in,
             availability: v.availability.into(),
             source_path: v.source_path,
             install_status: v.install_status.into(),
             installed_hash_hex: v.installed_hash_hex,
             source_hash_hex: v.source_hash_hex,
+            permission_set_hash_hex: v.permission_set_hash_hex,
+            http_hosts: v.http_hosts,
             requested_mounts: v.requested_mounts.into_iter().map(Into::into).collect(),
             approved_mounts: v.approved_mounts.into_iter().map(Into::into).collect(),
             requested_capabilities: v.requested_capabilities,
@@ -348,9 +369,9 @@ pub struct LaunchedProcessDto {
     pub source_space_hex: Option<String>,
     pub name: String,
     pub icon_data_url: Option<String>,
-    pub accent: Option<String>,
+    pub scope: DomainKindDto,
     pub ui_kit: bool,
-    pub launch_mode: LaunchModeDto,
+    pub launch_type: LaunchTypeDto,
     pub built_in: bool,
     pub tree_hash_hex: String,
     pub entry_path: String,
@@ -358,6 +379,7 @@ pub struct LaunchedProcessDto {
     pub app_files: Vec<AppBundleFileDto>,
     pub mounts: Vec<VfsMountDto>,
     pub capabilities: Vec<String>,
+    pub http_hosts: Vec<String>,
 }
 
 impl From<model::LaunchedProcessInfo> for LaunchedProcessDto {
@@ -370,9 +392,9 @@ impl From<model::LaunchedProcessInfo> for LaunchedProcessDto {
             source_space_hex: v.source_space_hex,
             name: v.name,
             icon_data_url: v.icon_data_url,
-            accent: v.accent,
+            scope: v.scope.into(),
             ui_kit: v.ui_kit,
-            launch_mode: v.launch_mode.into(),
+            launch_type: v.launch_type.into(),
             built_in: v.built_in,
             tree_hash_hex: v.tree_hash_hex,
             entry_path: v.entry_path,
@@ -380,6 +402,7 @@ impl From<model::LaunchedProcessInfo> for LaunchedProcessDto {
             app_files: v.app_files.into_iter().map(Into::into).collect(),
             mounts: v.mounts.into_iter().map(Into::into).collect(),
             capabilities: v.capabilities,
+            http_hosts: v.http_hosts,
         }
     }
 }
@@ -484,7 +507,6 @@ pub struct OpenHandlerCandidateDto {
     pub source_space_hex: Option<String>,
     pub name: String,
     pub icon_data_url: Option<String>,
-    pub accent: Option<String>,
     pub built_in: bool,
     pub handler_id: String,
     pub tier: OpenHandlerMatchTierDto,
@@ -498,11 +520,83 @@ impl From<model::OpenHandlerCandidateInfo> for OpenHandlerCandidateDto {
             source_space_hex: v.source_space_hex,
             name: v.name,
             icon_data_url: v.icon_data_url,
-            accent: v.accent,
             built_in: v.built_in,
             handler_id: v.handler_id,
             tier: v.tier.into(),
             match_reason: v.match_reason,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HttpHostPolicyDecisionKindDto {
+    Allowed,
+    RequiresApproval,
+    Denied,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HttpHostPolicyDecisionDto {
+    pub kind: HttpHostPolicyDecisionKindDto,
+    pub is_explicit_loopback: bool,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub scheme: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl From<model::HttpHostPolicyDecision> for HttpHostPolicyDecisionDto {
+    fn from(v: model::HttpHostPolicyDecision) -> Self {
+        match v {
+            model::HttpHostPolicyDecision::Allowed {
+                is_explicit_loopback,
+            } => Self {
+                kind: HttpHostPolicyDecisionKindDto::Allowed,
+                is_explicit_loopback,
+                host: None,
+                port: None,
+                scheme: None,
+                reason: None,
+            },
+            model::HttpHostPolicyDecision::RequiresApproval { host, port, scheme } => Self {
+                kind: HttpHostPolicyDecisionKindDto::RequiresApproval,
+                is_explicit_loopback: false,
+                host: Some(host),
+                port: Some(port),
+                scheme: Some(scheme),
+                reason: None,
+            },
+            model::HttpHostPolicyDecision::Denied { reason } => Self {
+                kind: HttpHostPolicyDecisionKindDto::Denied,
+                is_explicit_loopback: false,
+                host: None,
+                port: None,
+                scheme: None,
+                reason: Some(reason),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApprovedHttpHostDto {
+    pub actor_hex: String,
+    pub context_domain_hex: String,
+    pub package_ref_key: String,
+    pub unit_id: String,
+    pub host: String,
+    pub port: u16,
+}
+
+impl From<model::ApprovedHttpHostInfo> for ApprovedHttpHostDto {
+    fn from(v: model::ApprovedHttpHostInfo) -> Self {
+        Self {
+            actor_hex: v.actor_hex,
+            context_domain_hex: v.context_domain_hex,
+            package_ref_key: v.package_ref_key,
+            unit_id: v.unit_id,
+            host: v.host,
+            port: v.port,
         }
     }
 }

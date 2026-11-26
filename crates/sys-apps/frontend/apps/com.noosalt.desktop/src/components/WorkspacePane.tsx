@@ -93,7 +93,6 @@ export function WorkspacePane(props: WorkspacePaneProps) {
             <AppIcon
               appId={props.pane.appId}
               iconDataUrl={props.pane.launch().iconDataUrl}
-              accent={props.pane.launch().accent}
               size={18}
               radius={5}
             />

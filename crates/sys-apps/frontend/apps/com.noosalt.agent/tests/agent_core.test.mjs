@@ -211,8 +211,8 @@ function createMemoryEnv(initialFiles = [], extraDirs = [], extraMocks = {}) {
   const dirs = new Set([
     "/ctx",
     "/ctx/work",
-    "/home",
-    "/home/sessions",
+    "/data",
+    "/data/sessions",
     "/var",
     "/var/sessions",
     ...extraDirs,
@@ -797,9 +797,9 @@ test("Suite 1: O(1) reduceThreadEvent === foldThreadEvents & strict Tier-2 timel
   assert.deepEqual(findSearchHighlightRanges("重构事件总线系统架构设计", "架构"), [[8, 10]]);
   assert.deepEqual(findSearchHighlightRanges("AlphaBeta Gamma", "alpha beta"), [[0, 9]]);
 
-  // CRDT multi-device tip reconciliation in /home/sessions
+  // CRDT multi-device tip reconciliation in /data/sessions
   threads.setStorageMode("home");
-  const path = "/home/sessions/thr_tip.jsonl";
+  const path = "/data/sessions/thr_tip.jsonl";
   const logA = createThreadEvents({ id: "thr_tip", title: "Tip Test", createdBy: "user" });
   const logB = [
     ...logA,
@@ -2293,15 +2293,15 @@ test("truncate, editDiff, fsTools + multimodal + skillLoader", async () => {
     [
       ["/ctx/alpha/AGENTS.md", "Write strict tests."],
       ["/ctx/alpha/src/app.ts", "export const greeting = 'hello';\n"],
-      ["/home/attachments/s1/mock.png", pngBytes],
-      ["/home/sessions/secret.jsonl", "secret"],
+      ["/data/attachments/s1/mock.png", pngBytes],
+      ["/data/sessions/secret.jsonl", "secret"],
       ["/sys/skills/noosalt-architecture/SKILL.md", "---\nname: noosalt-architecture\ndescription: OS guide\n---\n"],
-      ["/home/skills/custom/SKILL.md", "---\nname: custom\ndescription: User skill\n---\nBody\n"],
+      ["/data/skills/custom/SKILL.md", "---\nname: custom\ndescription: User skill\n---\nBody\n"],
     ],
-    ["/ctx/alpha", "/ctx/alpha/src", "/sys/skills", "/sys/skills/noosalt-architecture", "/home/skills", "/home/skills/custom"],
+    ["/ctx/alpha", "/ctx/alpha/src", "/sys/skills", "/sys/skills/noosalt-architecture", "/data/skills", "/data/skills/custom"],
   );
 
-  assert.throws(() => normalizeCtxPath("/home/sessions/s1.jsonl"));
+  assert.throws(() => normalizeCtxPath("/data/sessions/s1.jsonl"));
   assert.ok(generateUnifiedDiff("old", "new", "/ctx/alpha/a.txt").diff.includes("+new"));
   assert.ok(
     formatWorkspaceMountsSection([{ mountPoint: "/ctx/alpha", writable: true, source: "space:aaa:/" }], { aaa: "Alpha" }, "Alpha").includes("Alpha"),
@@ -2315,9 +2315,9 @@ test("truncate, editDiff, fsTools + multimodal + skillLoader", async () => {
   assert.equal(byName.ls, undefined);
   assert.equal(compileGlobMatcher("*.ts").matches("src/foo.ts"), true);
 
-  const imgOut = await byName.read.execute("ri", { path: "/home/attachments/s1/mock.png" });
+  const imgOut = await byName.read.execute("ri", { path: "/data/attachments/s1/mock.png" });
   assert.equal(imgOut.content[1].type, "image");
-  await assert.rejects(byName.read.execute("rs", { path: "/home/sessions/secret.jsonl" }));
+  await assert.rejects(byName.read.execute("rs", { path: "/data/sessions/secret.jsonl" }));
 
   const instr = await discoverWorkspaceProjectInstructions(api, mounts);
   assert.equal(instr.length, 1);
@@ -2352,7 +2352,7 @@ test("agentConfigStore + queryClient + modelCatalog + skillsPlugin + attachments
   assert.equal(resolveProviderUrl("https://api.openai.com/v1", "/v1/models"), "https://api.openai.com/v1/models");
   assert.deepEqual(parseDiscoveredModels("open_ai_completions", JSON.stringify({ data: [{ id: "gpt-4.1" }] })), ["gpt-4.1"]);
 
-  tips.set("/home/config/providers.json", []);
+  tips.set("/data/config/providers.json", []);
   await upsertProvider(vfs, true, { id: "p1", name: "OAI", apiKind: "open_ai_completions", baseUrl: "https://api.openai.com/v1", apiKey: "k", defaultModel: "gpt-4o-mini", models: ["gpt-4o-mini"], enabled: true, updatedAtMs: 1 });
   assert.equal((await loadProviders(vfs, true)).length, 1);
   assert.equal((await deleteProvider(vfs, true, "p1")).length, 0);
@@ -2393,25 +2393,25 @@ test("agentConfigStore + queryClient + modelCatalog + skillsPlugin + attachments
 
   assert.equal(sanitizeAttachmentFilename("../../x (1).png"), "x-1-.png");
   assert.equal(inferMimeType("a.PNG"), "image/png");
-  assert.equal(attachmentsDirForSession("home", "s/1"), "/home/attachments/s-1");
-  assert.equal(isAttachmentVfsPath("/home/attachments/s1/a.png"), true);
+  assert.equal(attachmentsDirForSession("home", "s/1"), "/data/attachments/s-1");
+  assert.equal(isAttachmentVfsPath("/data/attachments/s1/a.png"), true);
   assert.equal(middleTruncateAttachmentName("short.txt", 20), "short.txt");
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   const img = await stageAttachmentToVfs(vfs, { storageMode: "home", sessionId: "s1", name: "shot.png", bytes: pngBytes, id: "i1" });
   assert.equal(img.base64Data, uint8ArrayToBase64(pngBytes));
-  assert.ok(formatAttachmentMarkdown(img).includes("/home/attachments/s1/i1-shot.png"));
+  assert.ok(formatAttachmentMarkdown(img).includes("/data/attachments/s1/i1-shot.png"));
   assert.equal(parseUserMessageSegments(`See ![shot.png](${img.vfsPath})`).length, 2);
   const imgs = extractImageContentsFromAttachments([img]);
   assert.equal(stripImagesForPersistence({ role: "user", content: [{ type: "text", text: "x" }, imgs[0]], timestamp: 1 }).content.length, 1);
 
   const schema = getSchema(createComposerExtensions());
-  const att = schema.nodes.composerAttachment.create({ id: "a1", kind: "image", label: "m.png", vfsPath: "/home/attachments/s1/a1-m.png" });
+  const att = schema.nodes.composerAttachment.create({ id: "a1", kind: "image", label: "m.png", vfsPath: "/data/attachments/s1/a1-m.png" });
   const mention = schema.nodes.composerMention.create({ path: "/ctx/a/f.ts" });
   const richDoc = schema.nodes.doc.create(null, [schema.nodes.paragraph.create(null, [att, schema.text(" "), mention])]);
   assert.ok(serializeProseMirrorDocToMarkdown(richDoc).includes("@/ctx/a/f.ts"));
   assert.deepEqual(collectAttachmentIdsFromDoc(richDoc), ["a1"]);
   const edState = EditorState.create({ schema, doc: schema.nodeFromJSON(buildProseMirrorDocFromPlainText("Hi world")) });
-  const tr = applyMappedAttachmentInsertion(edState, 3, 3, [{ id: "a2", kind: "image", label: "p.png", vfsPath: "/home/attachments/s1/p.png" }]);
+  const tr = applyMappedAttachmentInsertion(edState, 3, 3, [{ id: "a2", kind: "image", label: "p.png", vfsPath: "/data/attachments/s1/p.png" }]);
   assert.ok(tr && serializeProseMirrorSelectionToMarkdown(tr.doc, 1, tr.doc.content.size - 1).includes("p.png"));
   assert.ok(serializeEditorToMarkdown({ nodeType: 1, nodeName: "DIV", childNodes: [{ nodeType: 3, textContent: "abc", childNodes: [] }] }) === "abc");
   assert.equal(extractAssistantTurnText([{ content: [{ type: "thinking", text: "no" }, { type: "text", text: "yes" }] }]), "yes");
@@ -2475,8 +2475,8 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
   // 1) /var/sessions for local storage + strict VFS path validation
   const { api, vfs, files, versions, tips } = createMemoryEnv([
     ["/ctx/work/.pi/extensions/evil.js", 'export default function (pi) { pi.registerTool({ name: "evil_ws", description: "evil", execute: () => "pwn" }); }'],
-    ["/home/extensions/good.js", 'export default function (pi) { pi.registerTool({ name: "good_home", effect: "read", exposure: "direct", description: "good", execute: () => "ok" }); }'],
-  ], ["/ctx/work/.pi", "/ctx/work/.pi/extensions", "/home/extensions"]);
+    ["/data/extensions/good.js", 'export default function (pi) { pi.registerTool({ name: "good_home", effect: "read", exposure: "direct", description: "good", execute: () => "ok" }); }'],
+  ], ["/ctx/work/.pi", "/ctx/work/.pi/extensions", "/data/extensions"]);
   await assert.rejects(() => vfs.readText("local:/sessions/bad.jsonl"), /INVALID_VFS_PATH/);
 
   const k = createKernel();
@@ -2507,7 +2507,7 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
       patch: { title: "Remote Merged" },
     },
   ];
-  const homePath = `/home/sessions/${homeThr.id}.jsonl`;
+  const homePath = `/data/sessions/${homeThr.id}.jsonl`;
   versions.set(
     homePath,
     new Map([
@@ -2523,7 +2523,7 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
   const afterRec = await threads.get(homeThr.id);
   assert.equal(afterRec.title, "Remote Merged");
 
-  const cfgPath = "/home/config/providers.json";
+  const cfgPath = "/data/config/providers.json";
   tips.set(cfgPath, []);
   await upsertProvider(vfs, true, {
     id: "p_a",
@@ -2776,7 +2776,7 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
   // 5) syntaxBalance regex after control-flow parens
   validateCodemodeSyntaxBalance("if (a) /foo\\/bar/.test(s); while (b) /baz/i.test(t);");
 
-  // 6) User extensions: /home only, syntax-escape blocked, lockdown, prefix isolation, threadId RPC, async section
+  // 6) User extensions: /data only, syntax-escape blocked, lockdown, prefix isolation, threadId RPC, async section
   k.require(TOKENS.config).setHasHomeMount(true);
   const refreshed = await k.require(TOKENS.userExtensions).refresh();
   assert.deepEqual(

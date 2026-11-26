@@ -305,7 +305,6 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
             <AppIcon
               appId={entry.app.appId}
               iconDataUrl={entry.app.iconDataUrl}
-              accent={entry.app.accent}
               size={26}
               radius={7}
             />
@@ -465,7 +464,6 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
                                       iconDataUrl={
                                         entry.pane.launch().iconDataUrl
                                       }
-                                      accent={entry.pane.launch().accent}
                                       size={24}
                                       radius={7}
                                     />
@@ -568,7 +566,6 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
                                 <AppIcon
                                   appId={entry.app.appId}
                                   iconDataUrl={entry.app.iconDataUrl}
-                                  accent={entry.app.accent}
                                   size={24}
                                   radius={7}
                                 />

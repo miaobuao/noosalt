@@ -223,8 +223,9 @@ class _FakeClientGateway implements ClientGateway {
     kind: ProcessKindDto.gui,
     appId: 'com.noosalt.desktop',
     name: 'Desktop',
+    scope: DomainKindDto.space,
     uiKit: true,
-    launchMode: LaunchModeDto.singleInstance,
+    launchType: LaunchTypeDto.singleton,
     builtIn: true,
     treeHashHex: '00',
     entryPath: '/index.html',
@@ -232,6 +233,7 @@ class _FakeClientGateway implements ClientGateway {
     appFiles: const [],
     mounts: const [],
     capabilities: const [],
+    httpHosts: const [],
   );
 
   @override

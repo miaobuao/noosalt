@@ -205,7 +205,6 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
             <AppIcon
               appId={app.appId}
               iconDataUrl={app.iconDataUrl}
-              accent={app.accent}
               size={20}
               radius={6}
             />
@@ -235,7 +234,7 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
           </Show>
         </button>
 
-        <Show when={app.launchMode === "multi_instance"}>
+        <Show when={app.launchType === "multiton" || app.launchType === "specified"}>
           <button
             type="button"
             class={sidebarRowActionClass}
@@ -438,7 +437,6 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
                       <AppIcon
                         appId={app.appId}
                         iconDataUrl={app.iconDataUrl}
-                        accent={app.accent}
                         size={22}
                         radius={6}
                       />
@@ -475,7 +473,6 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
                         <AppIcon
                           appId={app.appId}
                           iconDataUrl={app.iconDataUrl}
-                          accent={app.accent}
                           size={22}
                           radius={6}
                         />
@@ -505,7 +502,6 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
                             <AppIcon
                               appId={pane.appId}
                               iconDataUrl={pane.launch().iconDataUrl}
-                              accent={pane.launch().accent}
                               size={20}
                               radius={6}
                             />
@@ -717,7 +713,6 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
                                   <AppIcon
                                     appId={pane.appId}
                                     iconDataUrl={pane.launch().iconDataUrl}
-                                    accent={pane.launch().accent}
                                     size={18}
                                     radius={5}
                                   />

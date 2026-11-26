@@ -529,7 +529,7 @@ test("Web MessagePort http.stream & http.fetch relay meta/chunks/done, support a
       type: "noosalt:init",
       meta: {
         appId: "com.noosalt.agent",
-        capabilities: ["com.noosalt.net@1:http", "com.noosalt.home@1:agent"],
+        capabilities: ["com.noosalt.net@1:http"],
       },
     },
     ports: [port],
@@ -578,7 +578,7 @@ test("Web MessagePort http.stream & http.fetch relay meta/chunks/done, support a
   assert.deepEqual(chunks, ["data: hi\n\n"]);
 
   // 2. vfs.readVersionText + sys.requestSpaceMount + sys.revokeMount
-  const verP = api.vfs.readVersionText("/home/sessions/s1.jsonl", "ver_1");
+  const verP = api.vfs.readVersionText("/data/sessions/s1.jsonl", "ver_1");
   await Promise.resolve();
   assert.equal(port.sent[1].payload.method, "vfs.readVersion");
   assert.equal(port.sent[1].payload.params.versionHex, "ver_1");

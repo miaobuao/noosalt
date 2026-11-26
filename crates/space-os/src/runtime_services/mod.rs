@@ -35,7 +35,7 @@ use space_vfs::{VfsCapability, VfsError, VfsPath};
 use tokio::sync::broadcast;
 
 use crate::projectors::{DirOpV1, SpaceName, TYPE_CORE_DIR};
-use crate::vfs::{MountSpec, ProcessNamespace, SpaceVfs};
+use crate::vfs::{MountSpec, ProcessNamespace, SpaceVfs, ensure_domain_five_partitions};
 
 pub use driver::{
     OpenNodeRequest, OpenedPlatformNode, PlatformRuntimeDriver, platform_driver,
@@ -74,6 +74,7 @@ impl std::error::Error for SpaceOsError {}
 pub struct SpaceHandle {
     pub domain: AccessDomainId,
     pub root_dir: ObjectId,
+    pub files_dir: ObjectId,
     pub mount_path: VfsPath,
 }
 
@@ -117,13 +118,20 @@ impl SpaceOs {
             })
             .await?;
 
-        let root_dir = self
-            .init_root_dir(domain, Some(parsed_name), creation_nonce)
-            .await?;
-        self.mount_space(domain, root_dir, mount_path.clone());
+        let user = self.fabric.local_user().await?;
+        let parts = ensure_domain_five_partitions(
+            &self.fabric,
+            domain,
+            Some(parsed_name),
+            user,
+            Some(creation_nonce),
+        )
+        .await?;
+        self.mount_space(domain, parts.files_dir, mount_path.clone());
         Ok(SpaceHandle {
             domain,
-            root_dir,
+            root_dir: parts.domain_root,
+            files_dir: parts.files_dir,
             mount_path,
         })
     }
@@ -164,6 +172,7 @@ impl SpaceOs {
         Ok(SpaceHandle {
             domain: child_domain,
             root_dir,
+            files_dir: root_dir,
             mount_path,
         })
     }

@@ -735,6 +735,23 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
   });
 
   @override
+  Future<HttpHostApprovalResult?> showHttpHostApproval({
+    required String appName,
+    required String scheme,
+    required String host,
+    required int port,
+  }) => _withModalOverlay(() async {
+    if (!mounted) return null;
+    return showHttpHostApprovalModal(
+      context,
+      appName: appName,
+      scheme: scheme,
+      host: host,
+      port: port,
+    );
+  });
+
+  @override
   Future<TrustedInviteResult?> showTrustedInvite({
     required String spaceName,
     required GrantableRoleDto requestedRole,

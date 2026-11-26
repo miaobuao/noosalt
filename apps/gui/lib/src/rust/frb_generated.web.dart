@@ -64,6 +64,9 @@ abstract class GuiBridgeLibApiImplPlatform
   AppMountSpecDto dco_decode_app_mount_spec_dto(dynamic raw);
 
   @protected
+  ApprovedHttpHostDto dco_decode_approved_http_host_dto(dynamic raw);
+
+  @protected
   ApproverPairingDto dco_decode_approver_pairing_dto(dynamic raw);
 
   @protected
@@ -136,6 +139,9 @@ abstract class GuiBridgeLibApiImplPlatform
   SaveBindingSpecDto dco_decode_box_autoadd_save_binding_spec_dto(dynamic raw);
 
   @protected
+  int dco_decode_box_autoadd_u_16(dynamic raw);
+
+  @protected
   int dco_decode_box_autoadd_u_32(dynamic raw);
 
   @protected
@@ -180,6 +186,9 @@ abstract class GuiBridgeLibApiImplPlatform
   DeviceStatusDto dco_decode_device_status_dto(dynamic raw);
 
   @protected
+  DomainKindDto dco_decode_domain_kind_dto(dynamic raw);
+
+  @protected
   DomainSyncPhaseDto dco_decode_domain_sync_phase_dto(dynamic raw);
 
   @protected
@@ -210,6 +219,16 @@ abstract class GuiBridgeLibApiImplPlatform
   GrantableRoleDto dco_decode_grantable_role_dto(dynamic raw);
 
   @protected
+  HttpHostPolicyDecisionDto dco_decode_http_host_policy_decision_dto(
+    dynamic raw,
+  );
+
+  @protected
+  HttpHostPolicyDecisionKindDto dco_decode_http_host_policy_decision_kind_dto(
+    dynamic raw,
+  );
+
+  @protected
   int dco_decode_i_32(dynamic raw);
 
   @protected
@@ -222,7 +241,7 @@ abstract class GuiBridgeLibApiImplPlatform
   InvitationPhaseDto dco_decode_invitation_phase_dto(dynamic raw);
 
   @protected
-  LaunchModeDto dco_decode_launch_mode_dto(dynamic raw);
+  LaunchTypeDto dco_decode_launch_type_dto(dynamic raw);
 
   @protected
   LaunchedProcessDto dco_decode_launched_process_dto(dynamic raw);
@@ -238,6 +257,9 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   List<AppMountSpecDto> dco_decode_list_app_mount_spec_dto(dynamic raw);
+
+  @protected
+  List<ApprovedHttpHostDto> dco_decode_list_approved_http_host_dto(dynamic raw);
 
   @protected
   List<ApproverPairingDto> dco_decode_list_approver_pairing_dto(dynamic raw);
@@ -411,6 +433,9 @@ abstract class GuiBridgeLibApiImplPlatform
   SaveBindingSpecDto? dco_decode_opt_box_autoadd_save_binding_spec_dto(
     dynamic raw,
   );
+
+  @protected
+  int? dco_decode_opt_box_autoadd_u_16(dynamic raw);
 
   @protected
   int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
@@ -631,6 +656,11 @@ abstract class GuiBridgeLibApiImplPlatform
   AppMountSpecDto sse_decode_app_mount_spec_dto(SseDeserializer deserializer);
 
   @protected
+  ApprovedHttpHostDto sse_decode_approved_http_host_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ApproverPairingDto sse_decode_approver_pairing_dto(
     SseDeserializer deserializer,
   );
@@ -731,6 +761,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  int sse_decode_box_autoadd_u_16(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
@@ -783,6 +816,9 @@ abstract class GuiBridgeLibApiImplPlatform
   DeviceStatusDto sse_decode_device_status_dto(SseDeserializer deserializer);
 
   @protected
+  DomainKindDto sse_decode_domain_kind_dto(SseDeserializer deserializer);
+
+  @protected
   DomainSyncPhaseDto sse_decode_domain_sync_phase_dto(
     SseDeserializer deserializer,
   );
@@ -825,6 +861,16 @@ abstract class GuiBridgeLibApiImplPlatform
   GrantableRoleDto sse_decode_grantable_role_dto(SseDeserializer deserializer);
 
   @protected
+  HttpHostPolicyDecisionDto sse_decode_http_host_policy_decision_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  HttpHostPolicyDecisionKindDto sse_decode_http_host_policy_decision_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
@@ -843,7 +889,7 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  LaunchModeDto sse_decode_launch_mode_dto(SseDeserializer deserializer);
+  LaunchTypeDto sse_decode_launch_type_dto(SseDeserializer deserializer);
 
   @protected
   LaunchedProcessDto sse_decode_launched_process_dto(
@@ -865,6 +911,11 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   List<AppMountSpecDto> sse_decode_list_app_mount_spec_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<ApprovedHttpHostDto> sse_decode_list_approved_http_host_dto(
     SseDeserializer deserializer,
   );
 
@@ -1090,6 +1141,9 @@ abstract class GuiBridgeLibApiImplPlatform
   SaveBindingSpecDto? sse_decode_opt_box_autoadd_save_binding_spec_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer);
 
   @protected
   int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
@@ -1373,6 +1427,12 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_approved_http_host_dto(
+    ApprovedHttpHostDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_approver_pairing_dto(
     ApproverPairingDto self,
     SseSerializer serializer,
@@ -1496,6 +1556,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer);
+
+  @protected
   void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
 
   @protected
@@ -1568,6 +1631,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_domain_kind_dto(DomainKindDto self, SseSerializer serializer);
+
+  @protected
   void sse_encode_domain_sync_phase_dto(
     DomainSyncPhaseDto self,
     SseSerializer serializer,
@@ -1628,6 +1694,18 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_http_host_policy_decision_dto(
+    HttpHostPolicyDecisionDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_http_host_policy_decision_kind_dto(
+    HttpHostPolicyDecisionKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
@@ -1649,7 +1727,7 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_launch_mode_dto(LaunchModeDto self, SseSerializer serializer);
+  void sse_encode_launch_type_dto(LaunchTypeDto self, SseSerializer serializer);
 
   @protected
   void sse_encode_launched_process_dto(
@@ -1675,6 +1753,12 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_list_app_mount_spec_dto(
     List<AppMountSpecDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_approved_http_host_dto(
+    List<ApprovedHttpHostDto> self,
     SseSerializer serializer,
   );
 
@@ -1950,6 +2034,9 @@ abstract class GuiBridgeLibApiImplPlatform
     SaveBindingSpecDto? self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer);
 
   @protected
   void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);

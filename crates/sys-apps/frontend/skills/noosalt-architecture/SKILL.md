@@ -22,7 +22,7 @@ Every running app process gets an isolated virtual filesystem namespace exposing
 | --- | --- | --- |
 | `/sys` | Read-only (memory FS) | Embedded client bootstrap bundle: `/sys/sdk/` (`noosalt.js`, `loader.js`, `ui.css`), `/sys/apps/<app-id>/`, and `/sys/skills/<name>/SKILL.md`. |
 | `/space` | Explicit RO or RW | Active collaborative Space files, directories, and append-only logs (and `/domains/<domainHex>` for authorized child `AccessDomain`s). |
-| `/home` | Read-Write (E2EE Personal Space) | Synced end-to-end encrypted across the user's devices: `/home/sessions/*.jsonl`, `/home/extensions/*.js`, `/home/skills/*/SKILL.md`. Structurally isolated from `/etc/noosalt/*` credentials. |
+| `/data` | Read-Write (App Domain Data) | App-private encrypted domain partition (`data/<packageKey>`). For Home-scoped apps like Agent, synced end-to-end encrypted across the user's devices via Personal Home (`/data/sessions/*.jsonl`, `/data/extensions/*.js`, `/data/skills/*/SKILL.md`). Structurally isolated from `/etc/*` and other packages. |
 | `/ctx/<space-slug>` | Explicit RO or RW | Collaborative Spaces explicitly mounted by the user into Agent context. All workspace reads/writes/edits/bash are strictly jailed inside `/ctx/*`. |
 | `/var` | Read-Write (local device) | Device-local cache and scratch storage (never synced). |
 | `/dev` | Virtual | Process metadata & virtual device nodes. |
@@ -51,6 +51,6 @@ Every running app process gets an isolated virtual filesystem namespace exposing
 ## 5. Creating or Packaging a Noosalt App
 
 Each app directory contains:
-- `manifest.json` (`schema_version: 1`, `id`, `name`, `version`, `units` / `entry`, `ui_kit`, `capabilities`, `requested_mounts`)
+- `package.json` (`name`, `version`, `noosalt: { schemaVersion: 1, displayName, icon, scope, units / entry, uiKit, capabilities, storage }`)
 - `index.html` + compiled JS/CSS assets (`assets/main.js`, `assets/style.css`, `assets/icon.svg`)
 - Consume Host design tokens via CSS variables (`--ns-surface`, `--ns-ink`, `--ns-primary`, `--ns-border`, `--ns-font-mono`) so Light/Dark themes stay synchronized automatically.

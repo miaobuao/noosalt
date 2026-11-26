@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use peer_fabric::{FabricFacade, SpaceId};
+use peer_fabric::{AccessDomainId, FabricFacade, SpaceId, UserId};
 use serde::{Deserialize, Serialize};
 use space_vfs::{ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat};
 use tokio::sync::Mutex;
@@ -46,17 +46,23 @@ struct LocalIndexDoc {
     entries: BTreeMap<VfsPath, LocalEntryMeta>,
 }
 
-/// Typed storage partition key preventing cross-partition `:` delimiter collisions.
+/// Typed storage partition key preventing cross-partition `:` delimiter collisions
+/// and isolating unit `/var` strictly by `(Actor, ContextDomain, PackageRef, UnitId)`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum LocalFsPartition {
     UserLocal,
-    AppLocal {
-        app_id: String,
+    UnitVar {
+        actor: UserId,
+        context_domain: AccessDomainId,
+        source_domain: Option<AccessDomainId>,
+        package_id: String,
+        unit_id: String,
     },
-    AppVar {
-        space: SpaceId,
-        source_space: Option<SpaceId>,
-        app_id: String,
+    PackageSharedVar {
+        actor: UserId,
+        context_domain: AccessDomainId,
+        source_domain: Option<AccessDomainId>,
+        package_id: String,
     },
     Custom(String),
 }
@@ -65,28 +71,57 @@ impl LocalFsPartition {
     fn key_prefix(&self) -> String {
         match self {
             Self::UserLocal => "noosalt-localfs-v1".to_owned(),
-            Self::AppLocal { app_id } => format!("noosalt-app-local-v1:{app_id}"),
-            Self::AppVar {
-                space,
-                source_space: Some(src),
-                app_id,
+            Self::UnitVar {
+                actor,
+                context_domain,
+                source_domain: Some(src),
+                package_id,
+                unit_id,
             } => format!(
-                "noosalt-var-v1:{}:{}:{app_id}",
-                hex::encode(space.as_bytes()),
+                "noosalt-var-v1:{}:{}:origin:{}:{package_id}:{unit_id}",
+                hex::encode(actor.as_bytes()),
+                hex::encode(context_domain.as_bytes()),
                 hex::encode(src.as_bytes()),
             ),
-            Self::AppVar {
-                space,
-                source_space: None,
-                app_id,
-            } => format!("noosalt-var-v1:{}:{app_id}", hex::encode(space.as_bytes()),),
+            Self::UnitVar {
+                actor,
+                context_domain,
+                source_domain: None,
+                package_id,
+                unit_id,
+            } => format!(
+                "noosalt-var-v1:{}:{}:builtin:{package_id}:{unit_id}",
+                hex::encode(actor.as_bytes()),
+                hex::encode(context_domain.as_bytes()),
+            ),
+            Self::PackageSharedVar {
+                actor,
+                context_domain,
+                source_domain: Some(src),
+                package_id,
+            } => format!(
+                "noosalt-shared-var-v1:{}:{}:origin:{}:{package_id}",
+                hex::encode(actor.as_bytes()),
+                hex::encode(context_domain.as_bytes()),
+                hex::encode(src.as_bytes()),
+            ),
+            Self::PackageSharedVar {
+                actor,
+                context_domain,
+                source_domain: None,
+                package_id,
+            } => format!(
+                "noosalt-shared-var-v1:{}:{}:builtin:{package_id}",
+                hex::encode(actor.as_bytes()),
+                hex::encode(context_domain.as_bytes()),
+            ),
             Self::Custom(prefix) => prefix.clone(),
         }
     }
 }
 
 /// Encrypted device-local VFS backend backing `/local` (package registry, local bindings)
-/// and per-`(SpaceId, AppId)` `/var` partitions across both Native (SQLite) and Web (IndexedDB).
+/// and per-`(Actor, ContextDomain, PackageRef, UnitId)` `/var` partitions across Native and Web.
 pub struct LocalFsBackend {
     fabric: Arc<dyn FabricFacade>,
     key_prefix: String,
@@ -110,36 +145,59 @@ impl LocalFsBackend {
         Self::from_partition(fabric, LocalFsPartition::UserLocal)
     }
 
-    pub fn for_app_local(fabric: Arc<dyn FabricFacade>, app_id: impl AsRef<str>) -> Self {
+    pub fn for_unit_var(
+        fabric: Arc<dyn FabricFacade>,
+        actor: UserId,
+        context_domain: AccessDomainId,
+        source_domain: Option<AccessDomainId>,
+        package_id: impl AsRef<str>,
+        unit_id: impl AsRef<str>,
+    ) -> Self {
         Self::from_partition(
             fabric,
-            LocalFsPartition::AppLocal {
-                app_id: app_id.as_ref().to_owned(),
+            LocalFsPartition::UnitVar {
+                actor,
+                context_domain,
+                source_domain,
+                package_id: package_id.as_ref().to_owned(),
+                unit_id: unit_id.as_ref().to_owned(),
             },
         )
     }
 
-    pub fn for_app_var(
+    pub fn for_package_shared_var(
         fabric: Arc<dyn FabricFacade>,
-        space: SpaceId,
-        app_id: impl AsRef<str>,
+        actor: UserId,
+        context_domain: AccessDomainId,
+        source_domain: Option<AccessDomainId>,
+        package_id: impl AsRef<str>,
     ) -> Self {
-        Self::for_app_var_scoped(fabric, space, None, app_id)
+        Self::from_partition(
+            fabric,
+            LocalFsPartition::PackageSharedVar {
+                actor,
+                context_domain,
+                source_domain,
+                package_id: package_id.as_ref().to_owned(),
+            },
+        )
     }
 
     pub fn for_app_var_scoped(
         fabric: Arc<dyn FabricFacade>,
+        actor: UserId,
         space: SpaceId,
         source_space: Option<SpaceId>,
         app_id: impl AsRef<str>,
+        unit_id: impl AsRef<str>,
     ) -> Self {
-        Self::from_partition(
+        Self::for_unit_var(
             fabric,
-            LocalFsPartition::AppVar {
-                space,
-                source_space,
-                app_id: app_id.as_ref().to_owned(),
-            },
+            actor,
+            space.default_domain(),
+            source_space.map(SpaceId::default_domain),
+            app_id,
+            unit_id,
         )
     }
 

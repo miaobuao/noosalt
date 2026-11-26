@@ -1035,3 +1035,61 @@ Future<void> srvDisconnect({
   pid: pid,
   connectionId: connectionId,
 );
+
+Future<HttpHostPolicyDecisionDto> procCheckHttpTarget({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String scheme,
+  required String host,
+  required int port,
+}) => GuiBridgeLib.instance.api.crateApiProcCheckHttpTarget(
+  nodeId: nodeId,
+  pid: pid,
+  scheme: scheme,
+  host: host,
+  port: port,
+);
+
+Future<ApprovedHttpHostDto> procApproveHttpHost({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String host,
+  required int port,
+  required bool persist,
+}) => GuiBridgeLib.instance.api.crateApiProcApproveHttpHost(
+  nodeId: nodeId,
+  pid: pid,
+  host: host,
+  port: port,
+  persist: persist,
+);
+
+Future<bool> revokeApprovedHttpHost({
+  required BigInt nodeId,
+  required String contextDomainHex,
+  required String packageRefKey,
+  required String unitId,
+  required String host,
+  required int port,
+}) => GuiBridgeLib.instance.api.crateApiRevokeApprovedHttpHost(
+  nodeId: nodeId,
+  contextDomainHex: contextDomainHex,
+  packageRefKey: packageRefKey,
+  unitId: unitId,
+  host: host,
+  port: port,
+);
+
+Future<List<ApprovedHttpHostDto>> listApprovedHttpHosts({
+  required BigInt nodeId,
+}) => GuiBridgeLib.instance.api.crateApiListApprovedHttpHosts(nodeId: nodeId);
+
+Future<BigInt> mergeAppDataConflicts({
+  required BigInt nodeId,
+  required String domainHex,
+  required String domainLocalKey,
+}) => GuiBridgeLib.instance.api.crateApiMergeAppDataConflicts(
+  nodeId: nodeId,
+  domainHex: domainHex,
+  domainLocalKey: domainLocalKey,
+);

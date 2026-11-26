@@ -374,13 +374,13 @@ export function App() {
           p.appId === app.appId &&
           (p.launch().sourceSpaceHex ?? null) ===
             (app.sourceSpaceHex ?? null) &&
-          (app.launchMode === "single_instance" || p.target() === null),
+          (app.launchType === "singleton" || p.target() === null),
       );
       if (existing) {
         focusPane(existing.pid);
         return;
       }
-      if (app.launchMode === "multi_instance") {
+      if (app.launchType === "multiton" || app.launchType === "specified") {
         const anyExisting = panes().find(
           (p) =>
             p.appId === app.appId &&
@@ -791,7 +791,6 @@ export function App() {
                           <AppIcon
                             appId={app.appId}
                             iconDataUrl={app.iconDataUrl}
-                            accent={app.accent}
                             size={22}
                             radius={6}
                           />

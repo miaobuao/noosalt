@@ -4,12 +4,19 @@
 
 pub mod backends;
 pub mod local_fs;
+pub mod partitions;
 
 pub use backends::{
     MultiSpaceBackend, ResolvedObjectRef, SpaceResourceBackend, SpaceStreamingWriteTarget,
     SpaceVfsBackend, base_policy_to_vfs, map_fabric_err, node_kind_to_vfs, vfs_policy_to_base,
 };
 pub use local_fs::LocalFsBackend;
+pub use partitions::{
+    AppDataDirResolution, AppDataMergeOutcome, DOMAIN_PARTITIONS, DomainPartitions, PARTITION_APPS,
+    PARTITION_DATA, PARTITION_ETC, PARTITION_FILES, PARTITION_SHARE, anchor_files_subpath,
+    ensure_app_data_dir, ensure_domain_five_partitions, ensure_managers_only_dir,
+    merge_app_data_conflicts, resolve_app_data_dir, resolve_data_partition_dir,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
