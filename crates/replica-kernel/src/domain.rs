@@ -493,7 +493,7 @@ pub enum DomainControlOp {
     ClaimTakeover {
         proof: TakeoverProof,
     },
-    /// Registers a permanent `DomainRoot` object anchor for GC reachability (P1-4.1).
+    /// Registers a permanent `DomainRoot` object anchor for GC reachability.
     SetDomainRoot {
         root_object: ObjectId,
     },
@@ -1044,7 +1044,7 @@ pub struct DomainState {
     genesis: DomainGenesisV1,
     topology: DomainTopologyState,
     current_owner: UserId,
-    /// Permanent `DomainRoot` objects protected as GC roots (P1-4.1).
+    /// Permanent `DomainRoot` objects protected as GC roots.
     domain_roots: BTreeSet<ObjectId>,
     members: BTreeMap<UserId, Role>,
     groups: BTreeMap<GroupId, BTreeSet<UserId>>,
@@ -1277,7 +1277,7 @@ impl DomainState {
         let user_state = users
             .get(&record.author.user)
             .ok_or(KernelError::UnknownUser)?;
-        // P0-2: Historical Genesis signed by a founder's subsequently retired device MUST remain replayable!
+        // Historical Genesis signed by a founder's subsequently retired device MUST remain replayable!
         if !user_state.was_device_ever_authorized(record.author.device) {
             return Err(KernelError::DeviceRetired);
         }
@@ -1450,7 +1450,7 @@ impl DomainState {
     }
 
     /// True if local node observed parent revoking ANY current child member after `locked_parent_anchor`
-    ///.
+    /// (fail-closed pre-rotation barrier).
     pub fn has_unrotated_parent_revocation(&self, parent: Option<&DomainState>) -> bool {
         let DomainTopologyState::ManagedChild {
             locked_parent_anchor,
@@ -1588,7 +1588,7 @@ impl DomainState {
             return Err(KernelError::InvalidControlChain);
         }
 
-        // P0-2: Check signer device was legitimately authorized in UserControl (preserving
+        // Check signer device was legitimately authorized in UserControl (preserving
         // replayability of historical control chains after a founder retires an old device;
         // ClaimTakeover strictly requires a currently active device below).
         let user_state = users
@@ -1707,7 +1707,7 @@ impl DomainState {
                 return Err(KernelError::InvalidControlChain);
             }
             DomainControlOp::SetMemberRole { user, role } => {
-                // P1-5: Owner cannot self-downgrade (leaving the domain without an Owner would
+                // Owner cannot self-downgrade (leaving the domain without an Owner would
                 // brick ClaimTakeover); granting Owner to another user is unrepresentable via GrantableRole.
                 if *user == self.current_owner {
                     return Err(KernelError::Unauthorized);
@@ -1818,7 +1818,7 @@ impl DomainState {
                 next_domain_roots.insert(*root_object);
             }
             DomainControlOp::IssueJoinGrant { grant } => {
-                // P1-4: Verify issuer binding; Owner grants are unrepresentable via GrantableRole;
+                // Verify issuer binding; Owner grants are unrepresentable via GrantableRole;
                 // restrict Manager grants to Owner.
                 if grant.issuer != record.author
                     || (!is_owner && grant.role == GrantableRole::Manager)
@@ -1842,11 +1842,11 @@ impl DomainState {
                     return Err(KernelError::Unauthorized);
                 }
                 let grant_role = state.spec().role_as_role();
-                // P1-4: Never allow AdmitByGrant to demote an existing higher-privileged member!
+                // Never allow AdmitByGrant to demote an existing higher-privileged member!
                 if next_members.get(user).is_some_and(|cur| *cur > grant_role) {
                     return Err(KernelError::Unauthorized);
                 }
-                // P1-4: Managed child domains require invitee to be a member of parent at `next_anchor`.
+                // Managed child domains require invitee to be a member of parent at `next_anchor`.
                 if let (Some(parent_state), Some(anchor)) = (parent, next_anchor) {
                     let Some(pm) = parent_state.members_at(anchor) else {
                         return Err(KernelError::MissingParentControlAnchor);
@@ -2102,7 +2102,7 @@ impl DomainState {
         }
         next_members.insert(record.author.user, Role::Owner);
 
-        // P0-3: Strip write_grants and group memberships for old owner & any removed child members.
+        // Strip write_grants and group memberships for old owner & any removed child members.
         self.write_grants
             .retain(|_, g| next_members.contains_key(&g.grantee));
         for group_members in self.groups.values_mut() {

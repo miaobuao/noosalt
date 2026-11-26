@@ -1,4 +1,4 @@
-//! Wave 4B security & correctness regression tests for L0-L2 Kernel & Substrate hardening.
+//! Security & correctness regression tests for L0-L2 Kernel & Substrate hardening.
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::BTreeMap;
@@ -728,7 +728,7 @@ async fn locked_node_blocks_reinit_adopt_and_gc_and_commit_binds_phase_secret() 
         .next()
         .expect("uc0");
 
-    // P0-6 L1: phase_secret_commit cryptographically binds PhaseSecret to DomainControlRecordV1!
+    // L1: phase_secret_commit cryptographically binds PhaseSecret to DomainControlRecordV1!
     let dom = AccessDomainId::from_bytes([0x55; 32]);
     let good_sec = PhaseSecret::from_bytes([0x77; 32]);
     let wrong_sec = PhaseSecret::from_bytes([0x88; 32]);
@@ -859,7 +859,7 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
         .await
         .expect("sec0");
 
-    // P1-5: Owner cannot self-downgrade via SetMemberRole!
+    // Owner cannot self-downgrade via SetMemberRole!
     let self_downgrade = DomainControlRecordV1::sign(
         dom,
         Some(c0),
@@ -877,7 +877,7 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
         Err(NodeError::Kernel(KernelError::Unauthorized))
     ));
 
-    // P1-4: Manager cannot mint a Manager-level JoinGrant!
+    // Manager cannot mint a Manager-level JoinGrant!
     let mgr_grant_id = InvitationId::from_bytes([0x6D; 32]);
     let mgr_escalate = DomainControlRecordV1::sign(
         dom,
@@ -904,7 +904,7 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
         Err(NodeError::Kernel(KernelError::Unauthorized))
     ));
 
-    // P1-4: Manager minting Viewer grant cannot demote another Manager via AdmitByGrant!
+    // Manager minting Viewer grant cannot demote another Manager via AdmitByGrant!
     let viewer_grant_id = InvitationId::from_bytes([0x6E; 32]);
     let issue_viewer = DomainControlRecordV1::sign(
         dom,
@@ -942,7 +942,7 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
         Err(NodeError::Kernel(KernelError::Unauthorized))
     ));
 
-    // P1-2: Outsider submitting bogus policy_phase MUST NOT poison PendingDependency / block GC!
+    // Outsider submitting bogus policy_phase MUST NOT poison PendingDependency / block GC!
     let fake_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.file").expect("type"),
         dag_policy: DagPolicy::mergeable(16).expect("cap"),
@@ -987,7 +987,7 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
         "non-member bogus policy_phase must not paralyze GC"
     );
 
-    // P1-3: WriteGrant granted at c2, used for R1 at c2, then revoked at c3 sealing {R0, R1};
+    // WriteGrant granted at c2, used for R1 at c2, then revoked at c3 sealing {R0, R1};
     // replaying R1 AFTER c3 MUST still admit R1!
     let obj_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.file").expect("type"),

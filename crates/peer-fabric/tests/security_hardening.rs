@@ -1,7 +1,7 @@
-//! Security regression tests for LayeredKernel Stage 4 hardening:
-//! - P0-1: `RECOVERY_ALPN` requires armed single-use `assist_secret` + matching local user + active membership scope.
-//! - P0-2: `INVITATION_ALPN` requires verified `claimer_sig` and enforces `include_history = false`.
-//! - P1-10: `FetchChunks` blocks cross-domain blob chunk oracle.
+//! Security regression tests for ceremony and transport hardening:
+//! - `RECOVERY_ALPN` requires armed single-use `assist_secret` + matching local user + active membership scope.
+//! - `INVITATION_ALPN` requires verified `claimer_sig` and enforces `include_history = false`.
+//! - `FetchChunks` blocks cross-domain blob chunk oracle.
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::BTreeMap;
@@ -603,7 +603,7 @@ async fn fetch_chunks_blocks_cross_domain_chunk_oracle() {
     }
 }
 
-// ==================== Wave 1 Production-Path Exploit Regression Tests ====================
+// ==================== Production-Path Exploit Regression Tests ====================
 
 #[tokio::test]
 async fn s1_phase_secrets_sealed_at_rest_and_reject_wrong_master_key() {

@@ -174,7 +174,7 @@ pub struct BlobStorageStats {
     pub physical_bytes: u64,
 }
 
-/// Domain-agnostic L3 -> L2 persistent retention request (P0-3 + P1-4.2).
+/// Domain-agnostic L3 -> L2 persistent retention request.
 /// `ttl_ms` is non-zero by type, making zero-TTL retention pins unrepresentable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RetentionPinRequest {
@@ -1346,7 +1346,7 @@ impl LocalNode {
     ) -> Result<DeviceIdentity, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        // P0-4: Refuse identity initialization on ANY already-initialized node (even while locked!).
+        // Refuse identity initialization on ANY already-initialized node (even while locked!).
         if self
             .store
             .get(NS_META, META_KEY_SEALED_DEVICE)
@@ -1450,7 +1450,7 @@ impl LocalNode {
     ) -> Result<DeviceIdentity, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        // P0-4: Refuse adopting a new identity on ANY already-initialized node (even while locked!).
+        // Refuse adopting a new identity on ANY already-initialized node (even while locked!).
         if self
             .store
             .get(NS_META, META_KEY_SEALED_DEVICE)
@@ -1506,7 +1506,7 @@ impl LocalNode {
             return Err(NodeError::Kernel(KernelError::Unauthorized));
         }
 
-        // P1-11: Sort root domains BEFORE managed child domains so child Genesis never fails with MissingParentControlAnchor.
+        // Sort root domains BEFORE managed child domains so child Genesis never fails with MissingParentControlAnchor.
         let mut root_bundles = Vec::new();
         let mut child_bundles = Vec::new();
         for bundle in domains {
@@ -1848,7 +1848,7 @@ impl LocalNode {
         Ok(responder.verify_client_finish(client_sig, guard.kernel.users())?)
     }
 
-    // ==================== Persist-Before-Commit Control & Atomic Admission (P1-4.4) ====================
+    // ==================== Persist-Before-Commit Control & Atomic Admission ====================
 
     pub async fn apply_user_control(&self, record: UserControlRecordV1) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
@@ -2100,7 +2100,7 @@ impl LocalNode {
         Ok(outcome)
     }
 
-    // ==================== Domain-Agnostic RetentionPin Contract (P0-3 + P1-4.2) ====================
+    // ==================== Domain-Agnostic RetentionPin Contract ====================
 
     /// Registers a durable `RetentionPin` under the Async Write/Sweep Gate:
     /// 1. Validates physical existence of every chunk in `RawStorePort`, and quota;
@@ -2421,7 +2421,7 @@ impl LocalNode {
             .unwrap_or_default())
     }
 
-    // ==================== Runtime Object Leases (P0-1) ====================
+    // ==================== Runtime Object Leases ====================
 
     pub fn acquire_object_lease(&self, lease: ObjectLease) -> Result<LeaseId, NodeError> {
         let mut guard = self
@@ -2746,7 +2746,7 @@ impl LocalNode {
 
     /// Commits a streaming Blob write under `write_sweep_gate` (Persist-Before-Commit) and
     /// transfers the session's runtime `ObjectLease` covering every chunk in the returned `BlobRef`,
-    /// closing the `commit_blob_write -> admit_record` concurrent GC window (P0-1).
+    /// closing the `commit_blob_write -> admit_record` concurrent GC window.
     pub async fn commit_blob_write(
         &self,
         session: BlobWriteSessionId,
@@ -3303,7 +3303,7 @@ impl LocalNode {
         Ok(out)
     }
 
-    /// Bounded paginated `read_tips` (default 64 / hard cap 256 + `snapshot_rev`, LayeredKernel ).
+    /// Bounded paginated `read_tips` (default 64 / hard cap 256 + `snapshot_rev`).
     pub fn read_tips(&self, query: TipsQuery) -> Result<RecordSummaryPage, NodeError> {
         let guard = self
             .inner

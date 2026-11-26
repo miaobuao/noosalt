@@ -1,4 +1,4 @@
-//! Stage 2A End-to-End L5 User-Space Vertical Slice Tests.
+//! End-to-End L5 User-Space Vertical Slice Tests.
 //!
 //! Exercises the strict adjacent 6-layer stack (`L5 test apps -> L4 space-os -> L3 peer-fabric
 //! -> L2 node-substrate [InMemory HAL] -> L1 replica-kernel -> L0 protocol-core`) with ZERO
@@ -191,7 +191,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     let alice = boot_test_node(&hub, 1, 11, 1, InMemoryRawStore::new(), Arc::clone(&env)).await;
     let bob = boot_test_node(&hub, 2, 22, 2, InMemoryRawStore::new(), Arc::clone(&env)).await;
 
-    // Authorize Alice's second device (Dev2) for cross-device SubkeyClaimV1 verification (INV-19)
+    // Authorize Alice's second device (Dev2) for cross-device SubkeyClaimV1 verification
     let alice_dev2 = DeviceIdentity::from_seed(alice.user.user_id(), [12; 32]);
     let auth_dev2 = UserControlRecordV1::sign(
         &alice.user,
@@ -648,7 +648,7 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
     let initial_chunk = branch_chunks[0];
 
     // Register a domain-agnostic L2 RetentionPin protecting the already-superseded initial_chunk for 60_000ms
-    // (Fail-Closed Monotonic Clock TTL, P0-3 + P1-4.2).
+    // (Fail-Closed Monotonic Clock TTL).
     let pin_receipt = alice
         .local
         .pin_retention(
@@ -823,7 +823,7 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
         .await
         .expect("P1 revoke Bob");
 
-    // Pre-rotation fail-closed barrier (INV-21): child_dm MUST block new shared publishes & route to LocalWork!
+    // Pre-rotation fail-closed barrier: child_dm MUST block new shared publishes & route to LocalWork!
     assert!(
         alice
             .local
@@ -859,10 +859,10 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
     let child_members = alice.os.domain_members(child_dm).await.expect("members");
     assert!(
         !child_members.iter().any(|(u, _)| *u == bob.user.user_id()),
-        "Assertion #9: Bob must NOT auto-restore in child domain after P0->P1(revoke)->P2(reinvite)"
+        "Bob must NOT auto-restore in child domain after P0->P1(revoke)->P2(reinvite)"
     );
 
-    // 3. Deterministic Frozen (Assertion #1): Carol owns child_carol, Alice revokes Carol from Space A
+    // 3. Deterministic Frozen: Carol owns child_carol, Alice revokes Carol from Space A
     let child_carol = AccessDomainId::from_bytes([0xD2; 32]);
     // Sync Space A to Carol first so Carol anchors at current head
     carol
@@ -904,7 +904,7 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
         .expect("exists");
     assert!(
         frozen_state.is_frozen(),
-        "Assertion #1: sole owner revoked in parent must deterministically Freeze child domain"
+        "sole owner revoked in parent must deterministically Freeze child domain"
     );
     // Uncertified takeover attempt by Alice (Editor in child_carol) MUST fail!
     assert!(
@@ -915,7 +915,7 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
             .is_err()
     );
 
-    // 4. Scoped Revocation Isolation (INV-26): revoking Bob from Space A again MUST NOT disrupt Space B!
+    // 4. Scoped Revocation Isolation: revoking Bob from Space A again MUST NOT disrupt Space B!
     alice
         .os
         .remove_member(domain_a, bob.user.user_id())
@@ -942,7 +942,7 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
     bob.fabric
         .sync_with_peer(alice.endpoint, domain_b)
         .await
-        .expect("INV-26: Space B PeerLink stays uninterrupted");
+        .expect("Space B PeerLink stays uninterrupted");
     assert_eq!(
         bob.os
             .vfs()
@@ -979,7 +979,7 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
         .expect("space");
     share_domain_bootstrap(&alice, &[&bob, &viewer], domain, space.root_dir, "/space").await;
 
-    // 1. Silent Gossip Drop (NO Lagged!) + Crash/Restart Recovery (INV-17 & INV-18)
+    // 1. Silent Gossip Drop (NO Lagged!) + Crash/Restart Recovery
     hub.set_silent_gossip_drop(alice.endpoint, bob.endpoint, true);
     let note_path = VfsPath::parse("/space/note.txt").expect("p");
     let (note_obj, _) = alice
@@ -1014,7 +1014,7 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
     let _reboot_tasks = rebooted_fabric.spawn_handlers();
     rebooted_fabric.add_peer(bob.endpoint);
 
-    // Durable SyncObligation survived crash (INV-17) and reconciles cleanly to Bob (INV-18)!
+    // Durable SyncObligation survived crash and reconciles cleanly to Bob!
     assert!(!rebooted_fabric.pending_obligations().is_empty());
     rebooted_fabric
         .reconcile_obligations()
@@ -1099,7 +1099,7 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
         + hub.streams_opened_count(alice.endpoint, bob.endpoint);
     assert_eq!(
         streams_before, streams_after_steady,
-        "Assertion #7: converged shared AOI S must open ZERO redundant Sync streams"
+        "converged shared AOI S must open ZERO redundant Sync streams"
     );
 
     // Local write inside S immediately invalidates converged_shared_root and syncs (#15)!
@@ -1166,7 +1166,7 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
     let _ps = PhaseSecret::from_bytes([1; 32]);
 }
 
-// ==================== Stage 2A.5 Hardening Adversarial Tests ====================
+// ==================== Hardening Adversarial Tests ====================
 
 #[tokio::test]
 async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
@@ -1258,7 +1258,7 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
     };
     assert!(
         !actually_deleted.contains(&v1_chunk) && !actually_deleted.contains(&fresh_chunk),
-        "P0-1: Write/Sweep Gate must NEVER delete chunks protected by concurrent ObjectLease!"
+        "Write/Sweep Gate must NEVER delete chunks protected by concurrent ObjectLease!"
     );
     assert_eq!(
         alice
@@ -1301,7 +1301,7 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
         v1_bytes
     );
 
-    // 5. P1-4.1 DomainRoot reachability: unlinking f2 via RemoveEntry makes its blob reclaimable by GC!
+    // 5. DomainRoot reachability: unlinking f2 via RemoveEntry makes its blob reclaimable by GC!
     let f2_stat = alice.os.vfs().stat(&f2).await.expect("stat f2");
     let f2_recs = alice
         .fabric
@@ -1321,7 +1321,7 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
             .await
             .expect("unlinked gone"),
         BTreeSet::new(),
-        "P1-4.1: unlinked file outside DomainRoot closure must be reclaimed by GC"
+        "unlinked file outside DomainRoot closure must be reclaimed by GC"
     );
 }
 
@@ -1349,7 +1349,7 @@ async fn kernel_hardening_and_persist_before_commit() {
         .expect("sec")
         .expect("exists");
 
-    // 1. P0-2: WritePolicy::Direct MUST reject Append with subkey: Some(...)!
+    // 1. WritePolicy::Direct MUST reject Append with subkey: Some(...)!
     let plain_path = VfsPath::parse("/space/plain.txt").expect("p");
     let (plain_obj, plain_gen_rid) = alice
         .os
@@ -1397,10 +1397,10 @@ async fn kernel_hardening_and_persist_before_commit() {
     assert_eq!(
         out,
         AcceptOutcome::DeterministicallyRejected(KernelError::SubkeyForbidden),
-        "P0-2: Direct write policy MUST reject subkey: Some(...)"
+        "Direct write policy MUST reject subkey: Some(...)"
     );
 
-    // 2. P0-2: SubkeyAuthorOnly Genesis MUST reject non-empty retained_refs at BOTH construction & wire decode!
+    // 2. SubkeyAuthorOnly Genesis MUST reject non-empty retained_refs at BOTH construction & wire decode!
     let subkey_gen_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.dir@1").expect("tid"),
         write_policy: space_os::WritePolicy::SubkeyAuthorOnly {
@@ -1425,7 +1425,7 @@ async fn kernel_hardening_and_persist_before_commit() {
             smuggled_refs.clone(),
         ),
         Err(KernelError::SubkeyGenesisRefsForbidden),
-        "P0-2: SubkeyAuthorOnly Genesis MUST forbid retained_refs at construction"
+        "SubkeyAuthorOnly Genesis MUST forbid retained_refs at construction"
     );
     let mut smuggled_wire = Encoder::default();
     smuggled_wire.array(6);
@@ -1442,10 +1442,10 @@ async fn kernel_hardening_and_persist_before_commit() {
     assert_eq!(
         RecordPlaintextV1::from_canonical_bytes(&smuggled_wire.into_bytes()),
         Err(DecodeError::InvalidValue),
-        "P0-2: SubkeyAuthorOnly Genesis with retained_refs MUST be rejected at wire decode"
+        "SubkeyAuthorOnly Genesis with retained_refs MUST be rejected at wire decode"
     );
 
-    // 3. P1-4.1: External(blob) WITHOUT matching RetentionRef::Blob MUST be rejected at BOTH construction & wire decode!
+    // 3. External(blob) WITHOUT matching RetentionRef::Blob MUST be rejected at BOTH construction & wire decode!
     let sid = alice
         .local
         .begin_blob_write(
@@ -1471,7 +1471,7 @@ async fn kernel_hardening_and_persist_before_commit() {
             BoundedCanonicalSet::empty(),
         ),
         Err(KernelError::MissingPayloadRetentionRef),
-        "P1-4.1: External(blob) without retained_refs entry MUST be rejected at construction"
+        "External(blob) without retained_refs entry MUST be rejected at construction"
     );
     let mut missing_ref_wire = Encoder::default();
     missing_ref_wire.array(6);
@@ -1487,10 +1487,10 @@ async fn kernel_hardening_and_persist_before_commit() {
     assert_eq!(
         RecordPlaintextV1::from_canonical_bytes(&missing_ref_wire.into_bytes()),
         Err(DecodeError::InvalidValue),
-        "P1-4.1: External(blob) without retained_refs entry MUST be rejected at wire decode"
+        "External(blob) without retained_refs entry MUST be rejected at wire decode"
     );
 
-    // 4. P1-4.3: Immutable `NO_COMPRESS` (`ObjectFlags::NO_COMPRESSION`) enforces Off on VFS AND rejects compressed blobs in L1!
+    // 4. Immutable `NO_COMPRESS` (`ObjectFlags::NO_COMPRESSION`) enforces Off on VFS AND rejects compressed blobs in L1!
     let secret_path = VfsPath::parse("/space/vault.key").expect("p");
     let (vault_obj, vault_gen_rid) = alice
         .os
@@ -1526,7 +1526,7 @@ async fn kernel_hardening_and_persist_before_commit() {
             .chunks()
             .iter()
             .all(|c| c.compression() == BlobCompressionV1::None),
-        "P1-4.3: NO_COMPRESS object must override Auto(High) to None"
+        "NO_COMPRESS object must override Auto(High) to None"
     );
     // Malicious writer attempting to append a Zstd-compressed BlobRef to vault_obj MUST be DeterministicallyRejected at L1!
     let downgrade_pt = RecordPlaintextV1::append(
@@ -1558,7 +1558,7 @@ async fn kernel_hardening_and_persist_before_commit() {
             .await
             .expect("admit"),
         AcceptOutcome::DeterministicallyRejected(KernelError::CompressionForbiddenForObject),
-        "P1-4.3: L1 MUST reject any compressed chunk on NO_COMPRESSION object"
+        "L1 MUST reject any compressed chunk on NO_COMPRESSION object"
     );
     alice.local.release_object_lease(comp_lease).expect("rel");
 
@@ -1811,7 +1811,7 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
         .await
         .expect("space");
 
-    // 1. P0-3 validation: zero TTL unrepresentable (NonZeroU64); missing chunk rejected!
+    // 1. Validation: zero TTL unrepresentable (NonZeroU64); missing chunk rejected!
     let fake_chunk = node_substrate::BlobChunkId::from_bytes([0xEE; 32]);
     assert!(NonZeroU64::new(0).is_none());
     assert!(
@@ -1896,7 +1896,7 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
     );
     alice.local.set_physical_quota_bytes(None).expect("clear q");
 
-    // 3. P1-4.2 Wall-clock jump immunity: jump wall-clock +10 YEARS forward, then backward to 0!
+    // 3. Wall-clock jump immunity: jump wall-clock +10 YEARS forward, then backward to 0!
     env.jump_wall_clock_ms(1_750_000_000_000 + 315_360_000_000);
     let _ = alice.local.step_conservative_gc(100).await.expect("gc");
     assert_eq!(
@@ -1906,7 +1906,7 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
             .await
             .expect("alive after +10y wall jump"),
         BTreeSet::from([pinned_chunk]),
-        "P1-4.2: forward wall-clock jump MUST NEVER expire RetentionPin!"
+        "forward wall-clock jump MUST NEVER expire RetentionPin!"
     );
     env.jump_wall_clock_ms(0);
     let _ = alice.local.step_conservative_gc(100).await.expect("gc");
@@ -2050,10 +2050,7 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
     dir_recs_rev.reverse();
     let proj_fwd = project_dir(domain, space.root_dir, &dir_recs);
     let proj_rev = project_dir(domain, space.root_dir, &dir_recs_rev);
-    assert_eq!(
-        proj_fwd, proj_rev,
-        "P1-4.5: project_dir must be order-independent"
-    );
+    assert_eq!(proj_fwd, proj_rev, "project_dir must be order-independent");
     let item_entry = proj_fwd
         .entries
         .iter()
@@ -2061,7 +2058,7 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
         .expect("renamed item exists");
     assert!(
         item_entry.has_conflict && item_entry.active_records.len() == 2,
-        "P1-4.5: concurrent renames must surface has_conflict=true and both active_records"
+        "concurrent renames must surface has_conflict=true and both active_records"
     );
 
     // 2. Verify Log Monotonic Redact-Wins + 100% arrival-order independence!
@@ -2074,15 +2071,12 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
     log_recs_rev.reverse();
     let log_fwd = project_log(domain, log_obj, &log_recs);
     let log_rev = project_log(domain, log_obj, &log_recs_rev);
-    assert_eq!(
-        log_fwd, log_rev,
-        "P1-4.5: project_log must be order-independent"
-    );
+    assert_eq!(log_fwd, log_rev, "project_log must be order-independent");
     assert_eq!(log_fwd.events.len(), 1);
     let ev = &log_fwd.events[0];
     assert!(
         ev.is_redacted() && ev.body().is_none() && ev.retained_refs().is_empty(),
-        "P1-4.5: Monotonic Redact-Wins must prevent concurrent/late Edit from resurrecting body or retained_refs!"
+        "Monotonic Redact-Wins must prevent concurrent/late Edit from resurrecting body or retained_refs!"
     );
 }
 
