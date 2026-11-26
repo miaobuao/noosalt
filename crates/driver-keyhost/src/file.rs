@@ -34,6 +34,11 @@ pub struct FileKeyPort {
     gate: Mutex<()>,
 }
 
+enum PublishOutcome {
+    Published,
+    AlreadyExists,
+}
+
 impl FileKeyPort {
     /// Targets `path` (creating its parent directory if absent).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, HalError> {
@@ -159,7 +164,7 @@ impl FileKeyPort {
     }
 
     #[cfg(unix)]
-    fn write_new_key(&self, key: &[u8; 32]) -> Result<(), HalError> {
+    fn try_publish_new_key(&self, key: &[u8; 32]) -> Result<PublishOutcome, HalError> {
         use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
 
         let staging_name = self.unique_staging_name()?;
@@ -232,6 +237,9 @@ impl FileKeyPort {
                 reason = "best-effort staging cleanup on failed no-replace publish"
             )]
             let _ = unlinkat(&self.parent_dir, staging_name.as_os_str(), AtFlags::empty());
+            if e == rustix::io::Errno::EXIST {
+                return Ok(PublishOutcome::AlreadyExists);
+            }
             return Err(HalError::Key(format!(
                 "atomic no-replace key file publish failed: {e}"
             )));
@@ -239,11 +247,11 @@ impl FileKeyPort {
         self.parent_dir
             .sync_all()
             .map_err(|e| HalError::Key(format!("fsync key dir after publish: {e}")))?;
-        Ok(())
+        Ok(PublishOutcome::Published)
     }
 
     #[cfg(not(unix))]
-    fn write_new_key(&self, key: &[u8; 32]) -> Result<(), HalError> {
+    fn try_publish_new_key(&self, key: &[u8; 32]) -> Result<PublishOutcome, HalError> {
         let staging_name = self.unique_staging_name()?;
         let staging = self.parent_path.join(&staging_name);
         let target = self.parent_path.join(&self.file_name);
@@ -271,7 +279,7 @@ impl FileKeyPort {
                 reason = "best-effort cleanup of staging file when target already exists"
             )]
             let _ = std::fs::remove_file(&staging);
-            return Err(HalError::Key("target key file already exists".into()));
+            return Ok(PublishOutcome::AlreadyExists);
         }
         if let Err(e) = std::fs::rename(&staging, &target) {
             #[expect(
@@ -279,9 +287,22 @@ impl FileKeyPort {
                 reason = "best-effort cleanup of staging file after rename failure"
             )]
             let _ = std::fs::remove_file(&staging);
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                return Ok(PublishOutcome::AlreadyExists);
+            }
             return Err(HalError::Key(format!("publish key file: {e}")));
         }
-        Ok(())
+        Ok(PublishOutcome::Published)
+    }
+
+    #[cfg(test)]
+    fn write_new_key(&self, key: &[u8; 32]) -> Result<(), HalError> {
+        match self.try_publish_new_key(key)? {
+            PublishOutcome::Published => Ok(()),
+            PublishOutcome::AlreadyExists => {
+                Err(HalError::Key("target key file already exists".into()))
+            }
+        }
     }
 }
 
@@ -311,8 +332,12 @@ impl KeyPort for FileKeyPort {
                 return Ok(existing);
             }
             let key = generate_master_key()?;
-            self.write_new_key(&key)?;
-            Ok(key)
+            match self.try_publish_new_key(&key)? {
+                PublishOutcome::Published => Ok(key),
+                PublishOutcome::AlreadyExists => self.read_existing()?.ok_or_else(|| {
+                    HalError::Key("key file vanished during concurrent creation".into())
+                }),
+            }
         })
     }
 
