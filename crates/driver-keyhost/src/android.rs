@@ -17,11 +17,27 @@ use rustix::fs::{
 };
 use zeroize::Zeroizing;
 
+use crate::InstallationId;
+
 const MAX_SEALED_BLOB_LEN: usize = 4096;
 const ANDROID_GCM_IV_LEN: usize = 12;
 const ANDROID_GCM_TAG_LEN: usize = 16;
 const BLOB_MAGIC: &[u8; 5] = b"NSAK1";
 const AAD_PREFIX: &[u8] = b"noosalt-android-keyport-v1:";
+
+struct AndroidGcmSealed {
+    iv: [u8; ANDROID_GCM_IV_LEN],
+    ciphertext: Vec<u8>,
+}
+
+impl AndroidGcmSealed {
+    fn from_parts(iv: [u8; ANDROID_GCM_IV_LEN], ciphertext: Vec<u8>) -> Result<Self, HalError> {
+        if ciphertext.len() < ANDROID_GCM_TAG_LEN {
+            return Err(HalError::Key("invalid android gcm output".into()));
+        }
+        Ok(Self { iv, ciphertext })
+    }
+}
 
 struct AndroidKeyHostRuntime {
     jvm: JavaVM,
@@ -58,8 +74,10 @@ pub fn init_android_keyhost(
 
 /// Android Keystore-backed master-key port sealing a 32-byte key via `AndroidKeystoreHelper`
 /// AES-256-GCM wrapping keys and atomic `0o600` files.
+/// Construction requires an initialized JNI runtime (`init_android_keyhost`).
 pub struct AndroidKeystoreKeyPort {
-    installation_id: String,
+    runtime: &'static AndroidKeyHostRuntime,
+    installation_id: InstallationId,
     dir_path: PathBuf,
     parent: File,
     file_name: String,
@@ -69,8 +87,11 @@ pub struct AndroidKeystoreKeyPort {
 impl AndroidKeystoreKeyPort {
     pub fn open(
         data_dir: impl AsRef<Path>,
-        installation_id: impl Into<String>,
+        installation_id: InstallationId,
     ) -> Result<Self, HalError> {
+        let runtime = ANDROID_RUNTIME
+            .get()
+            .ok_or_else(|| HalError::Key("android keystore JNI not initialized".into()))?;
         let dir = data_dir
             .as_ref()
             .canonicalize()
@@ -78,7 +99,8 @@ impl AndroidKeystoreKeyPort {
         let parent =
             File::open(&dir).map_err(|e| HalError::Key(format!("open android key dir: {e}")))?;
         Ok(Self {
-            installation_id: installation_id.into(),
+            runtime,
+            installation_id,
             dir_path: dir,
             parent,
             file_name: "master.key.android-keystore".to_owned(),
@@ -87,13 +109,14 @@ impl AndroidKeystoreKeyPort {
     }
 
     fn alias(&self) -> String {
-        format!("noosalt.master_key.v1.{}", self.installation_id)
+        format!("noosalt.master_key.v1.{}", self.installation_id.as_str())
     }
 
     fn aad(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(AAD_PREFIX.len() + self.installation_id.len());
+        let id = self.installation_id.as_str();
+        let mut out = Vec::with_capacity(AAD_PREFIX.len() + id.len());
         out.extend_from_slice(AAD_PREFIX);
-        out.extend_from_slice(self.installation_id.as_bytes());
+        out.extend_from_slice(id.as_bytes());
         out
     }
 
@@ -111,8 +134,14 @@ impl AndroidKeystoreKeyPort {
     }
 
     fn unseal_blob(&self, bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>, HalError> {
-        let (iv, ct) = decode_sealed_blob(bytes)?;
-        let plain = jni_decrypt(&self.alias(), &self.aad(), iv, ct)?;
+        let sealed = decode_sealed_blob(bytes)?;
+        let plain = jni_decrypt(
+            self.runtime,
+            &self.alias(),
+            &self.aad(),
+            &sealed.iv,
+            &sealed.ciphertext,
+        )?;
         let slice: &[u8; 32] = plain
             .as_slice()
             .try_into()
@@ -132,8 +161,8 @@ impl AndroidKeystoreKeyPort {
             return self.unseal_blob(&bytes);
         }
         let key = crate::generate_master_key()?;
-        let (iv, ct) = jni_encrypt(&self.alias(), &self.aad(), key.as_ref())?;
-        let blob = encode_sealed_blob(&iv, &ct)?;
+        let sealed = jni_encrypt(self.runtime, &self.alias(), &self.aad(), key.as_ref())?;
+        let blob = encode_sealed_blob(&sealed)?;
         let staging_name = format!(
             ".noosalt-android-keyport-v1.pending.{}",
             crate::random_staging_suffix()?
@@ -194,7 +223,7 @@ impl AndroidKeystoreKeyPort {
         self.parent
             .sync_all()
             .map_err(|e| HalError::Key(format!("fsync key dir: {e}")))?;
-        jni_delete(&self.alias())?;
+        jni_delete(self.runtime, &self.alias())?;
         Ok(())
     }
 }
@@ -213,26 +242,24 @@ impl KeyPort for AndroidKeystoreKeyPort {
     }
 }
 
-fn encode_sealed_blob(iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, HalError> {
-    if iv.len() != ANDROID_GCM_IV_LEN || ct.len() < ANDROID_GCM_TAG_LEN {
-        return Err(HalError::Key("invalid android gcm output".into()));
-    }
+fn encode_sealed_blob(sealed: &AndroidGcmSealed) -> Result<Vec<u8>, HalError> {
     let header_len = BLOB_MAGIC.len() + 1 + ANDROID_GCM_IV_LEN + 4;
     let total = header_len
-        .checked_add(ct.len())
+        .checked_add(sealed.ciphertext.len())
         .filter(|n| *n <= MAX_SEALED_BLOB_LEN)
         .ok_or_else(|| HalError::Key("sealed blob too large".into()))?;
-    let ct_len = u32::try_from(ct.len()).map_err(|_| HalError::Key("ct len overflow".into()))?;
+    let ct_len = u32::try_from(sealed.ciphertext.len())
+        .map_err(|_| HalError::Key("ct len overflow".into()))?;
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(BLOB_MAGIC);
     out.push(u8::try_from(ANDROID_GCM_IV_LEN).map_err(|_| HalError::Key("iv len".into()))?);
-    out.extend_from_slice(iv);
+    out.extend_from_slice(&sealed.iv);
     out.extend_from_slice(&ct_len.to_be_bytes());
-    out.extend_from_slice(ct);
+    out.extend_from_slice(&sealed.ciphertext);
     Ok(out)
 }
 
-fn decode_sealed_blob(bytes: &[u8]) -> Result<(&[u8], &[u8]), HalError> {
+fn decode_sealed_blob(bytes: &[u8]) -> Result<AndroidGcmSealed, HalError> {
     let header_len = BLOB_MAGIC.len() + 1 + ANDROID_GCM_IV_LEN + 4;
     if bytes.len() > MAX_SEALED_BLOB_LEN || bytes.len() < header_len + ANDROID_GCM_TAG_LEN {
         return Err(HalError::Key("corrupt android sealed blob length".into()));
@@ -254,7 +281,10 @@ fn decode_sealed_blob(bytes: &[u8]) -> Result<(&[u8], &[u8]), HalError> {
     if ct_len < ANDROID_GCM_TAG_LEN || header_len.checked_add(ct_len) != Some(bytes.len()) {
         return Err(HalError::Key("corrupt android sealed blob ct len".into()));
     }
-    Ok((&bytes[iv_start..iv_end], &bytes[header_len..]))
+    let iv: [u8; ANDROID_GCM_IV_LEN] = bytes[iv_start..iv_end]
+        .try_into()
+        .map_err(|_| HalError::Key("invalid android sealed blob iv".into()))?;
+    AndroidGcmSealed::from_parts(iv, bytes[header_len..].to_vec())
 }
 
 fn read_blob_file(parent: &File, name: &OsStr) -> Result<Option<Vec<u8>>, HalError> {
@@ -299,10 +329,12 @@ fn read_blob_file(parent: &File, name: &OsStr) -> Result<Option<Vec<u8>>, HalErr
     Ok(Some(buf))
 }
 
-fn jni_encrypt(alias: &str, aad: &[u8], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>), HalError> {
-    let rt = ANDROID_RUNTIME
-        .get()
-        .ok_or_else(|| HalError::Key("android keystore JNI not initialized".into()))?;
+fn jni_encrypt(
+    rt: &'static AndroidKeyHostRuntime,
+    alias: &str,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<AndroidGcmSealed, HalError> {
     let mut env = rt
         .jvm
         .attach_current_thread()
@@ -369,24 +401,22 @@ fn jni_encrypt(alias: &str, aad: &[u8], plaintext: &[u8]) -> Result<(Vec<u8>, Ve
     let bytes = env
         .convert_byte_array(&out_arr)
         .map_err(|_| HalError::Key("android encrypt array read failed".into()))?;
-    if bytes.len() <= ANDROID_GCM_IV_LEN {
+    if bytes.len() < ANDROID_GCM_IV_LEN + ANDROID_GCM_TAG_LEN {
         return Err(HalError::Key("android encrypt output truncated".into()));
     }
-    Ok((
-        bytes[..ANDROID_GCM_IV_LEN].to_vec(),
-        bytes[ANDROID_GCM_IV_LEN..].to_vec(),
-    ))
+    let iv: [u8; ANDROID_GCM_IV_LEN] = bytes[..ANDROID_GCM_IV_LEN]
+        .try_into()
+        .map_err(|_| HalError::Key("android encrypt invalid iv".into()))?;
+    AndroidGcmSealed::from_parts(iv, bytes[ANDROID_GCM_IV_LEN..].to_vec())
 }
 
 fn jni_decrypt(
+    rt: &'static AndroidKeyHostRuntime,
     alias: &str,
     aad: &[u8],
-    iv: &[u8],
+    iv: &[u8; ANDROID_GCM_IV_LEN],
     ciphertext: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, HalError> {
-    let rt = ANDROID_RUNTIME
-        .get()
-        .ok_or_else(|| HalError::Key("android keystore JNI not initialized".into()))?;
     let mut env = rt
         .jvm
         .attach_current_thread()
@@ -446,10 +476,7 @@ fn jni_decrypt(
     Ok(plain)
 }
 
-fn jni_delete(alias: &str) -> Result<(), HalError> {
-    let rt = ANDROID_RUNTIME
-        .get()
-        .ok_or_else(|| HalError::Key("android keystore JNI not initialized".into()))?;
+fn jni_delete(rt: &'static AndroidKeyHostRuntime, alias: &str) -> Result<(), HalError> {
     let mut env = rt
         .jvm
         .attach_current_thread()

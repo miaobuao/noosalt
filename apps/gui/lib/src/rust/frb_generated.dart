@@ -219,9 +219,8 @@ abstract class GuiBridgeLibApi extends BaseApi {
   Future<InvitationCreatedDto> crateApiMembersCreateInvitation({
     required BigInt nodeId,
     required BigInt pid,
-    required MemberRoleDto role,
-    String? expectedUserHex,
-    int? maxUses,
+    required GrantableRoleDto role,
+    required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
   });
 
@@ -499,8 +498,7 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required String action,
     required String targetAppId,
     String? targetSourceSpaceHex,
-    BindingScopeDto? saveBindingScope,
-    BindingMatchKindDto? saveBindingMatchKind,
+    SaveBindingSpecDto? saveBinding,
   });
 
   Future<OpenTargetDto> crateApiSysCommitSaveAs({
@@ -1756,9 +1754,8 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   Future<InvitationCreatedDto> crateApiMembersCreateInvitation({
     required BigInt nodeId,
     required BigInt pid,
-    required MemberRoleDto role,
-    String? expectedUserHex,
-    int? maxUses,
+    required GrantableRoleDto role,
+    required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
   }) {
     return handler.executeNormal(
@@ -1767,9 +1764,8 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(nodeId, serializer);
           sse_encode_u_64(pid, serializer);
-          sse_encode_member_role_dto(role, serializer);
-          sse_encode_opt_String(expectedUserHex, serializer);
-          sse_encode_opt_box_autoadd_u_32(maxUses, serializer);
+          sse_encode_grantable_role_dto(role, serializer);
+          sse_encode_box_autoadd_grant_audience_spec_dto(audience, serializer);
           sse_encode_opt_box_autoadd_u_64(expiresAtUnixSecs, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
@@ -1783,14 +1779,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           decodeErrorData: sse_decode_client_error_dto,
         ),
         constMeta: kCrateApiMembersCreateInvitationConstMeta,
-        argValues: [
-          nodeId,
-          pid,
-          role,
-          expectedUserHex,
-          maxUses,
-          expiresAtUnixSecs,
-        ],
+        argValues: [nodeId, pid, role, audience, expiresAtUnixSecs],
         apiImpl: this,
       ),
     );
@@ -1799,14 +1788,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   TaskConstMeta get kCrateApiMembersCreateInvitationConstMeta =>
       const TaskConstMeta(
         debugName: "members_create_invitation",
-        argNames: [
-          "nodeId",
-          "pid",
-          "role",
-          "expectedUserHex",
-          "maxUses",
-          "expiresAtUnixSecs",
-        ],
+        argNames: ["nodeId", "pid", "role", "audience", "expiresAtUnixSecs"],
       );
 
   @override
@@ -3454,8 +3436,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     required String action,
     required String targetAppId,
     String? targetSourceSpaceHex,
-    BindingScopeDto? saveBindingScope,
-    BindingMatchKindDto? saveBindingMatchKind,
+    SaveBindingSpecDto? saveBinding,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -3468,12 +3449,8 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           sse_encode_String(action, serializer);
           sse_encode_String(targetAppId, serializer);
           sse_encode_opt_String(targetSourceSpaceHex, serializer);
-          sse_encode_opt_box_autoadd_binding_scope_dto(
-            saveBindingScope,
-            serializer,
-          );
-          sse_encode_opt_box_autoadd_binding_match_kind_dto(
-            saveBindingMatchKind,
+          sse_encode_opt_box_autoadd_save_binding_spec_dto(
+            saveBinding,
             serializer,
           );
           pdeCallFfi(
@@ -3496,8 +3473,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           action,
           targetAppId,
           targetSourceSpaceHex,
-          saveBindingScope,
-          saveBindingMatchKind,
+          saveBinding,
         ],
         apiImpl: this,
       ),
@@ -3514,8 +3490,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       "action",
       "targetAppId",
       "targetSourceSpaceHex",
-      "saveBindingScope",
-      "saveBindingMatchKind",
+      "saveBinding",
     ],
   );
 
@@ -4788,20 +4763,37 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  AccountIdentityDto dco_decode_account_identity_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return AccountIdentityDto(
+      userHex: dco_decode_String(arr[0]),
+      deviceHex: dco_decode_String(arr[1]),
+    );
+  }
+
+  @protected
+  AccountNodeStateKindDto dco_decode_account_node_state_kind_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return AccountNodeStateKindDto.values[raw as int];
+  }
+
+  @protected
   AccountSessionDto dco_decode_account_session_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return AccountSessionDto(
       accountId: dco_decode_String(arr[0]),
       label: dco_decode_opt_String(arr[1]),
-      userHex: dco_decode_opt_String(arr[2]),
-      deviceHex: dco_decode_opt_String(arr[3]),
+      identity: dco_decode_opt_box_autoadd_account_identity_dto(arr[2]),
+      nodeState: dco_decode_account_node_state_kind_dto(arr[3]),
       nodeId: dco_decode_opt_box_autoadd_u_64(arr[4]),
-      openErrorCode: dco_decode_opt_box_autoadd_client_error_code_dto(arr[5]),
-      openError: dco_decode_opt_String(arr[6]),
-      createdAtMs: dco_decode_u_64(arr[7]),
+      openError: dco_decode_opt_box_autoadd_client_error_dto(arr[5]),
+      createdAtMs: dco_decode_u_64(arr[6]),
     );
   }
 
@@ -4816,6 +4808,18 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       activeAccountId: dco_decode_String(arr[1]),
       accounts: dco_decode_list_account_session_dto(arr[2]),
       preferences: dco_decode_client_preferences_dto(arr[3]),
+    );
+  }
+
+  @protected
+  ActiveOpenPreferenceDto dco_decode_active_open_preference_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return ActiveOpenPreferenceDto(
+      scope: dco_decode_binding_scope_dto(arr[0]),
+      target: dco_decode_package_target_dto(arr[1]),
     );
   }
 
@@ -4849,14 +4853,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   ApproverPairingDto dco_decode_approver_pairing_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
     return ApproverPairingDto(
       ceremonyHex: dco_decode_String(arr[0]),
       phase: dco_decode_approver_pairing_phase_dto(arr[1]),
-      verified: dco_decode_bool(arr[2]),
-      candidateUserHex: dco_decode_opt_String(arr[3]),
-      candidateDeviceHex: dco_decode_opt_String(arr[4]),
+      candidate: dco_decode_opt_box_autoadd_pairing_candidate_dto(arr[2]),
     );
   }
 
@@ -4864,6 +4866,18 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   ApproverPairingPhaseDto dco_decode_approver_pairing_phase_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return ApproverPairingPhaseDto.values[raw as int];
+  }
+
+  @protected
+  BinaryAttachmentDto dco_decode_binary_attachment_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return BinaryAttachmentDto(
+      key: dco_decode_String(arr[0]),
+      payload: dco_decode_list_prim_u_8_strict(arr[1]),
+    );
   }
 
   @protected
@@ -4901,29 +4915,31 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
-  BindingMatchKindDto dco_decode_box_autoadd_binding_match_kind_dto(
-    dynamic raw,
-  ) {
+  AccountIdentityDto dco_decode_box_autoadd_account_identity_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
-    return dco_decode_binding_match_kind_dto(raw);
+    return dco_decode_account_identity_dto(raw);
   }
 
   @protected
-  BindingScopeDto dco_decode_box_autoadd_binding_scope_dto(dynamic raw) {
+  ActiveOpenPreferenceDto dco_decode_box_autoadd_active_open_preference_dto(
+    dynamic raw,
+  ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
-    return dco_decode_binding_scope_dto(raw);
+    return dco_decode_active_open_preference_dto(raw);
+  }
+
+  @protected
+  BinaryAttachmentDto dco_decode_box_autoadd_binary_attachment_dto(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_binary_attachment_dto(raw);
   }
 
   @protected
   bool dco_decode_box_autoadd_bool(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as bool;
-  }
-
-  @protected
-  ClientErrorCodeDto dco_decode_box_autoadd_client_error_code_dto(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return dco_decode_client_error_code_dto(raw);
   }
 
   @protected
@@ -4947,6 +4963,14 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  GrantAudienceSpecDto dco_decode_box_autoadd_grant_audience_spec_dto(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_grant_audience_spec_dto(raw);
+  }
+
+  @protected
   int dco_decode_box_autoadd_i_32(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as int;
@@ -4959,9 +4983,35 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  MemberRoleDto dco_decode_box_autoadd_member_role_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_member_role_dto(raw);
+  }
+
+  @protected
   OpenTargetDto dco_decode_box_autoadd_open_target_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_open_target_dto(raw);
+  }
+
+  @protected
+  PackageTargetDto dco_decode_box_autoadd_package_target_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_package_target_dto(raw);
+  }
+
+  @protected
+  PairingCandidateDto dco_decode_box_autoadd_pairing_candidate_dto(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_pairing_candidate_dto(raw);
+  }
+
+  @protected
+  SaveBindingSpecDto dco_decode_box_autoadd_save_binding_spec_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_save_binding_spec_dto(raw);
   }
 
   @protected
@@ -5070,15 +5120,20 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   DeviceInfoDto dco_decode_device_info_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return DeviceInfoDto(
       deviceHex: dco_decode_String(arr[0]),
       endpointHex: dco_decode_String(arr[1]),
       isLocal: dco_decode_bool(arr[2]),
-      isManagementHost: dco_decode_bool(arr[3]),
-      isRetired: dco_decode_bool(arr[4]),
+      status: dco_decode_device_status_dto(arr[3]),
     );
+  }
+
+  @protected
+  DeviceStatusDto dco_decode_device_status_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return DeviceStatusDto.values[raw as int];
   }
 
   @protected
@@ -5158,6 +5213,31 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   GrantAudienceDto dco_decode_grant_audience_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return GrantAudienceDto.values[raw as int];
+  }
+
+  @protected
+  GrantAudienceSpecDto dco_decode_grant_audience_spec_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return GrantAudienceSpecDto(
+      kind: dco_decode_grant_audience_dto(arr[0]),
+      targetUserHex: dco_decode_opt_String(arr[1]),
+      maxUses: dco_decode_opt_box_autoadd_u_32(arr[2]),
+    );
+  }
+
+  @protected
+  GrantLifecycleDto dco_decode_grant_lifecycle_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return GrantLifecycleDto.values[raw as int];
+  }
+
+  @protected
+  GrantableRoleDto dco_decode_grantable_role_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return GrantableRoleDto.values[raw as int];
   }
 
   @protected
@@ -5423,36 +5503,25 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
-  LockStateDto dco_decode_lock_state_dto(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return LockStateDto.values[raw as int];
-  }
-
-  @protected
   ManagementActionResultDto dco_decode_management_action_result_dto(
     dynamic raw,
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
-    return ManagementActionResultDto(
-      executed: dco_decode_bool(arr[0]),
-      controlHex: dco_decode_opt_String(arr[1]),
-      operationHex: dco_decode_opt_String(arr[2]),
-    );
+    if (arr.length != 1)
+      throw Exception('unexpected arr length: expect 1 but see ${arr.length}');
+    return ManagementActionResultDto(controlHex: dco_decode_String(arr[0]));
   }
 
   @protected
   MemberDto dco_decode_member_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
     return MemberDto(
       userHex: dco_decode_String(arr[0]),
       role: dco_decode_member_role_dto(arr[1]),
-      isOwner: dco_decode_bool(arr[2]),
     );
   }
 
@@ -5463,17 +5532,22 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  NodeIdentityStateDto dco_decode_node_identity_state_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return NodeIdentityStateDto.values[raw as int];
+  }
+
+  @protected
   NodeInitDto dco_decode_node_init_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return NodeInitDto(
       storeHex: dco_decode_String(arr[0]),
       userHex: dco_decode_String(arr[1]),
       deviceHex: dco_decode_String(arr[2]),
       endpointHex: dco_decode_String(arr[3]),
-      recoveryOut: dco_decode_opt_String(arr[4]),
     );
   }
 
@@ -5486,7 +5560,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     return NodeStatusDto(
       nodeId: dco_decode_u_64(arr[0]),
       storeHex: dco_decode_String(arr[1]),
-      lockState: dco_decode_lock_state_dto(arr[2]),
+      identityState: dco_decode_node_identity_state_dto(arr[2]),
       userHex: dco_decode_opt_String(arr[3]),
       deviceHex: dco_decode_opt_String(arr[4]),
       endpointHex: dco_decode_String(arr[5]),
@@ -5529,8 +5603,8 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   OpenResolutionDto dco_decode_open_resolution_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 13)
-      throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
+    if (arr.length != 10)
+      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
     return OpenResolutionDto(
       path: dco_decode_String(arr[0]),
       fileName: dco_decode_String(arr[1]),
@@ -5539,12 +5613,9 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       action: dco_decode_String(arr[4]),
       writable: dco_decode_bool(arr[5]),
       decision: dco_decode_open_decision_dto(arr[6]),
-      autoAppId: dco_decode_opt_String(arr[7]),
-      autoSourceSpaceHex: dco_decode_opt_String(arr[8]),
-      activePrefScope: dco_decode_opt_box_autoadd_binding_scope_dto(arr[9]),
-      activePrefAppId: dco_decode_opt_String(arr[10]),
-      activePrefSourceSpaceHex: dco_decode_opt_String(arr[11]),
-      candidates: dco_decode_list_open_handler_candidate_dto(arr[12]),
+      autoTarget: dco_decode_opt_box_autoadd_package_target_dto(arr[7]),
+      activePref: dco_decode_opt_box_autoadd_active_open_preference_dto(arr[8]),
+      candidates: dco_decode_list_open_handler_candidate_dto(arr[9]),
     );
   }
 
@@ -5572,35 +5643,38 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
-  BindingMatchKindDto? dco_decode_opt_box_autoadd_binding_match_kind_dto(
+  AccountIdentityDto? dco_decode_opt_box_autoadd_account_identity_dto(
     dynamic raw,
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null
         ? null
-        : dco_decode_box_autoadd_binding_match_kind_dto(raw);
+        : dco_decode_box_autoadd_account_identity_dto(raw);
   }
 
   @protected
-  BindingScopeDto? dco_decode_opt_box_autoadd_binding_scope_dto(dynamic raw) {
+  ActiveOpenPreferenceDto?
+  dco_decode_opt_box_autoadd_active_open_preference_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
-    return raw == null ? null : dco_decode_box_autoadd_binding_scope_dto(raw);
+    return raw == null
+        ? null
+        : dco_decode_box_autoadd_active_open_preference_dto(raw);
+  }
+
+  @protected
+  BinaryAttachmentDto? dco_decode_opt_box_autoadd_binary_attachment_dto(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null
+        ? null
+        : dco_decode_box_autoadd_binary_attachment_dto(raw);
   }
 
   @protected
   bool? dco_decode_opt_box_autoadd_bool(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_bool(raw);
-  }
-
-  @protected
-  ClientErrorCodeDto? dco_decode_opt_box_autoadd_client_error_code_dto(
-    dynamic raw,
-  ) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return raw == null
-        ? null
-        : dco_decode_box_autoadd_client_error_code_dto(raw);
   }
 
   @protected
@@ -5636,9 +5710,41 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  MemberRoleDto? dco_decode_opt_box_autoadd_member_role_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_member_role_dto(raw);
+  }
+
+  @protected
   OpenTargetDto? dco_decode_opt_box_autoadd_open_target_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_open_target_dto(raw);
+  }
+
+  @protected
+  PackageTargetDto? dco_decode_opt_box_autoadd_package_target_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_package_target_dto(raw);
+  }
+
+  @protected
+  PairingCandidateDto? dco_decode_opt_box_autoadd_pairing_candidate_dto(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null
+        ? null
+        : dco_decode_box_autoadd_pairing_candidate_dto(raw);
+  }
+
+  @protected
+  SaveBindingSpecDto? dco_decode_opt_box_autoadd_save_binding_spec_dto(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null
+        ? null
+        : dco_decode_box_autoadd_save_binding_spec_dto(raw);
   }
 
   @protected
@@ -5728,6 +5834,18 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  PackageTargetDto dco_decode_package_target_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return PackageTargetDto(
+      appId: dco_decode_String(arr[0]),
+      sourceSpaceHex: dco_decode_opt_String(arr[1]),
+    );
+  }
+
+  @protected
   PackageUninstallOutcomeDto dco_decode_package_uninstall_outcome_dto(
     dynamic raw,
   ) {
@@ -5738,6 +5856,18 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     return PackageUninstallOutcomeDto(
       removed: dco_decode_bool(arr[0]),
       killedPids: dco_decode_list_prim_u_64_strict(arr[1]),
+    );
+  }
+
+  @protected
+  PairingCandidateDto dco_decode_pairing_candidate_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return PairingCandidateDto(
+      userHex: dco_decode_String(arr[0]),
+      deviceHex: dco_decode_String(arr[1]),
     );
   }
 
@@ -5764,7 +5894,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       domainHex: dco_decode_String(arr[1]),
       spaceHex: dco_decode_opt_String(arr[2]),
       hintSpaceName: dco_decode_opt_String(arr[3]),
-      role: dco_decode_member_role_dto(arr[4]),
+      role: dco_decode_grantable_role_dto(arr[4]),
       includeHistory: dco_decode_bool(arr[5]),
       phase: dco_decode_invitation_phase_dto(arr[6]),
       expiresAtUnixSecs: dco_decode_opt_box_autoadd_u_64(arr[7]),
@@ -5842,15 +5972,26 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  SaveBindingSpecDto dco_decode_save_binding_spec_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return SaveBindingSpecDto(
+      scope: dco_decode_binding_scope_dto(arr[0]),
+      matchKind: dco_decode_binding_match_kind_dto(arr[1]),
+    );
+  }
+
+  @protected
   ServiceCallResponseDto dco_decode_service_call_response_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
     return ServiceCallResponseDto(
       resultJson: dco_decode_String(arr[0]),
-      binaryPayload: dco_decode_opt_list_prim_u_8_strict(arr[1]),
-      binaryKey: dco_decode_opt_String(arr[2]),
+      binary: dco_decode_opt_box_autoadd_binary_attachment_dto(arr[1]),
     );
   }
 
@@ -5959,23 +6100,21 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   SpaceGrantDto dco_decode_space_grant_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 14)
-      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
+    if (arr.length != 12)
+      throw Exception('unexpected arr length: expect 12 but see ${arr.length}');
     return SpaceGrantDto(
       grantIdHex: dco_decode_String(arr[0]),
       domainHex: dco_decode_String(arr[1]),
       spaceHex: dco_decode_opt_String(arr[2]),
       issuerHex: dco_decode_String(arr[3]),
-      role: dco_decode_member_role_dto(arr[4]),
+      role: dco_decode_grantable_role_dto(arr[4]),
       includeHistory: dco_decode_bool(arr[5]),
       audienceKind: dco_decode_grant_audience_dto(arr[6]),
       targetUserHex: dco_decode_opt_String(arr[7]),
       maxUses: dco_decode_opt_box_autoadd_u_32(arr[8]),
       expiresAtUnixSecs: dco_decode_opt_box_autoadd_u_64(arr[9]),
       uses: dco_decode_u_32(arr[10]),
-      revoked: dco_decode_bool(arr[11]),
-      expired: dco_decode_bool(arr[12]),
-      exhausted: dco_decode_bool(arr[13]),
+      lifecycle: dco_decode_grant_lifecycle_dto(arr[11]),
     );
   }
 
@@ -5991,7 +6130,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       rootResourceHex: dco_decode_String(arr[2]),
       name: dco_decode_String(arr[3]),
       ownerHex: dco_decode_String(arr[4]),
-      role: dco_decode_member_role_dto(arr[5]),
+      role: dco_decode_opt_box_autoadd_member_role_dto(arr[5]),
       memberCount: dco_decode_u_64(arr[6]),
       cryptoReady: dco_decode_bool(arr[7]),
       isPersonal: dco_decode_bool(arr[8]),
@@ -6302,27 +6441,46 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  AccountIdentityDto sse_decode_account_identity_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_userHex = sse_decode_String(deserializer);
+    var var_deviceHex = sse_decode_String(deserializer);
+    return AccountIdentityDto(userHex: var_userHex, deviceHex: var_deviceHex);
+  }
+
+  @protected
+  AccountNodeStateKindDto sse_decode_account_node_state_kind_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return AccountNodeStateKindDto.values[inner];
+  }
+
+  @protected
   AccountSessionDto sse_decode_account_session_dto(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_accountId = sse_decode_String(deserializer);
     var var_label = sse_decode_opt_String(deserializer);
-    var var_userHex = sse_decode_opt_String(deserializer);
-    var var_deviceHex = sse_decode_opt_String(deserializer);
-    var var_nodeId = sse_decode_opt_box_autoadd_u_64(deserializer);
-    var var_openErrorCode = sse_decode_opt_box_autoadd_client_error_code_dto(
+    var var_identity = sse_decode_opt_box_autoadd_account_identity_dto(
       deserializer,
     );
-    var var_openError = sse_decode_opt_String(deserializer);
+    var var_nodeState = sse_decode_account_node_state_kind_dto(deserializer);
+    var var_nodeId = sse_decode_opt_box_autoadd_u_64(deserializer);
+    var var_openError = sse_decode_opt_box_autoadd_client_error_dto(
+      deserializer,
+    );
     var var_createdAtMs = sse_decode_u_64(deserializer);
     return AccountSessionDto(
       accountId: var_accountId,
       label: var_label,
-      userHex: var_userHex,
-      deviceHex: var_deviceHex,
+      identity: var_identity,
+      nodeState: var_nodeState,
       nodeId: var_nodeId,
-      openErrorCode: var_openErrorCode,
       openError: var_openError,
       createdAtMs: var_createdAtMs,
     );
@@ -6343,6 +6501,16 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       accounts: var_accounts,
       preferences: var_preferences,
     );
+  }
+
+  @protected
+  ActiveOpenPreferenceDto sse_decode_active_open_preference_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_scope = sse_decode_binding_scope_dto(deserializer);
+    var var_target = sse_decode_package_target_dto(deserializer);
+    return ActiveOpenPreferenceDto(scope: var_scope, target: var_target);
   }
 
   @protected
@@ -6376,15 +6544,13 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_ceremonyHex = sse_decode_String(deserializer);
     var var_phase = sse_decode_approver_pairing_phase_dto(deserializer);
-    var var_verified = sse_decode_bool(deserializer);
-    var var_candidateUserHex = sse_decode_opt_String(deserializer);
-    var var_candidateDeviceHex = sse_decode_opt_String(deserializer);
+    var var_candidate = sse_decode_opt_box_autoadd_pairing_candidate_dto(
+      deserializer,
+    );
     return ApproverPairingDto(
       ceremonyHex: var_ceremonyHex,
       phase: var_phase,
-      verified: var_verified,
-      candidateUserHex: var_candidateUserHex,
-      candidateDeviceHex: var_candidateDeviceHex,
+      candidate: var_candidate,
     );
   }
 
@@ -6395,6 +6561,16 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_i_32(deserializer);
     return ApproverPairingPhaseDto.values[inner];
+  }
+
+  @protected
+  BinaryAttachmentDto sse_decode_binary_attachment_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_key = sse_decode_String(deserializer);
+    var var_payload = sse_decode_list_prim_u_8_strict(deserializer);
+    return BinaryAttachmentDto(key: var_key, payload: var_payload);
   }
 
   @protected
@@ -6439,33 +6615,33 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
-  BindingMatchKindDto sse_decode_box_autoadd_binding_match_kind_dto(
+  AccountIdentityDto sse_decode_box_autoadd_account_identity_dto(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    return (sse_decode_binding_match_kind_dto(deserializer));
+    return (sse_decode_account_identity_dto(deserializer));
   }
 
   @protected
-  BindingScopeDto sse_decode_box_autoadd_binding_scope_dto(
+  ActiveOpenPreferenceDto sse_decode_box_autoadd_active_open_preference_dto(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    return (sse_decode_binding_scope_dto(deserializer));
+    return (sse_decode_active_open_preference_dto(deserializer));
+  }
+
+  @protected
+  BinaryAttachmentDto sse_decode_box_autoadd_binary_attachment_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_binary_attachment_dto(deserializer));
   }
 
   @protected
   bool sse_decode_box_autoadd_bool(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_bool(deserializer));
-  }
-
-  @protected
-  ClientErrorCodeDto sse_decode_box_autoadd_client_error_code_dto(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    return (sse_decode_client_error_code_dto(deserializer));
   }
 
   @protected
@@ -6493,6 +6669,14 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  GrantAudienceSpecDto sse_decode_box_autoadd_grant_audience_spec_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_grant_audience_spec_dto(deserializer));
+  }
+
+  @protected
   int sse_decode_box_autoadd_i_32(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_i_32(deserializer));
@@ -6507,11 +6691,43 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  MemberRoleDto sse_decode_box_autoadd_member_role_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_member_role_dto(deserializer));
+  }
+
+  @protected
   OpenTargetDto sse_decode_box_autoadd_open_target_dto(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_open_target_dto(deserializer));
+  }
+
+  @protected
+  PackageTargetDto sse_decode_box_autoadd_package_target_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_package_target_dto(deserializer));
+  }
+
+  @protected
+  PairingCandidateDto sse_decode_box_autoadd_pairing_candidate_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_pairing_candidate_dto(deserializer));
+  }
+
+  @protected
+  SaveBindingSpecDto sse_decode_box_autoadd_save_binding_spec_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_save_binding_spec_dto(deserializer));
   }
 
   @protected
@@ -6630,15 +6846,20 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_deviceHex = sse_decode_String(deserializer);
     var var_endpointHex = sse_decode_String(deserializer);
     var var_isLocal = sse_decode_bool(deserializer);
-    var var_isManagementHost = sse_decode_bool(deserializer);
-    var var_isRetired = sse_decode_bool(deserializer);
+    var var_status = sse_decode_device_status_dto(deserializer);
     return DeviceInfoDto(
       deviceHex: var_deviceHex,
       endpointHex: var_endpointHex,
       isLocal: var_isLocal,
-      isManagementHost: var_isManagementHost,
-      isRetired: var_isRetired,
+      status: var_status,
     );
+  }
+
+  @protected
+  DeviceStatusDto sse_decode_device_status_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return DeviceStatusDto.values[inner];
   }
 
   @protected
@@ -6738,6 +6959,37 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_i_32(deserializer);
     return GrantAudienceDto.values[inner];
+  }
+
+  @protected
+  GrantAudienceSpecDto sse_decode_grant_audience_spec_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_kind = sse_decode_grant_audience_dto(deserializer);
+    var var_targetUserHex = sse_decode_opt_String(deserializer);
+    var var_maxUses = sse_decode_opt_box_autoadd_u_32(deserializer);
+    return GrantAudienceSpecDto(
+      kind: var_kind,
+      targetUserHex: var_targetUserHex,
+      maxUses: var_maxUses,
+    );
+  }
+
+  @protected
+  GrantLifecycleDto sse_decode_grant_lifecycle_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return GrantLifecycleDto.values[inner];
+  }
+
+  @protected
+  GrantableRoleDto sse_decode_grantable_role_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return GrantableRoleDto.values[inner];
   }
 
   @protected
@@ -7219,25 +7471,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
-  LockStateDto sse_decode_lock_state_dto(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var inner = sse_decode_i_32(deserializer);
-    return LockStateDto.values[inner];
-  }
-
-  @protected
   ManagementActionResultDto sse_decode_management_action_result_dto(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_executed = sse_decode_bool(deserializer);
-    var var_controlHex = sse_decode_opt_String(deserializer);
-    var var_operationHex = sse_decode_opt_String(deserializer);
-    return ManagementActionResultDto(
-      executed: var_executed,
-      controlHex: var_controlHex,
-      operationHex: var_operationHex,
-    );
+    var var_controlHex = sse_decode_String(deserializer);
+    return ManagementActionResultDto(controlHex: var_controlHex);
   }
 
   @protected
@@ -7245,12 +7484,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_userHex = sse_decode_String(deserializer);
     var var_role = sse_decode_member_role_dto(deserializer);
-    var var_isOwner = sse_decode_bool(deserializer);
-    return MemberDto(
-      userHex: var_userHex,
-      role: var_role,
-      isOwner: var_isOwner,
-    );
+    return MemberDto(userHex: var_userHex, role: var_role);
   }
 
   @protected
@@ -7261,19 +7495,26 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  NodeIdentityStateDto sse_decode_node_identity_state_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return NodeIdentityStateDto.values[inner];
+  }
+
+  @protected
   NodeInitDto sse_decode_node_init_dto(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_storeHex = sse_decode_String(deserializer);
     var var_userHex = sse_decode_String(deserializer);
     var var_deviceHex = sse_decode_String(deserializer);
     var var_endpointHex = sse_decode_String(deserializer);
-    var var_recoveryOut = sse_decode_opt_String(deserializer);
     return NodeInitDto(
       storeHex: var_storeHex,
       userHex: var_userHex,
       deviceHex: var_deviceHex,
       endpointHex: var_endpointHex,
-      recoveryOut: var_recoveryOut,
     );
   }
 
@@ -7282,7 +7523,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_nodeId = sse_decode_u_64(deserializer);
     var var_storeHex = sse_decode_String(deserializer);
-    var var_lockState = sse_decode_lock_state_dto(deserializer);
+    var var_identityState = sse_decode_node_identity_state_dto(deserializer);
     var var_userHex = sse_decode_opt_String(deserializer);
     var var_deviceHex = sse_decode_opt_String(deserializer);
     var var_endpointHex = sse_decode_String(deserializer);
@@ -7290,7 +7531,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     return NodeStatusDto(
       nodeId: var_nodeId,
       storeHex: var_storeHex,
-      lockState: var_lockState,
+      identityState: var_identityState,
       userHex: var_userHex,
       deviceHex: var_deviceHex,
       endpointHex: var_endpointHex,
@@ -7353,13 +7594,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_action = sse_decode_String(deserializer);
     var var_writable = sse_decode_bool(deserializer);
     var var_decision = sse_decode_open_decision_dto(deserializer);
-    var var_autoAppId = sse_decode_opt_String(deserializer);
-    var var_autoSourceSpaceHex = sse_decode_opt_String(deserializer);
-    var var_activePrefScope = sse_decode_opt_box_autoadd_binding_scope_dto(
+    var var_autoTarget = sse_decode_opt_box_autoadd_package_target_dto(
       deserializer,
     );
-    var var_activePrefAppId = sse_decode_opt_String(deserializer);
-    var var_activePrefSourceSpaceHex = sse_decode_opt_String(deserializer);
+    var var_activePref = sse_decode_opt_box_autoadd_active_open_preference_dto(
+      deserializer,
+    );
     var var_candidates = sse_decode_list_open_handler_candidate_dto(
       deserializer,
     );
@@ -7371,11 +7611,8 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       action: var_action,
       writable: var_writable,
       decision: var_decision,
-      autoAppId: var_autoAppId,
-      autoSourceSpaceHex: var_autoSourceSpaceHex,
-      activePrefScope: var_activePrefScope,
-      activePrefAppId: var_activePrefAppId,
-      activePrefSourceSpaceHex: var_activePrefSourceSpaceHex,
+      autoTarget: var_autoTarget,
+      activePref: var_activePref,
       candidates: var_candidates,
     );
   }
@@ -7413,26 +7650,40 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
-  BindingMatchKindDto? sse_decode_opt_box_autoadd_binding_match_kind_dto(
+  AccountIdentityDto? sse_decode_opt_box_autoadd_account_identity_dto(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
     if (sse_decode_bool(deserializer)) {
-      return (sse_decode_box_autoadd_binding_match_kind_dto(deserializer));
+      return (sse_decode_box_autoadd_account_identity_dto(deserializer));
     } else {
       return null;
     }
   }
 
   @protected
-  BindingScopeDto? sse_decode_opt_box_autoadd_binding_scope_dto(
+  ActiveOpenPreferenceDto?
+  sse_decode_opt_box_autoadd_active_open_preference_dto(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
     if (sse_decode_bool(deserializer)) {
-      return (sse_decode_box_autoadd_binding_scope_dto(deserializer));
+      return (sse_decode_box_autoadd_active_open_preference_dto(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  BinaryAttachmentDto? sse_decode_opt_box_autoadd_binary_attachment_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_binary_attachment_dto(deserializer));
     } else {
       return null;
     }
@@ -7444,19 +7695,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_bool(deserializer));
-    } else {
-      return null;
-    }
-  }
-
-  @protected
-  ClientErrorCodeDto? sse_decode_opt_box_autoadd_client_error_code_dto(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-
-    if (sse_decode_bool(deserializer)) {
-      return (sse_decode_box_autoadd_client_error_code_dto(deserializer));
     } else {
       return null;
     }
@@ -7513,6 +7751,19 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  MemberRoleDto? sse_decode_opt_box_autoadd_member_role_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_member_role_dto(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   OpenTargetDto? sse_decode_opt_box_autoadd_open_target_dto(
     SseDeserializer deserializer,
   ) {
@@ -7520,6 +7771,45 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_open_target_dto(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  PackageTargetDto? sse_decode_opt_box_autoadd_package_target_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_package_target_dto(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  PairingCandidateDto? sse_decode_opt_box_autoadd_pairing_candidate_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_pairing_candidate_dto(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  SaveBindingSpecDto? sse_decode_opt_box_autoadd_save_binding_spec_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_save_binding_spec_dto(deserializer));
     } else {
       return null;
     }
@@ -7660,6 +7950,17 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  PackageTargetDto sse_decode_package_target_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_appId = sse_decode_String(deserializer);
+    var var_sourceSpaceHex = sse_decode_opt_String(deserializer);
+    return PackageTargetDto(
+      appId: var_appId,
+      sourceSpaceHex: var_sourceSpaceHex,
+    );
+  }
+
+  @protected
   PackageUninstallOutcomeDto sse_decode_package_uninstall_outcome_dto(
     SseDeserializer deserializer,
   ) {
@@ -7670,6 +7971,16 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       removed: var_removed,
       killedPids: var_killedPids,
     );
+  }
+
+  @protected
+  PairingCandidateDto sse_decode_pairing_candidate_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_userHex = sse_decode_String(deserializer);
+    var var_deviceHex = sse_decode_String(deserializer);
+    return PairingCandidateDto(userHex: var_userHex, deviceHex: var_deviceHex);
   }
 
   @protected
@@ -7692,7 +8003,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_domainHex = sse_decode_String(deserializer);
     var var_spaceHex = sse_decode_opt_String(deserializer);
     var var_hintSpaceName = sse_decode_opt_String(deserializer);
-    var var_role = sse_decode_member_role_dto(deserializer);
+    var var_role = sse_decode_grantable_role_dto(deserializer);
     var var_includeHistory = sse_decode_bool(deserializer);
     var var_phase = sse_decode_invitation_phase_dto(deserializer);
     var var_expiresAtUnixSecs = sse_decode_opt_box_autoadd_u_64(deserializer);
@@ -7801,17 +8112,27 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  SaveBindingSpecDto sse_decode_save_binding_spec_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_scope = sse_decode_binding_scope_dto(deserializer);
+    var var_matchKind = sse_decode_binding_match_kind_dto(deserializer);
+    return SaveBindingSpecDto(scope: var_scope, matchKind: var_matchKind);
+  }
+
+  @protected
   ServiceCallResponseDto sse_decode_service_call_response_dto(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_resultJson = sse_decode_String(deserializer);
-    var var_binaryPayload = sse_decode_opt_list_prim_u_8_strict(deserializer);
-    var var_binaryKey = sse_decode_opt_String(deserializer);
+    var var_binary = sse_decode_opt_box_autoadd_binary_attachment_dto(
+      deserializer,
+    );
     return ServiceCallResponseDto(
       resultJson: var_resultJson,
-      binaryPayload: var_binaryPayload,
-      binaryKey: var_binaryKey,
+      binary: var_binary,
     );
   }
 
@@ -7930,16 +8251,14 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_domainHex = sse_decode_String(deserializer);
     var var_spaceHex = sse_decode_opt_String(deserializer);
     var var_issuerHex = sse_decode_String(deserializer);
-    var var_role = sse_decode_member_role_dto(deserializer);
+    var var_role = sse_decode_grantable_role_dto(deserializer);
     var var_includeHistory = sse_decode_bool(deserializer);
     var var_audienceKind = sse_decode_grant_audience_dto(deserializer);
     var var_targetUserHex = sse_decode_opt_String(deserializer);
     var var_maxUses = sse_decode_opt_box_autoadd_u_32(deserializer);
     var var_expiresAtUnixSecs = sse_decode_opt_box_autoadd_u_64(deserializer);
     var var_uses = sse_decode_u_32(deserializer);
-    var var_revoked = sse_decode_bool(deserializer);
-    var var_expired = sse_decode_bool(deserializer);
-    var var_exhausted = sse_decode_bool(deserializer);
+    var var_lifecycle = sse_decode_grant_lifecycle_dto(deserializer);
     return SpaceGrantDto(
       grantIdHex: var_grantIdHex,
       domainHex: var_domainHex,
@@ -7952,9 +8271,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       maxUses: var_maxUses,
       expiresAtUnixSecs: var_expiresAtUnixSecs,
       uses: var_uses,
-      revoked: var_revoked,
-      expired: var_expired,
-      exhausted: var_exhausted,
+      lifecycle: var_lifecycle,
     );
   }
 
@@ -7966,7 +8283,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_rootResourceHex = sse_decode_String(deserializer);
     var var_name = sse_decode_String(deserializer);
     var var_ownerHex = sse_decode_String(deserializer);
-    var var_role = sse_decode_member_role_dto(deserializer);
+    var var_role = sse_decode_opt_box_autoadd_member_role_dto(deserializer);
     var var_memberCount = sse_decode_u_64(deserializer);
     var var_cryptoReady = sse_decode_bool(deserializer);
     var var_isPersonal = sse_decode_bool(deserializer);
@@ -8337,6 +8654,25 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_account_identity_dto(
+    AccountIdentityDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.userHex, serializer);
+    sse_encode_String(self.deviceHex, serializer);
+  }
+
+  @protected
+  void sse_encode_account_node_state_kind_dto(
+    AccountNodeStateKindDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
   void sse_encode_account_session_dto(
     AccountSessionDto self,
     SseSerializer serializer,
@@ -8344,14 +8680,10 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.accountId, serializer);
     sse_encode_opt_String(self.label, serializer);
-    sse_encode_opt_String(self.userHex, serializer);
-    sse_encode_opt_String(self.deviceHex, serializer);
+    sse_encode_opt_box_autoadd_account_identity_dto(self.identity, serializer);
+    sse_encode_account_node_state_kind_dto(self.nodeState, serializer);
     sse_encode_opt_box_autoadd_u_64(self.nodeId, serializer);
-    sse_encode_opt_box_autoadd_client_error_code_dto(
-      self.openErrorCode,
-      serializer,
-    );
-    sse_encode_opt_String(self.openError, serializer);
+    sse_encode_opt_box_autoadd_client_error_dto(self.openError, serializer);
     sse_encode_u_64(self.createdAtMs, serializer);
   }
 
@@ -8365,6 +8697,16 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_String(self.activeAccountId, serializer);
     sse_encode_list_account_session_dto(self.accounts, serializer);
     sse_encode_client_preferences_dto(self.preferences, serializer);
+  }
+
+  @protected
+  void sse_encode_active_open_preference_dto(
+    ActiveOpenPreferenceDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_binding_scope_dto(self.scope, serializer);
+    sse_encode_package_target_dto(self.target, serializer);
   }
 
   @protected
@@ -8397,9 +8739,10 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.ceremonyHex, serializer);
     sse_encode_approver_pairing_phase_dto(self.phase, serializer);
-    sse_encode_bool(self.verified, serializer);
-    sse_encode_opt_String(self.candidateUserHex, serializer);
-    sse_encode_opt_String(self.candidateDeviceHex, serializer);
+    sse_encode_opt_box_autoadd_pairing_candidate_dto(
+      self.candidate,
+      serializer,
+    );
   }
 
   @protected
@@ -8409,6 +8752,16 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
+  void sse_encode_binary_attachment_dto(
+    BinaryAttachmentDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.key, serializer);
+    sse_encode_list_prim_u_8_strict(self.payload, serializer);
   }
 
   @protected
@@ -8450,36 +8803,36 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
-  void sse_encode_box_autoadd_binding_match_kind_dto(
-    BindingMatchKindDto self,
+  void sse_encode_box_autoadd_account_identity_dto(
+    AccountIdentityDto self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_binding_match_kind_dto(self, serializer);
+    sse_encode_account_identity_dto(self, serializer);
   }
 
   @protected
-  void sse_encode_box_autoadd_binding_scope_dto(
-    BindingScopeDto self,
+  void sse_encode_box_autoadd_active_open_preference_dto(
+    ActiveOpenPreferenceDto self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_binding_scope_dto(self, serializer);
+    sse_encode_active_open_preference_dto(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_binary_attachment_dto(
+    BinaryAttachmentDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_binary_attachment_dto(self, serializer);
   }
 
   @protected
   void sse_encode_box_autoadd_bool(bool self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_bool(self, serializer);
-  }
-
-  @protected
-  void sse_encode_box_autoadd_client_error_code_dto(
-    ClientErrorCodeDto self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_client_error_code_dto(self, serializer);
   }
 
   @protected
@@ -8510,6 +8863,15 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_box_autoadd_grant_audience_spec_dto(
+    GrantAudienceSpecDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_grant_audience_spec_dto(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_i_32(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self, serializer);
@@ -8525,12 +8887,48 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_box_autoadd_member_role_dto(
+    MemberRoleDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_member_role_dto(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_open_target_dto(
     OpenTargetDto self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_open_target_dto(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_package_target_dto(
+    PackageTargetDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_package_target_dto(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_pairing_candidate_dto(
+    PairingCandidateDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_pairing_candidate_dto(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_save_binding_spec_dto(
+    SaveBindingSpecDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_save_binding_spec_dto(self, serializer);
   }
 
   @protected
@@ -8652,8 +9050,16 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_String(self.deviceHex, serializer);
     sse_encode_String(self.endpointHex, serializer);
     sse_encode_bool(self.isLocal, serializer);
-    sse_encode_bool(self.isManagementHost, serializer);
-    sse_encode_bool(self.isRetired, serializer);
+    sse_encode_device_status_dto(self.status, serializer);
+  }
+
+  @protected
+  void sse_encode_device_status_dto(
+    DeviceStatusDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
   }
 
   @protected
@@ -8730,6 +9136,35 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_grant_audience_dto(
     GrantAudienceDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
+  void sse_encode_grant_audience_spec_dto(
+    GrantAudienceSpecDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_grant_audience_dto(self.kind, serializer);
+    sse_encode_opt_String(self.targetUserHex, serializer);
+    sse_encode_opt_box_autoadd_u_32(self.maxUses, serializer);
+  }
+
+  @protected
+  void sse_encode_grant_lifecycle_dto(
+    GrantLifecycleDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
+  void sse_encode_grantable_role_dto(
+    GrantableRoleDto self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -9150,20 +9585,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
-  void sse_encode_lock_state_dto(LockStateDto self, SseSerializer serializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.index, serializer);
-  }
-
-  @protected
   void sse_encode_management_action_result_dto(
     ManagementActionResultDto self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_bool(self.executed, serializer);
-    sse_encode_opt_String(self.controlHex, serializer);
-    sse_encode_opt_String(self.operationHex, serializer);
+    sse_encode_String(self.controlHex, serializer);
   }
 
   @protected
@@ -9171,12 +9598,20 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.userHex, serializer);
     sse_encode_member_role_dto(self.role, serializer);
-    sse_encode_bool(self.isOwner, serializer);
   }
 
   @protected
   void sse_encode_member_role_dto(
     MemberRoleDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
+  void sse_encode_node_identity_state_dto(
+    NodeIdentityStateDto self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -9190,7 +9625,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_String(self.userHex, serializer);
     sse_encode_String(self.deviceHex, serializer);
     sse_encode_String(self.endpointHex, serializer);
-    sse_encode_opt_String(self.recoveryOut, serializer);
   }
 
   @protected
@@ -9201,7 +9635,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_64(self.nodeId, serializer);
     sse_encode_String(self.storeHex, serializer);
-    sse_encode_lock_state_dto(self.lockState, serializer);
+    sse_encode_node_identity_state_dto(self.identityState, serializer);
     sse_encode_opt_String(self.userHex, serializer);
     sse_encode_opt_String(self.deviceHex, serializer);
     sse_encode_String(self.endpointHex, serializer);
@@ -9256,14 +9690,11 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_String(self.action, serializer);
     sse_encode_bool(self.writable, serializer);
     sse_encode_open_decision_dto(self.decision, serializer);
-    sse_encode_opt_String(self.autoAppId, serializer);
-    sse_encode_opt_String(self.autoSourceSpaceHex, serializer);
-    sse_encode_opt_box_autoadd_binding_scope_dto(
-      self.activePrefScope,
+    sse_encode_opt_box_autoadd_package_target_dto(self.autoTarget, serializer);
+    sse_encode_opt_box_autoadd_active_open_preference_dto(
+      self.activePref,
       serializer,
     );
-    sse_encode_opt_String(self.activePrefAppId, serializer);
-    sse_encode_opt_String(self.activePrefSourceSpaceHex, serializer);
     sse_encode_list_open_handler_candidate_dto(self.candidates, serializer);
   }
 
@@ -9293,28 +9724,41 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
-  void sse_encode_opt_box_autoadd_binding_match_kind_dto(
-    BindingMatchKindDto? self,
+  void sse_encode_opt_box_autoadd_account_identity_dto(
+    AccountIdentityDto? self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
     sse_encode_bool(self != null, serializer);
     if (self != null) {
-      sse_encode_box_autoadd_binding_match_kind_dto(self, serializer);
+      sse_encode_box_autoadd_account_identity_dto(self, serializer);
     }
   }
 
   @protected
-  void sse_encode_opt_box_autoadd_binding_scope_dto(
-    BindingScopeDto? self,
+  void sse_encode_opt_box_autoadd_active_open_preference_dto(
+    ActiveOpenPreferenceDto? self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
     sse_encode_bool(self != null, serializer);
     if (self != null) {
-      sse_encode_box_autoadd_binding_scope_dto(self, serializer);
+      sse_encode_box_autoadd_active_open_preference_dto(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_binary_attachment_dto(
+    BinaryAttachmentDto? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_binary_attachment_dto(self, serializer);
     }
   }
 
@@ -9325,19 +9769,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_bool(self, serializer);
-    }
-  }
-
-  @protected
-  void sse_encode_opt_box_autoadd_client_error_code_dto(
-    ClientErrorCodeDto? self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-
-    sse_encode_bool(self != null, serializer);
-    if (self != null) {
-      sse_encode_box_autoadd_client_error_code_dto(self, serializer);
     }
   }
 
@@ -9391,6 +9822,19 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_opt_box_autoadd_member_role_dto(
+    MemberRoleDto? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_member_role_dto(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_opt_box_autoadd_open_target_dto(
     OpenTargetDto? self,
     SseSerializer serializer,
@@ -9400,6 +9844,45 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_open_target_dto(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_package_target_dto(
+    PackageTargetDto? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_package_target_dto(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_pairing_candidate_dto(
+    PairingCandidateDto? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_pairing_candidate_dto(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_save_binding_spec_dto(
+    SaveBindingSpecDto? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_save_binding_spec_dto(self, serializer);
     }
   }
 
@@ -9510,6 +9993,16 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_package_target_dto(
+    PackageTargetDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.appId, serializer);
+    sse_encode_opt_String(self.sourceSpaceHex, serializer);
+  }
+
+  @protected
   void sse_encode_package_uninstall_outcome_dto(
     PackageUninstallOutcomeDto self,
     SseSerializer serializer,
@@ -9517,6 +10010,16 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_bool(self.removed, serializer);
     sse_encode_list_prim_u_64_strict(self.killedPids, serializer);
+  }
+
+  @protected
+  void sse_encode_pairing_candidate_dto(
+    PairingCandidateDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.userHex, serializer);
+    sse_encode_String(self.deviceHex, serializer);
   }
 
   @protected
@@ -9539,7 +10042,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_String(self.domainHex, serializer);
     sse_encode_opt_String(self.spaceHex, serializer);
     sse_encode_opt_String(self.hintSpaceName, serializer);
-    sse_encode_member_role_dto(self.role, serializer);
+    sse_encode_grantable_role_dto(self.role, serializer);
     sse_encode_bool(self.includeHistory, serializer);
     sse_encode_invitation_phase_dto(self.phase, serializer);
     sse_encode_opt_box_autoadd_u_64(self.expiresAtUnixSecs, serializer);
@@ -9610,14 +10113,23 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_save_binding_spec_dto(
+    SaveBindingSpecDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_binding_scope_dto(self.scope, serializer);
+    sse_encode_binding_match_kind_dto(self.matchKind, serializer);
+  }
+
+  @protected
   void sse_encode_service_call_response_dto(
     ServiceCallResponseDto self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.resultJson, serializer);
-    sse_encode_opt_list_prim_u_8_strict(self.binaryPayload, serializer);
-    sse_encode_opt_String(self.binaryKey, serializer);
+    sse_encode_opt_box_autoadd_binary_attachment_dto(self.binary, serializer);
   }
 
   @protected
@@ -9717,16 +10229,14 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_String(self.domainHex, serializer);
     sse_encode_opt_String(self.spaceHex, serializer);
     sse_encode_String(self.issuerHex, serializer);
-    sse_encode_member_role_dto(self.role, serializer);
+    sse_encode_grantable_role_dto(self.role, serializer);
     sse_encode_bool(self.includeHistory, serializer);
     sse_encode_grant_audience_dto(self.audienceKind, serializer);
     sse_encode_opt_String(self.targetUserHex, serializer);
     sse_encode_opt_box_autoadd_u_32(self.maxUses, serializer);
     sse_encode_opt_box_autoadd_u_64(self.expiresAtUnixSecs, serializer);
     sse_encode_u_32(self.uses, serializer);
-    sse_encode_bool(self.revoked, serializer);
-    sse_encode_bool(self.expired, serializer);
-    sse_encode_bool(self.exhausted, serializer);
+    sse_encode_grant_lifecycle_dto(self.lifecycle, serializer);
   }
 
   @protected
@@ -9740,7 +10250,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_String(self.rootResourceHex, serializer);
     sse_encode_String(self.name, serializer);
     sse_encode_String(self.ownerHex, serializer);
-    sse_encode_member_role_dto(self.role, serializer);
+    sse_encode_opt_box_autoadd_member_role_dto(self.role, serializer);
     sse_encode_u_64(self.memberCount, serializer);
     sse_encode_bool(self.cryptoReady, serializer);
     sse_encode_bool(self.isPersonal, serializer);

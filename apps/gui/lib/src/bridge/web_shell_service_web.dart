@@ -189,8 +189,12 @@ class _BrowserWebShellService implements WebShellService {
     return obj;
   }
 
-  String _normalizePtyStatus(String? raw) =>
-      raw == 'exited' || raw == 'Exited' ? 'Exited' : 'Idle';
+  WebShellPtyStatus _parsePtyStatus(String? raw, int? exitCode) {
+    if (raw == 'exited' || raw == 'Exited') {
+      return WebShellPtyExited(exitCode ?? 0);
+    }
+    return const WebShellPtyIdle();
+  }
 
   Future<WebShellPtyPollResult> _runTerminalIdle(JSObject term) async {
     final resObj = await term
@@ -204,8 +208,7 @@ class _BrowserWebShellService implements WebShellService {
         : null;
     final output = _toUint8List(resObj['output']);
     return WebShellPtyPollResult(
-      status: _normalizePtyStatus(statusRaw),
-      exitCode: exitCode,
+      status: _parsePtyStatus(statusRaw, exitCode),
       output: output,
     );
   }
@@ -264,7 +267,6 @@ class _BrowserWebShellService implements WebShellService {
       return WebShellPtyOpenResult(
         ptyId: ptyId,
         status: poll.status,
-        exitCode: poll.exitCode,
         output: poll.output,
       );
     } catch (_) {

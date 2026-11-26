@@ -2,23 +2,26 @@
 //!.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::Arc;
 
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
-    DeviceIdentity, EndpointId, GcStepOutcome, LocalNode, RecordPayloadV1, UserControlOp,
-    UserControlRecordV1, UserIdentity, WriteGrantId, WriteGrantSpec,
+    BoundedCanonicalSet, DeviceIdentity, EndpointId, GcStepOutcome, GrantableRole, InlinePayload,
+    LocalNode, PhaseSecret, RecordPayloadV1, UserControlOp, UserControlRecordV1, UserIdentity,
+    WriteGrantId, WriteGrantSpec,
 };
 use peer_fabric::{
-    AckCoverageKind, DropCandidate, DropEnvelopeV1, DropPutDecision, DropQuotaConfig, FabricEvent,
-    FabricFacade, FabricNode, OfflineDeliveryState, PeerCaps, StorageClass, UserDropPayloadV1,
-    WireValue, derive_domain_drop_bucket, derive_user_drop_bucket, select_drop_custodians,
+    DropCandidate, DropEnvelopeV1, DropPutDecision, DropQuotaPolicy, DropTtlMs, FabricEvent,
+    FabricFacade, FabricNode, ObjectScope, OfflineDeliveryState, PeerCaps, ProtocolFlags,
+    StorageClass, UserDropPayloadV1, WireValue, derive_domain_drop_bucket, derive_user_drop_bucket,
+    select_drop_custodians,
 };
 use space_os::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, CanonicalSet, DagPolicy,
     DomainControlOp, DomainGenesisSpec, DomainVisibility, NodeFlags, ObjectFlags, ObjectGenesisV1,
-    Role, SpaceOs, TypeId,
+    SpaceOs, TypeId,
 };
 use space_vfs::{VfsCapability, VfsPath};
 
@@ -63,7 +66,7 @@ async fn boot_drop_node(
     env: Arc<DeterministicEnv>,
 ) -> DropTestNode {
     let user = UserIdentity::from_seed([user_seed; 32]);
-    let device = DeviceIdentity::from_seed(user.user_id, [dev_seed; 32]);
+    let device = DeviceIdentity::from_seed(user.user_id(), [dev_seed; 32]);
     let endpoint = EndpointId::from_bytes([endpoint_tag; 32]);
     let net = hub.register_endpoint(endpoint);
     let key = Arc::new(InMemoryKey::from_seed([endpoint_tag.wrapping_add(120); 32]));
@@ -81,7 +84,7 @@ async fn boot_drop_node(
         &user,
         0,
         UserControlOp::AuthorizeDevice {
-            device: device.device_id,
+            device: device.device_id(),
             hpke_pubkey: device.hpke_public_key(),
         },
     );
@@ -89,11 +92,11 @@ async fn boot_drop_node(
 
     let fabric = FabricNode::boot(
         Arc::clone(&local),
-        PeerCaps {
+        PeerCaps::new(
             storage_class,
-            max_frame_bytes: 48 * 1024,
-            protocol_flags: 1,
-        },
+            NonZeroU32::new(48 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
     )
     .await
     .expect("boot fabric");
@@ -134,11 +137,11 @@ async fn reboot_drop_node(
     .expect("reboot local");
     let fabric = FabricNode::boot(
         Arc::clone(&local),
-        PeerCaps {
+        PeerCaps::new(
             storage_class,
-            max_frame_bytes: 48 * 1024,
-            protocol_flags: 1,
-        },
+            NonZeroU32::new(48 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
     )
     .await
     .expect("reboot fabric");
@@ -177,7 +180,7 @@ async fn share_root_domain(owner: &DropTestNode, peers: &[&DropTestNode], domain
         .expect("dom")
         .expect("exists");
     for peer in peers {
-        for dc in &dom.control_records {
+        for dc in dom.control_records() {
             peer.local
                 .apply_domain_control(dc.clone())
                 .await
@@ -261,11 +264,10 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
             domain: parent_domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice.user.user_id, Role::Owner),
-                (carol.user.user_id, Role::Editor),
-                (custodian.user.user_id, Role::Viewer),
-            ],
+            initial_members: BTreeMap::from([
+                (carol.user.user_id(), GrantableRole::Editor),
+                (custodian.user.user_id(), GrantableRole::Viewer),
+            ]),
         })
         .await
         .expect("create parent");
@@ -284,10 +286,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
             child_domain,
             "Secret Board",
             "/secret",
-            vec![
-                (alice.user.user_id, Role::Owner),
-                (carol.user.user_id, Role::Viewer),
-            ],
+            BTreeMap::from([(carol.user.user_id(), GrantableRole::Viewer)]),
             [0x11; 32],
         )
         .await
@@ -309,21 +308,21 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
         .domain_state(child_domain)
         .expect("state")
         .expect("exists");
-    let mut phase_secrets = Vec::new();
-    for dc in &child_state.control_records {
+    let mut phase_secrets = BTreeMap::new();
+    for dc in child_state.control_records() {
         let cid = dc.control_id();
         if let Some(sec) = alice
             .local
             .domain_phase_secret(child_domain, cid)
             .expect("sec")
         {
-            phase_secrets.push((cid, *sec.expose_secret()));
+            phase_secrets.insert(cid, sec);
         }
     }
     let invite_payload = UserDropPayloadV1::ChildDomainInvite {
         child_domain,
         parent_domain,
-        domain_controls: child_state.control_records.clone(),
+        domain_controls: child_state.control_records().cloned().collect(),
         phase_secrets,
         root_object: Some(child_handle.root_dir),
     };
@@ -332,24 +331,26 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
         .send_user_drop_hpke(
             custodian.endpoint,
             parent_domain,
-            carol.user.user_id,
+            carol.user.user_id(),
             &invite_payload,
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("drop hpke invite");
     match invite_decision {
         DropPutDecision::Accepted { ack, seq, .. } => {
-            assert_eq!(seq, 1);
-            assert_eq!(ack.coverage, AckCoverageKind::RecordsOnly);
-            assert_eq!(ack.ttl_ms, 60_000);
-            assert!(ack.verify());
+            assert_eq!(seq.get(), 1);
+            assert!(matches!(
+                ack.ack().scope(),
+                peer_fabric::AckScope::DropBucket(_)
+            ));
+            assert_eq!(ack.ttl_ms().get(), 60_000);
         }
         other => panic!("expected Accepted, got {other:?}"),
     }
 
     // 5. Alice uploads private child records blindly to Custodian's `drop-domain` bucket!
-    let child_bucket = derive_domain_drop_bucket(child_domain, child_state.head);
+    let child_bucket = derive_domain_drop_bucket(child_domain, child_state.head());
     let child_records = alice.local.domain_records(child_domain).expect("recs");
     assert!(child_records.len() >= 2);
     for rec in &child_records {
@@ -360,7 +361,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
                 parent_domain,
                 child_bucket,
                 DropEnvelopeV1::DomainRecord(rec.clone()),
-                60_000,
+                DropTtlMs::new(60_000).expect("ttl"),
             )
             .await
             .expect("drop put child rec");
@@ -384,7 +385,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
             parent_domain,
             child_bucket,
             DropEnvelopeV1::DomainRecord(child_records[0].clone()),
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("outsider put");
@@ -399,7 +400,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
             parent_domain,
             child_bucket,
             DropEnvelopeV1::DomainRecord(tampered),
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("tampered put");
@@ -409,7 +410,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
     hub.set_partition(alice.endpoint, custodian.endpoint, true);
     hub.set_partition(custodian.endpoint, carol.endpoint, false);
 
-    let carol_user_bucket = derive_user_drop_bucket(parent_domain, carol.user.user_id);
+    let carol_user_bucket = derive_user_drop_bucket(parent_domain, carol.user.user_id());
     let mut carol_events = carol.fabric.watch();
     let sub_handle = carol
         .fabric
@@ -481,7 +482,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
             parent_domain,
             child_bucket,
             DropEnvelopeV1::DomainRecord(new_rec),
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("live push put");
@@ -497,7 +498,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
                 grant: WriteGrantSpec {
                     grant_id,
                     object: child_handle.root_dir,
-                    grantee: carol.user.user_id,
+                    grantee: carol.user.user_id(),
                 },
             },
         )
@@ -515,12 +516,12 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
         .send_user_drop_hpke(
             custodian.endpoint,
             parent_domain,
-            carol.user.user_id,
+            carol.user.user_id(),
             &UserDropPayloadV1::WriteGrantDelivery {
                 domain: child_domain,
                 control_record: Box::new(grant_dc),
             },
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("send grant hpke");
@@ -533,7 +534,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
             .domain_state(child_domain)
             .ok()
             .flatten()
-            .is_some_and(|d| d.write_grants.contains_key(&grant_id))
+            .is_some_and(|d| d.write_grants().contains_key(&grant_id))
     })
     .await;
     let updated = ns_carol
@@ -547,7 +548,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
             .domain_state(child_domain)
             .expect("dom")
             .expect("exists")
-            .write_grants
+            .write_grants()
             .contains_key(&grant_id),
         "HPKE WriteGrantDelivery must be applied live on Carol"
     );
@@ -612,7 +613,7 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
     // 1. Verify deadlock-free HRW candidate ordering:
     //    excludes `self` and `Ephemeral`; orders `(is_in_audience ASC, -storage_class ASC, hrw_hash ASC)`.
     let test_bucket =
-        derive_user_drop_bucket(AccessDomainId::from_bytes([0xC0; 32]), carol.user.user_id);
+        derive_user_drop_bucket(AccessDomainId::from_bytes([0xC0; 32]), carol.user.user_id());
     let cands = vec![
         DropCandidate {
             endpoint: alice.endpoint, // self -> MUST exclude!
@@ -654,12 +655,11 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
             domain: parent_domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice.user.user_id, Role::Owner),
-                (bob.user.user_id, Role::Editor),
-                (carol.user.user_id, Role::Editor),
-                (custodian.user.user_id, Role::Viewer),
-            ],
+            initial_members: BTreeMap::from([
+                (bob.user.user_id(), GrantableRole::Editor),
+                (carol.user.user_id(), GrantableRole::Editor),
+                (custodian.user.user_id(), GrantableRole::Viewer),
+            ]),
         })
         .await
         .expect("parent");
@@ -673,11 +673,10 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
             group_domain,
             "3-Person Private",
             "/grp",
-            vec![
-                (alice.user.user_id, Role::Owner),
-                (bob.user.user_id, Role::Editor),
-                (carol.user.user_id, Role::Editor),
-            ],
+            BTreeMap::from([
+                (bob.user.user_id(), GrantableRole::Editor),
+                (carol.user.user_id(), GrantableRole::Editor),
+            ]),
             [0x22; 32],
         )
         .await
@@ -710,9 +709,9 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         .last()
         .expect("last")
         .clone();
-    let bucket = derive_domain_drop_bucket(group_domain, group_state.head);
+    let bucket = derive_domain_drop_bucket(group_domain, group_state.head());
     let mut expected_recips = BTreeSet::new();
-    expected_recips.insert(carol.user.user_id);
+    expected_recips.insert(carol.user.user_id());
 
     alice
         .fabric
@@ -723,7 +722,7 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
             bucket,
             Some(rec.context.object),
             expected_recips,
-            1,
+            NonZeroU8::new(1).expect("nz"),
         )
         .await
         .expect("register offline obl");
@@ -740,9 +739,8 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         .fabric
         .offline_obligation(rec.record_id())
         .expect("obl");
-    assert_eq!(
-        obl_after_bob.state,
-        OfflineDeliveryState::Pending,
+    assert!(
+        matches!(obl_after_bob.state, OfflineDeliveryState::Pending { .. }),
         "Durable peer alone MUST NEVER satisfy OfflineDeliveryObligation (INV-24 / Assertion #4)"
     );
 
@@ -752,7 +750,7 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         .fulfill_offline_obligation_via_drop(
             rec.record_id(),
             DropEnvelopeV1::DomainRecord(rec.clone()),
-            5_000,
+            DropTtlMs::new(5_000).expect("ttl"),
             &[DropCandidate {
                 endpoint: custodian.endpoint,
                 storage_class: StorageClass::AlwaysOn,
@@ -791,22 +789,22 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         .await
         .expect("refresh exp");
     assert_eq!(changed_exp.len(), 1);
-    assert_eq!(
+    assert!(matches!(
         changed_exp[0].1,
-        OfflineDeliveryState::DeliveryWindowExpired
-    );
+        OfflineDeliveryState::DeliveryWindowExpired { .. }
+    ));
 
     // 7. Crash & restart Alice: DeliveryWindowExpired MUST survive and NEVER reuse expired ack!
     let alice_restarted =
         reboot_drop_node(&hub, &alice, StorageClass::Durable, Arc::clone(&env)).await;
-    assert_eq!(
+    assert!(matches!(
         alice_restarted
             .fabric
             .offline_obligation(rec.record_id())
             .expect("persisted obl")
             .state,
-        OfflineDeliveryState::DeliveryWindowExpired
-    );
+        OfflineDeliveryState::DeliveryWindowExpired { .. }
+    ));
 
     // 8. Renew via Drop -> back to CustodianCovered; then Carol comes online & syncs -> RecipientDelivered!
     let renewed = alice_restarted
@@ -814,7 +812,7 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         .fulfill_offline_obligation_via_drop(
             rec.record_id(),
             DropEnvelopeV1::DomainRecord(rec.clone()),
-            10_000,
+            DropTtlMs::new(10_000).expect("ttl"),
             &[DropCandidate {
                 endpoint: custodian.endpoint,
                 storage_class: StorageClass::AlwaysOn,
@@ -838,15 +836,17 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         .fabric
         .offline_obligation(rec.record_id())
         .expect("final obl");
-    assert!(
-        matches!(
-            final_obl.state,
-            OfflineDeliveryState::RecipientDelivered {
-                ref delivered_recipients
-            } if delivered_recipients.contains(&carol.user.user_id)
-        ),
+    assert_eq!(
+        final_obl.state,
+        OfflineDeliveryState::RecipientDelivered,
         "Expected RecipientDelivered after Carol synced, got {:?}",
         final_obl.state
+    );
+    assert!(
+        final_obl
+            .delivered_recipients
+            .contains(&carol.user.user_id()),
+        "Expected Carol in delivered_recipients"
     );
 }
 
@@ -888,17 +888,14 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
             domain: parent_domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice.user.user_id, Role::Owner),
-                (custodian.user.user_id, Role::Viewer),
-            ],
+            initial_members: BTreeMap::from([(custodian.user.user_id(), GrantableRole::Viewer)]),
         })
         .await
         .expect("parent");
     share_root_domain(&alice, &[&custodian], parent_domain).await;
 
-    let p1_payload = RecordPayloadV1::Inline(vec![0xAA; 1024]);
-    let p2_payload = RecordPayloadV1::Inline(vec![0xBB; 1024]);
+    let p1_payload = RecordPayloadV1::Inline(InlinePayload::new(vec![0xAA; 1024]).expect("in"));
+    let p2_payload = RecordPayloadV1::Inline(InlinePayload::new(vec![0xBB; 1024]).expect("in"));
     let (obj_id, _) = alice
         .fabric
         .create_object(
@@ -906,16 +903,14 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
             ObjectGenesisV1 {
                 type_id: TypeId::new("core.file@1").expect("tid"),
                 write_policy: peer_fabric::WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-                dag_policy: DagPolicy::Mergeable {
-                    max_parents_per_record: 16,
-                },
+                dag_policy: DagPolicy::mergeable(16).expect("dp"),
                 flags: ObjectFlags::NONE,
-                creator_user: alice.user.user_id,
+                creator_user: alice.user.user_id(),
                 creation_nonce: [1; 32],
                 initial_content_root: Some(p1_payload.content_root()),
             },
             Some(p1_payload),
-            CanonicalSet::default(),
+            BoundedCanonicalSet::empty(),
         )
         .await
         .expect("create obj1");
@@ -926,16 +921,14 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
             ObjectGenesisV1 {
                 type_id: TypeId::new("core.file@1").expect("tid"),
                 write_policy: peer_fabric::WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-                dag_policy: DagPolicy::Mergeable {
-                    max_parents_per_record: 16,
-                },
+                dag_policy: DagPolicy::mergeable(16).expect("dp"),
                 flags: ObjectFlags::NONE,
-                creator_user: alice.user.user_id,
+                creator_user: alice.user.user_id(),
                 creation_nonce: [2; 32],
                 initial_content_root: Some(p2_payload.content_root()),
             },
             Some(p2_payload),
-            CanonicalSet::default(),
+            BoundedCanonicalSet::empty(),
         )
         .await
         .expect("create obj2");
@@ -952,11 +945,11 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
             .domain_state(parent_domain)
             .expect("st")
             .expect("ex")
-            .head,
+            .head(),
     );
 
     // Configure tight custodian quota: fits env1, NEVER fits env1 + env2!
-    let tight_quota = DropQuotaConfig {
+    let tight_quota = DropQuotaPolicy::Explicit {
         max_total_bytes: env1_size + 128,
         max_per_uploader_bytes: env1_size + 128,
         max_envelope_bytes: 4 * 1024 * 1024,
@@ -971,7 +964,7 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
             parent_domain,
             bucket,
             env1.clone(),
-            5_000,
+            DropTtlMs::new(5_000).expect("ttl"),
         )
         .await
         .expect("put 1");
@@ -990,7 +983,7 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
             parent_domain,
             bucket,
             env2.clone(),
-            5_000,
+            DropTtlMs::new(5_000).expect("ttl"),
         )
         .await
         .expect("put 2");
@@ -1021,7 +1014,7 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
             parent_domain,
             bucket,
             env2.clone(),
-            5_000,
+            DropTtlMs::new(5_000).expect("ttl"),
         )
         .await
         .expect("put 2 after reboot");
@@ -1041,7 +1034,7 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
             parent_domain,
             bucket,
             env2,
-            5_000,
+            DropTtlMs::new(5_000).expect("ttl"),
         )
         .await
         .expect("put 2 after expiry");
@@ -1107,11 +1100,10 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
             domain: parent_domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice.user.user_id, Role::Owner),
-                (bob.user.user_id, Role::Editor),
-                (custodian.user.user_id, Role::Viewer),
-            ],
+            initial_members: BTreeMap::from([
+                (bob.user.user_id(), GrantableRole::Editor),
+                (custodian.user.user_id(), GrantableRole::Viewer),
+            ]),
         })
         .await
         .expect("parent domain");
@@ -1125,10 +1117,7 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
             domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: Some(parent_domain),
-            initial_members: vec![
-                (alice.user.user_id, Role::Owner),
-                (bob.user.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([(bob.user.user_id(), GrantableRole::Editor)]),
         })
         .await
         .expect("child domain");
@@ -1138,7 +1127,8 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
     hub.set_partition(alice.endpoint, bob.endpoint, true);
 
     // Create causal chain: rec1 (genesis) -> rec2 (append with parent rec1).
-    let root_payload = RecordPayloadV1::Inline(b"v1-root".to_vec());
+    let root_payload =
+        RecordPayloadV1::Inline(InlinePayload::new(b"v1-root".to_vec()).expect("in"));
     let (obj_id, rec1_id) = alice
         .fabric
         .create_object(
@@ -1146,16 +1136,14 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
             ObjectGenesisV1 {
                 type_id: TypeId::new("core.file@1").expect("tid"),
                 write_policy: peer_fabric::WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-                dag_policy: DagPolicy::Mergeable {
-                    max_parents_per_record: 16,
-                },
+                dag_policy: DagPolicy::mergeable(16).expect("dp"),
                 flags: ObjectFlags::NONE,
-                creator_user: alice.user.user_id,
+                creator_user: alice.user.user_id(),
                 creation_nonce: [7; 32],
                 initial_content_root: Some(root_payload.content_root()),
             },
             Some(root_payload),
-            CanonicalSet::default(),
+            BoundedCanonicalSet::empty(),
         )
         .await
         .expect("rec1");
@@ -1164,10 +1152,12 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
         .append_record(peer_fabric::AppendRecordRequest {
             domain,
             object: obj_id,
-            parents: CanonicalSet::singleton(rec1_id),
+            parents: BoundedCanonicalSet::singleton(rec1_id).expect("parents"),
             subkey: None,
-            payload: RecordPayloadV1::Inline(b"v2-child-depends-on-v1".to_vec()),
-            retained_refs: CanonicalSet::default(),
+            payload: RecordPayloadV1::Inline(
+                InlinePayload::new(b"v2-child-depends-on-v1".to_vec()).expect("in"),
+            ),
+            retained_refs: BoundedCanonicalSet::empty(),
         })
         .await
         .expect("rec2");
@@ -1192,7 +1182,7 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
             .domain_state(domain)
             .expect("st")
             .expect("ex")
-            .head,
+            .head(),
     );
 
     // 1. Deliberately upload rec2 FIRST (seq = 1, depends on rec1 which has NOT arrived yet!).
@@ -1203,11 +1193,11 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
             parent_domain,
             bucket,
             DropEnvelopeV1::DomainRecord(rec2),
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("put rec2 first");
-    assert!(matches!(p1, DropPutDecision::Accepted { seq: 1, .. }));
+    assert!(matches!(p1, DropPutDecision::Accepted { seq, .. } if seq.get() == 1));
 
     // 2. Bob subscribes -> receives seq = 1 (rec2) out of order!
     //    MUST stage rec2 durably in PendingDependency AND advance durable cursor to seq = 1 (ZERO HOL block!).
@@ -1219,7 +1209,7 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
     yield_until(|| {
         bob.fabric
             .drop_cursor(custodian.endpoint, bucket)
-            .is_some_and(|c| c.last_seq == 1)
+            .is_some_and(|c| c.last_seq() == 1)
     })
     .await;
     sub1.abort();
@@ -1237,7 +1227,7 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
         .fabric
         .drop_cursor(custodian.endpoint, bucket)
         .expect("cursor");
-    assert_eq!(cursor_before_crash.last_seq, 1);
+    assert_eq!(cursor_before_crash.last_seq(), 1);
 
     // 3. Crash & restart Bob! Both durable cursor (last_seq=1) AND PendingDependency (rec2) MUST survive!
     let bob_restarted = reboot_drop_node(&hub, &bob, StorageClass::Durable, Arc::clone(&env)).await;
@@ -1246,7 +1236,7 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
             .fabric
             .drop_cursor(custodian.endpoint, bucket)
             .expect("recovered cursor")
-            .last_seq,
+            .last_seq(),
         1
     );
     assert_eq!(
@@ -1264,11 +1254,11 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
             parent_domain,
             bucket,
             DropEnvelopeV1::DomainRecord(rec1),
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("put rec1 second");
-    assert!(matches!(p2, DropPutDecision::Accepted { seq: 2, .. }));
+    assert!(matches!(p2, DropPutDecision::Accepted { seq, .. } if seq.get() == 2));
 
     let sub2 = bob_restarted
         .fabric
@@ -1308,8 +1298,11 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
         .fabric
         .drop_cursor(custodian.endpoint, bucket)
         .expect("cursor2");
-    assert_eq!(cursor_after.last_seq, 2);
-    let old_custodian_boot = cursor_after.custodian_boot_epoch;
+    assert_eq!(cursor_after.last_seq(), 2);
+    let old_custodian_boot = cursor_after
+        .boot_epoch()
+        .expect("anchored boot epoch")
+        .get();
 
     // 5. Custodian reboots (`boot_epoch` increments 1 -> 2) while Alice writes rec3 NOT on Custodian!
     //    Unpartition Alice <-> Bob, register bucket -> domain mapping & Alice peer on Bob;
@@ -1325,10 +1318,12 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
         .append_record(peer_fabric::AppendRecordRequest {
             domain,
             object: obj_id,
-            parents: CanonicalSet::singleton(rec2_id),
+            parents: BoundedCanonicalSet::singleton(rec2_id).expect("parents"),
             subkey: None,
-            payload: RecordPayloadV1::Inline(b"v3-recovered-via-gap-sync".to_vec()),
-            retained_refs: CanonicalSet::default(),
+            payload: RecordPayloadV1::Inline(
+                InlinePayload::new(b"v3-recovered-via-gap-sync".to_vec()).expect("in"),
+            ),
+            retained_refs: BoundedCanonicalSet::empty(),
         })
         .await
         .expect("rec3");
@@ -1355,8 +1350,8 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
             ..
         } = ev
         {
-            assert_eq!(prev_boot_epoch, old_custodian_boot);
-            assert_eq!(new_boot_epoch, new_custodian_boot);
+            assert_eq!(prev_boot_epoch.map(|e| e.get()), Some(old_custodian_boot));
+            assert_eq!(new_boot_epoch.get(), new_custodian_boot);
             saw_gap_event = true;
         }
     }
@@ -1369,7 +1364,9 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
             .fabric
             .drop_cursor(custodian_rebooted.endpoint, bucket)
             .expect("updated cursor")
-            .custodian_boot_epoch,
+            .boot_epoch()
+            .expect("anchored")
+            .get(),
         new_custodian_boot
     );
     assert!(
@@ -1438,12 +1435,11 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
             domain: parent_domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice.user.user_id, Role::Owner),
-                (bob.user.user_id, Role::Editor),
-                (carol.user.user_id, Role::Editor),
-                (custodian.user.user_id, Role::Viewer),
-            ],
+            initial_members: BTreeMap::from([
+                (bob.user.user_id(), GrantableRole::Editor),
+                (carol.user.user_id(), GrantableRole::Editor),
+                (custodian.user.user_id(), GrantableRole::Viewer),
+            ]),
         })
         .await
         .expect("parent");
@@ -1458,10 +1454,7 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
             child_domain,
             "Restricted",
             "/restricted",
-            vec![
-                (alice.user.user_id, Role::Owner),
-                (carol.user.user_id, Role::Editor),
-            ],
+            BTreeMap::from([(carol.user.user_id(), GrantableRole::Editor)]),
             [0x41; 32],
         )
         .await
@@ -1471,7 +1464,7 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
         .domain_state(child_domain)
         .expect("st")
         .expect("ex");
-    let genuine_head = child_state.head;
+    let genuine_head = child_state.head();
     let genuine_secret = alice
         .local
         .domain_phase_secret(child_domain, genuine_head)
@@ -1483,8 +1476,8 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
     let forged_invite = UserDropPayloadV1::ChildDomainInvite {
         child_domain,
         parent_domain,
-        domain_controls: child_state.control_records.clone(),
-        phase_secrets: vec![(genuine_head, [0xEE; 32])],
+        domain_controls: child_state.control_records().cloned().collect(),
+        phase_secrets: BTreeMap::from([(genuine_head, PhaseSecret::from_bytes([0xEE; 32]))]),
         root_object: Some(child_handle.root_dir),
     };
     let bob_put = bob
@@ -1492,15 +1485,15 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
         .send_user_drop_hpke(
             custodian.endpoint,
             parent_domain,
-            carol.user.user_id,
+            carol.user.user_id(),
             &forged_invite,
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("bob put");
-    assert!(matches!(bob_put, DropPutDecision::Accepted { seq: 1, .. }));
+    assert!(matches!(bob_put, DropPutDecision::Accepted { seq, .. } if seq.get() == 1));
 
-    let carol_user_bucket = derive_user_drop_bucket(parent_domain, carol.user.user_id);
+    let carol_user_bucket = derive_user_drop_bucket(parent_domain, carol.user.user_id());
     let sub = carol
         .fabric
         .subscribe_drop(custodian.endpoint, parent_domain, vec![carol_user_bucket])
@@ -1510,7 +1503,7 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
         carol
             .fabric
             .drop_cursor(custodian.endpoint, carol_user_bucket)
-            .is_some_and(|c| c.last_seq == 1)
+            .is_some_and(|c| c.last_seq() == 1)
     })
     .await;
 
@@ -1532,21 +1525,21 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
     );
 
     // Legitimate onboarding from Alice (Owner of child_domain) succeeds!
-    let mut genuine_secrets = Vec::new();
-    for dc in &child_state.control_records {
+    let mut genuine_secrets = BTreeMap::new();
+    for dc in child_state.control_records() {
         let cid = dc.control_id();
         if let Some(sec) = alice
             .local
             .domain_phase_secret(child_domain, cid)
             .expect("s")
         {
-            genuine_secrets.push((cid, *sec.expose_secret()));
+            genuine_secrets.insert(cid, sec);
         }
     }
     let genuine_invite = UserDropPayloadV1::ChildDomainInvite {
         child_domain,
         parent_domain,
-        domain_controls: child_state.control_records.clone(),
+        domain_controls: child_state.control_records().cloned().collect(),
         phase_secrets: genuine_secrets,
         root_object: Some(child_handle.root_dir),
     };
@@ -1555,15 +1548,15 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
         .send_user_drop_hpke(
             custodian.endpoint,
             parent_domain,
-            carol.user.user_id,
+            carol.user.user_id(),
             &genuine_invite,
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("alice invite");
     assert!(matches!(
         alice_put,
-        DropPutDecision::Accepted { seq: 2, .. }
+        DropPutDecision::Accepted { seq, .. } if seq.get() == 2
     ));
 
     yield_until(|| {
@@ -1580,8 +1573,8 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
     let overwrite_invite = UserDropPayloadV1::ChildDomainInvite {
         child_domain,
         parent_domain,
-        domain_controls: child_state.control_records.clone(),
-        phase_secrets: vec![(genuine_head, [0x99; 32])],
+        domain_controls: child_state.control_records().cloned().collect(),
+        phase_secrets: BTreeMap::from([(genuine_head, PhaseSecret::from_bytes([0x99; 32]))]),
         root_object: Some(child_handle.root_dir),
     };
     let overwrite_put = alice
@@ -1589,21 +1582,21 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
         .send_user_drop_hpke(
             custodian.endpoint,
             parent_domain,
-            carol.user.user_id,
+            carol.user.user_id(),
             &overwrite_invite,
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("overwrite put");
     assert!(matches!(
         overwrite_put,
-        DropPutDecision::Accepted { seq: 3, .. }
+        DropPutDecision::Accepted { seq, .. } if seq.get() == 3
     ));
     yield_until(|| {
         carol
             .fabric
             .drop_cursor(custodian.endpoint, carol_user_bucket)
-            .is_some_and(|c| c.last_seq == 3)
+            .is_some_and(|c| c.last_seq() == 3)
     })
     .await;
     sub.abort();
@@ -1667,18 +1660,17 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
             domain: parent_domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice.user.user_id, Role::Owner),
-                (custodian.user.user_id, Role::Viewer),
-                (ephemeral_peer.user.user_id, Role::Viewer),
-            ],
+            initial_members: BTreeMap::from([
+                (custodian.user.user_id(), GrantableRole::Viewer),
+                (ephemeral_peer.user.user_id(), GrantableRole::Viewer),
+            ]),
         })
         .await
         .expect("parent");
     share_root_domain(&alice, &[&custodian, &ephemeral_peer], parent_domain).await;
 
-    let p1 = RecordPayloadV1::Inline(vec![0x11; 512]);
-    let p2 = RecordPayloadV1::Inline(vec![0x22; 512]);
+    let p1 = RecordPayloadV1::Inline(InlinePayload::new(vec![0x11; 512]).expect("in"));
+    let p2 = RecordPayloadV1::Inline(InlinePayload::new(vec![0x22; 512]).expect("in"));
     for (nonce, payload) in [([1u8; 32], p1), ([2u8; 32], p2)] {
         alice
             .fabric
@@ -1687,16 +1679,14 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
                 ObjectGenesisV1 {
                     type_id: TypeId::new("core.file@1").expect("tid"),
                     write_policy: peer_fabric::WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-                    dag_policy: DagPolicy::Mergeable {
-                        max_parents_per_record: 16,
-                    },
+                    dag_policy: DagPolicy::mergeable(16).expect("dp"),
                     flags: ObjectFlags::NONE,
-                    creator_user: alice.user.user_id,
+                    creator_user: alice.user.user_id(),
                     creation_nonce: nonce,
                     initial_content_root: Some(payload.content_root()),
                 },
                 Some(payload),
-                CanonicalSet::default(),
+                BoundedCanonicalSet::empty(),
             )
             .await
             .expect("create obj");
@@ -1712,7 +1702,7 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
             .domain_state(parent_domain)
             .expect("st")
             .expect("ex")
-            .head,
+            .head(),
     );
 
     // Ephemeral peer MUST self-reject Drop(Put)!
@@ -1723,18 +1713,20 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
             parent_domain,
             bucket,
             env1.clone(),
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("eph put");
     assert_eq!(eph_dec, DropPutDecision::Rejected);
 
     // Tight quota fits ONLY env1 (not 2x env1!).
-    custodian.fabric.configure_drop_quota(DropQuotaConfig {
-        max_total_bytes: env1_size + 64,
-        max_per_uploader_bytes: env1_size + 64,
-        max_envelope_bytes: 4 * 1024 * 1024,
-    });
+    custodian
+        .fabric
+        .configure_drop_quota(DropQuotaPolicy::Explicit {
+            max_total_bytes: env1_size + 64,
+            max_per_uploader_bytes: env1_size + 64,
+            max_envelope_bytes: 4 * 1024 * 1024,
+        });
 
     // 1. Initial upload with 60s TTL -> seq 1.
     let d1 = alice
@@ -1744,25 +1736,35 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
             parent_domain,
             bucket,
             env1.clone(),
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("put 1");
-    assert!(matches!(d1, DropPutDecision::Accepted { seq: 1, .. }));
+    assert!(matches!(d1, DropPutDecision::Accepted { seq, .. } if seq.get() == 1));
 
     // 2. Attack: duplicate upload with ttl_ms = 1 MUST NOT truncate the 60s RetentionPin!
     let d_trunc = alice
         .fabric
-        .drop_put(custodian.endpoint, parent_domain, bucket, env1.clone(), 1)
+        .drop_put(
+            custodian.endpoint,
+            parent_domain,
+            bucket,
+            env1.clone(),
+            DropTtlMs::new(1).expect("ttl"),
+        )
         .await
         .expect("put trunc");
     match d_trunc {
         DropPutDecision::Accepted { seq, ack, .. } => {
-            assert_eq!(seq, 1, "Duplicate upload must deduplicate to existing seq");
+            assert_eq!(
+                seq.get(),
+                1,
+                "Duplicate upload must deduplicate to existing seq"
+            );
             assert!(
-                ack.ttl_ms >= 59_000,
+                ack.ttl_ms().get() >= 59_000,
                 "Monotonic TTL must NOT shrink, got {}",
-                ack.ttl_ms
+                ack.ttl_ms().get()
             );
         }
         other => panic!("expected deduplicated Accepted, got {other:?}"),
@@ -1777,7 +1779,7 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
                 parent_domain,
                 bucket,
                 env2.clone(),
-                5_000
+                DropTtlMs::new(5_000).expect("ttl")
             )
             .await
             .expect("put env2"),
@@ -1789,10 +1791,16 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
     env.advance_ms(48_000); // total 50s elapsed
     let d_renew = alice
         .fabric
-        .drop_put(custodian.endpoint, parent_domain, bucket, env1, 60_000)
+        .drop_put(
+            custodian.endpoint,
+            parent_domain,
+            bucket,
+            env1,
+            DropTtlMs::new(60_000).expect("ttl"),
+        )
         .await
         .expect("renew");
-    assert!(matches!(d_renew, DropPutDecision::Accepted { seq: 1, .. }));
+    assert!(matches!(d_renew, DropPutDecision::Accepted { seq, .. } if seq.get() == 1));
     assert_eq!(custodian.fabric.custodian_stored_count(bucket), 1);
     assert_eq!(
         custodian.fabric.custodian_active_bytes().expect("bytes"),
@@ -1804,7 +1812,13 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
     assert_eq!(
         alice
             .fabric
-            .drop_put(custodian.endpoint, parent_domain, bucket, env2, 5_000)
+            .drop_put(
+                custodian.endpoint,
+                parent_domain,
+                bucket,
+                env2,
+                DropTtlMs::new(5_000).expect("ttl")
+            )
             .await
             .expect("put env2 during renewed window"),
         DropPutDecision::QuotaExceeded
@@ -1858,11 +1872,10 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
             domain: parent_domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice.user.user_id, Role::Owner),
-                (carol.user.user_id, Role::Editor),
-                (custodian.user.user_id, Role::Viewer),
-            ],
+            initial_members: BTreeMap::from([
+                (carol.user.user_id(), GrantableRole::Editor),
+                (custodian.user.user_id(), GrantableRole::Viewer),
+            ]),
         })
         .await
         .expect("parent");
@@ -1878,10 +1891,7 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
             child_domain,
             "Deferred Grant",
             "/deferred",
-            vec![
-                (alice.user.user_id, Role::Owner),
-                (carol.user.user_id, Role::Viewer),
-            ],
+            BTreeMap::from([(carol.user.user_id(), GrantableRole::Viewer)]),
             [0x61; 32],
         )
         .await
@@ -1891,15 +1901,15 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
         .domain_state(child_domain)
         .expect("st")
         .expect("ex");
-    let mut pre_grant_secrets = Vec::new();
-    for dc in &pre_grant_state.control_records {
+    let mut pre_grant_secrets = BTreeMap::new();
+    for dc in pre_grant_state.control_records() {
         let cid = dc.control_id();
         if let Some(sec) = alice
             .local
             .domain_phase_secret(child_domain, cid)
             .expect("s")
         {
-            pre_grant_secrets.push((cid, *sec.expose_secret()));
+            pre_grant_secrets.insert(cid, sec);
         }
     }
 
@@ -1912,7 +1922,7 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
                 grant: WriteGrantSpec {
                     grant_id,
                     object: child_handle.root_dir,
-                    grantee: carol.user.user_id,
+                    grantee: carol.user.user_id(),
                 },
             },
         )
@@ -1932,18 +1942,18 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
         .send_user_drop_hpke(
             custodian.endpoint,
             parent_domain,
-            carol.user.user_id,
+            carol.user.user_id(),
             &UserDropPayloadV1::WriteGrantDelivery {
                 domain: child_domain,
                 control_record: Box::new(grant_dc),
             },
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("grant put");
-    assert!(matches!(g_put, DropPutDecision::Accepted { seq: 1, .. }));
+    assert!(matches!(g_put, DropPutDecision::Accepted { seq, .. } if seq.get() == 1));
 
-    let carol_user_bucket = derive_user_drop_bucket(parent_domain, carol.user.user_id);
+    let carol_user_bucket = derive_user_drop_bucket(parent_domain, carol.user.user_id());
     let sub1 = carol
         .fabric
         .subscribe_drop(custodian.endpoint, parent_domain, vec![carol_user_bucket])
@@ -1953,7 +1963,7 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
         carol
             .fabric
             .drop_cursor(custodian.endpoint, carol_user_bucket)
-            .is_some_and(|c| c.last_seq == 1)
+            .is_some_and(|c| c.last_seq() == 1)
     })
     .await;
     sub1.abort();
@@ -1975,19 +1985,19 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
         .send_user_drop_hpke(
             custodian.endpoint,
             parent_domain,
-            carol.user.user_id,
+            carol.user.user_id(),
             &UserDropPayloadV1::ChildDomainInvite {
                 child_domain,
                 parent_domain,
-                domain_controls: pre_grant_state.control_records,
+                domain_controls: pre_grant_state.control_records().cloned().collect(),
                 phase_secrets: pre_grant_secrets,
                 root_object: Some(child_handle.root_dir),
             },
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("invite put");
-    assert!(matches!(inv_put, DropPutDecision::Accepted { seq: 2, .. }));
+    assert!(matches!(inv_put, DropPutDecision::Accepted { seq, .. } if seq.get() == 2));
 
     let sub2 = carol_rebooted
         .fabric
@@ -2000,7 +2010,7 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
             .domain_state(child_domain)
             .ok()
             .flatten()
-            .is_some_and(|d| d.write_grants.contains_key(&grant_id))
+            .is_some_and(|d| d.write_grants().contains_key(&grant_id))
     })
     .await;
     sub2.abort();
@@ -2012,7 +2022,7 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
             .domain_state(child_domain)
             .expect("dom")
             .expect("ex")
-            .write_grants
+            .write_grants()
             .contains_key(&grant_id)
     );
 }
@@ -2064,11 +2074,10 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
             domain: parent_domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice.user.user_id, Role::Owner),
-                (carol.user.user_id, Role::Editor),
-                (custodian.user.user_id, Role::Viewer),
-            ],
+            initial_members: BTreeMap::from([
+                (carol.user.user_id(), GrantableRole::Editor),
+                (custodian.user.user_id(), GrantableRole::Viewer),
+            ]),
         })
         .await
         .expect("parent");
@@ -2081,17 +2090,14 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
             domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: Some(parent_domain),
-            initial_members: vec![
-                (alice.user.user_id, Role::Owner),
-                (carol.user.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([(carol.user.user_id(), GrantableRole::Editor)]),
         })
         .await
         .expect("child");
     share_root_domain(&alice, &[&carol], domain).await;
 
-    let pa = RecordPayloadV1::Inline(b"object-a".to_vec());
-    let pb = RecordPayloadV1::Inline(b"object-b".to_vec());
+    let pa = RecordPayloadV1::Inline(InlinePayload::new(b"object-a".to_vec()).expect("in"));
+    let pb = RecordPayloadV1::Inline(InlinePayload::new(b"object-b".to_vec()).expect("in"));
     let (obj_a, rec_a_id) = alice
         .fabric
         .create_object(
@@ -2099,16 +2105,14 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
             ObjectGenesisV1 {
                 type_id: TypeId::new("core.file@1").expect("tid"),
                 write_policy: peer_fabric::WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-                dag_policy: DagPolicy::Mergeable {
-                    max_parents_per_record: 16,
-                },
+                dag_policy: DagPolicy::mergeable(16).expect("dp"),
                 flags: ObjectFlags::NONE,
-                creator_user: alice.user.user_id,
+                creator_user: alice.user.user_id(),
                 creation_nonce: [11; 32],
                 initial_content_root: Some(pa.content_root()),
             },
             Some(pa),
-            CanonicalSet::default(),
+            BoundedCanonicalSet::empty(),
         )
         .await
         .expect("obj_a");
@@ -2119,16 +2123,14 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
             ObjectGenesisV1 {
                 type_id: TypeId::new("core.file@1").expect("tid"),
                 write_policy: peer_fabric::WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-                dag_policy: DagPolicy::Mergeable {
-                    max_parents_per_record: 16,
-                },
+                dag_policy: DagPolicy::mergeable(16).expect("dp"),
                 flags: ObjectFlags::NONE,
-                creator_user: alice.user.user_id,
+                creator_user: alice.user.user_id(),
                 creation_nonce: [12; 32],
                 initial_content_root: Some(pb.content_root()),
             },
             Some(pb),
-            CanonicalSet::default(),
+            BoundedCanonicalSet::empty(),
         )
         .await
         .expect("obj_b");
@@ -2146,10 +2148,10 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
             .domain_state(domain)
             .expect("s")
             .expect("e")
-            .head,
+            .head(),
     );
     let mut recips = BTreeSet::new();
-    recips.insert(carol.user.user_id);
+    recips.insert(carol.user.user_id());
     alice
         .fabric
         .register_offline_obligation(
@@ -2159,7 +2161,7 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
             bucket,
             Some(obj_a),
             recips,
-            1,
+            NonZeroU8::new(1).expect("nz"),
         )
         .await
         .expect("reg obl");
@@ -2169,7 +2171,7 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
         .fabric
         .set_area_of_interest(peer_fabric::AreaOfInterest {
             domain,
-            objects: Some(CanonicalSet::singleton(obj_b)),
+            scope: ObjectScope::Subset(CanonicalSet::singleton(obj_b)),
         })
         .await
         .expect("carol aoi");
@@ -2178,13 +2180,15 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
         .sync_with_peer(carol.endpoint, domain)
         .await
         .expect("disjoint aoi sync");
-    assert_eq!(
-        alice
-            .fabric
-            .offline_obligation(rec_a_id)
-            .expect("obl")
-            .state,
-        OfflineDeliveryState::Pending,
+    assert!(
+        matches!(
+            alice
+                .fabric
+                .offline_obligation(rec_a_id)
+                .expect("obl")
+                .state,
+            OfflineDeliveryState::Pending { .. }
+        ),
         "Disjoint-AOI Sync that did NOT cover obj_a MUST NOT mark RecipientDelivered!"
     );
 
@@ -2194,7 +2198,7 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
         .fulfill_offline_obligation_via_drop(
             rec_a_id,
             DropEnvelopeV1::DomainRecord(rec_a),
-            60_000,
+            DropTtlMs::new(60_000).expect("ttl"),
             &[DropCandidate {
                 endpoint: custodian.endpoint,
                 storage_class: StorageClass::AlwaysOn,
@@ -2211,13 +2215,15 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
     env.advance_ms(100);
     let alice_rebooted =
         reboot_drop_node(&hub, &alice, StorageClass::Durable, Arc::clone(&env)).await;
-    assert_eq!(
-        alice_rebooted
-            .fabric
-            .offline_obligation(rec_a_id)
-            .expect("obl")
-            .state,
-        OfflineDeliveryState::DeliveryWindowExpired,
+    assert!(
+        matches!(
+            alice_rebooted
+                .fabric
+                .offline_obligation(rec_a_id)
+                .expect("obl")
+                .state,
+            OfflineDeliveryState::DeliveryWindowExpired { .. }
+        ),
         "Sender reboot across boot_epoch MUST fail closed immediately on boot to DeliveryWindowExpired!"
     );
     let _ = alice_rebooted
@@ -2225,13 +2231,15 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
         .refresh_offline_obligations()
         .await
         .expect("refresh after sender reboot");
-    assert_eq!(
-        alice_rebooted
-            .fabric
-            .offline_obligation(rec_a_id)
-            .expect("obl")
-            .state,
-        OfflineDeliveryState::DeliveryWindowExpired,
+    assert!(
+        matches!(
+            alice_rebooted
+                .fabric
+                .offline_obligation(rec_a_id)
+                .expect("obl")
+                .state,
+            OfflineDeliveryState::DeliveryWindowExpired { .. }
+        ),
         "DeliveryWindowExpired MUST remain expired until explicitly renewed!"
     );
 }
@@ -2296,18 +2304,17 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
             domain: parent_domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice.user.user_id, Role::Owner),
-                (bob.user.user_id, Role::Editor),
-                (carol.user.user_id, Role::Editor),
-                (custodian.user.user_id, Role::Viewer),
-            ],
+            initial_members: BTreeMap::from([
+                (bob.user.user_id(), GrantableRole::Editor),
+                (carol.user.user_id(), GrantableRole::Editor),
+                (custodian.user.user_id(), GrantableRole::Viewer),
+            ]),
         })
         .await
         .expect("parent");
     share_root_domain(&alice, &[&bob, &carol, &custodian], parent_domain).await;
 
-    let carol_user_bucket = derive_user_drop_bucket(parent_domain, carol.user.user_id);
+    let carol_user_bucket = derive_user_drop_bucket(parent_domain, carol.user.user_id());
     let dom_bucket = derive_domain_drop_bucket(
         parent_domain,
         alice
@@ -2315,7 +2322,7 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
             .domain_state(parent_domain)
             .expect("st")
             .expect("ex")
-            .head,
+            .head(),
     );
 
     // P1-5a: Bob (same parent_domain, NOT Carol) tries to subscribe to Carol's drop-user bucket!
@@ -2329,7 +2336,8 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
     );
 
     // P1-5b: Cross-bucket injection (DomainRecord into drop-user bucket) MUST be Rejected!
-    let p1 = RecordPayloadV1::Inline(b"cross-bucket-probe".to_vec());
+    let p1 =
+        RecordPayloadV1::Inline(InlinePayload::new(b"cross-bucket-probe".to_vec()).expect("in"));
     let (obj_id, rec1_id) = alice
         .fabric
         .create_object(
@@ -2337,16 +2345,14 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
             ObjectGenesisV1 {
                 type_id: TypeId::new("core.file@1").expect("tid"),
                 write_policy: peer_fabric::WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-                dag_policy: DagPolicy::Mergeable {
-                    max_parents_per_record: 16,
-                },
+                dag_policy: DagPolicy::mergeable(16).expect("dp"),
                 flags: ObjectFlags::NONE,
-                creator_user: alice.user.user_id,
+                creator_user: alice.user.user_id(),
                 creation_nonce: [21; 32],
                 initial_content_root: Some(p1.content_root()),
             },
             Some(p1),
-            CanonicalSet::default(),
+            BoundedCanonicalSet::empty(),
         )
         .await
         .expect("obj");
@@ -2363,7 +2369,7 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
             parent_domain,
             carol_user_bucket,
             DropEnvelopeV1::DomainRecord(rec1.clone()),
-            5_000,
+            DropTtlMs::new(5_000).expect("ttl"),
         )
         .await
         .expect("cross put");
@@ -2383,9 +2389,7 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
         .apply_domain_control(
             parent_domain,
             DomainControlOp::RemoveMember {
-                user: carol.user.user_id,
-                seal_prev_phase: false,
-                sealed_records: CanonicalSet::default(),
+                user: carol.user.user_id(),
             },
         )
         .await
@@ -2422,13 +2426,13 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
             parent_domain,
             dom_bucket,
             DropEnvelopeV1::DomainRecord(rec1),
-            5_000,
+            DropTtlMs::new(5_000).expect("ttl"),
         )
         .await
         .expect("put after rev");
     assert!(matches!(
         put_after_rev,
-        DropPutDecision::Accepted { seq: 1, .. }
+        DropPutDecision::Accepted { seq, .. } if seq.get() == 1
     ));
     for _ in 0..30 {
         tokio::task::yield_now().await;
@@ -2437,7 +2441,7 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
         carol
             .fabric
             .drop_cursor(custodian.endpoint, dom_bucket)
-            .is_none_or(|c| c.last_seq == 0),
+            .is_none_or(|c| c.last_seq() == 0),
         "Revoked member Carol MUST NOT receive live pushes after revocation!"
     );
     carol_sub.abort();
@@ -2462,7 +2466,7 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
             ..
         } = ev
         {
-            assert_eq!(expected_seq, 1);
+            assert_eq!(expected_seq.get(), 1);
             assert_eq!(observed_seq, 1);
             saw_emptied_gap = true;
         }

@@ -25,11 +25,11 @@ pub enum ShellPtyStatusDto {
     Exited,
 }
 
-impl From<model::ShellPtyStatusKind> for ShellPtyStatusDto {
-    fn from(v: model::ShellPtyStatusKind) -> Self {
-        match v {
-            model::ShellPtyStatusKind::Idle => Self::Idle,
-            model::ShellPtyStatusKind::Exited => Self::Exited,
+fn split_pty_status(status: model::ShellPtyStatusInfo) -> (ShellPtyStatusDto, Option<i32>) {
+    match status {
+        model::ShellPtyStatusInfo::Idle => (ShellPtyStatusDto::Idle, None),
+        model::ShellPtyStatusInfo::Exited { exit_code } => {
+            (ShellPtyStatusDto::Exited, Some(exit_code))
         }
     }
 }
@@ -44,10 +44,11 @@ pub struct ShellPtyOpenDto {
 
 impl From<model::ShellPtyOpenInfo> for ShellPtyOpenDto {
     fn from(v: model::ShellPtyOpenInfo) -> Self {
+        let (status, exit_code) = split_pty_status(v.status);
         Self {
             pty_id: v.pty_id,
-            status: v.status.into(),
-            exit_code: v.exit_code,
+            status,
+            exit_code,
             output: v.output,
         }
     }
@@ -62,9 +63,10 @@ pub struct ShellPtyPollDto {
 
 impl From<model::ShellPtyPollInfo> for ShellPtyPollDto {
     fn from(v: model::ShellPtyPollInfo) -> Self {
+        let (status, exit_code) = split_pty_status(v.status);
         Self {
-            status: v.status.into(),
-            exit_code: v.exit_code,
+            status,
+            exit_code,
             output: v.output,
         }
     }

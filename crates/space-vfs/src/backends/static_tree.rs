@@ -1,37 +1,56 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat};
+use crate::{
+    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsSegment, VfsStat,
+};
 
 static NEXT_STATIC_TREE_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Copy)]
+enum StaticNode {
+    Dir,
+    File(&'static [u8]),
+}
+
 /// Immutable read-only VFS backend serving an externally injected tree of
 /// static byte slices (such as embedded system assets mounted at `/sys`).
+/// A single `nodes` table makes file/directory path collisions unrepresentable.
 pub struct StaticTreeBackend {
     instance_id: u64,
-    files: BTreeMap<VfsPath, &'static [u8]>,
-    dirs: BTreeSet<VfsPath>,
+    nodes: BTreeMap<VfsPath, StaticNode>,
 }
 
 impl StaticTreeBackend {
     /// Construct a read-only tree from `(canonical_path, bytes)` asset pairs.
+    /// Rejects root files, file/directory path collisions, and duplicate asset paths.
     pub fn from_assets(assets: &[(&str, &'static [u8])]) -> Result<Self, VfsError> {
-        let mut files = BTreeMap::new();
-        let mut dirs = BTreeSet::new();
-        dirs.insert(VfsPath::root());
+        let mut nodes = BTreeMap::new();
+        nodes.insert(VfsPath::root(), StaticNode::Dir);
         for (raw_path, content) in assets {
             let path = VfsPath::parse(raw_path)?;
+            if path.is_root() {
+                return Err(VfsError::InvalidPath);
+            }
             let mut cur = path.parent();
             while let Some(dir) = cur {
-                dirs.insert(dir.clone());
+                match nodes.get(&dir) {
+                    Some(StaticNode::Dir) => {}
+                    Some(StaticNode::File(_)) => return Err(VfsError::NotADirectory),
+                    None => {
+                        nodes.insert(dir.clone(), StaticNode::Dir);
+                    }
+                }
                 cur = dir.parent();
             }
-            files.insert(path, *content);
+            if nodes.contains_key(&path) {
+                return Err(VfsError::AlreadyExists);
+            }
+            nodes.insert(path, StaticNode::File(content));
         }
         Ok(Self {
             instance_id: NEXT_STATIC_TREE_ID.fetch_add(1, Ordering::Relaxed),
-            files,
-            dirs,
+            nodes,
         })
     }
 
@@ -40,69 +59,58 @@ impl StaticTreeBackend {
         self.instance_id
     }
 
+    fn file_bytes(&self, path: &VfsPath) -> Option<&'static [u8]> {
+        match self.nodes.get(path) {
+            Some(StaticNode::File(bytes)) => Some(*bytes),
+            _ => None,
+        }
+    }
+
     /// Look up a static asset by `/sys/...` or tree-relative `/...` path.
     pub fn read_static(&self, path: &VfsPath) -> Option<&'static [u8]> {
-        if let Some(bytes) = self.files.get(path) {
+        if let Some(bytes) = self.file_bytes(path) {
             return Some(bytes);
         }
         if let Ok(sys_prefix) = VfsPath::parse("/sys")
             && let Some(rel) = path.strip_prefix(&sys_prefix)
         {
-            return self.files.get(&rel).copied();
+            return self.file_bytes(&rel);
         }
         None
     }
 
-    /// Read all files strictly inside `root_dir`, sorted lexicographically by
-    /// relative path within `root_dir`.
+    /// Read all direct subdirectories inside `dir`, sorted lexicographically.
     pub fn list_subdirectories(&self, dir: &VfsPath) -> Result<Vec<String>, VfsError> {
         let entries = self.readdir_sync(dir)?;
         Ok(entries
             .into_iter()
             .filter(|e| e.kind == VfsNodeKind::Directory)
-            .map(|e| e.name)
+            .map(|e| e.name.into_string())
             .collect())
     }
 
     fn readdir_sync(&self, path: &VfsPath) -> Result<Vec<VfsDirEntry>, VfsError> {
-        if self.files.contains_key(path) {
-            return Err(VfsError::NotADirectory);
+        match self.nodes.get(path) {
+            Some(StaticNode::Dir) => {}
+            Some(StaticNode::File(_)) => return Err(VfsError::NotADirectory),
+            None => return Err(VfsError::NotFound),
         }
-        if !self.dirs.contains(path) {
-            return Err(VfsError::NotFound);
-        }
-        let mut seen = BTreeSet::new();
         let mut entries = Vec::new();
-        for dir in &self.dirs {
-            if let Some(rel) = dir.strip_prefix(path)
+        for (candidate, node) in &self.nodes {
+            if let Some(rel) = candidate.strip_prefix(path)
                 && !rel.is_root()
                 && rel.segments().count() == 1
                 && let Some(name) = rel.segments().next()
-                && seen.insert(name.to_owned())
+                && let Ok(seg) = VfsSegment::parse(name)
             {
+                let (kind, size) = match node {
+                    StaticNode::Dir => (VfsNodeKind::Directory, 0),
+                    StaticNode::File(bytes) => (VfsNodeKind::File, bytes.len() as u64),
+                };
                 entries.push(VfsDirEntry {
-                    name: name.to_owned(),
-                    kind: VfsNodeKind::Directory,
-                    size: 0,
-                    readonly: true,
-                    version_hex: None,
-                    resource_hex: None,
-                    entry_hex: None,
-                    write_policy: None,
-                    creator_user_hex: None,
-                });
-            }
-        }
-        for (file, bytes) in &self.files {
-            if let Some(rel) = file.strip_prefix(path)
-                && rel.segments().count() == 1
-                && let Some(name) = rel.segments().next()
-                && seen.insert(name.to_owned())
-            {
-                entries.push(VfsDirEntry {
-                    name: name.to_owned(),
-                    kind: VfsNodeKind::File,
-                    size: bytes.len() as u64,
+                    name: seg,
+                    kind,
+                    size,
                     readonly: true,
                     version_hex: None,
                     resource_hex: None,
@@ -120,24 +128,15 @@ impl StaticTreeBackend {
 impl VfsBackend for StaticTreeBackend {
     fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
         Box::pin(async move {
-            if self.dirs.contains(path) {
-                return Ok(VfsStat {
-                    path: path.clone(),
-                    kind: VfsNodeKind::Directory,
-                    size: 0,
-                    readonly: true,
-                    version_hex: None,
-                    resource_hex: None,
-                    entry_hex: None,
-                    write_policy: None,
-                    creator_user_hex: None,
-                });
-            }
-            let bytes = self.files.get(path).ok_or(VfsError::NotFound)?;
+            let (kind, size) = match self.nodes.get(path) {
+                Some(StaticNode::Dir) => (VfsNodeKind::Directory, 0),
+                Some(StaticNode::File(bytes)) => (VfsNodeKind::File, bytes.len() as u64),
+                None => return Err(VfsError::NotFound),
+            };
             Ok(VfsStat {
                 path: path.clone(),
-                kind: VfsNodeKind::File,
-                size: bytes.len() as u64,
+                kind,
+                size,
                 readonly: true,
                 version_hex: None,
                 resource_hex: None,
@@ -157,11 +156,11 @@ impl VfsBackend for StaticTreeBackend {
 
     fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
         Box::pin(async move {
-            if self.dirs.contains(path) {
-                return Err(VfsError::IsADirectory);
+            match self.nodes.get(path) {
+                Some(StaticNode::Dir) => Err(VfsError::IsADirectory),
+                Some(StaticNode::File(bytes)) => Ok(bytes.to_vec()),
+                None => Err(VfsError::NotFound),
             }
-            let bytes = self.files.get(path).ok_or(VfsError::NotFound)?;
-            Ok(bytes.to_vec())
         })
     }
 
@@ -187,5 +186,30 @@ impl VfsBackend for StaticTreeBackend {
         _to: &'a VfsPath,
     ) -> ScopedFuture<'a, Result<(), VfsError>> {
         Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_assets_rejects_root_file_collisions_and_duplicates() {
+        assert_eq!(
+            StaticTreeBackend::from_assets(&[("/", b"x" as &[u8])]).err(),
+            Some(VfsError::InvalidPath)
+        );
+        assert_eq!(
+            StaticTreeBackend::from_assets(&[("/a", b"file" as &[u8]), ("/a/b", b"child")]).err(),
+            Some(VfsError::NotADirectory)
+        );
+        assert_eq!(
+            StaticTreeBackend::from_assets(&[("/a/b", b"child" as &[u8]), ("/a", b"file")]).err(),
+            Some(VfsError::AlreadyExists)
+        );
+        assert_eq!(
+            StaticTreeBackend::from_assets(&[("/a", b"1" as &[u8]), ("/a", b"2")]).err(),
+            Some(VfsError::AlreadyExists)
+        );
     }
 }

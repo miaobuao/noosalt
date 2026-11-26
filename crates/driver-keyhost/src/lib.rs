@@ -50,6 +50,34 @@ mod wasm;
 #[cfg(target_arch = "wasm32")]
 pub use wasm::WebSubtleKeyPort;
 
+/// Validated non-empty installation identifier (`1..=128` bytes, trimmed, no control/NUL/path
+/// separator characters) used to scope OS keychain aliases and attributes.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct InstallationId(String);
+
+impl InstallationId {
+    pub const MAX_LEN: usize = 128;
+
+    pub fn new(raw: impl Into<String>) -> Result<Self, HalError> {
+        let s = raw.into();
+        if s.is_empty()
+            || s.len() > Self::MAX_LEN
+            || s.trim() != s
+            || s.bytes()
+                .any(|b| b.is_ascii_control() || matches!(b, b'/' | b'\\'))
+        {
+            return Err(HalError::Key(
+                "invalid installation_id (must be trimmed non-empty <= 128B without control or separator chars)".into(),
+            ));
+        }
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 pub(crate) fn generate_master_key() -> Result<Zeroizing<[u8; 32]>, HalError> {
     let mut key = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *key).map_err(|e| HalError::Key(format!("os csprng unavailable: {e}")))?;
@@ -124,7 +152,7 @@ impl KeyPort for MemoryKeyPort {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
 pub enum NativeKeyMode {
-    OsKeychain { installation_id: String },
+    OsKeychain { installation_id: InstallationId },
     ExplicitKeyFile { path: std::path::PathBuf },
     EphemeralMemory,
 }
@@ -193,13 +221,15 @@ pub fn open_platform_key_port(
         });
         let mode = match explicit {
             Some(path) => NativeKeyMode::ExplicitKeyFile { path },
-            None => NativeKeyMode::OsKeychain { installation_id },
+            None => NativeKeyMode::OsKeychain {
+                installation_id: InstallationId::new(installation_id)?,
+            },
         };
         open_native_key_port(dir, mode)
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (key_file, installation_id);
-        Ok(Arc::new(WebSubtleKeyPort::new(data_dir)))
+        Ok(Arc::new(WebSubtleKeyPort::new(data_dir)?))
     }
 }

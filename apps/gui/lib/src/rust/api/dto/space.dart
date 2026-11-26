@@ -8,30 +8,22 @@ import 'common.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
 
 class ApproverPairingDto {
   final String ceremonyHex;
   final ApproverPairingPhaseDto phase;
-  final bool verified;
-  final String? candidateUserHex;
-  final String? candidateDeviceHex;
+  final PairingCandidateDto? candidate;
 
   const ApproverPairingDto({
     required this.ceremonyHex,
     required this.phase,
-    required this.verified,
-    this.candidateUserHex,
-    this.candidateDeviceHex,
+    this.candidate,
   });
 
   @override
   int get hashCode =>
-      ceremonyHex.hashCode ^
-      phase.hashCode ^
-      verified.hashCode ^
-      candidateUserHex.hashCode ^
-      candidateDeviceHex.hashCode;
+      ceremonyHex.hashCode ^ phase.hashCode ^ candidate.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -40,18 +32,10 @@ class ApproverPairingDto {
           runtimeType == other.runtimeType &&
           ceremonyHex == other.ceremonyHex &&
           phase == other.phase &&
-          verified == other.verified &&
-          candidateUserHex == other.candidateUserHex &&
-          candidateDeviceHex == other.candidateDeviceHex;
+          candidate == other.candidate;
 }
 
-enum ApproverPairingPhaseDto {
-  offered,
-  challenged,
-  verified,
-  approved,
-  rejected,
-}
+enum ApproverPairingPhaseDto { offered, verified, approved, rejected }
 
 class EnrolleePairingDto {
   final String ceremonyHex;
@@ -84,14 +68,35 @@ class EnrolleePairingDto {
           deviceHex == other.deviceHex;
 }
 
-enum EnrolleePairingPhaseDto {
-  initialized,
-  approverVerified,
-  enrolled,
-  rejected,
-}
+enum EnrolleePairingPhaseDto { approverVerified, enrolled, rejected }
 
 enum GrantAudienceDto { targeted, open }
+
+class GrantAudienceSpecDto {
+  final GrantAudienceDto kind;
+  final String? targetUserHex;
+  final int? maxUses;
+
+  const GrantAudienceSpecDto({
+    required this.kind,
+    this.targetUserHex,
+    this.maxUses,
+  });
+
+  @override
+  int get hashCode => kind.hashCode ^ targetUserHex.hashCode ^ maxUses.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GrantAudienceSpecDto &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          targetUserHex == other.targetUserHex &&
+          maxUses == other.maxUses;
+}
+
+enum GrantLifecycleDto { active, revoked, exhausted, expired }
 
 class InvitationClaimedDto {
   final String invitationHex;
@@ -149,21 +154,16 @@ class InvitationCreatedDto {
           bundleHex == other.bundleHex;
 }
 
-enum InvitationPhaseDto { imported, admitted, pendingHost, rejected }
+enum InvitationPhaseDto { admitted, pendingHost, rejected }
 
 class MemberDto {
   final String userHex;
   final MemberRoleDto role;
-  final bool isOwner;
 
-  const MemberDto({
-    required this.userHex,
-    required this.role,
-    required this.isOwner,
-  });
+  const MemberDto({required this.userHex, required this.role});
 
   @override
-  int get hashCode => userHex.hashCode ^ role.hashCode ^ isOwner.hashCode;
+  int get hashCode => userHex.hashCode ^ role.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -171,8 +171,25 @@ class MemberDto {
       other is MemberDto &&
           runtimeType == other.runtimeType &&
           userHex == other.userHex &&
-          role == other.role &&
-          isOwner == other.isOwner;
+          role == other.role;
+}
+
+class PairingCandidateDto {
+  final String userHex;
+  final String deviceHex;
+
+  const PairingCandidateDto({required this.userHex, required this.deviceHex});
+
+  @override
+  int get hashCode => userHex.hashCode ^ deviceHex.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PairingCandidateDto &&
+          runtimeType == other.runtimeType &&
+          userHex == other.userHex &&
+          deviceHex == other.deviceHex;
 }
 
 class PairingOfferDto {
@@ -198,7 +215,7 @@ class PendingInvitationDto {
   final String domainHex;
   final String? spaceHex;
   final String? hintSpaceName;
-  final MemberRoleDto role;
+  final GrantableRoleDto role;
   final bool includeHistory;
   final InvitationPhaseDto phase;
   final BigInt? expiresAtUnixSecs;
@@ -249,16 +266,14 @@ class SpaceGrantDto {
   final String domainHex;
   final String? spaceHex;
   final String issuerHex;
-  final MemberRoleDto role;
+  final GrantableRoleDto role;
   final bool includeHistory;
   final GrantAudienceDto audienceKind;
   final String? targetUserHex;
   final int? maxUses;
   final BigInt? expiresAtUnixSecs;
   final int uses;
-  final bool revoked;
-  final bool expired;
-  final bool exhausted;
+  final GrantLifecycleDto lifecycle;
 
   const SpaceGrantDto({
     required this.grantIdHex,
@@ -272,9 +287,7 @@ class SpaceGrantDto {
     this.maxUses,
     this.expiresAtUnixSecs,
     required this.uses,
-    required this.revoked,
-    required this.expired,
-    required this.exhausted,
+    required this.lifecycle,
   });
 
   @override
@@ -290,9 +303,7 @@ class SpaceGrantDto {
       maxUses.hashCode ^
       expiresAtUnixSecs.hashCode ^
       uses.hashCode ^
-      revoked.hashCode ^
-      expired.hashCode ^
-      exhausted.hashCode;
+      lifecycle.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -310,9 +321,7 @@ class SpaceGrantDto {
           maxUses == other.maxUses &&
           expiresAtUnixSecs == other.expiresAtUnixSecs &&
           uses == other.uses &&
-          revoked == other.revoked &&
-          expired == other.expired &&
-          exhausted == other.exhausted;
+          lifecycle == other.lifecycle;
 }
 
 class SpaceSummaryDto {
@@ -321,7 +330,7 @@ class SpaceSummaryDto {
   final String rootResourceHex;
   final String name;
   final String ownerHex;
-  final MemberRoleDto role;
+  final MemberRoleDto? role;
   final BigInt memberCount;
   final bool cryptoReady;
   final bool isPersonal;
@@ -333,7 +342,7 @@ class SpaceSummaryDto {
     required this.rootResourceHex,
     required this.name,
     required this.ownerHex,
-    required this.role,
+    this.role,
     required this.memberCount,
     required this.cryptoReady,
     required this.isPersonal,

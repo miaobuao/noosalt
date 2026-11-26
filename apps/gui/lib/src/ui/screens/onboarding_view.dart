@@ -26,6 +26,44 @@ class OnboardingView extends StatefulWidget {
   State<OnboardingView> createState() => _OnboardingViewState();
 }
 
+sealed class _CardInspectState {
+  const _CardInspectState();
+}
+
+final class _CardInspectIdle extends _CardInspectState {
+  const _CardInspectIdle();
+}
+
+final class _CardInspectReady extends _CardInspectState {
+  final RecoveryCardPreviewDto preview;
+
+  const _CardInspectReady(this.preview);
+}
+
+final class _CardInspectFailed extends _CardInspectState {
+  final ClientErrorDto error;
+
+  const _CardInspectFailed(this.error);
+}
+
+sealed class _AssistInspectState {
+  const _AssistInspectState();
+}
+
+final class _AssistInspectIdle extends _AssistInspectState {
+  const _AssistInspectIdle();
+}
+
+final class _AssistInspectValid extends _AssistInspectState {
+  const _AssistInspectValid();
+}
+
+final class _AssistInspectFailed extends _AssistInspectState {
+  final ClientErrorDto error;
+
+  const _AssistInspectFailed(this.error);
+}
+
 class _OnboardingViewState extends State<OnboardingView>
     with SingleTickerProviderStateMixin {
   late final TabController _tabController =
@@ -40,16 +78,11 @@ class _OnboardingViewState extends State<OnboardingView>
 
   bool _hasBundleInput = false;
   String? _pairingPreviewUserHex;
-  Uint8List? _pickedCardBytes;
-  String? _pickedCardName;
+  ({Uint8List bytes, String name})? _pickedCardFile;
   bool _ignoreArmorChange = false;
   bool _obscureRecoveryPassword = true;
-  RecoveryCardPreviewDto? _cardPreview;
-  ClientErrorCodeDto? _cardInspectErrorCode;
-  String? _cardInspectErrorDetail;
-  bool _assistBundleValid = false;
-  ClientErrorCodeDto? _assistInspectErrorCode;
-  String? _assistInspectErrorDetail;
+  _CardInspectState _cardInspect = const _CardInspectIdle();
+  _AssistInspectState _assistInspect = const _AssistInspectIdle();
   int _pairingInspectGen = 0;
   int _cardInspectGen = 0;
   int _assistInspectGen = 0;
@@ -113,25 +146,18 @@ class _OnboardingViewState extends State<OnboardingView>
     if (_ignoreArmorChange) {
       return;
     }
-    _pickedCardBytes = null;
-    _pickedCardName = null;
+    _pickedCardFile = null;
     final trimmed = _recoveryArmorController.text.trim();
     if (trimmed.isEmpty) {
       ++_cardInspectGen;
       setState(() {
-        _cardPreview = null;
-        _cardInspectErrorCode = null;
-        _cardInspectErrorDetail = null;
+        _cardInspect = const _CardInspectIdle();
       });
       return;
     }
-    if (_cardPreview != null ||
-        _cardInspectErrorCode != null ||
-        _cardInspectErrorDetail != null) {
+    if (_cardInspect is! _CardInspectIdle) {
       setState(() {
-        _cardPreview = null;
-        _cardInspectErrorCode = null;
-        _cardInspectErrorDetail = null;
+        _cardInspect = const _CardInspectIdle();
       });
     }
     unawaited(_runInspectCard(utf8.encode(trimmed)));
@@ -145,27 +171,26 @@ class _OnboardingViewState extends State<OnboardingView>
         return;
       }
       setState(() {
-        _cardPreview = preview;
-        _cardInspectErrorCode = null;
-        _cardInspectErrorDetail = null;
+        _cardInspect = _CardInspectReady(preview);
       });
     } on ClientErrorDto catch (e) {
       if (!mounted || gen != _cardInspectGen) {
         return;
       }
       setState(() {
-        _cardPreview = null;
-        _cardInspectErrorCode = e.code;
-        _cardInspectErrorDetail = e.message;
+        _cardInspect = _CardInspectFailed(e);
       });
     } catch (e) {
       if (!mounted || gen != _cardInspectGen) {
         return;
       }
       setState(() {
-        _cardPreview = null;
-        _cardInspectErrorCode = ClientErrorCodeDto.invalidInput;
-        _cardInspectErrorDetail = e.toString();
+        _cardInspect = _CardInspectFailed(
+          ClientErrorDto(
+            code: ClientErrorCodeDto.invalidInput,
+            message: e.toString(),
+          ),
+        );
       });
     }
   }
@@ -175,19 +200,13 @@ class _OnboardingViewState extends State<OnboardingView>
     final gen = ++_assistInspectGen;
     if (trimmed.isEmpty) {
       setState(() {
-        _assistBundleValid = false;
-        _assistInspectErrorCode = null;
-        _assistInspectErrorDetail = null;
+        _assistInspect = const _AssistInspectIdle();
       });
       return;
     }
-    if (_assistBundleValid ||
-        _assistInspectErrorCode != null ||
-        _assistInspectErrorDetail != null) {
+    if (_assistInspect is! _AssistInspectIdle) {
       setState(() {
-        _assistBundleValid = false;
-        _assistInspectErrorCode = null;
-        _assistInspectErrorDetail = null;
+        _assistInspect = const _AssistInspectIdle();
       });
     }
     unawaited(_inspectRecoveryAssistBundle(trimmed, gen));
@@ -200,35 +219,34 @@ class _OnboardingViewState extends State<OnboardingView>
         return;
       }
       setState(() {
-        _assistBundleValid = true;
-        _assistInspectErrorCode = null;
-        _assistInspectErrorDetail = null;
+        _assistInspect = const _AssistInspectValid();
       });
     } on ClientErrorDto catch (e) {
       if (!mounted || gen != _assistInspectGen) {
         return;
       }
       setState(() {
-        _assistBundleValid = false;
-        _assistInspectErrorCode = e.code;
-        _assistInspectErrorDetail = e.message;
+        _assistInspect = _AssistInspectFailed(e);
       });
     } catch (e) {
       if (!mounted || gen != _assistInspectGen) {
         return;
       }
       setState(() {
-        _assistBundleValid = false;
-        _assistInspectErrorCode = ClientErrorCodeDto.invalidInput;
-        _assistInspectErrorDetail = e.toString();
+        _assistInspect = _AssistInspectFailed(
+          ClientErrorDto(
+            code: ClientErrorCodeDto.invalidInput,
+            message: e.toString(),
+          ),
+        );
       });
     }
   }
 
   List<int>? get _activeCardInput {
-    final picked = _pickedCardBytes;
-    if (picked != null && picked.isNotEmpty) {
-      return picked;
+    final picked = _pickedCardFile;
+    if (picked != null && picked.bytes.isNotEmpty) {
+      return picked.bytes;
     }
     final trimmed = _recoveryArmorController.text.trim();
     if (trimmed.isNotEmpty) {
@@ -258,11 +276,8 @@ class _OnboardingViewState extends State<OnboardingView>
     _recoveryArmorController.clear();
     _ignoreArmorChange = false;
     setState(() {
-      _pickedCardBytes = bytes;
-      _pickedCardName = file.name;
-      _cardPreview = null;
-      _cardInspectErrorCode = null;
-      _cardInspectErrorDetail = null;
+      _pickedCardFile = (bytes: bytes, name: file.name);
+      _cardInspect = const _CardInspectIdle();
     });
     unawaited(_runInspectCard(bytes));
   }
@@ -270,11 +285,8 @@ class _OnboardingViewState extends State<OnboardingView>
   void _clearPickedCardFile() {
     ++_cardInspectGen;
     setState(() {
-      _pickedCardBytes = null;
-      _pickedCardName = null;
-      _cardPreview = null;
-      _cardInspectErrorCode = null;
-      _cardInspectErrorDetail = null;
+      _pickedCardFile = null;
+      _cardInspect = const _CardInspectIdle();
     });
   }
 
@@ -312,9 +324,9 @@ class _OnboardingViewState extends State<OnboardingView>
     final password = _recoveryPasswordController.text;
     final assist = _recoveryAssistController.text.trim();
     if (cardInput == null ||
-        _cardPreview == null ||
+        _cardInspect is! _CardInspectReady ||
         password.isEmpty ||
-        !_assistBundleValid) {
+        _assistInspect is! _AssistInspectValid) {
       return;
     }
     final ok = await widget.controller.recoverIdentity(
@@ -338,7 +350,6 @@ class _OnboardingViewState extends State<OnboardingView>
     final ctrl = widget.controller;
     final pairing = ctrl.enrolleePairing;
     final isRejected = pairing?.phase == EnrolleePairingPhaseDto.rejected;
-    final isConnecting = pairing?.phase == EnrolleePairingPhaseDto.initialized;
 
     return Scaffold(
       backgroundColor: cs.surfaceContainer,
@@ -430,9 +441,7 @@ class _OnboardingViewState extends State<OnboardingView>
                           StatusPill(
                             label: isRejected
                                 ? l10n.rejected
-                                : isConnecting
-                                    ? l10n.pairingConnecting
-                                    : l10n.awaitingApproval,
+                                : l10n.awaitingApproval,
                             color: isRejected ? cs.error : cs.primary,
                           ),
                         ],
@@ -551,9 +560,7 @@ class _OnboardingViewState extends State<OnboardingView>
                                               child: Text(
                                                 isRejected
                                                     ? l10n.pairingRejectedStatus
-                                                    : isConnecting
-                                                        ? l10n.pairingConnecting
-                                                        : l10n.awaitingApproval,
+                                                    : l10n.awaitingApproval,
                                                 style: TextStyle(
                                                   color: isRejected
                                                       ? cs.onErrorContainer
@@ -838,37 +845,55 @@ class _OnboardingViewState extends State<OnboardingView>
                                                   ),
                                                 );
                                               }
-                                              final recoverDup = _cardPreview !=
+                                              final cardPreview =
+                                                  switch (_cardInspect) {
+                                                    _CardInspectReady(
+                                                      :final preview,
+                                                    ) =>
+                                                      preview,
+                                                    _ => null,
+                                                  };
+                                              final recoverDup = cardPreview !=
                                                       null
                                                   ? ctrl
                                                       .findOtherAccountByUserHex(
-                                                      _cardPreview!.userHex,
+                                                      cardPreview.userHex,
                                                     )
                                                   : null;
                                               final canRecover = !ctrl.busy &&
-                                                  _cardPreview != null &&
+                                                  cardPreview != null &&
                                                   recoverDup == null &&
                                                   _activeCardInput != null &&
                                                   _recoveryPasswordController
                                                       .text.isNotEmpty &&
-                                                  _assistBundleValid;
+                                                  _assistInspect
+                                                      is _AssistInspectValid;
                                               final cardErrorText =
-                                                  _cardInspectErrorCode != null
-                                                      ? localizeClientError(
-                                                          l10n,
-                                                          _cardInspectErrorCode,
-                                                          _cardInspectErrorDetail,
-                                                        )
-                                                      : null;
+                                                  switch (_cardInspect) {
+                                                    _CardInspectFailed(
+                                                      :final error,
+                                                    ) =>
+                                                      localizeClientError(
+                                                        l10n,
+                                                        error.code,
+                                                        error.message,
+                                                      ),
+                                                    _ => null,
+                                                  };
                                               final assistErrorText =
-                                                  _assistInspectErrorCode !=
-                                                          null
-                                                      ? localizeClientError(
-                                                          l10n,
-                                                          _assistInspectErrorCode,
-                                                          _assistInspectErrorDetail,
-                                                        )
-                                                      : null;
+                                                  switch (_assistInspect) {
+                                                    _AssistInspectFailed(
+                                                      :final error,
+                                                    ) =>
+                                                      localizeClientError(
+                                                        l10n,
+                                                        error.code,
+                                                        error.message,
+                                                      ),
+                                                    _ => null,
+                                                  };
+                                              final pickedCard =
+                                                  _pickedCardFile;
                                               return Padding(
                                                 padding: const EdgeInsets.only(
                                                   top: 2,
@@ -904,12 +929,13 @@ class _OnboardingViewState extends State<OnboardingView>
                                                               l10n.chooseRecoveryCardFile,
                                                             ),
                                                           ),
-                                                          if (_pickedCardName !=
+                                                          if (pickedCard !=
                                                               null)
                                                             InputChip(
                                                               label: Text(
                                                                 l10n.recoveryCardLoaded(
-                                                                  _pickedCardName!,
+                                                                  pickedCard
+                                                                      .name,
                                                                 ),
                                                               ),
                                                               onDeleted:
@@ -948,7 +974,7 @@ class _OnboardingViewState extends State<OnboardingView>
                                                               kMonoFontFallback,
                                                         ),
                                                       ),
-                                                      if (_cardPreview !=
+                                                      if (cardPreview !=
                                                           null) ...[
                                                         const SizedBox(
                                                           height: 10,
@@ -995,7 +1021,7 @@ class _OnboardingViewState extends State<OnboardingView>
                                                               ),
                                                               SelectableText(
                                                                 formatShortHex(
-                                                                  _cardPreview!
+                                                                  cardPreview
                                                                       .userHex,
                                                                   head: 8,
                                                                   tail: 8,
@@ -1015,10 +1041,10 @@ class _OnboardingViewState extends State<OnboardingView>
                                                                       kMonoFontFallback,
                                                                 ),
                                                               ),
-                                                              if (_cardPreview!
+                                                              if (cardPreview
                                                                           .hint !=
                                                                       null &&
-                                                                  _cardPreview!
+                                                                  cardPreview
                                                                       .hint!
                                                                       .isNotEmpty) ...[
                                                                 const SizedBox(
@@ -1026,7 +1052,7 @@ class _OnboardingViewState extends State<OnboardingView>
                                                                 ),
                                                                 Text(
                                                                   l10n.recoveryHintDisplay(
-                                                                    _cardPreview!
+                                                                    cardPreview
                                                                         .hint!,
                                                                   ),
                                                                   style:

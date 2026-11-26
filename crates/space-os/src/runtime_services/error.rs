@@ -153,7 +153,8 @@ pub fn map_node_error_code(err: &NodeError) -> ClientErrorCode {
 pub fn map_fabric_error_code(err: &FabricError) -> ClientErrorCode {
     match err {
         FabricError::Unauthorized => ClientErrorCode::PermissionDenied,
-        FabricError::Rejected(k) | FabricError::RoutedToLocalWork(k) => map_kernel_error_code(k),
+        FabricError::Rejected(k) => map_kernel_error_code(k),
+        FabricError::RoutedToLocalWork(reason) => map_kernel_error_code(&reason.as_kernel_error()),
         FabricError::Node(n) => map_node_error_code(n),
         FabricError::Transport(_) => ClientErrorCode::NetworkError,
     }

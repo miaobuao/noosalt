@@ -9,7 +9,25 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'vfs.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+
+class ActiveOpenPreferenceDto {
+  final BindingScopeDto scope;
+  final PackageTargetDto target;
+
+  const ActiveOpenPreferenceDto({required this.scope, required this.target});
+
+  @override
+  int get hashCode => scope.hashCode ^ target.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ActiveOpenPreferenceDto &&
+          runtimeType == other.runtimeType &&
+          scope == other.scope &&
+          target == other.target;
+}
 
 class AppBundleFileDto {
   final String path;
@@ -310,11 +328,8 @@ class OpenResolutionDto {
   final String action;
   final bool writable;
   final OpenDecisionDto decision;
-  final String? autoAppId;
-  final String? autoSourceSpaceHex;
-  final BindingScopeDto? activePrefScope;
-  final String? activePrefAppId;
-  final String? activePrefSourceSpaceHex;
+  final PackageTargetDto? autoTarget;
+  final ActiveOpenPreferenceDto? activePref;
   final List<OpenHandlerCandidateDto> candidates;
 
   const OpenResolutionDto({
@@ -325,11 +340,8 @@ class OpenResolutionDto {
     required this.action,
     required this.writable,
     required this.decision,
-    this.autoAppId,
-    this.autoSourceSpaceHex,
-    this.activePrefScope,
-    this.activePrefAppId,
-    this.activePrefSourceSpaceHex,
+    this.autoTarget,
+    this.activePref,
     required this.candidates,
   });
 
@@ -342,11 +354,8 @@ class OpenResolutionDto {
       action.hashCode ^
       writable.hashCode ^
       decision.hashCode ^
-      autoAppId.hashCode ^
-      autoSourceSpaceHex.hashCode ^
-      activePrefScope.hashCode ^
-      activePrefAppId.hashCode ^
-      activePrefSourceSpaceHex.hashCode ^
+      autoTarget.hashCode ^
+      activePref.hashCode ^
       candidates.hashCode;
 
   @override
@@ -361,11 +370,8 @@ class OpenResolutionDto {
           action == other.action &&
           writable == other.writable &&
           decision == other.decision &&
-          autoAppId == other.autoAppId &&
-          autoSourceSpaceHex == other.autoSourceSpaceHex &&
-          activePrefScope == other.activePrefScope &&
-          activePrefAppId == other.activePrefAppId &&
-          activePrefSourceSpaceHex == other.activePrefSourceSpaceHex &&
+          autoTarget == other.autoTarget &&
+          activePref == other.activePref &&
           candidates == other.candidates;
 }
 
@@ -559,6 +565,24 @@ class PackageSummaryDto {
           units == other.units;
 }
 
+class PackageTargetDto {
+  final String appId;
+  final String? sourceSpaceHex;
+
+  const PackageTargetDto({required this.appId, this.sourceSpaceHex});
+
+  @override
+  int get hashCode => appId.hashCode ^ sourceSpaceHex.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PackageTargetDto &&
+          runtimeType == other.runtimeType &&
+          appId == other.appId &&
+          sourceSpaceHex == other.sourceSpaceHex;
+}
+
 class PackageUninstallOutcomeDto {
   final bool removed;
   final Uint64List killedPids;
@@ -631,6 +655,24 @@ class ProcessSummaryDto {
           spaceHex == other.spaceHex &&
           builtIn == other.builtIn &&
           activeTarget == other.activeTarget;
+}
+
+class SaveBindingSpecDto {
+  final BindingScopeDto scope;
+  final BindingMatchKindDto matchKind;
+
+  const SaveBindingSpecDto({required this.scope, required this.matchKind});
+
+  @override
+  int get hashCode => scope.hashCode ^ matchKind.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SaveBindingSpecDto &&
+          runtimeType == other.runtimeType &&
+          scope == other.scope &&
+          matchKind == other.matchKind;
 }
 
 class ServiceSpecDto {

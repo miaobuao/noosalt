@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use peer_fabric::{
-    DecodeError, Decoder, DeviceRef, Encoder, EnrolleePairingPhase, SchemaVersion, UserId,
-    WireValue,
+    DecodeError, Decoder, DeviceId, DeviceRef, Encoder, EnrolleePairingPhase, NodeIdentityStatus,
+    SchemaVersion, UserId, WireValue,
 };
 use unicode_normalization::UnicodeNormalization;
 use web_time::{SystemTime, UNIX_EPOCH};
@@ -21,7 +21,8 @@ use super::driver::platform_driver;
 use super::error::{ClientError, ClientErrorCode};
 use super::host;
 use super::model::{
-    AccountSessionInfo, AccountsWorkspace, ClientLocale, ClientPreferences, ClientThemeMode,
+    AccountIdentityInfo, AccountNodeState, AccountSessionInfo, AccountsWorkspace, ClientLocale,
+    ClientPreferences, ClientThemeMode,
 };
 
 const ACCOUNT_ID_BYTES: usize = 16;
@@ -44,8 +45,7 @@ pub(crate) struct AccountBinding {
 struct AccountRegistryRecord {
     account_id: String,
     label: Option<String>,
-    user_hex: Option<String>,
-    device_hex: Option<String>,
+    subject: Option<DeviceRef>,
     created_at_ms: u64,
 }
 
@@ -139,8 +139,10 @@ impl WireValue for AccountRegistryRecord {
         encoder.array(5);
         encoder.text(&self.account_id);
         encode_opt_text(encoder, self.label.as_deref());
-        encode_opt_text(encoder, self.user_hex.as_deref());
-        encode_opt_text(encoder, self.device_hex.as_deref());
+        let user_hex = self.subject.map(|s| hex::encode(s.user.as_bytes()));
+        let device_hex = self.subject.map(|s| hex::encode(s.device.as_bytes()));
+        encode_opt_text(encoder, user_hex.as_deref());
+        encode_opt_text(encoder, device_hex.as_deref());
         encoder.unsigned(self.created_at_ms);
     }
 
@@ -158,25 +160,34 @@ impl WireValue for AccountRegistryRecord {
         };
         let user_hex = decode_opt_text(decoder, 64)?;
         let device_hex = decode_opt_text(decoder, 64)?;
-        if user_hex.is_some() != device_hex.is_some() {
-            return Err(DecodeError::InvalidValue);
-        }
-        if let Some(ref u) = user_hex
-            && !is_valid_lower_hex(u, SUBJECT_ID_BYTES)
-        {
-            return Err(DecodeError::InvalidValue);
-        }
-        if let Some(ref d) = device_hex
-            && !is_valid_lower_hex(d, SUBJECT_ID_BYTES)
-        {
-            return Err(DecodeError::InvalidValue);
-        }
+        let subject = match (user_hex, device_hex) {
+            (None, None) => None,
+            (Some(u), Some(d)) => {
+                if !is_valid_lower_hex(&u, SUBJECT_ID_BYTES)
+                    || !is_valid_lower_hex(&d, SUBJECT_ID_BYTES)
+                {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let u_bytes: [u8; 32] = hex::decode(&u)
+                    .map_err(|_| DecodeError::InvalidValue)?
+                    .try_into()
+                    .map_err(|_| DecodeError::InvalidValue)?;
+                let d_bytes: [u8; 32] = hex::decode(&d)
+                    .map_err(|_| DecodeError::InvalidValue)?
+                    .try_into()
+                    .map_err(|_| DecodeError::InvalidValue)?;
+                Some(DeviceRef {
+                    user: UserId::from_bytes(u_bytes),
+                    device: DeviceId::from_bytes(d_bytes),
+                })
+            }
+            _ => return Err(DecodeError::InvalidValue),
+        };
         let created_at_ms = decoder.unsigned()?;
         Ok(Self {
             account_id,
             label,
-            user_hex,
-            device_hex,
+            subject,
             created_at_ms,
         })
     }
@@ -213,8 +224,8 @@ impl WireValue for AccountRegistryV1 {
             if !seen_ids.insert(record.account_id.clone()) {
                 return Err(DecodeError::InvalidValue);
             }
-            if let Some(ref user_hex) = record.user_hex
-                && !seen_users.insert(user_hex.clone())
+            if let Some(subj) = record.subject
+                && !seen_users.insert(subj.user)
             {
                 return Err(DecodeError::InvalidValue);
             }
@@ -313,8 +324,7 @@ fn new_blank_record(label: Option<String>) -> Result<AccountRegistryRecord, Clie
     Ok(AccountRegistryRecord {
         account_id: generate_account_id()?,
         label: normalize_account_label(label)?,
-        user_hex: None,
-        device_hex: None,
+        subject: None,
         created_at_ms: now_epoch_ms(),
     })
 }
@@ -615,18 +625,16 @@ async fn load_or_create_registry(root: &ResolvedRoot) -> Result<AccountRegistryV
 
 fn make_session_info(
     record: &AccountRegistryRecord,
-    node_id: Option<u64>,
-    open_error_code: Option<ClientErrorCode>,
-    open_error: Option<String>,
+    node_state: AccountNodeState,
 ) -> AccountSessionInfo {
     AccountSessionInfo {
         account_id: record.account_id.clone(),
         label: record.label.clone(),
-        user_hex: record.user_hex.clone(),
-        device_hex: record.device_hex.clone(),
-        node_id,
-        open_error_code,
-        open_error,
+        identity: record.subject.map(|subj| AccountIdentityInfo {
+            user_hex: hex::encode(subj.user.as_bytes()),
+            device_hex: hex::encode(subj.device.as_bytes()),
+        }),
+        node_state,
         created_at_ms: record.created_at_ms,
     }
 }
@@ -677,14 +685,14 @@ async fn open_or_reuse_account_node(
             .status()
             .await
             .map_err(|e| ClientError::from_fabric("node status", &e))?;
-        if let (Some(user), Some(device)) = (status.user, status.device) {
-            record.user_hex = Some(hex::encode(user.as_bytes()));
-            record.device_hex = Some(hex::encode(device.as_bytes()));
+        if let NodeIdentityStatus::Unlocked { user, device } = status.identity {
+            let subj = DeviceRef { user, device };
+            record.subject = Some(subj);
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort cache annotation after account record is already updated"
             )]
-            let _ = host::mark_recorded_subject(node_id, DeviceRef { user, device });
+            let _ = host::mark_recorded_subject(node_id, subj);
         }
     }
     Ok(node_id)
@@ -730,13 +738,16 @@ pub async fn open_accounts_workspace(
             for idx in 0..total {
                 let record = reg.accounts[idx].clone();
                 let is_active = record.account_id == reg.active_account_id;
-                let base_prune_eligible = !is_active && record.user_hex.is_none();
+                let base_prune_eligible = !is_active && record.subject.is_none();
 
                 #[cfg(not(target_arch = "wasm32"))]
                 if base_prune_eligible
                     && (total - pruned_ids.len()) > 1
-                    && host::find_open_node_for_binding(&account_binding(&root, &record.account_id))?
-                        .is_none()
+                    && host::find_open_node_for_binding(&account_binding(
+                        &root,
+                        &record.account_id,
+                    ))?
+                    .is_none()
                     && !native_account_store_exists(&root.path, &record.account_id)
                     && purge_account_storage(&root, &record.account_id, key_file.as_deref())
                         .await
@@ -773,7 +784,7 @@ pub async fn open_accounts_workspace(
                 let can_prune_candidate = base_prune_eligible && (total - pruned_ids.len()) > 1;
                 match res {
                     Ok(node_id) => {
-                        let is_still_blank_idle = if can_prune_candidate && record.user_hex.is_none()
+                        let is_still_blank_idle = if can_prune_candidate && record.subject.is_none()
                         {
                             if let Some(fabric) = host::get_node_fabric(node_id)? {
                                 matches!(fabric.enrollee_pairing_status().await, Ok(None))
@@ -795,15 +806,16 @@ pub async fn open_accounts_workspace(
                         }
 
                         reg.accounts[idx] = record.clone();
-                        sessions.push(make_session_info(&record, Some(node_id), None, None));
+                        sessions.push(make_session_info(
+                            &record,
+                            AccountNodeState::Open { node_id },
+                        ));
                     }
                     Err(err) => {
                         reg.accounts[idx] = record.clone();
                         sessions.push(make_session_info(
                             &record,
-                            None,
-                            Some(err.code),
-                            Some(err.message),
+                            AccountNodeState::Failed { error: err },
                         ));
                     }
                 }
@@ -820,28 +832,33 @@ pub async fn open_accounts_workspace(
                         Some(mut cur) => {
                             cur.accounts.retain(|r| !pruned_ids.contains(&r.account_id));
                             for rec in &updated.accounts {
-                                if let Some(ref rec_user) = rec.user_hex {
+                                if let Some(rec_subj) = rec.subject {
                                     let collides = cur.accounts.iter().any(|other| {
                                         other.account_id != rec.account_id
-                                            && other.user_hex.as_deref() == Some(rec_user.as_str())
+                                            && other
+                                                .subject
+                                                .is_some_and(|s| s.user == rec_subj.user)
                                     });
                                     if collides {
                                         return Err(ClientError::duplicate_account(format!(
-                                            "identity {rec_user} is already registered in another account"
+                                            "identity {} is already registered in another account",
+                                            hex::encode(rec_subj.user.as_bytes())
                                         )));
                                     }
                                     if let Some(slot) = cur
                                         .accounts
                                         .iter_mut()
                                         .find(|r| r.account_id == rec.account_id)
-                                        && slot.user_hex.is_none()
+                                        && slot.subject.is_none()
                                     {
-                                        slot.user_hex = rec.user_hex.clone();
-                                        slot.device_hex = rec.device_hex.clone();
+                                        slot.subject = Some(rec_subj);
                                     }
                                 }
                             }
-                            if !cur.accounts.iter().any(|r| r.account_id == cur.active_account_id)
+                            if !cur
+                                .accounts
+                                .iter()
+                                .any(|r| r.account_id == cur.active_account_id)
                                 && let Some(first) = cur.accounts.first()
                             {
                                 cur.active_account_id = first.account_id.clone();
@@ -911,12 +928,13 @@ pub async fn create_account_slot(
             )
             .await
             {
-                Ok(node_id) => Ok(make_session_info(&record, Some(node_id), None, None)),
+                Ok(node_id) => Ok(make_session_info(
+                    &record,
+                    AccountNodeState::Open { node_id },
+                )),
                 Err(err) => Ok(make_session_info(
                     &record,
-                    None,
-                    Some(err.code),
-                    Some(err.message),
+                    AccountNodeState::Failed { error: err },
                 )),
             }
         })
@@ -960,32 +978,31 @@ pub async fn reopen_account(
                 Ok(node_id) => {
                     if record != prev {
                         let rec_id = record.account_id.clone();
-                        let u = record.user_hex.clone();
-                        let d = record.device_hex.clone();
+                        let subj = record.subject;
                         update_registry(&root, move |current| {
                             let Some(mut cur) = current else {
                                 return Ok((None, ()));
                             };
                             if let Some(slot) =
                                 cur.accounts.iter_mut().find(|r| r.account_id == rec_id)
-                                && slot.user_hex.is_none()
-                                && u.is_some()
+                                && slot.subject.is_none()
+                                && subj.is_some()
                             {
-                                slot.user_hex = u;
-                                slot.device_hex = d;
+                                slot.subject = subj;
                                 return Ok((Some(cur), ()));
                             }
                             Ok((None, ()))
                         })
                         .await?;
                     }
-                    Ok(make_session_info(&record, Some(node_id), None, None))
+                    Ok(make_session_info(
+                        &record,
+                        AccountNodeState::Open { node_id },
+                    ))
                 }
                 Err(err) => Ok(make_session_info(
                     &record,
-                    None,
-                    Some(err.code),
-                    Some(err.message),
+                    AccountNodeState::Failed { error: err },
                 )),
             }
         })
@@ -1121,14 +1138,13 @@ pub async fn remove_account(
                     )
                     .await
                     {
-                        Ok(node_id) => {
-                            sessions.push(make_session_info(record, Some(node_id), None, None))
-                        }
+                        Ok(node_id) => sessions.push(make_session_info(
+                            record,
+                            AccountNodeState::Open { node_id },
+                        )),
                         Err(err) => sessions.push(make_session_info(
                             record,
-                            None,
-                            Some(err.code),
-                            Some(err.message),
+                            AccountNodeState::Failed { error: err },
                         )),
                     }
                 } else {
@@ -1136,12 +1152,15 @@ pub async fn remove_account(
                     if let Some(id) = node_id
                         && let Some(fabric) = host::get_node_fabric(id)?
                         && let Ok(status) = fabric.status().await
-                        && let (Some(u), Some(d)) = (status.user, status.device)
+                        && let NodeIdentityStatus::Unlocked { user, device } = status.identity
                     {
-                        record.user_hex = Some(hex::encode(u.as_bytes()));
-                        record.device_hex = Some(hex::encode(d.as_bytes()));
+                        record.subject = Some(DeviceRef { user, device });
                     }
-                    sessions.push(make_session_info(record, node_id, None, None));
+                    let node_state = match node_id {
+                        Some(node_id) => AccountNodeState::Open { node_id },
+                        None => AccountNodeState::Closed,
+                    };
+                    sessions.push(make_session_info(record, node_state));
                 }
             }
 
@@ -1220,7 +1239,7 @@ pub(crate) async fn ensure_no_duplicate_user(
     if let Some(reg) = read_registry(&root).await? {
         for record in &reg.accounts {
             if record.account_id != binding.account_id
-                && record.user_hex.as_deref() == Some(target_user_hex.as_str())
+                && record.subject.is_some_and(|s| s.user == user)
             {
                 return Err(ClientError::duplicate_account(format!(
                     "identity {target_user_hex} is already registered in account {}",
@@ -1233,7 +1252,7 @@ pub(crate) async fn ensure_no_duplicate_user(
     let others = host::other_bound_fabrics(&binding)?;
     for (other_binding, fabric) in others {
         if let Ok(status) = fabric.status().await
-            && status.user == Some(user)
+            && status.user() == Some(user)
         {
             return Err(ClientError::duplicate_account(format!(
                 "identity {target_user_hex} is already open in account {}",
@@ -1261,7 +1280,6 @@ pub(crate) async fn record_bound_identity(
         return Ok(());
     };
     let user_hex = hex::encode(subject.user.as_bytes());
-    let device_hex = hex::encode(subject.device.as_bytes());
     let root = resolve_root(&binding.root_dir)?;
     let root_key = root.key.clone();
     with_root_lock(&root_key, async move {
@@ -1270,7 +1288,7 @@ pub(crate) async fn record_bound_identity(
                 current.ok_or_else(|| ClientError::not_found("accounts registry not found"))?;
             if let Some(conflict) = reg.accounts.iter().find(|r| {
                 r.account_id != binding.account_id
-                    && r.user_hex.as_deref() == Some(user_hex.as_str())
+                    && r.subject.is_some_and(|s| s.user == subject.user)
             }) {
                 return Err(ClientError::duplicate_account(format!(
                     "identity {user_hex} is already registered in account {}",
@@ -1284,13 +1302,10 @@ pub(crate) async fn record_bound_identity(
                 .ok_or_else(|| {
                     ClientError::not_found(format!("unknown account_id '{}'", binding.account_id))
                 })?;
-            if slot.user_hex.as_deref() == Some(user_hex.as_str())
-                && slot.device_hex.as_deref() == Some(device_hex.as_str())
-            {
+            if slot.subject == Some(subject) {
                 return Ok((None, ()));
             }
-            slot.user_hex = Some(user_hex);
-            slot.device_hex = Some(device_hex);
+            slot.subject = Some(subject);
             Ok((Some(reg), ()))
         })
         .await
@@ -1306,23 +1321,23 @@ mod tests {
     fn registry_cbor_roundtrip_and_strict_validation() {
         let a1 = "0123456789abcdef0123456789abcdef".to_owned();
         let a2 = "fedcba9876543210fedcba9876543210".to_owned();
-        let u1 = hex::encode([0x11_u8; 32]);
-        let d1 = hex::encode([0x22_u8; 32]);
+        let subj1 = DeviceRef {
+            user: UserId::from_bytes([0x11_u8; 32]),
+            device: DeviceId::from_bytes([0x22_u8; 32]),
+        };
         let reg = AccountRegistryV1 {
             active_account_id: a2.clone(),
             accounts: vec![
                 AccountRegistryRecord {
-                    account_id: a1,
+                    account_id: a1.clone(),
                     label: Some("Work".to_owned()),
-                    user_hex: Some(u1.clone()),
-                    device_hex: Some(d1.clone()),
+                    subject: Some(subj1),
                     created_at_ms: 1_700_000_000_001,
                 },
                 AccountRegistryRecord {
                     account_id: a2,
                     label: None,
-                    user_hex: None,
-                    device_hex: None,
+                    subject: None,
                     created_at_ms: 1_700_000_000_002,
                 },
             ],
@@ -1335,16 +1350,19 @@ mod tests {
         let decoded = AccountRegistryV1::from_canonical_bytes(&bytes).expect("decode registry");
         assert_eq!(decoded, reg);
 
-        let mut dup_user = reg.clone();
-        dup_user.accounts[1].user_hex = Some(u1);
-        dup_user.accounts[1].device_hex = Some(d1);
+        let mut dup_user = reg;
+        dup_user.accounts[1].subject = Some(subj1);
         assert!(AccountRegistryV1::from_canonical_bytes(&dup_user.to_canonical_bytes()).is_err());
 
-        let mut orphan_user = reg;
-        orphan_user.accounts[0].device_hex = None;
-        assert!(
-            AccountRegistryV1::from_canonical_bytes(&orphan_user.to_canonical_bytes()).is_err()
-        );
+        // Malformed wire record with user_hex present and device_hex absent must be rejected on decode.
+        let mut enc = Encoder::default();
+        enc.array(5);
+        enc.text(&a1);
+        encode_opt_text(&mut enc, None);
+        encode_opt_text(&mut enc, Some(&hex::encode(subj1.user.as_bytes())));
+        encode_opt_text(&mut enc, None);
+        enc.unsigned(1_700_000_000_001);
+        assert!(AccountRegistryRecord::from_canonical_bytes(&enc.into_bytes()).is_err());
     }
 
     #[test]

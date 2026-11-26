@@ -13,6 +13,8 @@
 //! Static architecture lint enforces that `test-harness` may ONLY appear in
 //! `[dev-dependencies]` and never in any production crate's normal dependencies.
 
+use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -113,7 +115,7 @@ impl<S: RawStorePort + 'static> RawStorePort for FaultRawStore<S> {
         ns: KvNamespace,
         range: KeyRange,
         cursor: Option<PageCursor>,
-        limit: u32,
+        limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>> {
         Box::pin(async move {
             if self.snapshot_faults()?.fail_reads {
@@ -141,7 +143,10 @@ impl<S: RawStorePort + 'static> RawStorePort for FaultRawStore<S> {
         })
     }
 
-    fn has_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<Vec<bool>, HalError>> {
+    fn has_blob_chunks(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> HalFuture<'_, Result<BTreeSet<BlobChunkId>, HalError>> {
         let ids = ids.to_vec();
         Box::pin(async move {
             if self.snapshot_faults()?.fail_reads {
@@ -227,11 +232,7 @@ pub fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Build default `peer-fabric` peer capabilities for tests.
 pub fn default_test_peer_caps() -> peer_fabric::PeerCaps {
-    peer_fabric::PeerCaps {
-        storage_class: peer_fabric::StorageClass::Durable,
-        max_frame_bytes: 48 * 1024,
-        protocol_flags: 1,
-    }
+    peer_fabric::PeerCaps::default()
 }
 
 #[cfg(test)]
@@ -257,6 +258,9 @@ mod tests {
         let key = FaultKeyPort::new(Arc::new(InMemoryKey::from_seed([7u8; 32])));
         key.set_unavailable(true);
         assert_eq!(key.security_tier(), KeyHostSecurityTier::SoftwareMemory);
-        assert_eq!(default_test_peer_caps().protocol_flags, 1);
+        assert_eq!(
+            default_test_peer_caps().protocol_flags,
+            peer_fabric::ProtocolFlags::V1
+        );
     }
 }

@@ -25,15 +25,15 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     AccountSession session,
     WorkspaceRoutePath route,
   ) async {
-    final targetSpaceHex = route.spaceHex;
-    if (targetSpaceHex == null || targetSpaceHex.isEmpty) {
-      session.selectedSpace = null;
-      return;
+    switch (route) {
+      case WorkspaceRootRoute():
+        session.selectedSpace = null;
+      case WorkspaceSpaceRoute(:final spaceHex):
+        final matchingSpace =
+            session.spaces.where((s) => s.spaceHex == spaceHex);
+        session.selectedSpace =
+            matchingSpace.isNotEmpty ? matchingSpace.first : null;
     }
-    final matchingSpace =
-        session.spaces.where((s) => s.spaceHex == targetSpaceHex);
-    session.selectedSpace =
-        matchingSpace.isNotEmpty ? matchingSpace.first : null;
   }
 
   void clearSelectedSpace() {
@@ -56,8 +56,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
       return;
     }
     session.pendingAutoSelectDomainHex = null;
-    session.errorCode = null;
-    session.errorDetail = null;
+    session.error = null;
     session.selectedSpace = space;
     _safeNotify();
   }
@@ -338,8 +337,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     required String action,
     required String targetAppId,
     String? targetSourceSpaceHex,
-    BindingScopeDto? saveBindingScope,
-    BindingMatchKindDto? saveBindingMatchKind,
+    SaveBindingSpecDto? saveBinding,
     BigInt? nodeId,
   }) =>
       gateway.sysCommitOpen(
@@ -350,8 +348,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
         action: action,
         targetAppId: targetAppId,
         targetSourceSpaceHex: targetSourceSpaceHex,
-        saveBindingScope: saveBindingScope,
-        saveBindingMatchKind: saveBindingMatchKind,
+        saveBinding: saveBinding,
       );
 
   Future<OpenTargetDto> sysCommitSaveAs({

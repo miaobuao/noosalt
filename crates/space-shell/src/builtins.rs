@@ -9,9 +9,34 @@ use bashkit::{
 };
 use space_vfs::{Namespace, VfsError, VfsNodeKind, VfsPath, VfsWritePolicy};
 
-use crate::permission_fs::ShellFsPolicyHandle;
+use crate::permission_fs::{FsOperation, FsPermissionHook, ShellFsPolicyHandle};
 
 const MAX_PACKAGE_ID_LEN: usize = 128;
+
+/// Validated non-system reverse-DNS user app package ID (guarantees `is_valid_package_id`
+/// and `!is_reserved_system_package` by construction).
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct UserAppPackageId(String);
+
+impl UserAppPackageId {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if !is_valid_package_id(raw) {
+            return Err(format!(
+                "invalid reverse-DNS package id '{raw}' (expected e.g. u.<hex>.my-app)"
+            ));
+        }
+        if is_reserved_system_package(raw) {
+            return Err(format!(
+                "permission denied: '{raw}' uses reserved com.noosalt namespace"
+            ));
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 pub fn is_valid_package_id(id: &str) -> bool {
     if id.is_empty() || id.len() > MAX_PACKAGE_ID_LEN {
@@ -248,10 +273,12 @@ fn copy_dir_recursive_managers_only<'a>(
 
 /// Builtin command `app-copy` clones a malleable app package directory while
 /// enforcing reverse-DNS package naming, rejecting reserved `com.noosalt.*`,
+/// validating the source `manifest.json` (`schema_version == 1`) before writing,
 /// and enforcing `ManagersOnly` write policy under `/space/apps`.
 pub struct AppCopyBuiltin {
     ns: Arc<Namespace>,
     policy: ShellFsPolicyHandle,
+    hook: Option<Arc<dyn FsPermissionHook>>,
 }
 
 impl AppCopyBuiltin {
@@ -260,7 +287,30 @@ impl AppCopyBuiltin {
     }
 
     pub fn with_policy(ns: Arc<Namespace>, policy: ShellFsPolicyHandle) -> Self {
-        Self { ns, policy }
+        Self {
+            ns,
+            policy,
+            hook: None,
+        }
+    }
+
+    pub fn with_policy_and_hook(
+        ns: Arc<Namespace>,
+        policy: ShellFsPolicyHandle,
+        hook: Arc<dyn FsPermissionHook>,
+    ) -> Self {
+        Self {
+            ns,
+            policy,
+            hook: Some(hook),
+        }
+    }
+
+    fn check_hook(&self, op: FsOperation, path: &Path) -> Result<(), String> {
+        if let Some(hook) = &self.hook {
+            hook.check(op, &normalize_path(path))?;
+        }
+        Ok(())
     }
 }
 
@@ -292,43 +342,36 @@ impl Builtin for AppCopyBuiltin {
                 1,
             ));
         }
-        let Some(pkg_id) = dst.file_name().and_then(|n| n.to_str()) else {
+        if let Err(reason) = self
+            .check_hook(FsOperation::Read, &src)
+            .and_then(|()| self.check_hook(FsOperation::Write, &dst))
+        {
+            return Ok(ExecResult::err(
+                format!("app-copy: permission denied: {reason}\n"),
+                1,
+            ));
+        }
+        let Some(raw_pkg_id) = dst.file_name().and_then(|n| n.to_str()) else {
             return Ok(ExecResult::err(
                 "app-copy: destination must be a valid reverse-DNS package directory\n",
                 1,
             ));
         };
-        if !is_valid_package_id(pkg_id) {
+        let pkg_id = match UserAppPackageId::parse(raw_pkg_id) {
+            Ok(id) => id,
+            Err(msg) => return Ok(ExecResult::err(format!("app-copy: {msg}\n"), 1)),
+        };
+
+        if dst == src || dst.starts_with(&src) {
             return Ok(ExecResult::err(
-                format!(
-                    "app-copy: invalid reverse-DNS package id '{pkg_id}' (expected e.g. u.<hex>.my-app)\n"
-                ),
-                1,
-            ));
-        }
-        if is_reserved_system_package(pkg_id) {
-            return Ok(ExecResult::err(
-                format!(
-                    "app-copy: permission denied: '{pkg_id}' uses reserved com.noosalt namespace\n"
-                ),
+                "app-copy: cannot copy a directory into itself or its descendant\n",
                 1,
             ));
         }
 
-        let space_apps_dst = dst_space_apps_vfs_path(&dst);
-        if let Some(ref dst_vfs) = space_apps_dst {
-            if let Err(e) =
-                copy_dir_recursive_managers_only(&*ctx.fs, &self.ns, &src, &dst, dst_vfs, true)
-                    .await
-            {
-                return Ok(ExecResult::err(format!("app-copy: {e}\n"), 1));
-            }
-        } else if let Err(e) = copy_dir_recursive(&*ctx.fs, &src, &dst, true).await {
-            return Ok(ExecResult::err(format!("app-copy: {e}\n"), 1));
-        }
-
-        let manifest_path = dst.join("manifest.json");
-        let bytes = match ctx.fs.read_file(&manifest_path).await {
+        // Validate source manifest.json (JSON object, schema_version == 1) BEFORE mutating destination.
+        let src_manifest_path = src.join("manifest.json");
+        let bytes = match ctx.fs.read_file(&src_manifest_path).await {
             Ok(bytes) => bytes,
             Err(e) => {
                 return Ok(ExecResult::err(
@@ -352,7 +395,20 @@ impl Builtin for AppCopyBuiltin {
                 1,
             ));
         };
-        obj.insert("id".into(), serde_json::Value::String(pkg_id.to_owned()));
+        if obj
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            != Some(1)
+        {
+            return Ok(ExecResult::err(
+                "app-copy: invalid manifest.json: schema_version must be 1\n",
+                1,
+            ));
+        }
+        obj.insert(
+            "id".into(),
+            serde_json::Value::String(pkg_id.as_str().to_owned()),
+        );
         let updated = match serde_json::to_vec_pretty(&json) {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -362,6 +418,20 @@ impl Builtin for AppCopyBuiltin {
                 ));
             }
         };
+
+        let space_apps_dst = dst_space_apps_vfs_path(&dst);
+        if let Some(ref dst_vfs) = space_apps_dst {
+            if let Err(e) =
+                copy_dir_recursive_managers_only(&*ctx.fs, &self.ns, &src, &dst, dst_vfs, true)
+                    .await
+            {
+                return Ok(ExecResult::err(format!("app-copy: {e}\n"), 1));
+            }
+        } else if let Err(e) = copy_dir_recursive(&*ctx.fs, &src, &dst, true).await {
+            return Ok(ExecResult::err(format!("app-copy: {e}\n"), 1));
+        }
+
+        let manifest_path = dst.join("manifest.json");
         if let Some(ref dst_vfs) = space_apps_dst {
             let manifest_vfs = match dst_vfs.join_segment("manifest.json") {
                 Ok(p) => p,

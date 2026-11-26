@@ -12,6 +12,8 @@
 //!    active sessions.
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -22,7 +24,7 @@ use node_substrate::{
     LocalNode, NodeError, PageCursor, RawStorePort, UserControlOp, UserControlRecordV1,
     UserIdentity, split_fastcdc,
 };
-use peer_fabric::{DomainGenesisSpec, FabricFacade, FabricNode, PeerCaps, StorageClass};
+use peer_fabric::{DomainGenesisSpec, FabricFacade, FabricNode, PeerCaps};
 
 #[derive(Clone)]
 struct CountingRawStore {
@@ -81,7 +83,7 @@ impl RawStorePort for CountingRawStore {
         ns: KvNamespace,
         range: KeyRange,
         cursor: Option<PageCursor>,
-        limit: u32,
+        limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>> {
         self.inner.scan_range(ns, range, cursor, limit)
     }
@@ -96,7 +98,10 @@ impl RawStorePort for CountingRawStore {
         self.inner.get_blob_chunk(id)
     }
 
-    fn has_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<Vec<bool>, HalError>> {
+    fn has_blob_chunks(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> HalFuture<'_, Result<BTreeSet<BlobChunkId>, HalError>> {
         self.inner.has_blob_chunks(ids)
     }
 
@@ -129,7 +134,7 @@ async fn boot_local_with_domain(seed: u8) -> (Arc<LocalNode>, CountingRawStore, 
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(u64::from(seed), 1_760_000_000_000));
     let user = UserIdentity::from_seed([seed; 32]);
-    let device = DeviceIdentity::from_seed(user.user_id, [seed.wrapping_add(10); 32]);
+    let device = DeviceIdentity::from_seed(user.user_id(), [seed.wrapping_add(10); 32]);
     let endpoint = EndpointId::from_bytes([seed; 32]);
     let store = CountingRawStore::new();
     let local = LocalNode::boot_from_store(
@@ -146,7 +151,7 @@ async fn boot_local_with_domain(seed: u8) -> (Arc<LocalNode>, CountingRawStore, 
             &user,
             0,
             UserControlOp::AuthorizeDevice {
-                device: device.device_id,
+                device: device.device_id(),
                 hpke_pubkey: device.hpke_public_key(),
             },
         ))
@@ -154,22 +159,15 @@ async fn boot_local_with_domain(seed: u8) -> (Arc<LocalNode>, CountingRawStore, 
         .expect("auth own device");
 
     let domain = AccessDomainId::from_bytes([seed.wrapping_add(0x40); 32]);
-    let fabric = FabricNode::boot(
-        Arc::clone(&local),
-        PeerCaps {
-            storage_class: StorageClass::Durable,
-            max_frame_bytes: 48 * 1024,
-            protocol_flags: 1,
-        },
-    )
-    .await
-    .expect("boot fabric");
+    let fabric = FabricNode::boot(Arc::clone(&local), PeerCaps::default())
+        .await
+        .expect("boot fabric");
     fabric
         .create_domain(DomainGenesisSpec {
             domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![],
+            initial_members: BTreeMap::new(),
         })
         .await
         .expect("create domain");
@@ -187,9 +185,9 @@ async fn read_blob_range_fetches_and_decrypts_only_intersecting_chunks() {
     local.write_blob_chunk(sid, &payload).await.expect("write");
     let (blob, _lease) = local.commit_blob_write(sid).await.expect("commit");
     assert!(
-        blob.chunks.len() >= 3,
+        blob.chunks().len() >= 3,
         "expected >= 3 FastCDC chunks for 5.5 MiB payload, got {}",
-        blob.chunks.len()
+        blob.chunks().len()
     );
 
     // 1. Zero-length range MUST fetch ZERO chunks from RawStorePort!
@@ -205,8 +203,8 @@ async fn read_blob_range_fetches_and_decrypts_only_intersecting_chunks() {
     );
 
     // 2. Single-chunk slice strictly inside chunk #1 MUST fetch ONLY chunk #1!
-    let chunk0_len = blob.chunks[0].logical_length;
-    let chunk1_len = blob.chunks[1].logical_length;
+    let chunk0_len = blob.chunks()[0].logical_length();
+    let chunk1_len = blob.chunks()[1].logical_length();
     let off = chunk0_len + 1024;
     let len = 4096u64.min(chunk1_len.saturating_sub(1024));
     let got = local
@@ -219,7 +217,7 @@ async fn read_blob_range_fetches_and_decrypts_only_intersecting_chunks() {
     let fetched = store.take_gets();
     assert_eq!(
         fetched,
-        vec![blob.chunks[1].chunk_id],
+        vec![blob.chunks()[1].chunk_id()],
         "range inside chunk #1 must fetch ONLY chunk #1"
     );
 
@@ -236,15 +234,18 @@ async fn read_blob_range_fetches_and_decrypts_only_intersecting_chunks() {
     let cross_fetched = store.take_gets();
     assert_eq!(
         cross_fetched,
-        vec![blob.chunks[1].chunk_id, blob.chunks[2].chunk_id],
+        vec![blob.chunks()[1].chunk_id(), blob.chunks()[2].chunk_id()],
         "cross-boundary read must fetch ONLY the two intersecting chunks"
     );
 
     // 4. Delete chunk #0 and last chunk from RawStorePort directly; reading chunk #1 STILL succeeds!
-    let last_idx = blob.chunks.len() - 1;
+    let last_idx = blob.chunks().len() - 1;
     assert_ne!(last_idx, 1);
     store
-        .delete_blob_chunks(&[blob.chunks[0].chunk_id, blob.chunks[last_idx].chunk_id])
+        .delete_blob_chunks(&[
+            blob.chunks()[0].chunk_id(),
+            blob.chunks()[last_idx].chunk_id(),
+        ])
         .await
         .expect("delete unrelated chunks");
     let _ = store.take_gets();
@@ -253,7 +254,7 @@ async fn read_blob_range_fetches_and_decrypts_only_intersecting_chunks() {
         .await
         .expect("read of chunk #1 must succeed even when unrelated chunks are absent");
     assert_eq!(got_after_delete, payload[off_usize..off_usize + len_usize]);
-    assert_eq!(store.take_gets(), vec![blob.chunks[1].chunk_id]);
+    assert_eq!(store.take_gets(), vec![blob.chunks()[1].chunk_id()]);
 }
 
 #[tokio::test]
@@ -314,17 +315,20 @@ async fn streaming_blob_write_flushes_incrementally_matches_fastcdc_and_survives
     let total_puts = store.take_puts().len();
     assert_eq!(
         total_puts,
-        blob.chunks.len(),
+        blob.chunks().len(),
         "every unique chunk should be persisted exactly once across stream + commit"
     );
 
     // Chunk boundaries MUST match whole-buffer `split_fastcdc` bit-for-bit!
     let streamed_lens: Vec<usize> = blob
-        .chunks
+        .chunks()
         .iter()
-        .map(|c| usize::try_from(c.logical_length).expect("usize"))
+        .map(|c| usize::try_from(c.logical_length()).expect("usize"))
         .collect();
-    let oneshot_lens: Vec<usize> = expected_splits.iter().map(|s| s.length).collect();
+    let oneshot_lens: Vec<usize> = expected_splits
+        .iter()
+        .map(node_substrate::FastCdcSplit::length)
+        .collect();
     assert_eq!(
         streamed_lens, oneshot_lens,
         "incremental streaming FastCDC chunk boundaries must match one-shot split_fastcdc exactly"
@@ -332,7 +336,7 @@ async fn streaming_blob_write_flushes_incrementally_matches_fastcdc_and_survives
 
     // Full read-back matches byte-for-byte.
     let read_back = local
-        .read_blob_range(&blob, 0, blob.total_logical_length)
+        .read_blob_range(&blob, 0, blob.total_logical_length())
         .await
         .expect("read full streamed blob");
     assert_eq!(read_back, payload);
@@ -370,11 +374,11 @@ async fn streaming_blob_write_flushes_incrementally_matches_fastcdc_and_survives
                     "aborted staged chunk {cid:?} must be reclaimed by GC"
                 );
             }
-            for c in &blob.chunks {
+            for c in blob.chunks() {
                 assert!(
-                    !reclaimable.contains(&c.chunk_id),
+                    !reclaimable.contains(&c.chunk_id()),
                     "leased committed chunk {:?} must stay protected",
-                    c.chunk_id
+                    c.chunk_id()
                 );
             }
         }
@@ -422,6 +426,6 @@ async fn streaming_blob_write_enforces_physical_quota_early_across_concurrent_se
         .commit_blob_write(s1)
         .await
         .expect("s1 commits cleanly after s2 aborts");
-    assert_eq!(blob1.total_logical_length, data1.len() as u64);
+    assert_eq!(blob1.total_logical_length(), data1.len() as u64);
     local.release_object_lease(lease1).expect("release lease1");
 }

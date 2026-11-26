@@ -14,10 +14,10 @@ use crate::error::KernelError;
 const PURPOSE_USER_CONTROL: &[u8] = b"noosalt/user-control/v1";
 const PURPOSE_PEER_HANDSHAKE: &[u8] = b"noosalt/peer-handshake/v1";
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct UserIdentity {
-    pub user_id: UserId,
-    pub root_key: SigningKeyPair,
+    user_id: UserId,
+    root_key: SigningKeyPair,
 }
 
 impl UserIdentity {
@@ -26,14 +26,22 @@ impl UserIdentity {
         let user_id = UserId::from_bytes(root_key.verifying_bytes());
         Self { user_id, root_key }
     }
+
+    pub const fn user_id(&self) -> UserId {
+        self.user_id
+    }
+
+    pub const fn root_key(&self) -> &SigningKeyPair {
+        &self.root_key
+    }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct DeviceIdentity {
-    pub user_id: UserId,
-    pub device_id: DeviceId,
-    pub signing_key: SigningKeyPair,
-    pub hpke_key: HpkeKeyPair,
+    user_id: UserId,
+    device_id: DeviceId,
+    signing_key: SigningKeyPair,
+    hpke_key: HpkeKeyPair,
 }
 
 impl DeviceIdentity {
@@ -53,6 +61,22 @@ impl DeviceIdentity {
         }
     }
 
+    pub const fn user_id(&self) -> UserId {
+        self.user_id
+    }
+
+    pub const fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    pub const fn signing_key(&self) -> &SigningKeyPair {
+        &self.signing_key
+    }
+
+    pub const fn hpke_key(&self) -> &HpkeKeyPair {
+        &self.hpke_key
+    }
+
     pub const fn device_ref(&self) -> DeviceRef {
         DeviceRef {
             user: self.user_id,
@@ -62,6 +86,10 @@ impl DeviceIdentity {
 
     pub const fn hpke_public_key(&self) -> HpkePublicKey {
         self.hpke_key.public_key()
+    }
+
+    pub fn sign(&self, purpose: &[u8], payload: &[u8]) -> Ed25519Signature {
+        self.signing_key.sign(purpose, payload)
     }
 }
 
@@ -222,11 +250,14 @@ impl UserControlRecordV1 {
 
     pub fn verify(&self) -> Result<(), KernelError> {
         let payload = Self::payload_bytes(self.user, self.seq, self.op, self.signer);
-        let pk_bytes = match &self.signer {
-            UserControlSigner::RootKey => self.user.as_bytes(),
-            UserControlSigner::ManagementDevice(dev) => dev.as_bytes(),
-        };
-        verify_ed25519(pk_bytes, PURPOSE_USER_CONTROL, &payload, &self.signature)?;
+        match &self.signer {
+            UserControlSigner::RootKey => {
+                verify_ed25519(&self.user, PURPOSE_USER_CONTROL, &payload, &self.signature)?;
+            }
+            UserControlSigner::ManagementDevice(dev) => {
+                verify_ed25519(dev, PURPOSE_USER_CONTROL, &payload, &self.signature)?;
+            }
+        }
         Ok(())
     }
 }
@@ -255,18 +286,86 @@ impl WireValue for UserControlRecordV1 {
     }
 }
 
+/// Lifecycle state of an authorized device in a user's `UserControlState`.
+/// Active devices ALWAYS carry their `HpkePublicKey`; retired devices automatically drop both
+/// `hpke_pubkey` and `endpoint` so stale endpoints or HPKE-less active devices are unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceStatus {
+    Active {
+        hpke_pubkey: HpkePublicKey,
+        endpoint: Option<EndpointId>,
+    },
+    Retired,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UserControlState {
-    pub records: Vec<UserControlRecordV1>,
-    pub active_devices: BTreeMap<DeviceId, bool>,
-    pub device_hpke_keys: BTreeMap<DeviceId, HpkePublicKey>,
-    pub device_endpoints: BTreeMap<DeviceId, EndpointId>,
-    pub management_host: Option<DeviceId>,
+    user: Option<UserId>,
+    records: Vec<UserControlRecordV1>,
+    devices: BTreeMap<DeviceId, DeviceStatus>,
+    management_host: Option<DeviceId>,
 }
 
 impl UserControlState {
+    #[cfg(test)]
+    pub(crate) fn from_test_active_devices(user: UserId, devices: &[DeviceId]) -> Self {
+        let mut map = BTreeMap::new();
+        for &dev in devices {
+            map.insert(
+                dev,
+                DeviceStatus::Active {
+                    hpke_pubkey: HpkePublicKey::from_bytes(*dev.as_bytes()),
+                    endpoint: None,
+                },
+            );
+        }
+        Self {
+            user: Some(user),
+            records: Vec::new(),
+            management_host: devices.first().copied(),
+            devices: map,
+        }
+    }
+
+    pub const fn user(&self) -> Option<UserId> {
+        self.user
+    }
+
+    pub fn records(&self) -> &[UserControlRecordV1] {
+        &self.records
+    }
+
+    pub fn devices(&self) -> &BTreeMap<DeviceId, DeviceStatus> {
+        &self.devices
+    }
+
+    pub const fn management_host(&self) -> Option<DeviceId> {
+        self.management_host
+    }
+
+    pub fn device_endpoint(&self, device: DeviceId) -> Option<EndpointId> {
+        match self.devices.get(&device) {
+            Some(DeviceStatus::Active { endpoint, .. }) => *endpoint,
+            _ => None,
+        }
+    }
+
+    pub fn device_endpoints(&self) -> impl Iterator<Item = (DeviceId, EndpointId)> + '_ {
+        self.devices.iter().filter_map(|(&dev, st)| match st {
+            DeviceStatus::Active {
+                endpoint: Some(ep), ..
+            } => Some((dev, *ep)),
+            _ => None,
+        })
+    }
+
     pub fn apply(&mut self, record: UserControlRecordV1) -> Result<(), KernelError> {
         record.verify()?;
+        if let Some(bound_user) = self.user
+            && bound_user != record.user
+        {
+            return Err(KernelError::InvalidControlChain);
+        }
         let expected_seq = self.records.len() as u64;
         if record.seq < expected_seq {
             // Idempotent duplicate check.
@@ -302,35 +401,52 @@ impl UserControlState {
                 hpke_pubkey,
             } => {
                 // Once retired, a device key can never be re-authorized.
-                if self.active_devices.get(&device) == Some(&false) {
-                    return Err(KernelError::DeviceRetired);
+                match self.devices.get(&device) {
+                    Some(DeviceStatus::Retired) => return Err(KernelError::DeviceRetired),
+                    Some(DeviceStatus::Active { endpoint, .. }) => {
+                        let ep = *endpoint;
+                        self.devices.insert(
+                            device,
+                            DeviceStatus::Active {
+                                hpke_pubkey,
+                                endpoint: ep,
+                            },
+                        );
+                    }
+                    None => {
+                        self.devices.insert(
+                            device,
+                            DeviceStatus::Active {
+                                hpke_pubkey,
+                                endpoint: None,
+                            },
+                        );
+                    }
                 }
-                self.active_devices.insert(device, true);
-                self.device_hpke_keys.insert(device, hpke_pubkey);
                 if self.management_host.is_none() {
                     self.management_host = Some(device);
                 }
             }
             UserControlOp::RetireDevice { device } => {
                 // Only legitimately authorized devices may be retired; never insert an unknown
-                // device as `false` (which would poison `was_device_ever_authorized`).
-                if !self.active_devices.contains_key(&device) {
+                // device as `Retired` (which would poison `was_device_ever_authorized`).
+                if !self.devices.contains_key(&device) {
                     return Err(KernelError::Unauthorized);
                 }
-                self.active_devices.insert(device, false);
-                self.device_hpke_keys.remove(&device);
+                self.devices.insert(device, DeviceStatus::Retired);
                 if self.management_host == Some(device) {
-                    self.management_host = self
-                        .active_devices
-                        .iter()
-                        .find_map(|(d, active)| (*active).then_some(*d));
+                    self.management_host = self.devices.iter().find_map(|(&d, st)| {
+                        matches!(st, DeviceStatus::Active { .. }).then_some(d)
+                    });
                 }
             }
             UserControlOp::SetDeviceEndpoint { device, endpoint } => {
-                if !self.is_device_active(device) {
+                let Some(DeviceStatus::Active { endpoint: slot, .. }) =
+                    self.devices.get_mut(&device)
+                else {
                     return Err(KernelError::DeviceRetired);
-                }
-                self.device_endpoints.insert(device, endpoint);
+                };
+                *slot = Some(endpoint);
             }
             UserControlOp::SetManagementHost { device } => {
                 if !self.is_device_active(device) {
@@ -339,32 +455,37 @@ impl UserControlState {
                 self.management_host = Some(device);
             }
         }
+        self.user = Some(record.user);
         self.records.push(record);
         Ok(())
     }
 
     pub fn is_device_active(&self, device: DeviceId) -> bool {
-        self.active_devices.get(&device).copied().unwrap_or(false)
+        matches!(self.devices.get(&device), Some(DeviceStatus::Active { .. }))
     }
 
     /// Returns `true` iff `device` was legitimately authorized in this user's control chain
     /// (whether currently active or subsequently retired). Used to admit historical records
     /// explicitly covered by an authoritative `HistorySeal` even after device retirement (D6).
     pub fn was_device_ever_authorized(&self, device: DeviceId) -> bool {
-        self.active_devices.contains_key(&device)
+        self.devices.contains_key(&device)
     }
 
     pub fn active_device_hpke_keys(&self) -> Vec<(DeviceId, HpkePublicKey)> {
-        self.active_devices
+        self.devices
             .iter()
-            .filter_map(|(dev, active)| {
-                if *active {
-                    self.device_hpke_keys.get(dev).map(|pk| (*dev, *pk))
-                } else {
-                    None
-                }
+            .filter_map(|(&dev, st)| match st {
+                DeviceStatus::Active { hpke_pubkey, .. } => Some((dev, *hpke_pubkey)),
+                DeviceStatus::Retired => None,
             })
             .collect()
+    }
+
+    pub fn active_device_hpke_key(&self, device: DeviceId) -> Option<HpkePublicKey> {
+        match self.devices.get(&device) {
+            Some(DeviceStatus::Active { hpke_pubkey, .. }) => Some(*hpke_pubkey),
+            Some(DeviceStatus::Retired) | None => None,
+        }
     }
 }
 
@@ -378,7 +499,28 @@ pub struct HandshakeHello {
     pub nonce: [u8; 32],
     /// Opaque upper-layer capability metadata (e.g. L3 `PeerCaps` canonical CBOR),
     /// cryptographically bound inside the signed handshake transcript.
-    pub peer_meta: Vec<u8>,
+    peer_meta: Vec<u8>,
+}
+
+impl HandshakeHello {
+    pub fn new(
+        device: DeviceRef,
+        nonce: [u8; 32],
+        peer_meta: Vec<u8>,
+    ) -> Result<Self, DecodeError> {
+        if peer_meta.len() > MAX_HANDSHAKE_META_BYTES {
+            return Err(DecodeError::LimitExceeded);
+        }
+        Ok(Self {
+            device,
+            nonce,
+            peer_meta,
+        })
+    }
+
+    pub fn peer_meta(&self) -> &[u8] {
+        &self.peer_meta
+    }
 }
 
 impl WireValue for HandshakeHello {
@@ -395,15 +537,8 @@ impl WireValue for HandshakeHello {
         SchemaVersion::decode(decoder)?;
         let device = DeviceRef::decode(decoder)?;
         let nonce: [u8; 32] = decoder.fixed_bytes()?;
-        let peer_meta = decoder.bytes()?.to_vec();
-        if peer_meta.len() > MAX_HANDSHAKE_META_BYTES {
-            return Err(DecodeError::LimitExceeded);
-        }
-        Ok(Self {
-            device,
-            nonce,
-            peer_meta,
-        })
+        let peer_meta = decoder.bounded_bytes(MAX_HANDSHAKE_META_BYTES)?;
+        Self::new(device, nonce, peer_meta)
     }
 }
 
@@ -431,10 +566,22 @@ impl WireValue for HandshakeAuth {
     }
 }
 
+/// Cryptographically verified peer link witness, constructible ONLY by completing
+/// `PeerHandshakeInitiator::verify_server_and_finish` or `PeerHandshakeResponder::verify_client_finish`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifiedPeerLink {
-    pub peer: DeviceRef,
-    pub peer_meta: Vec<u8>,
+    peer: DeviceRef,
+    peer_meta: Vec<u8>,
+}
+
+impl VerifiedPeerLink {
+    pub const fn peer(&self) -> DeviceRef {
+        self.peer
+    }
+
+    pub fn peer_meta(&self) -> &[u8] {
+        &self.peer_meta
+    }
 }
 
 fn handshake_transcript(
@@ -459,18 +606,14 @@ impl PeerHandshakeInitiator {
         local: &DeviceIdentity,
         nonce: [u8; 32],
         peer_meta: Vec<u8>,
-    ) -> (Self, HandshakeHello) {
-        let hello = HandshakeHello {
-            device: local.device_ref(),
-            nonce,
-            peer_meta,
-        };
-        (
+    ) -> Result<(Self, HandshakeHello), KernelError> {
+        let hello = HandshakeHello::new(local.device_ref(), nonce, peer_meta)?;
+        Ok((
             Self {
                 client_hello: hello.clone(),
             },
             hello,
-        )
+        ))
     }
 
     pub fn verify_server_and_finish(
@@ -488,7 +631,7 @@ impl PeerHandshakeInitiator {
         let server_transcript =
             handshake_transcript(b"server", &self.client_hello, &server_auth.hello);
         verify_ed25519(
-            server_auth.hello.device.device.as_bytes(),
+            &server_auth.hello.device.device,
             PURPOSE_PEER_HANDSHAKE,
             &server_transcript,
             &server_auth.signature,
@@ -521,15 +664,11 @@ impl PeerHandshakeResponder {
         server_nonce: [u8; 32],
         server_meta: Vec<u8>,
         client_hello: HandshakeHello,
-    ) -> (Self, HandshakeAuth) {
-        let server_hello = HandshakeHello {
-            device: local.device_ref(),
-            nonce: server_nonce,
-            peer_meta: server_meta,
-        };
+    ) -> Result<(Self, HandshakeAuth), KernelError> {
+        let server_hello = HandshakeHello::new(local.device_ref(), server_nonce, server_meta)?;
         let transcript = handshake_transcript(b"server", &client_hello, &server_hello);
         let signature = local.signing_key.sign(PURPOSE_PEER_HANDSHAKE, &transcript);
-        (
+        Ok((
             Self {
                 client_hello,
                 server_hello: server_hello.clone(),
@@ -538,7 +677,7 @@ impl PeerHandshakeResponder {
                 hello: server_hello,
                 signature,
             },
-        )
+        ))
     }
 
     pub fn verify_client_finish(
@@ -554,7 +693,7 @@ impl PeerHandshakeResponder {
         }
         let transcript = handshake_transcript(b"client", &self.client_hello, &self.server_hello);
         verify_ed25519(
-            self.client_hello.device.device.as_bytes(),
+            &self.client_hello.device.device,
             PURPOSE_PEER_HANDSHAKE,
             &transcript,
             client_sig,
@@ -564,5 +703,64 @@ impl PeerHandshakeResponder {
             peer: self.client_hello.device,
             peer_meta: self.client_hello.peer_meta,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_control_rejects_cross_user_merge_and_clears_retired_endpoint() {
+        let u1 = UserIdentity::from_seed([1; 32]);
+        let u2 = UserIdentity::from_seed([2; 32]);
+        let d1 = DeviceIdentity::from_seed(u1.user_id(), [11; 32]);
+        let d2 = DeviceIdentity::from_seed(u2.user_id(), [22; 32]);
+        let ep = EndpointId::from_bytes([9; 32]);
+
+        let mut st = UserControlState::default();
+        st.apply(UserControlRecordV1::sign(
+            &u1,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: d1.device_id(),
+                hpke_pubkey: d1.hpke_public_key(),
+            },
+        ))
+        .unwrap();
+        // Cross-user record at seq 1 MUST be rejected!
+        assert_eq!(
+            st.apply(UserControlRecordV1::sign(
+                &u2,
+                1,
+                UserControlOp::AuthorizeDevice {
+                    device: d2.device_id(),
+                    hpke_pubkey: d2.hpke_public_key(),
+                },
+            )),
+            Err(KernelError::InvalidControlChain)
+        );
+        // Set endpoint, then retire device -> endpoint MUST be dropped automatically.
+        st.apply(UserControlRecordV1::sign(
+            &u1,
+            1,
+            UserControlOp::SetDeviceEndpoint {
+                device: d1.device_id(),
+                endpoint: ep,
+            },
+        ))
+        .unwrap();
+        assert_eq!(st.device_endpoint(d1.device_id()), Some(ep));
+        st.apply(UserControlRecordV1::sign(
+            &u1,
+            2,
+            UserControlOp::RetireDevice {
+                device: d1.device_id(),
+            },
+        ))
+        .unwrap();
+        assert_eq!(st.device_endpoint(d1.device_id()), None);
+        assert!(st.was_device_ever_authorized(d1.device_id()));
+        assert!(!st.is_device_active(d1.device_id()));
     }
 }

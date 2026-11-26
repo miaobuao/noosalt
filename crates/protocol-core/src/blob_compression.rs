@@ -6,9 +6,9 @@
 //! - Short-lived per-chunk Zstd contexts dropped immediately after each chunk.
 //! - Under `#[cfg(kani)]`, a bounded contract stub avoids C FFI so Kani remains end-to-end green.
 
-use std::borrow::Cow;
 #[cfg(not(kani))]
 use std::io::{Read, Write};
+use std::num::NonZeroU32;
 
 use zeroize::Zeroizing;
 
@@ -16,12 +16,98 @@ use crate::cbor::{Decoder, Encoder, WireValue};
 use crate::error::{CoreError, DecodeError};
 
 pub const MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_CHUNK_BYTES_U32: u32 = 4 * 1024 * 1024;
 pub const BLOB_ZSTD_MAX_WINDOW_LOG: u32 = 22;
 pub const BLOB_MIN_COMPRESS_BYTES: usize = 4 * 1024;
 pub const BLOB_PROBE_THRESHOLD_BYTES: usize = 64 * 1024;
 pub const BLOB_PROBE_SLICE_BYTES: usize = 8 * 1024;
 pub const BLOB_PROBE_MAX_RATIO_PERCENT: usize = 92;
 pub const BLOB_MIN_SAVINGS_BYTES: usize = 1024;
+
+/// Strictly bounded non-zero logical chunk length in `1..=MAX_CHUNK_BYTES` (4 MiB).
+/// Makes zero-length and oversized chunk descriptors unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ChunkLogicalLen(NonZeroU32);
+
+impl ChunkLogicalLen {
+    pub const MAX: Self = match NonZeroU32::new(MAX_CHUNK_BYTES_U32) {
+        Some(v) => Self(v),
+        None => unreachable!(),
+    };
+
+    pub const fn try_from_u32(value: u32) -> Result<Self, CoreError> {
+        if value == 0 || value > MAX_CHUNK_BYTES_U32 {
+            return Err(CoreError::InvalidChunkLength);
+        }
+        match NonZeroU32::new(value) {
+            Some(v) => Ok(Self(v)),
+            None => Err(CoreError::InvalidChunkLength),
+        }
+    }
+
+    pub fn try_from_u64(value: u64) -> Result<Self, CoreError> {
+        let raw = u32::try_from(value).map_err(|_| CoreError::InvalidChunkLength)?;
+        Self::try_from_u32(raw)
+    }
+
+    pub fn try_from_usize(value: usize) -> Result<Self, CoreError> {
+        let raw = u32::try_from(value).map_err(|_| CoreError::InvalidChunkLength)?;
+        Self::try_from_u32(raw)
+    }
+
+    pub const fn as_u32(self) -> u32 {
+        self.0.get()
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        self.0.get() as u64
+    }
+
+    pub const fn as_usize(self) -> usize {
+        self.0.get() as usize
+    }
+}
+
+impl WireValue for ChunkLogicalLen {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(self.as_u64());
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Self::try_from_u64(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)
+    }
+}
+
+/// Output of `compress_blob_chunk`, coupling codec tag and encoded payload structurally
+/// while zeroizing temporary compressed buffers on drop.
+pub enum CompressedChunk<'a> {
+    Uncompressed(&'a [u8]),
+    Zstd(Zeroizing<Vec<u8>>),
+}
+
+impl CompressedChunk<'_> {
+    pub const fn codec(&self) -> BlobCompressionV1 {
+        match self {
+            Self::Uncompressed(_) => BlobCompressionV1::None,
+            Self::Zstd(_) => BlobCompressionV1::Zstd,
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Uncompressed(b) => b,
+            Self::Zstd(b) => b.as_slice(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_bytes().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_bytes().is_empty()
+    }
+}
 
 /// Block-level self-describing codec tag inside encrypted `ChunkDescriptor`.
 /// Never encodes Zstd level; tags `2..=255` are reserved for future domain-gated standard codecs.
@@ -137,30 +223,28 @@ fn early_abort_probe_passes(raw: &[u8]) -> bool {
 }
 
 /// Transparently compresses a single `Blob` `DataChunk` before AEAD encryption.
-pub fn compress_blob_chunk(
-    raw: &[u8],
-    policy: BlobCompressionPolicy,
-) -> (BlobCompressionV1, Cow<'_, [u8]>) {
+pub fn compress_blob_chunk(raw: &[u8], policy: BlobCompressionPolicy) -> CompressedChunk<'_> {
     let preset = match policy {
-        BlobCompressionPolicy::Off => return (BlobCompressionV1::None, Cow::Borrowed(raw)),
+        BlobCompressionPolicy::Off => return CompressedChunk::Uncompressed(raw),
         BlobCompressionPolicy::Auto(preset) => preset,
     };
     if raw.len() < BLOB_MIN_COMPRESS_BYTES {
-        return (BlobCompressionV1::None, Cow::Borrowed(raw));
+        return CompressedChunk::Uncompressed(raw);
     }
     if raw.len() >= BLOB_PROBE_THRESHOLD_BYTES && !early_abort_probe_passes(raw) {
-        return (BlobCompressionV1::None, Cow::Borrowed(raw));
+        return CompressedChunk::Uncompressed(raw);
     }
     let Ok(compressed) = compress_zstd_single_frame(raw, preset.zstd_level()) else {
-        return (BlobCompressionV1::None, Cow::Borrowed(raw));
+        return CompressedChunk::Uncompressed(raw);
     };
-    let saves_enough = compressed.len().saturating_mul(8) <= raw.len().saturating_mul(7)
+    let saves_enough = !compressed.is_empty()
+        && compressed.len().saturating_mul(8) <= raw.len().saturating_mul(7)
         && raw.len().saturating_sub(compressed.len()) >= BLOB_MIN_SAVINGS_BYTES;
     if saves_enough {
-        (BlobCompressionV1::Zstd, Cow::Owned(compressed))
+        CompressedChunk::Zstd(Zeroizing::new(compressed))
     } else {
         let _drop_zeroized = Zeroizing::new(compressed);
-        (BlobCompressionV1::None, Cow::Borrowed(raw))
+        CompressedChunk::Uncompressed(raw)
     }
 }
 
@@ -170,13 +254,9 @@ pub fn compress_blob_chunk(
 pub fn decompress_blob_chunk_exact(
     codec: BlobCompressionV1,
     encoded: &[u8],
-    logical_length: u64,
+    logical_length: ChunkLogicalLen,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    if logical_length == 0 || logical_length > MAX_CHUNK_BYTES {
-        return Err(CoreError::InvalidChunkLength);
-    }
-    let expected_len =
-        usize::try_from(logical_length).map_err(|_| CoreError::InvalidChunkLength)?;
+    let expected_len = logical_length.as_usize();
     match codec {
         BlobCompressionV1::None => {
             if encoded.len() != expected_len {
@@ -195,9 +275,7 @@ pub fn decompress_blob_chunk_exact(
                 .window_log_max(BLOB_ZSTD_MAX_WINDOW_LOG)
                 .map_err(|_| CoreError::DecompressionFailed)?;
 
-            let limit_plus_one = logical_length
-                .checked_add(1)
-                .ok_or(CoreError::InvalidChunkLength)?;
+            let limit_plus_one = logical_length.as_u64() + 1;
             let mut out = Zeroizing::new(Vec::new());
             let mut buf = Zeroizing::new([0u8; 8192]);
             {
@@ -237,13 +315,9 @@ pub fn decompress_blob_chunk_exact(
 pub fn decompress_blob_chunk_exact(
     codec: BlobCompressionV1,
     encoded: &[u8],
-    logical_length: u64,
+    logical_length: ChunkLogicalLen,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    if logical_length == 0 || logical_length > MAX_CHUNK_BYTES {
-        return Err(CoreError::InvalidChunkLength);
-    }
-    let expected_len =
-        usize::try_from(logical_length).map_err(|_| CoreError::InvalidChunkLength)?;
+    let expected_len = logical_length.as_usize();
     match codec {
         BlobCompressionV1::None => {
             if encoded.len() != expected_len {
@@ -262,37 +336,40 @@ mod tests {
     #[test]
     fn blob_compression_presets_roundtrip_and_early_abort_and_zip_bomb_guard() {
         let compressible = b"noosalt structured document payload line\n".repeat(4000);
+        let compressible_len = ChunkLogicalLen::try_from_usize(compressible.len()).unwrap();
+        let smaller_len = ChunkLogicalLen::try_from_usize(compressible.len() - 1).unwrap();
         for preset in [
             BlobCompressionPreset::Fast,
             BlobCompressionPreset::Balanced,
             BlobCompressionPreset::High,
         ] {
-            let (codec, encoded) =
-                compress_blob_chunk(&compressible, BlobCompressionPolicy::Auto(preset));
+            let chunk = compress_blob_chunk(&compressible, BlobCompressionPolicy::Auto(preset));
+            let codec = chunk.codec();
+            let encoded = chunk.as_bytes();
             assert_eq!(codec, BlobCompressionV1::Zstd);
             assert!(encoded.len() * 8 <= compressible.len() * 7);
-            let restored = decompress_blob_chunk_exact(codec, &encoded, compressible.len() as u64)
-                .expect("decompress");
+            let restored =
+                decompress_blob_chunk_exact(codec, encoded, compressible_len).expect("decompress");
             assert_eq!(restored.as_slice(), compressible.as_slice());
 
             // Zip bomb (declared smaller logical_length) rejected fail-closed.
             assert_eq!(
-                decompress_blob_chunk_exact(codec, &encoded, (compressible.len() - 1) as u64),
+                decompress_blob_chunk_exact(codec, encoded, smaller_len),
                 Err(CoreError::DecompressedLengthMismatch)
             );
             // Trailing garbage rejected fail-closed.
             let mut trailing = encoded.to_vec();
             trailing.extend_from_slice(b"junk");
             assert_eq!(
-                decompress_blob_chunk_exact(codec, &trailing, compressible.len() as u64),
+                decompress_blob_chunk_exact(codec, &trailing, compressible_len),
                 Err(CoreError::TrailingCompressedBytes)
             );
         }
 
         // Policy::Off forces None even on highly compressible input.
-        let (codec, encoded) = compress_blob_chunk(&compressible, BlobCompressionPolicy::Off);
-        assert_eq!(codec, BlobCompressionV1::None);
-        assert_eq!(encoded.as_ref(), compressible.as_slice());
+        let chunk = compress_blob_chunk(&compressible, BlobCompressionPolicy::Off);
+        assert_eq!(chunk.codec(), BlobCompressionV1::None);
+        assert_eq!(chunk.as_bytes(), compressible.as_slice());
 
         // Incompressible 128 KiB random data trips L1 Early Abort -> None.
         let mut random = vec![0u8; 128 * 1024];
@@ -300,9 +377,9 @@ mod tests {
             .update(b"incompressible")
             .finalize_xof()
             .fill(&mut random);
-        let (codec, encoded) = compress_blob_chunk(&random, BlobCompressionPolicy::default());
-        assert_eq!(codec, BlobCompressionV1::None);
-        assert_eq!(encoded.as_ref(), random.as_slice());
+        let chunk = compress_blob_chunk(&random, BlobCompressionPolicy::default());
+        assert_eq!(chunk.codec(), BlobCompressionV1::None);
+        assert_eq!(chunk.as_bytes(), random.as_slice());
 
         // Unknown codec tags fail closed.
         assert_eq!(
@@ -354,9 +431,12 @@ mod tests {
             hybrid[..half].copy_from_slice(&structured[..half]);
             hybrid[half..].copy_from_slice(&high_entropy[half..]);
 
+            let data_len = ChunkLogicalLen::try_from_usize(size).unwrap();
             for data in [&structured, &high_entropy, &hybrid] {
                 for &policy in &policies {
-                    let (codec, encoded) = compress_blob_chunk(data, policy);
+                    let chunk = compress_blob_chunk(data, policy);
+                    let codec = chunk.codec();
+                    let encoded = chunk.as_bytes();
                     if policy == BlobCompressionPolicy::Off || size < BLOB_MIN_COMPRESS_BYTES {
                         assert_eq!(codec, BlobCompressionV1::None);
                     }
@@ -367,7 +447,7 @@ mod tests {
                             "Zstd must only be selected when >=12.5% and >=1 KiB saved"
                         );
                     }
-                    let restored = decompress_blob_chunk_exact(codec, &encoded, data.len() as u64)
+                    let restored = decompress_blob_chunk_exact(codec, encoded, data_len)
                         .expect("exact decompression roundtrip");
                     assert_eq!(restored.as_slice(), data.as_slice());
                 }
@@ -380,46 +460,54 @@ mod tests {
         // 1. High-ratio Zip Bomb: 4 MiB zeros -> tiny Zstd frame (~140 B), declared logical_length = 4 KiB
         let max_chunk_usize = usize::try_from(MAX_CHUNK_BYTES).expect("4 MiB fits usize");
         let four_mib_zeros = vec![0u8; max_chunk_usize];
-        let (codec, bomb_frame) = compress_blob_chunk(
+        let bomb_chunk = compress_blob_chunk(
             &four_mib_zeros,
             BlobCompressionPolicy::Auto(BlobCompressionPreset::High),
         );
-        assert_eq!(codec, BlobCompressionV1::Zstd);
+        assert_eq!(bomb_chunk.codec(), BlobCompressionV1::Zstd);
+        let bomb_frame = bomb_chunk.as_bytes();
         assert!(bomb_frame.len() < 1024);
         assert_eq!(
-            decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &bomb_frame, 4096),
+            decompress_blob_chunk_exact(
+                BlobCompressionV1::Zstd,
+                bomb_frame,
+                ChunkLogicalLen::try_from_u32(4096).unwrap()
+            ),
             Err(CoreError::DecompressedLengthMismatch)
         );
-        // Valid 4 MiB logical_length succeeds; 4 MiB + 1 rejected upfront as InvalidChunkLength
+        // Valid 4 MiB logical_length succeeds; 0 and 4 MiB + 1 are unrepresentable in ChunkLogicalLen
         let ok_zeros =
-            decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &bomb_frame, MAX_CHUNK_BYTES)
+            decompress_blob_chunk_exact(BlobCompressionV1::Zstd, bomb_frame, ChunkLogicalLen::MAX)
                 .expect("4 MiB exact");
         assert_eq!(ok_zeros.len(), max_chunk_usize);
         assert_eq!(
-            decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &bomb_frame, MAX_CHUNK_BYTES + 1),
+            ChunkLogicalLen::try_from_u64(0),
+            Err(CoreError::InvalidChunkLength)
+        );
+        assert_eq!(
+            ChunkLogicalLen::try_from_u64(MAX_CHUNK_BYTES + 1),
             Err(CoreError::InvalidChunkLength)
         );
 
         // 2. Concatenated dual valid Zstd frames MUST be rejected (single-frame rule)
         let part = b"repeated structured payload for dual-frame attack\n".repeat(400);
-        let (c1, f1) = compress_blob_chunk(&part, BlobCompressionPolicy::default());
-        assert_eq!(c1, BlobCompressionV1::Zstd);
+        let part_len = ChunkLogicalLen::try_from_usize(part.len()).unwrap();
+        let double_len = ChunkLogicalLen::try_from_usize(part.len() * 2).unwrap();
+        let c1 = compress_blob_chunk(&part, BlobCompressionPolicy::default());
+        assert_eq!(c1.codec(), BlobCompressionV1::Zstd);
+        let f1 = c1.as_bytes();
         let mut dual = f1.to_vec();
-        dual.extend_from_slice(&f1);
+        dual.extend_from_slice(f1);
         assert_eq!(
-            decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &dual, part.len() as u64),
+            decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &dual, part_len),
             Err(CoreError::TrailingCompressedBytes)
         );
-        assert!(
-            decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &dual, (part.len() * 2) as u64)
-                .is_err()
-        );
+        assert!(decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &dual, double_len).is_err());
 
         // 3. Truncated frames at every offset (including empty) MUST fail closed
         for cut in 0..f1.len() {
             assert!(
-                decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &f1[..cut], part.len() as u64)
-                    .is_err(),
+                decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &f1[..cut], part_len).is_err(),
                 "truncated frame at {cut}/{} must fail",
                 f1.len()
             );
@@ -429,8 +517,7 @@ mod tests {
         for idx in 0..f1.len().min(12) {
             let mut corrupted = f1.to_vec();
             corrupted[idx] ^= 0xFF;
-            let res =
-                decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &corrupted, part.len() as u64);
+            let res = decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &corrupted, part_len);
             if let Ok(out) = res {
                 assert_ne!(out.as_slice(), part.as_slice());
             }
@@ -444,7 +531,11 @@ mod tests {
             .expect("write 4 MiB");
         let oversized_frame = oversized_enc.finish().expect("finish");
         assert_eq!(
-            decompress_blob_chunk_exact(BlobCompressionV1::Zstd, &oversized_frame, MAX_CHUNK_BYTES),
+            decompress_blob_chunk_exact(
+                BlobCompressionV1::Zstd,
+                &oversized_frame,
+                ChunkLogicalLen::MAX
+            ),
             Err(CoreError::DecompressionFailed)
         );
     }

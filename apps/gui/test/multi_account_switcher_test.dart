@@ -53,8 +53,10 @@ class _AccountFixture {
   AccountSessionDto toDto() => AccountSessionDto(
         accountId: accountId,
         label: label,
-        userHex: userHex,
-        deviceHex: deviceHex,
+        identity: (userHex != null && deviceHex != null)
+            ? AccountIdentityDto(userHex: userHex!, deviceHex: deviceHex!)
+            : null,
+        nodeState: AccountNodeStateKindDto.open,
         nodeId: nodeId,
         createdAtMs: BigInt.one,
       );
@@ -264,7 +266,9 @@ class _MultiAccountFakeGateway implements ClientGateway {
     return NodeStatusDto(
       nodeId: nodeId,
       storeHex: 'store_${nodeId.toInt()}',
-      lockState: LockStateDto.unlocked,
+      identityState: a.userHex != null
+          ? NodeIdentityStateDto.unlocked
+          : NodeIdentityStateDto.uninitialized,
       userHex: a.userHex,
       deviceHex: a.deviceHex,
       endpointHex: 'ep_${nodeId.toInt()}',
@@ -504,8 +508,7 @@ void main() {
             deviceHex: 'dev_a',
             endpointHex: 'ep_a',
             isLocal: true,
-            isManagementHost: true,
-            isRetired: false,
+            status: DeviceStatusDto.managementHost,
           ),
         ],
       );
@@ -536,15 +539,13 @@ void main() {
             deviceHex: 'dev_b',
             endpointHex: 'ep_b',
             isLocal: true,
-            isManagementHost: false,
-            isRetired: false,
+            status: DeviceStatusDto.active,
           ),
           DeviceInfoDto(
             deviceHex: 'dev_b2',
             endpointHex: 'ep_b2',
             isLocal: false,
-            isManagementHost: true,
-            isRetired: false,
+            status: DeviceStatusDto.managementHost,
           ),
         ],
       );
@@ -644,9 +645,10 @@ void main() {
         ApproverPairingDto(
           ceremonyHex: 'cer_bg_1',
           phase: ApproverPairingPhaseDto.verified,
-          verified: true,
-          candidateUserHex: userBHex,
-          candidateDeviceHex: 'dev_new',
+          candidate: PairingCandidateDto(
+            userHex: userBHex,
+            deviceHex: 'dev_new',
+          ),
         ),
       ];
       acctB.emitWatch(

@@ -9,9 +9,11 @@
 //!   `PRAGMA checkpoint_fullfsync=ON`, `PRAGMA trusted_schema=OFF`.
 //! - `flush_durable()` fails closed on any non-`NotFound` WAL open/sync error.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -77,11 +79,19 @@ impl Drop for ExclusiveDirLock {
     }
 }
 
+/// Disjoint SQLite storage backing: makes half-populated disk path / missing writer lock unrepresentable.
+enum SqliteBacking {
+    DurableDisk {
+        db_path: PathBuf,
+        dir_path: PathBuf,
+        _lock: ExclusiveDirLock,
+    },
+    InMemory,
+}
+
 struct SqliteInner {
     conn: Connection,
-    db_path: Option<PathBuf>,
-    dir_path: Option<PathBuf>,
-    _lock: Option<ExclusiveDirLock>,
+    backing: SqliteBacking,
 }
 
 /// Domain-agnostic Native SQLite WAL transactional KV + flat opaque Blob chunk store.
@@ -119,9 +129,11 @@ impl SqliteRawStore {
         Ok(Self {
             inner: Mutex::new(SqliteInner {
                 conn,
-                db_path: Some(db_path),
-                dir_path: Some(dir),
-                _lock: Some(lock),
+                backing: SqliteBacking::DurableDisk {
+                    db_path,
+                    dir_path: dir,
+                    _lock: lock,
+                },
             }),
         })
     }
@@ -133,9 +145,7 @@ impl SqliteRawStore {
         Ok(Self {
             inner: Mutex::new(SqliteInner {
                 conn,
-                db_path: None,
-                dir_path: None,
-                _lock: None,
+                backing: SqliteBacking::InMemory,
             }),
         })
     }
@@ -321,7 +331,10 @@ impl RawStorePort for SqliteRawStore {
                 .inner
                 .lock()
                 .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            if let Some(ref db_path) = guard.db_path {
+            if let SqliteBacking::DurableDisk {
+                db_path, dir_path, ..
+            } = &guard.backing
+            {
                 let mut wal_os = db_path.as_os_str().to_os_string();
                 wal_os.push("-wal");
                 let wal_path = PathBuf::from(wal_os);
@@ -336,9 +349,7 @@ impl RawStorePort for SqliteRawStore {
                         return Err(HalError::Store(format!("open wal for fsync: {e}")));
                     }
                 }
-                if let Some(ref dir) = guard.dir_path {
-                    sync_parent_dir(dir)?;
-                }
+                sync_parent_dir(dir_path)?;
             }
             Ok(())
         })
@@ -401,10 +412,10 @@ impl RawStorePort for SqliteRawStore {
         ns: KvNamespace,
         range: KeyRange,
         cursor: Option<PageCursor>,
-        limit: u32,
+        limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>> {
         Box::pin(async move {
-            let lim = usize::try_from(limit.max(1)).unwrap_or(1);
+            let lim = usize::try_from(limit.get()).unwrap_or(usize::MAX);
             let fetch_limit = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
             let guard = self
                 .inner
@@ -500,15 +511,7 @@ impl RawStorePort for SqliteRawStore {
             if has_more {
                 entries.truncate(lim);
             }
-            let next_cursor = if has_more {
-                entries.last().map(|(last_k, _)| PageCursor(last_k.clone()))
-            } else {
-                None
-            };
-            Ok(KvPage {
-                entries,
-                next_cursor,
-            })
+            Ok(KvPage::new(entries, has_more))
         })
     }
 
@@ -549,7 +552,10 @@ impl RawStorePort for SqliteRawStore {
         })
     }
 
-    fn has_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<Vec<bool>, HalError>> {
+    fn has_blob_chunks(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> HalFuture<'_, Result<BTreeSet<BlobChunkId>, HalError>> {
         let ids_owned = ids.to_vec();
         Box::pin(async move {
             let guard = self
@@ -560,7 +566,7 @@ impl RawStorePort for SqliteRawStore {
                 .conn
                 .prepare("SELECT 1 FROM blob_chunks WHERE chunk_id = ?1")
                 .map_err(map_sql_err)?;
-            let mut out = Vec::new();
+            let mut present = BTreeSet::new();
             for id in ids_owned {
                 let exists = stmt
                     .query_row(params![id.as_bytes().as_slice()], |row| {
@@ -569,9 +575,11 @@ impl RawStorePort for SqliteRawStore {
                     .optional()
                     .map_err(map_sql_err)?
                     .is_some();
-                out.push(exists);
+                if exists {
+                    present.insert(id);
+                }
             }
-            Ok(out)
+            Ok(present)
         })
     }
 
@@ -632,7 +640,13 @@ impl RawStorePort for SqliteRawStore {
         Box::pin(async move {
             #[cfg(unix)]
             {
-                let dir = self.inner.lock().ok()?.dir_path.clone()?;
+                let dir = {
+                    let guard = self.inner.lock().ok()?;
+                    match &guard.backing {
+                        SqliteBacking::DurableDisk { dir_path, .. } => dir_path.clone(),
+                        SqliteBacking::InMemory => return None,
+                    }
+                };
                 let stat = rustix::fs::statvfs(&dir).ok()?;
                 Some(stat.f_bavail.saturating_mul(stat.f_frsize))
             }
@@ -680,14 +694,14 @@ mod tests {
                     prefix: vec![0x01, 0xFF],
                 },
                 None,
-                2,
+                NonZeroU32::new(2).expect("nz"),
             )
             .await
             .expect("p1");
-        assert_eq!(p1.entries.len(), 2);
-        assert_eq!(p1.entries[0].0, vec![0x01, 0xFF, 0x00]);
-        assert_eq!(p1.entries[1].0, vec![0x01, 0xFF, 0x01]);
-        assert!(p1.next_cursor.is_some());
+        assert_eq!(p1.entries().len(), 2);
+        assert_eq!(p1.entries()[0].0, vec![0x01, 0xFF, 0x00]);
+        assert_eq!(p1.entries()[1].0, vec![0x01, 0xFF, 0x01]);
+        assert!(p1.next_cursor().is_some());
 
         let p2 = store
             .scan_range(
@@ -695,23 +709,28 @@ mod tests {
                 KeyRange {
                     prefix: vec![0x01, 0xFF],
                 },
-                p1.next_cursor,
-                2,
+                p1.next_cursor().cloned(),
+                NonZeroU32::new(2).expect("nz"),
             )
             .await
             .expect("p2");
-        assert_eq!(p2.entries.len(), 1);
-        assert_eq!(p2.entries[0].0, vec![0x01, 0xFF, 0xFF]);
-        assert!(p2.next_cursor.is_none());
+        assert_eq!(p2.entries().len(), 1);
+        assert_eq!(p2.entries()[0].0, vec![0x01, 0xFF, 0xFF]);
+        assert!(p2.next_cursor().is_none());
 
         // 2. Prefix `[0xFF]` (all-0xFF has NO upper bound)
         let p_ff = store
-            .scan_range(ns, KeyRange { prefix: vec![0xFF] }, None, 10)
+            .scan_range(
+                ns,
+                KeyRange { prefix: vec![0xFF] },
+                None,
+                NonZeroU32::new(10).expect("nz"),
+            )
             .await
             .expect("p_ff");
-        assert_eq!(p_ff.entries.len(), 2);
-        assert_eq!(p_ff.entries[0].0, vec![0xFF, 0x00]);
-        assert_eq!(p_ff.entries[1].0, vec![0xFF, 0xFF]);
+        assert_eq!(p_ff.entries().len(), 2);
+        assert_eq!(p_ff.entries()[0].0, vec![0xFF, 0x00]);
+        assert_eq!(p_ff.entries()[1].0, vec![0xFF, 0xFF]);
     }
 
     #[cfg(unix)]

@@ -2,6 +2,8 @@ export 'modals/app_mount_modals.dart' show showDynamicMountGrantModal;
 export 'modals/app_package_modals.dart'
     show
         PackageApprovalResult,
+        PackageApproved,
+        PackageUseBuiltInFallback,
         localizeAppCapability,
         localizePackageInstallStatus,
         showPackageApprovalModal;

@@ -1,5 +1,7 @@
 //! Pure Rust domain-separated cryptographic primitives.
 
+use std::fmt;
+
 use chacha20::ChaCha20Rng;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -13,15 +15,26 @@ use hpke::{Deserializable, Kem, OpModeR, OpModeS, Serializable};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use crate::blob_compression::ChunkLogicalLen;
 use crate::cbor::{Decoder, Encoder, WireValue};
 use crate::error::{CoreError, DecodeError};
 use crate::ids::{
-    AccessDomainId, ChunkFingerprint, ContentHash, Ed25519Signature, HpkePublicKey, ObjectId,
-    ObjectNonce, RecordId, SubkeyId, TopicId, UserId,
+    AccessDomainId, ChunkFingerprint, ContentHash, Ed25519Signature, Ed25519VerifyingId,
+    HpkePublicKey, ObjectId, ObjectNonce, RecordId, SubkeyId, TopicId, UserId,
 };
+
+pub const AEAD_TAG_BYTES: usize = 16;
+pub const MAX_AEAD_CIPHERTEXT_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_HPKE_CIPHERTEXT_BYTES: usize = 4 * 1024 * 1024 + 64;
 
 #[derive(Clone)]
 pub struct SymmetricKey(Zeroizing<[u8; 32]>);
+
+impl fmt::Debug for SymmetricKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SymmetricKey([REDACTED])")
+    }
+}
 
 impl SymmetricKey {
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
@@ -40,8 +53,14 @@ impl PartialEq for SymmetricKey {
 }
 impl Eq for SymmetricKey {}
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct PhaseSecret(SymmetricKey);
+
+impl fmt::Debug for PhaseSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PhaseSecret([REDACTED])")
+    }
+}
 
 impl PhaseSecret {
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
@@ -63,8 +82,17 @@ pub struct DomainIndexKey {
     key: SymmetricKey,
 }
 
+impl fmt::Debug for DomainIndexKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DomainIndexKey")
+            .field("domain", &self.domain)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
 impl DomainIndexKey {
-    pub fn from_bytes(domain: AccessDomainId, bytes: [u8; 32]) -> Self {
+    fn from_derived_bytes(domain: AccessDomainId, bytes: [u8; 32]) -> Self {
         Self {
             domain,
             key: SymmetricKey::from_bytes(bytes),
@@ -79,7 +107,7 @@ impl DomainIndexKey {
         h.update(domain.as_bytes());
         h.update(phase_secret.expose_secret());
         let derived = Zeroizing::new(*h.finalize().as_bytes());
-        Self::from_bytes(domain, *derived)
+        Self::from_derived_bytes(domain, *derived)
     }
 
     pub const fn domain(&self) -> AccessDomainId {
@@ -101,6 +129,12 @@ impl DomainIndexKey {
 pub struct SigningKeyPair {
     seed: Zeroizing<[u8; 32]>,
     verifying_bytes: [u8; 32],
+}
+
+impl fmt::Debug for SigningKeyPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SigningKeyPair([REDACTED])")
+    }
 }
 
 impl SigningKeyPair {
@@ -129,12 +163,13 @@ impl SigningKeyPair {
 }
 
 pub fn verify_ed25519(
-    public_key: &[u8; 32],
+    public_key: &impl Ed25519VerifyingId,
     purpose: &[u8],
     message: &[u8],
     signature: &Ed25519Signature,
 ) -> Result<(), CoreError> {
-    let vk = VerifyingKey::from_bytes(public_key).map_err(|_| CoreError::InvalidSignature)?;
+    let vk = VerifyingKey::from_bytes(public_key.verifying_bytes())
+        .map_err(|_| CoreError::InvalidSignature)?;
     let sig = ed25519_dalek::Signature::from_bytes(signature.as_bytes());
     let mut h = blake3::Hasher::new();
     h.update(purpose);
@@ -146,8 +181,32 @@ pub fn verify_ed25519(
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AeadBox {
-    pub nonce: ObjectNonce,
-    pub ciphertext: Vec<u8>,
+    nonce: ObjectNonce,
+    ciphertext: Vec<u8>,
+}
+
+impl AeadBox {
+    pub fn from_parts(nonce: ObjectNonce, ciphertext: Vec<u8>) -> Result<Self, DecodeError> {
+        if ciphertext.len() < AEAD_TAG_BYTES {
+            return Err(DecodeError::InvalidValue);
+        }
+        if ciphertext.len() > MAX_AEAD_CIPHERTEXT_BYTES {
+            return Err(DecodeError::LimitExceeded);
+        }
+        Ok(Self { nonce, ciphertext })
+    }
+
+    pub const fn nonce(&self) -> ObjectNonce {
+        self.nonce
+    }
+
+    pub fn ciphertext(&self) -> &[u8] {
+        &self.ciphertext
+    }
+
+    pub fn into_parts(self) -> (ObjectNonce, Vec<u8>) {
+        (self.nonce, self.ciphertext)
+    }
 }
 
 impl WireValue for AeadBox {
@@ -160,8 +219,8 @@ impl WireValue for AeadBox {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         decoder.array(2)?;
         let nonce = ObjectNonce::decode(decoder)?;
-        let ciphertext = decoder.bounded_bytes(5 * 1024 * 1024)?;
-        Ok(Self { nonce, ciphertext })
+        let ciphertext = decoder.bounded_bytes(MAX_AEAD_CIPHERTEXT_BYTES)?;
+        Self::from_parts(nonce, ciphertext)
     }
 }
 
@@ -171,6 +230,13 @@ pub fn aead_encrypt(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<AeadBox, CoreError> {
+    if plaintext
+        .len()
+        .checked_add(AEAD_TAG_BYTES)
+        .is_none_or(|n| n > MAX_AEAD_CIPHERTEXT_BYTES)
+    {
+        return Err(CoreError::AeadEncryptFailed);
+    }
     let cipher = XChaCha20Poly1305::new(key.expose_secret().into());
     let ciphertext = cipher
         .encrypt(
@@ -181,7 +247,7 @@ pub fn aead_encrypt(
             },
         )
         .map_err(|_| CoreError::AeadEncryptFailed)?;
-    Ok(AeadBox { nonce, ciphertext })
+    AeadBox::from_parts(nonce, ciphertext).map_err(|_| CoreError::AeadEncryptFailed)
 }
 
 pub fn aead_decrypt(
@@ -189,12 +255,24 @@ pub fn aead_decrypt(
     boxed: &AeadBox,
     aad: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    aead_decrypt_detached(key, boxed.nonce, &boxed.ciphertext, aad)
+}
+
+pub fn aead_decrypt_detached(
+    key: &SymmetricKey,
+    nonce: ObjectNonce,
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    if ciphertext.len() < AEAD_TAG_BYTES {
+        return Err(CoreError::AeadDecryptFailed);
+    }
     let cipher = XChaCha20Poly1305::new(key.expose_secret().into());
     let plain = cipher
         .decrypt(
-            XNonce::from_slice(boxed.nonce.as_bytes()),
+            XNonce::from_slice(nonce.as_bytes()),
             Payload {
-                msg: &boxed.ciphertext,
+                msg: ciphertext,
                 aad,
             },
         )
@@ -208,6 +286,15 @@ pub fn aead_decrypt(
 pub struct HpkeKeyPair {
     seed: Zeroizing<[u8; 32]>,
     public_key: HpkePublicKey,
+}
+
+impl fmt::Debug for HpkeKeyPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HpkeKeyPair")
+            .field("public_key", &self.public_key)
+            .field("seed", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl HpkeKeyPair {
@@ -250,8 +337,35 @@ impl HpkeKeyPair {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HpkeBox {
-    pub encapsulated: [u8; 32],
-    pub ciphertext: Vec<u8>,
+    encapsulated: [u8; 32],
+    ciphertext: Vec<u8>,
+}
+
+impl HpkeBox {
+    pub fn from_parts(encapsulated: [u8; 32], ciphertext: Vec<u8>) -> Result<Self, DecodeError> {
+        if ciphertext.len() < AEAD_TAG_BYTES {
+            return Err(DecodeError::InvalidValue);
+        }
+        if ciphertext.len() > MAX_HPKE_CIPHERTEXT_BYTES {
+            return Err(DecodeError::LimitExceeded);
+        }
+        Ok(Self {
+            encapsulated,
+            ciphertext,
+        })
+    }
+
+    pub const fn encapsulated(&self) -> &[u8; 32] {
+        &self.encapsulated
+    }
+
+    pub fn ciphertext(&self) -> &[u8] {
+        &self.ciphertext
+    }
+
+    pub fn into_parts(self) -> ([u8; 32], Vec<u8>) {
+        (self.encapsulated, self.ciphertext)
+    }
 }
 
 impl WireValue for HpkeBox {
@@ -264,11 +378,8 @@ impl WireValue for HpkeBox {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         decoder.array(2)?;
         let encapsulated = decoder.fixed_bytes()?;
-        let ciphertext = decoder.bounded_bytes(4 * 1024 * 1024 + 64)?;
-        Ok(Self {
-            encapsulated,
-            ciphertext,
-        })
+        let ciphertext = decoder.bounded_bytes(MAX_HPKE_CIPHERTEXT_BYTES)?;
+        Self::from_parts(encapsulated, ciphertext)
     }
 }
 
@@ -280,6 +391,13 @@ pub fn hpke_seal(
     plaintext: &[u8],
     ephemeral_seed: [u8; 32],
 ) -> Result<HpkeBox, CoreError> {
+    if plaintext
+        .len()
+        .checked_add(AEAD_TAG_BYTES)
+        .is_none_or(|n| n > MAX_HPKE_CIPHERTEXT_BYTES)
+    {
+        return Err(CoreError::AeadEncryptFailed);
+    }
     let pk = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(recipient_pk.as_bytes())
         .map_err(|_| CoreError::InvalidKeyMaterial)?;
     let mut rng = ChaCha20Rng::from_seed(ephemeral_seed);
@@ -291,10 +409,7 @@ pub fn hpke_seal(
     .map_err(|_| CoreError::AeadEncryptFailed)?;
     let mut encapsulated = [0u8; 32];
     encapsulated.copy_from_slice(&encapped.to_bytes());
-    Ok(HpkeBox {
-        encapsulated,
-        ciphertext,
-    })
+    HpkeBox::from_parts(encapsulated, ciphertext).map_err(|_| CoreError::AeadEncryptFailed)
 }
 
 /// Pure domain-separated BLAKE3 digest over length-prefixed slices.
@@ -362,7 +477,7 @@ pub fn derive_content_hash(payload_bytes: &[u8]) -> ContentHash {
     ContentHash::from_bytes(*h.finalize().as_bytes())
 }
 
-pub fn derive_chunk_fingerprint(
+fn derive_chunk_fingerprint(
     index_key: &SymmetricKey,
     domain: AccessDomainId,
     uncompressed_plaintext: &[u8],
@@ -405,8 +520,22 @@ pub fn derive_topic_keys(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FastCdcSplit {
-    pub offset: usize,
-    pub length: usize,
+    offset: usize,
+    length: ChunkLogicalLen,
+}
+
+impl FastCdcSplit {
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub const fn length(&self) -> usize {
+        self.length.as_usize()
+    }
+
+    pub const fn logical_len(&self) -> ChunkLogicalLen {
+        self.length
+    }
 }
 
 /// FastCDC v2020 content-defined chunking over uncompressed plaintext (256 KiB..=4 MiB, 1 MiB avg).
@@ -416,9 +545,13 @@ pub fn split_fastcdc(plaintext: &[u8]) -> Vec<FastCdcSplit> {
     }
     let chunker = fastcdc::v2020::FastCDC::new(plaintext, 256 * 1024, 1024 * 1024, 4 * 1024 * 1024);
     chunker
-        .map(|c| FastCdcSplit {
-            offset: c.offset,
-            length: c.length,
+        .filter_map(|c| {
+            ChunkLogicalLen::try_from_usize(c.length)
+                .ok()
+                .map(|length| FastCdcSplit {
+                    offset: c.offset,
+                    length,
+                })
         })
         .collect()
 }

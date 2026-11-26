@@ -101,7 +101,9 @@ class _RegressionFakeGateway implements ClientGateway {
       NodeStatusDto(
         nodeId: nodeId,
         storeHex: 'store_$nodeId',
-        lockState: LockStateDto.unlocked,
+        identityState: userHexByNode[nodeId] != null
+            ? NodeIdentityStateDto.unlocked
+            : NodeIdentityStateDto.uninitialized,
         userHex: userHexByNode[nodeId],
         deviceHex: 'dev_$nodeId',
         endpointHex: 'ep_$nodeId',
@@ -234,13 +236,12 @@ void main() {
         );
         final server = await LocalOriginServer.start(
           process: proc,
-          isDesktop: false,
-          desktopPort: 41000,
+          role: const ChildOriginRole(desktopPort: 41000),
           sdkJsBytes: Uint8List.fromList(utf8.encode('/* sdk */')),
           tokens: const {'--ns-ink': '#000000'},
           isDark: false,
           sessionMetaBuilder: () => const {'abiVersion': 1},
-          onRpc: (_, _, _) async => null,
+          onRpc: (_, _, _, {connectionId}) async => null,
           encodeError: (e) => (errorCode: 'Internal', errorMessage: '$e'),
         );
         addTearDown(server.close);
@@ -296,16 +297,22 @@ void main() {
           AccountSessionDto(
             accountId: brokenId,
             label: 'Locked Account',
+            nodeState: AccountNodeStateKindDto.failed,
             nodeId: null,
-            openErrorCode: ClientErrorCodeDto.storageBusy,
-            openError: 'locked by another process',
+            openError: const ClientErrorDto(
+              code: ClientErrorCodeDto.storageBusy,
+              message: 'locked by another process',
+            ),
             createdAtMs: BigInt.one,
           ),
           AccountSessionDto(
             accountId: healthyId,
             label: 'Healthy Account',
-            userHex: healthyUser,
-            deviceHex: 'dev_2',
+            identity: const AccountIdentityDto(
+              userHex: healthyUser,
+              deviceHex: 'dev_2',
+            ),
+            nodeState: AccountNodeStateKindDto.open,
             nodeId: BigInt.two,
             createdAtMs: BigInt.two,
           ),
@@ -376,8 +383,11 @@ void main() {
           AccountSessionDto(
             accountId: acctId,
             label: 'Work',
-            userHex: userHex,
-            deviceHex: 'dev_1',
+            identity: const AccountIdentityDto(
+              userHex: userHex,
+              deviceHex: 'dev_1',
+            ),
+            nodeState: AccountNodeStateKindDto.open,
             nodeId: BigInt.one,
             createdAtMs: BigInt.one,
           ),
@@ -457,8 +467,11 @@ void main() {
           initialAccounts: [
             AccountSessionDto(
               accountId: acctId,
-              userHex: userHex,
-              deviceHex: 'dev_1',
+              identity: const AccountIdentityDto(
+                userHex: userHex,
+                deviceHex: 'dev_1',
+              ),
+              nodeState: AccountNodeStateKindDto.open,
               nodeId: BigInt.one,
               createdAtMs: BigInt.one,
             ),
@@ -542,8 +555,11 @@ void main() {
           initialAccounts: [
             AccountSessionDto(
               accountId: acctId,
-              userHex: userHex,
-              deviceHex: 'dev_1',
+              identity: const AccountIdentityDto(
+                userHex: userHex,
+                deviceHex: 'dev_1',
+              ),
+              nodeState: AccountNodeStateKindDto.open,
               nodeId: BigInt.one,
               createdAtMs: BigInt.one,
             ),
@@ -597,7 +613,7 @@ void main() {
     );
 
     test(
-      'inactive background account domainSyncProgress tick does not spam notifyListeners or syncingPulse',
+      'inactive background account outboxUpdated tick does not spam notifyListeners or syncingPulse',
       () async {
         const acctA = '01010101010101010101010101010101';
         const acctB = '02020202020202020202020202020202';
@@ -611,15 +627,21 @@ void main() {
           initialAccounts: [
             AccountSessionDto(
               accountId: acctA,
-              userHex: userA,
-              deviceHex: 'dev_a',
+              identity: const AccountIdentityDto(
+                userHex: userA,
+                deviceHex: 'dev_a',
+              ),
+              nodeState: AccountNodeStateKindDto.open,
               nodeId: BigInt.one,
               createdAtMs: BigInt.one,
             ),
             AccountSessionDto(
               accountId: acctB,
-              userHex: userB,
-              deviceHex: 'dev_b',
+              identity: const AccountIdentityDto(
+                userHex: userB,
+                deviceHex: 'dev_b',
+              ),
+              nodeState: AccountNodeStateKindDto.open,
               nodeId: BigInt.two,
               createdAtMs: BigInt.two,
             ),
@@ -641,7 +663,7 @@ void main() {
             events: [
               WatchEventDto(
                 cursor: BigInt.one,
-                kind: WatchEventKindDto.domainSyncProgress,
+                kind: WatchEventKindDto.outboxUpdated,
                 domainHex: 'dom_b',
                 detail: 'tick',
               ),

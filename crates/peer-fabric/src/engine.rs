@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 #[cfg(target_arch = "wasm32")]
 use std::future::Future;
+use std::num::{NonZeroU32, NonZeroU64};
 #[cfg(target_arch = "wasm32")]
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -17,37 +18,59 @@ use std::time::Duration;
 use bytes::Bytes;
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, AeadBox, AlpnId, BlobChunkId,
-    BlobCompressionPolicy, BlobRef, BlobWriteSessionId, CanonicalSet, ContentHash, Decoder,
-    DeviceRef, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
-    Ed25519Signature, Encoder, EndpointId, FabricKvOp, GcStepOutcome, HandshakeAuth,
-    HandshakeHello, HistorySealV1, KernelError, LeaseId, LocalNode, LocalWorkEntry,
-    MAX_INLINE_SEAL_RECORDS, MeshEvent, NodeError, ObjectGenesisV1, ObjectId, ObjectLease,
-    ObjectNonce, PhaseSecret, RecordBodyV1, RecordContextV1, RecordId, RecordPayloadV1,
+    BlobCompressionPolicy, BlobRef, BlobWriteSessionId, BoundedCanonicalSet, CanonicalSet,
+    ContentHash, Decoder, DeviceRef, DomainControlId, DomainControlOp, DomainControlRecordV1,
+    DomainGenesisV1, DomainTopology, Ed25519Signature, Encoder, EndpointId, FabricKvOp,
+    GcStepOutcome, GrantableRole, HandshakeAuth, HandshakeHello, HistorySealV1, KernelError,
+    LeaseId, LocalNode, LocalWorkEntry, LocalWorkReason, MAX_INLINE_SEAL_RECORDS,
+    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, MeshEvent, NodeError, ObjectGenesisV1,
+    ObjectId, ObjectLease, ObjectNonce, PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1,
     RecordPlaintextV1, RecordSummaryPage, RetentionPinRequest, RetentionRef, Role, SchemaVersion,
-    SignedRecordV1, StorageEpoch, TakeoverProof, TipsQuery, TopicId, UserId, WireValue,
-    aead_decrypt, aead_encrypt, derive_content_hash, derive_history_seal_root,
-    derive_phase_secret_commit, derive_topic_keys, domain_separated_hash, hpke_seal,
+    SealChunkCoord, SealChunkCount, SignedRecordV1, StorageEpoch, SymmetricKey, TakeoverProof,
+    TipsQuery, TopicId, UserId, WireValue, aead_decrypt, aead_encrypt, derive_content_hash,
+    derive_history_seal_root, derive_phase_secret_commit, derive_topic_keys, domain_separated_hash,
+    hpke_seal,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::Semaphore;
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use zeroize::Zeroizing;
 
-use crate::ceremonies::CeremonyRuntimeState;
+use crate::ceremonies::{ApproverPairingState, CeremonyRuntimeState};
 use crate::drop::DropSubsystemState;
 use crate::facade::{
-    AppendRecordRequest, ApproverPairingPhase, ApproverPairingSnapshot, AreaOfInterest,
-    DomainGenesisSpec, DomainInfoSnapshot, DomainSyncPhase, DomainSyncProgressSnapshot,
-    EnrolleePairingSnapshot, EphemeralMessage, EphemeralPublishRequest, FabricEvent, FabricFacade,
-    FabricFuture, FabricNodeStatus, OpenedRecord, PendingInvitationSnapshot,
+    AppendRecordRequest, ApproverPairingSnapshot, AreaOfInterest, DomainGenesisSpec,
+    DomainInfoSnapshot, DomainSyncPhase, DomainSyncProgressSnapshot, EnrolleePairingSnapshot,
+    EphemeralMessage, EphemeralPublishRequest, FabricEvent, FabricFacade, FabricFuture,
+    FabricNodeStatus, NodeIdentityStatus, OpenedRecord, PendingInvitationSnapshot, ProgressCounter,
 };
 use crate::wire::{
-    AckCoverageKind, DurableAckV1, EphemeralClass, GossipFrameV1, MAX_EPHEMERAL_PAYLOAD_BYTES,
-    PEER_LINK_ALPN, PeerCaps, PeerLinkReq, PeerLinkResp, StorageClass, SyncResponsePayload,
-    VerifiedFabricPeerLink,
+    AckCoverageKind, AckScope, DropTtlMs, DurableAckV1, EphemeralTarget, GossipFrameV1,
+    ObjectScope, PEER_LINK_ALPN, PeerCaps, PeerLinkReq, PeerLinkResp, StorageClass,
+    SyncResponsePayload, VerifiedFabricPeerLink,
 };
 
-const FABRIC_BUCKET_OBLIGATIONS: u8 = 1;
+/// Exclusive L3 `FabricKv` bucket partition IDs (prevents silent numeric collisions across subsystems).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum FabricBucket {
+    Obligations = 1,
+    DropItems = 2,
+    DropSeq = 3,
+    DropCursors = 4,
+    PendingDeps = 5,
+    OfflineObl = 6,
+}
+
+const SCAN_PAGE_LIMIT: NonZeroU32 = match NonZeroU32::new(256) {
+    Some(v) => v,
+    None => unreachable!(),
+};
+const DEFAULT_SYNC_PIN_TTL_MS: NonZeroU64 = match NonZeroU64::new(3_600_000) {
+    Some(v) => v,
+    None => unreachable!(),
+};
+
 const PURPOSE_SYNC_PHASE_SECRET_INFO: &[u8] = b"noosalt/sync-phase-secret-info/v1";
 const PURPOSE_SYNC_PHASE_SECRET_AAD: &[u8] = b"noosalt/sync-phase-secret-aad/v1";
 const PURPOSE_SYNC_PIN_ID: &[u8] = b"noosalt/sync-retention-pin/v1";
@@ -150,7 +173,7 @@ pub enum FabricError {
     Node(NodeError),
     Transport(String),
     Rejected(KernelError),
-    RoutedToLocalWork(KernelError),
+    RoutedToLocalWork(LocalWorkReason),
     Unauthorized,
 }
 
@@ -179,8 +202,17 @@ pub struct SyncObligationEntry {
     pub record_id: RecordId,
     pub domain: AccessDomainId,
     pub object: ObjectId,
-    pub requires_blobs: bool,
+    pub required_coverage: AckCoverageKind,
     pub satisfied: bool,
+}
+
+impl SyncObligationEntry {
+    pub const fn requires_blobs(&self) -> bool {
+        matches!(
+            self.required_coverage,
+            AckCoverageKind::FullClosureWithBlobs
+        )
+    }
 }
 
 impl WireValue for SyncObligationEntry {
@@ -190,7 +222,7 @@ impl WireValue for SyncObligationEntry {
         self.record_id.encode(encoder);
         self.domain.encode(encoder);
         self.object.encode(encoder);
-        encoder.boolean(self.requires_blobs);
+        self.required_coverage.encode(encoder);
         encoder.boolean(self.satisfied);
     }
 
@@ -201,7 +233,7 @@ impl WireValue for SyncObligationEntry {
             record_id: RecordId::decode(decoder)?,
             domain: AccessDomainId::decode(decoder)?,
             object: ObjectId::decode(decoder)?,
-            requires_blobs: decoder.boolean()?,
+            required_coverage: AckCoverageKind::decode(decoder)?,
             satisfied: decoder.boolean()?,
         })
     }
@@ -210,7 +242,7 @@ impl WireValue for SyncObligationEntry {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ConvergedSharedCache {
     shared_scope_hash: ContentHash,
-    shared_objects: Option<CanonicalSet<ObjectId>>,
+    shared_objects: ObjectScope,
     peer_control_head: DomainControlId,
     peer_aoi_version: u64,
     local_aoi_version: u64,
@@ -231,28 +263,89 @@ enum MeshFollowupAction {
     },
 }
 
+/// Bijective topic registry guaranteeing `by_topic` and `by_domain` never diverge.
+#[derive(Default)]
+struct TopicRegistry {
+    by_domain: BTreeMap<AccessDomainId, (TopicId, DomainControlId, SymmetricKey)>,
+    by_topic: BTreeMap<TopicId, AccessDomainId>,
+}
+
+impl TopicRegistry {
+    fn set(
+        &mut self,
+        domain: AccessDomainId,
+        topic: TopicId,
+        phase: DomainControlId,
+        key: SymmetricKey,
+    ) -> Option<TopicId> {
+        let displaced = self.by_domain.get(&domain).map(|(t, _, _)| *t);
+        if let Some(old_t) = displaced
+            && old_t != topic
+        {
+            self.by_topic.remove(&old_t);
+        }
+        self.by_domain.insert(domain, (topic, phase, key));
+        self.by_topic.insert(topic, domain);
+        displaced.filter(|&old_t| old_t != topic)
+    }
+
+    fn remove_domain(&mut self, domain: AccessDomainId) -> Option<TopicId> {
+        let (topic, _, _) = self.by_domain.remove(&domain)?;
+        self.by_topic.remove(&topic);
+        Some(topic)
+    }
+
+    fn get_by_domain(
+        &self,
+        domain: AccessDomainId,
+    ) -> Option<(TopicId, DomainControlId, SymmetricKey)> {
+        self.by_domain.get(&domain).cloned()
+    }
+
+    fn get_by_topic(
+        &self,
+        topic: TopicId,
+    ) -> Option<(AccessDomainId, DomainControlId, SymmetricKey)> {
+        let &domain = self.by_topic.get(&topic)?;
+        let (_, phase, key) = self.by_domain.get(&domain)?;
+        Some((domain, *phase, key.clone()))
+    }
+
+    fn clear_returning_topics(&mut self) -> Vec<TopicId> {
+        let topics: Vec<TopicId> = self.by_domain.values().map(|(t, _, _)| *t).collect();
+        self.by_domain.clear();
+        self.by_topic.clear();
+        topics
+    }
+}
+
+/// RAII guard removing `(peer, domain)` from `in_flight_syncs` even if the spawned sync task panics or is aborted.
+#[cfg(not(target_arch = "wasm32"))]
+struct InFlightSyncGuard {
+    fabric: Arc<FabricNode>,
+    key: (EndpointId, AccessDomainId),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for InFlightSyncGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.fabric.state.lock() {
+            st.in_flight_syncs.remove(&self.key);
+        }
+    }
+}
+
 #[derive(Default)]
 struct FabricRuntimeState {
     known_peers: BTreeSet<EndpointId>,
-    /// Active topic mapping: `TopicId -> (AccessDomainId, DomainControlId, SymmetricKey)`.
-    active_topics: BTreeMap<
-        TopicId,
-        (
-            AccessDomainId,
-            DomainControlId,
-            node_substrate::SymmetricKey,
-        ),
-    >,
-    domain_topic:
-        BTreeMap<AccessDomainId, (TopicId, node_substrate::SymmetricKey, DomainControlId)>,
+    /// Bijective active gossip topic registry.
+    topics: TopicRegistry,
     /// Local AreaOfInterest per domain + monotonic version.
-    aoi: BTreeMap<AccessDomainId, (u64, Option<CanonicalSet<ObjectId>>)>,
+    aoi: BTreeMap<AccessDomainId, (u64, ObjectScope)>,
     /// Shared AOI intersection $S$ convergence cache.
     converged_shared: BTreeMap<(EndpointId, AccessDomainId), ConvergedSharedCache>,
     /// Durable SyncObligations mirrored in memory and persisted in `FabricKv`.
     obligations: BTreeMap<RecordId, SyncObligationEntry>,
-    /// Last received durable acks per `(peer, domain)`.
-    peer_acks: BTreeMap<(EndpointId, AccessDomainId), DurableAckV1>,
     /// Automatic runtime ObjectLeases bridging `commit_blob_write -> admit_record` (P0-1 / P1-9).
     pending_blob_leases: BTreeMap<Vec<BlobChunkId>, Vec<LeaseId>>,
     /// Automatic runtime ObjectLeases bridging `create_object -> link_child_in_dir / SetDomainRoot` (P0-1 / P1-4.1).
@@ -288,15 +381,21 @@ impl FabricNode {
         let kv = node.fabric_kv();
         let mut cursor = None;
         loop {
-            let page = kv
-                .scan_prefix(FABRIC_BUCKET_OBLIGATIONS, Vec::new(), cursor, 256)
-                .await?;
-            for (_, val) in page.entries {
+            let (entries, next_cursor) = kv
+                .scan_prefix(
+                    FabricBucket::Obligations as u8,
+                    Vec::new(),
+                    cursor,
+                    SCAN_PAGE_LIMIT,
+                )
+                .await?
+                .into_parts();
+            for (_, val) in entries {
                 if let Ok(entry) = SyncObligationEntry::from_canonical_bytes(&val) {
                     st.obligations.insert(entry.record_id, entry);
                 }
             }
-            match page.next_cursor {
+            match next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
@@ -306,7 +405,7 @@ impl FabricNode {
             node,
             caps,
             state: Mutex::new(st),
-            drop: Mutex::new(DropSubsystemState::with_default_quota()),
+            drop: Mutex::new(DropSubsystemState::new(caps.storage_class)),
             ceremonies: Mutex::new(CeremonyRuntimeState::default()),
             drop_write_gate: AsyncMutex::new(()),
             drop_recv_gate: AsyncMutex::new(()),
@@ -410,16 +509,11 @@ impl FabricNode {
     /// Leaves any active gossip topic for `domain` (e.g. upon revocation or rotation before
     /// receiving the rotated PhaseSecret).
     pub async fn leave_domain_topic(&self, domain: AccessDomainId) {
-        let old_topic = if let Ok(mut st) = self.state.lock() {
-            if let Some((old_t, _, _)) = st.domain_topic.remove(&domain) {
-                st.active_topics.remove(&old_t);
-                Some(old_t)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let old_topic = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut st| st.topics.remove_domain(domain));
         if let Some(old_t) = old_topic {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -430,7 +524,7 @@ impl FabricNode {
     }
 
     /// Refreshes the gossip topic for `domain`, immediately leaving any stale topic if the local
-    /// user lost membership OR if `dom.head` rotated to a phase whose secret we do not hold (P1-3).
+    /// user lost membership OR if `dom.head()` rotated to a phase whose secret we do not hold (P1-3).
     pub async fn refresh_or_leave_domain_topic(
         &self,
         domain: AccessDomainId,
@@ -449,7 +543,7 @@ impl FabricNode {
         }
         if self
             .node
-            .domain_phase_secret(domain, dom_state.head)?
+            .domain_phase_secret(domain, dom_state.head())?
             .is_none()
         {
             self.leave_domain_topic(domain).await;
@@ -462,10 +556,10 @@ impl FabricNode {
         let Some(dom) = self.node.domain_state(domain)? else {
             return Ok(true);
         };
-        if dom.frozen {
+        if dom.is_frozen() {
             return Ok(true);
         }
-        let parent_state = match dom.genesis.parent_domain {
+        let parent_state = match dom.genesis().parent_domain() {
             Some(pid) => self.node.domain_state(pid)?,
             None => None,
         };
@@ -484,7 +578,7 @@ impl FabricNode {
             self.leave_domain_topic(domain).await;
             return Ok(());
         }
-        let Some(secret) = self.node.domain_phase_secret(domain, dom_state.head)? else {
+        let Some(secret) = self.node.domain_phase_secret(domain, dom_state.head())? else {
             self.leave_domain_topic(domain).await;
             return Ok(());
         };
@@ -494,21 +588,11 @@ impl FabricNode {
             .lock()
             .map(|st| st.known_peers.iter().copied().collect())
             .unwrap_or_default();
-        let old_topic = if let Ok(mut st) = self.state.lock() {
-            let prev = st.domain_topic.get(&domain).map(|(t, _, _)| *t);
-            if let Some(old_t) = prev
-                && old_t != topic_id
-            {
-                st.active_topics.remove(&old_t);
-            }
-            st.active_topics
-                .insert(topic_id, (domain, dom_state.head, aead_key.clone()));
-            st.domain_topic
-                .insert(domain, (topic_id, aead_key, dom_state.head));
-            prev.filter(|&t| t != topic_id)
-        } else {
-            None
-        };
+        let old_topic = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut st| st.topics.set(domain, topic_id, dom_state.head(), aead_key));
         if let Some(old_t) = old_topic {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -525,21 +609,21 @@ impl FabricNode {
     }
 
     /// Computes deterministic `scoped_sync_root` over all admitted records in `domain` whose object
-    /// belongs to `scope_objects` (`None` = entire domain).
+    /// belongs to `scope`.
     fn compute_scoped_root(
         &self,
         domain: AccessDomainId,
-        scope_objects: Option<&CanonicalSet<ObjectId>>,
+        scope: &ObjectScope,
     ) -> Result<(ContentHash, ContentHash), FabricError> {
         let mut scope_enc = Encoder::default();
         domain.encode(&mut scope_enc);
-        scope_enc.option(scope_objects);
+        scope.encode(&mut scope_enc);
         let scope_hash = derive_content_hash(&scope_enc.into_bytes());
 
         let records = self.node.domain_records(domain)?;
         let mut ids: Vec<RecordId> = records
             .into_iter()
-            .filter(|r| scope_objects.is_none_or(|set| set.contains(&r.context.object)))
+            .filter(|r| scope.contains(&r.context.object))
             .map(|r| r.record_id())
             .collect();
         ids.sort();
@@ -554,21 +638,6 @@ impl FabricNode {
         Ok((scope_hash, sync_root))
     }
 
-    fn intersect_aoi(
-        local: Option<&CanonicalSet<ObjectId>>,
-        remote: Option<&CanonicalSet<ObjectId>>,
-    ) -> Option<CanonicalSet<ObjectId>> {
-        match (local, remote) {
-            (None, None) => None,
-            (Some(a), None) => Some(a.clone()),
-            (None, Some(b)) => Some(b.clone()),
-            (Some(a), Some(b)) => {
-                let common: Vec<ObjectId> = a.iter().filter(|id| b.contains(id)).copied().collect();
-                Some(CanonicalSet::new(common))
-            }
-        }
-    }
-
     fn invalidate_shared_cache_for_object(&self, domain: AccessDomainId, object: ObjectId) {
         if let Ok(mut st) = self.state.lock() {
             // Invalidate converged_shared_root immediately for any peer whose shared intersection S contains `object`!
@@ -576,10 +645,7 @@ impl FabricNode {
                 if *d != domain {
                     return true;
                 }
-                cache
-                    .shared_objects
-                    .as_ref()
-                    .is_some_and(|set| !set.contains(&object))
+                !cache.shared_objects.contains(&object)
             });
         }
     }
@@ -601,18 +667,18 @@ impl FabricNode {
             .state
             .lock()
             .ok()
-            .and_then(|st| st.domain_topic.get(&domain).cloned());
+            .and_then(|st| st.topics.get_by_domain(domain));
         let (topic_id, key) = match topic_info {
-            Some((t, k, phase)) if phase == dom.head => (t, k),
+            Some((t, phase, k)) if phase == dom.head() => (t, k),
             _ => {
                 self.refresh_or_leave_domain_topic(domain).await?;
                 let refreshed = self
                     .state
                     .lock()
                     .ok()
-                    .and_then(|st| st.domain_topic.get(&domain).cloned());
+                    .and_then(|st| st.topics.get_by_domain(domain));
                 match refreshed {
-                    Some((t, k, phase)) if phase == dom.head => (t, k),
+                    Some((t, phase, k)) if phase == dom.head() => (t, k),
                     _ => return Ok(()),
                 }
             }
@@ -675,12 +741,11 @@ impl FabricNode {
             .lock()
             .ok()
             .and_then(|st| st.aoi.get(&domain).cloned())
-            .unwrap_or((0, None));
-        let (aoi_scope_hash, scoped_sync_root) =
-            self.compute_scoped_root(domain, local_aoi.as_ref())?;
+            .unwrap_or((0, ObjectScope::All));
+        let (aoi_scope_hash, scoped_sync_root) = self.compute_scoped_root(domain, &local_aoi)?;
         let digest = GossipFrameV1::StateDigest {
             domain,
-            control_head: dom.head,
+            control_head: dom.head(),
             aoi_version,
             aoi_scope_hash,
             scoped_sync_root,
@@ -802,7 +867,7 @@ impl FabricNode {
         &self,
         inbound: node_substrate::InboundRawStream,
     ) -> Result<(), FabricError> {
-        match inbound.alpn.0.as_slice() {
+        match inbound.alpn.as_bytes() {
             x if x == PEER_LINK_ALPN => {}
             x if x == node_substrate::PAIRING_ALPN => {
                 return self.handle_inbound_pairing_stream(inbound).await;
@@ -825,7 +890,7 @@ impl FabricNode {
         let client_hello =
             HandshakeHello::from_canonical_bytes(&hello_bytes).map_err(KernelError::from)?;
         let _client_caps =
-            PeerCaps::from_canonical_bytes(&client_hello.peer_meta).map_err(KernelError::from)?;
+            PeerCaps::from_canonical_bytes(client_hello.peer_meta()).map_err(KernelError::from)?;
         let (responder, server_auth) = self
             .node
             .respond_handshake(self.caps.to_canonical_bytes(), client_hello)?;
@@ -856,14 +921,14 @@ impl FabricNode {
         {
             return self
                 .handle_drop_subscribe_stream(
-                    verified.peer,
+                    verified.peer(),
                     inbound.stream,
                     parent_domain,
                     subscriptions,
                 )
                 .await;
         }
-        let resp = self.process_peer_request(verified.peer, req).await?;
+        let resp = self.process_peer_request(verified.peer(), req).await?;
         inbound
             .stream
             .send_frame(Bytes::from(resp.to_canonical_bytes()))
@@ -881,7 +946,7 @@ impl FabricNode {
         match req {
             PeerLinkReq::Sync {
                 domain,
-                aoi_objects,
+                aoi: remote_aoi,
                 known_record_ids,
                 offered_records,
                 offered_domain_controls,
@@ -899,7 +964,7 @@ impl FabricNode {
                 let parent_domain = self
                     .node
                     .domain_state(domain)?
-                    .and_then(|d| d.genesis.parent_domain);
+                    .and_then(|d| d.genesis().parent_domain());
                 let mut controls_applied = false;
                 for dc in offered_domain_controls {
                     let dc_domain = dc.domain;
@@ -981,11 +1046,11 @@ impl FabricNode {
                     .lock()
                     .ok()
                     .and_then(|st| st.aoi.get(&domain).cloned())
-                    .unwrap_or((0, None));
-                let shared_s = Self::intersect_aoi(local_aoi.as_ref(), aoi_objects.as_ref());
+                    .unwrap_or((0, ObjectScope::All));
+                let shared_s = local_aoi.intersect(&remote_aoi);
                 let (shared_scope_hash, shared_scope_root) =
-                    self.compute_scoped_root(domain, shared_s.as_ref())?;
-                let (_, peer_aoi_digest) = self.compute_scoped_root(domain, local_aoi.as_ref())?;
+                    self.compute_scoped_root(domain, &shared_s)?;
+                let (_, peer_aoi_digest) = self.compute_scoped_root(domain, &local_aoi)?;
 
                 // Return records missing from requester within shared_s, bounded per round (P1-7).
                 let all_local_records = self.node.domain_records(domain)?;
@@ -993,14 +1058,12 @@ impl FabricNode {
                 let mut packed_bytes = 0usize;
                 let mut has_more_records = false;
                 for r in all_local_records {
-                    if !shared_s
-                        .as_ref()
-                        .is_none_or(|set| set.contains(&r.context.object))
+                    if !shared_s.contains(&r.context.object)
                         || known_record_ids.contains(&r.record_id())
                     {
                         continue;
                     }
-                    let est = r.ciphertext.ciphertext.len().saturating_add(512);
+                    let est = r.ciphertext.ciphertext().len().saturating_add(512);
                     if !missing_records.is_empty()
                         && (missing_records.len() >= MAX_SYNC_RECORDS_PER_ROUND
                             || packed_bytes.saturating_add(est) > MAX_SYNC_RECORDS_BYTES)
@@ -1015,10 +1078,9 @@ impl FabricNode {
                 // Collect LIVE blob chunks referenced in shared_s and verify local residency +
                 // register a per-(peer, domain) L2 RetentionPin BEFORE issuing FullClosureWithBlobs DurableAckV1 (D2 / P1-8)!
                 let (all_blobs_present, shared_chunks) = self
-                    .collect_blobs_for_domain(domain, shared_s.as_ref())
+                    .collect_blobs_for_domain(domain, shared_s.as_subset())
                     .await?;
                 let dev = self.node.local_device()?;
-                let default_ttl_ms = 3_600_000u64;
                 let sync_pin_id = derive_sync_pin_id(peer, domain);
                 let durable_ack = if self.caps.storage_class == StorageClass::Ephemeral {
                     None
@@ -1039,43 +1101,53 @@ impl FabricNode {
                                 RetentionPinRequest {
                                     pin_id: sync_pin_id,
                                     protected_chunks: shared_chunks,
-                                    ttl_ms: default_ttl_ms,
+                                    ttl_ms: DEFAULT_SYNC_PIN_TTL_MS,
                                 },
                                 Vec::new(),
                             )
                             .await
                         {
-                            Ok(receipt) => Some(DurableAckV1::sign(
-                                &dev,
-                                domain,
-                                shared_scope_root,
-                                AckCoverageKind::FullClosureWithBlobs,
-                                receipt.remaining_ttl_ms,
-                            )),
+                            Ok(receipt) => NonZeroU64::new(receipt.remaining_ttl_ms).map(|ttl| {
+                                DurableAckV1::sign(
+                                    &dev,
+                                    AckScope::Domain {
+                                        domain,
+                                        coverage: AckCoverageKind::FullClosureWithBlobs,
+                                    },
+                                    shared_scope_root,
+                                    ttl,
+                                )
+                            }),
                             Err(_) => Some(DurableAckV1::sign(
                                 &dev,
-                                domain,
+                                AckScope::Domain {
+                                    domain,
+                                    coverage: AckCoverageKind::RecordsOnly,
+                                },
                                 shared_scope_root,
-                                AckCoverageKind::RecordsOnly,
-                                default_ttl_ms,
+                                DEFAULT_SYNC_PIN_TTL_MS,
                             )),
                         }
                     } else {
                         Some(DurableAckV1::sign(
                             &dev,
-                            domain,
+                            AckScope::Domain {
+                                domain,
+                                coverage: AckCoverageKind::FullClosureWithBlobs,
+                            },
                             shared_scope_root,
-                            AckCoverageKind::FullClosureWithBlobs,
-                            default_ttl_ms,
+                            DEFAULT_SYNC_PIN_TTL_MS,
                         ))
                     }
                 } else {
                     Some(DurableAckV1::sign(
                         &dev,
-                        domain,
+                        AckScope::Domain {
+                            domain,
+                            coverage: AckCoverageKind::RecordsOnly,
+                        },
                         shared_scope_root,
-                        AckCoverageKind::RecordsOnly,
-                        default_ttl_ms,
+                        DEFAULT_SYNC_PIN_TTL_MS,
                     ))
                 };
 
@@ -1083,9 +1155,9 @@ impl FabricNode {
                 let mut domain_controls = Vec::new();
                 let mut phase_secret_envelopes = Vec::new();
                 let dom_opt = self.node.domain_state(domain)?;
-                let remote_control_head = dom_opt.as_ref().map(|d| d.head);
+                let remote_control_head = dom_opt.as_ref().map(node_substrate::DomainState::head);
                 if let Some(dom) = dom_opt {
-                    let parent_state = match dom.genesis.parent_domain {
+                    let parent_state = match dom.genesis().parent_domain() {
                         Some(pid) => {
                             domain_controls.extend(self.node.domain_control_records(pid)?);
                             self.node.domain_state(pid)?
@@ -1096,7 +1168,7 @@ impl FabricNode {
                     // ONLY for phases where `peer.user` was genuinely an authorized member!
                     if let Some(peer_hpke) = self.node.active_device_hpke_key(peer)? {
                         let mut phases_to_seal = BTreeSet::new();
-                        phases_to_seal.insert(dom.head);
+                        phases_to_seal.insert(dom.head());
                         for rec in &missing_records {
                             phases_to_seal.insert(rec.context.policy_phase);
                         }
@@ -1129,7 +1201,7 @@ impl FabricNode {
                             }
                         }
                     }
-                    domain_controls.extend(dom.control_records);
+                    domain_controls.extend(dom.control_records().cloned());
                 }
 
                 Ok(PeerLinkResp::Sync(Box::new(SyncResponsePayload {
@@ -1196,17 +1268,19 @@ impl FabricNode {
         }
         let ids: Vec<BlobChunkId> = needed.iter().copied().collect();
         let present = self.node.has_blob_chunks(&ids).await?;
-        Ok((present.into_iter().all(|b| b), needed))
+        Ok((needed.iter().all(|id| present.contains(id)), needed))
     }
 
     pub(crate) async fn open_authenticated_peer_stream(
         &self,
         peer: EndpointId,
     ) -> Result<(VerifiedFabricPeerLink, Box<dyn node_substrate::ByteStream>), FabricError> {
+        let alpn = AlpnId::try_from_bytes(PEER_LINK_ALPN)
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
         let stream = self
             .node
             .raw_net()
-            .open_raw_stream(peer, AlpnId::from_bytes(PEER_LINK_ALPN))
+            .open_raw_stream(peer, alpn)
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?;
 
@@ -1228,16 +1302,13 @@ impl FabricNode {
             .node
             .finish_initiator_handshake(initiator, &server_auth)?;
         let peer_caps =
-            PeerCaps::from_canonical_bytes(&verified.peer_meta).map_err(KernelError::from)?;
+            PeerCaps::from_canonical_bytes(verified.peer_meta()).map_err(KernelError::from)?;
         stream
             .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?;
         Ok((
-            VerifiedFabricPeerLink {
-                peer: verified.peer,
-                caps: peer_caps,
-            },
+            VerifiedFabricPeerLink::new(verified.peer(), peer_caps),
             stream,
         ))
     }
@@ -1304,7 +1375,7 @@ impl FabricNode {
         if self.node.domain_state(domain)?.is_some()
             && self
                 .node
-                .effective_role(domain, verified.peer.user)?
+                .effective_role(domain, verified.peer().user)?
                 .is_none()
         {
             stream.close().await;
@@ -1316,7 +1387,7 @@ impl FabricNode {
             .lock()
             .ok()
             .and_then(|st| st.aoi.get(&domain).cloned())
-            .unwrap_or((0, None));
+            .unwrap_or((0, ObjectScope::All));
 
         // P1-8: Scope `known_record_ids` & `offered_records` strictly to `local_aoi`, and bound
         // `offered_records` per round to stay safely within stream frame & decoder limits (P1-7).
@@ -1324,11 +1395,7 @@ impl FabricNode {
             .node
             .domain_records(domain)?
             .into_iter()
-            .filter(|r| {
-                local_aoi
-                    .as_ref()
-                    .is_none_or(|set| set.contains(&r.context.object))
-            })
+            .filter(|r| local_aoi.contains(&r.context.object))
             .collect();
         let known_ids: Vec<RecordId> = aoi_records.iter().map(SignedRecordV1::record_id).collect();
         let mut offered_records = Vec::new();
@@ -1337,7 +1404,7 @@ impl FabricNode {
         let start_idx = (*offered_cursor).min(aoi_records.len());
         let mut next_cursor = start_idx;
         for r in aoi_records.into_iter().skip(start_idx) {
-            let est = r.ciphertext.ciphertext.len().saturating_add(512);
+            let est = r.ciphertext.ciphertext().len().saturating_add(512);
             if !offered_records.is_empty()
                 && (offered_records.len() >= MAX_SYNC_RECORDS_PER_ROUND
                     || offered_bytes.saturating_add(est) > MAX_SYNC_RECORDS_BYTES)
@@ -1354,16 +1421,16 @@ impl FabricNode {
         let mut offered_domain_controls = Vec::new();
         let mut expected_parent_domain = None;
         if let Some(dom) = self.node.domain_state(domain)? {
-            expected_parent_domain = dom.genesis.parent_domain;
-            if let Some(pid) = dom.genesis.parent_domain {
+            expected_parent_domain = dom.genesis().parent_domain();
+            if let Some(pid) = expected_parent_domain {
                 offered_domain_controls.extend(self.node.domain_control_records(pid)?);
             }
-            offered_domain_controls.extend(dom.control_records);
+            offered_domain_controls.extend(dom.control_records().cloned());
         }
 
         let req = PeerLinkReq::Sync {
             domain,
-            aoi_objects: local_aoi.clone(),
+            aoi: local_aoi.clone(),
             known_record_ids: CanonicalSet::new(known_ids),
             offered_records,
             offered_domain_controls,
@@ -1438,7 +1505,7 @@ impl FabricNode {
                 let aad = sync_phase_secret_aad(domain, phase_cid, local_ref);
                 if let Ok(plain) =
                     local_dev
-                        .hpke_key
+                        .hpke_key()
                         .open(&hpke_box, PURPOSE_SYNC_PHASE_SECRET_INFO, &aad)
                     && let Ok(raw) = <[u8; 32]>::try_from(plain.as_slice())
                     && self
@@ -1498,31 +1565,21 @@ impl FabricNode {
 
         // P1-8: Validate responder's `shared_objects` is a valid subset of `local_aoi` BEFORE
         // using it for blob backfill, convergence cache, or DurableAckV1 discharge!
-        let shared_subset_valid = match (&local_aoi, &shared_objects) {
-            (None, _) => true,
-            (Some(local_set), Some(shared_set)) => {
-                shared_set.iter().all(|obj| local_set.contains(obj))
-            }
-            (Some(_), None) => false,
-        };
+        let shared_subset_valid = shared_objects.is_subset_of(&local_aoi);
 
         // P1-6: Pull ALL missing live Blob chunks referenced in `shared_objects` (or `local_aoi`),
         // not just from newly received `missing_records`, so Gossip/Drop blob gaps always converge (INV-18)!
         let blob_scope = if shared_subset_valid {
-            shared_objects.as_ref()
+            shared_objects.as_subset()
         } else {
-            local_aoi.as_ref()
+            local_aoi.as_subset()
         };
         let live_chunks = self.node.domain_live_blob_chunks(domain, blob_scope)?;
         if !live_chunks.is_empty() {
             let ids: Vec<BlobChunkId> = live_chunks.into_iter().collect();
-            let has = self.node.has_blob_chunks(&ids).await?;
-            let missing_chunks: Vec<BlobChunkId> = ids
-                .into_iter()
-                .zip(has)
-                .filter(|(_, present)| !present)
-                .map(|(id, _)| id)
-                .collect();
+            let present = self.node.has_blob_chunks(&ids).await?;
+            let missing_chunks: Vec<BlobChunkId> =
+                ids.into_iter().filter(|id| !present.contains(id)).collect();
             if !missing_chunks.is_empty() {
                 self.fetch_chunks_from_peer(peer, domain, missing_chunks)
                     .await?;
@@ -1530,47 +1587,47 @@ impl FabricNode {
         }
 
         // Update Shared AOI intersection $S$ convergence cache ONLY when root_A(S) == root_B(S) AND S ⊆ local_aoi!
-        let (_, local_shared_root_after) =
-            self.compute_scoped_root(domain, shared_objects.as_ref())?;
+        let (_, local_shared_root_after) = self.compute_scoped_root(domain, &shared_objects)?;
         let converged_in_shared = shared_subset_valid
             && !has_more_records
             && !offered_more
             && local_shared_root_after == shared_scope_root;
-        let shared_objects_for_obl = shared_objects.clone();
+        let verified_ack = durable_ack.and_then(DurableAckV1::into_verified);
 
-        // Check DurableAckV1 honesty (D2 / Assertion #3 / #13 & P1-4.2 monotonic TTL):
+        // Check DurableAckV1 honesty (D2 / Assertion #3 / #13 & Persist-Before-Commit!):
         // Ephemeral peers, unconverged roots, out-of-scope objects, or RecordsOnly acks NEVER
-        // discharge durable / FullClosureWithBlobs obligations!
+        // discharge durable / FullClosureWithBlobs obligations.
+        let mut staged_satisfied_ids = Vec::new();
         let mut satisfied_ops = Vec::new();
         if let Ok(mut st) = self.state.lock() {
             if converged_in_shared
-                && verified.caps.storage_class != StorageClass::Ephemeral
-                && let Some(ref ack) = durable_ack
-                && ack.ack_node == verified.peer
-                && ack.verify()
-                && ack.domain == domain
-                && ack.frontier_root == shared_scope_root
-                && ack.ttl_ms > 0
+                && verified.caps().storage_class != StorageClass::Ephemeral
+                && let Some(ref ack) = verified_ack
+                && ack.ack_node() == verified.peer()
+                && ack.frontier_root() == shared_scope_root
+                && let AckScope::Domain {
+                    domain: ack_domain,
+                    coverage,
+                } = ack.scope()
+                && ack_domain == domain
             {
-                st.peer_acks.insert((peer, domain), ack.clone());
-                for obl in st.obligations.values_mut() {
+                for obl in st.obligations.values() {
                     if obl.domain != domain || obl.satisfied {
                         continue;
                     }
-                    if !shared_objects
-                        .as_ref()
-                        .is_none_or(|set| set.contains(&obl.object))
-                    {
+                    if !shared_objects.contains(&obl.object) {
                         continue;
                     }
-                    let coverage_ok = !obl.requires_blobs
-                        || ack.coverage == AckCoverageKind::FullClosureWithBlobs;
+                    let coverage_ok =
+                        !obl.requires_blobs() || coverage == AckCoverageKind::FullClosureWithBlobs;
                     if coverage_ok {
-                        obl.satisfied = true;
+                        let mut updated = obl.clone();
+                        updated.satisfied = true;
+                        staged_satisfied_ids.push(updated.record_id);
                         satisfied_ops.push(FabricKvOp::Put {
-                            bucket: FABRIC_BUCKET_OBLIGATIONS,
-                            key: obl.record_id.as_bytes().to_vec(),
-                            value: Bytes::from(obl.to_canonical_bytes()),
+                            bucket: FabricBucket::Obligations as u8,
+                            key: updated.record_id.as_bytes().to_vec(),
+                            value: Bytes::from(updated.to_canonical_bytes()),
                         });
                     }
                 }
@@ -1583,7 +1640,7 @@ impl FabricNode {
                     (peer, domain),
                     ConvergedSharedCache {
                         shared_scope_hash,
-                        shared_objects,
+                        shared_objects: shared_objects.clone(),
                         peer_control_head: remote_head,
                         peer_aoi_version: remote_aoi_version,
                         local_aoi_version,
@@ -1593,18 +1650,26 @@ impl FabricNode {
                 );
             }
         }
+        // Persist-Before-Commit: write satisfied SyncObligations to FabricKv BEFORE marking in-memory state!
         if !satisfied_ops.is_empty() {
             self.node.fabric_kv().commit(satisfied_ops).await?;
+            if let Ok(mut st) = self.state.lock() {
+                for id in staged_satisfied_ids {
+                    if let Some(obl) = st.obligations.get_mut(&id) {
+                        obl.satisfied = true;
+                    }
+                }
+            }
         }
         let _ = self.drain_pending_dependencies().await?;
         self.on_peer_sync_completed(
             peer,
             verified,
             domain,
-            shared_objects_for_obl.as_ref(),
+            &shared_objects,
             converged_in_shared,
             shared_scope_root,
-            durable_ack.as_ref(),
+            verified_ack.as_ref(),
         )
         .await?;
         Ok((has_more_records, offered_more))
@@ -1722,23 +1787,23 @@ impl FabricNode {
                 if !inserted {
                     return;
                 }
+                let guard = InFlightSyncGuard {
+                    fabric: Arc::clone(self),
+                    key: (peer, domain),
+                };
                 let Ok(permit) = Arc::clone(&self.mesh_sync_semaphore).try_acquire_owned() else {
-                    if let Ok(mut st) = self.state.lock() {
-                        st.in_flight_syncs.remove(&(peer, domain));
-                    }
+                    drop(guard);
                     return;
                 };
                 let fabric = Arc::clone(self);
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _guard = guard;
                     #[expect(
                         clippy::let_underscore_must_use,
                         reason = "best-effort background mesh sync"
                     )]
                     let _ = fabric.sync_with_peer(peer, domain).await;
-                    if let Ok(mut st) = fabric.state.lock() {
-                        st.in_flight_syncs.remove(&(peer, domain));
-                    }
                 });
             }
             MeshFollowupAction::FetchChunks {
@@ -1773,7 +1838,7 @@ impl FabricNode {
                     .state
                     .lock()
                     .ok()
-                    .and_then(|st| st.active_topics.get(&topic).cloned());
+                    .and_then(|st| st.topics.get_by_topic(topic));
                 let Some((domain, _phase, key)) = topic_entry else {
                     return Ok(followups);
                 };
@@ -1808,12 +1873,12 @@ impl FabricNode {
                                     self.node.get_record(domain, record_id)?
                                 {
                                     let mut missing = Vec::new();
-                                    for r in pt.retained_refs.iter() {
+                                    for r in pt.retained_refs().iter() {
                                         if let RetentionRef::Blob(blob) = r {
                                             let ids = blob.chunk_ids();
-                                            let has = self.node.has_blob_chunks(&ids).await?;
-                                            for (cid, ok) in ids.into_iter().zip(has) {
-                                                if !ok {
+                                            let present = self.node.has_blob_chunks(&ids).await?;
+                                            for cid in ids {
+                                                if !present.contains(&cid) {
                                                     missing.push(cid);
                                                 }
                                             }
@@ -1876,15 +1941,14 @@ impl FabricNode {
                         }
                     }
                     GossipFrameV1::Ephemeral {
-                        class,
+                        target,
                         channel,
-                        object,
                         author,
                         payload,
                         signature,
                     } => {
                         if !GossipFrameV1::verify_ephemeral_sig(
-                            domain, class, &channel, object, author, &payload, &signature,
+                            domain, target, &channel, author, &payload, &signature,
                         ) {
                             return Ok(followups);
                         }
@@ -1896,13 +1960,10 @@ impl FabricNode {
                         };
                         // EditDelta MUST bind an object AND pass object-level
                         // WritePolicy / WriteGrant / freeze-barrier authorization!
-                        if class == EphemeralClass::EditDelta {
+                        if let EphemeralTarget::EditDelta { object: obj_id } = target {
                             if !role.can_edit() {
                                 return Ok(followups);
                             }
-                            let Some(obj_id) = object else {
-                                return Ok(followups);
-                            };
                             if !self
                                 .node
                                 .can_user_edit_object(domain, obj_id, author.user)?
@@ -1919,8 +1980,7 @@ impl FabricNode {
                                 .send(FabricEvent::EphemeralReceived(EphemeralMessage {
                                     domain,
                                     channel,
-                                    class,
-                                    object,
+                                    target,
                                     author,
                                     payload,
                                 }));
@@ -1932,7 +1992,7 @@ impl FabricNode {
                     .state
                     .lock()
                     .ok()
-                    .and_then(|st| st.active_topics.get(&topic).cloned())
+                    .and_then(|st| st.topics.get_by_topic(topic))
                 {
                     self.add_peer(peer);
                     #[expect(
@@ -1947,7 +2007,7 @@ impl FabricNode {
                     .state
                     .lock()
                     .ok()
-                    .and_then(|st| st.active_topics.get(&topic).cloned())
+                    .and_then(|st| st.topics.get_by_topic(topic))
                 {
                     let peers: Vec<EndpointId> = self
                         .state
@@ -1981,12 +2041,11 @@ impl FabricNode {
             .lock()
             .ok()
             .and_then(|st| st.aoi.get(&domain).cloned())
-            .unwrap_or((0, None));
-        let (local_scope_hash, local_scoped_root) =
-            self.compute_scoped_root(domain, local_aoi.as_ref())?;
+            .unwrap_or((0, ObjectScope::All));
+        let (local_scope_hash, local_scoped_root) = self.compute_scoped_root(domain, &local_aoi)?;
 
         // Fast path 1: exact same control head, AOI scope, and sync root -> ZERO Sync streams!
-        if local_dom.head == peer_control_head
+        if local_dom.head() == peer_control_head
             && local_scope_hash == peer_aoi_scope_hash
             && local_scoped_root == peer_scoped_root
         {
@@ -2001,13 +2060,13 @@ impl FabricNode {
             .and_then(|st| st.converged_shared.get(&(from, domain)).cloned());
         if let Some(c) = cached {
             let (_, current_local_shared_root) =
-                self.compute_scoped_root(domain, c.shared_objects.as_ref())?;
+                self.compute_scoped_root(domain, &c.shared_objects)?;
             if c.peer_control_head == peer_control_head
                 && c.peer_aoi_version == peer_aoi_version
                 && c.local_aoi_version == local_aoi_version
                 && c.peer_digest == peer_scoped_root
                 && c.converged_shared_root == current_local_shared_root
-                && local_dom.head == peer_control_head
+                && local_dom.head() == peer_control_head
             {
                 return Ok(false);
             }
@@ -2016,31 +2075,23 @@ impl FabricNode {
         Ok(true)
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "internal single-transaction local record commit helper"
-    )]
     async fn commit_local_record(
         &self,
         domain: AccessDomainId,
         object: ObjectId,
-        parents: CanonicalSet<RecordId>,
-        subkey: Option<node_substrate::SubkeyClaimV1>,
-        content_root: ContentHash,
-        body: RecordBodyV1,
-        retained_refs: CanonicalSet<RetentionRef>,
+        parents: BoundedCanonicalSet<RecordId, { MAX_MERGEABLE_PARENTS as usize }>,
+        plaintext: RecordPlaintextV1,
     ) -> Result<RecordId, FabricError> {
         let dom = self
             .node
             .domain_state(domain)?
             .ok_or(KernelError::UnknownDomain)?;
-        let phase = dom.head;
+        let phase = dom.head();
         let secret = self
             .node
             .domain_phase_secret(domain, phase)?
             .ok_or(KernelError::MissingPhaseSecret)?;
         let dev = self.node.local_device()?;
-        let storage_epoch = StorageEpoch::from_unix_ms(self.node.env().wall_clock_ms());
 
         let context = RecordContextV1 {
             domain,
@@ -2049,13 +2100,6 @@ impl FabricNode {
             policy_phase: phase,
             parents,
             write_grant: None,
-        };
-        let plaintext = RecordPlaintextV1 {
-            storage_epoch,
-            subkey,
-            content_root,
-            body,
-            retained_refs: retained_refs.clone(),
         };
         let mut nonce = [0u8; 24];
         self.node.env().fill_random(&mut nonce);
@@ -2068,18 +2112,24 @@ impl FabricNode {
         )?;
         let record_id = signed.record_id();
 
-        let requires_blobs = retained_refs
+        let retained_refs = plaintext.retained_refs().clone();
+        let required_coverage = if retained_refs
             .iter()
-            .any(|r| matches!(r, RetentionRef::Blob(_)));
+            .any(|r| matches!(r, RetentionRef::Blob(_)))
+        {
+            AckCoverageKind::FullClosureWithBlobs
+        } else {
+            AckCoverageKind::RecordsOnly
+        };
         let obl = SyncObligationEntry {
             record_id,
             domain,
             object,
-            requires_blobs,
+            required_coverage,
             satisfied: false,
         };
         let fabric_op = FabricKvOp::Put {
-            bucket: FABRIC_BUCKET_OBLIGATIONS,
+            bucket: FabricBucket::Obligations as u8,
             key: record_id.as_bytes().to_vec(),
             value: Bytes::from(obl.to_canonical_bytes()),
         };
@@ -2171,16 +2221,23 @@ impl FabricNode {
 
 impl FabricFacade for FabricNode {
     fn local_user(&self) -> FabricFuture<'_, Result<UserId, FabricError>> {
-        Box::pin(async move { Ok(self.node.local_device()?.user_id) })
+        Box::pin(async move { Ok(self.node.local_device()?.user_id()) })
     }
 
     fn status(&self) -> FabricFuture<'_, Result<FabricNodeStatus, FabricError>> {
         Box::pin(async move {
             let net = self.node.raw_net();
+            let identity = match self.node.lifecycle_status() {
+                node_substrate::NodeLifecycleStatus::Uninitialized => {
+                    NodeIdentityStatus::Uninitialized
+                }
+                node_substrate::NodeLifecycleStatus::Locked => NodeIdentityStatus::Locked,
+                node_substrate::NodeLifecycleStatus::Unlocked { user, device } => {
+                    NodeIdentityStatus::Unlocked { user, device }
+                }
+            };
             Ok(FabricNodeStatus {
-                unlocked: self.node.is_unlocked(),
-                user: self.node.local_user_opt(),
-                device: self.node.local_device_opt(),
+                identity,
                 endpoint: net.local_endpoint_id(),
                 addrs: net.local_addrs(),
             })
@@ -2207,9 +2264,7 @@ impl FabricFacade for FabricNode {
                 leases.extend(st.pending_object_leases.values().copied());
                 st.pending_blob_leases.clear();
                 st.pending_object_leases.clear();
-                let topics: Vec<TopicId> = st.domain_topic.values().map(|(t, _, _)| *t).collect();
-                st.domain_topic.clear();
-                st.active_topics.clear();
+                let topics = st.topics.clear_returning_topics();
                 (leases, topics)
             } else {
                 (Vec::new(), Vec::new())
@@ -2286,7 +2341,7 @@ impl FabricFacade for FabricNode {
         &self,
     ) -> FabricFuture<'_, Result<Vec<node_substrate::UserDeviceSummary>, FabricError>> {
         Box::pin(async move {
-            let user = self.node.local_device()?.user_id;
+            let user = self.node.local_device()?.user_id();
             Ok(self.node.user_devices(user)?)
         })
     }
@@ -2299,7 +2354,7 @@ impl FabricFacade for FabricNode {
             let rec = self
                 .node
                 .apply_local_user_control(node_substrate::UserControlOp::SetManagementHost {
-                    device: dev.device_id,
+                    device: dev.device_id(),
                 })
                 .await?;
             #[expect(
@@ -2321,7 +2376,7 @@ impl FabricFacade for FabricNode {
                 .node
                 .apply_local_user_control(node_substrate::UserControlOp::RetireDevice { device })
                 .await?;
-            if device == local_dev.device_id {
+            if device == local_dev.device_id() {
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "watch channel may have no subscribers"
@@ -2332,7 +2387,7 @@ impl FabricFacade for FabricNode {
                 // device's cached secrets cannot decrypt future records or rejoin the gossip mesh!
                 let owned_domains = self.node.list_domains()?;
                 for domain in owned_domains {
-                    if self.node.effective_role(domain, local_dev.user_id)? == Some(Role::Owner) {
+                    if self.node.effective_role(domain, local_dev.user_id())? == Some(Role::Owner) {
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "best-effort rotation across owned domains; frozen or parent-blocked domains stay untouched"
@@ -2391,16 +2446,7 @@ impl FabricFacade for FabricNode {
             Ok(guard
                 .approver_pairings
                 .values()
-                .map(|e| ApproverPairingSnapshot {
-                    ceremony: e.ceremony,
-                    phase: e.phase,
-                    verified: matches!(
-                        e.phase,
-                        ApproverPairingPhase::Verified | ApproverPairingPhase::Approved
-                    ),
-                    candidate_user: e.candidate_user,
-                    candidate_device: e.candidate_device,
-                })
+                .map(crate::ceremonies::ApproverPairingEntry::snapshot)
                 .collect())
         })
     }
@@ -2426,14 +2472,14 @@ impl FabricFacade for FabricNode {
                     .approver_pairings
                     .get_mut(&ceremony)
                     .ok_or(FabricError::Unauthorized)?;
-                entry.phase = ApproverPairingPhase::Rejected;
-                ApproverPairingSnapshot {
-                    ceremony: entry.ceremony,
-                    phase: entry.phase,
-                    verified: false,
-                    candidate_user: entry.candidate_user,
-                    candidate_device: entry.candidate_device,
-                }
+                let candidate = match entry.state {
+                    ApproverPairingState::Offered => None,
+                    ApproverPairingState::Verified { candidate }
+                    | ApproverPairingState::Approved { candidate, .. } => Some(candidate),
+                    ApproverPairingState::Rejected { candidate } => candidate,
+                };
+                entry.state = ApproverPairingState::Rejected { candidate };
+                entry.snapshot()
             };
             #[expect(
                 clippy::let_underscore_must_use,
@@ -2487,21 +2533,28 @@ impl FabricFacade for FabricNode {
     ) -> FabricFuture<'_, Result<AccessDomainId, FabricError>> {
         Box::pin(async move {
             let dev = self.node.local_device()?;
-            let parent_anchor = match spec.parent_domain {
-                None => None,
-                Some(pid) => Some(
-                    self.node
+            let (topology, parent_anchor) = match spec.parent_domain {
+                None => (DomainTopology::Root, None),
+                Some(pid) => {
+                    let anchor = self
+                        .node
                         .domain_state(pid)?
                         .ok_or(KernelError::MissingParentControlAnchor)?
-                        .head,
-                ),
+                        .head();
+                    (
+                        DomainTopology::ManagedChild {
+                            parent_domain: pid,
+                            parent_control_anchor: anchor,
+                        },
+                        Some(anchor),
+                    )
+                }
             };
             let genesis = DomainGenesisV1 {
                 domain: spec.domain,
                 visibility: spec.visibility,
-                parent_domain: spec.parent_domain,
-                parent_control_anchor: parent_anchor,
-                founder: dev.user_id,
+                topology,
+                founder: dev.user_id(),
             };
             let mut secret_bytes = Zeroizing::new([0u8; 32]);
             self.node.env().fill_random(&mut *secret_bytes);
@@ -2542,7 +2595,8 @@ impl FabricFacade for FabricNode {
             let Some(dom) = self.node.domain_state(domain)? else {
                 return Ok(None);
             };
-            let parent_state = match dom.genesis.parent_domain {
+            let parent_domain = dom.genesis().parent_domain();
+            let parent_state = match parent_domain {
                 Some(pid) => self.node.domain_state(pid)?,
                 None => None,
             };
@@ -2553,7 +2607,7 @@ impl FabricFacade for FabricNode {
             };
             let mut members = Vec::new();
             let mut removed_members = Vec::new();
-            for (&u, &local_r) in &dom.members {
+            for (&u, &local_r) in dom.members() {
                 match self.node.effective_role(domain, u)? {
                     Some(eff) => members.push((u, eff)),
                     None => {
@@ -2563,27 +2617,26 @@ impl FabricFacade for FabricNode {
                 }
             }
             let parent_access_blocked = local_user.is_some_and(|u| {
-                dom.genesis.parent_domain.is_some()
-                    && (dom.frozen
+                parent_domain.is_some()
+                    && (dom.is_frozen()
                         || dom.has_unrotated_parent_revocation(parent_state.as_ref())
                         || parent_state
                             .as_ref()
-                            .is_some_and(|p| !p.members.contains_key(&u)))
+                            .is_some_and(|p| !p.members().contains_key(&u)))
             });
-            let crypto_ready = self.node.domain_phase_secret(domain, dom.head)?.is_some();
+            let crypto_ready = self.node.domain_phase_secret(domain, dom.head())?.is_some();
             Ok(Some(DomainInfoSnapshot {
                 domain,
-                parent_domain: dom.genesis.parent_domain,
-                owner: dom.current_owner,
+                parent_domain,
+                owner: dom.current_owner(),
                 local_role,
-                member_count: members.len() as u64,
                 members,
-                frozen: dom.frozen,
+                frozen: dom.is_frozen(),
                 parent_access_blocked,
                 removed_members,
-                domain_roots: dom.domain_roots.into_iter().collect(),
-                label: dom.label,
-                app_tag: dom.app_tag,
+                domain_roots: dom.domain_roots().iter().copied().collect(),
+                label: dom.label().map(str::to_owned),
+                app_tag: dom.app_tag().map(str::to_owned),
                 crypto_ready,
             }))
         })
@@ -2617,7 +2670,7 @@ impl FabricFacade for FabricNode {
                 return Err(KernelError::UnknownDomain.into());
             };
             let mut out = Vec::new();
-            for &u in dom.members.keys() {
+            for &u in dom.members().keys() {
                 if let Some(eff) = self.node.effective_role(domain, u)? {
                     out.push((u, eff));
                 }
@@ -2629,7 +2682,7 @@ impl FabricFacade for FabricNode {
     fn apply_domain_control(
         &self,
         domain: AccessDomainId,
-        mut op: DomainControlOp,
+        op: DomainControlOp,
     ) -> FabricFuture<'_, Result<DomainControlId, FabricError>> {
         Box::pin(async move {
             let dev = self.node.local_device()?;
@@ -2637,7 +2690,8 @@ impl FabricFacade for FabricNode {
                 .node
                 .domain_state(domain)?
                 .ok_or(KernelError::UnknownDomain)?;
-            let parent_state = match dom.genesis.parent_domain {
+            let parent_domain = dom.genesis().parent_domain();
+            let parent_state = match parent_domain {
                 None => None,
                 Some(pid) => Some(
                     self.node
@@ -2645,55 +2699,45 @@ impl FabricFacade for FabricNode {
                         .ok_or(KernelError::MissingParentControlAnchor)?,
                 ),
             };
-            let parent_anchor = parent_state.as_ref().map(|p| p.head);
-            let existing_prev_secret = self.node.domain_phase_secret(domain, dom.head)?;
+            let parent_anchor = parent_state.as_ref().map(node_substrate::DomainState::head);
+            let existing_prev_secret = self.node.domain_phase_secret(domain, dom.head())?;
 
-            let mut before_members = BTreeSet::new();
-            for &u in dom.members.keys() {
-                if self.node.effective_role(domain, u)?.is_some() {
-                    before_members.insert(u);
-                }
-            }
-            let parent_strips_member = dom.genesis.parent_domain.is_some()
+            let parent_strips_member = parent_domain.is_some()
                 && (dom.has_unrotated_parent_revocation(parent_state.as_ref())
-                    || parent_state
-                        .as_ref()
-                        .is_some_and(|p| dom.members.keys().any(|u| !p.members.contains_key(u))));
+                    || parent_state.as_ref().is_some_and(|p| {
+                        dom.members().keys().any(|u| !p.members().contains_key(u))
+                    }));
             let admit_without_history = matches!(
                 &op,
                 DomainControlOp::AdmitByGrant { grant_id, .. }
                     if dom
-                        .join_grants
+                        .join_grants()
                         .get(grant_id)
-                        .is_some_and(|g| !g.spec.include_history)
+                        .is_some_and(|g| !g.spec().include_history)
             );
 
             // Resolve base control, seq, owner_epoch, sealing & rotation policy (S2/S3/D3).
             let is_takeover = matches!(&op, DomainControlOp::ClaimTakeover { .. });
             let (mut prev_cid, mut next_seq, owner_epoch, must_rotate_secret, needs_seal) =
-                match &mut op {
-                    DomainControlOp::ClaimTakeover {
-                        proof,
-                        sealed_records,
-                    } => {
+                match &op {
+                    DomainControlOp::ClaimTakeover { proof } => {
                         let base_cid = match *proof {
-                            TakeoverProof::DesignatedSuccessor => dom.head,
+                            TakeoverProof::DesignatedSuccessor => dom.head(),
                             TakeoverProof::ParentArbitration {
                                 parent_grant_control,
                             } => {
-                                let target_epoch = dom.owner_epoch.saturating_add(1);
+                                let target_epoch =
+                                    NonZeroU64::new(dom.owner_epoch().saturating_add(1))
+                                        .unwrap_or(NonZeroU64::MAX);
                                 parent_state
                                     .as_ref()
-                                    .and_then(|p| {
-                                        p.child_takeover_grants.get(&(domain, target_epoch))
-                                    })
+                                    .and_then(|p| p.child_takeover_grant(domain, target_epoch))
                                     .filter(|g| g.grant_control_id == parent_grant_control)
-                                    .map_or(dom.head, |g| g.base_control)
+                                    .map_or(dom.head(), |g| g.base_control)
                             }
                         };
-                        *sealed_records = CanonicalSet::default();
-                        let base_idx = dom.seq_by_control.get(&base_cid).copied().unwrap_or(0);
-                        let base_epoch = dom.epoch_by_control.get(&base_cid).copied().unwrap_or(0);
+                        let base_idx = dom.seq_of(base_cid).unwrap_or(0);
+                        let base_epoch = dom.epoch_at(base_cid).unwrap_or(0);
                         (
                             Some(base_cid),
                             (base_idx as u64).saturating_add(1),
@@ -2702,67 +2746,52 @@ impl FabricFacade for FabricNode {
                             true,
                         )
                     }
-                    DomainControlOp::RemoveMember {
-                        seal_prev_phase,
-                        sealed_records,
-                        ..
-                    } => {
-                        *seal_prev_phase = true;
-                        *sealed_records = CanonicalSet::default();
-                        (
-                            Some(dom.head),
-                            dom.control_records.len() as u64,
-                            dom.owner_epoch,
-                            true,
-                            true,
-                        )
-                    }
-                    DomainControlOp::AdvanceParentAnchor {
-                        seal_prev_phase,
-                        sealed_records,
-                    } => {
-                        if parent_strips_member {
-                            *seal_prev_phase = true;
-                        }
-                        *sealed_records = CanonicalSet::default();
-                        let do_seal = *seal_prev_phase;
-                        (
-                            Some(dom.head),
-                            dom.control_records.len() as u64,
-                            dom.owner_epoch,
-                            true,
-                            do_seal,
-                        )
-                    }
+                    DomainControlOp::RemoveMember { .. } => (
+                        Some(dom.head()),
+                        dom.control_count() as u64,
+                        dom.owner_epoch(),
+                        true,
+                        true,
+                    ),
+                    DomainControlOp::AdvanceParentAnchor => (
+                        Some(dom.head()),
+                        dom.control_count() as u64,
+                        dom.owner_epoch(),
+                        true,
+                        parent_strips_member,
+                    ),
                     DomainControlOp::RotatePhase => (
-                        Some(dom.head),
-                        dom.control_records.len() as u64,
-                        dom.owner_epoch,
+                        Some(dom.head()),
+                        dom.control_count() as u64,
+                        dom.owner_epoch(),
                         true,
                         true,
                     ),
                     DomainControlOp::SetMemberRole { user, role } => {
-                        let is_downgrade = dom.members.get(user).is_some_and(|old| *old > *role);
+                        let is_downgrade = dom
+                            .members()
+                            .get(user)
+                            .is_some_and(|old| *old > Role::from(*role));
                         (
-                            Some(dom.head),
-                            dom.control_records.len() as u64,
-                            dom.owner_epoch,
+                            Some(dom.head()),
+                            dom.control_count() as u64,
+                            dom.owner_epoch(),
                             parent_strips_member,
                             is_downgrade || parent_strips_member,
                         )
                     }
                     DomainControlOp::SetGroupMember { present: false, .. }
                     | DomainControlOp::RevokeWriteGrant { .. } => (
-                        Some(dom.head),
-                        dom.control_records.len() as u64,
-                        dom.owner_epoch,
+                        Some(dom.head()),
+                        dom.control_count() as u64,
+                        dom.owner_epoch(),
                         parent_strips_member,
                         true,
                     ),
                     _ => (
-                        Some(dom.head),
-                        dom.control_records.len() as u64,
-                        dom.owner_epoch,
+                        Some(dom.head()),
+                        dom.control_count() as u64,
+                        dom.owner_epoch(),
                         parent_strips_member || admit_without_history,
                         parent_strips_member || admit_without_history,
                     ),
@@ -2774,21 +2803,35 @@ impl FabricFacade for FabricNode {
                     .node
                     .admitted_records_in_unsealed_phases(domain, prev_cid)?;
                 if unsealed.len() <= MAX_INLINE_SEAL_RECORDS || is_takeover {
-                    Some(HistorySealV1::Inline(CanonicalSet::new(unsealed)))
+                    let set =
+                        BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(unsealed)
+                            .map_err(|_| KernelError::InvalidControlChain)?;
+                    Some(HistorySealV1::Inline(set))
                 } else {
-                    let chunk_vecs: Vec<Vec<RecordId>> = unsealed
-                        .chunks(MAX_INLINE_SEAL_RECORDS)
-                        .map(|slice| {
-                            let set = CanonicalSet::new(slice.to_vec());
-                            set.as_slice().to_vec()
-                        })
+                    let chunk_sets: Vec<BoundedCanonicalSet<RecordId, MAX_INLINE_SEAL_RECORDS>> =
+                        unsealed
+                            .chunks(MAX_INLINE_SEAL_RECORDS)
+                            .map(|slice| {
+                                BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(
+                                    slice.to_vec(),
+                                )
+                                .map_err(|_| KernelError::InvalidControlChain)
+                            })
+                            .collect::<Result<_, _>>()?;
+                    let chunk_vecs: Vec<Vec<RecordId>> = chunk_sets
+                        .iter()
+                        .map(|set| set.as_slice().to_vec())
                         .collect();
                     let seal_root = derive_history_seal_root(&chunk_vecs);
-                    let total_chunks = u32::try_from(chunk_vecs.len())
+                    let total_chunks_raw = u32::try_from(chunk_sets.len())
                         .map_err(|_| KernelError::InvalidControlChain)?;
-                    for (idx, chunk_records) in chunk_vecs.into_iter().enumerate() {
+                    let total_chunks = SealChunkCount::new(total_chunks_raw)
+                        .map_err(|_| KernelError::InvalidControlChain)?;
+                    for (idx, records) in chunk_sets.into_iter().enumerate() {
                         let chunk_index =
                             u32::try_from(idx).map_err(|_| KernelError::InvalidControlChain)?;
+                        let coord = SealChunkCoord::new(chunk_index, total_chunks)
+                            .map_err(|_| KernelError::InvalidControlChain)?;
                         let chunk_rec = DomainControlRecordV1::sign(
                             domain,
                             prev_cid,
@@ -2797,9 +2840,8 @@ impl FabricFacade for FabricNode {
                             parent_anchor,
                             DomainControlOp::SealHistoryChunk {
                                 seal_root,
-                                chunk_index,
-                                total_chunks,
-                                records: CanonicalSet::new(chunk_records),
+                                coord,
+                                records,
                             },
                             &dev,
                         );
@@ -2867,14 +2909,13 @@ impl FabricFacade for FabricNode {
 
             let mut after_members = BTreeSet::new();
             if let Some(after_dom) = self.node.domain_state(domain)? {
-                for &u in after_dom.members.keys() {
+                for &u in after_dom.members().keys() {
                     if self.node.effective_role(domain, u)?.is_some() {
                         after_members.insert(u);
                     }
                 }
             }
-            let _ = before_members;
-            let rotated_raw = *next_secret.expose_secret();
+            let rotated_secret = next_secret.clone();
             self.node
                 .register_phase_secret(domain, new_head, next_secret)
                 .await?;
@@ -2885,12 +2926,12 @@ impl FabricFacade for FabricNode {
             if rotated && !after_members.is_empty() {
                 let custodians = self.known_peers_snapshot();
                 if !custodians.is_empty() {
-                    let drop_parent = dom.genesis.parent_domain.unwrap_or(domain);
+                    let drop_parent = parent_domain.unwrap_or(domain);
                     let controls = self.node.domain_control_records(domain)?;
                     let payload = crate::drop::UserDropPayloadV1::PhaseSecretUpdate {
                         domain,
                         domain_controls: controls,
-                        phase_secrets: vec![(new_head, rotated_raw)],
+                        phase_secrets: BTreeMap::from([(new_head, rotated_secret)]),
                     };
                     for &member in &after_members {
                         for &custodian in &custodians {
@@ -2904,7 +2945,7 @@ impl FabricFacade for FabricNode {
                                     drop_parent,
                                     member,
                                     &payload,
-                                    crate::drop::DEFAULT_DROP_TTL_MS,
+                                    DropTtlMs::default_ttl(),
                                 )
                                 .await;
                         }
@@ -2932,9 +2973,9 @@ impl FabricFacade for FabricNode {
         &self,
         domain: AccessDomainId,
         space: Option<node_substrate::SpaceId>,
-        role: Role,
+        role: GrantableRole,
         audience: node_substrate::GrantAudience,
-        expires_at_unix_secs: Option<u64>,
+        expires_at_unix_secs: Option<NonZeroU64>,
         hint_space_name: Option<String>,
     ) -> FabricFuture<
         '_,
@@ -2977,17 +3018,7 @@ impl FabricFacade for FabricNode {
             Ok(guard
                 .pending_invitations
                 .values()
-                .map(|e| PendingInvitationSnapshot {
-                    invitation_id: e.invitation_id,
-                    domain: e.domain,
-                    space: e.space,
-                    hint_space_name: e.hint_space_name.clone(),
-                    role: e.role,
-                    include_history: e.include_history,
-                    phase: e.phase,
-                    expires_at_unix_secs: e.expires_at_unix_secs,
-                    inviter: e.inviter,
-                })
+                .map(crate::ceremonies::PendingInvitationEntry::snapshot)
                 .collect())
         })
     }
@@ -3015,7 +3046,7 @@ impl FabricFacade for FabricNode {
                 .node
                 .domain_state(domain)?
                 .ok_or(KernelError::UnknownDomain)?;
-            Ok(dom.join_grants.into_values().collect())
+            Ok(dom.join_grants().values().cloned().collect())
         })
     }
 
@@ -3051,7 +3082,7 @@ impl FabricFacade for FabricNode {
                 return Err(KernelError::MissingPhaseSecret.into());
             }
             let controls = self.node.domain_control_records(child_domain)?;
-            let root_object = dom.domain_roots.iter().next().copied();
+            let root_object = dom.domain_roots().iter().next().copied();
             let custodians: Vec<EndpointId> = self
                 .state
                 .lock()
@@ -3059,13 +3090,13 @@ impl FabricFacade for FabricNode {
                 .unwrap_or_default();
             for member in members {
                 // P2-2: Only disclose phase secrets for phases where `member` actually held an effective role!
-                let member_secrets: Vec<(DomainControlId, [u8; 32])> = all_phase_secrets
+                let member_secrets: BTreeMap<DomainControlId, PhaseSecret> = all_phase_secrets
                     .iter()
-                    .filter(|(cid, _)| {
+                    .filter(|&(cid, _)| {
                         dom.effective_role_at_phase(member, *cid, parent_state.as_ref())
                             .is_some()
                     })
-                    .copied()
+                    .map(|(&cid, sec)| (cid, sec.clone()))
                     .collect();
                 if member_secrets.is_empty() {
                     continue;
@@ -3088,7 +3119,7 @@ impl FabricFacade for FabricNode {
                             parent_domain,
                             member,
                             &payload,
-                            crate::drop::DEFAULT_DROP_TTL_MS,
+                            DropTtlMs::default_ttl(),
                         )
                         .await;
                 }
@@ -3102,32 +3133,20 @@ impl FabricFacade for FabricNode {
         domain: AccessDomainId,
         spec: ObjectGenesisV1,
         initial: Option<RecordPayloadV1>,
-        retained_refs: CanonicalSet<RetentionRef>,
+        retained_refs: BoundedCanonicalSet<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>,
     ) -> FabricFuture<'_, Result<(ObjectId, RecordId), FabricError>> {
         Box::pin(async move {
             let object_id = spec.derive_object_id(domain);
+            let storage_epoch = StorageEpoch::from_unix_ms(self.node.env().wall_clock_ms());
+            let plaintext =
+                RecordPlaintextV1::genesis(storage_epoch, spec, initial, retained_refs)?;
             // Acquire a temporary ObjectLease covering `(domain, object_id)` until linked in parent dir or anchored as DomainRoot!
             let obj_lease_id = self.node.acquire_object_lease(ObjectLease {
                 objects: [(domain, object_id)].into_iter().collect(),
                 chunks: BTreeSet::new(),
             })?;
-            let content_root = initial
-                .as_ref()
-                .map_or_else(|| derive_content_hash(&[]), RecordPayloadV1::content_root);
-            let body = RecordBodyV1::Genesis {
-                spec,
-                initial_payload: initial,
-            };
             let res = self
-                .commit_local_record(
-                    domain,
-                    object_id,
-                    CanonicalSet::default(),
-                    None,
-                    content_root,
-                    body,
-                    retained_refs,
-                )
+                .commit_local_record(domain, object_id, BoundedCanonicalSet::default(), plaintext)
                 .await;
             match res {
                 Ok(record_id) => {
@@ -3161,20 +3180,15 @@ impl FabricFacade for FabricNode {
         req: AppendRecordRequest,
     ) -> FabricFuture<'_, Result<RecordId, FabricError>> {
         Box::pin(async move {
-            let content_root = req.payload.content_root();
-            let body = RecordBodyV1::Append {
-                payload: req.payload,
-            };
-            self.commit_local_record(
-                req.domain,
-                req.object,
-                req.parents,
+            let storage_epoch = StorageEpoch::from_unix_ms(self.node.env().wall_clock_ms());
+            let plaintext = RecordPlaintextV1::append(
+                storage_epoch,
                 req.subkey,
-                content_root,
-                body,
+                req.payload,
                 req.retained_refs,
-            )
-            .await
+            )?;
+            self.commit_local_record(req.domain, req.object, req.parents, plaintext)
+                .await
         })
     }
 
@@ -3289,28 +3303,18 @@ impl FabricFacade for FabricNode {
         req: EphemeralPublishRequest,
     ) -> FabricFuture<'_, Result<(), FabricError>> {
         Box::pin(async move {
-            if req.payload.len() > MAX_EPHEMERAL_PAYLOAD_BYTES {
-                return Err(FabricError::Transport(format!(
-                    "ephemeral payload {} bytes exceeds {} byte limit",
-                    req.payload.len(),
-                    MAX_EPHEMERAL_PAYLOAD_BYTES
-                )));
-            }
             let dev = self.node.local_device()?;
             let role = self
                 .node
-                .effective_role(req.domain, dev.user_id)?
+                .effective_role(req.domain, dev.user_id())?
                 .ok_or(FabricError::Unauthorized)?;
-            if req.class == EphemeralClass::EditDelta {
+            if let EphemeralTarget::EditDelta { object: obj_id } = req.target {
                 if !role.can_edit() {
                     return Err(FabricError::Unauthorized);
                 }
-                let Some(obj_id) = req.object else {
-                    return Err(FabricError::Unauthorized);
-                };
                 if !self
                     .node
-                    .can_user_edit_object(req.domain, obj_id, dev.user_id)?
+                    .can_user_edit_object(req.domain, obj_id, dev.user_id())?
                 {
                     return Err(FabricError::Unauthorized);
                 }
@@ -3320,9 +3324,8 @@ impl FabricFacade for FabricNode {
             }
             let frame = GossipFrameV1::sign_ephemeral(
                 req.domain,
-                req.class,
+                req.target,
                 req.channel,
-                req.object,
                 req.payload,
                 &dev,
             );
@@ -3363,7 +3366,7 @@ impl FabricFacade for FabricNode {
                     .aoi
                     .get(&aoi.domain)
                     .map_or(1, |(v, _)| v.saturating_add(1));
-                st.aoi.insert(aoi.domain, (next_ver, aoi.objects));
+                st.aoi.insert(aoi.domain, (next_ver, aoi.scope));
                 st.converged_shared.retain(|(_, d), _| *d != aoi.domain);
             }
             Ok(())
@@ -3386,7 +3389,7 @@ impl FabricFacade for FabricNode {
                         .collect();
                     let done = all.iter().filter(|o| o.satisfied).count() as u64;
                     (
-                        all.len() as u64 - done,
+                        (all.len() as u64).saturating_sub(done),
                         all.len() as u64,
                         !st.known_peers.is_empty(),
                     )
@@ -3397,19 +3400,17 @@ impl FabricFacade for FabricNode {
             } else {
                 DomainSyncPhase::Idle
             };
+            let meta = if has_peers {
+                ProgressCounter::new(total.saturating_sub(pending), pending)
+            } else {
+                ProgressCounter::new(total, 0)
+            };
             Ok(DomainSyncProgressSnapshot {
                 domain,
                 phase,
-                meta_done: if has_peers {
-                    total.saturating_sub(pending)
-                } else {
-                    total
-                },
-                meta_total: total,
-                files_done: 0,
-                files_total: 0,
-                bytes_done: 0,
-                bytes_total: 0,
+                meta,
+                files: ProgressCounter::default(),
+                bytes: ProgressCounter::default(),
             })
         })
     }

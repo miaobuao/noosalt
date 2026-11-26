@@ -7,22 +7,24 @@
 //! - Monotonic `commit_seq` WAL (`NS_KERNEL_LOG`) for exact causal crash/restart replay.
 //! - Domain-agnostic `pin_retention` / `release_retention_pin` with Fail-Closed Monotonic Clock TTL
 //!   (persisted `boot_epoch`, immune to wall-clock jumps and cross-crash wall-clock skew).
-//! - Concurrent-safe Mark-Commit-Sweep GC with `ObjectLease` protecting `commit_blob_write -> admit_record`.
+//! - Concurrent-safe Mark-Commit-Sweep GC with RAII `ObjectLease` protection across
+//!   `commit_blob_write -> admit_record`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use replica_kernel::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BlobChunkId, BlobCompressionPolicy, BlobRef,
     CanonicalSet, ChunkDescriptor, ChunkFingerprint, CipherObjectV1, Decoder, DeviceId,
-    DeviceIdentity, DomainControlId, DomainControlRecordV1, DomainIndexKey, DomainState, Encoder,
-    GcStepOutcome, HandshakeAuth, HandshakeHello, HpkePublicKey, Kernel, KernelError, LeaseId,
-    LocalWorkEntry, ObjectId, ObjectLease, ObjectNonce, PeerHandshakeInitiator,
-    PeerHandshakeResponder, PhaseSecret, RecordId, RecordPlaintextV1, RefScope, RetentionPin, Role,
-    SchemaVersion, SignedRecordV1, UserControlRecordV1, UserId, VerifiedPeerLink, WireValue,
-    derive_content_hash, read_blob_range, seal_chunk,
+    DeviceIdentity, DeviceStatus, DomainControlId, DomainControlRecordV1, DomainIndexKey,
+    DomainState, Encoder, GcStepOutcome, HandshakeAuth, HandshakeHello, HpkePublicKey, Kernel,
+    KernelError, LeaseId, LocalWorkEntry, LocalWorkReason, ObjectId, ObjectLease, ObjectNonce,
+    PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret, RecordId, RecordPlaintextV1,
+    RefScope, RetentionPin, Role, SchemaVersion, SealedChunk, SignedRecordV1, UserControlRecordV1,
+    UserId, VerifiedPeerLink, WireValue, derive_content_hash, read_blob_range, seal_chunk,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
@@ -35,13 +37,13 @@ use crate::hal::{
 const NS_META: KvNamespace = KvNamespace::Kernel(0);
 const NS_KERNEL_LOG: KvNamespace = KvNamespace::Kernel(1);
 const NS_RETENTION_PIN: KvNamespace = KvNamespace::Kernel(2);
+const NS_SEALED_LOCAL_KV: KvNamespace = KvNamespace::Kernel(3);
 
 const META_KEY_BOOT_EPOCH: &[u8] = b"boot_epoch";
 const META_KEY_STORE_ID: &[u8] = b"store_id_v1";
 const META_KEY_SEALED_DEVICE: &[u8] = b"sealed_device_v1";
 const AAD_SEALED_DEVICE: &[u8] = b"noosalt/substrate/sealed-device/v1";
 const AAD_SEALED_LOCAL_KV: &[u8] = b"noosalt/substrate/local-kv/v1";
-const FABRIC_BUCKET_LOCAL_KV: u8 = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NodeError {
@@ -126,7 +128,7 @@ impl FabricKv {
         bucket: u8,
         prefix: Vec<u8>,
         cursor: Option<PageCursor>,
-        limit: u32,
+        limit: NonZeroU32,
     ) -> Result<crate::hal::KvPage, NodeError> {
         Ok(self
             .store
@@ -150,12 +152,13 @@ pub struct BlobStorageStats {
 }
 
 /// Domain-agnostic L3 -> L2 persistent retention request (P0-3 + P1-4.2).
+/// `ttl_ms` is non-zero by type, making zero-TTL retention pins unrepresentable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RetentionPinRequest {
     pub pin_id: RecordId,
     pub protected_chunks: BTreeSet<BlobChunkId>,
-    /// Strictly monotonic duration in milliseconds (never tied to untrusted wall-clock).
-    pub ttl_ms: u64,
+    /// Strictly monotonic positive duration in milliseconds (never tied to untrusted wall-clock).
+    pub ttl_ms: NonZeroU64,
 }
 
 /// Receipt returned by `LocalNode::pin_retention` ONLY AFTER durable `commit_batch` + `flush_durable`.
@@ -167,12 +170,55 @@ pub struct RetentionPinReceipt {
     pub remaining_ttl_ms: u64,
 }
 
+/// Bounded pagination limit (`1..=256`, default `64`) for `LocalNode::read_tips`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct TipsPageLimit(NonZeroU16);
+
+impl TipsPageLimit {
+    pub const MAX: u16 = 256;
+    pub const DEFAULT: Self = Self(NonZeroU16::MIN.saturating_add(63));
+
+    pub const fn new(raw: u16) -> Option<Self> {
+        let Some(nz) = NonZeroU16::new(raw) else {
+            return None;
+        };
+        if nz.get() > Self::MAX {
+            return None;
+        }
+        Some(Self(nz))
+    }
+
+    pub const fn clamped(raw: u16) -> Self {
+        let clamped = if raw == 0 {
+            1
+        } else if raw > Self::MAX {
+            Self::MAX
+        } else {
+            raw
+        };
+        match NonZeroU16::new(clamped) {
+            Some(nz) => Self(nz),
+            None => Self::DEFAULT,
+        }
+    }
+
+    pub const fn get(self) -> u16 {
+        self.0.get()
+    }
+}
+
+impl Default for TipsPageLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TipsQuery {
     pub domain: AccessDomainId,
     pub object: ObjectId,
     pub cursor: Option<RecordId>,
-    pub limit: u16,
+    pub limit: TipsPageLimit,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -182,19 +228,69 @@ pub struct RecordSummary {
     pub scope: RefScope,
 }
 
+/// Bounded page of object tips: `next_cursor` is derived exclusively from `items.last()` when
+/// `has_more`, making empty pages with dangling cursors unrepresentable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordSummaryPage {
-    pub items: Vec<RecordSummary>,
-    pub next_cursor: Option<RecordId>,
-    pub snapshot_rev: u64,
+    items: Vec<RecordSummary>,
+    next_cursor: Option<RecordId>,
+    snapshot_rev: u64,
+}
+
+impl RecordSummaryPage {
+    pub fn new(items: Vec<RecordSummary>, has_more: bool, snapshot_rev: u64) -> Self {
+        let next_cursor = if has_more {
+            items.last().map(|s| s.record_id)
+        } else {
+            None
+        };
+        Self {
+            items,
+            next_cursor,
+            snapshot_rev,
+        }
+    }
+
+    pub fn items(&self) -> &[RecordSummary] {
+        &self.items
+    }
+
+    pub const fn next_cursor(&self) -> Option<RecordId> {
+        self.next_cursor
+    }
+
+    pub const fn snapshot_rev(&self) -> u64 {
+        self.snapshot_rev
+    }
+
+    pub fn into_parts(self) -> (Vec<RecordSummary>, Option<RecordId>, u64) {
+        (self.items, self.next_cursor, self.snapshot_rev)
+    }
+}
+
+/// Exhaustive lifecycle state of a user device (makes retired management host unrepresentable).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UserDeviceStatus {
+    ManagementHost,
+    Active,
+    Retired,
+}
+
+impl UserDeviceStatus {
+    pub const fn is_management_host(self) -> bool {
+        matches!(self, Self::ManagementHost)
+    }
+
+    pub const fn is_retired(self) -> bool {
+        matches!(self, Self::Retired)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UserDeviceSummary {
     pub device: DeviceId,
     pub endpoint: Option<replica_kernel::EndpointId>,
-    pub is_management_host: bool,
-    pub is_retired: bool,
+    pub status: UserDeviceStatus,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -211,33 +307,202 @@ struct ActiveBlobSession {
     policy: BlobCompressionPolicy,
     tail: Vec<u8>,
     chunks: Vec<ChunkDescriptor>,
-    staged_new_chunks: Vec<(ChunkDescriptor, u64)>,
+    staged_new_chunks: Vec<ChunkDescriptor>,
     staged_dedup: BTreeMap<(DomainControlId, ChunkFingerprint), ChunkDescriptor>,
-    total_logical: u64,
-    total_physical: u64,
     pending_added_logical: u64,
     lease_id: LeaseId,
+    /// Prevents concurrent overlapping `write_blob_chunk` calls from racing/truncating `tail`.
+    write_in_progress: bool,
 }
 
-struct NodeKernelState {
-    unlocked: bool,
-    initialized: bool,
-    store_id: [u8; 32],
-    master_key: Option<Zeroizing<[u8; 32]>>,
-    local_device: Option<DeviceIdentity>,
-    boot_epoch: u64,
-    next_commit_seq: u64,
-    kernel: Kernel,
-    snapshot_rev: u64,
+/// Encapsulates physical chunk size tracking, quota limits, and aggregate `BlobStorageStats`
+/// so `storage_stats.physical_bytes` always equals the sum of `chunk_physical_sizes`.
+#[derive(Default)]
+struct ChunkQuotaLedger {
+    chunk_physical_sizes: BTreeMap<BlobChunkId, u64>,
+    physical_quota_bytes: Option<u64>,
+    stats: BlobStorageStats,
+}
+
+impl ChunkQuotaLedger {
+    fn from_existing(chunk_physical_sizes: BTreeMap<BlobChunkId, u64>) -> Self {
+        let physical_bytes = chunk_physical_sizes
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        Self {
+            chunk_physical_sizes,
+            physical_quota_bytes: None,
+            stats: BlobStorageStats {
+                logical_bytes: 0,
+                physical_bytes,
+            },
+        }
+    }
+
+    fn contains(&self, id: &BlobChunkId) -> bool {
+        self.chunk_physical_sizes.contains_key(id)
+    }
+
+    fn check_current_quota(&self) -> Result<(), NodeError> {
+        if let Some(quota) = self.physical_quota_bytes
+            && self.stats.physical_bytes > quota
+        {
+            return Err(NodeError::QuotaExceeded);
+        }
+        Ok(())
+    }
+
+    fn check_additional_bytes(&self, additional_physical: u64) -> Result<(), NodeError> {
+        if let Some(quota) = self.physical_quota_bytes
+            && self
+                .stats
+                .physical_bytes
+                .saturating_add(additional_physical)
+                > quota
+        {
+            return Err(NodeError::QuotaExceeded);
+        }
+        Ok(())
+    }
+
+    fn record_chunk(&mut self, id: BlobChunkId, physical_len: u64) {
+        if self.chunk_physical_sizes.insert(id, physical_len).is_none() {
+            self.stats.physical_bytes = self.stats.physical_bytes.saturating_add(physical_len);
+        }
+    }
+
+    fn remove_chunk(&mut self, id: &BlobChunkId) {
+        if let Some(sz) = self.chunk_physical_sizes.remove(id) {
+            self.stats.physical_bytes = self.stats.physical_bytes.saturating_sub(sz);
+        }
+    }
+
+    fn add_logical_bytes(&mut self, logical: u64) {
+        self.stats.logical_bytes = self.stats.logical_bytes.saturating_add(logical);
+    }
+
+    fn set_quota(&mut self, quota: Option<u64>) {
+        self.physical_quota_bytes = quota;
+    }
+
+    fn stats(&self) -> BlobStorageStats {
+        self.stats
+    }
+}
+
+/// Active unlocked session state: holds keys, local device identity, active streaming sessions,
+/// and plaintext-fingerprint dedup index. Dropping this struct on `lock()` automatically zeroizes
+/// `master_key` and clears all ephemeral session material.
+struct UnlockedNodeState {
+    master_key: Zeroizing<[u8; 32]>,
+    local_device: DeviceIdentity,
     next_session_id: u64,
     blob_sessions: BTreeMap<BlobWriteSessionId, ActiveBlobSession>,
     /// Per-(domain, phase) plaintext fingerprint dedup index.
     dedup_index: BTreeMap<(AccessDomainId, DomainControlId, ChunkFingerprint), ChunkDescriptor>,
-    /// Tracks physical byte sizes of stored chunks for exact quota accounting & GC decrement.
-    chunk_physical_sizes: BTreeMap<BlobChunkId, u64>,
-    /// Physical storage quota limit in bytes (None = unlimited).
-    physical_quota_bytes: Option<u64>,
-    storage_stats: BlobStorageStats,
+}
+
+/// Observable node lifecycle state (preserves the distinction between an uninitialized store
+/// ready for onboarding and an initialized store that is currently locked).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NodeLifecycleStatus {
+    Uninitialized,
+    Locked,
+    Unlocked { user: UserId, device: DeviceId },
+}
+
+/// Strict node lifecycle state machine: makes `(unlocked=true, local_device=None)`,
+/// `(unlocked=true, master_key=None)`, and `(initialized=false, unlocked=true)` unrepresentable.
+enum NodeLifecycle {
+    Uninitialized,
+    Locked,
+    Unlocked(Box<UnlockedNodeState>),
+}
+
+struct NodeKernelState {
+    lifecycle: NodeLifecycle,
+    store_id: [u8; 32],
+    boot_epoch: u64,
+    next_commit_seq: u64,
+    kernel: Kernel,
+    snapshot_rev: u64,
+    quota: ChunkQuotaLedger,
+}
+
+impl NodeKernelState {
+    fn unlocked(&self) -> Result<&UnlockedNodeState, NodeError> {
+        match &self.lifecycle {
+            NodeLifecycle::Unlocked(st) => Ok(st),
+            NodeLifecycle::Uninitialized | NodeLifecycle::Locked => Err(NodeError::Locked),
+        }
+    }
+
+    fn unlocked_mut(&mut self) -> Result<&mut UnlockedNodeState, NodeError> {
+        match &mut self.lifecycle {
+            NodeLifecycle::Unlocked(st) => Ok(st),
+            NodeLifecycle::Uninitialized | NodeLifecycle::Locked => Err(NodeError::Locked),
+        }
+    }
+}
+
+/// RAII drop guard releasing a runtime `ObjectLease` if an async workflow fails or is cancelled
+/// before transferring lease ownership to the caller.
+struct LeaseReleaseGuard<'a> {
+    node: &'a LocalNode,
+    lease_id: Option<LeaseId>,
+}
+
+impl<'a> LeaseReleaseGuard<'a> {
+    fn new(node: &'a LocalNode, lease_id: LeaseId) -> Self {
+        Self {
+            node,
+            lease_id: Some(lease_id),
+        }
+    }
+
+    fn disarm(&mut self) -> Option<LeaseId> {
+        self.lease_id.take()
+    }
+}
+
+impl Drop for LeaseReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.lease_id.take()
+            && let Ok(mut guard) = self.node.inner.lock()
+        {
+            let _ = guard.kernel.release_object_lease(id);
+        }
+    }
+}
+
+/// RAII guard resetting `ActiveBlobSession::write_in_progress` even on async cancellation.
+struct SessionWriteGuard<'a> {
+    node: &'a LocalNode,
+    session: BlobWriteSessionId,
+    rollback_tail_len: Option<usize>,
+}
+
+impl<'a> SessionWriteGuard<'a> {
+    fn commit(&mut self) {
+        self.rollback_tail_len = None;
+    }
+}
+
+impl Drop for SessionWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.node.inner.lock()
+            && let Ok(unlocked) = guard.unlocked_mut()
+            && let Some(active) = unlocked.blob_sessions.get_mut(&self.session)
+        {
+            if let Some(prev_len) = self.rollback_tail_len
+                && active.tail.len() >= prev_len
+            {
+                active.tail.truncate(prev_len);
+            }
+            active.write_in_progress = false;
+        }
+    }
 }
 
 /// Chronological kernel WAL entry persisted in `NS_KERNEL_LOG` under BE `commit_seq: u64`.
@@ -290,12 +555,10 @@ impl KernelLogEntryV1 {
                 r.encode(&mut enc);
             }
             Self::LocalWork(w) => {
-                enc.array(6);
+                enc.array(4);
                 SchemaVersion.encode(&mut enc);
                 enc.unsigned(4);
-                w.domain.encode(&mut enc);
-                w.object.encode(&mut enc);
-                enc.unsigned(local_work_reason_code(w.reason));
+                w.reason.encode(&mut enc);
                 w.record.encode(&mut enc);
             }
         }
@@ -304,7 +567,7 @@ impl KernelLogEntryV1 {
 
     fn decode_bytes(bytes: &[u8]) -> Result<Self, NodeError> {
         let mut dec = Decoder::new(bytes);
-        let len = dec.bounded_array_len_max(6).map_err(KernelError::from)?;
+        let len = dec.bounded_array_len_max(5).map_err(KernelError::from)?;
         SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
         let tag = dec.unsigned().map_err(KernelError::from)?;
         let out = match (tag, len) {
@@ -328,40 +591,15 @@ impl KernelLogEntryV1 {
             (3, 3) => {
                 Self::AdmittedRecord(SignedRecordV1::decode(&mut dec).map_err(KernelError::from)?)
             }
-            (4, 6) => {
-                let domain = AccessDomainId::decode(&mut dec).map_err(KernelError::from)?;
-                let object = ObjectId::decode(&mut dec).map_err(KernelError::from)?;
-                let reason = decode_local_work_reason(dec.unsigned().map_err(KernelError::from)?);
+            (4, 4) => {
+                let reason = LocalWorkReason::decode(&mut dec).map_err(KernelError::from)?;
                 let record = SignedRecordV1::decode(&mut dec).map_err(KernelError::from)?;
-                Self::LocalWork(LocalWorkEntry {
-                    domain,
-                    object,
-                    reason,
-                    record,
-                })
+                Self::LocalWork(LocalWorkEntry { reason, record })
             }
             _ => return Err(KernelError::Decode(replica_kernel::DecodeError::InvalidValue).into()),
         };
         dec.finish().map_err(KernelError::from)?;
         Ok(out)
-    }
-}
-
-const fn local_work_reason_code(err: KernelError) -> u64 {
-    match err {
-        KernelError::DomainFrozen => 1,
-        KernelError::PreRotationBarrierActive => 2,
-        KernelError::ClosedPhase => 3,
-        _ => 0,
-    }
-}
-
-const fn decode_local_work_reason(code: u64) -> KernelError {
-    match code {
-        1 => KernelError::DomainFrozen,
-        2 => KernelError::PreRotationBarrierActive,
-        3 => KernelError::ClosedPhase,
-        _ => KernelError::PreRotationBarrierActive,
     }
 }
 
@@ -578,7 +816,7 @@ impl LocalNode {
     ) -> Result<Arc<Self>, NodeError> {
         let master_key = key_port.load_or_create_master_key().await?;
 
-        // 1. Advance monotonic boot_epoch & ensure durable store_id FIRST (so device AAD binds store_id)
+        // 1. Advance monotonic boot_epoch & ensure durable store_id FIRST (fail closed on corrupt store_id!)
         let prev_boot = match store.get(NS_META, META_KEY_BOOT_EPOCH).await? {
             Some(bytes) => decode_u64_meta(&bytes)?,
             None => 0,
@@ -586,12 +824,16 @@ impl LocalNode {
         let boot_epoch = prev_boot.saturating_add(1);
         let boot_mono = env.monotonic_ms();
         let (store_id, store_id_is_new) = match store.get(NS_META, META_KEY_STORE_ID).await? {
-            Some(bytes) if bytes.len() == 32 => {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&bytes);
+            Some(bytes) => {
+                let arr: [u8; 32] = bytes.as_ref().try_into().map_err(|_| {
+                    HalError::Store(format!(
+                        "corrupt META_KEY_STORE_ID length {} (expected 32)",
+                        bytes.len()
+                    ))
+                })?;
                 (arr, false)
             }
-            _ => {
+            None => {
                 let mut arr = [0u8; 32];
                 env.fill_random(&mut arr);
                 (arr, true)
@@ -599,7 +841,6 @@ impl LocalNode {
         };
 
         let persisted_sealed = store.get(NS_META, META_KEY_SEALED_DEVICE).await?;
-        let initialized = explicit_device.is_some() || persisted_sealed.is_some();
         let local_device = match explicit_device {
             Some(dev) => Some(dev),
             None => match persisted_sealed {
@@ -607,7 +848,7 @@ impl LocalNode {
                 None => None,
             },
         };
-        let unlocked = local_device.is_some();
+        let is_unlocked = local_device.is_some();
 
         // 2. Replay chronological kernel WAL in exact commit_seq order
         let mut kernel = Kernel::default();
@@ -631,17 +872,19 @@ impl LocalNode {
                     phase,
                     sealed,
                 } => {
-                    if unlocked {
+                    if is_unlocked {
                         let secret =
                             unseal_phase_secret(&master_key, &store_id, domain, phase, &sealed)?;
                         kernel.register_phase_secret(domain, phase, secret)?;
                     }
                 }
                 KernelLogEntryV1::AdmittedRecord(r) => {
-                    let _ = kernel.accept_record(r, AdmissionOrigin::Remote);
+                    if is_unlocked {
+                        let _ = kernel.accept_record(r, AdmissionOrigin::Remote);
+                    }
                 }
                 KernelLogEntryV1::LocalWork(w) => {
-                    kernel.local_works.push(w);
+                    kernel.restore_local_work(w);
                 }
             }
         }
@@ -668,7 +911,7 @@ impl LocalNode {
                     key,
                     value: Bytes::from(encode_retention_pin(&pin)),
                 });
-                kernel.register_retention_pin(pin);
+                let _ = kernel.restore_retention_pin(pin);
             }
         }
         store.commit_batch(boot_ops).await?;
@@ -676,14 +919,22 @@ impl LocalNode {
 
         // 4. Reconstruct physical chunk accounting
         let mut chunk_physical_sizes = BTreeMap::new();
-        let mut physical_bytes: u64 = 0;
         for cid in store.list_blob_chunk_ids().await? {
             if let Some(raw) = store.get_blob_chunk(cid).await? {
-                let len = raw.len() as u64;
-                chunk_physical_sizes.insert(cid, len);
-                physical_bytes = physical_bytes.saturating_add(len);
+                chunk_physical_sizes.insert(cid, raw.len() as u64);
             }
         }
+
+        let lifecycle = match local_device {
+            Some(dev) => NodeLifecycle::Unlocked(Box::new(UnlockedNodeState {
+                master_key,
+                local_device: dev,
+                next_session_id: 1,
+                blob_sessions: BTreeMap::new(),
+                dedup_index: BTreeMap::new(),
+            })),
+            None => NodeLifecycle::Uninitialized,
+        };
 
         Ok(Arc::new(Self {
             net,
@@ -692,24 +943,13 @@ impl LocalNode {
             env,
             write_sweep_gate: AsyncMutex::new(()),
             inner: Mutex::new(NodeKernelState {
-                unlocked,
-                initialized,
+                lifecycle,
                 store_id,
-                master_key: Some(master_key),
-                local_device,
                 boot_epoch,
                 next_commit_seq: max_seq.saturating_add(1),
                 kernel,
                 snapshot_rev: 1,
-                next_session_id: 1,
-                blob_sessions: BTreeMap::new(),
-                dedup_index: BTreeMap::new(),
-                chunk_physical_sizes,
-                physical_quota_bytes: None,
-                storage_stats: BlobStorageStats {
-                    logical_bytes: 0,
-                    physical_bytes,
-                },
+                quota: ChunkQuotaLedger::from_existing(chunk_physical_sizes),
             }),
         }))
     }
@@ -720,12 +960,14 @@ impl LocalNode {
     ) -> Result<Vec<(Vec<u8>, Bytes)>, NodeError> {
         let mut out = Vec::new();
         let mut cursor = None;
+        let page_limit = NonZeroU32::MIN.saturating_add(255);
         loop {
             let page = store
-                .scan_range(ns, KeyRange::default(), cursor, 256)
+                .scan_range(ns, KeyRange::default(), cursor, page_limit)
                 .await?;
-            out.extend(page.entries);
-            match page.next_cursor {
+            let (entries, next_cursor) = page.into_parts();
+            out.extend(entries);
+            match next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
@@ -776,9 +1018,7 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
+        let _ = guard.unlocked()?;
         Ok(guard.kernel.can_user_edit_object(domain, object, user))
     }
 
@@ -794,23 +1034,17 @@ impl LocalNode {
         self.inner.lock().map(|g| g.store_id).unwrap_or([0u8; 32])
     }
 
-    /// Reads an AEAD-sealed local KV entry from `KvNamespace::Fabric(8)` using the node master key.
+    /// Reads an AEAD-sealed local KV entry from kernel-private `NS_SEALED_LOCAL_KV` using the node master key.
     pub async fn get_sealed_local_kv(&self, key: &[u8]) -> Result<Option<Vec<u8>>, NodeError> {
         let (master_key, store_id) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            (
-                guard.master_key.clone().ok_or(NodeError::Locked)?,
-                guard.store_id,
-            )
+            let unlocked = guard.unlocked()?;
+            (unlocked.master_key.clone(), guard.store_id)
         };
-        let Some(raw) = self
-            .store
-            .get(KvNamespace::Fabric(FABRIC_BUCKET_LOCAL_KV), key)
-            .await?
-        else {
+        let Some(raw) = self.store.get(NS_SEALED_LOCAL_KV, key).await? else {
             return Ok(None);
         };
         let mut dec = Decoder::new(&raw);
@@ -824,17 +1058,15 @@ impl LocalNode {
         Ok(Some(pt.to_vec()))
     }
 
-    /// Seals and durably writes a local KV entry under the node master key in `KvNamespace::Fabric(8)`.
+    /// Seals and durably writes a local KV entry under the node master key in kernel-private `NS_SEALED_LOCAL_KV`.
     pub async fn put_sealed_local_kv(&self, key: &[u8], value: &[u8]) -> Result<(), NodeError> {
         let (master_key, store_id) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            (
-                guard.master_key.clone().ok_or(NodeError::Locked)?,
-                guard.store_id,
-            )
+            let unlocked = guard.unlocked()?;
+            (unlocked.master_key.clone(), guard.store_id)
         };
         let mut nonce = [0u8; 24];
         self.env.fill_random(&mut nonce);
@@ -848,7 +1080,7 @@ impl LocalNode {
         boxed.encode(&mut enc);
         self.store
             .commit_batch(vec![KvWriteOp::Put {
-                ns: KvNamespace::Fabric(FABRIC_BUCKET_LOCAL_KV),
+                ns: NS_SEALED_LOCAL_KV,
                 key: key.to_vec(),
                 value: Bytes::from(enc.into_bytes()),
             }])
@@ -857,20 +1089,18 @@ impl LocalNode {
         Ok(())
     }
 
-    /// Deletes a local KV entry from `KvNamespace::Fabric(8)`.
+    /// Deletes a local KV entry from kernel-private `NS_SEALED_LOCAL_KV`.
     pub async fn delete_sealed_local_kv(&self, key: &[u8]) -> Result<(), NodeError> {
         {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if guard.master_key.is_none() {
-                return Err(NodeError::Locked);
-            }
+            let _ = guard.unlocked()?;
         }
         self.store
             .commit_batch(vec![KvWriteOp::Delete {
-                ns: KvNamespace::Fabric(FABRIC_BUCKET_LOCAL_KV),
+                ns: NS_SEALED_LOCAL_KV,
                 key: key.to_vec(),
             }])
             .await?;
@@ -878,25 +1108,39 @@ impl LocalNode {
         Ok(())
     }
 
+    pub fn lifecycle_status(&self) -> NodeLifecycleStatus {
+        self.inner
+            .lock()
+            .map(|g| match &g.lifecycle {
+                NodeLifecycle::Uninitialized => NodeLifecycleStatus::Uninitialized,
+                NodeLifecycle::Locked => NodeLifecycleStatus::Locked,
+                NodeLifecycle::Unlocked(st) => NodeLifecycleStatus::Unlocked {
+                    user: st.local_device.user_id(),
+                    device: st.local_device.device_id(),
+                },
+            })
+            .unwrap_or(NodeLifecycleStatus::Locked)
+    }
+
     pub fn is_unlocked(&self) -> bool {
         self.inner
             .lock()
-            .map(|g| g.unlocked && g.local_device.is_some())
+            .map(|g| matches!(g.lifecycle, NodeLifecycle::Unlocked(_)))
             .unwrap_or(false)
     }
 
     pub fn local_user_opt(&self) -> Option<UserId> {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|g| g.local_device.as_ref().map(|d| d.user_id))
+        self.inner.lock().ok().and_then(|g| match &g.lifecycle {
+            NodeLifecycle::Unlocked(st) => Some(st.local_device.user_id()),
+            NodeLifecycle::Uninitialized | NodeLifecycle::Locked => None,
+        })
     }
 
     pub fn local_device_opt(&self) -> Option<DeviceId> {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|g| g.local_device.as_ref().map(|d| d.device_id))
+        self.inner.lock().ok().and_then(|g| match &g.lifecycle {
+            NodeLifecycle::Unlocked(st) => Some(st.local_device.device_id()),
+            NodeLifecycle::Uninitialized | NodeLifecycle::Locked => None,
+        })
     }
 
     pub fn local_device(&self) -> Result<DeviceIdentity, NodeError> {
@@ -904,10 +1148,7 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
-        guard.local_device.clone().ok_or(NodeError::Locked)
+        Ok(guard.unlocked()?.local_device.clone())
     }
 
     /// Initializes a brand-new user identity and first device on an uninitialized store,
@@ -927,21 +1168,18 @@ impl LocalNode {
         {
             return Err(NodeError::Kernel(KernelError::InvalidControlChain));
         }
-        let (master_key, store_id) = {
+        let store_id = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if guard.initialized || guard.local_device.is_some() {
+            if !matches!(guard.lifecycle, NodeLifecycle::Uninitialized) {
                 return Err(NodeError::Kernel(KernelError::InvalidControlChain));
             }
-            (guard.master_key.clone(), guard.store_id)
+            guard.store_id
         };
-        let master_key = match master_key {
-            Some(k) => k,
-            None => self.key_port.load_or_create_master_key().await?,
-        };
-        let device = DeviceIdentity::from_seed(user.user_id, device_seed);
+        let master_key = self.key_port.load_or_create_master_key().await?;
+        let device = DeviceIdentity::from_seed(user.user_id(), device_seed);
         let endpoint = self.net.local_endpoint_id();
 
         let (mut staged, mut seq) = {
@@ -955,7 +1193,7 @@ impl LocalNode {
             user,
             0,
             replica_kernel::UserControlOp::AuthorizeDevice {
-                device: device.device_id,
+                device: device.device_id(),
                 hpke_pubkey: device.hpke_public_key(),
             },
         );
@@ -963,7 +1201,7 @@ impl LocalNode {
             user,
             1,
             replica_kernel::UserControlOp::SetDeviceEndpoint {
-                device: device.device_id,
+                device: device.device_id(),
                 endpoint,
             },
         );
@@ -971,7 +1209,7 @@ impl LocalNode {
             user,
             2,
             replica_kernel::UserControlOp::SetManagementHost {
-                device: device.device_id,
+                device: device.device_id(),
             },
         );
         staged.apply_user_control(r0.clone())?;
@@ -981,7 +1219,7 @@ impl LocalNode {
         let mut nonce = [0u8; 24];
         self.env.fill_random(&mut nonce);
         let sealed =
-            seal_device_identity(&master_key, &store_id, nonce, user.user_id, &device_seed)?;
+            seal_device_identity(&master_key, &store_id, nonce, user.user_id(), &device_seed)?;
         let mut ops = vec![KvWriteOp::Put {
             ns: NS_META,
             key: META_KEY_SEALED_DEVICE.to_vec(),
@@ -1002,10 +1240,13 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.master_key = Some(master_key);
-        guard.local_device = Some(device.clone());
-        guard.initialized = true;
-        guard.unlocked = true;
+        guard.lifecycle = NodeLifecycle::Unlocked(Box::new(UnlockedNodeState {
+            master_key,
+            local_device: device.clone(),
+            next_session_id: 1,
+            blob_sessions: BTreeMap::new(),
+            dedup_index: BTreeMap::new(),
+        }));
         guard.kernel = staged;
         guard.next_commit_seq = seq;
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
@@ -1031,20 +1272,17 @@ impl LocalNode {
         {
             return Err(NodeError::Kernel(KernelError::InvalidControlChain));
         }
-        let (master_key, store_id) = {
+        let store_id = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if guard.initialized || guard.local_device.is_some() {
+            if !matches!(guard.lifecycle, NodeLifecycle::Uninitialized) {
                 return Err(NodeError::Kernel(KernelError::InvalidControlChain));
             }
-            (guard.master_key.clone(), guard.store_id)
+            guard.store_id
         };
-        let master_key = match master_key {
-            Some(k) => k,
-            None => self.key_port.load_or_create_master_key().await?,
-        };
+        let master_key = self.key_port.load_or_create_master_key().await?;
         let device = DeviceIdentity::from_seed(user_id, device_seed);
 
         let (mut staged, mut seq) = {
@@ -1075,9 +1313,8 @@ impl LocalNode {
         }
         // Verify that the adopted UserControl chain actually authorizes `device` (never seal an unauthorized identity!).
         if !staged
-            .users
-            .get(&user_id)
-            .is_some_and(|u| u.is_device_active(device.device_id))
+            .user(user_id)
+            .is_some_and(|u| u.is_device_active(device.device_id()))
         {
             return Err(NodeError::Kernel(KernelError::Unauthorized));
         }
@@ -1086,10 +1323,10 @@ impl LocalNode {
         let mut root_bundles = Vec::new();
         let mut child_bundles = Vec::new();
         for bundle in domains {
-            let is_child = bundle.0.first().is_some_and(|dc| {
+            let is_child = bundle.controls().first().is_some_and(|dc| {
                 matches!(
                     &dc.op,
-                    replica_kernel::DomainControlOp::Genesis { spec, .. } if spec.parent_domain.is_some()
+                    replica_kernel::DomainControlOp::Genesis { spec, .. } if spec.is_managed_child()
                 )
             });
             if is_child {
@@ -1098,11 +1335,12 @@ impl LocalNode {
                 root_bundles.push(bundle);
             }
         }
-        for (ctrls, secrets) in root_bundles.into_iter().chain(child_bundles) {
-            let Some(expected_domain) = ctrls.first().map(|dc| dc.domain) else {
+        for bundle in root_bundles.into_iter().chain(child_bundles) {
+            let (controls, phase_secrets) = bundle.into_parts();
+            let Some(expected_domain) = controls.first().map(|dc| dc.domain) else {
                 continue;
             };
-            for dc in ctrls {
+            for dc in controls {
                 if dc.domain != expected_domain {
                     return Err(NodeError::Kernel(KernelError::InvalidControlChain));
                 }
@@ -1114,8 +1352,7 @@ impl LocalNode {
                 });
                 seq = seq.saturating_add(1);
             }
-            for (phase, raw) in secrets {
-                let secret = PhaseSecret::from_bytes(raw);
+            for (phase, secret) in phase_secrets {
                 staged.register_phase_secret(expected_domain, phase, secret.clone())?;
                 let mut p_nonce = [0u8; 24];
                 self.env.fill_random(&mut p_nonce);
@@ -1150,10 +1387,13 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.master_key = Some(master_key);
-        guard.local_device = Some(device.clone());
-        guard.initialized = true;
-        guard.unlocked = true;
+        guard.lifecycle = NodeLifecycle::Unlocked(Box::new(UnlockedNodeState {
+            master_key,
+            local_device: device.clone(),
+            next_session_id: 1,
+            blob_sessions: BTreeMap::new(),
+            dedup_index: BTreeMap::new(),
+        }));
         guard.kernel = staged;
         guard.next_commit_seq = seq;
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
@@ -1172,15 +1412,11 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if !guard.unlocked {
-                return Err(NodeError::Locked);
-            }
-            let dev = guard.local_device.clone().ok_or(NodeError::Locked)?;
+            let dev = guard.unlocked()?.local_device.clone();
             let next_u_seq = guard
                 .kernel
-                .users
-                .get(&dev.user_id)
-                .map_or(0, |st| st.records.len() as u64);
+                .user(dev.user_id())
+                .map_or(0, |st| st.records().len() as u64);
             (dev, guard.kernel.clone(), guard.next_commit_seq, next_u_seq)
         };
         let record = UserControlRecordV1::sign_by_device(&device, next_user_seq, op);
@@ -1211,17 +1447,28 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        let Some(st) = guard.kernel.users.get(&user) else {
+        let Some(st) = guard.kernel.user(user) else {
             return Ok(Vec::new());
         };
+        let mgmt_host = st.management_host();
         Ok(st
-            .active_devices
+            .devices()
             .iter()
-            .map(|(&device, &active)| UserDeviceSummary {
-                device,
-                endpoint: st.device_endpoints.get(&device).copied(),
-                is_management_host: st.management_host == Some(device),
-                is_retired: !active,
+            .map(|(&device, dev_status)| match dev_status {
+                DeviceStatus::Active { endpoint, .. } => UserDeviceSummary {
+                    device,
+                    endpoint: *endpoint,
+                    status: if mgmt_host == Some(device) {
+                        UserDeviceStatus::ManagementHost
+                    } else {
+                        UserDeviceStatus::Active
+                    },
+                },
+                DeviceStatus::Retired => UserDeviceSummary {
+                    device,
+                    endpoint: None,
+                    status: UserDeviceStatus::Retired,
+                },
             })
             .collect())
     }
@@ -1236,28 +1483,25 @@ impl LocalNode {
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         Ok(guard
             .kernel
-            .users
-            .get(&user)
-            .map(|st| st.records.clone())
+            .user(user)
+            .map(|st| st.records().to_vec())
             .unwrap_or_default())
     }
 
     pub fn domain_all_phase_secrets(
         &self,
         domain: AccessDomainId,
-    ) -> Result<Vec<(DomainControlId, [u8; 32])>, NodeError> {
+    ) -> Result<BTreeMap<DomainControlId, PhaseSecret>, NodeError> {
         let guard = self
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
+        let _ = guard.unlocked()?;
         Ok(guard
             .kernel
-            .phase_secrets
+            .phase_secrets()
             .iter()
-            .filter_map(|((d, cid), sec)| (*d == domain).then_some((*cid, *sec.expose_secret())))
+            .filter_map(|(&(d, cid), sec)| (d == domain).then_some((cid, sec.clone())))
             .collect())
     }
 
@@ -1270,31 +1514,40 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.unlocked = false;
-        guard.master_key = None;
-        guard.local_device = None;
-        let active_sessions = std::mem::take(&mut guard.blob_sessions);
-        for (_, sess) in active_sessions {
-            let _ = guard.kernel.release_object_lease(sess.lease_id);
+        let prev = std::mem::replace(&mut guard.lifecycle, NodeLifecycle::Locked);
+        match prev {
+            NodeLifecycle::Unlocked(unlocked) => {
+                for (_, sess) in unlocked.blob_sessions {
+                    let _ = guard.kernel.release_object_lease(sess.lease_id);
+                }
+                guard.kernel.clear_session_state();
+            }
+            NodeLifecycle::Uninitialized => {
+                // Remain Uninitialized; do not falsely promote to Locked when no identity exists.
+                guard.lifecycle = NodeLifecycle::Uninitialized;
+            }
+            NodeLifecycle::Locked => {}
         }
-        guard.dedup_index.clear();
-        guard.kernel.phase_secrets.clear();
-        guard.kernel.objects.clear();
-        guard.kernel.record_states.clear();
-        guard.kernel.pending_dep_meta.clear();
         Ok(())
     }
 
     pub async fn unlock(&self) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
-        let key = self.key_port.load_or_create_master_key().await?;
-        let store_id = {
+        let (already_unlocked, store_id, mut staged) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            guard.store_id
+            (
+                matches!(guard.lifecycle, NodeLifecycle::Unlocked(_)),
+                guard.store_id,
+                guard.kernel.clone(),
+            )
         };
+        if already_unlocked {
+            return Ok(());
+        }
+        let key = self.key_port.load_or_create_master_key().await?;
         let sealed = self
             .store
             .get(NS_META, META_KEY_SEALED_DEVICE)
@@ -1302,7 +1555,6 @@ impl LocalNode {
             .ok_or(NodeError::Locked)?;
         let device = unseal_device_identity(&key, &store_id, &sealed)?;
         let log_entries = Self::scan_all_ns(&self.store, NS_KERNEL_LOG).await?;
-        let mut restored_secrets = Vec::new();
         let mut restored_records = Vec::new();
         for (_, val) in log_entries {
             match KernelLogEntryV1::decode_bytes(&val)? {
@@ -1312,7 +1564,7 @@ impl LocalNode {
                     sealed,
                 } => {
                     let secret = unseal_phase_secret(&key, &store_id, domain, phase, &sealed)?;
-                    restored_secrets.push((domain, phase, secret));
+                    staged.register_phase_secret(domain, phase, secret)?;
                 }
                 KernelLogEntryV1::AdmittedRecord(r) => {
                     restored_records.push(r);
@@ -1322,20 +1574,21 @@ impl LocalNode {
                 | KernelLogEntryV1::LocalWork(_) => {}
             }
         }
+        for rec in restored_records {
+            let _ = staged.accept_record(rec, AdmissionOrigin::Remote);
+        }
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        for (domain, phase, secret) in restored_secrets {
-            guard.kernel.register_phase_secret(domain, phase, secret)?;
-        }
-        for rec in restored_records {
-            let _ = guard.kernel.accept_record(rec, AdmissionOrigin::Remote);
-        }
-        guard.master_key = Some(key);
-        guard.local_device = Some(device);
-        guard.initialized = true;
-        guard.unlocked = true;
+        guard.kernel = staged;
+        guard.lifecycle = NodeLifecycle::Unlocked(Box::new(UnlockedNodeState {
+            master_key: key,
+            local_device: device,
+            next_session_id: 1,
+            blob_sessions: BTreeMap::new(),
+            dedup_index: BTreeMap::new(),
+        }));
         Ok(())
     }
 
@@ -1344,7 +1597,7 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.physical_quota_bytes = quota;
+        guard.quota.set_quota(quota);
         Ok(())
     }
 
@@ -1353,7 +1606,7 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        Ok(guard.storage_stats)
+        Ok(guard.quota.stats())
     }
 
     // ==================== Handshake Verification Bridge (L2 -> L1) ====================
@@ -1365,7 +1618,7 @@ impl LocalNode {
         let dev = self.local_device()?;
         let mut nonce = [0u8; 32];
         self.env.fill_random(&mut nonce);
-        Ok(PeerHandshakeInitiator::start(&dev, nonce, peer_meta))
+        Ok(PeerHandshakeInitiator::start(&dev, nonce, peer_meta)?)
     }
 
     pub fn respond_handshake(
@@ -1381,7 +1634,7 @@ impl LocalNode {
             nonce,
             peer_meta,
             client_hello,
-        ))
+        )?)
     }
 
     pub fn finish_initiator_handshake(
@@ -1393,13 +1646,8 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
-        let Some(ref local_device) = guard.local_device else {
-            return Err(NodeError::Locked);
-        };
-        Ok(initiator.verify_server_and_finish(local_device, server_auth, &guard.kernel.users)?)
+        let local_device = &guard.unlocked()?.local_device;
+        Ok(initiator.verify_server_and_finish(local_device, server_auth, guard.kernel.users())?)
     }
 
     pub fn finish_responder_handshake(
@@ -1411,10 +1659,8 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
-        Ok(responder.verify_client_finish(client_sig, &guard.kernel.users)?)
+        let _ = guard.unlocked()?;
+        Ok(responder.verify_client_finish(client_sig, guard.kernel.users())?)
     }
 
     // ==================== Persist-Before-Commit Control & Atomic Admission (P1-4.4) ====================
@@ -1507,21 +1753,19 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if !guard.unlocked {
-                return Err(NodeError::Locked);
-            }
+            let _ = guard.unlocked()?;
             guard.kernel.clone()
         };
         for dc in controls {
             let _ = staged.apply_domain_control(dc.clone())?;
         }
-        let Some(dom) = staged.domains.get(&domain) else {
+        let Some(dom) = staged.domain(domain) else {
             return Ok(None);
         };
         let parent = dom
-            .genesis
-            .parent_domain
-            .and_then(|pid| staged.domains.get(&pid));
+            .genesis()
+            .parent_domain()
+            .and_then(|pid| staged.domain(pid));
         Ok(dom.effective_role(user, parent))
     }
 
@@ -1548,10 +1792,7 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if !guard.unlocked {
-                return Err(NodeError::Locked);
-            }
-            let mk = guard.master_key.clone().ok_or(NodeError::Locked)?;
+            let mk = guard.unlocked()?.master_key.clone();
             (
                 guard.kernel.clone(),
                 guard.next_commit_seq,
@@ -1624,9 +1865,7 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if !guard.unlocked {
-                return Err(NodeError::Locked);
-            }
+            let _ = guard.unlocked()?;
             (guard.kernel.clone(), guard.next_commit_seq)
         };
 
@@ -1680,7 +1919,7 @@ impl LocalNode {
     // ==================== Domain-Agnostic RetentionPin Contract (P0-3 + P1-4.2) ====================
 
     /// Registers a durable `RetentionPin` under the Async Write/Sweep Gate:
-    /// 1. Validates `ttl_ms > 0`, physical existence of every chunk in `RawStorePort`, and quota;
+    /// 1. Validates physical existence of every chunk in `RawStorePort`, and quota;
     /// 2. Atomically commits `NS_RETENTION_PIN` + `fabric_ops` and calls `flush_durable` FIRST;
     /// 3. Commits in-memory `RetentionPinRoot`, bumps `retention_root_generation`, and returns receipt.
     pub async fn pin_retention(
@@ -1688,16 +1927,13 @@ impl LocalNode {
         req: RetentionPinRequest,
         fabric_ops: Vec<FabricKvOp>,
     ) -> Result<RetentionPinReceipt, NodeError> {
-        if req.ttl_ms == 0 {
-            return Err(KernelError::InvalidRetentionPin.into());
-        }
         let _gate = self.write_sweep_gate.lock().await;
 
         // Verify ALL requested chunks physically exist in RawStorePort!
         let chunk_list: Vec<BlobChunkId> = req.protected_chunks.iter().copied().collect();
         if !chunk_list.is_empty() {
             let present = self.store.has_blob_chunks(&chunk_list).await?;
-            if !present.into_iter().all(|ok| ok) {
+            if !present.is_superset(&req.protected_chunks) {
                 return Err(KernelError::MissingBlobChunk.into());
             }
         }
@@ -1707,14 +1943,8 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if !guard.unlocked {
-                return Err(NodeError::Locked);
-            }
-            if let Some(quota) = guard.physical_quota_bytes
-                && guard.storage_stats.physical_bytes > quota
-            {
-                return Err(NodeError::QuotaExceeded);
-            }
+            let _ = guard.unlocked()?;
+            guard.quota.check_current_quota()?;
             (guard.kernel.clone(), guard.boot_epoch)
         };
 
@@ -1722,7 +1952,7 @@ impl LocalNode {
         let incoming = RetentionPin {
             pin_id: req.pin_id,
             protected_chunks: req.protected_chunks,
-            remaining_ttl_ms: req.ttl_ms,
+            remaining_ttl_ms: req.ttl_ms.get(),
             checkpoint_boot_epoch: boot_epoch,
             checkpoint_mono_ms: now_mono,
         };
@@ -1810,7 +2040,7 @@ impl LocalNode {
         let mut released_count: usize = 0;
         for &pin_id in pin_ids {
             let is_expired = staged
-                .retention_pins
+                .retention_pins()
                 .get(&pin_id)
                 .is_some_and(|p| !p.is_active(boot_epoch, now_mono));
             if is_expired {
@@ -1850,15 +2080,15 @@ impl LocalNode {
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
             (guard.kernel.clone(), guard.boot_epoch)
         };
-        let mut kv_ops = Vec::new();
-        for pin in staged.retention_pins.values_mut() {
-            pin.reanchor(boot_epoch, now_mono);
-            kv_ops.push(KvWriteOp::Put {
+        let reanchored = staged.reanchor_all_retention_pins(boot_epoch, now_mono);
+        let kv_ops: Vec<KvWriteOp> = reanchored
+            .iter()
+            .map(|pin| KvWriteOp::Put {
                 ns: NS_RETENTION_PIN,
                 key: pin.pin_id.as_bytes().to_vec(),
                 value: Bytes::from(encode_retention_pin(pin)),
-            });
-        }
+            })
+            .collect();
         if !kv_ops.is_empty() {
             self.store.commit_batch(kv_ops).await?;
             self.store.flush_durable().await?;
@@ -1879,12 +2109,9 @@ impl LocalNode {
         &self,
         bytes: Bytes,
         pin_id: RecordId,
-        ttl_ms: u64,
+        ttl_ms: NonZeroU64,
         fabric_ops: Vec<FabricKvOp>,
     ) -> Result<(BlobChunkId, RetentionPinReceipt), NodeError> {
-        if ttl_ms == 0 {
-            return Err(KernelError::InvalidRetentionPin.into());
-        }
         let _gate = self.write_sweep_gate.lock().await;
         let chunk_id = BlobChunkId::from_bytes(*derive_content_hash(&bytes).as_bytes());
         let added_physical = bytes.len() as u64;
@@ -1894,22 +2121,12 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if !guard.unlocked {
-                return Err(NodeError::Locked);
-            }
-            let is_new = !guard.chunk_physical_sizes.contains_key(&chunk_id);
-            let projected = if is_new {
-                guard
-                    .storage_stats
-                    .physical_bytes
-                    .saturating_add(added_physical)
+            let _ = guard.unlocked()?;
+            let is_new = !guard.quota.contains(&chunk_id);
+            if is_new {
+                guard.quota.check_additional_bytes(added_physical)?;
             } else {
-                guard.storage_stats.physical_bytes
-            };
-            if let Some(quota) = guard.physical_quota_bytes
-                && projected > quota
-            {
-                return Err(NodeError::QuotaExceeded);
+                guard.quota.check_current_quota()?;
             }
             (guard.kernel.clone(), guard.boot_epoch, is_new)
         };
@@ -1920,7 +2137,7 @@ impl LocalNode {
         let incoming = RetentionPin {
             pin_id,
             protected_chunks,
-            remaining_ttl_ms: ttl_ms,
+            remaining_ttl_ms: ttl_ms.get(),
             checkpoint_boot_epoch: boot_epoch,
             checkpoint_mono_ms: now_mono,
         };
@@ -1966,11 +2183,7 @@ impl LocalNode {
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         guard.kernel = staged;
         if is_new_chunk {
-            guard.chunk_physical_sizes.insert(chunk_id, added_physical);
-            guard.storage_stats.physical_bytes = guard
-                .storage_stats
-                .physical_bytes
-                .saturating_add(added_physical);
+            guard.quota.record_chunk(chunk_id, added_physical);
         }
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
 
@@ -1993,7 +2206,7 @@ impl LocalNode {
         let now_mono = self.env.monotonic_ms();
         Ok(guard
             .kernel
-            .retention_pins
+            .retention_pins()
             .get(&pin_id)
             .is_some_and(|p| p.is_active(guard.boot_epoch, now_mono)))
     }
@@ -2007,7 +2220,7 @@ impl LocalNode {
         let now_mono = self.env.monotonic_ms();
         Ok(guard
             .kernel
-            .retention_pins
+            .retention_pins()
             .get(&pin_id)
             .map_or(0, |p| p.remaining_at(guard.boot_epoch, now_mono)))
     }
@@ -2020,8 +2233,7 @@ impl LocalNode {
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         Ok(guard
             .kernel
-            .users
-            .get(&device.user)
+            .user(device.user)
             .is_some_and(|u| u.is_device_active(device.device)))
     }
 
@@ -2036,8 +2248,7 @@ impl LocalNode {
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         Ok(guard
             .kernel
-            .users
-            .get(&user)
+            .user(user)
             .map(|u| u.active_device_hpke_keys())
             .unwrap_or_default())
     }
@@ -2064,9 +2275,8 @@ impl LocalNode {
 
     // ==================== Streaming Blob Write / Read + Transparent Compression ====================
 
-    /// Walks `dom.control_records` backward from HEAD to locate the latest key-bearing phase
-    /// and derives a domain-separated `DomainIndexKey` (works identically across `include_history=false`
-    /// members, phase rotations, and non-rotation control ops like `SetDomainMeta`!).
+    /// Walks `dom.control_ids()` backward from HEAD to locate the latest key-bearing phase
+    /// and derives a domain-separated `DomainIndexKey`.
     fn latest_index_key(
         &self,
         domain: AccessDomainId,
@@ -2077,12 +2287,10 @@ impl LocalNode {
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         let dom = guard
             .kernel
-            .domains
-            .get(&domain)
+            .domain(domain)
             .ok_or(KernelError::UnknownDomain)?;
-        for ctrl in dom.control_records.iter().rev() {
-            let cid = ctrl.control_id();
-            if let Some(secret) = guard.kernel.phase_secrets.get(&(domain, cid)) {
+        for cid in dom.control_ids().rev() {
+            if let Some(secret) = guard.kernel.phase_secret(domain, cid) {
                 return Ok((
                     cid,
                     DomainIndexKey::derive_from_phase_secret(domain, secret),
@@ -2101,16 +2309,15 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
-        let id = BlobWriteSessionId(guard.next_session_id);
-        guard.next_session_id = guard.next_session_id.saturating_add(1);
+        let _ = guard.unlocked()?;
         let (lease_id, _) = guard.kernel.acquire_object_lease(ObjectLease {
             objects: BTreeSet::new(),
             chunks: BTreeSet::new(),
         });
-        guard.blob_sessions.insert(
+        let unlocked = guard.unlocked_mut()?;
+        let id = BlobWriteSessionId(unlocked.next_session_id);
+        unlocked.next_session_id = unlocked.next_session_id.saturating_add(1);
+        unlocked.blob_sessions.insert(
             id,
             ActiveBlobSession {
                 domain,
@@ -2119,10 +2326,9 @@ impl LocalNode {
                 chunks: Vec::new(),
                 staged_new_chunks: Vec::new(),
                 staged_dedup: BTreeMap::new(),
-                total_logical: 0,
-                total_physical: 0,
                 pending_added_logical: 0,
                 lease_id,
+                write_in_progress: false,
             },
         );
         Ok(id)
@@ -2148,33 +2354,32 @@ impl LocalNode {
                     .inner
                     .lock()
                     .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-                if !guard.unlocked {
-                    return Err(NodeError::Locked);
-                }
-                let active = guard
+                let unlocked = guard.unlocked_mut()?;
+                let active = unlocked
                     .blob_sessions
                     .get_mut(&session)
                     .ok_or(NodeError::SessionNotFound)?;
+                if active.write_in_progress {
+                    return Err(NodeError::Hal(HalError::Busy(
+                        "concurrent write_blob_chunk on the same session".into(),
+                    )));
+                }
                 let prev_len = active.tail.len();
                 active.tail.extend_from_slice(slice);
+                active.write_in_progress = true;
                 (prev_len, active.tail.len() >= max_chunk_usize)
             };
 
-            if needs_flush
-                && let Err(err) = self
-                    .flush_finalized_blob_chunks(session, max_chunk_usize)
-                    .await
-            {
-                // P1-9: Roll back the failing slice from `tail` so partial flush failure never
-                // corrupts or duplicates session state.
-                if let Ok(mut guard) = self.inner.lock()
-                    && let Some(active) = guard.blob_sessions.get_mut(&session)
-                    && active.tail.len() >= prev_tail_len
-                {
-                    active.tail.truncate(prev_tail_len);
-                }
-                return Err(err);
+            let mut write_guard = SessionWriteGuard {
+                node: self,
+                session,
+                rollback_tail_len: Some(prev_tail_len),
+            };
+            if needs_flush {
+                self.flush_finalized_blob_chunks(session, max_chunk_usize)
+                    .await?;
             }
+            write_guard.commit();
         }
         Ok(())
     }
@@ -2190,10 +2395,8 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if !guard.unlocked {
-                return Err(NodeError::Locked);
-            }
             guard
+                .unlocked()?
                 .blob_sessions
                 .get(&session)
                 .ok_or(NodeError::SessionNotFound)?
@@ -2205,8 +2408,6 @@ impl LocalNode {
         // until `put_blob_chunk` succeeds.
         let mut batch_descs: Vec<ChunkDescriptor> = Vec::new();
         let mut batch_new_writes: Vec<(ChunkDescriptor, Bytes)> = Vec::new();
-        let mut batch_logical: u64 = 0;
-        let mut batch_physical: u64 = 0;
         let mut batch_added_physical: u64 = 0;
         let mut batch_added_logical: u64 = 0;
         let mut consumed_bytes: usize = 0;
@@ -2216,10 +2417,8 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if !guard.unlocked {
-                return Err(NodeError::Locked);
-            }
-            let active = guard
+            let unlocked = guard.unlocked()?;
+            let active = unlocked
                 .blob_sessions
                 .get(&session)
                 .ok_or(NodeError::SessionNotFound)?;
@@ -2231,12 +2430,13 @@ impl LocalNode {
                 BTreeMap::new();
 
             for split in splits {
-                let split_end = split.offset.saturating_add(split.length);
-                let is_finalized = split_end < active.tail.len() || split.length == max_chunk_usize;
+                let split_end = split.offset().saturating_add(split.length());
+                let is_finalized =
+                    split_end < active.tail.len() || split.length() == max_chunk_usize;
                 if !is_finalized {
                     break;
                 }
-                let slice = &active.tail[split.offset..split_end];
+                let slice = &active.tail[split.offset()..split_end];
                 let mut dek = [0u8; 32];
                 let mut nonce_raw = [0u8; 24];
                 self.env.fill_random(&mut dek);
@@ -2251,39 +2451,32 @@ impl LocalNode {
                         batch_dedup
                             .get(&(index_phase, fp))
                             .or_else(|| active.staged_dedup.get(&(index_phase, fp)))
-                            .or_else(|| guard.dedup_index.get(&(active.domain, index_phase, fp)))
+                            .or_else(|| unlocked.dedup_index.get(&(active.domain, index_phase, fp)))
                             .cloned()
                     },
                     dek,
                     ObjectNonce::from_bytes(nonce_raw),
                 )?;
 
-                if let Some(obj) = sealed.new_object {
-                    let raw = Bytes::from(obj.to_canonical_bytes());
-                    let added_physical = raw.len() as u64;
-                    if let Some(quota) = guard.physical_quota_bytes
-                        && guard
-                            .storage_stats
-                            .physical_bytes
-                            .saturating_add(batch_added_physical)
-                            .saturating_add(added_physical)
-                            > quota
-                    {
-                        return Err(NodeError::QuotaExceeded);
+                match sealed {
+                    SealedChunk::Fresh { object, descriptor } => {
+                        let raw = Bytes::from(object.to_canonical_bytes());
+                        let added_physical = raw.len() as u64;
+                        guard.quota.check_additional_bytes(
+                            batch_added_physical.saturating_add(added_physical),
+                        )?;
+                        batch_added_physical = batch_added_physical.saturating_add(added_physical);
+                        batch_added_logical =
+                            batch_added_logical.saturating_add(descriptor.logical_length());
+                        batch_dedup
+                            .insert((index_phase, descriptor.fingerprint()), descriptor.clone());
+                        batch_new_writes.push((descriptor.clone(), raw));
+                        batch_descs.push(descriptor);
                     }
-                    batch_added_physical = batch_added_physical.saturating_add(added_physical);
-                    batch_added_logical =
-                        batch_added_logical.saturating_add(sealed.descriptor.logical_length);
-                    batch_dedup.insert(
-                        (index_phase, sealed.descriptor.fingerprint),
-                        sealed.descriptor.clone(),
-                    );
-                    batch_new_writes.push((sealed.descriptor.clone(), raw));
+                    SealedChunk::Deduplicated { descriptor } => {
+                        batch_descs.push(descriptor);
+                    }
                 }
-                batch_logical = batch_logical.saturating_add(sealed.descriptor.logical_length);
-                batch_physical = batch_physical
-                    .saturating_add(sealed.descriptor.encoded_length.saturating_add(16));
-                batch_descs.push(sealed.descriptor);
                 consumed_bytes = split_end;
             }
         }
@@ -2295,7 +2488,11 @@ impl LocalNode {
         // Persist newly sealed chunks to `RawStorePort` immediately to free RAM.
         let mut written_ids: Vec<BlobChunkId> = Vec::new();
         for (desc, raw) in &batch_new_writes {
-            if let Err(err) = self.store.put_blob_chunk(desc.chunk_id, raw.clone()).await {
+            if let Err(err) = self
+                .store
+                .put_blob_chunk(desc.chunk_id(), raw.clone())
+                .await
+            {
                 if !written_ids.is_empty() {
                     #[expect(
                         clippy::let_underscore_must_use,
@@ -2305,7 +2502,7 @@ impl LocalNode {
                 }
                 return Err(err.into());
             }
-            written_ids.push(desc.chunk_id);
+            written_ids.push(desc.chunk_id());
         }
 
         let commit_err: Option<NodeError> = {
@@ -2313,50 +2510,40 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if !guard.unlocked {
-                Some(NodeError::Locked)
-            } else if let Some(lease_id) = guard.blob_sessions.get(&session).map(|s| s.lease_id) {
-                if let Some(lease) = guard.kernel.object_leases.get_mut(&lease_id) {
-                    for desc in &batch_descs {
-                        lease.chunks.insert(desc.chunk_id);
-                    }
-                    guard.kernel.retention_root_generation =
-                        guard.kernel.retention_root_generation.saturating_add(1);
-                }
-                // P1-8: Immediately account newly persisted disk chunks in `chunk_physical_sizes`
-                // and `storage_stats.physical_bytes` so concurrent uploads / `put_raw_blob_chunk`
-                // / aborts can never bypass `physical_quota_bytes` (GC decrements cleanly if aborted).
-                let mut newly_recorded: Vec<(ChunkDescriptor, u64)> = Vec::new();
-                for (desc, raw) in batch_new_writes {
-                    let phys_len = raw.len() as u64;
-                    if guard
-                        .chunk_physical_sizes
-                        .insert(desc.chunk_id, phys_len)
-                        .is_none()
+            match &guard.lifecycle {
+                NodeLifecycle::Unlocked(unlocked) => {
+                    if let Some(lease_id) = unlocked.blob_sessions.get(&session).map(|s| s.lease_id)
                     {
-                        guard.storage_stats.physical_bytes =
-                            guard.storage_stats.physical_bytes.saturating_add(phys_len);
+                        let _ = guard.kernel.extend_object_lease_chunks(
+                            lease_id,
+                            batch_descs.iter().map(|d| d.chunk_id()),
+                        );
+                        let mut newly_recorded: Vec<ChunkDescriptor> = Vec::new();
+                        for (desc, raw) in batch_new_writes {
+                            guard.quota.record_chunk(desc.chunk_id(), raw.len() as u64);
+                            newly_recorded.push(desc);
+                        }
+                        if let Ok(unlocked_mut) = guard.unlocked_mut()
+                            && let Some(active) = unlocked_mut.blob_sessions.get_mut(&session)
+                        {
+                            active.tail.drain(..consumed_bytes);
+                            active.chunks.extend(batch_descs);
+                            for desc in newly_recorded {
+                                active
+                                    .staged_dedup
+                                    .insert((desc.index_phase(), desc.fingerprint()), desc.clone());
+                                active.staged_new_chunks.push(desc);
+                            }
+                            active.pending_added_logical = active
+                                .pending_added_logical
+                                .saturating_add(batch_added_logical);
+                        }
+                        None
+                    } else {
+                        Some(NodeError::SessionNotFound)
                     }
-                    newly_recorded.push((desc, phys_len));
                 }
-                if let Some(active) = guard.blob_sessions.get_mut(&session) {
-                    active.tail.drain(..consumed_bytes);
-                    active.chunks.extend(batch_descs);
-                    for (desc, phys_len) in newly_recorded {
-                        active
-                            .staged_dedup
-                            .insert((desc.index_phase, desc.fingerprint), desc.clone());
-                        active.staged_new_chunks.push((desc, phys_len));
-                    }
-                    active.total_logical = active.total_logical.saturating_add(batch_logical);
-                    active.total_physical = active.total_physical.saturating_add(batch_physical);
-                    active.pending_added_logical = active
-                        .pending_added_logical
-                        .saturating_add(batch_added_logical);
-                }
-                None
-            } else {
-                Some(NodeError::SessionNotFound)
+                NodeLifecycle::Uninitialized | NodeLifecycle::Locked => Some(NodeError::Locked),
             }
         };
         if let Some(err) = commit_err {
@@ -2377,8 +2564,14 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if let Some(active) = guard.blob_sessions.remove(&session) {
-            let _ = guard.kernel.release_object_lease(active.lease_id);
+        let lease_id = match &mut guard.lifecycle {
+            NodeLifecycle::Unlocked(unlocked) => {
+                unlocked.blob_sessions.remove(&session).map(|s| s.lease_id)
+            }
+            NodeLifecycle::Uninitialized | NodeLifecycle::Locked => None,
+        };
+        if let Some(id) = lease_id {
+            let _ = guard.kernel.release_object_lease(id);
         }
         Ok(())
     }
@@ -2396,41 +2589,39 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if !guard.unlocked {
-                return Err(NodeError::Locked);
+            let unlocked = guard.unlocked_mut()?;
+            if unlocked
+                .blob_sessions
+                .get(&session)
+                .is_some_and(|s| s.write_in_progress)
+            {
+                return Err(NodeError::Hal(HalError::Busy(
+                    "cannot commit blob session while write_blob_chunk is in progress".into(),
+                )));
             }
-            guard
+            unlocked
                 .blob_sessions
                 .remove(&session)
                 .ok_or(NodeError::SessionNotFound)?
         };
-        let lease_id = active.lease_id;
-        let release_lease = |this: &Self| {
-            if let Ok(mut guard) = this.inner.lock() {
-                let _ = guard.kernel.release_object_lease(lease_id);
-            }
-        };
+        // RAII lease guard: releases `active.lease_id` on ANY early error OR Future cancellation!
+        let mut lease_guard = LeaseReleaseGuard::new(self, active.lease_id);
 
-        let (index_phase, index) = match self.latest_index_key(active.domain) {
-            Ok(pair) => pair,
-            Err(err) => {
-                release_lease(self);
-                return Err(err);
-            }
-        };
+        let (index_phase, index) = self.latest_index_key(active.domain)?;
         let splits = replica_kernel::split_fastcdc(&active.tail);
 
         let mut final_new_writes: Vec<(ChunkDescriptor, Bytes)> = Vec::new();
         let mut final_added_physical: u64 = 0;
         let mut final_added_logical: u64 = 0;
 
-        let seal_res: Result<(), NodeError> = (|| {
+        {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let unlocked = guard.unlocked()?;
             for split in splits {
-                let slice = &active.tail[split.offset..split.offset + split.length];
+                let slice = &active.tail[split.offset()..split.offset() + split.length()];
                 let mut dek = [0u8; 32];
                 let mut nonce_raw = [0u8; 24];
                 self.env.fill_random(&mut dek);
@@ -2445,119 +2636,111 @@ impl LocalNode {
                         active
                             .staged_dedup
                             .get(&(index_phase, fp))
-                            .or_else(|| guard.dedup_index.get(&(active.domain, index_phase, fp)))
+                            .or_else(|| unlocked.dedup_index.get(&(active.domain, index_phase, fp)))
                             .cloned()
                     },
                     dek,
                     ObjectNonce::from_bytes(nonce_raw),
                 )?;
 
-                if let Some(obj) = sealed.new_object {
-                    let raw = Bytes::from(obj.to_canonical_bytes());
-                    let added_physical = raw.len() as u64;
-                    if let Some(quota) = guard.physical_quota_bytes
-                        && guard
-                            .storage_stats
-                            .physical_bytes
-                            .saturating_add(final_added_physical)
-                            .saturating_add(added_physical)
-                            > quota
-                    {
-                        return Err(NodeError::QuotaExceeded);
+                match sealed {
+                    SealedChunk::Fresh { object, descriptor } => {
+                        let raw = Bytes::from(object.to_canonical_bytes());
+                        let added_physical = raw.len() as u64;
+                        guard.quota.check_additional_bytes(
+                            final_added_physical.saturating_add(added_physical),
+                        )?;
+                        final_added_physical = final_added_physical.saturating_add(added_physical);
+                        final_added_logical =
+                            final_added_logical.saturating_add(descriptor.logical_length());
+                        active
+                            .staged_dedup
+                            .insert((index_phase, descriptor.fingerprint()), descriptor.clone());
+                        final_new_writes.push((descriptor.clone(), raw));
+                        active.chunks.push(descriptor);
                     }
-                    final_added_physical = final_added_physical.saturating_add(added_physical);
-                    final_added_logical =
-                        final_added_logical.saturating_add(sealed.descriptor.logical_length);
-                    active.staged_dedup.insert(
-                        (index_phase, sealed.descriptor.fingerprint),
-                        sealed.descriptor.clone(),
-                    );
-                    final_new_writes.push((sealed.descriptor.clone(), raw));
+                    SealedChunk::Deduplicated { descriptor } => {
+                        active.chunks.push(descriptor);
+                    }
                 }
-                active.total_logical = active
-                    .total_logical
-                    .saturating_add(sealed.descriptor.logical_length);
-                active.total_physical = active
-                    .total_physical
-                    .saturating_add(sealed.descriptor.encoded_length.saturating_add(16));
-                active.chunks.push(sealed.descriptor);
             }
-            Ok(())
-        })();
-        if let Err(err) = seal_res {
-            release_lease(self);
-            return Err(err);
         }
 
-        // Persist final tail chunks + durability barrier covering all chunks FIRST!
+        let blob_ref = BlobRef::new(active.domain, active.chunks)?;
+
+        // Persist final tail chunks + durability barrier covering all chunks FIRST, rolling back
+        // newly persisted tail chunks if any write or flush fails!
+        let mut written_tail_ids: Vec<BlobChunkId> = Vec::new();
         for (desc, raw) in &final_new_writes {
-            if let Err(err) = self.store.put_blob_chunk(desc.chunk_id, raw.clone()).await {
-                release_lease(self);
+            if let Err(err) = self
+                .store
+                .put_blob_chunk(desc.chunk_id(), raw.clone())
+                .await
+            {
+                if !written_tail_ids.is_empty() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort rollback of unreferenced tail chunks on put_blob_chunk error"
+                    )]
+                    let _ = self.store.delete_blob_chunks(&written_tail_ids).await;
+                }
                 return Err(err.into());
             }
+            written_tail_ids.push(desc.chunk_id());
         }
         if let Err(err) = self.store.flush_durable().await {
-            release_lease(self);
+            if !written_tail_ids.is_empty() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort rollback of unreferenced tail chunks on flush_durable error"
+                )]
+                let _ = self.store.delete_blob_chunks(&written_tail_ids).await;
+            }
             return Err(err.into());
         }
 
         // Only AFTER flush_durable succeeds: commit in-memory dedup, stats, AND finalize ObjectLease!
-        let blob_ref = BlobRef {
-            domain: active.domain,
-            total_logical_length: active.total_logical,
-            total_physical_length: active.total_physical,
-            chunks: active.chunks,
-        };
         let lease_chunks: BTreeSet<BlobChunkId> = blob_ref.chunk_ids().into_iter().collect();
         let total_added_logical = active
             .pending_added_logical
             .saturating_add(final_added_logical);
-        {
+        let committed_lease = {
             let mut guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            guard.storage_stats.logical_bytes = guard
-                .storage_stats
-                .logical_bytes
-                .saturating_add(total_added_logical);
-            for (desc, _) in active.staged_new_chunks {
-                guard
-                    .dedup_index
-                    .insert((active.domain, desc.index_phase, desc.fingerprint), desc);
+            if !matches!(guard.lifecycle, NodeLifecycle::Unlocked(_))
+                || !guard
+                    .kernel
+                    .replace_object_lease_chunks(active.lease_id, lease_chunks)
+            {
+                return Err(NodeError::Locked);
             }
-            for (desc, raw) in final_new_writes {
-                let phys_len = raw.len() as u64;
-                if guard
-                    .chunk_physical_sizes
-                    .insert(desc.chunk_id, phys_len)
-                    .is_none()
-                {
-                    guard.storage_stats.physical_bytes =
-                        guard.storage_stats.physical_bytes.saturating_add(phys_len);
-                }
-                guard
-                    .dedup_index
-                    .insert((active.domain, desc.index_phase, desc.fingerprint), desc);
+            guard.quota.add_logical_bytes(total_added_logical);
+            for (desc, raw) in &final_new_writes {
+                guard.quota.record_chunk(desc.chunk_id(), raw.len() as u64);
             }
-            if let Some(lease) = guard.kernel.object_leases.get_mut(&lease_id) {
-                lease.chunks = lease_chunks;
-                guard.kernel.retention_root_generation =
-                    guard.kernel.retention_root_generation.saturating_add(1);
-            } else {
-                let (lid, _) = guard.kernel.acquire_object_lease(ObjectLease {
-                    objects: BTreeSet::new(),
-                    chunks: lease_chunks,
-                });
-                return Ok((blob_ref, lid));
+            let unlocked = guard.unlocked_mut()?;
+            for desc in active.staged_new_chunks {
+                unlocked.dedup_index.insert(
+                    (active.domain, desc.index_phase(), desc.fingerprint()),
+                    desc,
+                );
             }
-        }
-        Ok((blob_ref, lease_id))
+            for (desc, _) in final_new_writes {
+                unlocked.dedup_index.insert(
+                    (active.domain, desc.index_phase(), desc.fingerprint()),
+                    desc,
+                );
+            }
+            lease_guard.disarm().ok_or(NodeError::Locked)?
+        };
+        Ok((blob_ref, committed_lease))
     }
 
     /// Reads an arbitrary logical byte range `[offset, offset + len)` by fetching, verifying, and
     /// decrypting ONLY the FastCDC chunks intersecting the requested range, deriving each chunk's
-    /// exact `DomainIndexKey` from its recorded `chunk.index_phase`.
+    /// exact `DomainIndexKey` from its recorded `chunk.index_phase()`.
     pub async fn read_blob_range(
         &self,
         blob: &BlobRef,
@@ -2571,7 +2754,7 @@ impl LocalNode {
         let end = offset
             .checked_add(len)
             .ok_or(KernelError::InvalidBlobRange)?;
-        if end > blob.total_logical_length {
+        if end > blob.total_logical_length() {
             return Err(KernelError::InvalidBlobRange.into());
         }
         if len == 0 {
@@ -2580,10 +2763,10 @@ impl LocalNode {
         let mut fetched = BTreeMap::new();
         let mut needed_phases = BTreeSet::new();
         let mut cursor: u64 = 0;
-        for chunk in &blob.chunks {
+        for chunk in blob.chunks() {
             let chunk_start = cursor;
             let chunk_end = chunk_start
-                .checked_add(chunk.logical_length)
+                .checked_add(chunk.logical_length())
                 .ok_or(KernelError::InvalidBlobRange)?;
             cursor = chunk_end;
 
@@ -2593,13 +2776,13 @@ impl LocalNode {
             let overlap_start = chunk_start.max(offset);
             let overlap_end = chunk_end.min(end);
             if overlap_start < overlap_end {
-                needed_phases.insert(chunk.index_phase);
-                if !fetched.contains_key(&chunk.chunk_id)
-                    && let Some(bytes) = self.store.get_blob_chunk(chunk.chunk_id).await?
+                needed_phases.insert(chunk.index_phase());
+                if !fetched.contains_key(&chunk.chunk_id())
+                    && let Some(bytes) = self.store.get_blob_chunk(chunk.chunk_id()).await?
                 {
                     let obj =
                         CipherObjectV1::from_canonical_bytes(&bytes).map_err(KernelError::from)?;
-                    fetched.insert(chunk.chunk_id, obj);
+                    fetched.insert(chunk.chunk_id(), obj);
                 }
             }
         }
@@ -2608,12 +2791,13 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let _ = guard.unlocked()?;
             let mut map = BTreeMap::new();
             for phase in needed_phases {
-                if let Some(secret) = guard.kernel.phase_secrets.get(&(blob.domain, phase)) {
+                if let Some(secret) = guard.kernel.phase_secret(blob.domain(), phase) {
                     map.insert(
                         phase,
-                        DomainIndexKey::derive_from_phase_secret(blob.domain, secret),
+                        DomainIndexKey::derive_from_phase_secret(blob.domain(), secret),
                     );
                 }
             }
@@ -2644,15 +2828,8 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if !guard.chunk_physical_sizes.contains_key(&id)
-                && let Some(quota) = guard.physical_quota_bytes
-                && guard
-                    .storage_stats
-                    .physical_bytes
-                    .saturating_add(added_physical)
-                    > quota
-            {
-                return Err(NodeError::QuotaExceeded);
+            if !guard.quota.contains(&id) {
+                guard.quota.check_additional_bytes(added_physical)?;
             }
         }
         self.store.put_blob_chunk(id, bytes).await?;
@@ -2661,20 +2838,14 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if guard
-            .chunk_physical_sizes
-            .insert(id, added_physical)
-            .is_none()
-        {
-            guard.storage_stats.physical_bytes = guard
-                .storage_stats
-                .physical_bytes
-                .saturating_add(added_physical);
-        }
+        guard.quota.record_chunk(id, added_physical);
         Ok(())
     }
 
-    pub async fn has_blob_chunks(&self, ids: &[BlobChunkId]) -> Result<Vec<bool>, NodeError> {
+    pub async fn has_blob_chunks(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> Result<BTreeSet<BlobChunkId>, NodeError> {
         Ok(self.store.has_blob_chunks(ids).await?)
     }
 
@@ -2685,7 +2856,7 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        Ok(guard.kernel.domains.get(&domain).cloned())
+        Ok(guard.kernel.domain(domain).cloned())
     }
 
     pub fn list_domains(&self) -> Result<Vec<AccessDomainId>, NodeError> {
@@ -2693,7 +2864,7 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        Ok(guard.kernel.domains.keys().copied().collect())
+        Ok(guard.kernel.domains().keys().copied().collect())
     }
 
     pub fn domain_phase_secret(
@@ -2705,10 +2876,8 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
-        Ok(guard.kernel.phase_secrets.get(&(domain, phase)).cloned())
+        let _ = guard.unlocked()?;
+        Ok(guard.kernel.phase_secret(domain, phase).cloned())
     }
 
     pub fn effective_role(
@@ -2720,13 +2889,13 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        let Some(dom) = guard.kernel.domains.get(&domain) else {
+        let Some(dom) = guard.kernel.domain(domain) else {
             return Ok(None);
         };
         let parent = dom
-            .genesis
-            .parent_domain
-            .and_then(|pid| guard.kernel.domains.get(&pid));
+            .genesis()
+            .parent_domain()
+            .and_then(|pid| guard.kernel.domain(pid));
         Ok(dom.effective_role(user, parent))
     }
 
@@ -2772,13 +2941,10 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        let Some(st) = guard.kernel.users.get(&dev.user) else {
+        let Some(st) = guard.kernel.user(dev.user) else {
             return Ok(None);
         };
-        if !st.is_device_active(dev.device) {
-            return Ok(None);
-        }
-        Ok(st.device_hpke_keys.get(&dev.device).copied())
+        Ok(st.active_device_hpke_key(dev.device))
     }
 
     pub fn all_user_controls(&self) -> Result<Vec<UserControlRecordV1>, NodeError> {
@@ -2787,8 +2953,8 @@ impl LocalNode {
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         let mut out = Vec::new();
-        for st in guard.kernel.users.values() {
-            out.extend(st.records.iter().cloned());
+        for st in guard.kernel.users().values() {
+            out.extend(st.records().iter().cloned());
         }
         Ok(out)
     }
@@ -2803,9 +2969,8 @@ impl LocalNode {
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         Ok(guard
             .kernel
-            .domains
-            .get(&domain)
-            .map(|d| d.control_records.clone())
+            .domain(domain)
+            .map(|d| d.control_records().cloned().collect())
             .unwrap_or_default())
     }
 
@@ -2814,15 +2979,13 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
+        let _ = guard.unlocked()?;
         let mut recs = Vec::new();
-        for ((d, _), obj) in &guard.kernel.objects {
-            if *d == domain {
-                for (rid, (rec, _, _)) in &obj.admitted_records {
-                    let h = obj.causal_height.get(rid).copied().unwrap_or(0);
-                    recs.push((h, *rid, rec.clone()));
+        for (&(d, _), obj) in guard.kernel.objects() {
+            if d == domain {
+                for (&rid, (rec, _, _)) in obj.admitted_records() {
+                    let h = obj.causal_height(rid).unwrap_or(0);
+                    recs.push((h, rid, rec.clone()));
                 }
             }
         }
@@ -2841,11 +3004,9 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
-        for ((d, _), obj) in &guard.kernel.objects {
-            if *d == domain && obj.live_blob_chunks().contains(&chunk) {
+        let _ = guard.unlocked()?;
+        for (&(d, _), obj) in guard.kernel.objects() {
+            if d == domain && obj.live_blob_chunks().contains(&chunk) {
                 return Ok(true);
             }
         }
@@ -2862,27 +3023,23 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
+        let unlocked = guard.unlocked()?;
         let mut users = BTreeSet::new();
-        if let Some(dev) = &guard.local_device {
-            users.insert(dev.user_id);
-        }
-        if let Some(dom) = guard.kernel.domains.get(&domain) {
-            users.insert(dom.genesis.founder);
-            users.insert(dom.current_owner);
-            for &u in dom.members.keys() {
+        users.insert(unlocked.local_device.user_id());
+        if let Some(dom) = guard.kernel.domain(domain) {
+            users.insert(dom.genesis().founder);
+            users.insert(dom.current_owner());
+            for &u in dom.members().keys() {
                 users.insert(u);
             }
-            for rec in &dom.control_records {
+            for rec in dom.control_records() {
                 users.insert(rec.author.user);
             }
         }
         let mut out = Vec::new();
         for u in users {
-            if let Some(st) = guard.kernel.users.get(&u) {
-                out.extend(st.records.iter().cloned());
+            if let Some(st) = guard.kernel.user(u) {
+                out.extend(st.records().iter().cloned());
             }
         }
         Ok(out)
@@ -2897,15 +3054,13 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
+        let _ = guard.unlocked()?;
         let mut out = BTreeSet::new();
-        for ((d, obj_id), obj) in &guard.kernel.objects {
-            if *d != domain {
+        for (&(d, obj_id), obj) in guard.kernel.objects() {
+            if d != domain {
                 continue;
             }
-            if scope_objects.is_some_and(|set| !set.contains(obj_id)) {
+            if scope_objects.is_some_and(|set| !set.contains(&obj_id)) {
                 continue;
             }
             for cid in obj.live_blob_chunks() {
@@ -2923,14 +3078,12 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
+        let _ = guard.unlocked()?;
         let mut ids = BTreeSet::new();
-        for ((d, _), obj) in &guard.kernel.objects {
-            if *d == domain {
-                for rid in obj.admitted_records.keys() {
-                    ids.insert(*rid);
+        for (&(d, _), obj) in guard.kernel.objects() {
+            if d == domain {
+                for &rid in obj.admitted_records().keys() {
+                    ids.insert(rid);
                 }
             }
         }
@@ -2946,14 +3099,12 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
-        for ((d, _), obj) in &guard.kernel.objects {
-            if *d == domain
-                && let Some((signed, pt, scope)) = obj.admitted_records.get(&record_id)
+        let _ = guard.unlocked()?;
+        for (&(d, _), obj) in guard.kernel.objects() {
+            if d == domain
+                && let Some((signed, pt, scope)) = obj.admitted_record(record_id)
             {
-                let h = obj.causal_height.get(&record_id).copied().unwrap_or(0);
+                let h = obj.causal_height(record_id).unwrap_or(0);
                 return Ok(Some((signed.clone(), pt.clone(), *scope, h)));
             }
         }
@@ -2969,19 +3120,17 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
-        let Some(obj) = guard.kernel.objects.get(&(domain, object)) else {
+        let _ = guard.unlocked()?;
+        let Some(obj) = guard.kernel.object(domain, object) else {
             return Ok(Vec::new());
         };
         let mut out: Vec<AdmittedObjectRecord> = obj
-            .admitted_records
+            .admitted_records()
             .iter()
-            .map(|(rid, (rec, pt, scope))| {
-                let h = obj.causal_height.get(rid).copied().unwrap_or(0);
+            .map(|(&rid, (rec, pt, scope))| {
+                let h = obj.causal_height(rid).unwrap_or(0);
                 AdmittedObjectRecord {
-                    record_id: *rid,
+                    record_id: rid,
                     signed: rec.clone(),
                     plaintext: pt.clone(),
                     causal_height: h,
@@ -2999,20 +3148,18 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
-        let limit = usize::from(query.limit.clamp(1, 256));
-        let Some(obj) = guard.kernel.objects.get(&(query.domain, query.object)) else {
-            return Ok(RecordSummaryPage {
-                items: Vec::new(),
-                next_cursor: None,
-                snapshot_rev: guard.snapshot_rev,
-            });
+        let _ = guard.unlocked()?;
+        let limit = usize::from(query.limit.get());
+        let Some(obj) = guard.kernel.object(query.domain, query.object) else {
+            return Ok(RecordSummaryPage::new(
+                Vec::new(),
+                false,
+                guard.snapshot_rev,
+            ));
         };
         let mut items = Vec::new();
         let mut has_more = false;
-        for &rid in &obj.tips {
+        for &rid in obj.tips() {
             if let Some(cur) = query.cursor
                 && rid <= cur
             {
@@ -3022,10 +3169,9 @@ impl LocalNode {
                 has_more = true;
                 break;
             }
-            let height = obj.causal_height.get(&rid).copied().unwrap_or(0);
+            let height = obj.causal_height(rid).unwrap_or(0);
             let scope = obj
-                .admitted_records
-                .get(&rid)
+                .admitted_record(rid)
                 .map_or(RefScope::Object, |(_, _, s)| *s);
             items.push(RecordSummary {
                 record_id: rid,
@@ -3033,16 +3179,7 @@ impl LocalNode {
                 scope,
             });
         }
-        let next_cursor = if has_more {
-            items.last().map(|s| s.record_id)
-        } else {
-            None
-        };
-        Ok(RecordSummaryPage {
-            items,
-            next_cursor,
-            snapshot_rev: guard.snapshot_rev,
-        })
+        Ok(RecordSummaryPage::new(items, has_more, guard.snapshot_rev))
     }
 
     pub fn list_local_works(&self) -> Result<Vec<LocalWorkEntry>, NodeError> {
@@ -3050,7 +3187,7 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        Ok(guard.kernel.local_works.clone())
+        Ok(guard.kernel.local_works().to_vec())
     }
 
     /// Executes ONLY the lock-free resumable Mark step (no physical deletion).
@@ -3067,9 +3204,7 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        if !guard.unlocked {
-            return Err(NodeError::Locked);
-        }
+        let _ = guard.unlocked()?;
         let boot_epoch = guard.boot_epoch;
         Ok(guard
             .kernel
@@ -3091,9 +3226,7 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if !guard.unlocked {
-                return Err(NodeError::Locked);
-            }
+            let _ = guard.unlocked()?;
             let Some(filtered) =
                 guard
                     .kernel
@@ -3101,7 +3234,7 @@ impl LocalNode {
             else {
                 return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
             };
-            (filtered, guard.kernel.retention_root_generation)
+            (filtered, guard.kernel.retention_root_generation())
         };
 
         if !final_reclaimable.is_empty() {
@@ -3113,14 +3246,13 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            guard
-                .dedup_index
-                .retain(|_, desc| !deleted_set.contains(&desc.chunk_id));
+            if let Ok(unlocked) = guard.unlocked_mut() {
+                unlocked
+                    .dedup_index
+                    .retain(|_, desc| !deleted_set.contains(&desc.chunk_id()));
+            }
             for cid in &deleted_set {
-                if let Some(sz) = guard.chunk_physical_sizes.remove(cid) {
-                    guard.storage_stats.physical_bytes =
-                        guard.storage_stats.physical_bytes.saturating_sub(sz);
-                }
+                guard.quota.remove_chunk(cid);
             }
         }
         Ok(GcStepOutcome::Complete {

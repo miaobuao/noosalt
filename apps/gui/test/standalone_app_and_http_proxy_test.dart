@@ -26,7 +26,7 @@ class _RecordingTransport implements HostProcessTransportDelegate {
   Future<LaunchDescriptor> onChildSpawned(
     LaunchedProcessDto launched, {
     OpenTargetDto? initialTarget,
-  }) async => const LaunchDescriptor();
+  }) async => const LaunchNone();
 
   @override
   Future<void> onProcessKilled(BigInt pid) async {}
@@ -66,14 +66,12 @@ class _NoopUiDelegate implements HostUiDelegate {
   @override
   Future<TrustedInviteResult?> showTrustedInvite({
     required String spaceName,
-    required MemberRoleDto requestedRole,
-    String? expectedUserHex,
-    int? maxUses,
+    required GrantableRoleDto requestedRole,
+    required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
     required Future<InvitationCreatedDto> Function(
-      MemberRoleDto role,
-      String? expectedUserHex,
-      int? maxUses,
+      GrantableRoleDto role,
+      GrantAudienceSpecDto audience,
       BigInt? expiresAtUnixSecs,
     )
     onConfirm,
@@ -147,8 +145,11 @@ class _StandaloneTestGateway implements ClientGateway {
       AccountSessionDto(
         accountId: 'acct_agent',
         label: 'Alice',
-        userHex: ownerHex,
-        deviceHex: 'dev_1',
+        identity: const AccountIdentityDto(
+          userHex: ownerHex,
+          deviceHex: 'dev_1',
+        ),
+        nodeState: AccountNodeStateKindDto.open,
         nodeId: BigInt.one,
         createdAtMs: BigInt.one,
       ),
@@ -167,7 +168,7 @@ class _StandaloneTestGateway implements ClientGateway {
       NodeStatusDto(
         nodeId: nodeId,
         storeHex: 'store_1',
-        lockState: LockStateDto.unlocked,
+        identityState: NodeIdentityStateDto.unlocked,
         userHex: ownerHex,
         deviceHex: 'dev_1',
         endpointHex: 'ep_1',
@@ -372,12 +373,12 @@ void main() {
 
           final server = await LocalOriginServer.start(
             process: appProc,
-            isDesktop: false,
+            role: const ChildOriginRole(),
             sdkJsBytes: Uint8List.fromList(utf8.encode('/* sdk */')),
             tokens: const {},
             isDark: false,
             sessionMetaBuilder: () => const {'abiVersion': 1},
-            onRpc: (_, _, _) async => null,
+            onRpc: (_, _, _, {connectionId}) async => null,
             encodeError: (e) => (errorCode: 'Internal', errorMessage: '$e'),
           );
           addTearDown(server.close);
@@ -445,12 +446,12 @@ void main() {
           );
           final unprivServer = await LocalOriginServer.start(
             process: unprivProc,
-            isDesktop: false,
+            role: const ChildOriginRole(),
             sdkJsBytes: Uint8List.fromList(utf8.encode('/* sdk */')),
             tokens: const {},
             isDark: false,
             sessionMetaBuilder: () => const {'abiVersion': 1},
-            onRpc: (_, _, _) async => null,
+            onRpc: (_, _, _, {connectionId}) async => null,
             encodeError: (e) => (errorCode: 'Internal', errorMessage: '$e'),
           );
           addTearDown(unprivServer.close);
@@ -486,6 +487,20 @@ void main() {
         expect(isLoopbackOrUnspecifiedHostLiteral('[::1]'), isTrue);
         expect(isLoopbackOrUnspecifiedHostLiteral('[::ffff:127.0.0.1]'), isTrue);
         expect(isLoopbackOrUnspecifiedHostLiteral('93.184.216.34'), isFalse);
+        expect(
+          () => parseSafeHttpRequest(
+            url: 'https://example.com/a',
+            method: 'CONNECT',
+          ),
+          throwsFormatException,
+        );
+        expect(
+          () => parseSafeHttpRequest(
+            url: 'https://example.com/a',
+            method: 'TRACE',
+          ),
+          throwsFormatException,
+        );
 
         await HttpOverrides.runZoned(() async {
           final headerSeen = <String, String?>{};
@@ -557,12 +572,12 @@ void main() {
 
           final server = await LocalOriginServer.start(
             process: appProc,
-            isDesktop: false,
+            role: const ChildOriginRole(),
             sdkJsBytes: Uint8List.fromList(utf8.encode('/* sdk */')),
             tokens: const {},
             isDark: false,
             sessionMetaBuilder: () => const {'abiVersion': 1},
-            onRpc: (_, _, _) async => null,
+            onRpc: (_, _, _, {connectionId}) async => null,
             encodeError: (e) => (errorCode: 'Internal', errorMessage: '$e'),
           );
           addTearDown(server.close);
@@ -583,12 +598,12 @@ void main() {
               mounts: const [],
               capabilities: const [],
             ),
-            isDesktop: false,
+            role: const ChildOriginRole(),
             sdkJsBytes: Uint8List.fromList(utf8.encode('/* sdk */')),
             tokens: const {},
             isDark: false,
             sessionMetaBuilder: () => const {'abiVersion': 1},
-            onRpc: (_, _, _) async => null,
+            onRpc: (_, _, _, {connectionId}) async => null,
             encodeError: (e) => (errorCode: 'Internal', errorMessage: '$e'),
           );
           targetLocalServerPortOwner = otherServer;

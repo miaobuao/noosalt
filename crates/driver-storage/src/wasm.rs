@@ -4,17 +4,19 @@
 //! - RAII `Drop` guards unconditionally clear JS event handlers and abort unfinished transactions
 //!   (zero WASM Closure UAF on error or cancellation) and close `IdbDatabase` on drop.
 //! - Verifies `tx.durability === "strict"` on every write transaction (fail closed if unsupported).
+//! - `onversionchange` closes the handle AND transitions the mirror to `MirrorState::Closed` so
+//!   subsequent reads/writes/flushes fail closed with `HalError::Closed`.
 //! - `hydrate_mirror` queues readonly KV + blob-key-index requests synchronously on one transaction
 //!   BEFORE awaiting any of them, awaits `tx.oncomplete`, and fails closed on corrupt rows or length
 //!   mismatch. Blob chunk payloads are NEVER hydrated into WASM linear memory at boot; `get_blob_chunk`
 //!   reads individual chunks on-demand from IndexedDB `blob_chunks`.
-//! - Serializes all IDB writes + mirror updates under an async `write_gate` (strict Persist-Before-Commit,
-//!   preventing concurrent `LocalNode`/`FabricKv` write reordering divergence).
+//! - Serializes all IDB writes + mirror updates under an async `write_gate` (strict Persist-Before-Commit).
 //! - Uses `BTreeMap::range` for `O(log N + K)` `scan_range`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;
+use std::num::NonZeroU32;
 use std::ops::Bound;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -43,6 +45,13 @@ const STORE_BLOBS: &str = "blob_chunks";
 const STORE_REGISTRY: &str = "registry";
 const REGISTRY_KEY: &str = "accounts_v1";
 
+struct DbCloseGuard(IdbDatabase);
+impl Drop for DbCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 struct PendingLockClosures {
     _on_grant: Closure<dyn FnMut(JsValue) -> Promise>,
     _on_reject: Closure<dyn FnMut(JsValue)>,
@@ -59,7 +68,8 @@ impl Drop for WebLockCancelGuard {
         if self.armed {
             self.cancelled.set(true);
             if let Ok(mut g) = self.slot.try_borrow_mut()
-                && let Some(Ok(releaser)) = g.value.take()
+                && let OneshotState::Ready(Ok(releaser)) =
+                    std::mem::replace(&mut *g, OneshotState::Consumed)
             {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -72,19 +82,17 @@ impl Drop for WebLockCancelGuard {
 }
 
 struct WebExclusiveLock {
-    releaser: Option<Function>,
+    releaser: Function,
     _request: Promise,
 }
 
 impl Drop for WebExclusiveLock {
     fn drop(&mut self) {
-        if let Some(releaser) = self.releaser.take() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "Drop cannot propagate Web Locks releaser JS exceptions"
-            )]
-            let _ = releaser.call0(&JsValue::UNDEFINED);
-        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "Drop cannot propagate Web Locks releaser JS exceptions"
+        )]
+        let _ = self.releaser.call0(&JsValue::UNDEFINED);
     }
 }
 
@@ -187,7 +195,7 @@ async fn acquire_web_lock(
         }
     };
     Ok(WebExclusiveLock {
-        releaser: Some(releaser),
+        releaser,
         _request: lock_promise,
     })
 }
@@ -199,6 +207,29 @@ struct MemoryMirror {
     blob_ids: BTreeSet<BlobChunkId>,
 }
 
+/// Lifecycle state of the in-memory IDB mirror: transitions to `Closed` on `versionchange` or drop,
+/// making stale reads or silent no-op flushes after database close unrepresentable.
+enum MirrorState {
+    Active(MemoryMirror),
+    Closed,
+}
+
+impl MirrorState {
+    fn active(&self) -> Result<&MemoryMirror, HalError> {
+        match self {
+            Self::Active(m) => Ok(m),
+            Self::Closed => Err(HalError::Closed),
+        }
+    }
+
+    fn active_mut(&mut self) -> Result<&mut MemoryMirror, HalError> {
+        match self {
+            Self::Active(m) => Ok(m),
+            Self::Closed => Err(HalError::Closed),
+        }
+    }
+}
+
 /// Web IndexedDB (`durability: "strict"`) domain-agnostic [`RawStorePort`].
 /// Acquires an exclusive Web Lock per namespace, closes cleanly on `versionchange`,
 /// hydrates on `open(namespace)`, and serializes every batch/blob through strict IDB transactions.
@@ -207,11 +238,14 @@ pub struct WasmIdbRawStore {
     _on_versionchange: SendWrapper<Closure<dyn FnMut(Event)>>,
     _lock: SendWrapper<WebExclusiveLock>,
     write_gate: AsyncMutex<()>,
-    mirror: Arc<Mutex<MemoryMirror>>,
+    mirror: Arc<Mutex<MirrorState>>,
 }
 
 impl Drop for WasmIdbRawStore {
     fn drop(&mut self) {
+        if let Ok(mut guard) = self.mirror.lock() {
+            *guard = MirrorState::Closed;
+        }
         self.db.set_onversionchange(None);
         self.db.close();
     }
@@ -247,12 +281,17 @@ impl WasmIdbRawStore {
         let lock = acquire_web_lock_with_microtask_retry(&lock_name).await?;
         let name = format!("{DB_PREFIX}{namespace}");
         let db = open_idb(&name).await?;
+        let mirror_arc = Arc::new(Mutex::new(MirrorState::Closed));
         let db_for_vc = db.clone();
+        let mirror_for_vc = Arc::clone(&mirror_arc);
         let on_versionchange = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+            if let Ok(mut m) = mirror_for_vc.lock() {
+                *m = MirrorState::Closed;
+            }
             db_for_vc.close();
         });
         db.set_onversionchange(Some(on_versionchange.as_ref().unchecked_ref()));
-        let mirror = match hydrate_mirror(&db).await {
+        let hydrated = match hydrate_mirror(&db).await {
             Ok(m) => m,
             Err(e) => {
                 db.set_onversionchange(None);
@@ -260,12 +299,18 @@ impl WasmIdbRawStore {
                 return Err(e);
             }
         };
+        {
+            let mut m = mirror_arc
+                .lock()
+                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            *m = MirrorState::Active(hydrated);
+        }
         Ok(Self {
             db: SendWrapper::new(db),
             _on_versionchange: SendWrapper::new(on_versionchange),
             _lock: SendWrapper::new(lock),
             write_gate: AsyncMutex::new(()),
-            mirror: Arc::new(Mutex::new(mirror)),
+            mirror: mirror_arc,
         })
     }
 }
@@ -327,7 +372,7 @@ pub async fn destroy_namespace(namespace: &str) -> Result<(), HalError> {
     fut.await
 }
 
-async fn open_registry_idb(root_key: &str) -> Result<IdbDatabase, HalError> {
+async fn open_registry_idb(root_key: &str) -> Result<DbCloseGuard, HalError> {
     let factory = idb_factory()?;
     let name = format!("{REGISTRY_DB_PREFIX}{root_key}");
     let request: IdbOpenDbRequest = factory
@@ -372,23 +417,21 @@ async fn open_registry_idb(root_key: &str) -> Result<IdbDatabase, HalError> {
         _on_success: on_success,
         _on_error: on_error,
     };
-    fut.await
+    Ok(DbCloseGuard(fut.await?))
 }
 
 /// Reads opaque workspace registry bytes from strict IndexedDB under a Web Lock.
 pub async fn read_web_registry(root_key: &str) -> Result<Option<Vec<u8>>, HalError> {
     let lock_name = format!("{REGISTRY_LOCK_PREFIX}{root_key}");
     let _lock = acquire_web_lock(&lock_name, false).await?;
-    let db = open_registry_idb(root_key).await?;
-    let tx = db
+    let db_guard = open_registry_idb(root_key).await?;
+    let tx = db_guard
+        .0
         .transaction_with_str_and_mode(STORE_REGISTRY, IdbTransactionMode::Readonly)
-        .map_err(|_| {
-            db.close();
-            HalError::Store("registry readonly tx failed".into())
-        })?;
-    let (mut tx_guard, tx_done) = observe_tx(tx);
-    let store = tx_guard
-        .tx
+        .map_err(|_| HalError::Store("registry readonly tx failed".into()))?;
+    let observed = ObservedTx::new(tx);
+    let store = observed
+        .tx()
         .object_store(STORE_REGISTRY)
         .map_err(|_| HalError::Store("registry store missing".into()))?;
     let (_req_guard, req_fut) = observe_request(
@@ -397,10 +440,7 @@ pub async fn read_web_registry(root_key: &str) -> Result<Option<Vec<u8>>, HalErr
             .map_err(|_| HalError::Store("registry get failed".into()))?,
     );
     let val = req_fut.await;
-    let tx_res = tx_done.await;
-    tx_guard.finished = true;
-    db.close();
-    tx_res?;
+    observed.finish().await?;
     let js_val = val?;
     if js_val.is_null() || js_val.is_undefined() {
         return Ok(None);
@@ -415,18 +455,16 @@ pub async fn read_web_registry(root_key: &str) -> Result<Option<Vec<u8>>, HalErr
 pub async fn write_web_registry(root_key: &str, bytes: &[u8]) -> Result<(), HalError> {
     let lock_name = format!("{REGISTRY_LOCK_PREFIX}{root_key}");
     let _lock = acquire_web_lock(&lock_name, false).await?;
-    let db = open_registry_idb(root_key).await?;
+    let db_guard = open_registry_idb(root_key).await?;
     let owned = bytes.to_vec();
-    let res = run_strict_write_tx(&db, STORE_REGISTRY, move |tx| {
+    run_strict_write_tx(&db_guard.0, STORE_REGISTRY, move |tx| {
         let store = tx.object_store(STORE_REGISTRY)?;
         let k = JsValue::from_str(REGISTRY_KEY);
         let v = Uint8Array::from(owned.as_slice());
         let _req = store.put_with_key(&v.into(), &k)?;
         Ok(())
     })
-    .await;
-    db.close();
-    res
+    .await
 }
 
 fn encode_kv_idb_key(ns: KvNamespace, key: &[u8]) -> String {
@@ -486,18 +524,53 @@ impl Drop for ReqGuard {
     }
 }
 
-struct TxGuard {
+/// Unified RAII IndexedDB transaction observer: aborts on drop unless `finish()` completes.
+struct ObservedTx {
     tx: IdbTransaction,
-    finished: bool,
+    settled: bool,
+    slot: Rc<RefCell<OneshotState<()>>>,
     _on_complete: Closure<dyn FnMut(Event)>,
     _on_abort: Closure<dyn FnMut(Event)>,
 }
 
-impl Drop for TxGuard {
+impl ObservedTx {
+    fn new(tx: IdbTransaction) -> Self {
+        let slot = Rc::new(RefCell::new(OneshotState::Pending(None)));
+        let slot_ok = Rc::clone(&slot);
+        let on_complete = Closure::<dyn FnMut(Event)>::new(move |_| {
+            resolve_oneshot(&slot_ok, Ok(()));
+        });
+        let slot_err = Rc::clone(&slot);
+        let on_abort = Closure::<dyn FnMut(Event)>::new(move |_| {
+            resolve_oneshot(&slot_err, Err(HalError::Store("idb tx aborted".into())));
+        });
+        tx.set_oncomplete(Some(on_complete.as_ref().unchecked_ref()));
+        tx.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+        Self {
+            tx,
+            settled: false,
+            slot,
+            _on_complete: on_complete,
+            _on_abort: on_abort,
+        }
+    }
+
+    fn tx(&self) -> &IdbTransaction {
+        &self.tx
+    }
+
+    async fn finish(mut self) -> Result<(), HalError> {
+        let res = poll_oneshot(&self.slot).await;
+        self.settled = true;
+        res
+    }
+}
+
+impl Drop for ObservedTx {
     fn drop(&mut self) {
         self.tx.set_oncomplete(None);
         self.tx.set_onabort(None);
-        if !self.finished {
+        if !self.settled {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "idb abort throws if transaction already settled"
@@ -507,39 +580,52 @@ impl Drop for TxGuard {
     }
 }
 
-struct OneshotState<T> {
-    value: Option<Result<T, HalError>>,
-    waker: Option<Waker>,
+/// Strict 3-state single-use oneshot cell: eliminates `(Some(val), Some(waker))` and post-consumption stalls.
+enum OneshotState<T> {
+    Pending(Option<Waker>),
+    Ready(Result<T, HalError>),
+    Consumed,
+}
+
+async fn poll_oneshot<T>(slot: &Rc<RefCell<OneshotState<T>>>) -> Result<T, HalError> {
+    let reader = Rc::clone(slot);
+    poll_fn(move |cx| {
+        let mut guard = reader.borrow_mut();
+        match std::mem::replace(&mut *guard, OneshotState::Consumed) {
+            OneshotState::Ready(val) => Poll::Ready(val),
+            OneshotState::Pending(_) => {
+                *guard = OneshotState::Pending(Some(cx.waker().clone()));
+                Poll::Pending
+            }
+            OneshotState::Consumed => Poll::Ready(Err(HalError::Store(
+                "oneshot polled after completion".into(),
+            ))),
+        }
+    })
+    .await
 }
 
 fn oneshot_pair<T>() -> (
     Rc<RefCell<OneshotState<T>>>,
     impl std::future::Future<Output = Result<T, HalError>>,
 ) {
-    let slot = Rc::new(RefCell::new(OneshotState {
-        value: None,
-        waker: None,
-    }));
+    let slot = Rc::new(RefCell::new(OneshotState::Pending(None)));
     let reader = Rc::clone(&slot);
-    let fut = poll_fn(move |cx| {
-        let mut guard = reader.borrow_mut();
-        if let Some(val) = guard.value.take() {
-            Poll::Ready(val)
-        } else {
-            guard.waker = Some(cx.waker().clone());
-            Poll::Pending
-        }
-    });
+    let fut = async move { poll_oneshot(&reader).await };
     (slot, fut)
 }
 
 fn resolve_oneshot<T>(slot: &Rc<RefCell<OneshotState<T>>>, val: Result<T, HalError>) {
     let waker = {
         let mut guard = slot.borrow_mut();
-        if guard.value.is_none() {
-            guard.value = Some(val);
+        match &mut *guard {
+            OneshotState::Pending(w) => {
+                let waker = w.take();
+                *guard = OneshotState::Ready(val);
+                waker
+            }
+            OneshotState::Ready(_) | OneshotState::Consumed => None,
         }
-        guard.waker.take()
     };
     if let Some(w) = waker {
         w.wake();
@@ -572,34 +658,6 @@ fn observe_request(
             req,
             _on_success: on_success,
             _on_error: on_error,
-        },
-        fut,
-    )
-}
-
-fn observe_tx(
-    tx: IdbTransaction,
-) -> (
-    TxGuard,
-    impl std::future::Future<Output = Result<(), HalError>>,
-) {
-    let (slot, fut) = oneshot_pair::<()>();
-    let slot_ok = Rc::clone(&slot);
-    let on_complete = Closure::<dyn FnMut(Event)>::new(move |_| {
-        resolve_oneshot(&slot_ok, Ok(()));
-    });
-    let slot_err = Rc::clone(&slot);
-    let on_abort = Closure::<dyn FnMut(Event)>::new(move |_| {
-        resolve_oneshot(&slot_err, Err(HalError::Store("idb tx aborted".into())));
-    });
-    tx.set_oncomplete(Some(on_complete.as_ref().unchecked_ref()));
-    tx.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
-    (
-        TxGuard {
-            tx,
-            finished: false,
-            _on_complete: on_complete,
-            _on_abort: on_abort,
         },
         fut,
     )
@@ -670,6 +728,12 @@ async fn open_idb(name: &str) -> Result<IdbDatabase, HalError> {
     fut.await
 }
 
+enum StrictSubmitOutcome {
+    NotStrict,
+    SubmitFailed,
+    Submitted,
+}
+
 async fn run_strict_write_tx(
     db: &IdbDatabase,
     store_name: &str,
@@ -696,25 +760,30 @@ async fn run_strict_write_tx(
         .as_deref()
         == Some("strict");
 
-    let (mut guard, terminal) = observe_tx(tx);
-    let submit_failed = !is_strict || submit(&guard.tx).is_err();
-    if submit_failed {
+    let observed = ObservedTx::new(tx);
+    let outcome = if !is_strict {
+        StrictSubmitOutcome::NotStrict
+    } else if submit(observed.tx()).is_err() {
+        StrictSubmitOutcome::SubmitFailed
+    } else {
+        StrictSubmitOutcome::Submitted
+    };
+    if !matches!(outcome, StrictSubmitOutcome::Submitted) {
         #[expect(
             clippy::let_underscore_must_use,
             reason = "idb abort may throw if transaction already terminated"
         )]
-        let _ = guard.tx.abort();
+        let _ = observed.tx().abort();
     }
-    let res = terminal.await;
-    guard.finished = true;
-    if !is_strict {
-        Err(HalError::Store(
+    let res = observed.finish().await;
+    match outcome {
+        StrictSubmitOutcome::NotStrict => Err(HalError::Store(
             "browser IndexedDB does not support strict durability".into(),
-        ))
-    } else if submit_failed {
-        Err(HalError::Store("idb tx request submission failed".into()))
-    } else {
-        res
+        )),
+        StrictSubmitOutcome::SubmitFailed => {
+            Err(HalError::Store("idb tx request submission failed".into()))
+        }
+        StrictSubmitOutcome::Submitted => res,
     }
 }
 
@@ -729,17 +798,17 @@ async fn hydrate_mirror(db: &IdbDatabase) -> Result<MemoryMirror, HalError> {
             IdbTransactionMode::Readonly,
         )
         .map_err(|_| HalError::Store("idb readonly hydrate tx failed".into()))?;
-    let (mut tx_guard, tx_done) = observe_tx(tx);
+    let observed = ObservedTx::new(tx);
 
     // Queue ALL 3 readonly requests synchronously on `tx` BEFORE awaiting any of them (prevents IDB
     // auto-commit `TransactionInactiveError` in real browsers!). Only blob keys (not payloads) are
     // indexed in RAM so large files never OOM WASM linear memory on boot.
-    let kv_store = tx_guard
-        .tx
+    let kv_store = observed
+        .tx()
         .object_store(STORE_KV)
         .map_err(|_| HalError::Store("kv_store missing".into()))?;
-    let blob_store = tx_guard
-        .tx
+    let blob_store = observed
+        .tx()
         .object_store(STORE_BLOBS)
         .map_err(|_| HalError::Store("blob_chunks missing".into()))?;
 
@@ -762,9 +831,7 @@ async fn hydrate_mirror(db: &IdbDatabase) -> Result<MemoryMirror, HalError> {
     let kv_keys_val = kv_keys_fut.await?;
     let kv_vals_val = kv_vals_fut.await?;
     let blob_keys_val = blob_keys_fut.await?;
-    let tx_res = tx_done.await;
-    tx_guard.finished = true;
-    tx_res?;
+    observed.finish().await?;
 
     let kv_keys = Array::from(&kv_keys_val);
     let kv_vals = Array::from(&kv_vals_val);
@@ -808,9 +875,9 @@ async fn read_blob_chunk_from_idb(
     let tx = db
         .transaction_with_str_and_mode(STORE_BLOBS, IdbTransactionMode::Readonly)
         .map_err(|_| HalError::Store("idb readonly blob tx failed".into()))?;
-    let (mut tx_guard, tx_done) = observe_tx(tx);
-    let store = tx_guard
-        .tx
+    let observed = ObservedTx::new(tx);
+    let store = observed
+        .tx()
         .object_store(STORE_BLOBS)
         .map_err(|_| HalError::Store("blob_chunks missing".into()))?;
     let k = JsValue::from_str(&hex::encode(id.as_bytes()));
@@ -820,9 +887,7 @@ async fn read_blob_chunk_from_idb(
             .map_err(|_| HalError::Store("blob get failed".into()))?,
     );
     let val = req_fut.await?;
-    let tx_res = tx_done.await;
-    tx_guard.finished = true;
-    tx_res?;
+    observed.finish().await?;
     if val.is_null() || val.is_undefined() {
         return Ok(None);
     }
@@ -870,9 +935,21 @@ impl RawStorePort for WasmIdbRawStore {
     fn commit_batch(&self, ops: Vec<KvWriteOp>) -> HalFuture<'_, Result<(), HalError>> {
         let fut = SendWrapper::new(async move {
             if ops.is_empty() {
+                let guard = self
+                    .mirror
+                    .lock()
+                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+                let _ = guard.active()?;
                 return Ok(());
             }
             let _write_guard = self.write_gate.lock().await;
+            {
+                let guard = self
+                    .mirror
+                    .lock()
+                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+                let _ = guard.active()?;
+            }
             let ops_clone = ops.clone();
             run_strict_write_tx(&self.db, STORE_KV, move |tx| {
                 let store = tx.object_store(STORE_KV)?;
@@ -898,13 +975,14 @@ impl RawStorePort for WasmIdbRawStore {
                 .mirror
                 .lock()
                 .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            let mirror = guard.active_mut()?;
             for op in ops {
                 match op {
                     KvWriteOp::Put { ns, key, value } => {
-                        guard.kv.insert((ns, key), value);
+                        mirror.kv.insert((ns, key), value);
                     }
                     KvWriteOp::Delete { ns, key } => {
-                        guard.kv.remove(&(ns, key));
+                        mirror.kv.remove(&(ns, key));
                     }
                 }
             }
@@ -917,6 +995,11 @@ impl RawStorePort for WasmIdbRawStore {
         // Every write already completes a serialized IndexedDB `durability: "strict"` transaction.
         Box::pin(async move {
             let _write_guard = self.write_gate.lock().await;
+            let guard = self
+                .mirror
+                .lock()
+                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            let _ = guard.active()?;
             Ok(())
         })
     }
@@ -928,7 +1011,7 @@ impl RawStorePort for WasmIdbRawStore {
                 .mirror
                 .lock()
                 .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            Ok(guard.kv.get(&(ns, key_owned)).cloned())
+            Ok(guard.active()?.kv.get(&(ns, key_owned)).cloned())
         })
     }
 
@@ -943,9 +1026,10 @@ impl RawStorePort for WasmIdbRawStore {
                 .mirror
                 .lock()
                 .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            let mirror = guard.active()?;
             Ok(keys_owned
                 .into_iter()
-                .map(|k| guard.kv.get(&(ns, k)).cloned())
+                .map(|k| mirror.kv.get(&(ns, k)).cloned())
                 .collect())
         })
     }
@@ -955,14 +1039,15 @@ impl RawStorePort for WasmIdbRawStore {
         ns: KvNamespace,
         range: KeyRange,
         cursor: Option<PageCursor>,
-        limit: u32,
+        limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>> {
         Box::pin(async move {
-            let lim = usize::try_from(limit.max(1)).unwrap_or(1);
+            let lim = usize::try_from(limit.get()).unwrap_or(usize::MAX);
             let guard = self
                 .mirror
                 .lock()
                 .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            let mirror = guard.active()?;
             let start = match &cursor {
                 Some(c) if c.0.as_slice() >= range.prefix.as_slice() => {
                     Bound::Excluded((ns, c.0.clone()))
@@ -971,7 +1056,7 @@ impl RawStorePort for WasmIdbRawStore {
             };
             let mut entries = Vec::new();
             let mut has_more = false;
-            for ((item_ns, k), v) in guard.kv.range((start, Bound::Unbounded)) {
+            for ((item_ns, k), v) in mirror.kv.range((start, Bound::Unbounded)) {
                 if *item_ns != ns || !k.starts_with(&range.prefix) {
                     break;
                 }
@@ -981,21 +1066,20 @@ impl RawStorePort for WasmIdbRawStore {
                 }
                 entries.push((k.clone(), v.clone()));
             }
-            let next_cursor = if has_more {
-                entries.last().map(|(k, _)| PageCursor(k.clone()))
-            } else {
-                None
-            };
-            Ok(KvPage {
-                entries,
-                next_cursor,
-            })
+            Ok(KvPage::new(entries, has_more))
         })
     }
 
     fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>> {
         let fut = SendWrapper::new(async move {
             let _write_guard = self.write_gate.lock().await;
+            {
+                let guard = self
+                    .mirror
+                    .lock()
+                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+                let _ = guard.active()?;
+            }
             let bytes_clone = bytes.clone();
             run_strict_write_tx(&self.db, STORE_BLOBS, move |tx| {
                 let store = tx.object_store(STORE_BLOBS)?;
@@ -1009,7 +1093,7 @@ impl RawStorePort for WasmIdbRawStore {
                 .mirror
                 .lock()
                 .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            guard.blob_ids.insert(id);
+            guard.active_mut()?.blob_ids.insert(id);
             Ok(())
         });
         Box::pin(fut)
@@ -1022,7 +1106,7 @@ impl RawStorePort for WasmIdbRawStore {
                     .mirror
                     .lock()
                     .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-                guard.blob_ids.contains(&id)
+                guard.active()?.blob_ids.contains(&id)
             };
             if !exists {
                 return Ok(None);
@@ -1032,16 +1116,20 @@ impl RawStorePort for WasmIdbRawStore {
         Box::pin(fut)
     }
 
-    fn has_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<Vec<bool>, HalError>> {
+    fn has_blob_chunks(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> HalFuture<'_, Result<BTreeSet<BlobChunkId>, HalError>> {
         let ids_owned = ids.to_vec();
         Box::pin(async move {
             let guard = self
                 .mirror
                 .lock()
                 .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            let mirror = guard.active()?;
             Ok(ids_owned
                 .into_iter()
-                .map(|id| guard.blob_ids.contains(&id))
+                .filter(|id| mirror.blob_ids.contains(id))
                 .collect())
         })
     }
@@ -1050,9 +1138,21 @@ impl RawStorePort for WasmIdbRawStore {
         let ids_owned = ids.to_vec();
         let fut = SendWrapper::new(async move {
             if ids_owned.is_empty() {
+                let guard = self
+                    .mirror
+                    .lock()
+                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+                let _ = guard.active()?;
                 return Ok(());
             }
             let _write_guard = self.write_gate.lock().await;
+            {
+                let guard = self
+                    .mirror
+                    .lock()
+                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+                let _ = guard.active()?;
+            }
             let ids_clone = ids_owned.clone();
             run_strict_write_tx(&self.db, STORE_BLOBS, move |tx| {
                 let store = tx.object_store(STORE_BLOBS)?;
@@ -1067,8 +1167,9 @@ impl RawStorePort for WasmIdbRawStore {
                 .mirror
                 .lock()
                 .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            let mirror = guard.active_mut()?;
             for id in ids_owned {
-                guard.blob_ids.remove(&id);
+                mirror.blob_ids.remove(&id);
             }
             Ok(())
         });
@@ -1081,7 +1182,7 @@ impl RawStorePort for WasmIdbRawStore {
                 .mirror
                 .lock()
                 .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            Ok(guard.blob_ids.iter().copied().collect())
+            Ok(guard.active()?.blob_ids.iter().copied().collect())
         })
     }
 
@@ -1142,7 +1243,7 @@ mod tests {
                 .has_blob_chunks(&[chunk_id, BlobChunkId::from_bytes([0x99; 32])])
                 .await
                 .expect("has_blob_chunks"),
-            vec![true, false]
+            BTreeSet::from([chunk_id])
         );
         assert_eq!(
             store2.list_blob_chunk_ids().await.expect("list ids"),

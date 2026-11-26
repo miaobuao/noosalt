@@ -4,6 +4,8 @@
 //! - P1-10: `FetchChunks` blocks cross-domain blob chunk oracle.
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::collections::BTreeMap;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -11,19 +13,20 @@ use node_substrate::hal::{AlpnId, KeyRange, KvNamespace, RawStorePort};
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobCompressionPolicy,
-    CanonicalSet, DagPolicy, DeviceIdentity, DomainControlOp, DomainControlRecordV1,
-    DomainGenesisV1, DomainVisibility, EndpointId, GrantAudience, HistorySealV1, INVITATION_ALPN,
-    InvitationWireReq, InvitationWireResp, KernelError, LocalNode, MAX_INLINE_SEAL_RECORDS,
-    NodeError, ObjectFlags, ObjectGenesisV1, ObjectNonce, PAIRING_ALPN, PairingWireReq,
-    PairingWireResp, PhaseSecret, RECOVERY_ALPN, RecordBodyV1, RecordContextV1, RecordPayloadV1,
-    RecordPlaintextV1, RecoveryWireReq, RecoveryWireResp, RetentionRef, Role, SignedRecordV1,
-    SpaceId, StorageEpoch, SubkeyClaimV1, TakeoverProof, TypeId, UserControlOp,
-    UserControlRecordV1, UserIdentity, WireValue, WriteGrantId, WriteGrantSpec, WritePolicy,
+    BoundedCanonicalSet, CanonicalSet, CeremonySecret, DagPolicy, DeviceIdentity, DomainControlOp,
+    DomainControlRecordV1, DomainGenesisV1, DomainTopology, DomainVisibility, EndpointId,
+    GrantAudience, GrantableRole, HistorySealV1, INVITATION_ALPN, InlinePayload, InvitationWireReq,
+    InvitationWireResp, KernelError, LocalNode, MAX_INLINE_SEAL_RECORDS, NodeError, ObjectFlags,
+    ObjectGenesisV1, ObjectNonce, PAIRING_ALPN, PairingWireReq, PairingWireResp, PhaseSecret,
+    RECOVERY_ALPN, RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RecoveryWireReq,
+    RecoveryWireResp, RetentionRef, SignedRecordV1, SpaceId, StorageEpoch, SubkeyClaimV1,
+    TakeoverProof, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WireValue,
+    WriteGrantId, WriteGrantSpec, WritePolicy,
 };
 use peer_fabric::{
-    AppendRecordRequest, AreaOfInterest, DomainGenesisSpec, EphemeralClass,
-    EphemeralPublishRequest, FabricEvent, FabricFacade, FabricNode, GossipFrameV1, PeerCaps,
-    StorageClass,
+    AppendRecordRequest, AreaOfInterest, DomainGenesisSpec, EphemeralChannel, EphemeralPayload,
+    EphemeralPublishRequest, EphemeralTarget, FabricEvent, FabricFacade, FabricNode, GossipFrameV1,
+    ObjectScope, PeerCaps, ProtocolFlags, StorageClass,
 };
 
 async fn boot_uninitialized_node(
@@ -50,11 +53,11 @@ async fn boot_uninitialized_node(
     .expect("open uninitialized store");
     let fab = FabricNode::boot(
         Arc::clone(&local),
-        PeerCaps {
-            storage_class: StorageClass::Durable,
-            max_frame_bytes: 256 * 1024,
-            protocol_flags: 1,
-        },
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(256 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
     )
     .await
     .expect("boot uninitialized fabric");
@@ -78,7 +81,7 @@ async fn boot_node(
     Vec<tokio::task::JoinHandle<()>>,
 ) {
     let user = UserIdentity::from_seed(user_seed);
-    let dev = DeviceIdentity::from_seed(user.user_id, dev_seed);
+    let dev = DeviceIdentity::from_seed(user.user_id(), dev_seed);
     let ep = EndpointId::from_bytes(ep_seed);
     let local = LocalNode::boot_from_store(
         dev.clone(),
@@ -93,18 +96,18 @@ async fn boot_node(
         &user,
         0,
         UserControlOp::AuthorizeDevice {
-            device: dev.device_id,
+            device: dev.device_id(),
             hpke_pubkey: dev.hpke_public_key(),
         },
     );
     local.apply_user_control(uc).await.expect("auth self dev");
     let fab = FabricNode::boot(
         Arc::clone(&local),
-        PeerCaps {
-            storage_class: StorageClass::Durable,
-            max_frame_bytes: 256 * 1024,
-            protocol_flags: 1,
-        },
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(256 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
     )
     .await
     .expect("boot fabric");
@@ -130,7 +133,7 @@ async fn recovery_alpn_rejects_unsolicited_cross_user_and_replay_requests() {
             domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![(alice_user.user_id, Role::Owner)],
+            initial_members: BTreeMap::new(),
         })
         .await
         .expect("alice domain");
@@ -138,12 +141,15 @@ async fn recovery_alpn_rejects_unsolicited_cross_user_and_replay_requests() {
     // 1. Unsolicited Start with random secret MUST be rejected fail-closed.
     let stream = bob_local
         .raw_net()
-        .open_raw_stream(alice_ep, AlpnId::from_bytes(RECOVERY_ALPN))
+        .open_raw_stream(
+            alice_ep,
+            AlpnId::try_from_bytes(RECOVERY_ALPN).expect("alpn"),
+        )
         .await
         .expect("open recovery stream");
     let unsolicited = RecoveryWireReq::Start {
-        user: alice_user.user_id,
-        assist_secret: [0x99; 32],
+        user: alice_user.user_id(),
+        assist_secret: CeremonySecret::from_bytes([0x99; 32]),
     };
     stream
         .send_frame(Bytes::from(unsolicited.to_canonical_bytes()))
@@ -163,12 +169,15 @@ async fn recovery_alpn_rejects_unsolicited_cross_user_and_replay_requests() {
     // 2a. Cross-user Start using Bob's UserId MUST be rejected even with the armed secret.
     let stream2 = bob_local
         .raw_net()
-        .open_raw_stream(alice_ep, AlpnId::from_bytes(RECOVERY_ALPN))
+        .open_raw_stream(
+            alice_ep,
+            AlpnId::try_from_bytes(RECOVERY_ALPN).expect("alpn"),
+        )
         .await
         .expect("open recovery stream 2");
     let wrong_user = RecoveryWireReq::Start {
-        user: bob_user.user_id,
-        assist_secret: assist.assist_secret,
+        user: bob_user.user_id(),
+        assist_secret: assist.assist_secret.clone(),
     };
     stream2
         .send_frame(Bytes::from(wrong_user.to_canonical_bytes()))
@@ -221,7 +230,7 @@ async fn invitation_alpn_rejects_forged_claimer_sig_and_accepts_valid_signed_cla
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(1002, 1_700_000_000_000));
 
-    let (alice_user, _alice_dev, alice_ep, _alice_local, alice_fab, alice_tasks) =
+    let (_alice_user, _alice_dev, alice_ep, _alice_local, alice_fab, alice_tasks) =
         boot_node(&hub, &env, [1; 32], [11; 32], [101; 32], [201; 32]).await;
     let (bob_user, bob_dev, bob_ep, bob_local, _bob_fab, bob_tasks) =
         boot_node(&hub, &env, [2; 32], [22; 32], [102; 32], [202; 32]).await;
@@ -235,7 +244,7 @@ async fn invitation_alpn_rejects_forged_claimer_sig_and_accepts_valid_signed_cla
             domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![(alice_user.user_id, Role::Owner)],
+            initial_members: BTreeMap::new(),
         })
         .await
         .expect("alice domain");
@@ -244,9 +253,9 @@ async fn invitation_alpn_rejects_forged_claimer_sig_and_accepts_valid_signed_cla
         .create_invitation(
             domain,
             Some(space),
-            Role::Editor,
-            GrantAudience::Targeted(bob_user.user_id),
-            Some(2_000_000_000),
+            GrantableRole::Editor,
+            GrantAudience::Targeted(bob_user.user_id()),
+            Some(NonZeroU64::new(2_000_000_000).expect("nz")),
             Some("Test Space".into()),
         )
         .await
@@ -259,7 +268,7 @@ async fn invitation_alpn_rejects_forged_claimer_sig_and_accepts_valid_signed_cla
     let forged_req = InvitationWireReq {
         invitation: invitation.clone(),
         claimer_user_controls: bob_local
-            .user_control_records(bob_user.user_id)
+            .user_control_records(bob_user.user_id())
             .expect("uc"),
         claimer_device: bob_dev.device_ref(),
         claimer_endpoint: bob_ep,
@@ -267,7 +276,10 @@ async fn invitation_alpn_rejects_forged_claimer_sig_and_accepts_valid_signed_cla
     };
     let s1 = mallory_local
         .raw_net()
-        .open_raw_stream(alice_ep, AlpnId::from_bytes(INVITATION_ALPN))
+        .open_raw_stream(
+            alice_ep,
+            AlpnId::try_from_bytes(INVITATION_ALPN).expect("alpn"),
+        )
         .await
         .expect("open forged invite stream");
     s1.send_frame(Bytes::from(forged_req.to_canonical_bytes()))
@@ -278,7 +290,7 @@ async fn invitation_alpn_rejects_forged_claimer_sig_and_accepts_valid_signed_cla
     assert!(
         matches!(r1, InvitationWireResp::Rejected { .. }),
         "forged claimer_sig must be rejected (mallory={:?})",
-        mallory_user.user_id
+        mallory_user.user_id()
     );
     s1.close().await;
 
@@ -287,7 +299,7 @@ async fn invitation_alpn_rejects_forged_claimer_sig_and_accepts_valid_signed_cla
     let valid_req = InvitationWireReq {
         invitation,
         claimer_user_controls: bob_local
-            .user_control_records(bob_user.user_id)
+            .user_control_records(bob_user.user_id())
             .expect("uc"),
         claimer_device: bob_dev.device_ref(),
         claimer_endpoint: bob_ep,
@@ -295,7 +307,10 @@ async fn invitation_alpn_rejects_forged_claimer_sig_and_accepts_valid_signed_cla
     };
     let s2 = bob_local
         .raw_net()
-        .open_raw_stream(alice_ep, AlpnId::from_bytes(INVITATION_ALPN))
+        .open_raw_stream(
+            alice_ep,
+            AlpnId::try_from_bytes(INVITATION_ALPN).expect("alpn"),
+        )
         .await
         .expect("open valid invite stream");
     s2.send_frame(Bytes::from(valid_req.to_canonical_bytes()))
@@ -346,11 +361,10 @@ async fn local_node_lock_blocks_reads_without_wiping_master_key_and_unlock_resto
             spec: DomainGenesisV1 {
                 domain,
                 visibility: DomainVisibility::PrivateEncrypted,
-                parent_domain: None,
-                parent_control_anchor: None,
-                founder: user.user_id,
+                topology: DomainTopology::Root,
+                founder: user.user_id(),
             },
-            initial_members: vec![(user.user_id, Role::Owner)],
+            initial_members: BTreeMap::new(),
         },
         &device,
     );
@@ -363,16 +377,15 @@ async fn local_node_lock_blocks_reads_without_wiping_master_key_and_unlock_resto
         .await
         .expect("register phase secret");
 
-    let payload = RecordPayloadV1::Inline(b"classified-record".to_vec());
+    let payload =
+        RecordPayloadV1::Inline(InlinePayload::new(b"classified-record".to_vec()).expect("p"));
     let content_root = payload.content_root();
     let obj_genesis = ObjectGenesisV1 {
         type_id: TypeId::new("core.file@1").expect("type"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-        dag_policy: DagPolicy::Mergeable {
-            max_parents_per_record: 4,
-        },
+        dag_policy: DagPolicy::mergeable(4).expect("cap"),
         flags: ObjectFlags::NONE,
-        creator_user: user.user_id,
+        creator_user: user.user_id(),
         creation_nonce: [4u8; 32],
         initial_content_root: Some(content_root),
     };
@@ -383,19 +396,16 @@ async fn local_node_lock_blocks_reads_without_wiping_master_key_and_unlock_resto
             object: obj_id,
             author: device.device_ref(),
             policy_phase: head,
-            parents: CanonicalSet::default(),
+            parents: BoundedCanonicalSet::default(),
             write_grant: None,
         },
-        &RecordPlaintextV1 {
-            storage_epoch: StorageEpoch::from_unix_ms(1_700_000_000_000),
-            subkey: None,
-            content_root,
-            body: RecordBodyV1::Genesis {
-                spec: obj_genesis,
-                initial_payload: Some(payload),
-            },
-            retained_refs: CanonicalSet::default(),
-        },
+        &RecordPlaintextV1::genesis(
+            StorageEpoch::from_unix_ms(1_700_000_000_000),
+            obj_genesis,
+            Some(payload),
+            BoundedCanonicalSet::default(),
+        )
+        .expect("pt"),
         &phase,
         ObjectNonce::from_bytes([6u8; 24]),
         &device,
@@ -436,8 +446,10 @@ async fn local_node_lock_blocks_reads_without_wiping_master_key_and_unlock_resto
 
     node.unlock().await.expect("unlock node");
     assert_eq!(
-        node.local_device().expect("device after unlock").device_id,
-        device.device_id
+        node.local_device()
+            .expect("device after unlock")
+            .device_id(),
+        device.device_id()
     );
     assert_eq!(
         node.get_sealed_local_kv(b"secret_key")
@@ -470,13 +482,13 @@ async fn fetch_chunks_blocks_cross_domain_chunk_oracle() {
 
     // Share user controls so PeerLink handshake authenticates both sides.
     for uc in alice_local
-        .user_control_records(alice_user.user_id)
+        .user_control_records(alice_user.user_id())
         .expect("a uc")
     {
         bob_local.apply_user_control(uc).await.expect("apply a");
     }
     for uc in bob_local
-        .user_control_records(bob_user.user_id)
+        .user_control_records(bob_user.user_id())
         .expect("b uc")
     {
         alice_local.apply_user_control(uc).await.expect("apply b");
@@ -490,10 +502,7 @@ async fn fetch_chunks_blocks_cross_domain_chunk_oracle() {
             domain: domain_a,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice_user.user_id, Role::Owner),
-                (bob_user.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([(bob_user.user_id(), GrantableRole::Editor)]),
         })
         .await
         .expect("domain A");
@@ -502,7 +511,7 @@ async fn fetch_chunks_blocks_cross_domain_chunk_oracle() {
             domain: domain_b,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![(alice_user.user_id, Role::Owner)],
+            initial_members: BTreeMap::new(),
         })
         .await
         .expect("domain B");
@@ -519,7 +528,7 @@ async fn fetch_chunks_blocks_cross_domain_chunk_oracle() {
         .expect("a secrets")
     {
         bob_local
-            .register_phase_secret(domain_a, cid, PhaseSecret::from_bytes(secret))
+            .register_phase_secret(domain_a, cid, secret)
             .await
             .expect("bob secret a");
     }
@@ -529,7 +538,7 @@ async fn fetch_chunks_blocks_cross_domain_chunk_oracle() {
         |local: &Arc<LocalNode>, fab: &Arc<FabricNode>, domain: AccessDomainId, data: Vec<u8>| {
             let local = Arc::clone(local);
             let fab = Arc::clone(fab);
-            let founder = alice_user.user_id;
+            let founder = alice_user.user_id();
             async move {
                 let sid = local
                     .begin_blob_write(domain, BlobCompressionPolicy::default())
@@ -543,9 +552,7 @@ async fn fetch_chunks_blocks_cross_domain_chunk_oracle() {
                 let spec = ObjectGenesisV1 {
                     type_id: TypeId::new("core.file@1").expect("type"),
                     write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-                    dag_policy: DagPolicy::Mergeable {
-                        max_parents_per_record: 4,
-                    },
+                    dag_policy: DagPolicy::mergeable(4).expect("cap"),
                     flags: ObjectFlags::NONE,
                     creator_user: founder,
                     creation_nonce: *domain.as_bytes(),
@@ -556,11 +563,12 @@ async fn fetch_chunks_blocks_cross_domain_chunk_oracle() {
                         domain,
                         spec,
                         Some(payload),
-                        CanonicalSet::new(vec![RetentionRef::Blob(blob_ref.clone())]),
+                        BoundedCanonicalSet::try_new(vec![RetentionRef::Blob(blob_ref.clone())])
+                            .expect("refs"),
                     )
                     .await
                     .expect("create external obj");
-                blob_ref.chunks[0].chunk_id
+                blob_ref.chunks()[0].chunk_id()
             }
         };
 
@@ -630,11 +638,10 @@ async fn s1_phase_secrets_sealed_at_rest_and_reject_wrong_master_key() {
             spec: DomainGenesisV1 {
                 domain,
                 visibility: DomainVisibility::PrivateEncrypted,
-                parent_domain: None,
-                parent_control_anchor: None,
-                founder: user.user_id,
+                topology: DomainTopology::Root,
+                founder: user.user_id(),
             },
-            initial_members: vec![(user.user_id, Role::Owner)],
+            initial_members: BTreeMap::new(),
         },
         &dev,
     );
@@ -646,11 +653,16 @@ async fn s1_phase_secrets_sealed_at_rest_and_reject_wrong_master_key() {
 
     // Raw WAL scan MUST NOT contain the 32-byte plaintext PhaseSecret anywhere!
     let page = store
-        .scan_range(KvNamespace::Kernel(0), KeyRange::default(), None, 1024)
+        .scan_range(
+            KvNamespace::Kernel(0),
+            KeyRange::default(),
+            None,
+            NonZeroU32::new(1024).expect("nz"),
+        )
         .await
         .expect("scan kernel log");
-    assert!(!page.entries.is_empty());
-    for (_, val) in &page.entries {
+    assert!(!page.entries().is_empty());
+    for (_, val) in page.entries() {
         assert!(
             !val.windows(secret_bytes.len()).any(|w| w == secret_bytes),
             "plaintext PhaseSecret MUST NOT appear in raw KV store"
@@ -699,12 +711,12 @@ async fn s2_all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
         boot_node(&hub, &env, [3; 32], [33; 32], [103; 32], [203; 32]).await;
 
     for uc in bob_local
-        .user_control_records(bob_user.user_id)
+        .user_control_records(bob_user.user_id())
         .expect("b uc")
         .into_iter()
         .chain(
             carol_local
-                .user_control_records(carol_user.user_id)
+                .user_control_records(carol_user.user_id())
                 .expect("c uc"),
         )
     {
@@ -717,11 +729,10 @@ async fn s2_all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
             domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice_user.user_id, Role::Owner),
-                (bob_user.user_id, Role::Manager),
-                (carol_user.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([
+                (bob_user.user_id(), GrantableRole::Manager),
+                (carol_user.user_id(), GrantableRole::Editor),
+            ]),
         })
         .await
         .expect("create domain");
@@ -729,7 +740,7 @@ async fn s2_all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
         .domain_state(domain)
         .expect("d")
         .expect("d")
-        .head;
+        .head();
     let c0_secret = alice_local
         .domain_phase_secret(domain, c0)
         .expect("s")
@@ -760,16 +771,14 @@ async fn s2_all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
     let spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.file@1").expect("t"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-        dag_policy: DagPolicy::Mergeable {
-            max_parents_per_record: 4,
-        },
+        dag_policy: DagPolicy::mergeable(4).expect("cap"),
         flags: ObjectFlags::NONE,
-        creator_user: alice_user.user_id,
+        creator_user: alice_user.user_id(),
         creation_nonce: [7; 32],
         initial_content_root: None,
     };
     let (obj_id, gen_rid) = alice_fab
-        .create_object(domain, spec, None, CanonicalSet::default())
+        .create_object(domain, spec, None, BoundedCanonicalSet::default())
         .await
         .expect("create obj");
 
@@ -778,33 +787,32 @@ async fn s2_all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
         .apply_domain_control(
             domain,
             DomainControlOp::SetMemberRole {
-                user: bob_user.user_id,
-                role: Role::Viewer,
+                user: bob_user.user_id(),
+                role: GrantableRole::Viewer,
             },
         )
         .await
         .expect("downgrade bob");
 
     // Bob attempts to forge a record back-dated to unsealed-looking old phase C0 -> MUST be ClosedPhase!
-    let payload_bob = RecordPayloadV1::Inline(b"bob-backdated-write".to_vec());
+    let payload_bob =
+        RecordPayloadV1::Inline(InlinePayload::new(b"bob-backdated-write".to_vec()).expect("p"));
     let bob_forged = SignedRecordV1::seal_and_sign(
         RecordContextV1 {
             domain,
             object: obj_id,
             author: bob_dev.device_ref(),
             policy_phase: c0,
-            parents: CanonicalSet::singleton(gen_rid),
+            parents: BoundedCanonicalSet::singleton(gen_rid).expect("s"),
             write_grant: None,
         },
-        &RecordPlaintextV1 {
-            storage_epoch: StorageEpoch::from_unix_ms(1_700_000_001_000),
-            subkey: None,
-            content_root: payload_bob.content_root(),
-            body: RecordBodyV1::Append {
-                payload: payload_bob,
-            },
-            retained_refs: CanonicalSet::default(),
-        },
+        &RecordPlaintextV1::append(
+            StorageEpoch::from_unix_ms(1_700_000_001_000),
+            None,
+            payload_bob,
+            BoundedCanonicalSet::default(),
+        )
+        .expect("pt"),
         &c0_secret,
         ObjectNonce::from_bytes([1; 24]),
         &bob_dev,
@@ -825,9 +833,7 @@ async fn s2_all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
         .apply_domain_control(
             domain,
             DomainControlOp::RemoveMember {
-                user: carol_user.user_id,
-                seal_prev_phase: false, // Even if caller passes false, S2 seals all prior phases!
-                sealed_records: CanonicalSet::default(),
+                user: carol_user.user_id(),
             },
         )
         .await
@@ -836,25 +842,24 @@ async fn s2_all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
         .domain_phase_secret(domain, c1)
         .expect("s1")
         .expect("s1");
-    let payload_carol = RecordPayloadV1::Inline(b"carol-backdated-write".to_vec());
+    let payload_carol =
+        RecordPayloadV1::Inline(InlinePayload::new(b"carol-backdated-write".to_vec()).expect("p"));
     let carol_forged = SignedRecordV1::seal_and_sign(
         RecordContextV1 {
             domain,
             object: obj_id,
             author: carol_dev.device_ref(),
             policy_phase: c1,
-            parents: CanonicalSet::singleton(gen_rid),
+            parents: BoundedCanonicalSet::singleton(gen_rid).expect("s"),
             write_grant: None,
         },
-        &RecordPlaintextV1 {
-            storage_epoch: StorageEpoch::from_unix_ms(1_700_000_002_000),
-            subkey: None,
-            content_root: payload_carol.content_root(),
-            body: RecordBodyV1::Append {
-                payload: payload_carol,
-            },
-            retained_refs: CanonicalSet::default(),
-        },
+        &RecordPlaintextV1::append(
+            StorageEpoch::from_unix_ms(1_700_000_002_000),
+            None,
+            payload_carol,
+            BoundedCanonicalSet::default(),
+        )
+        .expect("pt"),
         &c1_secret,
         ObjectNonce::from_bytes([2; 24]),
         &carol_dev,
@@ -889,13 +894,17 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
 
     // Exchange user controls for PeerLink handshakes.
     let all_ucs: Vec<_> = alice_local
-        .user_control_records(alice_user.user_id)
+        .user_control_records(alice_user.user_id())
         .expect("a")
         .into_iter()
-        .chain(bob_local.user_control_records(bob_user.user_id).expect("b"))
+        .chain(
+            bob_local
+                .user_control_records(bob_user.user_id())
+                .expect("b"),
+        )
         .chain(
             carol_local
-                .user_control_records(carol_user.user_id)
+                .user_control_records(carol_user.user_id())
                 .expect("c"),
         )
         .collect();
@@ -912,11 +921,10 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
             domain: parent_dom,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice_user.user_id, Role::Owner),
-                (bob_user.user_id, Role::Editor),
-                (carol_user.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([
+                (bob_user.user_id(), GrantableRole::Editor),
+                (carol_user.user_id(), GrantableRole::Editor),
+            ]),
         })
         .await
         .expect("parent");
@@ -925,11 +933,10 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
             domain: child_dom,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: Some(parent_dom),
-            initial_members: vec![
-                (alice_user.user_id, Role::Owner),
-                (bob_user.user_id, Role::Editor),
-                (carol_user.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([
+                (bob_user.user_id(), GrantableRole::Editor),
+                (carol_user.user_id(), GrantableRole::Editor),
+            ]),
         })
         .await
         .expect("child");
@@ -956,7 +963,7 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
         .domain_state(child_dom)
         .expect("c")
         .expect("c")
-        .head;
+        .head();
     let old_child_secret = *alice_local
         .domain_phase_secret(child_dom, old_child_head)
         .expect("s")
@@ -968,9 +975,7 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
         .apply_domain_control(
             parent_dom,
             DomainControlOp::RemoveMember {
-                user: carol_user.user_id,
-                seal_prev_phase: true,
-                sealed_records: CanonicalSet::default(),
+                user: carol_user.user_id(),
             },
         )
         .await
@@ -996,15 +1001,15 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
     );
 
     // Alice writes a confidential post-revocation record on child_dom.
-    let secret_payload = RecordPayloadV1::Inline(b"post-revocation-top-secret".to_vec());
+    let secret_payload = RecordPayloadV1::Inline(
+        InlinePayload::new(b"post-revocation-top-secret".to_vec()).expect("p"),
+    );
     let spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.file@1").expect("t"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-        dag_policy: DagPolicy::Mergeable {
-            max_parents_per_record: 4,
-        },
+        dag_policy: DagPolicy::mergeable(4).expect("cap"),
         flags: ObjectFlags::NONE,
-        creator_user: alice_user.user_id,
+        creator_user: alice_user.user_id(),
         creation_nonce: [8; 32],
         initial_content_root: Some(secret_payload.content_root()),
     };
@@ -1013,7 +1018,7 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
             child_dom,
             spec,
             Some(secret_payload),
-            CanonicalSet::default(),
+            BoundedCanonicalSet::default(),
         )
         .await
         .expect("create post-revocation obj");
@@ -1083,13 +1088,13 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
         .expect("poll c")
         .expect("snap c");
     assert_eq!(snap_c.phase, peer_fabric::EnrolleePairingPhase::Enrolled);
-    let dev_c_id = dev_c_local.local_device().expect("dev c").device_id;
+    let dev_c_id = dev_c_local.local_device().expect("dev c").device_id();
 
     let pre_retire_head = alice_local
         .domain_state(parent_dom)
         .expect("p")
         .expect("p")
-        .head;
+        .head();
     let pre_retire_secret = *alice_local
         .domain_phase_secret(parent_dom, pre_retire_head)
         .expect("s")
@@ -1102,7 +1107,7 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
         .domain_state(parent_dom)
         .expect("p")
         .expect("p")
-        .head;
+        .head();
     let post_retire_secret = *alice_local
         .domain_phase_secret(parent_dom, post_retire_head)
         .expect("s")
@@ -1114,15 +1119,14 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
         "S3: retire_device MUST rotate PhaseSecret on owned domains"
     );
 
-    let post_retire_payload = RecordPayloadV1::Inline(b"after-device-c-retired".to_vec());
+    let post_retire_payload =
+        RecordPayloadV1::Inline(InlinePayload::new(b"after-device-c-retired".to_vec()).expect("p"));
     let spec2 = ObjectGenesisV1 {
         type_id: TypeId::new("core.file@1").expect("t"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-        dag_policy: DagPolicy::Mergeable {
-            max_parents_per_record: 4,
-        },
+        dag_policy: DagPolicy::mergeable(4).expect("cap"),
         flags: ObjectFlags::NONE,
-        creator_user: alice_user.user_id,
+        creator_user: alice_user.user_id(),
         creation_nonce: [9; 32],
         initial_content_root: Some(post_retire_payload.content_root()),
     };
@@ -1131,7 +1135,7 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
             parent_dom,
             spec2,
             Some(post_retire_payload),
-            CanonicalSet::default(),
+            BoundedCanonicalSet::default(),
         )
         .await
         .expect("post retire obj");
@@ -1200,8 +1204,8 @@ async fn s4_pairing_prevents_post_join_hijack_forged_poll_and_replay_consumption
     // 2. Mallory attempts to hijack the already-bound ceremony with a signed Join -> MUST be Rejected!
     let hijack_join = PairingWireReq::Join {
         ceremony: offer.offer.ceremony,
-        secret: offer.offer.secret,
-        candidate_device: mallory_dev.device_id,
+        secret: offer.offer.secret.clone(),
+        candidate_device: mallory_dev.device_id(),
         candidate_hpke: mallory_dev.hpke_public_key(),
         candidate_endpoint: mallory_ep,
         candidate_sig: PairingWireReq::sign_join(
@@ -1213,7 +1217,10 @@ async fn s4_pairing_prevents_post_join_hijack_forged_poll_and_replay_consumption
     };
     let s1 = mallory_local
         .raw_net()
-        .open_raw_stream(alice_ep, AlpnId::from_bytes(PAIRING_ALPN))
+        .open_raw_stream(
+            alice_ep,
+            AlpnId::try_from_bytes(PAIRING_ALPN).expect("alpn"),
+        )
         .await
         .expect("open hijack");
     s1.send_frame(Bytes::from(hijack_join.to_canonical_bytes()))
@@ -1236,7 +1243,10 @@ async fn s4_pairing_prevents_post_join_hijack_forged_poll_and_replay_consumption
     // 4. Mallory attempts Join AFTER approval -> MUST be Rejected (never returns Approved on Join!).
     let s2 = mallory_local
         .raw_net()
-        .open_raw_stream(alice_ep, AlpnId::from_bytes(PAIRING_ALPN))
+        .open_raw_stream(
+            alice_ep,
+            AlpnId::try_from_bytes(PAIRING_ALPN).expect("alpn"),
+        )
         .await
         .expect("open post-approve hijack");
     s2.send_frame(Bytes::from(hijack_join.to_canonical_bytes()))
@@ -1253,7 +1263,7 @@ async fn s4_pairing_prevents_post_join_hijack_forged_poll_and_replay_consumption
     // 5. Mallory sends Poll impersonating enrollee's device_id but signed by Mallory -> Rejected!
     let forged_poll = PairingWireReq::Poll {
         ceremony: offer.offer.ceremony,
-        secret: offer.offer.secret,
+        secret: offer.offer.secret.clone(),
         candidate_device: snap.device,
         poll_nonce: [0x55; 32],
         candidate_sig: PairingWireReq::sign_poll(
@@ -1265,7 +1275,10 @@ async fn s4_pairing_prevents_post_join_hijack_forged_poll_and_replay_consumption
     };
     let s3 = mallory_local
         .raw_net()
-        .open_raw_stream(alice_ep, AlpnId::from_bytes(PAIRING_ALPN))
+        .open_raw_stream(
+            alice_ep,
+            AlpnId::try_from_bytes(PAIRING_ALPN).expect("alpn"),
+        )
         .await
         .expect("open forged poll");
     s3.send_frame(Bytes::from(forged_poll.to_canonical_bytes()))
@@ -1288,19 +1301,22 @@ async fn s4_pairing_prevents_post_join_hijack_forged_poll_and_replay_consumption
     assert_eq!(enrolled.phase, peer_fabric::EnrolleePairingPhase::Enrolled);
     assert_eq!(
         enrollee_fab.local_user().await.expect("enrolled user"),
-        alice_user.user_id
+        alice_user.user_id()
     );
 
     // 7. Subsequent Poll even with correct secret MUST be rejected (single-use consumed)!
     let s4 = mallory_local
         .raw_net()
-        .open_raw_stream(alice_ep, AlpnId::from_bytes(PAIRING_ALPN))
+        .open_raw_stream(
+            alice_ep,
+            AlpnId::try_from_bytes(PAIRING_ALPN).expect("alpn"),
+        )
         .await
         .expect("open replay poll");
     let replay_poll = PairingWireReq::Poll {
         ceremony: offer.offer.ceremony,
-        secret: offer.offer.secret,
-        candidate_device: mallory_dev.device_id,
+        secret: offer.offer.secret.clone(),
+        candidate_device: mallory_dev.device_id(),
         poll_nonce: [0x66; 32],
         candidate_sig: PairingWireReq::sign_poll(
             &mallory_dev,
@@ -1340,13 +1356,17 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
 
     // Share user controls
     for uc in alice_local
-        .user_control_records(alice_user.user_id)
+        .user_control_records(alice_user.user_id())
         .expect("a")
         .into_iter()
-        .chain(bob_local.user_control_records(bob_user.user_id).expect("b"))
+        .chain(
+            bob_local
+                .user_control_records(bob_user.user_id())
+                .expect("b"),
+        )
         .chain(
             outsider_local
-                .user_control_records(outsider_user.user_id)
+                .user_control_records(outsider_user.user_id())
                 .expect("o"),
         )
     {
@@ -1361,10 +1381,7 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![
-                (alice_user.user_id, Role::Owner),
-                (bob_user.user_id, Role::Editor),
-            ],
+            initial_members: BTreeMap::from([(bob_user.user_id(), GrantableRole::Editor)]),
         })
         .await
         .expect("create domain");
@@ -1388,38 +1405,34 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
     let spec_a = ObjectGenesisV1 {
         type_id: TypeId::new("core.file@1").expect("t"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-        dag_policy: DagPolicy::Mergeable {
-            max_parents_per_record: 4,
-        },
+        dag_policy: DagPolicy::mergeable(4).expect("cap"),
         flags: ObjectFlags::NONE,
-        creator_user: alice_user.user_id,
+        creator_user: alice_user.user_id(),
         creation_nonce: [1; 32],
         initial_content_root: None,
     };
     let (obj_a, _) = alice_fab
-        .create_object(domain, spec_a, None, CanonicalSet::default())
+        .create_object(domain, spec_a, None, BoundedCanonicalSet::default())
         .await
         .expect("obj a");
     let spec_b = ObjectGenesisV1 {
         type_id: TypeId::new("core.file@1").expect("t"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-        dag_policy: DagPolicy::Mergeable {
-            max_parents_per_record: 4,
-        },
+        dag_policy: DagPolicy::mergeable(4).expect("cap"),
         flags: ObjectFlags::NONE,
-        creator_user: alice_user.user_id,
+        creator_user: alice_user.user_id(),
         creation_nonce: [2; 32],
         initial_content_root: None,
     };
     let (_obj_b, rec_b) = alice_fab
-        .create_object(domain, spec_b, None, CanonicalSet::default())
+        .create_object(domain, spec_b, None, BoundedCanonicalSet::default())
         .await
         .expect("obj b");
     // Bob restricts AOI to ONLY obj_a (excluding obj_b!)
     bob_fab
         .set_area_of_interest(AreaOfInterest {
             domain,
-            objects: Some(CanonicalSet::singleton(obj_a)),
+            scope: ObjectScope::Subset(CanonicalSet::singleton(obj_a)),
         })
         .await
         .expect("bob aoi");
@@ -1436,16 +1449,16 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
     );
 
     // --- F-03: Subordinate device unilateral SetManagementHost self-promotion rejected! ---
-    let sub_dev = DeviceIdentity::from_seed(alice_user.user_id, [0x44; 32]);
+    let sub_dev = DeviceIdentity::from_seed(alice_user.user_id(), [0x44; 32]);
     let ucs_len = alice_local
-        .user_control_records(alice_user.user_id)
+        .user_control_records(alice_user.user_id())
         .expect("ucs")
         .len() as u64;
     let auth_sub = UserControlRecordV1::sign(
         &alice_user,
         ucs_len,
         UserControlOp::AuthorizeDevice {
-            device: sub_dev.device_id,
+            device: sub_dev.device_id(),
             hpke_pubkey: sub_dev.hpke_public_key(),
         },
     );
@@ -1457,7 +1470,7 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         &alice_user,
         ucs_len + 1,
         UserControlOp::SetManagementHost {
-            device: alice_dev.device_id,
+            device: alice_dev.device_id(),
         },
     );
     alice_local
@@ -1468,7 +1481,7 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         &sub_dev,
         ucs_len + 2,
         UserControlOp::SetManagementHost {
-            device: sub_dev.device_id,
+            device: sub_dev.device_id(),
         },
     );
     assert!(
@@ -1482,16 +1495,14 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         write_policy: WritePolicy::SubkeyAuthorOnly {
             base: BaseWritePolicy::ManagersOnly,
         },
-        dag_policy: DagPolicy::Mergeable {
-            max_parents_per_record: 4,
-        },
+        dag_policy: DagPolicy::mergeable(4).expect("cap"),
         flags: ObjectFlags::NONE,
-        creator_user: alice_user.user_id,
+        creator_user: alice_user.user_id(),
         creation_nonce: [3; 32],
         initial_content_root: None,
     };
     let (dir_obj, dir_gen) = alice_fab
-        .create_object(domain, subkey_spec, None, CanonicalSet::default())
+        .create_object(domain, subkey_spec, None, BoundedCanonicalSet::default())
         .await
         .expect("subkey dir");
     let grant_id = WriteGrantId::from_bytes([0x66; 32]);
@@ -1501,7 +1512,7 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             DomainControlOp::IssueWriteGrant {
                 grant: WriteGrantSpec {
                     grant_id,
-                    grantee: bob_user.user_id,
+                    grantee: bob_user.user_id(),
                     object: dir_obj,
                 },
             },
@@ -1514,26 +1525,27 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         .expect("gs");
     // Bob tries to mutate ALICE's subkey using his WriteGrant -> MUST be Unauthorized!
     let alice_subkey = SubkeyClaimV1 {
-        owner_user: alice_user.user_id,
+        owner_user: alice_user.user_id(),
         nonce: [0x10; 32],
     };
-    let p_hijack = RecordPayloadV1::Inline(b"hijack-alice-subkey".to_vec());
+    let p_hijack =
+        RecordPayloadV1::Inline(InlinePayload::new(b"hijack-alice-subkey".to_vec()).expect("p"));
     let bob_subkey_attack = SignedRecordV1::seal_and_sign(
         RecordContextV1 {
             domain,
             object: dir_obj,
             author: bob_dev.device_ref(),
             policy_phase: grant_phase,
-            parents: CanonicalSet::singleton(dir_gen),
+            parents: BoundedCanonicalSet::singleton(dir_gen).expect("s"),
             write_grant: Some(grant_id),
         },
-        &RecordPlaintextV1 {
-            storage_epoch: StorageEpoch::from_unix_ms(1_700_000_005_000),
-            subkey: Some(alice_subkey),
-            content_root: p_hijack.content_root(),
-            body: RecordBodyV1::Append { payload: p_hijack },
-            retained_refs: CanonicalSet::default(),
-        },
+        &RecordPlaintextV1::append(
+            StorageEpoch::from_unix_ms(1_700_000_005_000),
+            Some(alice_subkey),
+            p_hijack,
+            BoundedCanonicalSet::default(),
+        )
+        .expect("pt"),
         &grant_secret,
         ObjectNonce::from_bytes([5; 24]),
         &bob_dev,
@@ -1551,14 +1563,14 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
     // --- A5: Retired device GossipFrameV1::Ephemeral MUST be dropped! ---
     let mut alice_events = alice_fab.watch();
     let bob_ucs_len = bob_local
-        .user_control_records(bob_user.user_id)
+        .user_control_records(bob_user.user_id())
         .expect("b ucs")
         .len() as u64;
     let retire_bob = UserControlRecordV1::sign(
         &bob_user,
         bob_ucs_len,
         UserControlOp::RetireDevice {
-            device: bob_dev.device_id,
+            device: bob_dev.device_id(),
         },
     );
     alice_local
@@ -1569,10 +1581,9 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
     let _ = bob_fab
         .publish_ephemeral(EphemeralPublishRequest {
             domain,
-            channel: "chat.typing".into(),
-            class: EphemeralClass::Presence,
-            object: None,
-            payload: b"ghost-typing".to_vec(),
+            channel: EphemeralChannel::new("chat.typing").expect("ch"),
+            target: EphemeralTarget::Presence { object: None },
+            payload: EphemeralPayload::new(b"ghost-typing".to_vec()).expect("p"),
         })
         .await;
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
@@ -1604,27 +1615,27 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         .await
         .expect("d3 fab");
     let d3_dom = AccessDomainId::from_bytes([0x92; 32]);
-    let d3_other = UserIdentity::from_seed([0x59; 32]).user_id;
+    let d3_other = UserIdentity::from_seed([0x59; 32]).user_id();
     d3_fab
         .create_domain(DomainGenesisSpec {
             domain: d3_dom,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![(d3_user.user_id, Role::Owner), (d3_other, Role::Editor)],
+            initial_members: BTreeMap::from([(d3_other, GrantableRole::Editor)]),
         })
         .await
         .expect("d3 dom");
     let d3_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.log@1").expect("t"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-        dag_policy: DagPolicy::AuthorChained { max_parents: 2 },
+        dag_policy: DagPolicy::author_chained(2).expect("cap"),
         flags: ObjectFlags::NONE,
-        creator_user: d3_user.user_id,
+        creator_user: d3_user.user_id(),
         creation_nonce: [0x5A; 32],
         initial_content_root: None,
     };
     let (d3_obj, mut last_rid) = d3_fab
-        .create_object(d3_dom, d3_spec, None, CanonicalSet::default())
+        .create_object(d3_dom, d3_spec, None, BoundedCanonicalSet::default())
         .await
         .expect("d3 obj");
     let total_records = MAX_INLINE_SEAL_RECORDS + 40; // 4136 > 4096!
@@ -1633,24 +1644,19 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             .append_record(AppendRecordRequest {
                 domain: d3_dom,
                 object: d3_obj,
-                parents: CanonicalSet::singleton(last_rid),
+                parents: BoundedCanonicalSet::singleton(last_rid).expect("s"),
                 subkey: None,
-                payload: RecordPayloadV1::Inline((i as u64).to_le_bytes().to_vec()),
-                retained_refs: CanonicalSet::default(),
+                payload: RecordPayloadV1::Inline(
+                    InlinePayload::new((i as u64).to_le_bytes().to_vec()).expect("p"),
+                ),
+                retained_refs: BoundedCanonicalSet::default(),
             })
             .await
             .expect("d3 append");
     }
     // Remove member -> MUST automatically use HistorySealV1::Chunked (SealHistoryChunk)!
     d3_fab
-        .apply_domain_control(
-            d3_dom,
-            DomainControlOp::RemoveMember {
-                user: d3_other,
-                seal_prev_phase: true,
-                sealed_records: CanonicalSet::default(),
-            },
-        )
+        .apply_domain_control(d3_dom, DomainControlOp::RemoveMember { user: d3_other })
         .await
         .expect("d3 remove member with >4096 records");
     let d3_ctrls = d3_local.domain_control_records(d3_dom).expect("d3 ctrls");
@@ -1680,28 +1686,27 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
 
     // --- D6a + D6b + D6c: Order-independent seal eviction, retired-device sealed replay, takeover precedence ---
     let _ = GossipFrameV1::Ephemeral {
-        class: EphemeralClass::Presence,
-        channel: String::new(),
-        object: None,
+        target: EphemeralTarget::Presence { object: None },
+        channel: EphemeralChannel::new("noop").expect("ch"),
         author: alice_dev.device_ref(),
-        payload: Vec::new(),
+        payload: EphemeralPayload::new(Vec::new()).expect("p"),
         signature: node_substrate::Ed25519Signature::from_bytes([0; 64]),
     };
     {
         let u_parent = UserIdentity::from_seed([0xA0; 32]);
-        let d_parent = DeviceIdentity::from_seed(u_parent.user_id, [0xB0; 32]);
+        let d_parent = DeviceIdentity::from_seed(u_parent.user_id(), [0xB0; 32]);
         let u_owner = UserIdentity::from_seed([0xA1; 32]);
-        let d_owner = DeviceIdentity::from_seed(u_owner.user_id, [0xA2; 32]);
+        let d_owner = DeviceIdentity::from_seed(u_owner.user_id(), [0xA2; 32]);
         let u_ed = UserIdentity::from_seed([0xA3; 32]);
-        let d_ed = DeviceIdentity::from_seed(u_ed.user_id, [0xA4; 32]);
+        let d_ed = DeviceIdentity::from_seed(u_ed.user_id(), [0xA4; 32]);
         let u_arb = UserIdentity::from_seed([0xA5; 32]);
-        let d_arb = DeviceIdentity::from_seed(u_arb.user_id, [0xA6; 32]);
+        let d_arb = DeviceIdentity::from_seed(u_arb.user_id(), [0xA6; 32]);
 
         let uc_parent = UserControlRecordV1::sign(
             &u_parent,
             0,
             UserControlOp::AuthorizeDevice {
-                device: d_parent.device_id,
+                device: d_parent.device_id(),
                 hpke_pubkey: d_parent.hpke_public_key(),
             },
         );
@@ -1709,7 +1714,7 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             &u_owner,
             0,
             UserControlOp::AuthorizeDevice {
-                device: d_owner.device_id,
+                device: d_owner.device_id(),
                 hpke_pubkey: d_owner.hpke_public_key(),
             },
         );
@@ -1717,7 +1722,7 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             &u_ed,
             0,
             UserControlOp::AuthorizeDevice {
-                device: d_ed.device_id,
+                device: d_ed.device_id(),
                 hpke_pubkey: d_ed.hpke_public_key(),
             },
         );
@@ -1725,14 +1730,14 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             &u_ed,
             1,
             UserControlOp::RetireDevice {
-                device: d_ed.device_id,
+                device: d_ed.device_id(),
             },
         );
         let uc_arb = UserControlRecordV1::sign(
             &u_arb,
             0,
             UserControlOp::AuthorizeDevice {
-                device: d_arb.device_id,
+                device: d_arb.device_id(),
                 hpke_pubkey: d_arb.hpke_public_key(),
             },
         );
@@ -1749,16 +1754,14 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
                 spec: DomainGenesisV1 {
                     domain: p_dom,
                     visibility: DomainVisibility::PrivateEncrypted,
-                    parent_domain: None,
-                    parent_control_anchor: None,
-                    founder: u_parent.user_id,
+                    topology: DomainTopology::Root,
+                    founder: u_parent.user_id(),
                 },
-                initial_members: vec![
-                    (u_parent.user_id, Role::Owner),
-                    (u_owner.user_id, Role::Editor),
-                    (u_ed.user_id, Role::Editor),
-                    (u_arb.user_id, Role::Manager),
-                ],
+                initial_members: BTreeMap::from([
+                    (u_owner.user_id(), GrantableRole::Editor),
+                    (u_ed.user_id(), GrantableRole::Editor),
+                    (u_arb.user_id(), GrantableRole::Manager),
+                ]),
             },
             &d_parent,
         );
@@ -1773,15 +1776,16 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
                 spec: DomainGenesisV1 {
                     domain: c_dom,
                     visibility: DomainVisibility::PrivateEncrypted,
-                    parent_domain: Some(p_dom),
-                    parent_control_anchor: Some(p0),
-                    founder: u_owner.user_id,
+                    topology: DomainTopology::ManagedChild {
+                        parent_domain: p_dom,
+                        parent_control_anchor: p0,
+                    },
+                    founder: u_owner.user_id(),
                 },
-                initial_members: vec![
-                    (u_owner.user_id, Role::Owner),
-                    (u_ed.user_id, Role::Editor),
-                    (u_arb.user_id, Role::Editor),
-                ],
+                initial_members: BTreeMap::from([
+                    (u_ed.user_id(), GrantableRole::Editor),
+                    (u_arb.user_id(), GrantableRole::Editor),
+                ]),
             },
             &d_owner,
         );
@@ -1803,11 +1807,9 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         let o_spec = ObjectGenesisV1 {
             type_id: TypeId::new("core.file@1").expect("t"),
             write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-            dag_policy: DagPolicy::Mergeable {
-                max_parents_per_record: 4,
-            },
+            dag_policy: DagPolicy::mergeable(4).expect("cap"),
             flags: ObjectFlags::NONE,
-            creator_user: u_owner.user_id,
+            creator_user: u_owner.user_id(),
             creation_nonce: [0xD3; 32],
             initial_content_root: None,
         };
@@ -1818,63 +1820,61 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
                 object: oid,
                 author: d_owner.device_ref(),
                 policy_phase: c0,
-                parents: CanonicalSet::default(),
+                parents: BoundedCanonicalSet::default(),
                 write_grant: None,
             },
-            &RecordPlaintextV1 {
-                storage_epoch: StorageEpoch::from_unix_ms(1_700_000_000_000),
-                subkey: None,
-                content_root: node_substrate::derive_content_hash(&[]),
-                body: RecordBodyV1::Genesis {
-                    spec: o_spec,
-                    initial_payload: None,
-                },
-                retained_refs: CanonicalSet::default(),
-            },
+            &RecordPlaintextV1::genesis(
+                StorageEpoch::from_unix_ms(1_700_000_000_000),
+                o_spec,
+                None,
+                BoundedCanonicalSet::default(),
+            )
+            .expect("pt"),
             &p_sec,
             ObjectNonce::from_bytes([1; 24]),
             &d_owner,
         )
         .expect("r0");
-        let p_in = RecordPayloadV1::Inline(b"sealed-in".to_vec());
+        let p_in = RecordPayloadV1::Inline(InlinePayload::new(b"sealed-in".to_vec()).expect("p"));
         let r_in = SignedRecordV1::seal_and_sign(
             RecordContextV1 {
                 domain: c_dom,
                 object: oid,
                 author: d_ed.device_ref(),
                 policy_phase: c1,
-                parents: CanonicalSet::singleton(r0.record_id()),
+                parents: BoundedCanonicalSet::singleton(r0.record_id()).expect("s"),
                 write_grant: None,
             },
-            &RecordPlaintextV1 {
-                storage_epoch: StorageEpoch::from_unix_ms(1_700_000_001_000),
-                subkey: None,
-                content_root: p_in.content_root(),
-                body: RecordBodyV1::Append { payload: p_in },
-                retained_refs: CanonicalSet::default(),
-            },
+            &RecordPlaintextV1::append(
+                StorageEpoch::from_unix_ms(1_700_000_001_000),
+                None,
+                p_in,
+                BoundedCanonicalSet::default(),
+            )
+            .expect("pt"),
             &p_sec,
             ObjectNonce::from_bytes([2; 24]),
             &d_ed,
         )
         .expect("r_in");
-        let p_out = RecordPayloadV1::Inline(b"unsealed-out".to_vec());
+        let p_out =
+            RecordPayloadV1::Inline(InlinePayload::new(b"unsealed-out".to_vec()).expect("p"));
         let r_out = SignedRecordV1::seal_and_sign(
             RecordContextV1 {
                 domain: c_dom,
                 object: oid,
                 author: d_ed.device_ref(),
                 policy_phase: c1,
-                parents: CanonicalSet::singleton(r_in.record_id()),
+                parents: BoundedCanonicalSet::singleton(r_in.record_id()).expect("s"),
                 write_grant: None,
             },
-            &RecordPlaintextV1 {
-                storage_epoch: StorageEpoch::from_unix_ms(1_700_000_002_000),
-                subkey: None,
-                content_root: p_out.content_root(),
-                body: RecordBodyV1::Append { payload: p_out },
-                retained_refs: CanonicalSet::default(),
-            },
+            &RecordPlaintextV1::append(
+                StorageEpoch::from_unix_ms(1_700_000_002_000),
+                None,
+                p_out,
+                BoundedCanonicalSet::default(),
+            )
+            .expect("pt"),
             &p_sec,
             ObjectNonce::from_bytes([3; 24]),
             &d_ed,
@@ -1890,9 +1890,7 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             0,
             None,
             DomainControlOp::RemoveMember {
-                user: u_owner.user_id,
-                seal_prev_phase: true,
-                sealed_records: CanonicalSet::default(),
+                user: u_owner.user_id(),
             },
             &d_parent,
         );
@@ -1905,14 +1903,15 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             None,
             DomainControlOp::AuthorizeChildTakeover {
                 child_domain: c_dom,
-                target_owner_epoch: 1,
+                target_owner_epoch: NonZeroU64::MIN,
                 base_control: c1,
                 successor: d_arb.device_ref(),
             },
             &d_parent,
         );
         let p2 = p_grant.control_id();
-        let seal_set = CanonicalSet::new(vec![r0.record_id(), r_in.record_id()]);
+        let seal_set =
+            BoundedCanonicalSet::try_new(vec![r0.record_id(), r_in.record_id()]).expect("seal");
         let take_succ = DomainControlRecordV1::sign_with_seal(
             c_dom,
             Some(c1),
@@ -1921,7 +1920,6 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             Some(p2),
             DomainControlOp::ClaimTakeover {
                 proof: TakeoverProof::DesignatedSuccessor,
-                sealed_records: CanonicalSet::default(),
             },
             Some(HistorySealV1::Inline(seal_set.clone())),
             &d_ed,
@@ -1936,7 +1934,6 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
                 proof: TakeoverProof::ParentArbitration {
                     parent_grant_control: p2,
                 },
-                sealed_records: CanonicalSet::default(),
             },
             Some(HistorySealV1::Inline(seal_set)),
             &d_arb,
@@ -2041,15 +2038,15 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             k1.domain_state(c_dom)
                 .expect("d1")
                 .expect("d1")
-                .current_owner,
-            u_arb.user_id
+                .current_owner(),
+            u_arb.user_id()
         );
         assert_eq!(
             k2.domain_state(c_dom)
                 .expect("d2")
                 .expect("d2")
-                .current_owner,
-            u_arb.user_id
+                .current_owner(),
+            u_arb.user_id()
         );
         let k1_ids: Vec<_> = k1
             .object_records(c_dom, oid)

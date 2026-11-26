@@ -9,16 +9,80 @@ use serde::{Deserialize, Serialize};
 use space_vfs::{ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat};
 use tokio::sync::Mutex;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct LocalEntryMeta {
-    kind: VfsNodeKind,
-    size: u64,
+use crate::vfs::SchemaVersionV1;
+
+/// Closed node metadata for local VFS entries: makes non-zero directory sizes and
+/// unsupported `AppendLog` entries unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+enum LocalEntryMeta {
+    Directory,
+    File { size: u64 },
+}
+
+impl LocalEntryMeta {
+    const fn kind(self) -> VfsNodeKind {
+        match self {
+            Self::Directory => VfsNodeKind::Directory,
+            Self::File { .. } => VfsNodeKind::File,
+        }
+    }
+
+    const fn size(self) -> u64 {
+        match self {
+            Self::Directory => 0,
+            Self::File { size } => size,
+        }
+    }
+
+    const fn is_dir(self) -> bool {
+        matches!(self, Self::Directory)
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 struct LocalIndexDoc {
-    schema_version: u64,
-    entries: BTreeMap<String, LocalEntryMeta>,
+    schema_version: SchemaVersionV1,
+    entries: BTreeMap<VfsPath, LocalEntryMeta>,
+}
+
+/// Typed storage partition key preventing cross-partition `:` delimiter collisions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LocalFsPartition {
+    UserLocal,
+    AppLocal {
+        app_id: String,
+    },
+    AppVar {
+        space: SpaceId,
+        source_space: Option<SpaceId>,
+        app_id: String,
+    },
+    Custom(String),
+}
+
+impl LocalFsPartition {
+    fn key_prefix(&self) -> String {
+        match self {
+            Self::UserLocal => "noosalt-localfs-v1".to_owned(),
+            Self::AppLocal { app_id } => format!("noosalt-app-local-v1:{app_id}"),
+            Self::AppVar {
+                space,
+                source_space: Some(src),
+                app_id,
+            } => format!(
+                "noosalt-var-v1:{}:{}:{app_id}",
+                hex::encode(space.as_bytes()),
+                hex::encode(src.as_bytes()),
+            ),
+            Self::AppVar {
+                space,
+                source_space: None,
+                app_id,
+            } => format!("noosalt-var-v1:{}:{app_id}", hex::encode(space.as_bytes()),),
+            Self::Custom(prefix) => prefix.clone(),
+        }
+    }
 }
 
 /// Encrypted device-local VFS backend backing `/local` (package registry, local bindings)
@@ -30,20 +94,29 @@ pub struct LocalFsBackend {
 }
 
 impl LocalFsBackend {
-    pub fn new(fabric: Arc<dyn FabricFacade>, key_prefix: impl Into<String>) -> Self {
+    fn from_partition(fabric: Arc<dyn FabricFacade>, partition: LocalFsPartition) -> Self {
         Self {
             fabric,
-            key_prefix: key_prefix.into(),
+            key_prefix: partition.key_prefix(),
             write_guard: Mutex::new(()),
         }
     }
 
+    pub fn new(fabric: Arc<dyn FabricFacade>, key_prefix: impl Into<String>) -> Self {
+        Self::from_partition(fabric, LocalFsPartition::Custom(key_prefix.into()))
+    }
+
     pub fn for_user_local(fabric: Arc<dyn FabricFacade>) -> Self {
-        Self::new(fabric, "noosalt-localfs-v1")
+        Self::from_partition(fabric, LocalFsPartition::UserLocal)
     }
 
     pub fn for_app_local(fabric: Arc<dyn FabricFacade>, app_id: impl AsRef<str>) -> Self {
-        Self::new(fabric, format!("noosalt-app-local-v1:{}", app_id.as_ref()))
+        Self::from_partition(
+            fabric,
+            LocalFsPartition::AppLocal {
+                app_id: app_id.as_ref().to_owned(),
+            },
+        )
     }
 
     pub fn for_app_var(
@@ -57,22 +130,17 @@ impl LocalFsBackend {
     pub fn for_app_var_scoped(
         fabric: Arc<dyn FabricFacade>,
         space: SpaceId,
-        source_space_hex: Option<&str>,
+        source_space: Option<SpaceId>,
         app_id: impl AsRef<str>,
     ) -> Self {
-        let key_prefix = match source_space_hex {
-            Some(src) => format!(
-                "noosalt-var-v1:{}:{src}:{}",
-                hex::encode(space.as_bytes()),
-                app_id.as_ref()
-            ),
-            None => format!(
-                "noosalt-var-v1:{}:{}",
-                hex::encode(space.as_bytes()),
-                app_id.as_ref()
-            ),
-        };
-        Self::new(fabric, key_prefix)
+        Self::from_partition(
+            fabric,
+            LocalFsPartition::AppVar {
+                space,
+                source_space,
+                app_id: app_id.as_ref().to_owned(),
+            },
+        )
     }
 
     fn index_record_key(&self) -> Vec<u8> {
@@ -91,12 +159,16 @@ impl LocalFsBackend {
             .await
             .map_err(|e| VfsError::Backend(e.to_string()))?;
         let Some(bytes) = raw else {
-            return Ok(LocalIndexDoc {
-                schema_version: 1,
-                entries: BTreeMap::new(),
-            });
+            return Ok(LocalIndexDoc::default());
         };
-        serde_json::from_slice(&bytes).map_err(|e| VfsError::Backend(e.to_string()))
+        let doc: LocalIndexDoc =
+            serde_json::from_slice(&bytes).map_err(|e| VfsError::Backend(e.to_string()))?;
+        if doc.entries.contains_key(&VfsPath::root()) {
+            return Err(VfsError::Backend(
+                "corrupt local fs index contains root entry".into(),
+            ));
+        }
+        Ok(doc)
     }
 
     async fn save_index(&self, doc: &LocalIndexDoc) -> Result<(), VfsError> {
@@ -119,17 +191,11 @@ impl LocalFsBackend {
         let mut changed = false;
         for seg in dir.segments() {
             cur = cur.join_segment(seg)?;
-            match index.entries.get(cur.as_str()) {
-                Some(meta) if meta.kind == VfsNodeKind::Directory => {}
+            match index.entries.get(&cur) {
+                Some(meta) if meta.is_dir() => {}
                 Some(_) => return Err(VfsError::NotADirectory),
                 None => {
-                    index.entries.insert(
-                        cur.as_str().to_owned(),
-                        LocalEntryMeta {
-                            kind: VfsNodeKind::Directory,
-                            size: 0,
-                        },
-                    );
+                    index.entries.insert(cur.clone(), LocalEntryMeta::Directory);
                     changed = true;
                 }
             }
@@ -147,32 +213,23 @@ impl LocalFsBackend {
         }
         let _guard = self.write_guard.lock().await;
         let mut index = self.load_index().await?;
-        let keys_to_remove: Vec<(String, VfsNodeKind)> = index
+        let keys_to_remove: Vec<(VfsPath, LocalEntryMeta)> = index
             .entries
             .iter()
-            .filter_map(|(k, meta)| {
-                let kp = VfsPath::parse(k).ok()?;
-                if kp.strip_prefix(path).is_some() {
-                    Some((k.clone(), meta.kind))
-                } else {
-                    None
-                }
-            })
+            .filter_map(|(kp, meta)| kp.strip_prefix(path).map(|_| (kp.clone(), *meta)))
             .collect();
         if keys_to_remove.is_empty() {
             return Ok(());
         }
-        for (raw_key, kind) in keys_to_remove {
-            if kind != VfsNodeKind::Directory
-                && let Ok(entry_path) = VfsPath::parse(&raw_key)
-            {
+        for (entry_path, meta) in keys_to_remove {
+            if !meta.is_dir() {
                 let key = self.entry_record_key(&entry_path);
                 self.fabric
                     .local_kv_delete(&key)
                     .await
                     .map_err(|e| VfsError::Backend(e.to_string()))?;
             }
-            index.entries.remove(&raw_key);
+            index.entries.remove(&entry_path);
         }
         self.save_index(&index).await
     }
@@ -195,11 +252,11 @@ impl VfsBackend for LocalFsBackend {
                 });
             }
             let index = self.load_index().await?;
-            let meta = index.entries.get(path.as_str()).ok_or(VfsError::NotFound)?;
+            let meta = index.entries.get(path).copied().ok_or(VfsError::NotFound)?;
             Ok(VfsStat {
                 path: path.clone(),
-                kind: meta.kind,
-                size: meta.size,
+                kind: meta.kind(),
+                size: meta.size(),
                 readonly: false,
                 version_hex: None,
                 resource_hex: None,
@@ -217,23 +274,22 @@ impl VfsBackend for LocalFsBackend {
         Box::pin(async move {
             let index = self.load_index().await?;
             if !path.is_root() {
-                let meta = index.entries.get(path.as_str()).ok_or(VfsError::NotFound)?;
-                if meta.kind != VfsNodeKind::Directory {
+                let meta = index.entries.get(path).copied().ok_or(VfsError::NotFound)?;
+                if !meta.is_dir() {
                     return Err(VfsError::NotADirectory);
                 }
             }
             let mut out = Vec::new();
-            for (raw_child, meta) in &index.entries {
-                if let Ok(child_path) = VfsPath::parse(raw_child)
-                    && let Some(rel) = child_path.strip_prefix(path)
+            for (child_path, &meta) in &index.entries {
+                if let Some(rel) = child_path.strip_prefix(path)
                     && !rel.is_root()
                     && rel.segments().count() == 1
-                    && let Some(name) = rel.segments().next()
+                    && let Some(name) = rel.file_segment()
                 {
                     out.push(VfsDirEntry {
-                        name: name.to_owned(),
-                        kind: meta.kind,
-                        size: meta.size,
+                        name,
+                        kind: meta.kind(),
+                        size: meta.size(),
                         readonly: false,
                         version_hex: None,
                         resource_hex: None,
@@ -254,8 +310,8 @@ impl VfsBackend for LocalFsBackend {
                 return Err(VfsError::IsADirectory);
             }
             let index = self.load_index().await?;
-            let meta = index.entries.get(path.as_str()).ok_or(VfsError::NotFound)?;
-            if meta.kind == VfsNodeKind::Directory {
+            let meta = index.entries.get(path).copied().ok_or(VfsError::NotFound)?;
+            if meta.is_dir() {
                 return Err(VfsError::IsADirectory);
             }
             let key = self.entry_record_key(path);
@@ -282,14 +338,14 @@ impl VfsBackend for LocalFsBackend {
             if let Some(parent) = path.parent()
                 && !parent.is_root()
             {
-                match index.entries.get(parent.as_str()) {
-                    Some(meta) if meta.kind == VfsNodeKind::Directory => {}
+                match index.entries.get(&parent) {
+                    Some(meta) if meta.is_dir() => {}
                     Some(_) => return Err(VfsError::NotADirectory),
                     None => return Err(VfsError::NotFound),
                 }
             }
-            if let Some(existing) = index.entries.get(path.as_str())
-                && existing.kind == VfsNodeKind::Directory
+            if let Some(existing) = index.entries.get(path)
+                && existing.is_dir()
             {
                 return Err(VfsError::IsADirectory);
             }
@@ -299,9 +355,8 @@ impl VfsBackend for LocalFsBackend {
                 .await
                 .map_err(|e| VfsError::Backend(e.to_string()))?;
             index.entries.insert(
-                path.as_str().to_owned(),
-                LocalEntryMeta {
-                    kind: VfsNodeKind::File,
+                path.clone(),
+                LocalEntryMeta::File {
                     size: data.len() as u64,
                 },
             );
@@ -319,22 +374,18 @@ impl VfsBackend for LocalFsBackend {
             if let Some(parent) = path.parent()
                 && !parent.is_root()
             {
-                match index.entries.get(parent.as_str()) {
-                    Some(meta) if meta.kind == VfsNodeKind::Directory => {}
+                match index.entries.get(&parent) {
+                    Some(meta) if meta.is_dir() => {}
                     Some(_) => return Err(VfsError::NotADirectory),
                     None => return Err(VfsError::NotFound),
                 }
             }
-            if index.entries.contains_key(path.as_str()) {
+            if index.entries.contains_key(path) {
                 return Err(VfsError::AlreadyExists);
             }
-            index.entries.insert(
-                path.as_str().to_owned(),
-                LocalEntryMeta {
-                    kind: VfsNodeKind::Directory,
-                    size: 0,
-                },
-            );
+            index
+                .entries
+                .insert(path.clone(), LocalEntryMeta::Directory);
             self.save_index(&index).await
         })
     }
@@ -346,18 +397,12 @@ impl VfsBackend for LocalFsBackend {
             }
             let _guard = self.write_guard.lock().await;
             let mut index = self.load_index().await?;
-            let meta = index
-                .entries
-                .get(path.as_str())
-                .cloned()
-                .ok_or(VfsError::NotFound)?;
-            if meta.kind == VfsNodeKind::Directory {
-                let has_child = index.entries.keys().any(|k| {
-                    k != path.as_str()
-                        && VfsPath::parse(k)
-                            .ok()
-                            .is_some_and(|kp| kp.strip_prefix(path).is_some())
-                });
+            let meta = index.entries.get(path).copied().ok_or(VfsError::NotFound)?;
+            if meta.is_dir() {
+                let has_child = index
+                    .entries
+                    .keys()
+                    .any(|kp| kp != path && kp.strip_prefix(path).is_some());
                 if has_child {
                     return Err(VfsError::InvalidInput("directory not empty".into()));
                 }
@@ -368,7 +413,7 @@ impl VfsBackend for LocalFsBackend {
                     .await
                     .map_err(|e| VfsError::Backend(e.to_string()))?;
             }
-            index.entries.remove(path.as_str());
+            index.entries.remove(path);
             self.save_index(&index).await
         })
     }
@@ -393,31 +438,26 @@ impl VfsBackend for LocalFsBackend {
             if let Some(parent) = to.parent()
                 && !parent.is_root()
             {
-                match index.entries.get(parent.as_str()) {
-                    Some(meta) if meta.kind == VfsNodeKind::Directory => {}
+                match index.entries.get(&parent) {
+                    Some(meta) if meta.is_dir() => {}
                     Some(_) => return Err(VfsError::NotADirectory),
                     None => return Err(VfsError::NotFound),
                 }
             }
-            if !index.entries.contains_key(from.as_str()) {
+            if !index.entries.contains_key(from) {
                 return Err(VfsError::NotFound);
             }
             let moving: Vec<(VfsPath, VfsPath, LocalEntryMeta)> = index
                 .entries
                 .iter()
-                .filter_map(|(k, meta)| {
-                    let old_p = VfsPath::parse(k).ok()?;
+                .filter_map(|(old_p, &meta)| {
                     let rel = old_p.strip_prefix(from)?;
-                    let new_p = if rel.is_root() {
-                        to.clone()
-                    } else {
-                        to.join(rel.as_str().trim_start_matches('/')).ok()?
-                    };
-                    Some((old_p, new_p, meta.clone()))
+                    let new_p = to.join_path(&rel);
+                    Some((old_p.clone(), new_p, meta))
                 })
                 .collect();
             for (old_p, new_p, meta) in &moving {
-                if meta.kind != VfsNodeKind::Directory {
+                if !meta.is_dir() {
                     let old_key = self.entry_record_key(old_p);
                     if let Some(bytes) = self
                         .fabric
@@ -436,10 +476,10 @@ impl VfsBackend for LocalFsBackend {
                         .await
                         .map_err(|e| VfsError::Backend(e.to_string()))?;
                 }
-                index.entries.remove(old_p.as_str());
+                index.entries.remove(old_p);
             }
             for (_, new_p, meta) in moving {
-                index.entries.insert(new_p.as_str().to_owned(), meta);
+                index.entries.insert(new_p, meta);
             }
             self.save_index(&index).await
         })

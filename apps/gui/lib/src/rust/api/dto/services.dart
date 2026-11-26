@@ -7,22 +7,34 @@ import '../../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
+
+class BinaryAttachmentDto {
+  final String key;
+  final Uint8List payload;
+
+  const BinaryAttachmentDto({required this.key, required this.payload});
+
+  @override
+  int get hashCode => key.hashCode ^ payload.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BinaryAttachmentDto &&
+          runtimeType == other.runtimeType &&
+          key == other.key &&
+          payload == other.payload;
+}
 
 class ServiceCallResponseDto {
   final String resultJson;
-  final Uint8List? binaryPayload;
-  final String? binaryKey;
+  final BinaryAttachmentDto? binary;
 
-  const ServiceCallResponseDto({
-    required this.resultJson,
-    this.binaryPayload,
-    this.binaryKey,
-  });
+  const ServiceCallResponseDto({required this.resultJson, this.binary});
 
   @override
-  int get hashCode =>
-      resultJson.hashCode ^ binaryPayload.hashCode ^ binaryKey.hashCode;
+  int get hashCode => resultJson.hashCode ^ binary.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -30,8 +42,7 @@ class ServiceCallResponseDto {
       other is ServiceCallResponseDto &&
           runtimeType == other.runtimeType &&
           resultJson == other.resultJson &&
-          binaryPayload == other.binaryPayload &&
-          binaryKey == other.binaryKey;
+          binary == other.binary;
 }
 
 class ServiceConnectionInfoDto {

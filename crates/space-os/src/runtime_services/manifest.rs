@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -7,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use space_vfs::{
     MemoryBackend, Namespace, SubtreeBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath,
 };
+
+use crate::vfs::SchemaVersionV1;
 
 pub const PKG_DESKTOP: &str = "com.noosalt.desktop";
 pub const PKG_FILES: &str = "com.noosalt.files";
@@ -103,10 +106,6 @@ const RESERVED_APP_PREFIXES: &[&str] = &[
     "/sys", "/local", "/home", "/open", "/app", "/var", "/dev", "/spaces", "/domains",
 ];
 
-fn default_schema_version() -> u64 {
-    1
-}
-
 fn default_builder_contract() -> String {
     CONTRACT_BUILDER_STATIC.to_owned()
 }
@@ -199,7 +198,7 @@ pub enum UnitTrigger {
         mount: String,
     },
     Timer {
-        interval_secs: u64,
+        interval_secs: NonZeroU64,
     },
     Topic {
         topic: String,
@@ -279,8 +278,8 @@ pub struct AppBuildSpec {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AppManifest {
-    #[serde(default = "default_schema_version")]
-    pub schema_version: u64,
+    #[serde(default)]
+    pub schema_version: SchemaVersionV1,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -404,12 +403,6 @@ impl AppManifest {
             return Err(VfsError::PermissionDenied);
         }
 
-        if self.schema_version != 1 {
-            return Err(VfsError::InvalidInput(format!(
-                "unsupported manifest schema_version {}",
-                self.schema_version
-            )));
-        }
         let trimmed_id = self.id.trim();
         if !trimmed_id.is_empty() && trimmed_id != expected_id {
             return Err(VfsError::InvalidInput(format!(
@@ -582,13 +575,7 @@ impl AppManifest {
                             ));
                         }
                     }
-                    UnitTrigger::Timer { interval_secs } => {
-                        if *interval_secs == 0 {
-                            return Err(VfsError::InvalidInput(
-                                "timer trigger interval_secs must be > 0".into(),
-                            ));
-                        }
-                    }
+                    UnitTrigger::Timer { .. } => {}
                     UnitTrigger::Topic { topic } => {
                         let normalized = topic.trim().to_owned();
                         validate_event_topic(&normalized, true)?;
@@ -818,13 +805,9 @@ fn collect_tree_file_paths<'a>(
         let mut entries = backend.readdir(dir).await?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         for entry in entries {
-            let child_full = if dir.is_root() {
-                VfsPath::parse(&format!("/{}", entry.name))?
-            } else {
-                dir.join_segment(&entry.name)?
-            };
+            let child_full = dir.join_validated_segment(&entry.name);
             let child_rel = if prefix.is_empty() {
-                entry.name
+                entry.name.into_string()
             } else {
                 format!("{prefix}/{}", entry.name)
             };
@@ -883,7 +866,7 @@ pub async fn build_app_sandboxed(
         let mut entries = build_ns.readdir(&cur).await?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         for entry in entries {
-            let src_child = cur.join_segment(&entry.name)?;
+            let src_child = cur.join_validated_segment(&entry.name);
             let rel = src_child
                 .strip_prefix(&VfsPath::parse("/src")?)
                 .ok_or(VfsError::InvalidPath)?;

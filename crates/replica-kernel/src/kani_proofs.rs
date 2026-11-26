@@ -13,21 +13,22 @@
 use std::collections::BTreeSet;
 
 use protocol_core::{
-    AccessDomainId, BlobChunkId, BlobCompressionV1, ChunkFingerprint, DomainControlId, ObjectNonce,
-    RecordId, WireValue,
+    AccessDomainId, BlobChunkId, BlobCompressionV1, ChunkFingerprint, ChunkLogicalLen,
+    DomainControlId, ObjectNonce, RecordId, WireValue,
 };
 
 use crate::blob::{
-    ChunkDescriptor, CipherHeaderV1, CipherKind, compute_chunk_overlap, verify_chunk_header_binding,
+    ChunkDescriptor, ChunkEncoding, ChunkKey, CipherHeaderV1, CipherKind, compute_chunk_overlap,
+    verify_chunk_header_binding,
 };
 use crate::causal::{
     DagPolicy, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, ObjectFlags, RetentionPin, WritePolicy,
     merge_retention_pin_ttl,
 };
-use crate::domain::{Role, TakeoverProof};
+use crate::domain::{GrantableRole, Role, TakeoverProof};
 
 /// 1. Proves canonical bijection (zero signature malleability), zero panic, and hard parent bounds
-/// across L1 wire types (`DagPolicy`, `WritePolicy`, `Role`, `ObjectFlags`, `TakeoverProof`).
+/// across L1 wire types (`DagPolicy`, `WritePolicy`, `Role`, `GrantableRole`, `ObjectFlags`, `TakeoverProof`).
 #[kani::proof]
 #[kani::unwind(8)]
 fn wire_types_canonical_bijection_and_bounds() {
@@ -42,12 +43,12 @@ fn wire_types_canonical_bijection_and_bounds() {
             DagPolicy::Mergeable {
                 max_parents_per_record,
             } => {
-                assert!(max_parents_per_record >= 1);
-                assert!(max_parents_per_record <= MAX_MERGEABLE_PARENTS);
+                assert!(max_parents_per_record.get() >= 1);
+                assert!(max_parents_per_record.get() <= MAX_MERGEABLE_PARENTS);
             }
             DagPolicy::AuthorChained { max_parents } => {
-                assert!(max_parents >= 1);
-                assert!(max_parents <= MAX_LOG_PARENTS);
+                assert!(max_parents.get() >= 1);
+                assert!(max_parents.get() <= MAX_LOG_PARENTS);
             }
         }
     }
@@ -58,9 +59,28 @@ fn wire_types_canonical_bijection_and_bounds() {
     if let Ok(role) = Role::from_canonical_bytes(slice) {
         assert_eq!(role.to_canonical_bytes().as_slice(), slice);
     }
+    if let Ok(grole) = GrantableRole::from_canonical_bytes(slice) {
+        assert_eq!(grole.to_canonical_bytes().as_slice(), slice);
+        assert_ne!(grole.as_role(), Role::Owner);
+    }
     if let Ok(flags) = ObjectFlags::from_canonical_bytes(slice) {
         assert_eq!(flags.to_canonical_bytes().as_slice(), slice);
+        assert_eq!(flags.bits() & !ObjectFlags::VALID_MASK, 0);
     }
+    if let Ok(tp) = TakeoverProof::from_canonical_bytes(slice) {
+        assert_eq!(tp.to_canonical_bytes().as_slice(), slice);
+    }
+}
+
+/// 1b. Proves canonical bijection of unified `TakeoverProof` over full 36-byte untrusted input
+/// (ensuring zero signature malleability and unrepresentable unilateral Path A proofs).
+#[kani::proof]
+#[kani::unwind(38)]
+fn takeover_proof_canonical_bijection() {
+    let buf: [u8; 36] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+    let slice = &buf[..len];
     if let Ok(tp) = TakeoverProof::from_canonical_bytes(slice) {
         assert_eq!(tp.to_canonical_bytes().as_slice(), slice);
     }
@@ -126,44 +146,51 @@ fn blob_ref_header_binding_and_range_overlap_safety() {
     } else {
         CipherKind::ManifestBranch
     };
-    let codec = if kani::any::<bool>() {
-        BlobCompressionV1::Zstd
-    } else {
-        BlobCompressionV1::None
+    let raw_logical_len: u32 = kani::any();
+    let Ok(logical_len) = ChunkLogicalLen::try_from_u32(raw_logical_len) else {
+        return;
     };
-    let logical_length: u64 = kani::any();
-    let desc_encoded_length: u64 = kani::any();
-    let header_encoded_length: u64 = kani::any();
+    let encoding = if kani::any::<bool>() {
+        let raw_encoded: u64 = kani::any();
+        let Ok(enc) = ChunkEncoding::compressed(logical_len, raw_encoded) else {
+            return;
+        };
+        enc
+    } else {
+        ChunkEncoding::None {
+            logical_length: logical_len,
+        }
+    };
+    let header_encoded_raw: u64 = kani::any();
+    let Ok(header) = CipherHeaderV1::new(
+        kind,
+        header_domain,
+        header_encoded_raw,
+        ObjectNonce::from_bytes([8; 24]),
+    ) else {
+        return;
+    };
     let ciphertext_len: usize = kani::any();
 
-    let descriptor = ChunkDescriptor {
-        chunk_id: BlobChunkId::from_bytes([4; 32]),
-        domain_id: desc_domain,
-        encoded_length: desc_encoded_length,
-        key: [5; 32],
-        fingerprint: ChunkFingerprint::from_bytes([6; 32]),
-        logical_length,
-        compression: codec,
-        index_phase: DomainControlId::from_bytes([7; 32]),
-    };
-    let header = CipherHeaderV1 {
-        kind,
-        domain_id: header_domain,
-        encoded_length: header_encoded_length,
-        nonce: ObjectNonce::from_bytes([8; 24]),
-    };
+    let descriptor = ChunkDescriptor::new(
+        BlobChunkId::from_bytes([4; 32]),
+        desc_domain,
+        encoding,
+        ChunkKey::from_bytes([5; 32]),
+        ChunkFingerprint::from_bytes([6; 32]),
+        DomainControlId::from_bytes([7; 32]),
+    );
 
     if verify_chunk_header_binding(index_domain, &descriptor, &header, ciphertext_len).is_ok() {
         assert_eq!(kind, CipherKind::DataChunk);
-        assert_eq!(header_domain, desc_domain);
-        assert_eq!(desc_domain, index_domain);
-        assert_eq!(header_encoded_length, desc_encoded_length);
-        assert!(logical_length >= 1 && logical_length <= protocol_core::MAX_CHUNK_BYTES);
-        if codec == BlobCompressionV1::None {
-            assert_eq!(desc_encoded_length, logical_length);
+        assert_eq!(header.domain_id(), descriptor.domain_id());
+        assert_eq!(descriptor.domain_id(), index_domain);
+        assert_eq!(header.encoded_length(), descriptor.encoded_length());
+        if descriptor.compression() == BlobCompressionV1::None {
+            assert_eq!(descriptor.encoded_length(), descriptor.logical_length());
         }
         assert_eq!(
-            desc_encoded_length.checked_add(16),
+            descriptor.encoded_length().checked_add(16),
             Some(ciphertext_len as u64)
         );
     }
@@ -171,9 +198,9 @@ fn blob_ref_header_binding_and_range_overlap_safety() {
     let chunk_start: u64 = kani::any();
     let req_start: u64 = kani::any();
     let req_end: u64 = kani::any();
-    match compute_chunk_overlap(chunk_start, logical_length, req_start, req_end) {
+    let logical_length = logical_len.as_u64();
+    match compute_chunk_overlap(chunk_start, logical_len, req_start, req_end) {
         Ok(Some((sel_start, sel_end))) => {
-            assert!(logical_length >= 1 && logical_length <= protocol_core::MAX_CHUNK_BYTES);
             let chunk_end = chunk_start.saturating_add(logical_length);
             assert_eq!(chunk_start.checked_add(logical_length), Some(chunk_end));
             assert!(sel_start < sel_end);
@@ -184,17 +211,12 @@ fn blob_ref_header_binding_and_range_overlap_safety() {
             );
         }
         Ok(None) => {
-            assert!(logical_length >= 1 && logical_length <= protocol_core::MAX_CHUNK_BYTES);
             let chunk_end = chunk_start.saturating_add(logical_length);
             assert_eq!(chunk_start.checked_add(logical_length), Some(chunk_end));
             assert!(chunk_start.max(req_start) >= chunk_end.min(req_end));
         }
         Err(_) => {
-            assert!(
-                logical_length == 0
-                    || logical_length > protocol_core::MAX_CHUNK_BYTES
-                    || chunk_start.checked_add(logical_length).is_none()
-            );
+            assert!(chunk_start.checked_add(logical_length).is_none());
         }
     }
 }

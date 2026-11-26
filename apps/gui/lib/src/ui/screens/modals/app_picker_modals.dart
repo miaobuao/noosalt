@@ -8,14 +8,12 @@ import '../../widgets/workspace_primitives.dart';
 class OpenWithChoiceResult {
   final String appId;
   final String? sourceSpaceHex;
-  final BindingScopeDto? saveScope;
-  final BindingMatchKindDto? saveMatchKind;
+  final SaveBindingSpecDto? saveBinding;
 
   const OpenWithChoiceResult({
     required this.appId,
     this.sourceSpaceHex,
-    this.saveScope,
-    this.saveMatchKind,
+    this.saveBinding,
   });
 }
 
@@ -59,10 +57,11 @@ class _OpenWithChooserDialogState extends State<_OpenWithChooserDialog> {
   @override
   void initState() {
     super.initState();
-    final prefApp = widget.resolution.activePrefAppId;
-    final prefSrc = widget.resolution.activePrefSourceSpaceHex;
+    final activePref = widget.resolution.activePref;
     OpenHandlerCandidateDto? matchedPref;
-    if (prefApp != null) {
+    if (activePref != null) {
+      final prefApp = activePref.target.appId;
+      final prefSrc = activePref.target.sourceSpaceHex;
       for (final c in widget.resolution.candidates) {
         if (c.appId == prefApp &&
             (prefSrc == null || c.sourceSpaceHex == prefSrc)) {
@@ -82,8 +81,8 @@ class _OpenWithChooserDialogState extends State<_OpenWithChooserDialog> {
       _selectedAppId = '';
       _selectedSourceSpaceHex = null;
     }
-    if (widget.resolution.activePrefScope != null) {
-      _scope = widget.resolution.activePrefScope!;
+    if (activePref != null) {
+      _scope = activePref.scope;
     }
   }
 
@@ -363,11 +362,13 @@ class _OpenWithChooserDialogState extends State<_OpenWithChooserDialog> {
                                 OpenWithChoiceResult(
                                   appId: _selectedAppId,
                                   sourceSpaceHex: _selectedSourceSpaceHex,
-                                  saveScope: _scope,
-                                  saveMatchKind:
-                                      widget.resolution.extension_.isNotEmpty
-                                          ? BindingMatchKindDto.extension_
-                                          : BindingMatchKindDto.mimeExact,
+                                  saveBinding: SaveBindingSpecDto(
+                                    scope: _scope,
+                                    matchKind:
+                                        widget.resolution.extension_.isNotEmpty
+                                            ? BindingMatchKindDto.extension_
+                                            : BindingMatchKindDto.mimeExact,
+                                  ),
                                 ),
                               ),
                       child: Text(l10n.openWithAlways),

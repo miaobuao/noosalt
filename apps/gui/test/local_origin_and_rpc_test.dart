@@ -54,14 +54,12 @@ class _StubUiDelegate implements HostUiDelegate {
   @override
   Future<TrustedInviteResult?> showTrustedInvite({
     required String spaceName,
-    required MemberRoleDto requestedRole,
-    String? expectedUserHex,
-    int? maxUses,
+    required GrantableRoleDto requestedRole,
+    required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
     required Future<InvitationCreatedDto> Function(
-      MemberRoleDto role,
-      String? expectedUserHex,
-      int? maxUses,
+      GrantableRoleDto role,
+      GrantAudienceSpecDto audience,
       BigInt? expiresAtUnixSecs,
     )
     onConfirm,
@@ -120,8 +118,11 @@ class _RpcTestGateway implements ClientGateway {
     accounts: [
       AccountSessionDto(
         accountId: 'acct_rpc',
-        userHex: _ownerHex,
-        deviceHex: 'dev_1',
+        identity: const AccountIdentityDto(
+          userHex: _ownerHex,
+          deviceHex: 'dev_1',
+        ),
+        nodeState: AccountNodeStateKindDto.open,
         nodeId: BigInt.one,
         createdAtMs: BigInt.one,
       ),
@@ -140,7 +141,7 @@ class _RpcTestGateway implements ClientGateway {
       NodeStatusDto(
         nodeId: nodeId,
         storeHex: 'store_rpc',
-        lockState: LockStateDto.unlocked,
+        identityState: NodeIdentityStateDto.unlocked,
         userHex: _ownerHex,
         deviceHex: 'dev_1',
         endpointHex: 'ep_1',
@@ -539,7 +540,7 @@ class _RpcTestGateway implements ClientGateway {
     required bool forceChooser,
   }) async => OpenResolutionDto(
     decision: OpenDecisionDto.autoLaunch,
-    autoAppId: 'com.noosalt.text-editor',
+    autoTarget: const PackageTargetDto(appId: 'com.noosalt.text-editor'),
     candidates: const [],
     path: path,
     fileName: path.split('/').last,
@@ -558,8 +559,7 @@ class _RpcTestGateway implements ClientGateway {
     required String action,
     required String targetAppId,
     String? targetSourceSpaceHex,
-    BindingScopeDto? saveBindingScope,
-    BindingMatchKindDto? saveBindingMatchKind,
+    SaveBindingSpecDto? saveBinding,
   }) async {
     final target = OpenTargetDto(
       handleId: 'h_open_$path',
@@ -736,8 +736,7 @@ class _RpcTestGateway implements ClientGateway {
           'totalSize': full.length,
           'eof': end >= full.length,
         }),
-        binaryPayload: slice,
-        binaryKey: 'data',
+        binary: BinaryAttachmentDto(key: 'data', payload: slice),
       );
     }
     return ServiceCallResponseDto(
@@ -1463,7 +1462,10 @@ void main() {
       expect(ptyOpenResp.contentType, startsWith(noosaltFrameMime));
       final ptyOpenFrame = decodeNoosaltFrame(ptyOpenResp.body);
       expect(ptyOpenFrame.header['binaryKey'], 'output');
-      expect((ptyOpenFrame.header['result'] as Map)['ptyId'], 7);
+      final ptyOpenResult = ptyOpenFrame.header['result'] as Map;
+      expect(ptyOpenResult['ptyId'], 7);
+      expect(ptyOpenResult['status'], 'Idle');
+      expect(ptyOpenResult.containsKey('exitCode'), isFalse);
       expect(ptyOpenFrame.payload, [0x1B, 0x5B, 0x30, 0x6D, 0x24, 0x20]);
 
       final ptyWriteResp = await _postRpcRaw(
@@ -1738,6 +1740,14 @@ void main() {
       );
       expect(vfsWritePolicyWire(parsedGroup), 'group:$lowerGroupHex');
       expect(() => parseVfsWritePolicy('group:short'), throwsArgumentError);
+
+      await expectLater(
+        () => dispatcher.dispatch(filesPid, 'vfs.readLog', {
+          'path': '/space/chat.log',
+          'direction': 'Sideways',
+        }),
+        throwsArgumentError,
+      );
     },
   );
 
@@ -2062,12 +2072,16 @@ void main() {
 
       // Chunk 2 via Web MessagePort nested payload.bytes dispatch path
       final attChunk2Res =
-          await dispatcher.dispatch(chatPid, 'uploadAttachmentChunk', {
-                '__connectionId': connId,
-                'uploadId': attUploadId,
-                'offset': 3,
-                'payload': {'bytes': Uint8List.fromList([40, 50])},
-              })
+          await dispatcher.dispatch(
+                chatPid,
+                'uploadAttachmentChunk',
+                {
+                  'uploadId': attUploadId,
+                  'offset': 3,
+                  'payload': {'bytes': Uint8List.fromList([40, 50])},
+                },
+                connectionId: connId,
+              )
               as Map<String, dynamic>;
       expect(attChunk2Res['receivedBytes'], 5);
       expect(gateway.srvCalls.last.binaryPayload, [40, 50]);

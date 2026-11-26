@@ -1,9 +1,10 @@
 //! Web (`wasm32`) `SubtleCrypto` non-extractable AES-GCM wrapping key + strict IndexedDB [`KeyPort`].
 //!
 //! Security & durability guarantees:
-//! - RAII `Drop` guards unconditionally clear JS event handlers & close `IdbDatabase` handles (zero Closure UAF / handle leaks).
+//! - RAII `Drop` guards unconditionally clear JS event handlers & close `IdbDatabase` handles.
 //! - Verifies `tx.durability === "strict"` on every write transaction (fail closed if unsupported).
-//! - Validates `!kek.extractable()`, `AES-GCM` 256-bit algorithm, and `encrypt`/`decrypt` usages on every loaded/generated KEK.
+//! - `VerifiedNonExtractableKek` witness guarantees `!kek.extractable()`, `AES-GCM` 256-bit, and
+//!   exact `encrypt`/`decrypt` usages before any wrap/unwrap operation.
 //! - Zeroes JS heap plaintext `Uint8Array` buffers immediately after copying.
 //! - Serializes `load_or_create_master_key` & `wipe_master_key` under an async mutex and atomically wipes both sealed key and KEK.
 
@@ -34,6 +35,64 @@ const MASTER_KEY_ID: &str = "master-v1";
 const AAD_DOMAIN: &[u8] = b"noosalt-web-master-key-v1";
 const GCM_IV_LEN: usize = 12;
 
+/// Proof-carrying wrapper around a `SubtleCrypto` `CryptoKey` verified to be non-extractable
+/// AES-GCM-256 with exact `["encrypt", "decrypt"]` usages.
+#[derive(Clone)]
+struct VerifiedNonExtractableKek(CryptoKey);
+
+impl VerifiedNonExtractableKek {
+    fn verify(kek: CryptoKey) -> Result<Self, HalError> {
+        if kek.extractable() {
+            return Err(HalError::Key(
+                "refusing extractable SubtleCrypto wrapping key".into(),
+            ));
+        }
+        if kek.type_() != "secret" {
+            return Err(HalError::Key(
+                "SubtleCrypto wrapping key must have type 'secret'".into(),
+            ));
+        }
+        let algo = kek
+            .algorithm()
+            .map_err(|_| HalError::Key("SubtleCrypto wrapping key algorithm unavailable".into()))?;
+        let name = Reflect::get(&algo, &JsValue::from_str("name"))
+            .ok()
+            .and_then(|v| v.as_string());
+        let length = Reflect::get(&algo, &JsValue::from_str("length"))
+            .ok()
+            .and_then(|v| v.as_f64());
+        if name.as_deref() != Some("AES-GCM") || length != Some(256.0) {
+            return Err(HalError::Key(
+                "unexpected SubtleCrypto wrapping key algorithm/length".into(),
+            ));
+        }
+        let usages = Array::from(&kek.usages());
+        let mut has_enc = false;
+        let mut has_dec = false;
+        for i in 0..usages.length() {
+            match usages.get(i).as_string().as_deref() {
+                Some("encrypt") => has_enc = true,
+                Some("decrypt") => has_dec = true,
+                _ => {
+                    return Err(HalError::Key(
+                        "SubtleCrypto wrapping key has unexpected usage".into(),
+                    ));
+                }
+            }
+        }
+        if usages.length() != 2 || !has_enc || !has_dec {
+            return Err(HalError::Key(
+                "SubtleCrypto wrapping key missing exact encrypt/decrypt usages".into(),
+            ));
+        }
+        Ok(Self(kek))
+    }
+
+    fn as_crypto_key(&self) -> &CryptoKey {
+        &self.0
+    }
+}
+
 /// Web Crypto non-extractable AES-GCM-256 wrapping key + IndexedDB strict persistence [`KeyPort`].
 pub struct WebSubtleKeyPort {
     namespace: String,
@@ -41,11 +100,17 @@ pub struct WebSubtleKeyPort {
 }
 
 impl WebSubtleKeyPort {
-    pub fn new(namespace: impl Into<String>) -> Self {
-        Self {
-            namespace: namespace.into(),
-            gate: AsyncMutex::new(()),
+    pub fn new(namespace: impl Into<String>) -> Result<Self, HalError> {
+        let ns = namespace.into();
+        if ns.trim().is_empty() {
+            return Err(HalError::Key(
+                "WebSubtleKeyPort namespace must not be empty".into(),
+            ));
         }
+        Ok(Self {
+            namespace: ns,
+            gate: AsyncMutex::new(()),
+        })
     }
 }
 
@@ -84,18 +149,52 @@ impl Drop for ReqGuard {
     }
 }
 
-struct TxGuard {
+/// Unified RAII transaction observer: aborts on drop unless `finish()` completes.
+struct ObservedTx {
     tx: IdbTransaction,
-    finished: bool,
+    settled: bool,
+    slot: Rc<RefCell<OneshotState<()>>>,
     _on_complete: Closure<dyn FnMut(Event)>,
     _on_abort: Closure<dyn FnMut(Event)>,
 }
 
-impl Drop for TxGuard {
+impl ObservedTx {
+    fn new(tx: IdbTransaction) -> Self {
+        let slot = Rc::new(RefCell::new(OneshotState::Pending(None)));
+        let slot_ok = Rc::clone(&slot);
+        let on_complete =
+            Closure::<dyn FnMut(Event)>::new(move |_| resolve_oneshot(&slot_ok, Ok(())));
+        let slot_err = Rc::clone(&slot);
+        let on_abort = Closure::<dyn FnMut(Event)>::new(move |_| {
+            resolve_oneshot(&slot_err, Err(HalError::Key("idb tx aborted".into())));
+        });
+        tx.set_oncomplete(Some(on_complete.as_ref().unchecked_ref()));
+        tx.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+        Self {
+            tx,
+            settled: false,
+            slot,
+            _on_complete: on_complete,
+            _on_abort: on_abort,
+        }
+    }
+
+    fn tx(&self) -> &IdbTransaction {
+        &self.tx
+    }
+
+    async fn finish(mut self) -> Result<(), HalError> {
+        let res = poll_oneshot(&self.slot).await;
+        self.settled = true;
+        res
+    }
+}
+
+impl Drop for ObservedTx {
     fn drop(&mut self) {
         self.tx.set_oncomplete(None);
         self.tx.set_onabort(None);
-        if !self.finished {
+        if !self.settled {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "IDB abort throws if transaction already terminated"
@@ -105,39 +204,51 @@ impl Drop for TxGuard {
     }
 }
 
-struct OneshotState<T> {
-    value: Option<Result<T, HalError>>,
-    waker: Option<Waker>,
+enum OneshotState<T> {
+    Pending(Option<Waker>),
+    Ready(Result<T, HalError>),
+    Consumed,
+}
+
+async fn poll_oneshot<T>(slot: &Rc<RefCell<OneshotState<T>>>) -> Result<T, HalError> {
+    let reader = Rc::clone(slot);
+    poll_fn(move |cx| {
+        let mut guard = reader.borrow_mut();
+        match std::mem::replace(&mut *guard, OneshotState::Consumed) {
+            OneshotState::Ready(val) => Poll::Ready(val),
+            OneshotState::Pending(_) => {
+                *guard = OneshotState::Pending(Some(cx.waker().clone()));
+                Poll::Pending
+            }
+            OneshotState::Consumed => {
+                Poll::Ready(Err(HalError::Key("oneshot polled after completion".into())))
+            }
+        }
+    })
+    .await
 }
 
 fn oneshot_pair<T>() -> (
     Rc<RefCell<OneshotState<T>>>,
     impl std::future::Future<Output = Result<T, HalError>>,
 ) {
-    let slot = Rc::new(RefCell::new(OneshotState {
-        value: None,
-        waker: None,
-    }));
+    let slot = Rc::new(RefCell::new(OneshotState::Pending(None)));
     let reader = Rc::clone(&slot);
-    let fut = poll_fn(move |cx| {
-        let mut guard = reader.borrow_mut();
-        if let Some(val) = guard.value.take() {
-            Poll::Ready(val)
-        } else {
-            guard.waker = Some(cx.waker().clone());
-            Poll::Pending
-        }
-    });
+    let fut = async move { poll_oneshot(&reader).await };
     (slot, fut)
 }
 
 fn resolve_oneshot<T>(slot: &Rc<RefCell<OneshotState<T>>>, val: Result<T, HalError>) {
     let waker = {
         let mut guard = slot.borrow_mut();
-        if guard.value.is_none() {
-            guard.value = Some(val);
+        match &mut *guard {
+            OneshotState::Pending(w) => {
+                let waker = w.take();
+                *guard = OneshotState::Ready(val);
+                waker
+            }
+            OneshotState::Ready(_) | OneshotState::Consumed => None,
         }
-        guard.waker.take()
     };
     if let Some(w) = waker {
         w.wake();
@@ -152,53 +263,6 @@ fn web_subtle() -> Result<SubtleCrypto, HalError> {
     Reflect::get(&crypto, &JsValue::from_str("subtle"))
         .and_then(|v| v.dyn_into::<SubtleCrypto>())
         .map_err(|_| HalError::Key("SubtleCrypto unavailable".into()))
-}
-
-fn validate_non_extractable_kek(kek: &CryptoKey) -> Result<(), HalError> {
-    if kek.extractable() {
-        return Err(HalError::Key(
-            "refusing extractable SubtleCrypto wrapping key".into(),
-        ));
-    }
-    if kek.type_() != "secret" {
-        return Err(HalError::Key(
-            "SubtleCrypto wrapping key must have type 'secret'".into(),
-        ));
-    }
-    let algo = kek
-        .algorithm()
-        .map_err(|_| HalError::Key("SubtleCrypto wrapping key algorithm unavailable".into()))?;
-    let name = Reflect::get(&algo, &JsValue::from_str("name"))
-        .ok()
-        .and_then(|v| v.as_string());
-    let length = Reflect::get(&algo, &JsValue::from_str("length"))
-        .ok()
-        .and_then(|v| v.as_f64());
-    if name.as_deref() != Some("AES-GCM") || length != Some(256.0) {
-        return Err(HalError::Key(
-            "unexpected SubtleCrypto wrapping key algorithm/length".into(),
-        ));
-    }
-    let usages = Array::from(&kek.usages());
-    let mut has_enc = false;
-    let mut has_dec = false;
-    for i in 0..usages.length() {
-        match usages.get(i).as_string().as_deref() {
-            Some("encrypt") => has_enc = true,
-            Some("decrypt") => has_dec = true,
-            _ => {
-                return Err(HalError::Key(
-                    "SubtleCrypto wrapping key has unexpected usage".into(),
-                ));
-            }
-        }
-    }
-    if usages.length() != 2 || !has_enc || !has_dec {
-        return Err(HalError::Key(
-            "SubtleCrypto wrapping key missing exact encrypt/decrypt usages".into(),
-        ));
-    }
-    Ok(())
 }
 
 async fn open_keyhost_idb(namespace: &str) -> Result<DbCloseGuard, HalError> {
@@ -282,6 +346,12 @@ async fn await_req(req: IdbRequest) -> Result<JsValue, HalError> {
     fut.await
 }
 
+enum StrictSubmitOutcome {
+    NotStrict,
+    SubmitFailed,
+    Submitted,
+}
+
 async fn strict_write_stores(
     db: &IdbDatabase,
     store_names: &[&str],
@@ -311,48 +381,35 @@ async fn strict_write_stores(
         .as_deref()
         == Some("strict");
 
-    let (slot, fut) = oneshot_pair::<()>();
-    let slot_ok = Rc::clone(&slot);
-    let on_complete = Closure::<dyn FnMut(Event)>::new(move |_| resolve_oneshot(&slot_ok, Ok(())));
-    let slot_err = Rc::clone(&slot);
-    let on_abort = Closure::<dyn FnMut(Event)>::new(move |_| {
-        resolve_oneshot(&slot_err, Err(HalError::Key("idb tx aborted".into())));
-    });
-    tx.set_oncomplete(Some(on_complete.as_ref().unchecked_ref()));
-    tx.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
-
-    let mut guard = TxGuard {
-        tx,
-        finished: false,
-        _on_complete: on_complete,
-        _on_abort: on_abort,
+    let observed = ObservedTx::new(tx);
+    let outcome = if !is_strict {
+        StrictSubmitOutcome::NotStrict
+    } else if submit(observed.tx()).is_err() {
+        StrictSubmitOutcome::SubmitFailed
+    } else {
+        StrictSubmitOutcome::Submitted
     };
-
-    let failed = !is_strict || submit(&guard.tx).is_err();
-    if failed {
+    if !matches!(outcome, StrictSubmitOutcome::Submitted) {
         #[expect(
             clippy::let_underscore_must_use,
             reason = "idb abort may throw on already-settled transaction"
         )]
-        let _ = guard.tx.abort();
+        let _ = observed.tx().abort();
     }
-    let res = fut.await;
-    guard.finished = true;
-    if !is_strict {
-        Err(HalError::Key(
+    let res = observed.finish().await;
+    match outcome {
+        StrictSubmitOutcome::NotStrict => Err(HalError::Key(
             "browser IndexedDB does not support strict durability".into(),
-        ))
-    } else if failed {
-        Err(HalError::Key("idb submit failed".into()))
-    } else {
-        res
+        )),
+        StrictSubmitOutcome::SubmitFailed => Err(HalError::Key("idb submit failed".into())),
+        StrictSubmitOutcome::Submitted => res,
     }
 }
 
 async fn load_or_create_kek(
     db: &IdbDatabase,
     subtle: &SubtleCrypto,
-) -> Result<CryptoKey, HalError> {
+) -> Result<VerifiedNonExtractableKek, HalError> {
     let tx = db
         .transaction_with_str_and_mode(STORE_KEK, IdbTransactionMode::Readonly)
         .map_err(|_| HalError::Key("idb kek readonly tx failed".into()))?;
@@ -369,21 +426,20 @@ async fn load_or_create_kek(
         let kek = existing
             .dyn_into::<CryptoKey>()
             .map_err(|_| HalError::Key("stored kek is not CryptoKey".into()))?;
-        validate_non_extractable_kek(&kek)?;
-        return Ok(kek);
+        return VerifiedNonExtractableKek::verify(kek);
     }
     let algo = AesKeyGenParams::new("AES-GCM", 256);
     let usages = Array::of2(&JsValue::from_str("encrypt"), &JsValue::from_str("decrypt"));
     let promise = subtle
         .generate_key_with_object(&algo, false, &usages)
         .map_err(|_| HalError::Key("SubtleCrypto generateKey failed".into()))?;
-    let kek = JsFuture::from(promise)
+    let raw_kek = JsFuture::from(promise)
         .await
         .and_then(|v| v.dyn_into::<CryptoKey>())
         .map_err(|_| HalError::Key("SubtleCrypto generateKey result invalid".into()))?;
-    validate_non_extractable_kek(&kek)?;
+    let kek = VerifiedNonExtractableKek::verify(raw_kek)?;
 
-    let kek_clone = kek.clone();
+    let kek_clone = kek.as_crypto_key().clone();
     // Use `add_with_key` (insert-only, never overwrite) so concurrent tabs racing on
     // first boot cannot clobber each other's non-extractable KEK.
     if strict_write_stores(db, &[STORE_KEK], move |tx| {
@@ -409,8 +465,7 @@ async fn load_or_create_kek(
         let won = existing.dyn_into::<CryptoKey>().map_err(|_| {
             HalError::Key("concurrent kek write failed and no stored kek found".into())
         })?;
-        validate_non_extractable_kek(&won)?;
-        return Ok(won);
+        return VerifiedNonExtractableKek::verify(won);
     }
     Ok(kek)
 }
@@ -456,7 +511,7 @@ impl KeyPort for WebSubtleKeyPort {
                 let params = AesGcmParams::new("AES-GCM", &iv);
                 params.set_additional_data(&aad);
                 let dec_promise = subtle
-                    .decrypt_with_object_and_buffer_source(&params, &kek, &ct)
+                    .decrypt_with_object_and_buffer_source(&params, kek.as_crypto_key(), &ct)
                     .map_err(|_| HalError::Key("SubtleCrypto decrypt call failed".into()))?;
                 let plain_buf = JsFuture::from(dec_promise)
                     .await
@@ -483,7 +538,7 @@ impl KeyPort for WebSubtleKeyPort {
             let params = AesGcmParams::new("AES-GCM", &iv);
             params.set_additional_data(&aad);
             let enc_promise = subtle
-                .encrypt_with_object_and_buffer_source(&params, &kek, &pt)
+                .encrypt_with_object_and_buffer_source(&params, kek.as_crypto_key(), &pt)
                 .map_err(|_| HalError::Key("SubtleCrypto encrypt call failed".into()));
             // Wipe JS heap plaintext immediately regardless of encrypt outcome.
             let _ = pt.fill(0, 0, pt.length());
@@ -555,7 +610,7 @@ mod tests {
             return;
         }
         let ns = "driver-keyhost-test-v1";
-        let port = WebSubtleKeyPort::new(ns);
+        let port = WebSubtleKeyPort::new(ns).expect("port");
         port.wipe_master_key().await.expect("clean");
         let k1 = port.load_or_create_master_key().await.expect("create");
         let k2 = port.load_or_create_master_key().await.expect("reload");

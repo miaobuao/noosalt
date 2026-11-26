@@ -20,14 +20,17 @@ bool _isCoarsePointer(TargetPlatform platform) {
   return platform == TargetPlatform.iOS || platform == TargetPlatform.android;
 }
 
-String _roleWire(MemberRoleDto role) {
+String _roleWire(MemberRoleDto? role) {
   return switch (role) {
     MemberRoleDto.owner => 'Owner',
     MemberRoleDto.manager => 'Manager',
     MemberRoleDto.editor => 'Editor',
-    MemberRoleDto.viewer => 'Viewer',
+    MemberRoleDto.viewer || null => 'Viewer',
   };
 }
+
+bool _canWriteRole(MemberRoleDto? role) =>
+    role != null && role != MemberRoleDto.viewer;
 
 Map<String, String> buildDesignTokens(BuildContext context) {
   final theme = Theme.of(context);
@@ -131,7 +134,7 @@ Map<String, Object?> buildAppEnv(
     'spaceHex': space.spaceHex,
     'spaceName': space.name,
     'spaceRole': _roleWire(space.role),
-    'canWriteSpace': space.role != MemberRoleDto.viewer,
+    'canWriteSpace': _canWriteRole(space.role),
     'isPersonalSpace': space.isPersonal,
     'memberCount': space.memberCount.toInt(),
     'userHex': userHex,
@@ -153,7 +156,7 @@ Map<String, Object?> buildStandaloneAppEnv(
     'spaceHex': s.spaceHex,
     'name': s.name,
     'role': _roleWire(s.role),
-    'canWrite': s.role != MemberRoleDto.viewer,
+    'canWrite': _canWriteRole(s.role),
     'isPersonal': s.isPersonal,
   };
 
@@ -165,7 +168,7 @@ Map<String, Object?> buildStandaloneAppEnv(
     'spaceName': activeSpace?.name ?? '',
     'spaceRole': activeSpace != null ? _roleWire(activeSpace.role) : 'Viewer',
     'canWriteSpace':
-        activeSpace != null && activeSpace.role != MemberRoleDto.viewer,
+        activeSpace != null && _canWriteRole(activeSpace.role),
     'isPersonalSpace': activeSpace?.isPersonal ?? false,
     'userHex': userHex,
     'activeSpace': activeSpace != null ? encodeSpace(activeSpace) : null,

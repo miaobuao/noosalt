@@ -76,7 +76,6 @@ class _PairingAndDevicesPanelState extends State<PairingAndDevicesPanel>
   bool _copied = false;
   String? _assistBundle;
   bool _copiedAssist = false;
-  String? _noticeMessage;
 
   @override
   void initState() {
@@ -116,7 +115,6 @@ class _PairingAndDevicesPanelState extends State<PairingAndDevicesPanel>
   }
 
   Future<void> _generateAssistBundle() async {
-    setState(() => _noticeMessage = null);
     final bundle = await widget.controller.createRecoveryAssistBundle();
     if (!mounted || bundle == null) {
       return;
@@ -153,15 +151,7 @@ class _PairingAndDevicesPanelState extends State<PairingAndDevicesPanel>
     if (!confirmed || !mounted) {
       return;
     }
-    final res = await widget.controller.requestManagementHandover();
-    if (!mounted || res == null) {
-      return;
-    }
-    if (!res.executed) {
-      setState(() => _noticeMessage = l10n.handoverQueuedNotice);
-    } else {
-      setState(() => _noticeMessage = null);
-    }
+    await widget.controller.requestManagementHandover();
   }
 
   Future<void> _confirmRetireDevice(DeviceInfoDto device) async {
@@ -178,15 +168,7 @@ class _PairingAndDevicesPanelState extends State<PairingAndDevicesPanel>
     if (!confirmed || !mounted) {
       return;
     }
-    final res = await widget.controller.retireDevice(device.deviceHex);
-    if (!mounted || res == null) {
-      return;
-    }
-    if (!res.executed) {
-      setState(() => _noticeMessage = l10n.deviceRetirementQueuedNotice);
-    } else {
-      setState(() => _noticeMessage = null);
-    }
+    await widget.controller.retireDevice(device.deviceHex);
   }
 
   Future<void> _confirmApprove(String ceremonyHex, String rawId) async {
@@ -256,30 +238,24 @@ class _PairingAndDevicesPanelState extends State<PairingAndDevicesPanel>
   ) {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;
-    final isPending = item.phase == ApproverPairingPhaseDto.challenged ||
-        item.phase == ApproverPairingPhaseDto.verified;
-    final canApprove =
-        item.verified && item.phase == ApproverPairingPhaseDto.verified;
+    final isPending = item.phase == ApproverPairingPhaseDto.verified;
+    final canApprove = isPending;
     final isActiveOffer =
         item.phase == ApproverPairingPhaseDto.offered || isPending;
     final statusLabel = switch (item.phase) {
       ApproverPairingPhaseDto.approved => l10n.approved,
       ApproverPairingPhaseDto.rejected => l10n.rejected,
       ApproverPairingPhaseDto.offered => l10n.offerWaiting,
-      ApproverPairingPhaseDto.challenged ||
-      ApproverPairingPhaseDto.verified =>
-        item.verified ? l10n.verified : l10n.unverified,
+      ApproverPairingPhaseDto.verified => l10n.verified,
     };
     final statusColor = switch (item.phase) {
       ApproverPairingPhaseDto.approved => emeraldAccent(cs),
       ApproverPairingPhaseDto.rejected => cs.error,
       ApproverPairingPhaseDto.offered => cs.onSurfaceVariant,
-      ApproverPairingPhaseDto.challenged ||
-      ApproverPairingPhaseDto.verified =>
-        cs.primary,
+      ApproverPairingPhaseDto.verified => cs.primary,
     };
     final detailSummary = buildPairingVerificationSummary(
-      deviceHex: item.candidateDeviceHex,
+      deviceHex: item.candidate?.deviceHex,
       ceremonyHex: item.ceremonyHex,
       deviceLabel: l10n.deviceIdLabel,
       ceremonyLabel: l10n.ceremonyIdLabel,
@@ -326,7 +302,7 @@ class _PairingAndDevicesPanelState extends State<PairingAndDevicesPanel>
           Padding(
             padding: const EdgeInsets.only(right: 6),
             child: VerificationIdBlock(
-              deviceHex: item.candidateDeviceHex,
+              deviceHex: item.candidate?.deviceHex,
               ceremonyHex: item.ceremonyHex,
               deviceLabel: l10n.deviceIdLabel,
               ceremonyLabel: l10n.ceremonyIdLabel,
@@ -390,9 +366,11 @@ class _PairingAndDevicesPanelState extends State<PairingAndDevicesPanel>
   ) {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;
+    final isManagementHost = device.status == DeviceStatusDto.managementHost;
+    final isRetired = device.status == DeviceStatusDto.retired;
     final canHandover =
-        device.isLocal && !device.isManagementHost && !device.isRetired;
-    final canRetire = !device.isLocal && !device.isRetired;
+        device.isLocal && device.status == DeviceStatusDto.active;
+    final canRetire = !device.isLocal && !isRetired;
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -403,7 +381,7 @@ class _PairingAndDevicesPanelState extends State<PairingAndDevicesPanel>
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (device.isLocal || device.isManagementHost || device.isRetired) ...[
+          if (device.isLocal || isManagementHost || isRetired) ...[
             Wrap(
               spacing: 6,
               runSpacing: 6,
@@ -413,12 +391,12 @@ class _PairingAndDevicesPanelState extends State<PairingAndDevicesPanel>
                     label: l10n.thisDeviceBadge,
                     color: cs.primary,
                   ),
-                if (device.isManagementHost)
+                if (isManagementHost)
                   StatusPill(
                     label: l10n.managementHostBadge,
                     color: emeraldAccent(cs),
                   ),
-                if (device.isRetired)
+                if (isRetired)
                   StatusPill(
                     label: l10n.retiredBadge,
                     color: cs.error,
@@ -668,23 +646,6 @@ class _PairingAndDevicesPanelState extends State<PairingAndDevicesPanel>
                 const ValueKey('copy_recovery_assist_code_box_button'),
             copyLabel: _copiedAssist ? l10n.copied : l10n.copyCode,
             onCopy: () => _copyAssistBundle(_assistBundle!),
-          ),
-        ],
-        if (_noticeMessage != null) ...[
-          const SizedBox(height: 10),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color: cs.secondaryContainer,
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Text(
-              _noticeMessage!,
-              style: TextStyle(
-                color: cs.onSecondaryContainer,
-                fontSize: 12.5,
-              ),
-            ),
           ),
         ],
         const SizedBox(height: 16),

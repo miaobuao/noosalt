@@ -5,8 +5,7 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
 
   Future<void> openAccountsWorkspace() async {
     initializing = true;
-    _globalErrorCode = null;
-    _globalErrorDetail = null;
+    _globalError = null;
     _safeNotify();
 
     try {
@@ -82,8 +81,7 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
     final previous = _preferences;
     final epoch = ++_prefsEpoch;
     _preferences = next;
-    _globalErrorCode = null;
-    _globalErrorDetail = null;
+    _globalError = null;
     _safeNotify();
 
     final prevWrite = _prefsWriteQueue;
@@ -129,10 +127,8 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
     }
     final previous = activeAccount;
     _activeAccountId = targetAccountId;
-    _globalErrorCode = null;
-    _globalErrorDetail = null;
-    target.errorCode = null;
-    target.errorDetail = null;
+    _globalError = null;
+    target.error = null;
     _safeNotify();
 
     var persisted = true;
@@ -305,10 +301,8 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
     String? hint,
   }) async {
     final session = activeAccount;
-    session?.errorCode = null;
-    session?.errorDetail = null;
-    _globalErrorCode = null;
-    _globalErrorDetail = null;
+    session?.error = null;
+    _globalError = null;
     _safeNotify();
     try {
       return await gateway.prepareEncryptedRecoveryCard(

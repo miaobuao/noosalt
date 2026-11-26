@@ -6,23 +6,26 @@ use std::fs::OpenOptions;
 use std::future::Future;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
+use std::num::NonZeroU64;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use peer_fabric::{
-    AccessDomainId, ApproverPairingPhase, BaseWritePolicy, CLIENT_IDENTITY_PROFILE, CanonicalSet,
-    DagPolicy, DeviceId, DeviceRef, DomainControlOp, DomainGenesisSpec, DomainSyncPhase,
-    DomainVisibility, EncryptedRecoveryCard, EnrolleePairingPhase, FabricEvent, FabricFacade,
-    GrantAudience, InvitationBundleV1, InvitationClaimPhase, InvitationId, JoinGrantState,
-    MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId, OperationId, PairingBundleV1,
-    PairingCeremonyId, RecordPayloadV1, RecoveryAssistBundleV1, RecoveryCard, Role, SpaceId,
-    TypeId, UserId, WireValue, WritePolicy,
+    AccessDomainId, ApproverPairingSnapshot, ApproverPairingStateSnapshot, BaseWritePolicy,
+    BoundedCanonicalSet, CLIENT_IDENTITY_PROFILE, DagPolicy, DeviceId, DeviceRef, DomainControlOp,
+    DomainGenesisSpec, DomainSyncPhase, DomainVisibility, EncryptedRecoveryCard,
+    EnrolleePairingPhase, FabricEvent, FabricFacade, GrantAudience, GrantableRole, InlinePayload,
+    InvitationBundleV1, InvitationClaimPhase, InvitationId, JoinGrantLifecycle, JoinGrantState,
+    MAX_MERGEABLE_PARENTS, NodeIdentityStatus, ObjectFlags, ObjectGenesisV1, ObjectId, OperationId,
+    PairingBundleV1, PairingCeremonyId, RecordPayloadV1, RecoveryAssistBundleV1, RecoveryCard,
+    Role, SpaceId, TypeId, UserDeviceStatus, UserId, WireValue, WritePolicy,
 };
 use space_vfs::{
-    VfsError, VfsLogMutationOp, VfsLogReadDirection, VfsNodeKind as CoreVfsNodeKind, VfsPath,
-    VfsWritePolicy as CoreVfsWritePolicy,
+    VfsError, VfsLogEvent, VfsLogEventContent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection,
+    VfsNodeKind as CoreVfsNodeKind, VfsPath, VfsWritePolicy as CoreVfsWritePolicy,
 };
 use zeroize::Zeroizing;
 
@@ -34,12 +37,12 @@ use super::driver::{OpenNodeRequest, ShutdownHook, platform_driver};
 use super::error::{ClientError, ClientErrorCode};
 use super::manifest::{ApprovedMount, CAP_INTENT_SAVE_AS, LaunchMode, UnitActivation, UnitKind};
 use super::model::*;
-use super::open::{MatchTier, OpenDecisionKind as CoreOpenDecision};
+use super::open::{MatchTier, OpenDecision as CoreOpenDecision};
 use super::package::{PackageAvailabilityScope, PackageInstallStatus, PackageSummary};
 use super::personal::record_space_bookmark;
 use super::process::{
-    AppProcess, LaunchedProcess, OpenTargetInfo as ProcOpenTargetInfo, ProcessKind, ProcessManager,
-    TargetKind,
+    AppProcess, CommittedOpenOutcome as ProcCommittedOpenOutcome, LaunchedProcess,
+    OpenTargetInfo as ProcOpenTargetInfo, ProcessKind, ProcessManager, TargetKind,
 };
 use super::service_bus::ServiceBusState;
 #[cfg(not(target_arch = "wasm32"))]
@@ -53,7 +56,7 @@ use super::streaming::{
     STREAMING_SESSION_IDLE_TIMEOUT_MS, SaveAsWriteSession, StreamingSessionRegistry,
     VfsWriteSession,
 };
-use crate::projectors::{DirOpV1, TYPE_CORE_DIR};
+use crate::projectors::{DirOpV1, SpaceName, TYPE_CORE_DIR};
 use crate::vfs::SpaceVfsBackend;
 
 pub use super::service_bus::{srv_call, srv_connect, srv_disconnect};
@@ -81,7 +84,16 @@ struct NodeEntry {
     account_binding: Option<AccountBinding>,
     recorded_subject: Mutex<Option<DeviceRef>>,
     event_cursor: Arc<AtomicU64>,
+    pairing_poll_gen: Arc<AtomicU64>,
+    pairing_poll_cancel: Arc<tokio::sync::Notify>,
 }
+
+const ENROLLEE_PAIRING_FAST_POLL_MS: u64 = 1_000;
+const ENROLLEE_PAIRING_SLOW_POLL_MS: u64 = 3_000;
+const ENROLLEE_PAIRING_FAST_ATTEMPTS: usize = 30;
+// Bounded strictly below L3 `MAX_SEEN_POLL_NONCES` (256) over the 10-minute pairing offer TTL
+// (30 * 1s + 190 * 3s = 600s = 220 polls).
+const ENROLLEE_PAIRING_MAX_POLL_ATTEMPTS: usize = 220;
 
 static NODES: OnceLock<Mutex<BTreeMap<u64, NodeEntry>>> = OnceLock::new();
 static NEXT_NODE_ID: AtomicU64 = AtomicU64::new(1);
@@ -354,28 +366,64 @@ fn map_role(role: Role) -> MemberRole {
     }
 }
 
-fn role_into_kernel(role: MemberRole) -> Role {
+fn map_grantable_role(role: GrantableRole) -> GrantableRoleKind {
     match role {
-        MemberRole::Owner => Role::Owner,
-        MemberRole::Manager => Role::Manager,
-        MemberRole::Editor => Role::Editor,
-        MemberRole::Viewer => Role::Viewer,
+        GrantableRole::Manager => GrantableRoleKind::Manager,
+        GrantableRole::Editor => GrantableRoleKind::Editor,
+        GrantableRole::Viewer => GrantableRoleKind::Viewer,
     }
 }
 
-fn map_approver_phase(phase: ApproverPairingPhase) -> ApproverPairingPhaseKind {
-    match phase {
-        ApproverPairingPhase::Offered => ApproverPairingPhaseKind::Offered,
-        ApproverPairingPhase::Challenged => ApproverPairingPhaseKind::Challenged,
-        ApproverPairingPhase::Verified => ApproverPairingPhaseKind::Verified,
-        ApproverPairingPhase::Approved => ApproverPairingPhaseKind::Approved,
-        ApproverPairingPhase::Rejected => ApproverPairingPhaseKind::Rejected,
+fn grantable_role_into_kernel(role: GrantableRoleKind) -> GrantableRole {
+    match role {
+        GrantableRoleKind::Manager => GrantableRole::Manager,
+        GrantableRoleKind::Editor => GrantableRole::Editor,
+        GrantableRoleKind::Viewer => GrantableRole::Viewer,
+    }
+}
+
+fn map_device_status(status: UserDeviceStatus) -> DeviceStatusKind {
+    match status {
+        UserDeviceStatus::ManagementHost => DeviceStatusKind::ManagementHost,
+        UserDeviceStatus::Active => DeviceStatusKind::Active,
+        UserDeviceStatus::Retired => DeviceStatusKind::Retired,
+    }
+}
+
+fn map_pairing_candidate(cand: DeviceRef) -> PairingCandidateInfo {
+    PairingCandidateInfo {
+        user_hex: hex::encode(cand.user.as_bytes()),
+        device_hex: hex::encode(cand.device.as_bytes()),
+    }
+}
+
+fn map_approver_pairing(p: ApproverPairingSnapshot) -> ApproverPairingInfo {
+    let state = match p.state {
+        ApproverPairingStateSnapshot::Offered => ApproverPairingStateInfo::Offered,
+        ApproverPairingStateSnapshot::Verified { candidate } => {
+            ApproverPairingStateInfo::Verified {
+                candidate: map_pairing_candidate(candidate),
+            }
+        }
+        ApproverPairingStateSnapshot::Approved { candidate } => {
+            ApproverPairingStateInfo::Approved {
+                candidate: map_pairing_candidate(candidate),
+            }
+        }
+        ApproverPairingStateSnapshot::Rejected { candidate } => {
+            ApproverPairingStateInfo::Rejected {
+                candidate: candidate.map(map_pairing_candidate),
+            }
+        }
+    };
+    ApproverPairingInfo {
+        ceremony_hex: hex::encode(p.ceremony.as_bytes()),
+        state,
     }
 }
 
 fn map_enrollee_phase(phase: EnrolleePairingPhase) -> EnrolleePairingPhaseKind {
     match phase {
-        EnrolleePairingPhase::Initialized => EnrolleePairingPhaseKind::Initialized,
         EnrolleePairingPhase::ApproverVerified => EnrolleePairingPhaseKind::ApproverVerified,
         EnrolleePairingPhase::Enrolled => EnrolleePairingPhaseKind::Enrolled,
         EnrolleePairingPhase::Rejected => EnrolleePairingPhaseKind::Rejected,
@@ -384,10 +432,43 @@ fn map_enrollee_phase(phase: EnrolleePairingPhase) -> EnrolleePairingPhaseKind {
 
 fn map_claimer_phase(phase: InvitationClaimPhase) -> InvitationPhaseKind {
     match phase {
-        InvitationClaimPhase::Imported => InvitationPhaseKind::Imported,
         InvitationClaimPhase::Admitted => InvitationPhaseKind::Admitted,
         InvitationClaimPhase::PendingHost => InvitationPhaseKind::PendingHost,
         InvitationClaimPhase::Rejected => InvitationPhaseKind::Rejected,
+    }
+}
+
+fn map_grant_lifecycle(g: &JoinGrantState, now_secs: u64) -> GrantLifecycleKind {
+    match g.lifecycle() {
+        JoinGrantLifecycle::Revoked => GrantLifecycleKind::Revoked,
+        JoinGrantLifecycle::Exhausted => GrantLifecycleKind::Exhausted,
+        JoinGrantLifecycle::Active => {
+            if g.spec()
+                .expires_at_unix_secs
+                .is_some_and(|exp| now_secs > exp)
+            {
+                GrantLifecycleKind::Expired
+            } else {
+                GrantLifecycleKind::Active
+            }
+        }
+    }
+}
+
+fn map_log_event(ev: VfsLogEvent) -> VfsLogEventInfo {
+    let content = match ev.content {
+        VfsLogEventContent::Active(body) => VfsLogEventContentInfo::Active(body),
+        VfsLogEventContent::Redacted => VfsLogEventContentInfo::Redacted,
+    };
+    VfsLogEventInfo {
+        subkey_owner_hex: ev.subkey_owner_hex,
+        subkey_nonce_hex: ev.subkey_nonce_hex,
+        subkey_id_hex: ev.subkey_id_hex,
+        author_user_hex: ev.author_user_hex,
+        storage_epoch: ev.storage_epoch,
+        latest_record_hex: ev.latest_record_hex,
+        active_record_hexes: ev.active_record_hexes,
+        content,
     }
 }
 
@@ -691,6 +772,8 @@ pub(crate) async fn open_node_with_binding(
                 account_binding,
                 recorded_subject: Mutex::new(None),
                 event_cursor: Arc::new(AtomicU64::new(0)),
+                pairing_poll_gen: Arc::new(AtomicU64::new(0)),
+                pairing_poll_cancel: Arc::new(tokio::sync::Notify::new()),
                 fabric,
                 shutdown: Mutex::new(Some(opened.shutdown)),
             },
@@ -711,6 +794,8 @@ pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
         let Some(entry) = entry else {
             return Ok(());
         };
+        entry.pairing_poll_gen.fetch_add(1, Ordering::AcqRel);
+        entry.pairing_poll_cancel.notify_waiters();
         entry.vfs_apps.invalidate_all();
         entry.service_bus.clear();
         #[cfg(not(target_arch = "wasm32"))]
@@ -727,6 +812,7 @@ pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
 
 pub async fn lock_node(node_id: u64) -> Result<LockState, ClientError> {
     run_on_runtime(async move {
+        stop_enrollee_pairing_poller(node_id)?;
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
         streaming.abort_all(&fabric).await;
         fabric
@@ -753,23 +839,25 @@ pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
             .status()
             .await
             .map_err(|e| ClientError::from_fabric("status", &e))?;
-        if let (Some(user), Some(device)) = (status.user, status.device) {
-            let subj = DeviceRef { user, device };
-            if !has_recorded_subject(node_id, subj)? {
-                record_bound_identity(node_id, subj).await?;
-                mark_recorded_subject(node_id, subj)?;
+        let identity = match status.identity {
+            NodeIdentityStatus::Uninitialized => NodeIdentityState::Uninitialized,
+            NodeIdentityStatus::Locked => NodeIdentityState::Locked,
+            NodeIdentityStatus::Unlocked { user, device } => {
+                let subj = DeviceRef { user, device };
+                if !has_recorded_subject(node_id, subj)? {
+                    record_bound_identity(node_id, subj).await?;
+                    mark_recorded_subject(node_id, subj)?;
+                }
+                NodeIdentityState::Unlocked {
+                    user_hex: hex::encode(user.as_bytes()),
+                    device_hex: hex::encode(device.as_bytes()),
+                }
             }
-        }
+        };
         Ok(NodeStatus {
             node_id,
             store_hex: hex::encode(fabric.store_id()),
-            lock_state: if status.unlocked || status.user.is_none() {
-                LockState::Unlocked
-            } else {
-                LockState::Locked
-            },
-            user_hex: status.user.map(|u| hex::encode(u.as_bytes())),
-            device_hex: status.device.map(|d| hex::encode(d.as_bytes())),
+            identity,
             endpoint_hex: hex::encode(status.endpoint.as_bytes()),
             addrs: status.addrs,
         })
@@ -792,12 +880,12 @@ pub async fn list_domain_sync_progress(
                 out.push(DomainSyncProgressInfo {
                     domain_hex: hex::encode(p.domain.as_bytes()),
                     phase: map_sync_phase(p.phase),
-                    meta_done: p.meta_done,
-                    meta_total: p.meta_total,
-                    files_done: p.files_done,
-                    files_total: p.files_total,
-                    bytes_done: p.bytes_done,
-                    bytes_total: p.bytes_total,
+                    meta_done: p.meta.done(),
+                    meta_total: p.meta.total(),
+                    files_done: p.files.done(),
+                    files_total: p.files.total(),
+                    bytes_done: p.bytes.done(),
+                    bytes_total: p.bytes.total(),
                 });
             }
         }
@@ -1342,12 +1430,14 @@ async fn ensure_root_space_initialized(
     {
         return Ok(root);
     }
+    let parsed_name =
+        SpaceName::parse(name).map_err(|_| ClientError::invalid_input("invalid space name"))?;
     fabric
         .create_domain(DomainGenesisSpec {
             domain,
             visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
-            initial_members: vec![(owner, Role::Owner)],
+            initial_members: BTreeMap::new(),
         })
         .await
         .map_err(|e| ClientError::from_fabric("create space domain", &e))?;
@@ -1356,24 +1446,26 @@ async fn ensure_root_space_initialized(
     let dir_type = TypeId::new(TYPE_CORE_DIR)
         .map_err(|e| ClientError::internal(format!("core.dir type: {e}")))?;
     let init_op = DirOpV1::InitializeSpace {
-        space_name: name.to_owned(),
+        space_name: Some(parsed_name),
     };
-    let payload = RecordPayloadV1::Inline(init_op.to_canonical_bytes());
+    let payload = RecordPayloadV1::Inline(
+        InlinePayload::new(init_op.to_canonical_bytes())
+            .map_err(|e| ClientError::internal(format!("core.dir payload: {e:?}")))?,
+    );
     let spec = ObjectGenesisV1 {
         type_id: dir_type,
         write_policy: WritePolicy::SubkeyAuthorOnly {
             base: BaseWritePolicy::DomainEditors,
         },
-        dag_policy: DagPolicy::Mergeable {
-            max_parents_per_record: MAX_MERGEABLE_PARENTS,
-        },
+        dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
+            .map_err(|e| ClientError::internal(format!("core.dir dag policy: {e:?}")))?,
         flags: ObjectFlags::NONE,
         creator_user: owner,
         creation_nonce: nonce,
         initial_content_root: Some(payload.content_root()),
     };
     let (root_dir, _) = fabric
-        .create_object(domain, spec, Some(payload), CanonicalSet::default())
+        .create_object(domain, spec, Some(payload), BoundedCanonicalSet::empty())
         .await
         .map_err(|e| ClientError::from_fabric("create space root dir", &e))?;
     fabric
@@ -1414,6 +1506,7 @@ pub async fn initialize_node_identity_from_prepared(
     let device_seed = rand_32()?;
     let init = run_on_runtime(async move {
         ensure_no_duplicate_user(node_id, preview_user).await?;
+        stop_enrollee_pairing_poller(node_id)?;
         let fabric = get_node(node_id)?;
         let subject = fabric
             .initialize_identity(user_identity, device_seed)
@@ -1432,7 +1525,6 @@ pub async fn initialize_node_identity_from_prepared(
             user_hex: hex::encode(subject.user.as_bytes()),
             device_hex: hex::encode(subject.device.as_bytes()),
             endpoint_hex: hex::encode(status.endpoint.as_bytes()),
-            recovery_out: None,
         })
     })
     .await?;
@@ -1475,6 +1567,7 @@ pub async fn recover_node_identity(
             .map_err(|e| ClientError::from_recovery("decrypt recovery card", &e))?;
 
         let fabric = get_node(node_id)?;
+        stop_enrollee_pairing_poller(node_id)?;
         let subject = fabric
             .recover_identity_from_peer(recovery_card.user_identity(), assist)
             .await
@@ -1490,7 +1583,6 @@ pub async fn recover_node_identity(
             user_hex: hex::encode(subject.user.as_bytes()),
             device_hex: hex::encode(subject.device.as_bytes()),
             endpoint_hex: hex::encode(status.endpoint.as_bytes()),
-            recovery_out: None,
         })
     })
     .await
@@ -1527,9 +1619,8 @@ pub async fn list_devices(node_id: u64) -> Result<Vec<DeviceInfo>, ClientError> 
                     .endpoint
                     .map(|ep| hex::encode(ep.as_bytes()))
                     .unwrap_or_default(),
-                is_local: status.device == Some(d.device),
-                is_management_host: d.is_management_host,
-                is_retired: d.is_retired,
+                is_local: status.device() == Some(d.device),
+                status: map_device_status(d.status),
             })
             .collect())
     })
@@ -1546,11 +1637,7 @@ pub async fn request_management_handover(
             .await
             .map_err(|e| ClientError::from_fabric("request management handover", &e))?;
         Ok(ManagementActionResult {
-            executed: true,
-            control_hex: Some(hex::encode(
-                blake3::hash(&rec.to_canonical_bytes()).as_bytes(),
-            )),
-            operation_hex: None,
+            control_hex: hex::encode(blake3::hash(&rec.to_canonical_bytes()).as_bytes()),
         })
     })
     .await
@@ -1568,11 +1655,7 @@ pub async fn retire_device(
             .await
             .map_err(|e| ClientError::from_fabric("retire device", &e))?;
         Ok(ManagementActionResult {
-            executed: true,
-            control_hex: Some(hex::encode(
-                blake3::hash(&rec.to_canonical_bytes()).as_bytes(),
-            )),
-            operation_hex: None,
+            control_hex: hex::encode(blake3::hash(&rec.to_canonical_bytes()).as_bytes()),
         })
     })
     .await
@@ -1595,6 +1678,88 @@ pub async fn create_pairing_offer(node_id: u64) -> Result<PairingOfferInfo, Clie
     .await
 }
 
+fn stop_enrollee_pairing_poller(node_id: u64) -> Result<(), ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    if let Some(entry) = guard.get(&node_id) {
+        entry.pairing_poll_gen.fetch_add(1, Ordering::AcqRel);
+        entry.pairing_poll_cancel.notify_waiters();
+    }
+    Ok(())
+}
+
+fn spawn_enrollee_pairing_poller(node_id: u64) -> Result<(), ClientError> {
+    let (fabric, poll_gen, cancel, gen_id) = {
+        let guard = nodes_map()
+            .lock()
+            .map_err(|_| ClientError::internal("node registry poisoned"))?;
+        let entry = guard
+            .get(&node_id)
+            .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+        let gen_id = entry.pairing_poll_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        entry.pairing_poll_cancel.notify_waiters();
+        (
+            Arc::clone(&entry.fabric),
+            Arc::clone(&entry.pairing_poll_gen),
+            Arc::clone(&entry.pairing_poll_cancel),
+            gen_id,
+        )
+    };
+    let task_fut = async move {
+        for attempt in 0..ENROLLEE_PAIRING_MAX_POLL_ATTEMPTS {
+            let delay_ms = if attempt < ENROLLEE_PAIRING_FAST_ATTEMPTS {
+                ENROLLEE_PAIRING_FAST_POLL_MS
+            } else {
+                ENROLLEE_PAIRING_SLOW_POLL_MS
+            };
+            tokio::select! {
+                () = n0_future::time::sleep(Duration::from_millis(delay_ms)) => {}
+                () = cancel.notified() => break,
+            }
+            if poll_gen.load(Ordering::Acquire) != gen_id {
+                break;
+            }
+            match fabric.enrollee_pairing_status().await {
+                Ok(Some(status)) => match status.phase {
+                    EnrolleePairingPhase::ApproverVerified => {}
+                    EnrolleePairingPhase::Enrolled => {
+                        let subj = DeviceRef {
+                            user: status.user,
+                            device: status.device,
+                        };
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort registry update; node_status also reconciles bound subject"
+                        )]
+                        let _ = record_bound_identity(node_id, subj).await;
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort subject marker after background enrollment"
+                        )]
+                        let _ = mark_recorded_subject(node_id, subj);
+                        break;
+                    }
+                    EnrolleePairingPhase::Rejected => break,
+                },
+                Ok(None) => break,
+                Err(_) => {
+                    // Transient transport errors retry on the next bounded poll tick.
+                }
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio_rt()?.spawn(task_fut);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        n0_future::task::spawn(task_fut);
+    }
+    Ok(())
+}
+
 pub async fn enrollee_pairing_status(
     node_id: u64,
 ) -> Result<Option<EnrolleePairingInfo>, ClientError> {
@@ -1604,6 +1769,19 @@ pub async fn enrollee_pairing_status(
             .enrollee_pairing_status()
             .await
             .map_err(|e| ClientError::from_fabric("enrollee pairing status", &e))?;
+        if let Some(ref s) = status
+            && s.phase == EnrolleePairingPhase::Enrolled
+        {
+            stop_enrollee_pairing_poller(node_id)?;
+            let subj = DeviceRef {
+                user: s.user,
+                device: s.device,
+            };
+            if !has_recorded_subject(node_id, subj)? {
+                record_bound_identity(node_id, subj).await?;
+                mark_recorded_subject(node_id, subj)?;
+            }
+        }
         Ok(status.map(|s| EnrolleePairingInfo {
             ceremony_hex: hex::encode(s.ceremony.as_bytes()),
             phase: map_enrollee_phase(s.phase),
@@ -1616,6 +1794,7 @@ pub async fn enrollee_pairing_status(
 
 pub async fn reset_enrollee_pairing(node_id: u64) -> Result<(), ClientError> {
     run_on_runtime(async move {
+        stop_enrollee_pairing_poller(node_id)?;
         let fabric = get_node(node_id)?;
         fabric
             .reset_enrollee_pairing()
@@ -1632,19 +1811,28 @@ pub async fn join_pairing(
     run_on_runtime(async move {
         let bundle = PairingBundleV1::from_hex(&bundle_hex)
             .map_err(|e| ClientError::invalid_input(format!("decode pairing bundle: {e:?}")))?;
-        ensure_no_duplicate_user(node_id, bundle.offer.user).await?;
+        ensure_no_duplicate_user(node_id, bundle.offer.user()).await?;
         let fabric = get_node(node_id)?;
         let status = fabric
             .join_pairing(bundle)
             .await
             .map_err(|e| ClientError::from_fabric("join pairing", &e))?;
-        if status.phase == EnrolleePairingPhase::Enrolled {
-            let subj = DeviceRef {
-                user: status.user,
-                device: status.device,
-            };
-            record_bound_identity(node_id, subj).await?;
-            mark_recorded_subject(node_id, subj)?;
+        match status.phase {
+            EnrolleePairingPhase::Enrolled => {
+                stop_enrollee_pairing_poller(node_id)?;
+                let subj = DeviceRef {
+                    user: status.user,
+                    device: status.device,
+                };
+                record_bound_identity(node_id, subj).await?;
+                mark_recorded_subject(node_id, subj)?;
+            }
+            EnrolleePairingPhase::ApproverVerified => {
+                spawn_enrollee_pairing_poller(node_id)?;
+            }
+            EnrolleePairingPhase::Rejected => {
+                stop_enrollee_pairing_poller(node_id)?;
+            }
         }
         Ok(EnrolleePairingInfo {
             ceremony_hex: hex::encode(status.ceremony.as_bytes()),
@@ -1663,16 +1851,7 @@ pub async fn list_pairings(node_id: u64) -> Result<Vec<ApproverPairingInfo>, Cli
             .list_pairings()
             .await
             .map_err(|e| ClientError::from_fabric("list pairings", &e))?;
-        Ok(list
-            .into_iter()
-            .map(|p| ApproverPairingInfo {
-                ceremony_hex: hex::encode(p.ceremony.as_bytes()),
-                phase: map_approver_phase(p.phase),
-                verified: p.verified,
-                candidate_user_hex: p.candidate_user.map(|u| hex::encode(u.as_bytes())),
-                candidate_device_hex: p.candidate_device.map(|d| hex::encode(d.as_bytes())),
-            })
-            .collect())
+        Ok(list.into_iter().map(map_approver_pairing).collect())
     })
     .await
 }
@@ -1688,13 +1867,7 @@ pub async fn approve_pairing(
             .approve_pairing(ceremony)
             .await
             .map_err(|e| ClientError::from_fabric("approve pairing", &e))?;
-        Ok(ApproverPairingInfo {
-            ceremony_hex: hex::encode(p.ceremony.as_bytes()),
-            phase: map_approver_phase(p.phase),
-            verified: p.verified,
-            candidate_user_hex: p.candidate_user.map(|u| hex::encode(u.as_bytes())),
-            candidate_device_hex: p.candidate_device.map(|d| hex::encode(d.as_bytes())),
-        })
+        Ok(map_approver_pairing(p))
     })
     .await
 }
@@ -1710,13 +1883,7 @@ pub async fn reject_pairing(
             .reject_pairing(ceremony)
             .await
             .map_err(|e| ClientError::from_fabric("reject pairing", &e))?;
-        Ok(ApproverPairingInfo {
-            ceremony_hex: hex::encode(p.ceremony.as_bytes()),
-            phase: map_approver_phase(p.phase),
-            verified: p.verified,
-            candidate_user_hex: p.candidate_user.map(|u| hex::encode(u.as_bytes())),
-            candidate_device_hex: p.candidate_device.map(|d| hex::encode(d.as_bytes())),
-        })
+        Ok(map_approver_pairing(p))
     })
     .await
 }
@@ -1779,8 +1946,8 @@ async fn build_space_info(
         root_resource_hex,
         name,
         owner_hex: hex::encode(info.owner.as_bytes()),
-        role: map_role(info.local_role.unwrap_or(Role::Viewer)),
-        member_count: info.member_count,
+        role: info.local_role.map(map_role),
+        member_count: info.member_count(),
         crypto_ready: info.crypto_ready,
         is_personal,
         icon_data_url,
@@ -1936,7 +2103,7 @@ pub async fn list_pending_invitations(
                 domain_hex: hex::encode(rec.domain.as_bytes()),
                 space_hex: rec.space.map(|s| hex::encode(s.as_bytes())),
                 hint_space_name: rec.hint_space_name,
-                role: map_role(rec.role),
+                role: map_grantable_role(rec.role),
                 include_history: rec.include_history,
                 phase: map_claimer_phase(rec.phase),
                 expires_at_unix_secs: rec.expires_at_unix_secs,
@@ -1968,39 +2135,25 @@ fn map_join_grant_state(
     g: JoinGrantState,
     now_secs: u64,
 ) -> SpaceGrantInfo {
-    let (audience_kind, target_user_hex, max_uses, exhausted) = match g.spec.audience {
-        GrantAudience::Targeted(u) => (
-            GrantAudienceKind::Targeted,
-            Some(hex::encode(u.as_bytes())),
-            Some(1),
-            g.uses >= 1,
-        ),
-        GrantAudience::Open { max_uses } => (
-            GrantAudienceKind::Open,
-            None,
-            max_uses,
-            max_uses.is_some_and(|m| g.uses >= m),
-        ),
+    let lifecycle = map_grant_lifecycle(&g, now_secs);
+    let spec = g.spec();
+    let audience = match spec.audience {
+        GrantAudience::Targeted(u) => GrantAudienceInfo::Targeted {
+            user_hex: hex::encode(u.as_bytes()),
+        },
+        GrantAudience::Open { max_uses } => GrantAudienceInfo::Open { max_uses },
     };
-    let expired = g
-        .spec
-        .expires_at_unix_secs
-        .is_some_and(|exp| now_secs >= exp);
     SpaceGrantInfo {
-        grant_id_hex: hex::encode(g.spec.grant_id.as_bytes()),
+        grant_id_hex: hex::encode(spec.grant_id.as_bytes()),
         domain_hex: hex::encode(domain.as_bytes()),
         space_hex: space.map(|s| hex::encode(s.as_bytes())),
-        issuer_hex: hex::encode(g.spec.issuer.user.as_bytes()),
-        role: map_role(g.spec.role),
-        include_history: g.spec.include_history,
-        audience_kind,
-        target_user_hex,
-        max_uses,
-        expires_at_unix_secs: g.spec.expires_at_unix_secs,
-        uses: g.uses,
-        revoked: g.revoked,
-        expired,
-        exhausted,
+        issuer_hex: hex::encode(spec.issuer.user.as_bytes()),
+        role: map_grantable_role(spec.role),
+        include_history: spec.include_history,
+        audience,
+        expires_at_unix_secs: spec.expires_at_unix_secs.and_then(NonZeroU64::new),
+        uses: g.uses(),
+        lifecycle,
     }
 }
 
@@ -2025,7 +2178,6 @@ pub async fn members_list(node_id: u64, pid: u64) -> Result<Vec<MemberInfo>, Cli
             .map(|(user, role)| MemberInfo {
                 user_hex: hex::encode(user.as_bytes()),
                 role: map_role(role),
-                is_owner: user == info.owner,
             })
             .collect())
     })
@@ -2035,10 +2187,9 @@ pub async fn members_list(node_id: u64, pid: u64) -> Result<Vec<MemberInfo>, Cli
 pub async fn members_create_invitation(
     node_id: u64,
     pid: u64,
-    role: MemberRole,
-    expected_user_hex: Option<String>,
-    max_uses: Option<u32>,
-    expires_at_unix_secs: Option<u64>,
+    role: GrantableRoleKind,
+    audience: GrantAudienceInfo,
+    expires_at_unix_secs: Option<NonZeroU64>,
 ) -> Result<InvitationCreated, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
@@ -2048,16 +2199,12 @@ pub async fn members_create_invitation(
         let space = proc_ref
             .require_space()
             .map_err(|e| ClientError::from_vfs("members invite", &e))?;
-        if max_uses == Some(0) {
-            return Err(ClientError::invalid_input("max_uses must be at least 1"));
-        }
-        let expected_user = expected_user_hex
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| parse_hex_32(&s, "expected_user").map(UserId::from_bytes))
-            .transpose()?;
-        let audience = match expected_user {
-            Some(user) => GrantAudience::Targeted(user),
-            None => GrantAudience::Open { max_uses },
+        let kernel_audience = match audience {
+            GrantAudienceInfo::Targeted { user_hex } => {
+                let user = UserId::from_bytes(parse_hex_32(&user_hex, "expected_user")?);
+                GrantAudience::Targeted(user)
+            }
+            GrantAudienceInfo::Open { max_uses } => GrantAudience::Open { max_uses },
         };
         let backend = SpaceVfsBackend::for_space(Arc::clone(&fabric), space);
         let hint_space_name = backend.space_name().await.ok().flatten();
@@ -2066,8 +2213,8 @@ pub async fn members_create_invitation(
             .create_invitation(
                 domain,
                 Some(space),
-                role_into_kernel(role),
-                audience,
+                grantable_role_into_kernel(role),
+                kernel_audience,
                 expires_at_unix_secs,
                 hint_space_name,
             )
@@ -2128,9 +2275,7 @@ pub async fn members_revoke_grant(
             .await
             .map_err(|e| ClientError::from_fabric("members revoke grant", &e))?;
         Ok(ManagementActionResult {
-            executed: true,
-            control_hex: Some(hex::encode(cid.as_bytes())),
-            operation_hex: None,
+            control_hex: hex::encode(cid.as_bytes()),
         })
     })
     .await
@@ -2163,7 +2308,7 @@ pub async fn proc_spawn_desktop(
             .status()
             .await
             .map_err(|e| ClientError::from_fabric("node status", &e))?;
-        if !status.unlocked {
+        if !status.is_unlocked() {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "node is locked",
@@ -2226,7 +2371,7 @@ pub async fn proc_spawn_standalone_app(
             .status()
             .await
             .map_err(|e| ClientError::from_fabric("node status", &e))?;
-        if !status.unlocked {
+        if !status.is_unlocked() {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "node is locked",
@@ -2543,15 +2688,22 @@ pub async fn sys_resolve_open(
             action: res.action,
             writable: res.writable,
             decision: match res.decision {
-                CoreOpenDecision::AutoLaunch => OpenDecisionKind::AutoLaunch,
-                CoreOpenDecision::Choose => OpenDecisionKind::Choose,
-                CoreOpenDecision::NoHandler => OpenDecisionKind::NoHandler,
+                CoreOpenDecision::AutoLaunch(target) => {
+                    OpenDecisionInfo::AutoLaunch(PackageTargetInfo {
+                        app_id: target.app_id,
+                        source_space_hex: target.source_space_hex,
+                    })
+                }
+                CoreOpenDecision::Choose => OpenDecisionInfo::Choose,
+                CoreOpenDecision::NoHandler => OpenDecisionInfo::NoHandler,
             },
-            auto_app_id: res.auto_app_id,
-            auto_source_space_hex: res.auto_source_space_hex,
-            active_pref_scope: res.active_pref_scope.map(map_binding_scope),
-            active_pref_app_id: res.active_pref_app_id,
-            active_pref_source_space_hex: res.active_pref_source_space_hex,
+            active_pref: res.active_pref.map(|pref| ActiveOpenPreferenceInfo {
+                scope: map_binding_scope(pref.scope),
+                target: PackageTargetInfo {
+                    app_id: pref.target.app_id,
+                    source_space_hex: pref.target.source_space_hex,
+                },
+            }),
             candidates: res
                 .candidates
                 .into_iter()
@@ -2588,16 +2740,16 @@ pub async fn sys_commit_open(
     action: String,
     target_app_id: String,
     target_source_space_hex: Option<String>,
-    save_binding_scope: Option<BindingScopeKind>,
-    save_binding_match_kind: Option<BindingMatchKindInfo>,
+    save_binding: Option<SaveBindingSpec>,
 ) -> Result<CommittedOpenInfo, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
-        let save_binding = match (save_binding_scope, save_binding_match_kind) {
-            (Some(s), Some(k)) => Some((unmap_binding_scope(s), unmap_binding_match_kind(k))),
-            (Some(s), None) => Some((unmap_binding_scope(s), BindingMatchKind::Extension)),
-            _ => None,
-        };
+        let save_binding = save_binding.map(|spec| {
+            (
+                unmap_binding_scope(spec.scope),
+                unmap_binding_match_kind(spec.match_kind),
+            )
+        });
         let committed = pm
             .commit_open(
                 caller_pid,
@@ -2610,10 +2762,16 @@ pub async fn sys_commit_open(
             )
             .await
             .map_err(|e| ClientError::from_vfs("commit open", &e))?;
+        let outcome = match committed.outcome {
+            ProcCommittedOpenOutcome::ReusedExisting { pid } => {
+                CommittedOpenOutcome::ReusedExisting { pid }
+            }
+            ProcCommittedOpenOutcome::SpawnedNew(launched) => {
+                CommittedOpenOutcome::SpawnedNew(Box::new(map_launched_process(*launched)))
+            }
+        };
         Ok(CommittedOpenInfo {
-            reused_existing: committed.reused_existing,
-            launched: committed.launched.map(map_launched_process),
-            pid: committed.pid,
+            outcome,
             target: map_open_target(committed.target),
         })
     })
@@ -2657,12 +2815,12 @@ pub async fn sys_begin_save_as(
             .await
             .map_err(|e| ClientError::from_vfs("begin save as", &e))?;
         let session_id = streaming.mint_id(&fabric, "saveas");
-        let rollback_sid = target.stream.session_id;
+        let rollback_sid = target.stream.session_id();
         if let Err(err) = streaming.insert_save_as(
             session_id.clone(),
+            node_id,
+            caller_pid,
             SaveAsWriteSession {
-                node_id,
-                pid: caller_pid,
                 expected_total_size: total_size,
                 received_bytes: 0,
                 last_activity_ms: now_ms,
@@ -2712,20 +2870,21 @@ pub async fn sys_write_save_as_chunk(
                 "permission denied: com.noosalt.intent@1:save_as required",
             ));
         }
-        let entry = streaming
-            .get_save_as(node_id, caller_pid, &session_id)
-            .await?;
+        let entry = streaming.get_save_as(node_id, caller_pid, &session_id)?;
         let mut guard = entry.lock().await;
-        if offset != guard.received_bytes {
+        let session = guard.as_mut().ok_or_else(|| {
+            ClientError::not_found(format!("unknown save_as session '{session_id}'"))
+        })?;
+        if offset != session.received_bytes {
             return Err(ClientError::invalid_input(format!(
                 "offset mismatch: expected {}, got {offset}",
-                guard.received_bytes
+                session.received_bytes
             )));
         }
-        let Some(next_total) = guard.received_bytes.checked_add(data.len() as u64) else {
+        let Some(next_total) = session.received_bytes.checked_add(data.len() as u64) else {
             return Err(ClientError::invalid_input("save_as write offset overflow"));
         };
-        if guard
+        if session
             .expected_total_size
             .is_some_and(|exp| next_total > exp)
         {
@@ -2733,18 +2892,18 @@ pub async fn sys_write_save_as_chunk(
                 "chunk exceeds declared total_size",
             ));
         }
-        guard
+        session
             .target
             .space_backend
-            .feed_streaming_write_chunk(&guard.target.stream, &data)
+            .feed_streaming_write_chunk(&session.target.stream, &data)
             .await
             .map_err(|e| ClientError::from_vfs("save as chunk", &e))?;
-        guard.target.capture_header_bytes(&data);
-        guard.received_bytes = next_total;
-        guard.last_activity_ms = now_ms;
+        session.target.capture_header_bytes(&data);
+        session.received_bytes = next_total;
+        session.last_activity_ms = now_ms;
         Ok(VfsWriteChunkAckInfo {
             session_id,
-            received_bytes: guard.received_bytes,
+            received_bytes: session.received_bytes,
         })
     })
     .await
@@ -2761,39 +2920,30 @@ pub async fn sys_commit_save_as_stream(
         streaming
             .sweep_expired(&fabric, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
             .await;
-        let entry = streaming
-            .get_save_as(node_id, caller_pid, &session_id)
-            .await?;
-        {
-            let guard = entry.lock().await;
-            if let Some(exp) = guard.expected_total_size
-                && guard.received_bytes != exp
+        let entry = streaming.get_save_as(node_id, caller_pid, &session_id)?;
+        let session = {
+            let mut guard = entry.lock().await;
+            let session_ref = guard.as_ref().ok_or_else(|| {
+                ClientError::not_found(format!("unknown save_as session '{session_id}'"))
+            })?;
+            if let Some(exp) = session_ref.expected_total_size
+                && session_ref.received_bytes != exp
             {
                 return Err(ClientError::invalid_input(format!(
                     "expected {exp} bytes, received {}",
-                    guard.received_bytes
+                    session_ref.received_bytes
                 )));
             }
-        }
-        let taken = streaming
-            .take_save_as(node_id, caller_pid, &session_id)
-            .await?;
-        let guard = taken.lock().await;
-        let target = match pm.commit_save_as_stream(caller_pid, &guard.target).await {
-            Ok(target) => target,
-            Err(err) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "abort save_as streaming write on commit failure"
-                )]
-                let _ = guard
-                    .target
-                    .space_backend
-                    .abort_streaming_write(&guard.target.stream)
-                    .await;
-                return Err(ClientError::from_vfs("commit save as stream", &err));
-            }
+            let taken = guard.take().ok_or_else(|| {
+                ClientError::not_found(format!("unknown save_as session '{session_id}'"))
+            })?;
+            streaming.remove_save_as_entry(&session_id);
+            taken
         };
+        let target = pm
+            .commit_save_as_stream(caller_pid, session.target)
+            .await
+            .map_err(|e| ClientError::from_vfs("commit save as stream", &e))?;
         Ok(map_open_target(target))
     })
     .await
@@ -2806,14 +2956,13 @@ pub async fn sys_abort_save_as(
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (_, _, streaming) = get_node_streaming(node_id)?;
-        let taken = streaming
-            .take_save_as(node_id, caller_pid, &session_id)
-            .await?;
-        let guard = taken.lock().await;
-        guard
+        let entry = streaming.take_save_as(node_id, caller_pid, &session_id)?;
+        let Some(session) = entry.lock().await.take() else {
+            return Ok(());
+        };
+        session
             .target
-            .space_backend
-            .abort_streaming_write(&guard.target.stream)
+            .abort()
             .await
             .map_err(|e| ClientError::from_vfs("abort save as", &e))
     })
@@ -2963,7 +3112,7 @@ pub async fn vfs_readdir_scoped(
         Ok(items
             .into_iter()
             .map(|e| VfsDirEntryInfo {
-                name: e.name,
+                name: e.name.into_string(),
                 kind: map_vfs_kind(e.kind),
                 size: e.size,
                 readonly: e.readonly,
@@ -3156,10 +3305,12 @@ pub async fn vfs_read_range(
             .vfs_read_handle_range(handle_id, offset, len)
             .await
             .map_err(|e| ClientError::from_vfs("vfs read range", &e))?;
+        let total_size = chunk.total_size();
+        let eof = chunk.eof();
         Ok(VfsReadChunkInfo {
-            data: chunk.data,
-            total_size: chunk.total_size,
-            eof: chunk.eof,
+            data: chunk.into_data(),
+            total_size,
+            eof,
         })
     })
     .await
@@ -3214,9 +3365,9 @@ pub async fn vfs_begin_write(
         let rollback_sid = target.session_id();
         if let Err(err) = streaming.insert_vfs_write(
             session_id.clone(),
+            node_id,
+            pid,
             VfsWriteSession {
-                node_id,
-                pid,
                 expected_total_size: total_size,
                 received_bytes: 0,
                 last_activity_ms: now_ms,
@@ -3262,29 +3413,34 @@ pub async fn vfs_write_chunk(
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("vfs write_chunk pid", &e))?;
-        let entry = streaming.get_vfs_write(node_id, pid, &session_id).await?;
+        let entry = streaming.get_vfs_write(node_id, pid, &session_id)?;
         let mut guard = entry.lock().await;
-        if let Err(err) = proc_ref.verify_streaming_epoch(guard.target.mount_revocation_epoch()) {
+        let session = guard.as_mut().ok_or_else(|| {
+            ClientError::not_found(format!("unknown vfs write session '{session_id}'"))
+        })?;
+        if let Err(err) = proc_ref.verify_streaming_epoch(session.target.mount_revocation_epoch()) {
+            let stale = guard.take();
+            streaming.remove_vfs_write_entry(&session_id);
             drop(guard);
-            if let Ok(taken) = streaming.take_vfs_write(node_id, pid, &session_id).await {
+            if let Some(s) = stale {
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "abort invalidated streaming write after mount epoch change"
                 )]
-                let _ = taken.lock().await.target.abort().await;
+                let _ = s.target.abort().await;
             }
             return Err(ClientError::from_vfs("vfs write_chunk epoch", &err));
         }
-        if offset != guard.received_bytes {
+        if offset != session.received_bytes {
             return Err(ClientError::invalid_input(format!(
                 "offset mismatch: expected {}, got {offset}",
-                guard.received_bytes
+                session.received_bytes
             )));
         }
-        let Some(next_total) = guard.received_bytes.checked_add(data.len() as u64) else {
+        let Some(next_total) = session.received_bytes.checked_add(data.len() as u64) else {
             return Err(ClientError::invalid_input("write offset overflow"));
         };
-        if guard
+        if session
             .expected_total_size
             .is_some_and(|exp| next_total > exp)
         {
@@ -3292,16 +3448,16 @@ pub async fn vfs_write_chunk(
                 "chunk exceeds declared total_size",
             ));
         }
-        guard
+        session
             .target
             .write_chunk(offset, &data, MAX_NON_SPACE_BUFFERED_WRITE_BYTES)
             .await
             .map_err(|e| ClientError::from_vfs("vfs write_chunk", &e))?;
-        guard.received_bytes = next_total;
-        guard.last_activity_ms = now_ms;
+        session.received_bytes = next_total;
+        session.last_activity_ms = now_ms;
         Ok(VfsWriteChunkAckInfo {
             session_id,
-            received_bytes: guard.received_bytes,
+            received_bytes: session.received_bytes,
         })
     })
     .await
@@ -3321,43 +3477,46 @@ pub async fn vfs_commit_write(
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("vfs commit_write pid", &e))?;
-        let entry = streaming.get_vfs_write(node_id, pid, &session_id).await?;
-        {
-            let guard = entry.lock().await;
-            if let Err(err) = proc_ref.verify_streaming_epoch(guard.target.mount_revocation_epoch())
+        let entry = streaming.get_vfs_write(node_id, pid, &session_id)?;
+        let session = {
+            let mut guard = entry.lock().await;
+            let session_ref = guard.as_ref().ok_or_else(|| {
+                ClientError::not_found(format!("unknown vfs write session '{session_id}'"))
+            })?;
+            if let Err(err) =
+                proc_ref.verify_streaming_epoch(session_ref.target.mount_revocation_epoch())
             {
+                let stale = guard.take();
+                streaming.remove_vfs_write_entry(&session_id);
                 drop(guard);
-                if let Ok(taken) = streaming.take_vfs_write(node_id, pid, &session_id).await {
+                if let Some(s) = stale {
                     #[expect(
                         clippy::let_underscore_must_use,
                         reason = "abort invalidated streaming write after mount epoch change"
                     )]
-                    let _ = taken.lock().await.target.abort().await;
+                    let _ = s.target.abort().await;
                 }
                 return Err(ClientError::from_vfs("vfs commit_write epoch", &err));
             }
-            if let Some(exp) = guard.expected_total_size
-                && guard.received_bytes != exp
+            if let Some(exp) = session_ref.expected_total_size
+                && session_ref.received_bytes != exp
             {
                 return Err(ClientError::invalid_input(format!(
                     "expected {exp} bytes, received {}",
-                    guard.received_bytes
+                    session_ref.received_bytes
                 )));
             }
-        }
-        let taken = streaming.take_vfs_write(node_id, pid, &session_id).await?;
-        let guard = taken.lock().await;
-        match guard.target.commit(&proc_ref).await {
-            Ok(v) => Ok(v),
-            Err(err) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "abort streaming blob write when commit fails"
-                )]
-                let _ = guard.target.abort().await;
-                Err(ClientError::from_vfs("vfs commit_write", &err))
-            }
-        }
+            let taken = guard.take().ok_or_else(|| {
+                ClientError::not_found(format!("unknown vfs write session '{session_id}'"))
+            })?;
+            streaming.remove_vfs_write_entry(&session_id);
+            taken
+        };
+        session
+            .target
+            .commit(&proc_ref)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs commit_write", &e))
     })
     .await
 }
@@ -3369,9 +3528,11 @@ pub async fn vfs_abort_write(
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (_, _, streaming) = get_node_streaming(node_id)?;
-        let taken = streaming.take_vfs_write(node_id, pid, &session_id).await?;
-        let guard = taken.lock().await;
-        guard
+        let entry = streaming.take_vfs_write(node_id, pid, &session_id)?;
+        let Some(session) = entry.lock().await.take() else {
+            return Ok(());
+        };
+        session
             .target
             .abort()
             .await
@@ -3521,8 +3682,10 @@ pub async fn vfs_create_log(
             .map_err(|e| ClientError::from_vfs("vfs create_log pid", &e))?;
         let vfs_path =
             VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs create_log path", &e))?;
+        let log_flags = VfsLogFlags::from_bits(flags)
+            .map_err(|e| ClientError::from_vfs("vfs create_log flags", &e))?;
         proc_ref
-            .vfs_create_log(&vfs_path, flags)
+            .vfs_create_log(&vfs_path, log_flags)
             .await
             .map_err(|e| ClientError::from_vfs("vfs create_log", &e))
     })
@@ -3546,18 +3709,7 @@ pub async fn vfs_append_log(
             .vfs_append_log(&vfs_path, &body)
             .await
             .map_err(|e| ClientError::from_vfs("vfs append_log", &e))?;
-        Ok(VfsLogEventInfo {
-            subkey_owner_hex: ev.subkey_owner_hex,
-            subkey_nonce_hex: ev.subkey_nonce_hex,
-            subkey_id_hex: ev.subkey_id_hex,
-            author_user_hex: ev.author_user_hex,
-            storage_epoch: ev.storage_epoch,
-            latest_record_hex: ev.latest_record_hex,
-            active_record_hexes: ev.active_record_hexes,
-            body: ev.body,
-            redacted: ev.redacted,
-            has_conflict: ev.has_conflict,
-        })
+        Ok(map_log_event(ev))
     })
     .await
 }
@@ -3620,22 +3772,7 @@ pub async fn vfs_read_log(
             .await
             .map_err(|e| ClientError::from_vfs("vfs read_log", &e))?;
         Ok(VfsLogReadPageInfo {
-            events: page
-                .events
-                .into_iter()
-                .map(|ev| VfsLogEventInfo {
-                    subkey_owner_hex: ev.subkey_owner_hex,
-                    subkey_nonce_hex: ev.subkey_nonce_hex,
-                    subkey_id_hex: ev.subkey_id_hex,
-                    author_user_hex: ev.author_user_hex,
-                    storage_epoch: ev.storage_epoch,
-                    latest_record_hex: ev.latest_record_hex,
-                    active_record_hexes: ev.active_record_hexes,
-                    body: ev.body,
-                    redacted: ev.redacted,
-                    has_conflict: ev.has_conflict,
-                })
-                .collect(),
+            events: page.events.into_iter().map(map_log_event).collect(),
             next_cursor: page.next_cursor,
         })
     })

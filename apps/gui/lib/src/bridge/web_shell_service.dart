@@ -48,28 +48,38 @@ class WebShellExecResult {
   });
 }
 
+sealed class WebShellPtyStatus {
+  const WebShellPtyStatus();
+}
+
+final class WebShellPtyIdle extends WebShellPtyStatus {
+  const WebShellPtyIdle();
+}
+
+final class WebShellPtyExited extends WebShellPtyStatus {
+  final int exitCode;
+
+  const WebShellPtyExited(this.exitCode);
+}
+
 class WebShellPtyOpenResult {
   final int ptyId;
-  final String status;
-  final int? exitCode;
+  final WebShellPtyStatus status;
   final Uint8List output;
 
   const WebShellPtyOpenResult({
     required this.ptyId,
     required this.status,
-    required this.exitCode,
     required this.output,
   });
 }
 
 class WebShellPtyPollResult {
-  final String status;
-  final int? exitCode;
+  final WebShellPtyStatus status;
   final Uint8List output;
 
   const WebShellPtyPollResult({
     required this.status,
-    required this.exitCode,
     required this.output,
   });
 }
@@ -118,8 +128,8 @@ String clientErrorCodeWire(ClientErrorCodeDto code) => switch (code) {
   ClientErrorCodeDto.sessionInvalidated => 'SessionInvalidated',
   ClientErrorCodeDto.cancelled => 'Cancelled',
   ClientErrorCodeDto.unsupported => 'Unsupported',
-  ClientErrorCodeDto.wrongPassword => 'InvalidInput',
-  ClientErrorCodeDto.unsupportedCardType => 'InvalidInput',
+  ClientErrorCodeDto.wrongPassword => 'WrongPassword',
+  ClientErrorCodeDto.unsupportedCardType => 'UnsupportedCardType',
   ClientErrorCodeDto.internal => 'Internal',
 };
 

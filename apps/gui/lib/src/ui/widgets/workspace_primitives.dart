@@ -585,12 +585,20 @@ class _IdentityKeyChipState extends State<IdentityKeyChip> {
   }
 }
 
-String localizeRole(AppLocalizations l10n, MemberRoleDto role) {
+String localizeRole(AppLocalizations l10n, MemberRoleDto? role) {
   return switch (role) {
     MemberRoleDto.owner => l10n.roleOwner,
     MemberRoleDto.manager => l10n.roleManager,
     MemberRoleDto.editor => l10n.roleEditor,
-    MemberRoleDto.viewer => l10n.roleViewer,
+    MemberRoleDto.viewer || null => l10n.roleViewer,
+  };
+}
+
+String localizeGrantableRole(AppLocalizations l10n, GrantableRoleDto role) {
+  return switch (role) {
+    GrantableRoleDto.manager => l10n.roleManager,
+    GrantableRoleDto.editor => l10n.roleEditor,
+    GrantableRoleDto.viewer => l10n.roleViewer,
   };
 }
 

@@ -1,31 +1,19 @@
+use std::num::NonZeroU32;
+
 use space_os::runtime_services::model;
 
-use super::common::MemberRoleDto;
+use super::common::{ClientErrorCodeDto, ClientErrorDto, GrantableRoleDto, MemberRoleDto};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApproverPairingPhaseDto {
     Offered,
-    Challenged,
     Verified,
     Approved,
     Rejected,
 }
 
-impl From<model::ApproverPairingPhaseKind> for ApproverPairingPhaseDto {
-    fn from(v: model::ApproverPairingPhaseKind) -> Self {
-        match v {
-            model::ApproverPairingPhaseKind::Offered => Self::Offered,
-            model::ApproverPairingPhaseKind::Challenged => Self::Challenged,
-            model::ApproverPairingPhaseKind::Verified => Self::Verified,
-            model::ApproverPairingPhaseKind::Approved => Self::Approved,
-            model::ApproverPairingPhaseKind::Rejected => Self::Rejected,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnrolleePairingPhaseDto {
-    Initialized,
     ApproverVerified,
     Enrolled,
     Rejected,
@@ -34,7 +22,6 @@ pub enum EnrolleePairingPhaseDto {
 impl From<model::EnrolleePairingPhaseKind> for EnrolleePairingPhaseDto {
     fn from(v: model::EnrolleePairingPhaseKind) -> Self {
         match v {
-            model::EnrolleePairingPhaseKind::Initialized => Self::Initialized,
             model::EnrolleePairingPhaseKind::ApproverVerified => Self::ApproverVerified,
             model::EnrolleePairingPhaseKind::Enrolled => Self::Enrolled,
             model::EnrolleePairingPhaseKind::Rejected => Self::Rejected,
@@ -44,7 +31,6 @@ impl From<model::EnrolleePairingPhaseKind> for EnrolleePairingPhaseDto {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InvitationPhaseDto {
-    Imported,
     Admitted,
     PendingHost,
     Rejected,
@@ -53,7 +39,6 @@ pub enum InvitationPhaseDto {
 impl From<model::InvitationPhaseKind> for InvitationPhaseDto {
     fn from(v: model::InvitationPhaseKind) -> Self {
         match v {
-            model::InvitationPhaseKind::Imported => Self::Imported,
             model::InvitationPhaseKind::Admitted => Self::Admitted,
             model::InvitationPhaseKind::PendingHost => Self::PendingHost,
             model::InvitationPhaseKind::Rejected => Self::Rejected,
@@ -67,11 +52,73 @@ pub enum GrantAudienceDto {
     Open,
 }
 
-impl From<model::GrantAudienceKind> for GrantAudienceDto {
-    fn from(v: model::GrantAudienceKind) -> Self {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrantLifecycleDto {
+    Active,
+    Revoked,
+    Exhausted,
+    Expired,
+}
+
+impl From<model::GrantLifecycleKind> for GrantLifecycleDto {
+    fn from(v: model::GrantLifecycleKind) -> Self {
         match v {
-            model::GrantAudienceKind::Targeted => Self::Targeted,
-            model::GrantAudienceKind::Open => Self::Open,
+            model::GrantLifecycleKind::Active => Self::Active,
+            model::GrantLifecycleKind::Revoked => Self::Revoked,
+            model::GrantLifecycleKind::Exhausted => Self::Exhausted,
+            model::GrantLifecycleKind::Expired => Self::Expired,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GrantAudienceSpecDto {
+    pub kind: GrantAudienceDto,
+    pub target_user_hex: Option<String>,
+    pub max_uses: Option<u32>,
+}
+
+impl TryFrom<GrantAudienceSpecDto> for model::GrantAudienceInfo {
+    type Error = ClientErrorDto;
+
+    fn try_from(v: GrantAudienceSpecDto) -> Result<Self, Self::Error> {
+        let invalid = |message: &str| ClientErrorDto {
+            code: ClientErrorCodeDto::InvalidInput,
+            message: message.to_owned(),
+        };
+        match (v.kind, v.target_user_hex, v.max_uses) {
+            (GrantAudienceDto::Targeted, Some(user_hex), None) => {
+                let trimmed = user_hex.trim();
+                if trimmed.is_empty() {
+                    return Err(invalid(
+                        "target_user_hex is required for Targeted grant audience",
+                    ));
+                }
+                Ok(Self::Targeted {
+                    user_hex: trimmed.to_owned(),
+                })
+            }
+            (GrantAudienceDto::Targeted, None, _) => Err(invalid(
+                "target_user_hex is required for Targeted grant audience",
+            )),
+            (GrantAudienceDto::Targeted, Some(_), Some(_)) => Err(invalid(
+                "max_uses is not allowed for Targeted grant audience",
+            )),
+            (GrantAudienceDto::Open, Some(_), _) => Err(invalid(
+                "target_user_hex is not allowed for Open grant audience",
+            )),
+            (GrantAudienceDto::Open, None, max_uses) => {
+                let validated_max_uses = match max_uses {
+                    Some(raw) => Some(
+                        NonZeroU32::new(raw)
+                            .ok_or_else(|| invalid("max_uses must be at least 1"))?,
+                    ),
+                    None => None,
+                };
+                Ok(Self::Open {
+                    max_uses: validated_max_uses,
+                })
+            }
         }
     }
 }
@@ -83,7 +130,7 @@ pub struct SpaceSummaryDto {
     pub root_resource_hex: String,
     pub name: String,
     pub owner_hex: String,
-    pub role: MemberRoleDto,
+    pub role: Option<MemberRoleDto>,
     pub member_count: u64,
     pub crypto_ready: bool,
     pub is_personal: bool,
@@ -98,7 +145,7 @@ impl From<model::SpaceInfo> for SpaceSummaryDto {
             root_resource_hex: v.root_resource_hex,
             name: v.name,
             owner_hex: v.owner_hex,
-            role: v.role.into(),
+            role: v.role.map(Into::into),
             member_count: v.member_count,
             crypto_ready: v.crypto_ready,
             is_personal: v.is_personal,
@@ -111,7 +158,6 @@ impl From<model::SpaceInfo> for SpaceSummaryDto {
 pub struct MemberDto {
     pub user_hex: String,
     pub role: MemberRoleDto,
-    pub is_owner: bool,
 }
 
 impl From<model::MemberInfo> for MemberDto {
@@ -119,7 +165,6 @@ impl From<model::MemberInfo> for MemberDto {
         Self {
             user_hex: v.user_hex,
             role: v.role.into(),
-            is_owner: v.is_owner,
         }
     }
 }
@@ -159,22 +204,45 @@ impl From<model::EnrolleePairingInfo> for EnrolleePairingDto {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PairingCandidateDto {
+    pub user_hex: String,
+    pub device_hex: String,
+}
+
+impl From<model::PairingCandidateInfo> for PairingCandidateDto {
+    fn from(v: model::PairingCandidateInfo) -> Self {
+        Self {
+            user_hex: v.user_hex,
+            device_hex: v.device_hex,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApproverPairingDto {
     pub ceremony_hex: String,
     pub phase: ApproverPairingPhaseDto,
-    pub verified: bool,
-    pub candidate_user_hex: Option<String>,
-    pub candidate_device_hex: Option<String>,
+    pub candidate: Option<PairingCandidateDto>,
 }
 
 impl From<model::ApproverPairingInfo> for ApproverPairingDto {
     fn from(v: model::ApproverPairingInfo) -> Self {
+        let (phase, candidate) = match v.state {
+            model::ApproverPairingStateInfo::Offered => (ApproverPairingPhaseDto::Offered, None),
+            model::ApproverPairingStateInfo::Verified { candidate } => {
+                (ApproverPairingPhaseDto::Verified, Some(candidate.into()))
+            }
+            model::ApproverPairingStateInfo::Approved { candidate } => {
+                (ApproverPairingPhaseDto::Approved, Some(candidate.into()))
+            }
+            model::ApproverPairingStateInfo::Rejected { candidate } => {
+                (ApproverPairingPhaseDto::Rejected, candidate.map(Into::into))
+            }
+        };
         Self {
             ceremony_hex: v.ceremony_hex,
-            phase: v.phase.into(),
-            verified: v.verified,
-            candidate_user_hex: v.candidate_user_hex,
-            candidate_device_hex: v.candidate_device_hex,
+            phase,
+            candidate,
         }
     }
 }
@@ -221,7 +289,7 @@ pub struct PendingInvitationDto {
     pub domain_hex: String,
     pub space_hex: Option<String>,
     pub hint_space_name: Option<String>,
-    pub role: MemberRoleDto,
+    pub role: GrantableRoleDto,
     pub include_history: bool,
     pub phase: InvitationPhaseDto,
     pub expires_at_unix_secs: Option<u64>,
@@ -238,7 +306,7 @@ impl From<model::PendingInvitationInfo> for PendingInvitationDto {
             role: v.role.into(),
             include_history: v.include_history,
             phase: v.phase.into(),
-            expires_at_unix_secs: v.expires_at_unix_secs,
+            expires_at_unix_secs: v.expires_at_unix_secs.map(std::num::NonZeroU64::get),
             inviter_hex: v.inviter_hex,
         }
     }
@@ -250,20 +318,28 @@ pub struct SpaceGrantDto {
     pub domain_hex: String,
     pub space_hex: Option<String>,
     pub issuer_hex: String,
-    pub role: MemberRoleDto,
+    pub role: GrantableRoleDto,
     pub include_history: bool,
     pub audience_kind: GrantAudienceDto,
     pub target_user_hex: Option<String>,
     pub max_uses: Option<u32>,
     pub expires_at_unix_secs: Option<u64>,
     pub uses: u32,
-    pub revoked: bool,
-    pub expired: bool,
-    pub exhausted: bool,
+    pub lifecycle: GrantLifecycleDto,
 }
 
 impl From<model::SpaceGrantInfo> for SpaceGrantDto {
     fn from(v: model::SpaceGrantInfo) -> Self {
+        let (audience_kind, target_user_hex, max_uses) = match v.audience {
+            model::GrantAudienceInfo::Targeted { user_hex } => {
+                (GrantAudienceDto::Targeted, Some(user_hex), None)
+            }
+            model::GrantAudienceInfo::Open { max_uses } => (
+                GrantAudienceDto::Open,
+                None,
+                max_uses.map(std::num::NonZeroU32::get),
+            ),
+        };
         Self {
             grant_id_hex: v.grant_id_hex,
             domain_hex: v.domain_hex,
@@ -271,14 +347,12 @@ impl From<model::SpaceGrantInfo> for SpaceGrantDto {
             issuer_hex: v.issuer_hex,
             role: v.role.into(),
             include_history: v.include_history,
-            audience_kind: v.audience_kind.into(),
-            target_user_hex: v.target_user_hex,
-            max_uses: v.max_uses,
-            expires_at_unix_secs: v.expires_at_unix_secs,
+            audience_kind,
+            target_user_hex,
+            max_uses,
+            expires_at_unix_secs: v.expires_at_unix_secs.map(std::num::NonZeroU64::get),
             uses: v.uses,
-            revoked: v.revoked,
-            expired: v.expired,
-            exhausted: v.exhausted,
+            lifecycle: v.lifecycle.into(),
         }
     }
 }

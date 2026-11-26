@@ -21,20 +21,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 
 use bytes::Bytes;
 use node_substrate::{
-    AccessDomainId, AeadBox, BlobChunkId, CanonicalSet, ContentHash, CoreError, DecodeError,
-    Decoder, DeviceId, DeviceIdentity, DeviceRef, DomainControlId, DomainControlOp,
-    DomainControlRecordV1, Ed25519Signature, Encoder, EndpointId, FabricKvOp, HpkeBox,
-    HpkePublicKey, LocalNode, NodeError, ObjectId, ObjectNonce, PhaseSecret, RecordId, Role,
+    AccessDomainId, AeadBox, BlobChunkId, ContentHash, CoreError, DecodeError, Decoder, DeviceId,
+    DeviceIdentity, DeviceRef, DomainControlId, DomainControlOp, DomainControlRecordV1,
+    DomainTopology, Ed25519Signature, Encoder, EndpointId, FabricKvOp, HpkeBox, HpkePublicKey,
+    KernelError, LocalNode, NodeError, ObjectId, ObjectNonce, PhaseSecret, RecordId, Role,
     SchemaVersion, SignedRecordV1, SymmetricKey, UserId, WireValue, aead_decrypt, aead_encrypt,
     derive_content_hash, domain_separated_hash, hpke_seal, verify_ed25519,
 };
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::wire::{AckCoverageKind, DurableAckV1, StorageClass, VerifiedFabricPeerLink};
+use crate::engine::FabricBucket;
+use crate::wire::{
+    AckScope, DropTtlMs, DurableAckV1, ObjectScope, StorageClass, VerifiedDurableAck,
+    VerifiedFabricPeerLink,
+};
 
 /// Hard cap for a single blind Drop envelope.
 pub const MAX_DROP_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
@@ -52,11 +57,10 @@ const SUBSCRIBER_CHANNEL_CAPACITY: usize = 256;
 const MAX_USER_DROP_DEVICE_SLOTS: usize = 64;
 const MAX_DEK_SLOT_CIPHERTEXT_BYTES: usize = 64;
 
-pub(crate) const FABRIC_BUCKET_DROP_ITEMS: u8 = 2;
-pub(crate) const FABRIC_BUCKET_DROP_SEQ: u8 = 3;
-pub(crate) const FABRIC_BUCKET_DROP_CURSORS: u8 = 4;
-pub(crate) const FABRIC_BUCKET_PENDING_DEPS: u8 = 5;
-pub(crate) const FABRIC_BUCKET_OFFLINE_OBL: u8 = 6;
+const SCAN_PAGE_LIMIT: NonZeroU32 = match NonZeroU32::new(256) {
+    Some(v) => v,
+    None => unreachable!(),
+};
 
 const PURPOSE_DROP_DOMAIN_BUCKET: &[u8] = b"noosalt/drop-domain/v1";
 const PURPOSE_DROP_USER_BUCKET: &[u8] = b"noosalt/drop-user/v1";
@@ -197,7 +201,7 @@ pub enum UserDropPayloadV1 {
         child_domain: AccessDomainId,
         parent_domain: AccessDomainId,
         domain_controls: Vec<DomainControlRecordV1>,
-        phase_secrets: Vec<(DomainControlId, [u8; 32])>,
+        phase_secrets: BTreeMap<DomainControlId, PhaseSecret>,
         root_object: Option<ObjectId>,
     },
     /// LayeredKernel asynchronous single-object `WriteGrant` delivery.
@@ -215,7 +219,7 @@ pub enum UserDropPayloadV1 {
     PhaseSecretUpdate {
         domain: AccessDomainId,
         domain_controls: Vec<DomainControlRecordV1>,
-        phase_secrets: Vec<(DomainControlId, [u8; 32])>,
+        phase_secrets: BTreeMap<DomainControlId, PhaseSecret>,
     },
 }
 
@@ -242,7 +246,7 @@ impl WireValue for UserDropPayloadV1 {
                 for (cid, sec) in phase_secrets {
                     encoder.array(2);
                     cid.encode(encoder);
-                    encoder.bytes(sec);
+                    encoder.bytes(sec.expose_secret());
                 }
                 encoder.option(root_object.as_ref());
             }
@@ -285,7 +289,7 @@ impl WireValue for UserDropPayloadV1 {
                 for (cid, sec) in phase_secrets {
                     encoder.array(2);
                     cid.encode(encoder);
-                    encoder.bytes(sec);
+                    encoder.bytes(sec.expose_secret());
                 }
             }
         }
@@ -300,17 +304,29 @@ impl WireValue for UserDropPayloadV1 {
                 let child_domain = AccessDomainId::decode(decoder)?;
                 let parent_domain = AccessDomainId::decode(decoder)?;
                 let nc = decoder.bounded_array_len_max(256)?;
+                if nc == 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
                 let mut domain_controls = Vec::new();
                 for _ in 0..nc {
-                    domain_controls.push(DomainControlRecordV1::decode(decoder)?);
+                    let dc = DomainControlRecordV1::decode(decoder)?;
+                    if dc.domain != child_domain {
+                        return Err(DecodeError::InvalidValue);
+                    }
+                    domain_controls.push(dc);
                 }
                 let ns = decoder.bounded_array_len_max(256)?;
-                let mut phase_secrets = Vec::new();
+                let mut phase_secrets = BTreeMap::new();
+                let mut prev_cid: Option<DomainControlId> = None;
                 for _ in 0..ns {
                     decoder.array(2)?;
                     let cid = DomainControlId::decode(decoder)?;
-                    let sec = decoder.fixed_bytes()?;
-                    phase_secrets.push((cid, sec));
+                    if prev_cid.is_some_and(|prev| cid <= prev) {
+                        return Err(DecodeError::NonCanonical);
+                    }
+                    prev_cid = Some(cid);
+                    let sec = PhaseSecret::from_bytes(decoder.fixed_bytes()?);
+                    phase_secrets.insert(cid, sec);
                 }
                 let root_object = decoder.option()?;
                 Ok(Self::ChildDomainInvite {
@@ -321,10 +337,17 @@ impl WireValue for UserDropPayloadV1 {
                     root_object,
                 })
             }
-            (1, 4) => Ok(Self::WriteGrantDelivery {
-                domain: AccessDomainId::decode(decoder)?,
-                control_record: Box::new(DomainControlRecordV1::decode(decoder)?),
-            }),
+            (1, 4) => {
+                let domain = AccessDomainId::decode(decoder)?;
+                let control_record = Box::new(DomainControlRecordV1::decode(decoder)?);
+                if control_record.domain != domain {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::WriteGrantDelivery {
+                    domain,
+                    control_record,
+                })
+            }
             (2, 5) => Ok(Self::GovernanceProposal {
                 domain: AccessDomainId::decode(decoder)?,
                 proposal_id: RecordId::decode(decoder)?,
@@ -335,15 +358,24 @@ impl WireValue for UserDropPayloadV1 {
                 let nc = decoder.bounded_array_len_max(512)?;
                 let mut domain_controls = Vec::new();
                 for _ in 0..nc {
-                    domain_controls.push(DomainControlRecordV1::decode(decoder)?);
+                    let dc = DomainControlRecordV1::decode(decoder)?;
+                    if dc.domain != domain {
+                        return Err(DecodeError::InvalidValue);
+                    }
+                    domain_controls.push(dc);
                 }
                 let ns = decoder.bounded_array_len_max(512)?;
-                let mut phase_secrets = Vec::new();
+                let mut phase_secrets = BTreeMap::new();
+                let mut prev_cid: Option<DomainControlId> = None;
                 for _ in 0..ns {
                     decoder.array(2)?;
                     let cid = DomainControlId::decode(decoder)?;
-                    let sec = decoder.fixed_bytes()?;
-                    phase_secrets.push((cid, sec));
+                    if prev_cid.is_some_and(|prev| cid <= prev) {
+                        return Err(DecodeError::NonCanonical);
+                    }
+                    prev_cid = Some(cid);
+                    let sec = PhaseSecret::from_bytes(decoder.fixed_bytes()?);
+                    phase_secrets.insert(cid, sec);
                 }
                 Ok(Self::PhaseSecretUpdate {
                     domain,
@@ -358,13 +390,14 @@ impl WireValue for UserDropPayloadV1 {
 
 /// Sharded RFC 9180 HPKE-wrapped targeted user drop envelope.
 /// Payload is encrypted once with a random 32-byte DEK via XChaCha20Poly1305; each active
-/// recipient device receives an HPKE-wrapped DEK slot authenticated to `(parent_domain, recipient, uploader, device)`.
+/// recipient device receives a unique HPKE-wrapped DEK slot authenticated to
+/// `(parent_domain, recipient, uploader, device)`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DropUserEnvelopeV1 {
     pub parent_domain: AccessDomainId,
     pub recipient: UserId,
     pub uploader: DeviceRef,
-    pub device_slots: Vec<(DeviceId, HpkeBox)>,
+    pub device_slots: BTreeMap<DeviceId, HpkeBox>,
     pub ciphertext: AeadBox,
     pub signature: Ed25519Signature,
 }
@@ -404,7 +437,7 @@ impl DropUserEnvelopeV1 {
         parent_domain: AccessDomainId,
         recipient: UserId,
         uploader: DeviceRef,
-        device_slots: &[(DeviceId, HpkeBox)],
+        device_slots: &BTreeMap<DeviceId, HpkeBox>,
         ciphertext: &AeadBox,
     ) -> Vec<u8> {
         let mut enc = Encoder::default();
@@ -431,7 +464,13 @@ impl DropUserEnvelopeV1 {
         signer: &DeviceIdentity,
         mut fill_random: impl FnMut(&mut [u8]),
     ) -> Result<Self, CoreError> {
-        if recipient_devices.is_empty() || recipient_devices.len() > MAX_USER_DROP_DEVICE_SLOTS {
+        let mut unique_devices = BTreeMap::new();
+        for &(dev_id, pk) in recipient_devices {
+            if unique_devices.insert(dev_id, pk).is_some() {
+                return Err(CoreError::InvalidKeyMaterial);
+            }
+        }
+        if unique_devices.is_empty() || unique_devices.len() > MAX_USER_DROP_DEVICE_SLOTS {
             return Err(CoreError::InvalidKeyMaterial);
         }
         let uploader = signer.device_ref();
@@ -449,8 +488,8 @@ impl DropUserEnvelopeV1 {
             &payload.to_canonical_bytes(),
         )?;
 
-        let mut device_slots = Vec::with_capacity(recipient_devices.len());
-        for &(dev_id, pk) in recipient_devices {
+        let mut device_slots = BTreeMap::new();
+        for (dev_id, pk) in unique_devices {
             let mut eph_seed = Zeroizing::new([0u8; 32]);
             fill_random(&mut *eph_seed);
             let slot_aad = Self::slot_aad(parent_domain, recipient, uploader, dev_id);
@@ -461,7 +500,7 @@ impl DropUserEnvelopeV1 {
                 dek.expose_secret(),
                 *eph_seed,
             )?;
-            device_slots.push((dev_id, boxed));
+            device_slots.insert(dev_id, boxed);
         }
 
         let signable = Self::signable(
@@ -471,7 +510,7 @@ impl DropUserEnvelopeV1 {
             &device_slots,
             &ciphertext,
         );
-        let signature = signer.signing_key.sign(PURPOSE_DROP_USER_SIG, &signable);
+        let signature = signer.sign(PURPOSE_DROP_USER_SIG, &signable);
 
         Ok(Self {
             parent_domain,
@@ -484,6 +523,9 @@ impl DropUserEnvelopeV1 {
     }
 
     pub fn verify_outer_signature(&self) -> bool {
+        if self.device_slots.is_empty() || self.device_slots.len() > MAX_USER_DROP_DEVICE_SLOTS {
+            return false;
+        }
         let signable = Self::signable(
             self.parent_domain,
             self.recipient,
@@ -492,7 +534,7 @@ impl DropUserEnvelopeV1 {
             &self.ciphertext,
         );
         verify_ed25519(
-            self.uploader.device.as_bytes(),
+            &self.uploader.device,
             PURPOSE_DROP_USER_SIG,
             &signable,
             &self.signature,
@@ -504,22 +546,21 @@ impl DropUserEnvelopeV1 {
         if !self.verify_outer_signature() {
             return Err(CoreError::InvalidSignature);
         }
-        if local.user_id != self.recipient {
+        if local.user_id() != self.recipient {
             return Err(CoreError::AeadDecryptFailed);
         }
-        let (_, slot_box) = self
+        let slot_box = self
             .device_slots
-            .iter()
-            .find(|(dev_id, _)| *dev_id == local.device_id)
+            .get(&local.device_id())
             .ok_or(CoreError::AeadDecryptFailed)?;
         let slot_aad = Self::slot_aad(
             self.parent_domain,
             self.recipient,
             self.uploader,
-            local.device_id,
+            local.device_id(),
         );
         let dek_raw = local
-            .hpke_key
+            .hpke_key()
             .open(slot_box, PURPOSE_DROP_USER_SLOT_INFO, &slot_aad)?;
         let dek_arr: Zeroizing<[u8; 32]> = Zeroizing::new(
             dek_raw
@@ -558,16 +599,24 @@ impl WireValue for DropUserEnvelopeV1 {
         let recipient = UserId::decode(decoder)?;
         let uploader = DeviceRef::decode(decoder)?;
         let ns = decoder.bounded_array_len_max(MAX_USER_DROP_DEVICE_SLOTS)?;
-        let mut device_slots = Vec::new();
+        if ns == 0 {
+            return Err(DecodeError::InvalidValue);
+        }
+        let mut device_slots = BTreeMap::new();
+        let mut prev_dev: Option<DeviceId> = None;
         for _ in 0..ns {
             decoder.array(2)?;
             let dev = DeviceId::decode(decoder)?;
+            if prev_dev.is_some_and(|prev| dev <= prev) {
+                return Err(DecodeError::NonCanonical);
+            }
+            prev_dev = Some(dev);
             let hpke_box = HpkeBox::decode(decoder)?;
             // DEK slot holds 32B symmetric key + 16B Poly1305 tag (48B); reject oversized slot bombs!
-            if hpke_box.ciphertext.len() > MAX_DEK_SLOT_CIPHERTEXT_BYTES {
+            if hpke_box.ciphertext().len() > MAX_DEK_SLOT_CIPHERTEXT_BYTES {
                 return Err(DecodeError::LimitExceeded);
             }
-            device_slots.push((dev, hpke_box));
+            device_slots.insert(dev, hpke_box);
         }
         let ciphertext = AeadBox::decode(decoder)?;
         let signature = Ed25519Signature::decode(decoder)?;
@@ -664,67 +713,193 @@ impl WireValue for DropEnvelopeV1 {
 
 // ==================== Subscribe Wire Frames ====================
 
+/// Receiver durable cursor state: eliminates `(custodian_boot_epoch == 0, last_seq > 0)`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DropCursorState {
+    #[default]
+    Fresh,
+    Anchored {
+        custodian_boot_epoch: NonZeroU64,
+        last_seq: u64,
+    },
+}
+
+impl DropCursorState {
+    pub const fn boot_epoch(self) -> Option<NonZeroU64> {
+        match self {
+            Self::Fresh => None,
+            Self::Anchored {
+                custodian_boot_epoch,
+                ..
+            } => Some(custodian_boot_epoch),
+        }
+    }
+
+    pub const fn last_seq(self) -> u64 {
+        match self {
+            Self::Fresh => 0,
+            Self::Anchored { last_seq, .. } => last_seq,
+        }
+    }
+}
+
+impl WireValue for DropCursorState {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::Fresh => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(0);
+            }
+            Self::Anchored {
+                custodian_boot_epoch,
+                last_seq,
+            } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(1);
+                encoder.unsigned(custodian_boot_epoch.get());
+                encoder.unsigned(*last_seq);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(4)?;
+        SchemaVersion::decode(decoder)?;
+        let tag = decoder.unsigned()?;
+        match (tag, len) {
+            (0, 2) => Ok(Self::Fresh),
+            (1, 4) => Ok(Self::Anchored {
+                custodian_boot_epoch: NonZeroU64::new(decoder.unsigned()?)
+                    .ok_or(DecodeError::InvalidValue)?,
+                last_seq: decoder.unsigned()?,
+            }),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DropSubscribeCursor {
     pub bucket: DropBucketId,
-    pub after_seq: u64,
-    pub known_boot_epoch: u64,
+    pub cursor: DropCursorState,
 }
 
 impl WireValue for DropSubscribeCursor {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(3);
+        encoder.array(2);
         self.bucket.encode(encoder);
-        encoder.unsigned(self.after_seq);
-        encoder.unsigned(self.known_boot_epoch);
+        self.cursor.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(3)?;
+        decoder.array(2)?;
         Ok(Self {
             bucket: DropBucketId::decode(decoder)?,
-            after_seq: decoder.unsigned()?,
-            known_boot_epoch: decoder.unsigned()?,
+            cursor: DropCursorState::decode(decoder)?,
         })
+    }
+}
+
+/// Custodian retained sequence range: enforces `min_available <= latest` when non-empty and
+/// prevents `(min_available > 0, latest == 0)`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DropBucketRange {
+    Empty {
+        latest_seq: u64,
+    },
+    Retained {
+        min_available: NonZeroU64,
+        latest: NonZeroU64,
+    },
+}
+
+impl DropBucketRange {
+    pub const fn retained(min_available: NonZeroU64, latest: NonZeroU64) -> Option<Self> {
+        if min_available.get() > latest.get() {
+            None
+        } else {
+            Some(Self::Retained {
+                min_available,
+                latest,
+            })
+        }
+    }
+
+    pub const fn min_available_seq(self) -> Option<NonZeroU64> {
+        match self {
+            Self::Empty { .. } => None,
+            Self::Retained { min_available, .. } => Some(min_available),
+        }
+    }
+
+    pub const fn latest_seq(self) -> u64 {
+        match self {
+            Self::Empty { latest_seq } => latest_seq,
+            Self::Retained { latest, .. } => latest.get(),
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DropBucketWatermark {
     pub bucket: DropBucketId,
-    /// Lowest seq still retained on custodian (`0` if empty).
-    pub min_available_seq: u64,
-    /// Highest seq assigned on custodian (`0` if empty).
-    pub latest_seq: u64,
+    pub range: DropBucketRange,
 }
 
 impl WireValue for DropBucketWatermark {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(3);
-        self.bucket.encode(encoder);
-        encoder.unsigned(self.min_available_seq);
-        encoder.unsigned(self.latest_seq);
+        match self.range {
+            DropBucketRange::Empty { latest_seq } => {
+                encoder.array(3);
+                self.bucket.encode(encoder);
+                encoder.unsigned(0);
+                encoder.unsigned(latest_seq);
+            }
+            DropBucketRange::Retained {
+                min_available,
+                latest,
+            } => {
+                encoder.array(4);
+                self.bucket.encode(encoder);
+                encoder.unsigned(1);
+                encoder.unsigned(min_available.get());
+                encoder.unsigned(latest.get());
+            }
+        }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(3)?;
-        Ok(Self {
-            bucket: DropBucketId::decode(decoder)?,
-            min_available_seq: decoder.unsigned()?,
-            latest_seq: decoder.unsigned()?,
-        })
+        let len = decoder.bounded_array_len_max(4)?;
+        let bucket = DropBucketId::decode(decoder)?;
+        let tag = decoder.unsigned()?;
+        let range = match (tag, len) {
+            (0, 3) => DropBucketRange::Empty {
+                latest_seq: decoder.unsigned()?,
+            },
+            (1, 4) => {
+                let min_available =
+                    NonZeroU64::new(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)?;
+                let latest =
+                    NonZeroU64::new(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)?;
+                DropBucketRange::retained(min_available, latest).ok_or(DecodeError::InvalidValue)?
+            }
+            _ => return Err(DecodeError::InvalidValue),
+        };
+        Ok(Self { bucket, range })
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DropStreamFrame {
     Hello {
-        custodian_boot_epoch: u64,
+        custodian_boot_epoch: NonZeroU64,
         watermarks: Vec<DropBucketWatermark>,
     },
     Item {
         bucket: DropBucketId,
-        seq: u64,
+        seq: NonZeroU64,
         envelope: Box<DropEnvelopeV1>,
     },
     Unauthorized,
@@ -740,7 +915,7 @@ impl WireValue for DropStreamFrame {
                 encoder.array(4);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
-                encoder.unsigned(*custodian_boot_epoch);
+                encoder.unsigned(custodian_boot_epoch.get());
                 encoder.array(watermarks.len() as u64);
                 for wm in watermarks {
                     wm.encode(encoder);
@@ -755,7 +930,7 @@ impl WireValue for DropStreamFrame {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(1);
                 bucket.encode(encoder);
-                encoder.unsigned(*seq);
+                encoder.unsigned(seq.get());
                 envelope.encode(encoder);
             }
             Self::Unauthorized => {
@@ -772,7 +947,8 @@ impl WireValue for DropStreamFrame {
         let tag = decoder.unsigned()?;
         match (tag, len) {
             (0, 4) => {
-                let custodian_boot_epoch = decoder.unsigned()?;
+                let custodian_boot_epoch =
+                    NonZeroU64::new(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)?;
                 let n = decoder.bounded_array_len_max(256)?;
                 let mut watermarks = Vec::new();
                 for _ in 0..n {
@@ -785,7 +961,7 @@ impl WireValue for DropStreamFrame {
             }
             (1, 5) => Ok(Self::Item {
                 bucket: DropBucketId::decode(decoder)?,
-                seq: decoder.unsigned()?,
+                seq: NonZeroU64::new(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)?,
                 envelope: Box::new(DropEnvelopeV1::decode(decoder)?),
             }),
             (2, 2) => Ok(Self::Unauthorized),
@@ -796,41 +972,59 @@ impl WireValue for DropStreamFrame {
 
 // ==================== Durable Custodian, Cursor, PendingDep & OfflineObligation State ====================
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DropQuotaConfig {
-    pub max_total_bytes: u64,
-    pub max_per_uploader_bytes: u64,
-    pub max_envelope_bytes: usize,
+/// Explicit custodian quota policy (replaces fragile sentinel equality check on `DEFAULT_DROP_DISK_FLOOR_BYTES`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DropQuotaPolicy {
+    /// LayeredKernel elastic default: 4 GiB disk floor, 1/4 headroom total, 1/4 of that per uploader.
+    #[default]
+    ElasticDefault,
+    /// Explicit upper bounds (still bounded by elastic headroom when real disk free space is observable).
+    Explicit {
+        max_total_bytes: u64,
+        max_per_uploader_bytes: u64,
+        max_envelope_bytes: usize,
+    },
 }
 
-impl Default for DropQuotaConfig {
-    fn default() -> Self {
-        Self {
-            max_total_bytes: DEFAULT_DROP_DISK_FLOOR_BYTES,
-            max_per_uploader_bytes: DEFAULT_DROP_DISK_FLOOR_BYTES / 4,
-            max_envelope_bytes: MAX_DROP_ENVELOPE_BYTES,
+impl DropQuotaPolicy {
+    pub const fn max_envelope_bytes(&self) -> usize {
+        match self {
+            Self::ElasticDefault => MAX_DROP_ENVELOPE_BYTES,
+            Self::Explicit {
+                max_envelope_bytes, ..
+            } => *max_envelope_bytes,
         }
     }
-}
 
-impl DropQuotaConfig {
     /// Computes effective `(total_limit, per_uploader_limit)` honoring /// when real free disk space is observable (`Some(avail)`), reserves `DEFAULT_DROP_DISK_FLOOR_BYTES`
     /// (4 GiB) as a hard floor and allows elastic custody up to `1/4` of headroom above that floor.
     pub fn effective_limits(&self, available_disk: Option<u64>) -> (u64, u64) {
-        let Some(avail) = available_disk else {
-            return (self.max_total_bytes, self.max_per_uploader_bytes);
-        };
-        let elastic_total = avail.saturating_sub(DEFAULT_DROP_DISK_FLOOR_BYTES) / 4;
-        if self.max_total_bytes == DEFAULT_DROP_DISK_FLOOR_BYTES
-            && self.max_per_uploader_bytes == DEFAULT_DROP_DISK_FLOOR_BYTES / 4
-        {
-            let elastic_uploader = (elastic_total / 4).min(elastic_total);
-            (elastic_total, elastic_uploader)
-        } else {
-            (
-                self.max_total_bytes.min(elastic_total),
-                self.max_per_uploader_bytes.min(elastic_total),
-            )
+        match *self {
+            Self::ElasticDefault => match available_disk {
+                Some(avail) => {
+                    let elastic_total = avail.saturating_sub(DEFAULT_DROP_DISK_FLOOR_BYTES) / 4;
+                    let elastic_uploader = (elastic_total / 4).min(elastic_total);
+                    (elastic_total, elastic_uploader)
+                }
+                None => (
+                    DEFAULT_DROP_DISK_FLOOR_BYTES,
+                    DEFAULT_DROP_DISK_FLOOR_BYTES / 4,
+                ),
+            },
+            Self::Explicit {
+                max_total_bytes,
+                max_per_uploader_bytes,
+                ..
+            } => match available_disk {
+                Some(avail) => {
+                    let elastic_total = avail.saturating_sub(DEFAULT_DROP_DISK_FLOOR_BYTES) / 4;
+                    (
+                        max_total_bytes.min(elastic_total),
+                        max_per_uploader_bytes.min(elastic_total),
+                    )
+                }
+                None => (max_total_bytes, max_per_uploader_bytes),
+            },
         }
     }
 }
@@ -838,7 +1032,7 @@ impl DropQuotaConfig {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DropStoredMeta {
     pub bucket: DropBucketId,
-    pub seq: u64,
+    pub seq: NonZeroU64,
     pub pin_id: RecordId,
     pub chunk_id: BlobChunkId,
     pub parent_domain: AccessDomainId,
@@ -851,7 +1045,7 @@ impl WireValue for DropStoredMeta {
         encoder.array(8);
         SchemaVersion.encode(encoder);
         self.bucket.encode(encoder);
-        encoder.unsigned(self.seq);
+        encoder.unsigned(self.seq.get());
         self.pin_id.encode(encoder);
         self.chunk_id.encode(encoder);
         self.parent_domain.encode(encoder);
@@ -864,36 +1058,12 @@ impl WireValue for DropStoredMeta {
         SchemaVersion::decode(decoder)?;
         Ok(Self {
             bucket: DropBucketId::decode(decoder)?,
-            seq: decoder.unsigned()?,
+            seq: NonZeroU64::new(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)?,
             pin_id: RecordId::decode(decoder)?,
             chunk_id: BlobChunkId::decode(decoder)?,
             parent_domain: AccessDomainId::decode(decoder)?,
             uploader: DeviceRef::decode(decoder)?,
             byte_len: decoder.unsigned()?,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct DropCursorState {
-    pub custodian_boot_epoch: u64,
-    pub last_seq: u64,
-}
-
-impl WireValue for DropCursorState {
-    fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(3);
-        SchemaVersion.encode(encoder);
-        encoder.unsigned(self.custodian_boot_epoch);
-        encoder.unsigned(self.last_seq);
-    }
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(3)?;
-        SchemaVersion::decode(decoder)?;
-        Ok(Self {
-            custodian_boot_epoch: decoder.unsigned()?,
-            last_seq: decoder.unsigned()?,
         })
     }
 }
@@ -925,39 +1095,52 @@ impl WireValue for DropPendingEntry {
     }
 }
 
+/// Active verified custodian coverage entry (`remaining_ttl_ms > 0` and verified signature by construction).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CustodianCoverage {
     pub custodian: EndpointId,
-    pub ack: DurableAckV1,
+    pub ack: VerifiedDurableAck,
     /// Sender-side monotonic clock anchor (`boot_epoch`, `monotonic_ms`).
-    /// FAIL-CLOSED on sender crash/reboot: a boot_epoch mismatch yields 0 remaining TTL so the
+    /// FAIL-CLOSED on sender crash/reboot: a boot_epoch mismatch yields `None` on reanchor so the
     /// sender never assumes a custodian's window survived an unknown power-off duration (Assertion #5/#13).
-    pub anchor_boot_epoch: u64,
+    pub anchor_boot_epoch: NonZeroU64,
     pub anchor_mono_ms: u64,
-    pub remaining_ttl_ms: u64,
+    pub remaining_ttl_ms: NonZeroU64,
 }
 
 impl CustodianCoverage {
-    pub fn remaining_at_sender(&self, current_boot_epoch: u64, current_mono_ms: u64) -> u64 {
-        if self.remaining_ttl_ms == 0 || current_boot_epoch != self.anchor_boot_epoch {
+    pub fn remaining_at_sender(&self, current_boot_epoch: NonZeroU64, current_mono_ms: u64) -> u64 {
+        if current_boot_epoch != self.anchor_boot_epoch {
             // Fail-closed across sender reboot: power-off duration is unknown, so require renewal!
             return 0;
         }
         if current_mono_ms <= self.anchor_mono_ms {
-            return self.remaining_ttl_ms;
+            return self.remaining_ttl_ms.get();
         }
         self.remaining_ttl_ms
+            .get()
             .saturating_sub(current_mono_ms - self.anchor_mono_ms)
     }
 
-    pub fn is_active(&self, current_boot_epoch: u64, current_mono_ms: u64) -> bool {
+    pub fn is_active(&self, current_boot_epoch: NonZeroU64, current_mono_ms: u64) -> bool {
         self.remaining_at_sender(current_boot_epoch, current_mono_ms) > 0
     }
 
-    pub fn reanchor_sender(&mut self, current_boot_epoch: u64, current_mono_ms: u64) {
-        self.remaining_ttl_ms = self.remaining_at_sender(current_boot_epoch, current_mono_ms);
-        self.anchor_boot_epoch = current_boot_epoch;
-        self.anchor_mono_ms = current_mono_ms;
+    /// Reanchors this coverage to `(current_boot_epoch, current_mono_ms)`, returning `None` if expired.
+    pub fn reanchor_sender(
+        &self,
+        current_boot_epoch: NonZeroU64,
+        current_mono_ms: u64,
+    ) -> Option<Self> {
+        let remaining =
+            NonZeroU64::new(self.remaining_at_sender(current_boot_epoch, current_mono_ms))?;
+        Some(Self {
+            custodian: self.custodian,
+            ack: self.ack.clone(),
+            anchor_boot_epoch: current_boot_epoch,
+            anchor_mono_ms: current_mono_ms,
+            remaining_ttl_ms: remaining,
+        })
     }
 }
 
@@ -967,9 +1150,9 @@ impl WireValue for CustodianCoverage {
         SchemaVersion.encode(encoder);
         self.custodian.encode(encoder);
         self.ack.encode(encoder);
-        encoder.unsigned(self.anchor_boot_epoch);
+        encoder.unsigned(self.anchor_boot_epoch.get());
         encoder.unsigned(self.anchor_mono_ms);
-        encoder.unsigned(self.remaining_ttl_ms);
+        encoder.unsigned(self.remaining_ttl_ms.get());
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
@@ -977,58 +1160,83 @@ impl WireValue for CustodianCoverage {
         SchemaVersion::decode(decoder)?;
         Ok(Self {
             custodian: EndpointId::decode(decoder)?,
-            ack: DurableAckV1::decode(decoder)?,
-            anchor_boot_epoch: decoder.unsigned()?,
+            ack: VerifiedDurableAck::decode(decoder)?,
+            anchor_boot_epoch: NonZeroU64::new(decoder.unsigned()?)
+                .ok_or(DecodeError::InvalidValue)?,
             anchor_mono_ms: decoder.unsigned()?,
-            remaining_ttl_ms: decoder.unsigned()?,
+            remaining_ttl_ms: NonZeroU64::new(decoder.unsigned()?)
+                .ok_or(DecodeError::InvalidValue)?,
         })
     }
 }
 
+fn encode_coverage_map(encoder: &mut Encoder, map: &BTreeMap<EndpointId, CustodianCoverage>) {
+    encoder.array(map.len() as u64);
+    for cov in map.values() {
+        cov.encode(encoder);
+    }
+}
+
+fn decode_coverage_map(
+    decoder: &mut Decoder<'_>,
+) -> Result<BTreeMap<EndpointId, CustodianCoverage>, DecodeError> {
+    let n = decoder.bounded_array_len_max(64)?;
+    let mut map = BTreeMap::new();
+    let mut prev: Option<EndpointId> = None;
+    for _ in 0..n {
+        let cov = CustodianCoverage::decode(decoder)?;
+        if prev.is_some_and(|p| cov.custodian <= p) {
+            return Err(DecodeError::NonCanonical);
+        }
+        prev = Some(cov.custodian);
+        map.insert(cov.custodian, cov);
+    }
+    Ok(map)
+}
+
+/// Phase-carrying offline delivery state:
+/// - Unique custodians keyed by `EndpointId` (eliminates duplicate-custodian quorum inflation).
+/// - Partial coverages are preserved in `Pending` and `DeliveryWindowExpired` for `k >= 2` quorum accumulation.
+/// - `RecipientDelivered` holds no duplicate recipient set (`OfflineDeliveryObligation::delivered_recipients` is the single source of truth).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OfflineDeliveryState {
-    Pending,
+    Pending {
+        partial_coverages: BTreeMap<EndpointId, CustodianCoverage>,
+    },
     CustodianCovered {
-        coverages: Vec<CustodianCoverage>,
+        coverages: BTreeMap<EndpointId, CustodianCoverage>,
     },
-    DeliveryWindowExpired,
-    RecipientDelivered {
-        delivered_recipients: BTreeSet<UserId>,
+    DeliveryWindowExpired {
+        partial_coverages: BTreeMap<EndpointId, CustodianCoverage>,
     },
+    RecipientDelivered,
 }
 
 impl WireValue for OfflineDeliveryState {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
-            Self::Pending => {
-                encoder.array(2);
+            Self::Pending { partial_coverages } => {
+                encoder.array(3);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
+                encode_coverage_map(encoder, partial_coverages);
             }
             Self::CustodianCovered { coverages } => {
                 encoder.array(3);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(1);
-                encoder.array(coverages.len() as u64);
-                for c in coverages {
-                    c.encode(encoder);
-                }
+                encode_coverage_map(encoder, coverages);
             }
-            Self::DeliveryWindowExpired => {
-                encoder.array(2);
-                SchemaVersion.encode(encoder);
-                encoder.unsigned(2);
-            }
-            Self::RecipientDelivered {
-                delivered_recipients,
-            } => {
+            Self::DeliveryWindowExpired { partial_coverages } => {
                 encoder.array(3);
                 SchemaVersion.encode(encoder);
+                encoder.unsigned(2);
+                encode_coverage_map(encoder, partial_coverages);
+            }
+            Self::RecipientDelivered => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
                 encoder.unsigned(3);
-                encoder.array(delivered_recipients.len() as u64);
-                for u in delivered_recipients {
-                    u.encode(encoder);
-                }
             }
         }
     }
@@ -1038,26 +1246,16 @@ impl WireValue for OfflineDeliveryState {
         SchemaVersion::decode(decoder)?;
         let tag = decoder.unsigned()?;
         match (tag, len) {
-            (0, 2) => Ok(Self::Pending),
-            (1, 3) => {
-                let n = decoder.bounded_array_len_max(64)?;
-                let mut coverages = Vec::new();
-                for _ in 0..n {
-                    coverages.push(CustodianCoverage::decode(decoder)?);
-                }
-                Ok(Self::CustodianCovered { coverages })
-            }
-            (2, 2) => Ok(Self::DeliveryWindowExpired),
-            (3, 3) => {
-                let n = decoder.bounded_array_len_max(1024)?;
-                let mut delivered_recipients = BTreeSet::new();
-                for _ in 0..n {
-                    delivered_recipients.insert(UserId::decode(decoder)?);
-                }
-                Ok(Self::RecipientDelivered {
-                    delivered_recipients,
-                })
-            }
+            (0, 3) => Ok(Self::Pending {
+                partial_coverages: decode_coverage_map(decoder)?,
+            }),
+            (1, 3) => Ok(Self::CustodianCovered {
+                coverages: decode_coverage_map(decoder)?,
+            }),
+            (2, 3) => Ok(Self::DeliveryWindowExpired {
+                partial_coverages: decode_coverage_map(decoder)?,
+            }),
+            (3, 2) => Ok(Self::RecipientDelivered),
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -1073,18 +1271,37 @@ pub struct OfflineDeliveryObligation {
     pub object: Option<ObjectId>,
     pub expected_recipients: BTreeSet<UserId>,
     pub delivered_recipients: BTreeSet<UserId>,
-    pub required_custodians: u8,
+    pub required_custodians: NonZeroU8,
     pub state: OfflineDeliveryState,
 }
 
 impl OfflineDeliveryObligation {
-    fn object_in_scope(&self, shared_objects: Option<&CanonicalSet<ObjectId>>) -> bool {
+    fn object_in_scope(&self, shared_objects: &ObjectScope) -> bool {
         match (self.object, shared_objects) {
-            (_, None) => true,
-            (Some(obj), Some(set)) => set.contains(&obj),
+            (_, ObjectScope::All) => true,
+            (Some(obj), ObjectScope::Subset(set)) => set.contains(&obj),
             // Domain-wide obligation without a specific object cannot be discharged by a partial AOI!
-            (None, Some(_)) => false,
+            (None, ObjectScope::Subset(_)) => false,
         }
+    }
+
+    fn active_coverages_reanchored(
+        &self,
+        boot_epoch: NonZeroU64,
+        now_mono: u64,
+    ) -> BTreeMap<EndpointId, CustodianCoverage> {
+        let src = match &self.state {
+            OfflineDeliveryState::Pending { partial_coverages }
+            | OfflineDeliveryState::DeliveryWindowExpired { partial_coverages } => {
+                partial_coverages
+            }
+            OfflineDeliveryState::CustodianCovered { coverages } => coverages,
+            OfflineDeliveryState::RecipientDelivered => return BTreeMap::new(),
+        };
+        src.values()
+            .filter_map(|cov| cov.reanchor_sender(boot_epoch, now_mono))
+            .map(|cov| (cov.custodian, cov))
+            .collect()
     }
 }
 
@@ -1105,7 +1322,7 @@ impl WireValue for OfflineDeliveryObligation {
         for u in &self.delivered_recipients {
             u.encode(encoder);
         }
-        encoder.unsigned(u64::from(self.required_custodians));
+        encoder.unsigned(u64::from(self.required_custodians.get()));
         self.state.encode(encoder);
     }
 
@@ -1118,6 +1335,9 @@ impl WireValue for OfflineDeliveryObligation {
         let bucket = DropBucketId::decode(decoder)?;
         let object = decoder.option()?;
         let ne = decoder.bounded_array_len_max(1024)?;
+        if ne == 0 {
+            return Err(DecodeError::InvalidValue);
+        }
         let mut expected_recipients = BTreeSet::new();
         for _ in 0..ne {
             expected_recipients.insert(UserId::decode(decoder)?);
@@ -1127,9 +1347,37 @@ impl WireValue for OfflineDeliveryObligation {
         for _ in 0..nd {
             delivered_recipients.insert(UserId::decode(decoder)?);
         }
-        let required_custodians =
-            u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        if !delivered_recipients.is_subset(&expected_recipients) {
+            return Err(DecodeError::InvalidValue);
+        }
+        let raw_k = u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        let required_custodians = NonZeroU8::new(raw_k).ok_or(DecodeError::InvalidValue)?;
         let state = OfflineDeliveryState::decode(decoder)?;
+        let all_delivered = expected_recipients.is_subset(&delivered_recipients);
+        match &state {
+            OfflineDeliveryState::RecipientDelivered if !all_delivered => {
+                return Err(DecodeError::InvalidValue);
+            }
+            OfflineDeliveryState::Pending { .. }
+            | OfflineDeliveryState::CustodianCovered { .. }
+            | OfflineDeliveryState::DeliveryWindowExpired { .. }
+                if all_delivered =>
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+            OfflineDeliveryState::CustodianCovered { coverages }
+                if coverages.len() < usize::from(required_custodians.get()) =>
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+            OfflineDeliveryState::Pending { partial_coverages }
+            | OfflineDeliveryState::DeliveryWindowExpired { partial_coverages }
+                if partial_coverages.len() >= usize::from(required_custodians.get()) =>
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+            _ => {}
+        }
         Ok(Self {
             obligation_id,
             domain,
@@ -1149,12 +1397,12 @@ impl WireValue for OfflineDeliveryObligation {
 pub(crate) fn drop_item_kv_key(
     parent_domain: AccessDomainId,
     bucket: DropBucketId,
-    seq: u64,
+    seq: NonZeroU64,
 ) -> Vec<u8> {
     let mut k = Vec::with_capacity(72);
     k.extend_from_slice(parent_domain.as_bytes());
     k.extend_from_slice(bucket.as_bytes());
-    k.extend_from_slice(&seq.to_be_bytes());
+    k.extend_from_slice(&seq.get().to_be_bytes());
     k
 }
 
@@ -1172,19 +1420,19 @@ pub(crate) fn drop_cursor_kv_key(custodian: EndpointId, bucket: DropBucketId) ->
     k
 }
 
-pub(crate) fn encode_seq_u64(seq: u64) -> Bytes {
+pub(crate) fn encode_seq_u64(seq: NonZeroU64) -> Bytes {
     let mut enc = Encoder::default();
     enc.array(2);
     SchemaVersion.encode(&mut enc);
-    enc.unsigned(seq);
+    enc.unsigned(seq.get());
     Bytes::from(enc.into_bytes())
 }
 
-pub(crate) fn decode_seq_u64(bytes: &[u8]) -> Result<u64, DecodeError> {
+pub(crate) fn decode_seq_u64(bytes: &[u8]) -> Result<NonZeroU64, DecodeError> {
     let mut dec = Decoder::new(bytes);
     dec.array(2)?;
     SchemaVersion::decode(&mut dec)?;
-    let v = dec.unsigned()?;
+    let v = NonZeroU64::new(dec.unsigned()?).ok_or(DecodeError::InvalidValue)?;
     dec.finish()?;
     Ok(v)
 }
@@ -1192,7 +1440,7 @@ pub(crate) fn decode_seq_u64(bytes: &[u8]) -> Result<u64, DecodeError> {
 // ==================== Drop Subsystem Runtime State ====================
 
 pub(crate) type ActiveQuotaPartition = (
-    Vec<((AccessDomainId, DropBucketId, u64), RecordId)>,
+    Vec<((AccessDomainId, DropBucketId, NonZeroU64), RecordId)>,
     u64,
     BTreeMap<(AccessDomainId, DeviceRef), u64>,
 );
@@ -1200,9 +1448,9 @@ pub(crate) type ActiveQuotaPartition = (
 #[derive(Debug, Eq, PartialEq)]
 pub enum DropPutDecision {
     Accepted {
-        ack: Box<DurableAckV1>,
-        seq: u64,
-        custodian_boot_epoch: u64,
+        ack: Box<VerifiedDurableAck>,
+        seq: NonZeroU64,
+        custodian_boot_epoch: NonZeroU64,
     },
     Unauthorized,
     QuotaExceeded,
@@ -1223,40 +1471,28 @@ struct SubscriberGuard<'a> {
 
 impl Drop for SubscriberGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut st) = self.fabric.drop.lock() {
-            st.unregister_subscriber(self.sub_id);
+        if let Ok(mut st) = self.fabric.drop.lock()
+            && let Some(custodian) = st.custodian.as_mut()
+        {
+            custodian.unregister_subscriber(self.sub_id);
         }
     }
 }
 
+/// Custodian-only Drop state: exists ONLY on non-Ephemeral nodes (`Option<CustodianState>`).
 #[derive(Default)]
-pub(crate) struct DropSubsystemState {
-    pub quota: DropQuotaConfig,
+pub(crate) struct CustodianState {
+    pub quota: DropQuotaPolicy,
     /// Custodian stored metadata strictly namespaced by `(parent_domain, bucket, seq)` (P0-1).
-    pub stored_items: BTreeMap<(AccessDomainId, DropBucketId, u64), DropStoredMeta>,
-    /// Next sequence number per `(parent_domain, bucket)` on custodian.
-    pub next_seq: BTreeMap<(AccessDomainId, DropBucketId), u64>,
+    pub stored_items: BTreeMap<(AccessDomainId, DropBucketId, NonZeroU64), DropStoredMeta>,
+    /// Next sequence number per `(parent_domain, bucket)` on custodian (starts at 1).
+    pub next_seq: BTreeMap<(AccessDomainId, DropBucketId), NonZeroU64>,
     /// Live push subscribers per `(parent_domain, bucket)` (bounded channels, event-driven, zero polling).
     pub subscribers: BTreeMap<(AccessDomainId, DropBucketId), Vec<DropSubscriber>>,
     pub next_subscriber_id: u64,
-    /// Receiver durable cursors indexed by `(custodian, bucket)`.
-    pub cursors: BTreeMap<(EndpointId, DropBucketId), DropCursorState>,
-    /// Receiver bounded durable `PendingDependency` queue (survives crash/restart).
-    pub pending_deps: BTreeMap<RecordId, DropPendingEntry>,
-    /// Optional mapping from blind bucket to local domain ID (for gap-triggered fallback `Sync`).
-    pub bucket_domain_map: BTreeMap<DropBucketId, AccessDomainId>,
-    /// Sender durable `OfflineDeliveryObligation`s (`INV-24`).
-    pub offline_obligations: BTreeMap<RecordId, OfflineDeliveryObligation>,
 }
 
-impl DropSubsystemState {
-    pub fn with_default_quota() -> Self {
-        Self {
-            quota: DropQuotaConfig::default(),
-            ..Self::default()
-        }
-    }
-
+impl CustodianState {
     /// Computes active bytes & per-`(parent_domain, uploader)` bytes strictly over items
     /// whose L2 `RetentionPin` is still active; collects expired `(bucket, seq, pin_id)` for safe eviction ONLY.
     pub fn partition_expired_and_active(
@@ -1287,7 +1523,9 @@ impl DropSubsystemState {
         pin_id: RecordId,
     ) -> Option<DropStoredMeta> {
         self.stored_items
-            .range((parent_domain, bucket, 0)..=(parent_domain, bucket, u64::MAX))
+            .range(
+                (parent_domain, bucket, NonZeroU64::MIN)..=(parent_domain, bucket, NonZeroU64::MAX),
+            )
             .find_map(|(_, meta)| (meta.pin_id == pin_id).then(|| meta.clone()))
     }
 
@@ -1296,32 +1534,36 @@ impl DropSubsystemState {
         parent_domain: AccessDomainId,
         bucket: DropBucketId,
     ) -> DropBucketWatermark {
-        let mut min_seq: u64 = 0;
-        let mut max_seq: u64 = 0;
-        for (&(p, b, seq), _) in self
-            .stored_items
-            .range((parent_domain, bucket, 0)..=(parent_domain, bucket, u64::MAX))
-        {
+        let mut min_seq: Option<NonZeroU64> = None;
+        let mut max_seq: Option<NonZeroU64> = None;
+        for (&(p, b, seq), _) in self.stored_items.range(
+            (parent_domain, bucket, NonZeroU64::MIN)..=(parent_domain, bucket, NonZeroU64::MAX),
+        ) {
             if p != parent_domain || b != bucket {
                 break;
             }
-            if min_seq == 0 {
-                min_seq = seq;
+            if min_seq.is_none() {
+                min_seq = Some(seq);
             }
-            max_seq = seq;
+            max_seq = Some(seq);
         }
-        let latest = max_seq.max(
-            self.next_seq
-                .get(&(parent_domain, bucket))
-                .copied()
-                .unwrap_or(1)
-                .saturating_sub(1),
-        );
-        DropBucketWatermark {
-            bucket,
-            min_available_seq: min_seq,
-            latest_seq: latest,
-        }
+        let assigned_latest = self
+            .next_seq
+            .get(&(parent_domain, bucket))
+            .map_or(0, |n| n.get().saturating_sub(1));
+        let range = match (min_seq, max_seq) {
+            (Some(min_available), Some(max_s)) => {
+                let latest = NonZeroU64::new(max_s.get().max(assigned_latest)).unwrap_or(max_s);
+                DropBucketRange::Retained {
+                    min_available,
+                    latest,
+                }
+            }
+            _ => DropBucketRange::Empty {
+                latest_seq: assigned_latest,
+            },
+        };
+        DropBucketWatermark { bucket, range }
     }
 
     pub fn register_subscriber(
@@ -1370,38 +1612,59 @@ impl DropSubsystemState {
     }
 }
 
+pub(crate) struct DropSubsystemState {
+    /// Custodian storage & push state: `None` on `StorageClass::Ephemeral` nodes.
+    pub custodian: Option<CustodianState>,
+    /// Receiver durable cursors indexed by `(custodian, bucket)`.
+    pub cursors: BTreeMap<(EndpointId, DropBucketId), DropCursorState>,
+    /// Receiver bounded durable `PendingDependency` queue (survives crash/restart).
+    pub pending_deps: BTreeMap<RecordId, DropPendingEntry>,
+    /// Optional mapping from blind bucket to local domain ID (for gap-triggered fallback `Sync`).
+    pub bucket_domain_map: BTreeMap<DropBucketId, AccessDomainId>,
+    /// Sender durable `OfflineDeliveryObligation`s (`INV-24`).
+    pub offline_obligations: BTreeMap<RecordId, OfflineDeliveryObligation>,
+}
+
+impl DropSubsystemState {
+    pub fn new(storage_class: StorageClass) -> Self {
+        Self {
+            custodian: (storage_class != StorageClass::Ephemeral).then(CustodianState::default),
+            cursors: BTreeMap::new(),
+            pending_deps: BTreeMap::new(),
+            bucket_domain_map: BTreeMap::new(),
+            offline_obligations: BTreeMap::new(),
+        }
+    }
+}
+
 /// Pure helper producing `FabricKvOp`s to clean up expired custodian items (NEVER active pins!).
 pub(crate) fn expired_item_delete_ops(
-    expired: &[((AccessDomainId, DropBucketId, u64), RecordId)],
+    expired: &[((AccessDomainId, DropBucketId, NonZeroU64), RecordId)],
 ) -> Vec<FabricKvOp> {
     expired
         .iter()
         .map(|&((parent_domain, bucket, seq), _)| FabricKvOp::Delete {
-            bucket: FABRIC_BUCKET_DROP_ITEMS,
+            bucket: FabricBucket::DropItems as u8,
             key: drop_item_kv_key(parent_domain, bucket, seq),
         })
         .collect()
 }
 
-/// Helper converting `DropBucketId` into the blind `AccessDomainId` scope bound inside `DurableAckV1`.
-pub fn drop_bucket_ack_scope(bucket: DropBucketId) -> AccessDomainId {
-    AccessDomainId::from_bytes(*bucket.as_bytes())
-}
-
-/// Helper verifying a custodian `DurableAckV1` strictly bound to `expected_signer`, `bucket`,
-/// `envelope_digest`, `RecordsOnly` coverage, and `ttl_ms > 0`.
+/// Verifies a custodian [`DurableAckV1`] strictly bound to `expected_signer`, `AckScope::DropBucket(bucket)`,
+/// and `envelope_digest`, returning a [`VerifiedDurableAck`] witness on success.
 pub fn verify_drop_put_ack(
-    ack: &DurableAckV1,
+    ack: DurableAckV1,
     expected_signer: DeviceRef,
     bucket: DropBucketId,
     envelope_digest: ContentHash,
-) -> bool {
-    ack.ack_node == expected_signer
-        && ack.verify()
-        && ack.domain == drop_bucket_ack_scope(bucket)
-        && ack.frontier_root == envelope_digest
-        && ack.coverage == AckCoverageKind::RecordsOnly
-        && ack.ttl_ms > 0
+) -> Option<VerifiedDurableAck> {
+    if ack.ack_node() != expected_signer
+        || ack.scope() != AckScope::DropBucket(bucket)
+        || ack.frontier_root() != envelope_digest
+    {
+        return None;
+    }
+    ack.into_verified()
 }
 
 #[derive(Debug)]
@@ -1414,27 +1677,38 @@ enum UserPayloadApplyOutcome {
 // ==================== Isolated `Drop` Runtime Methods on `FabricNode` ====================
 
 impl crate::engine::FabricNode {
+    fn current_boot_epoch(&self) -> Result<NonZeroU64, crate::engine::FabricError> {
+        NonZeroU64::new(self.node.boot_epoch()?)
+            .ok_or_else(|| crate::engine::FabricError::Transport("invalid zero boot_epoch".into()))
+    }
+
     /// Recovers all durable Drop custodian items, seq counters, receiver cursors,
     /// `PendingDependency` entries (`INV-25`), and `OfflineDeliveryObligation`s (`INV-24`)
     /// from `FabricKv` on boot.
     pub(crate) async fn boot_drop_subsystem(&self) -> Result<(), crate::engine::FabricError> {
         let kv = self.node.fabric_kv();
-        let boot_epoch = self.node.boot_epoch()?;
+        let boot_epoch = self.current_boot_epoch()?;
         let boot_mono = self.node.env().monotonic_ms();
 
         // 1. Recover custodian stored item metadata
         let mut stored_items = BTreeMap::new();
         let mut cursor = None;
         loop {
-            let page = kv
-                .scan_prefix(FABRIC_BUCKET_DROP_ITEMS, Vec::new(), cursor, 256)
-                .await?;
-            for (_, val) in page.entries {
+            let (entries, next_cursor) = kv
+                .scan_prefix(
+                    FabricBucket::DropItems as u8,
+                    Vec::new(),
+                    cursor,
+                    SCAN_PAGE_LIMIT,
+                )
+                .await?
+                .into_parts();
+            for (_, val) in entries {
                 if let Ok(meta) = DropStoredMeta::from_canonical_bytes(&val) {
                     stored_items.insert((meta.parent_domain, meta.bucket, meta.seq), meta);
                 }
             }
-            match page.next_cursor {
+            match next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
@@ -1444,10 +1718,16 @@ impl crate::engine::FabricNode {
         let mut next_seq = BTreeMap::new();
         let mut cursor = None;
         loop {
-            let page = kv
-                .scan_prefix(FABRIC_BUCKET_DROP_SEQ, Vec::new(), cursor, 256)
-                .await?;
-            for (k, val) in page.entries {
+            let (entries, next_cursor) = kv
+                .scan_prefix(
+                    FabricBucket::DropSeq as u8,
+                    Vec::new(),
+                    cursor,
+                    SCAN_PAGE_LIMIT,
+                )
+                .await?
+                .into_parts();
+            for (k, val) in entries {
                 if k.len() == 64
                     && let Ok(parent_arr) = <[u8; 32]>::try_from(&k[..32])
                     && let Ok(bucket_arr) = <[u8; 32]>::try_from(&k[32..])
@@ -1462,7 +1742,7 @@ impl crate::engine::FabricNode {
                     );
                 }
             }
-            match page.next_cursor {
+            match next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
@@ -1472,10 +1752,16 @@ impl crate::engine::FabricNode {
         let mut cursors = BTreeMap::new();
         let mut cursor = None;
         loop {
-            let page = kv
-                .scan_prefix(FABRIC_BUCKET_DROP_CURSORS, Vec::new(), cursor, 256)
-                .await?;
-            for (k, val) in page.entries {
+            let (entries, next_cursor) = kv
+                .scan_prefix(
+                    FabricBucket::DropCursors as u8,
+                    Vec::new(),
+                    cursor,
+                    SCAN_PAGE_LIMIT,
+                )
+                .await?
+                .into_parts();
+            for (k, val) in entries {
                 if k.len() == 64
                     && let Ok(ep) = <[u8; 32]>::try_from(&k[..32])
                     && let Ok(b) = <[u8; 32]>::try_from(&k[32..])
@@ -1487,7 +1773,7 @@ impl crate::engine::FabricNode {
                     );
                 }
             }
-            match page.next_cursor {
+            match next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
@@ -1497,15 +1783,21 @@ impl crate::engine::FabricNode {
         let mut pending_deps = BTreeMap::new();
         let mut cursor = None;
         loop {
-            let page = kv
-                .scan_prefix(FABRIC_BUCKET_PENDING_DEPS, Vec::new(), cursor, 256)
-                .await?;
-            for (_, val) in page.entries {
+            let (entries, next_cursor) = kv
+                .scan_prefix(
+                    FabricBucket::PendingDeps as u8,
+                    Vec::new(),
+                    cursor,
+                    SCAN_PAGE_LIMIT,
+                )
+                .await?
+                .into_parts();
+            for (_, val) in entries {
                 if let Ok(entry) = DropPendingEntry::from_canonical_bytes(&val) {
                     pending_deps.insert(entry.item_id, entry);
                 }
             }
-            match page.next_cursor {
+            match next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
@@ -1516,25 +1808,48 @@ impl crate::engine::FabricNode {
         let mut reanchor_ops = Vec::new();
         let mut cursor = None;
         loop {
-            let page = kv
-                .scan_prefix(FABRIC_BUCKET_OFFLINE_OBL, Vec::new(), cursor, 256)
-                .await?;
-            for (_, val) in page.entries {
+            let (entries, next_cursor) = kv
+                .scan_prefix(
+                    FabricBucket::OfflineObl as u8,
+                    Vec::new(),
+                    cursor,
+                    SCAN_PAGE_LIMIT,
+                )
+                .await?
+                .into_parts();
+            for (_, val) in entries {
                 if let Ok(mut obl) = OfflineDeliveryObligation::from_canonical_bytes(&val) {
-                    if let OfflineDeliveryState::CustodianCovered { ref mut coverages } = obl.state
-                    {
-                        for cov in coverages.iter_mut() {
-                            cov.reanchor_sender(boot_epoch, boot_mono);
+                    let prev_state = obl.state.clone();
+                    match &obl.state {
+                        OfflineDeliveryState::CustodianCovered { .. } => {
+                            let surviving = obl.active_coverages_reanchored(boot_epoch, boot_mono);
+                            if surviving.len() < usize::from(obl.required_custodians.get()) {
+                                obl.state = OfflineDeliveryState::DeliveryWindowExpired {
+                                    partial_coverages: surviving,
+                                };
+                            } else {
+                                obl.state = OfflineDeliveryState::CustodianCovered {
+                                    coverages: surviving,
+                                };
+                            }
                         }
-                        let active_count = coverages
-                            .iter()
-                            .filter(|c| c.is_active(boot_epoch, boot_mono))
-                            .count();
-                        if active_count < usize::from(obl.required_custodians) {
-                            obl.state = OfflineDeliveryState::DeliveryWindowExpired;
+                        OfflineDeliveryState::Pending { .. } => {
+                            let surviving = obl.active_coverages_reanchored(boot_epoch, boot_mono);
+                            obl.state = OfflineDeliveryState::Pending {
+                                partial_coverages: surviving,
+                            };
                         }
+                        OfflineDeliveryState::DeliveryWindowExpired { .. } => {
+                            let surviving = obl.active_coverages_reanchored(boot_epoch, boot_mono);
+                            obl.state = OfflineDeliveryState::DeliveryWindowExpired {
+                                partial_coverages: surviving,
+                            };
+                        }
+                        OfflineDeliveryState::RecipientDelivered => {}
+                    }
+                    if obl.state != prev_state {
                         reanchor_ops.push(FabricKvOp::Put {
-                            bucket: FABRIC_BUCKET_OFFLINE_OBL,
+                            bucket: FabricBucket::OfflineObl as u8,
                             key: obl.obligation_id.as_bytes().to_vec(),
                             value: Bytes::from(obl.to_canonical_bytes()),
                         });
@@ -1542,7 +1857,7 @@ impl crate::engine::FabricNode {
                     offline_obligations.insert(obl.obligation_id, obl);
                 }
             }
-            match page.next_cursor {
+            match next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
@@ -1552,8 +1867,10 @@ impl crate::engine::FabricNode {
         }
 
         if let Ok(mut drop_st) = self.drop.lock() {
-            drop_st.stored_items = stored_items;
-            drop_st.next_seq = next_seq;
+            if let Some(custodian) = drop_st.custodian.as_mut() {
+                custodian.stored_items = stored_items;
+                custodian.next_seq = next_seq;
+            }
             drop_st.cursors = cursors;
             drop_st.pending_deps = pending_deps;
             drop_st.offline_obligations = offline_obligations;
@@ -1562,9 +1879,11 @@ impl crate::engine::FabricNode {
         Ok(())
     }
 
-    pub fn configure_drop_quota(&self, quota: DropQuotaConfig) {
-        if let Ok(mut st) = self.drop.lock() {
-            st.quota = quota;
+    pub fn configure_drop_quota(&self, quota: DropQuotaPolicy) {
+        if let Ok(mut st) = self.drop.lock()
+            && let Some(custodian) = st.custodian.as_mut()
+        {
+            custodian.quota = quota;
         }
     }
 
@@ -1596,10 +1915,12 @@ impl crate::engine::FabricNode {
         self.drop
             .lock()
             .map(|st| {
-                st.stored_items
-                    .keys()
-                    .filter(|(_, b, _)| *b == bucket)
-                    .count()
+                st.custodian.as_ref().map_or(0, |c| {
+                    c.stored_items
+                        .keys()
+                        .filter(|(_, b, _)| *b == bucket)
+                        .count()
+                })
             })
             .unwrap_or(0)
     }
@@ -1612,9 +1933,14 @@ impl crate::engine::FabricNode {
         self.drop
             .lock()
             .map(|st| {
-                st.stored_items
-                    .range((parent_domain, bucket, 0)..=(parent_domain, bucket, u64::MAX))
-                    .count()
+                st.custodian.as_ref().map_or(0, |c| {
+                    c.stored_items
+                        .range(
+                            (parent_domain, bucket, NonZeroU64::MIN)
+                                ..=(parent_domain, bucket, NonZeroU64::MAX),
+                        )
+                        .count()
+                })
             })
             .unwrap_or(0)
     }
@@ -1624,7 +1950,10 @@ impl crate::engine::FabricNode {
             .drop
             .lock()
             .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
-        let (_, total_active, _) = st.partition_expired_and_active(&self.node)?;
+        let Some(custodian) = st.custodian.as_ref() else {
+            return Ok(0);
+        };
+        let (_, total_active, _) = custodian.partition_expired_and_active(&self.node)?;
         Ok(total_active)
     }
 
@@ -1638,12 +1967,14 @@ impl crate::engine::FabricNode {
             return Ok(BTreeMap::new());
         };
         let mut map = BTreeMap::new();
-        for &user in dom.members.keys() {
+        for &user in dom.members().keys() {
             map.insert(derive_user_drop_bucket(parent_domain, user), user);
         }
-        for snapshot in dom.members_by_control.values() {
-            for &user in snapshot.keys() {
-                map.insert(derive_user_drop_bucket(parent_domain, user), user);
+        for cid in dom.control_ids() {
+            if let Some(snapshot) = dom.members_at(cid) {
+                for &user in snapshot.keys() {
+                    map.insert(derive_user_drop_bucket(parent_domain, user), user);
+                }
             }
         }
         Ok(map)
@@ -1662,7 +1993,10 @@ impl crate::engine::FabricNode {
                 .drop
                 .lock()
                 .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
-            let (exp, _, _) = st.partition_expired_and_active(&self.node)?;
+            let Some(custodian) = st.custodian.as_ref() else {
+                return Ok(0);
+            };
+            let (exp, _, _) = custodian.partition_expired_and_active(&self.node)?;
             exp
         };
         if expired.is_empty() {
@@ -1676,9 +2010,11 @@ impl crate::engine::FabricNode {
             .release_expired_retention_pins(&pin_ids, del_ops)
             .await?;
         let count = expired.len();
-        if let Ok(mut st) = self.drop.lock() {
+        if let Ok(mut st) = self.drop.lock()
+            && let Some(custodian) = st.custodian.as_mut()
+        {
             for (key, _) in expired {
-                st.stored_items.remove(&key);
+                custodian.stored_items.remove(&key);
             }
         }
         Ok(count)
@@ -1693,13 +2029,10 @@ impl crate::engine::FabricNode {
         parent_domain: AccessDomainId,
         bucket: DropBucketId,
         envelope: DropEnvelopeV1,
-        ttl_ms: u64,
+        ttl_ms: DropTtlMs,
     ) -> Result<crate::wire::PeerLinkResp, crate::engine::FabricError> {
         // Ephemeral nodes MUST NEVER act as Drop custodians.
         if self.caps.storage_class == StorageClass::Ephemeral {
-            return Ok(crate::wire::PeerLinkResp::DropRejected);
-        }
-        if ttl_ms == 0 || ttl_ms > MAX_DROP_TTL_MS {
             return Ok(crate::wire::PeerLinkResp::DropRejected);
         }
         // VerifiedBlindScope: authenticate uploader device liveness & membership in `parent_domain` ONLY.
@@ -1762,18 +2095,21 @@ impl crate::engine::FabricNode {
                 .drop
                 .lock()
                 .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
-            if envelope_bytes.len() > st.quota.max_envelope_bytes {
+            let Some(custodian) = st.custodian.as_ref() else {
+                return Ok(crate::wire::PeerLinkResp::DropRejected);
+            };
+            if envelope_bytes.len() > custodian.quota.max_envelope_bytes() {
                 return Ok(crate::wire::PeerLinkResp::DropRejected);
             }
-            let existing = st.find_active_pin_in_bucket(parent_domain, bucket, pin_id);
-            let (_, total_act, per_up) = st.partition_expired_and_active(&self.node)?;
+            let existing = custodian.find_active_pin_in_bucket(parent_domain, bucket, pin_id);
+            let (_, total_act, per_up) = custodian.partition_expired_and_active(&self.node)?;
             let up_act = per_up.get(&(parent_domain, peer)).copied().unwrap_or(0);
-            let next = st
+            let next = custodian
                 .next_seq
                 .get(&(parent_domain, bucket))
                 .copied()
-                .unwrap_or(1);
-            (st.quota, existing, total_act, up_act, next)
+                .unwrap_or(NonZeroU64::MIN);
+            (custodian.quota, existing, total_act, up_act, next)
         };
 
         // Idempotent duplicate / renewal path: monotonically extend existing L2 RetentionPin
@@ -1781,7 +2117,7 @@ impl crate::engine::FabricNode {
         if let Some(existing) = existing_active {
             let receipt = match self
                 .node
-                .put_pinned_opaque_chunk(envelope_bytes, pin_id, ttl_ms, Vec::new())
+                .put_pinned_opaque_chunk(envelope_bytes, pin_id, ttl_ms.as_non_zero(), Vec::new())
                 .await
             {
                 Ok((_, r)) => r,
@@ -1790,14 +2126,16 @@ impl crate::engine::FabricNode {
                 }
                 Err(err) => return Err(err.into()),
             };
+            let Some(receipt_ttl) = NonZeroU64::new(receipt.remaining_ttl_ms) else {
+                return Ok(crate::wire::PeerLinkResp::DropRejected);
+            };
             let dev = self.node.local_device()?;
-            let custodian_boot_epoch = self.node.boot_epoch()?;
+            let custodian_boot_epoch = self.current_boot_epoch()?;
             let ack = DurableAckV1::sign(
                 &dev,
-                drop_bucket_ack_scope(bucket),
+                AckScope::DropBucket(bucket),
                 envelope_digest,
-                AckCoverageKind::RecordsOnly,
-                receipt.remaining_ttl_ms,
+                receipt_ttl,
             );
             return Ok(crate::wire::PeerLinkResp::DropPutOk {
                 ack: Box::new(ack),
@@ -1828,12 +2166,12 @@ impl crate::engine::FabricNode {
         let next_seq_val = seq.saturating_add(1);
         let fabric_ops = vec![
             FabricKvOp::Put {
-                bucket: FABRIC_BUCKET_DROP_ITEMS,
+                bucket: FabricBucket::DropItems as u8,
                 key: drop_item_kv_key(parent_domain, bucket, seq),
                 value: Bytes::from(meta.to_canonical_bytes()),
             },
             FabricKvOp::Put {
-                bucket: FABRIC_BUCKET_DROP_SEQ,
+                bucket: FabricBucket::DropSeq as u8,
                 key: drop_seq_kv_key(parent_domain, bucket),
                 value: encode_seq_u64(next_seq_val),
             },
@@ -1842,7 +2180,7 @@ impl crate::engine::FabricNode {
         // Persist opaque blind chunk + L2 RetentionPin + FabricKv metadata atomically FIRST!
         let receipt = match self
             .node
-            .put_pinned_opaque_chunk(envelope_bytes, pin_id, ttl_ms, fabric_ops)
+            .put_pinned_opaque_chunk(envelope_bytes, pin_id, ttl_ms.as_non_zero(), fabric_ops)
             .await
         {
             Ok((_, r)) => r,
@@ -1851,12 +2189,21 @@ impl crate::engine::FabricNode {
             }
             Err(err) => return Err(err.into()),
         };
+        let Some(receipt_ttl) = NonZeroU64::new(receipt.remaining_ttl_ms) else {
+            return Ok(crate::wire::PeerLinkResp::DropRejected);
+        };
 
         // ONLY AFTER durable L2 RetentionPinReceipt: update in-memory index, notify live subscribers, sign DurableAckV1!
-        if let Ok(mut st) = self.drop.lock() {
-            st.stored_items.insert((parent_domain, bucket, seq), meta);
-            st.next_seq.insert((parent_domain, bucket), next_seq_val);
-            st.push_to_subscribers(
+        if let Ok(mut st) = self.drop.lock()
+            && let Some(custodian) = st.custodian.as_mut()
+        {
+            custodian
+                .stored_items
+                .insert((parent_domain, bucket, seq), meta);
+            custodian
+                .next_seq
+                .insert((parent_domain, bucket), next_seq_val);
+            custodian.push_to_subscribers(
                 parent_domain,
                 bucket,
                 DropStreamFrame::Item {
@@ -1868,13 +2215,12 @@ impl crate::engine::FabricNode {
         }
 
         let dev = self.node.local_device()?;
-        let custodian_boot_epoch = self.node.boot_epoch()?;
+        let custodian_boot_epoch = self.current_boot_epoch()?;
         let ack = DurableAckV1::sign(
             &dev,
-            drop_bucket_ack_scope(bucket),
+            AckScope::DropBucket(bucket),
             envelope_digest,
-            AckCoverageKind::RecordsOnly,
-            receipt.remaining_ttl_ms,
+            receipt_ttl,
         );
         Ok(crate::wire::PeerLinkResp::DropPutOk {
             ack: Box::new(ack),
@@ -1893,7 +2239,8 @@ impl crate::engine::FabricNode {
         parent_domain: AccessDomainId,
         subscriptions: Vec<DropSubscribeCursor>,
     ) -> Result<(), crate::engine::FabricError> {
-        if !self.node.is_device_active(peer)?
+        if self.caps.storage_class == StorageClass::Ephemeral
+            || !self.node.is_device_active(peer)?
             || self
                 .node
                 .effective_role(parent_domain, peer.user)?
@@ -1944,39 +2291,60 @@ impl crate::engine::FabricNode {
             }
         }
 
-        let custodian_boot_epoch = self.node.boot_epoch()?;
+        let custodian_boot_epoch = self.current_boot_epoch()?;
         let (tx, mut rx) = mpsc::channel(SUBSCRIBER_CHANNEL_CAPACITY);
 
         // Register subscriber BEFORE snapshotting backlog to avoid missing concurrent puts.
-        let (sub_id, watermarks, backlog_metas) = {
+        let maybe_subscribed = {
             let mut st = self
                 .drop
                 .lock()
                 .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
-            let sub_id = st.register_subscriber(parent_domain, &unique_buckets, tx);
-            let mut watermarks = Vec::with_capacity(dedup_subs.len());
-            let mut backlog = Vec::new();
-            for sub in &dedup_subs {
-                watermarks.push(st.bucket_watermark(parent_domain, sub.bucket));
-                let start_after =
-                    if sub.known_boot_epoch != 0 && sub.known_boot_epoch != custodian_boot_epoch {
-                        0
-                    } else {
-                        sub.after_seq
+            if let Some(custodian) = st.custodian.as_mut() {
+                let sub_id = custodian.register_subscriber(parent_domain, &unique_buckets, tx);
+                let mut watermarks = Vec::with_capacity(dedup_subs.len());
+                let mut backlog = Vec::new();
+                for sub in &dedup_subs {
+                    watermarks.push(custodian.bucket_watermark(parent_domain, sub.bucket));
+                    let start_after = match sub.cursor {
+                        DropCursorState::Fresh => 0,
+                        DropCursorState::Anchored {
+                            custodian_boot_epoch: known_epoch,
+                            ..
+                        } if known_epoch != custodian_boot_epoch => 0,
+                        DropCursorState::Anchored { last_seq, .. } => last_seq,
                     };
-                for (&(p, b, _seq), meta) in st.stored_items.range(
-                    (parent_domain, sub.bucket, start_after.saturating_add(1))
-                        ..=(parent_domain, sub.bucket, u64::MAX),
-                ) {
-                    if p != parent_domain || b != sub.bucket {
-                        break;
-                    }
-                    if meta.parent_domain == parent_domain {
-                        backlog.push(meta.clone());
+                    if let Some(start_seq) = NonZeroU64::new(start_after.saturating_add(1)) {
+                        for (&(p, b, _seq), meta) in custodian.stored_items.range(
+                            (parent_domain, sub.bucket, start_seq)
+                                ..=(parent_domain, sub.bucket, NonZeroU64::MAX),
+                        ) {
+                            if p != parent_domain || b != sub.bucket {
+                                break;
+                            }
+                            if meta.parent_domain == parent_domain {
+                                backlog.push(meta.clone());
+                            }
+                        }
                     }
                 }
+                Some((sub_id, watermarks, backlog))
+            } else {
+                None
             }
-            (sub_id, watermarks, backlog)
+        };
+        let Some((sub_id, watermarks, backlog_metas)) = maybe_subscribed else {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort rejection frame when node has no custodian state"
+            )]
+            let _ = stream
+                .send_frame(Bytes::from(
+                    DropStreamFrame::Unauthorized.to_canonical_bytes(),
+                ))
+                .await;
+            stream.close().await;
+            return Ok(());
         };
         let _sub_guard = SubscriberGuard {
             fabric: self,
@@ -2014,7 +2382,7 @@ impl crate::engine::FabricNode {
                     stream.close().await;
                     return Ok(());
                 }
-                sent_high.insert(meta.bucket, meta.seq);
+                sent_high.insert(meta.bucket, meta.seq.get());
             }
         }
 
@@ -2032,10 +2400,10 @@ impl crate::engine::FabricNode {
                         break;
                     }
                     if let DropStreamFrame::Item { bucket, seq, .. } = &frame {
-                        if sent_high.get(bucket).copied().unwrap_or(0) >= *seq {
+                        if sent_high.get(bucket).copied().unwrap_or(0) >= seq.get() {
                             continue;
                         }
-                        sent_high.insert(*bucket, *seq);
+                        sent_high.insert(*bucket, seq.get());
                     }
                     if stream
                         .send_frame(Bytes::from(frame.to_canonical_bytes()))
@@ -2060,17 +2428,16 @@ impl crate::engine::FabricNode {
     }
 
     /// Client `Drop(Put)` to one custodian over authenticated `PeerLink`.
-    /// Verifies `verified.caps.storage_class != Ephemeral`, `DurableAckV1` signer (`ack_node ==
-    /// verified.peer`), blind bucket scope, envelope digest, `RecordsOnly` coverage, and clamps `ttl_ms`.
+    /// Verifies `verified.caps().storage_class != Ephemeral`, `DurableAckV1` signer (`ack_node ==
+    /// verified.peer()`), blind bucket scope, and envelope digest.
     pub async fn drop_put(
         &self,
         custodian: EndpointId,
         parent_domain: AccessDomainId,
         bucket: DropBucketId,
         envelope: DropEnvelopeV1,
-        ttl_ms: u64,
+        ttl_ms: DropTtlMs,
     ) -> Result<DropPutDecision, crate::engine::FabricError> {
-        let clamped_req_ttl = ttl_ms.min(MAX_DROP_TTL_MS);
         let envelope_bytes = envelope.to_canonical_bytes();
         let envelope_digest = derive_content_hash(&envelope_bytes);
         // P2-1: Authenticate custodian FIRST and verify membership in `parent_domain` BEFORE
@@ -2078,7 +2445,7 @@ impl crate::engine::FabricNode {
         let (verified, stream) = self.open_authenticated_peer_stream(custodian).await?;
         if self
             .node
-            .effective_role(parent_domain, verified.peer.user)?
+            .effective_role(parent_domain, verified.peer().user)?
             .is_none()
         {
             stream.close().await;
@@ -2088,7 +2455,7 @@ impl crate::engine::FabricNode {
             parent_domain,
             bucket,
             envelope: Box::new(envelope),
-            ttl_ms: clamped_req_ttl,
+            ttl_ms,
         };
         stream
             .send_frame(Bytes::from(req.to_canonical_bytes()))
@@ -2110,13 +2477,16 @@ impl crate::engine::FabricNode {
                 seq,
                 custodian_boot_epoch,
             } => {
-                if verified.caps.storage_class == StorageClass::Ephemeral
-                    || !verify_drop_put_ack(&ack, verified.peer, bucket, envelope_digest)
-                {
+                if verified.caps().storage_class == StorageClass::Ephemeral {
                     return Ok(DropPutDecision::Rejected);
                 }
+                let Some(verified_ack) =
+                    verify_drop_put_ack(*ack, verified.peer(), bucket, envelope_digest)
+                else {
+                    return Ok(DropPutDecision::Rejected);
+                };
                 Ok(DropPutDecision::Accepted {
-                    ack,
+                    ack: Box::new(verified_ack),
                     seq,
                     custodian_boot_epoch,
                 })
@@ -2134,7 +2504,7 @@ impl crate::engine::FabricNode {
         parent_domain: AccessDomainId,
         recipient: UserId,
         payload: &UserDropPayloadV1,
-        ttl_ms: u64,
+        ttl_ms: DropTtlMs,
     ) -> Result<DropPutDecision, crate::engine::FabricError> {
         let recipient_devices = self.node.user_active_device_hpke_keys(recipient)?;
         let signer = self.node.local_device()?;
@@ -2176,17 +2546,13 @@ impl crate::engine::FabricNode {
                 .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
             buckets
                 .iter()
-                .map(|&bucket| {
-                    let cur = st
+                .map(|&bucket| DropSubscribeCursor {
+                    bucket,
+                    cursor: st
                         .cursors
                         .get(&(custodian, bucket))
                         .copied()
-                        .unwrap_or_default();
-                    DropSubscribeCursor {
-                        bucket,
-                        after_seq: cur.last_seq,
-                        known_boot_epoch: cur.custodian_boot_epoch,
-                    }
+                        .unwrap_or_default(),
                 })
                 .collect()
         };
@@ -2271,7 +2637,7 @@ impl crate::engine::FabricNode {
     async fn process_drop_hello(
         &self,
         custodian: EndpointId,
-        custodian_boot_epoch: u64,
+        custodian_boot_epoch: NonZeroU64,
         watermarks: &[DropBucketWatermark],
         subscribed_buckets: &BTreeSet<DropBucketId>,
     ) -> Result<(), crate::engine::FabricError> {
@@ -2294,68 +2660,66 @@ impl crate::engine::FabricNode {
                     .get(&(custodian, wm.bucket))
                     .copied()
                     .unwrap_or_default();
-                let boot_changed = prev.custodian_boot_epoch != 0
-                    && prev.custodian_boot_epoch != custodian_boot_epoch;
+                let prev_last_seq = prev.last_seq();
+                let prev_boot_epoch = prev.boot_epoch();
+                let boot_changed =
+                    prev_boot_epoch.is_some_and(|epoch| epoch != custodian_boot_epoch);
+                let latest_seq = wm.range.latest_seq();
+                let min_available = wm.range.min_available_seq();
                 // Detect ALL gap cases:
-                // 1. Live watermark trimmed past `prev.last_seq + 1`
-                // 2. Bucket emptied after expiry while `latest_seq > prev.last_seq`
-                // 3. Same `boot_epoch` rollback (`latest_seq < prev.last_seq`)
-                let seq_gap = (wm.min_available_seq > 0
-                    && prev.last_seq.saturating_add(1) < wm.min_available_seq)
-                    || (wm.min_available_seq == 0 && wm.latest_seq > prev.last_seq)
-                    || (!boot_changed && wm.latest_seq < prev.last_seq);
+                // 1. Live watermark trimmed past `prev_last_seq + 1`
+                // 2. Bucket emptied after expiry while `latest_seq > prev_last_seq`
+                // 3. Same `boot_epoch` rollback (`latest_seq < prev_last_seq`)
+                let seq_gap = match wm.range {
+                    DropBucketRange::Retained { min_available, .. }
+                        if prev_last_seq.saturating_add(1) < min_available.get() =>
+                    {
+                        true
+                    }
+                    DropBucketRange::Empty { latest_seq } if latest_seq > prev_last_seq => true,
+                    _ => !boot_changed && latest_seq < prev_last_seq,
+                };
 
                 if boot_changed || seq_gap {
-                    let observed = if wm.min_available_seq > 0 {
-                        wm.min_available_seq
-                    } else {
-                        wm.latest_seq
-                    };
+                    let observed_seq = min_available.map_or(latest_seq, NonZeroU64::get);
+                    let expected_seq =
+                        NonZeroU64::new(prev_last_seq.saturating_add(1)).unwrap_or(NonZeroU64::MAX);
                     gap_events.push(crate::facade::FabricEvent::DropGapDetected {
                         custodian,
                         bucket: wm.bucket,
-                        prev_boot_epoch: prev.custodian_boot_epoch,
+                        prev_boot_epoch,
                         new_boot_epoch: custodian_boot_epoch,
-                        expected_seq: prev.last_seq.saturating_add(1),
-                        observed_seq: observed,
+                        expected_seq,
+                        observed_seq,
                     });
                     if let Some(&dom) = st.bucket_domain_map.get(&wm.bucket) {
                         gap_domains.insert(dom);
                     }
                 }
 
-                let next_cursor = if boot_changed {
-                    DropCursorState {
-                        custodian_boot_epoch,
-                        last_seq: 0,
-                    }
-                } else if wm.min_available_seq > 0
-                    && prev.last_seq.saturating_add(1) < wm.min_available_seq
+                let next_last_seq = if boot_changed {
+                    0
+                } else if let DropBucketRange::Retained { min_available, .. } = wm.range
+                    && prev_last_seq.saturating_add(1) < min_available.get()
                 {
-                    DropCursorState {
-                        custodian_boot_epoch,
-                        last_seq: wm.min_available_seq.saturating_sub(1),
-                    }
-                } else if wm.min_available_seq == 0 && wm.latest_seq > prev.last_seq {
-                    DropCursorState {
-                        custodian_boot_epoch,
-                        last_seq: wm.latest_seq,
-                    }
-                } else if !boot_changed && wm.latest_seq < prev.last_seq {
-                    DropCursorState {
-                        custodian_boot_epoch,
-                        last_seq: wm.min_available_seq.saturating_sub(1),
-                    }
+                    min_available.get().saturating_sub(1)
+                } else if matches!(wm.range, DropBucketRange::Empty { .. })
+                    && latest_seq > prev_last_seq
+                {
+                    latest_seq
+                } else if !boot_changed && latest_seq < prev_last_seq {
+                    min_available.map_or(0, |m| m.get().saturating_sub(1))
                 } else {
-                    DropCursorState {
-                        custodian_boot_epoch,
-                        last_seq: prev.last_seq,
-                    }
+                    prev_last_seq
+                };
+                let next_cursor = DropCursorState::Anchored {
+                    custodian_boot_epoch,
+                    last_seq: next_last_seq,
                 };
                 if next_cursor != prev {
                     staged_cursors.push(((custodian, wm.bucket), next_cursor));
                     cursor_ops.push(FabricKvOp::Put {
-                        bucket: FABRIC_BUCKET_DROP_CURSORS,
+                        bucket: FabricBucket::DropCursors as u8,
                         key: drop_cursor_kv_key(custodian, wm.bucket),
                         value: Bytes::from(next_cursor.to_canonical_bytes()),
                     });
@@ -2431,7 +2795,7 @@ impl crate::engine::FabricNode {
                     &domain_controls[0].op,
                     DomainControlOp::Genesis { spec, .. }
                         if spec.domain == *child_domain
-                            && spec.parent_domain == Some(user_env.parent_domain)
+                            && spec.parent_domain() == Some(user_env.parent_domain)
                 );
                 if !first_is_matching_child_genesis {
                     return Ok(UserPayloadApplyOutcome::Rejected);
@@ -2504,7 +2868,7 @@ impl crate::engine::FabricNode {
                     .into_iter()
                     .map(|dc| dc.control_id())
                     .collect();
-                for &(cid, raw_sec) in phase_secrets {
+                for (&cid, sec) in phase_secrets {
                     if !valid_cids.contains(&cid) {
                         continue;
                     }
@@ -2514,7 +2878,7 @@ impl crate::engine::FabricNode {
                     }
                     if self
                         .node
-                        .register_phase_secret(*child_domain, cid, PhaseSecret::from_bytes(raw_sec))
+                        .register_phase_secret(*child_domain, cid, sec.clone())
                         .await
                         .is_err()
                     {
@@ -2612,16 +2976,20 @@ impl crate::engine::FabricNode {
                 // `user_env.parent_domain` itself (root) or a managed child whose `parent_domain == user_env.parent_domain`.
                 let existing_dom = self.node.domain_state(*domain)?;
                 let genesis_parent_ok = match &existing_dom {
-                    Some(dom_state) => match dom_state.genesis.parent_domain {
-                        Some(pid) => pid == user_env.parent_domain,
-                        None => *domain == user_env.parent_domain,
+                    Some(dom_state) => match dom_state.genesis().topology {
+                        DomainTopology::ManagedChild { parent_domain, .. } => {
+                            parent_domain == user_env.parent_domain
+                        }
+                        DomainTopology::Root => *domain == user_env.parent_domain,
                     },
                     None => match domain_controls.first().map(|dc| &dc.op) {
                         Some(DomainControlOp::Genesis { spec, .. }) => {
                             spec.domain == *domain
-                                && match spec.parent_domain {
-                                    Some(pid) => pid == user_env.parent_domain,
-                                    None => *domain == user_env.parent_domain,
+                                && match spec.topology {
+                                    DomainTopology::ManagedChild { parent_domain, .. } => {
+                                        parent_domain == user_env.parent_domain
+                                    }
+                                    DomainTopology::Root => *domain == user_env.parent_domain,
                                 }
                         }
                         _ => return Ok(UserPayloadApplyOutcome::PendingDependency),
@@ -2688,9 +3056,11 @@ impl crate::engine::FabricNode {
 
                 // Re-verify post-commit authority & parent binding before registering phase secrets.
                 if let Some(dom_state) = self.node.domain_state(*domain)? {
-                    let parent_ok = match dom_state.genesis.parent_domain {
-                        Some(pid) => pid == user_env.parent_domain,
-                        None => *domain == user_env.parent_domain,
+                    let parent_ok = match dom_state.genesis().topology {
+                        DomainTopology::ManagedChild { parent_domain, .. } => {
+                            parent_domain == user_env.parent_domain
+                        }
+                        DomainTopology::Root => *domain == user_env.parent_domain,
                     };
                     if !parent_ok {
                         return Ok(UserPayloadApplyOutcome::Rejected);
@@ -2706,7 +3076,7 @@ impl crate::engine::FabricNode {
                     .into_iter()
                     .map(|dc| dc.control_id())
                     .collect();
-                for &(cid, raw_sec) in phase_secrets {
+                for (&cid, sec) in phase_secrets {
                     if !valid_cids.contains(&cid) {
                         continue;
                     }
@@ -2716,7 +3086,7 @@ impl crate::engine::FabricNode {
                     // L1 verifies cryptographic `phase_secret_commit`; reject forged secrets cleanly.
                     if self
                         .node
-                        .register_phase_secret(*domain, cid, PhaseSecret::from_bytes(raw_sec))
+                        .register_phase_secret(*domain, cid, sec.clone())
                         .await
                         .is_err()
                     {
@@ -2744,26 +3114,24 @@ impl crate::engine::FabricNode {
     async fn handle_inbound_drop_item(
         &self,
         custodian: EndpointId,
-        custodian_boot_epoch: u64,
+        custodian_boot_epoch: NonZeroU64,
         bucket: DropBucketId,
-        seq: u64,
+        seq: NonZeroU64,
         envelope: DropEnvelopeV1,
     ) -> Result<(), crate::engine::FabricError> {
         let _recv_gate = self.drop_recv_gate.lock().await;
 
-        let prev = self
-            .drop_cursor(custodian, bucket)
-            .unwrap_or(DropCursorState {
-                custodian_boot_epoch,
-                last_seq: 0,
-            });
-        if prev.custodian_boot_epoch == custodian_boot_epoch && seq <= prev.last_seq {
+        let prev = self.drop_cursor(custodian, bucket).unwrap_or_default();
+        let prev_last_seq = prev.last_seq();
+        let prev_boot_epoch = prev.boot_epoch();
+        if prev_boot_epoch == Some(custodian_boot_epoch) && seq.get() <= prev_last_seq {
             return Ok(());
         }
 
         // Detect live sequence gap -> emit event & defer fallback Sync until `_recv_gate` is released
         // (avoids reentrant self-deadlock when `sync_with_peer` calls `drain_pending_dependencies`).
-        let expected_seq = prev.last_seq.saturating_add(1);
+        let expected_seq =
+            NonZeroU64::new(prev_last_seq.saturating_add(1)).unwrap_or(NonZeroU64::MAX);
         let gap_sync_domain = if seq > expected_seq {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -2774,10 +3142,10 @@ impl crate::engine::FabricNode {
                 .send(crate::facade::FabricEvent::DropGapDetected {
                     custodian,
                     bucket,
-                    prev_boot_epoch: prev.custodian_boot_epoch,
+                    prev_boot_epoch,
                     new_boot_epoch: custodian_boot_epoch,
                     expected_seq,
-                    observed_seq: seq,
+                    observed_seq: seq.get(),
                 });
             self.drop
                 .lock()
@@ -2787,12 +3155,12 @@ impl crate::engine::FabricNode {
             None
         };
 
-        let next_cursor = DropCursorState {
+        let next_cursor = DropCursorState::Anchored {
             custodian_boot_epoch,
-            last_seq: seq,
+            last_seq: seq.get(),
         };
         let cursor_op = FabricKvOp::Put {
-            bucket: FABRIC_BUCKET_DROP_CURSORS,
+            bucket: FabricBucket::DropCursors as u8,
             key: drop_cursor_kv_key(custodian, bucket),
             value: Bytes::from(next_cursor.to_canonical_bytes()),
         };
@@ -2833,7 +3201,7 @@ impl crate::engine::FabricNode {
                                     vec![
                                         cursor_op.clone(),
                                         FabricKvOp::Put {
-                                            bucket: FABRIC_BUCKET_PENDING_DEPS,
+                                            bucket: FabricBucket::PendingDeps as u8,
                                             key: item_id.as_bytes().to_vec(),
                                             value: pending_entry_bytes.clone(),
                                         },
@@ -2931,7 +3299,7 @@ impl crate::engine::FabricNode {
                         let ops = vec![
                             cursor_op,
                             FabricKvOp::Put {
-                                bucket: FABRIC_BUCKET_PENDING_DEPS,
+                                bucket: FabricBucket::PendingDeps as u8,
                                 key: item_id.as_bytes().to_vec(),
                                 value: Bytes::from(pending_entry.to_canonical_bytes()),
                             },
@@ -2980,7 +3348,7 @@ impl crate::engine::FabricNode {
                         let ops = vec![
                             cursor_op,
                             FabricKvOp::Put {
-                                bucket: FABRIC_BUCKET_PENDING_DEPS,
+                                bucket: FabricBucket::PendingDeps as u8,
                                 key: item_id.as_bytes().to_vec(),
                                 value: Bytes::from(pending_entry.to_canonical_bytes()),
                             },
@@ -3039,7 +3407,7 @@ impl crate::engine::FabricNode {
             let mut progressed = false;
             for entry in entries {
                 let del_op = FabricKvOp::Delete {
-                    bucket: FABRIC_BUCKET_PENDING_DEPS,
+                    bucket: FabricBucket::PendingDeps as u8,
                     key: entry.item_id.as_bytes().to_vec(),
                 };
                 match entry.envelope {
@@ -3183,8 +3551,11 @@ impl crate::engine::FabricNode {
         bucket: DropBucketId,
         object: Option<ObjectId>,
         expected_recipients: BTreeSet<UserId>,
-        required_custodians: u8,
+        required_custodians: NonZeroU8,
     ) -> Result<OfflineDeliveryObligation, crate::engine::FabricError> {
+        if expected_recipients.is_empty() {
+            return Err(KernelError::Decode(DecodeError::InvalidValue).into());
+        }
         let obl = OfflineDeliveryObligation {
             obligation_id,
             domain,
@@ -3193,13 +3564,15 @@ impl crate::engine::FabricNode {
             object,
             expected_recipients,
             delivered_recipients: BTreeSet::new(),
-            required_custodians: required_custodians.max(1),
-            state: OfflineDeliveryState::Pending,
+            required_custodians,
+            state: OfflineDeliveryState::Pending {
+                partial_coverages: BTreeMap::new(),
+            },
         };
         self.node
             .fabric_kv()
             .commit(vec![FabricKvOp::Put {
-                bucket: FABRIC_BUCKET_OFFLINE_OBL,
+                bucket: FabricBucket::OfflineObl as u8,
                 key: obligation_id.as_bytes().to_vec(),
                 value: Bytes::from(obl.to_canonical_bytes()),
             }])
@@ -3218,36 +3591,33 @@ impl crate::engine::FabricNode {
     }
 
     /// Selects up to `k` deadlock-free HRW custodians (excluding `self` & `Ephemeral`) and delivers
-    /// `envelope` via `Drop(Put)`, transitioning `Pending | DeliveryWindowExpired -> CustodianCovered`
-    /// ONLY when `>= required_custodians` verified `DurableAckV1`s are received (with clamped TTLs
-    /// and atomic re-read merge preventing lost updates against concurrent `RecipientDelivered`).
+    /// `envelope` via `Drop(Put)`, merging verified `DurableAckV1`s with any existing active partial
+    /// coverages and transitioning `Pending | DeliveryWindowExpired -> CustodianCovered` ONLY when
+    /// `>= required_custodians` unique active custodians cover the obligation (with atomic re-read merge
+    /// preventing lost updates against concurrent `RecipientDelivered`).
     pub async fn fulfill_offline_obligation_via_drop(
         &self,
         obligation_id: RecordId,
         envelope: DropEnvelopeV1,
-        ttl_ms: u64,
+        ttl_ms: DropTtlMs,
         candidates: &[DropCandidate],
     ) -> Result<OfflineDeliveryState, crate::engine::FabricError> {
-        let clamped_req_ttl = ttl_ms.min(MAX_DROP_TTL_MS);
         let initial = self.offline_obligation(obligation_id).ok_or_else(|| {
             crate::engine::FabricError::Transport("unknown offline obligation".into())
         })?;
-        if matches!(
-            initial.state,
-            OfflineDeliveryState::RecipientDelivered { .. }
-        ) {
+        if matches!(initial.state, OfflineDeliveryState::RecipientDelivered) {
             return Ok(initial.state);
         }
 
-        let k = usize::from(initial.required_custodians);
+        let k = usize::from(initial.required_custodians.get());
         let selected = select_drop_custodians(
             initial.bucket,
             self.endpoint_id(),
             candidates,
             candidates.len(),
         );
-        let boot_epoch = self.node.boot_epoch()?;
-        let mut coverages = Vec::new();
+        let boot_epoch = self.current_boot_epoch()?;
+        let mut newly_acquired: BTreeMap<EndpointId, CustodianCoverage> = BTreeMap::new();
         for cand in selected {
             if let Ok(DropPutDecision::Accepted { ack, .. }) = self
                 .drop_put(
@@ -3255,21 +3625,24 @@ impl crate::engine::FabricNode {
                     initial.parent_domain,
                     initial.bucket,
                     envelope.clone(),
-                    clamped_req_ttl,
+                    ttl_ms,
                 )
                 .await
             {
                 let mono_now = self.node.env().monotonic_ms();
                 // Clamp sender-side trusted TTL to requested bound & MAX_DROP_TTL_MS!
-                let effective_ttl = ack.ttl_ms.min(clamped_req_ttl).min(MAX_DROP_TTL_MS);
-                coverages.push(CustodianCoverage {
-                    custodian: cand.endpoint,
-                    remaining_ttl_ms: effective_ttl,
-                    ack: *ack,
-                    anchor_boot_epoch: boot_epoch,
-                    anchor_mono_ms: mono_now,
-                });
-                if coverages.len() >= k {
+                let effective_ttl = ack.ttl_ms().min(ttl_ms.as_non_zero());
+                newly_acquired.insert(
+                    cand.endpoint,
+                    CustodianCoverage {
+                        custodian: cand.endpoint,
+                        remaining_ttl_ms: effective_ttl,
+                        ack: *ack,
+                        anchor_boot_epoch: boot_epoch,
+                        anchor_mono_ms: mono_now,
+                    },
+                );
+                if newly_acquired.len() >= k {
                     break;
                 }
             }
@@ -3279,29 +3652,43 @@ impl crate::engine::FabricNode {
         let mut latest = self.offline_obligation(obligation_id).ok_or_else(|| {
             crate::engine::FabricError::Transport("unknown offline obligation".into())
         })?;
-        if matches!(
-            latest.state,
-            OfflineDeliveryState::RecipientDelivered { .. }
-        ) {
+        if matches!(latest.state, OfflineDeliveryState::RecipientDelivered) {
             return Ok(latest.state);
         }
-        let next_state = if coverages.len() >= k {
-            OfflineDeliveryState::CustodianCovered { coverages }
+        let now_mono = self.node.env().monotonic_ms();
+        let mut merged = latest.active_coverages_reanchored(boot_epoch, now_mono);
+        merged.extend(newly_acquired);
+        let next_state = if merged.len() >= k {
+            OfflineDeliveryState::CustodianCovered { coverages: merged }
         } else {
-            latest.state.clone()
+            match latest.state {
+                OfflineDeliveryState::DeliveryWindowExpired { .. } => {
+                    OfflineDeliveryState::DeliveryWindowExpired {
+                        partial_coverages: merged,
+                    }
+                }
+                OfflineDeliveryState::Pending { .. }
+                | OfflineDeliveryState::CustodianCovered { .. } => OfflineDeliveryState::Pending {
+                    partial_coverages: merged,
+                },
+                OfflineDeliveryState::RecipientDelivered => {
+                    OfflineDeliveryState::RecipientDelivered
+                }
+            }
         };
         latest.state = next_state.clone();
         self.persist_offline_obligation(latest).await?;
         Ok(next_state)
     }
 
-    /// Evaluates Fail-Closed Monotonic TTL on all `CustodianCovered` offline obligations:
+    /// Evaluates Fail-Closed Monotonic TTL on all non-delivered offline obligations:
     /// if fewer than `required_custodians` remain active before `RecipientDelivered`,
-    /// transitions explicitly to `DeliveryWindowExpired` (Persist-Before-Commit; NEVER silently clears!).
+    /// transitions explicitly to `DeliveryWindowExpired` (retaining any still-active partial
+    /// coverages, dropping expired ones; Persist-Before-Commit; NEVER silently clears!).
     pub async fn refresh_offline_obligations(
         &self,
     ) -> Result<Vec<(RecordId, OfflineDeliveryState)>, crate::engine::FabricError> {
-        let boot_epoch = self.node.boot_epoch()?;
+        let boot_epoch = self.current_boot_epoch()?;
         let now_mono = self.node.env().monotonic_ms();
         let mut staged_updates = Vec::new();
         let mut changed = Vec::new();
@@ -3313,26 +3700,39 @@ impl crate::engine::FabricNode {
                 .lock()
                 .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
             for obl in st.offline_obligations.values() {
-                if let OfflineDeliveryState::CustodianCovered { ref coverages } = obl.state {
-                    let mut updated = obl.clone();
-                    let mut next_covs = coverages.clone();
-                    for cov in next_covs.iter_mut() {
-                        cov.reanchor_sender(boot_epoch, now_mono);
+                if matches!(obl.state, OfflineDeliveryState::RecipientDelivered) {
+                    continue;
+                }
+                let mut updated = obl.clone();
+                let surviving = updated.active_coverages_reanchored(boot_epoch, now_mono);
+                let next_state = match &obl.state {
+                    OfflineDeliveryState::CustodianCovered { .. } => {
+                        if surviving.len() < usize::from(updated.required_custodians.get()) {
+                            let expired_state = OfflineDeliveryState::DeliveryWindowExpired {
+                                partial_coverages: surviving,
+                            };
+                            changed.push((updated.obligation_id, expired_state.clone()));
+                            expired_state
+                        } else {
+                            OfflineDeliveryState::CustodianCovered {
+                                coverages: surviving,
+                            }
+                        }
                     }
-                    let active = next_covs
-                        .iter()
-                        .filter(|c| c.is_active(boot_epoch, now_mono))
-                        .count();
-                    if active < usize::from(updated.required_custodians) {
-                        updated.state = OfflineDeliveryState::DeliveryWindowExpired;
-                        changed.push((updated.obligation_id, updated.state.clone()));
-                    } else {
-                        updated.state = OfflineDeliveryState::CustodianCovered {
-                            coverages: next_covs,
-                        };
+                    OfflineDeliveryState::Pending { .. } => OfflineDeliveryState::Pending {
+                        partial_coverages: surviving,
+                    },
+                    OfflineDeliveryState::DeliveryWindowExpired { .. } => {
+                        OfflineDeliveryState::DeliveryWindowExpired {
+                            partial_coverages: surviving,
+                        }
                     }
+                    OfflineDeliveryState::RecipientDelivered => continue,
+                };
+                if next_state != updated.state {
+                    updated.state = next_state;
                     ops.push(FabricKvOp::Put {
-                        bucket: FABRIC_BUCKET_OFFLINE_OBL,
+                        bucket: FabricBucket::OfflineObl as u8,
                         key: updated.obligation_id.as_bytes().to_vec(),
                         value: Bytes::from(updated.to_canonical_bytes()),
                     });
@@ -3367,14 +3767,15 @@ impl crate::engine::FabricNode {
 
     /// Honest `Sync` feedback hook (`INV-24`, Assertion #4 & #13):
     /// - Requires `converged_in_shared`, `obl.object_in_scope(shared_objects)`, AND a verified
-    ///   `DurableAckV1` signed by `verified.peer` covering `shared_scope_root`!
-    /// - If `verified.peer.user` is an `expected_recipient` of an obligation in `domain`,
+    ///   `DurableAckV1` signed by `verified.peer()` covering `shared_scope_root`!
+    /// - If `verified.peer().user` is an `expected_recipient` of an obligation in `domain`,
     ///   marks that recipient delivered (reaching `RecipientDelivered` once all expected recipients sync).
-    /// - If `verified.peer.user` is NOT an expected recipient:
+    /// - If `verified.peer().user` is NOT an expected recipient:
     ///   * `StorageClass::Durable` (or `Intermittent`/`Ephemeral`) member peer **NEVER** satisfies
     ///     `OfflineDeliveryObligation`!
     ///   * Only `>= required_custodians` unique `StorageClass::AlwaysOn` peers with valid non-expired
-    ///     `DurableAckV1`s can transition `Pending | DeliveryWindowExpired -> CustodianCovered`.
+    ///     `VerifiedDurableAck`s can transition `Pending | DeliveryWindowExpired -> CustodianCovered`
+    ///     (preserving partial coverages across `k >= 2` AlwaysOn syncs!).
     #[allow(
         clippy::too_many_arguments,
         reason = "passes full verified Sync convergence proof (peer, caps, domain, shared AOI, root, ack)"
@@ -3384,27 +3785,25 @@ impl crate::engine::FabricNode {
         peer_endpoint: EndpointId,
         verified: VerifiedFabricPeerLink,
         domain: AccessDomainId,
-        shared_objects: Option<&CanonicalSet<ObjectId>>,
+        shared_objects: &ObjectScope,
         converged_in_shared: bool,
         shared_scope_root: ContentHash,
-        durable_ack: Option<&DurableAckV1>,
+        verified_ack: Option<&VerifiedDurableAck>,
     ) -> Result<(), crate::engine::FabricError> {
-        let Some(ack) = durable_ack else {
+        let Some(ack) = verified_ack else {
             return Ok(());
         };
         if !converged_in_shared
-            || ack.ack_node != verified.peer
-            || !ack.verify()
-            || ack.domain != domain
-            || ack.frontier_root != shared_scope_root
-            || ack.ttl_ms == 0
+            || ack.ack_node() != verified.peer()
+            || !matches!(ack.scope(), AckScope::Domain { domain: d, .. } if d == domain)
+            || ack.frontier_root() != shared_scope_root
         {
             return Ok(());
         }
 
-        let boot_epoch = self.node.boot_epoch()?;
+        let boot_epoch = self.current_boot_epoch()?;
         let now_mono = self.node.env().monotonic_ms();
-        let clamped_ttl = ack.ttl_ms.min(MAX_DROP_TTL_MS);
+        let clamped_ttl = DropTtlMs::clamped_non_zero(ack.ttl_ms()).as_non_zero();
         let mut staged_updates = Vec::new();
         let mut events = Vec::new();
 
@@ -3415,48 +3814,62 @@ impl crate::engine::FabricNode {
                 .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
             for obl in st.offline_obligations.values() {
                 if obl.domain != domain
-                    || matches!(obl.state, OfflineDeliveryState::RecipientDelivered { .. })
+                    || matches!(obl.state, OfflineDeliveryState::RecipientDelivered)
                     || !obl.object_in_scope(shared_objects)
                 {
                     continue;
                 }
                 let mut updated = obl.clone();
                 let mut dirty = false;
-                if updated.expected_recipients.contains(&verified.peer.user) {
-                    if updated.delivered_recipients.insert(verified.peer.user) {
+                if updated.expected_recipients.contains(&verified.peer().user) {
+                    if updated.delivered_recipients.insert(verified.peer().user) {
                         dirty = true;
                     }
                     if updated
                         .expected_recipients
                         .is_subset(&updated.delivered_recipients)
                     {
-                        updated.state = OfflineDeliveryState::RecipientDelivered {
-                            delivered_recipients: updated.delivered_recipients.clone(),
-                        };
+                        updated.state = OfflineDeliveryState::RecipientDelivered;
                         events.push((updated.obligation_id, updated.state.clone()));
                         dirty = true;
                     }
-                } else if verified.caps.storage_class == StorageClass::AlwaysOn {
-                    // Only AlwaysOn peers may count toward CustodianCovered, respecting required_custodians!
-                    let mut covs = match &updated.state {
-                        OfflineDeliveryState::CustodianCovered { coverages } => coverages
-                            .iter()
-                            .filter(|c| {
-                                c.custodian != peer_endpoint && c.is_active(boot_epoch, now_mono)
-                            })
-                            .cloned()
-                            .collect(),
-                        _ => Vec::new(),
+                } else if verified.caps().storage_class == StorageClass::AlwaysOn {
+                    // Only AlwaysOn peers may count toward CustodianCovered, respecting required_custodians
+                    // and preserving partial coverages across multiple AlwaysOn peers!
+                    let mut covs = updated.active_coverages_reanchored(boot_epoch, now_mono);
+                    covs.insert(
+                        peer_endpoint,
+                        CustodianCoverage {
+                            custodian: peer_endpoint,
+                            remaining_ttl_ms: clamped_ttl,
+                            ack: ack.clone(),
+                            anchor_boot_epoch: boot_epoch,
+                            anchor_mono_ms: now_mono,
+                        },
+                    );
+                    let next_state = if covs.len() >= usize::from(updated.required_custodians.get())
+                    {
+                        OfflineDeliveryState::CustodianCovered { coverages: covs }
+                    } else {
+                        match updated.state {
+                            OfflineDeliveryState::DeliveryWindowExpired { .. } => {
+                                OfflineDeliveryState::DeliveryWindowExpired {
+                                    partial_coverages: covs,
+                                }
+                            }
+                            OfflineDeliveryState::Pending { .. }
+                            | OfflineDeliveryState::CustodianCovered { .. } => {
+                                OfflineDeliveryState::Pending {
+                                    partial_coverages: covs,
+                                }
+                            }
+                            OfflineDeliveryState::RecipientDelivered => {
+                                OfflineDeliveryState::RecipientDelivered
+                            }
+                        }
                     };
-                    covs.push(CustodianCoverage {
-                        custodian: peer_endpoint,
-                        remaining_ttl_ms: clamped_ttl,
-                        ack: ack.clone(),
-                        anchor_boot_epoch: boot_epoch,
-                        anchor_mono_ms: now_mono,
-                    });
-                    if covs.len() >= usize::from(updated.required_custodians) {
-                        updated.state = OfflineDeliveryState::CustodianCovered { coverages: covs };
+                    if next_state != updated.state {
+                        updated.state = next_state;
                         events.push((updated.obligation_id, updated.state.clone()));
                         dirty = true;
                     }
@@ -3474,7 +3887,7 @@ impl crate::engine::FabricNode {
             let ops: Vec<FabricKvOp> = staged_updates
                 .iter()
                 .map(|obl| FabricKvOp::Put {
-                    bucket: FABRIC_BUCKET_OFFLINE_OBL,
+                    bucket: FabricBucket::OfflineObl as u8,
                     key: obl.obligation_id.as_bytes().to_vec(),
                     value: Bytes::from(obl.to_canonical_bytes()),
                 })
@@ -3523,9 +3936,7 @@ impl crate::engine::FabricNode {
                 .expected_recipients
                 .is_subset(&updated.delivered_recipients)
             {
-                updated.state = OfflineDeliveryState::RecipientDelivered {
-                    delivered_recipients: updated.delivered_recipients.clone(),
-                };
+                updated.state = OfflineDeliveryState::RecipientDelivered;
             }
         }
         let state = updated.state.clone();
@@ -3543,7 +3954,7 @@ impl crate::engine::FabricNode {
         self.node
             .fabric_kv()
             .commit(vec![FabricKvOp::Put {
-                bucket: FABRIC_BUCKET_OFFLINE_OBL,
+                bucket: FabricBucket::OfflineObl as u8,
                 key: id.as_bytes().to_vec(),
                 value: Bytes::from(obl.to_canonical_bytes()),
             }])
@@ -3567,6 +3978,8 @@ impl crate::engine::FabricNode {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU64;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -3574,12 +3987,13 @@ mod tests {
         DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore,
     };
     use node_substrate::{
-        AccessDomainId, BaseWritePolicy, CanonicalSet, DagPolicy, DeviceIdentity, DomainVisibility,
-        EndpointId, LocalNode, ObjectFlags, ObjectGenesisV1, RecordPayloadV1, Role, TypeId,
-        UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy,
+        AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DeviceIdentity,
+        DomainVisibility, EndpointId, GrantableRole, InlinePayload, LocalNode, ObjectFlags,
+        ObjectGenesisV1, RecordPayloadV1, TypeId, UserControlOp, UserControlRecordV1, UserIdentity,
+        WritePolicy,
     };
 
-    use super::{DropEnvelopeV1, StorageClass, derive_domain_drop_bucket};
+    use super::{DropEnvelopeV1, derive_domain_drop_bucket};
     use crate::engine::FabricNode;
     use crate::facade::{AppendRecordRequest, DomainGenesisSpec, FabricEvent, FabricFacade};
     use crate::wire::PeerCaps;
@@ -3594,7 +4008,7 @@ mod tests {
         let env = Arc::new(DeterministicEnv::new(901, 1_700_000_000_000));
 
         let alice_user = UserIdentity::from_seed([1; 32]);
-        let alice_dev = DeviceIdentity::from_seed(alice_user.user_id, [11; 32]);
+        let alice_dev = DeviceIdentity::from_seed(alice_user.user_id(), [11; 32]);
         let alice_ep = EndpointId::from_bytes([1; 32]);
         let alice_local = LocalNode::boot_from_store(
             alice_dev.clone(),
@@ -3607,7 +4021,7 @@ mod tests {
         .expect("alice local");
 
         let bob_user = UserIdentity::from_seed([2; 32]);
-        let bob_dev = DeviceIdentity::from_seed(bob_user.user_id, [22; 32]);
+        let bob_dev = DeviceIdentity::from_seed(bob_user.user_id(), [22; 32]);
         let bob_ep = EndpointId::from_bytes([2; 32]);
         let bob_local = LocalNode::boot_from_store(
             bob_dev.clone(),
@@ -3623,7 +4037,7 @@ mod tests {
             &alice_user,
             0,
             UserControlOp::AuthorizeDevice {
-                device: alice_dev.device_id,
+                device: alice_dev.device_id(),
                 hpke_pubkey: alice_dev.hpke_public_key(),
             },
         );
@@ -3631,7 +4045,7 @@ mod tests {
             &bob_user,
             0,
             UserControlOp::AuthorizeDevice {
-                device: bob_dev.device_id,
+                device: bob_dev.device_id(),
                 hpke_pubkey: bob_dev.hpke_public_key(),
             },
         );
@@ -3640,11 +4054,7 @@ mod tests {
             local.apply_user_control(bob_uc.clone()).await.expect("b");
         }
 
-        let caps = PeerCaps {
-            storage_class: StorageClass::Durable,
-            max_frame_bytes: 48 * 1024,
-            protocol_flags: 1,
-        };
+        let caps = PeerCaps::default();
         let alice_fab = FabricNode::boot(Arc::clone(&alice_local), caps)
             .await
             .expect("alice fab");
@@ -3660,15 +4070,12 @@ mod tests {
                 domain,
                 visibility: DomainVisibility::PrivateEncrypted,
                 parent_domain: None,
-                initial_members: vec![
-                    (alice_user.user_id, Role::Owner),
-                    (bob_user.user_id, Role::Editor),
-                ],
+                initial_members: BTreeMap::from([(bob_user.user_id(), GrantableRole::Editor)]),
             })
             .await
             .expect("create domain");
         let dom = alice_local.domain_state(domain).expect("s").expect("e");
-        for dc in &dom.control_records {
+        for dc in dom.control_records() {
             bob_local
                 .apply_domain_control(dc.clone())
                 .await
@@ -3684,23 +4091,21 @@ mod tests {
 
         // Partition temporarily while Alice writes rec1 -> rec2 so Gossip does not deliver them.
         hub.set_partition(alice_ep, bob_ep, true);
-        let p1 = RecordPayloadV1::Inline(b"gap-rec1".to_vec());
+        let p1 = RecordPayloadV1::Inline(InlinePayload::new(b"gap-rec1".to_vec()).expect("p1"));
         let (obj_id, rec1_id) = alice_fab
             .create_object(
                 domain,
                 ObjectGenesisV1 {
                     type_id: TypeId::new("core.file@1").expect("tid"),
                     write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-                    dag_policy: DagPolicy::Mergeable {
-                        max_parents_per_record: 16,
-                    },
+                    dag_policy: DagPolicy::mergeable(16).expect("cap"),
                     flags: ObjectFlags::NONE,
-                    creator_user: alice_user.user_id,
+                    creator_user: alice_user.user_id(),
                     creation_nonce: [42; 32],
                     initial_content_root: Some(p1.content_root()),
                 },
                 Some(p1),
-                CanonicalSet::default(),
+                BoundedCanonicalSet::default(),
             )
             .await
             .expect("rec1");
@@ -3708,10 +4113,12 @@ mod tests {
             .append_record(AppendRecordRequest {
                 domain,
                 object: obj_id,
-                parents: CanonicalSet::singleton(rec1_id),
+                parents: BoundedCanonicalSet::singleton(rec1_id).expect("singleton"),
                 subkey: None,
-                payload: RecordPayloadV1::Inline(b"gap-rec2".to_vec()),
-                retained_refs: CanonicalSet::default(),
+                payload: RecordPayloadV1::Inline(
+                    InlinePayload::new(b"gap-rec2".to_vec()).expect("p2"),
+                ),
+                retained_refs: BoundedCanonicalSet::default(),
             })
             .await
             .expect("rec2");
@@ -3723,7 +4130,7 @@ mod tests {
 
         // Reconnect Alice <-> Bob and map bucket -> domain on Bob; simulate live seq=2 gap!
         hub.set_partition(alice_ep, bob_ep, false);
-        let bucket = derive_domain_drop_bucket(domain, dom.head);
+        let bucket = derive_domain_drop_bucket(domain, dom.head());
         let custodian = EndpointId::from_bytes([0xCC; 32]);
         bob_fab.add_peer(alice_ep);
         bob_fab.register_drop_bucket_domain(bucket, domain);
@@ -3733,9 +4140,9 @@ mod tests {
             Duration::from_secs(5),
             bob_fab.handle_inbound_drop_item(
                 custodian,
-                1,
+                NonZeroU64::MIN,
                 bucket,
-                2, // seq=2 > expected_seq=1 triggers live gap fallback Sync!
+                NonZeroU64::new(2).expect("nz"), // seq=2 > expected_seq=1 triggers live gap fallback Sync!
                 DropEnvelopeV1::DomainRecord(rec2),
             ),
         )
@@ -3748,10 +4155,10 @@ mod tests {
             if matches!(
                 ev,
                 FabricEvent::DropGapDetected {
-                    expected_seq: 1,
+                    expected_seq,
                     observed_seq: 2,
                     ..
-                }
+                } if expected_seq.get() == 1
             ) {
                 saw_gap = true;
             }

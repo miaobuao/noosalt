@@ -141,7 +141,10 @@ HostHttpRequest parseSafeHttpRequest({
     throw FormatException('Invalid HTTP(S) URL: "$url"');
   }
   final upperMethod = method.trim().toUpperCase();
-  final safeMethod = _kAllowedMethods.contains(upperMethod) ? upperMethod : 'GET';
+  if (!_kAllowedMethods.contains(upperMethod)) {
+    throw FormatException('Unsupported HTTP method: "$method"');
+  }
+  final safeMethod = upperMethod;
   final cleanHeaders = <String, String>{};
   for (final entry in headers.entries) {
     final k = entry.key.trim();

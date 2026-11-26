@@ -1,16 +1,17 @@
 //! Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`) implementation of [`KeyPort`].
 //!
 //! Security guarantees:
-//! - Checks non-null `output.pbData` before forming any slice.
+//! - Enforces non-null `NonNull<u8>` + non-zero `NonZeroUsize` on `DpapiBuffer` before slice creation.
 //! - Rejects symlinks and bounds sealed blob reads (`<= 16 KiB`).
 //! - Uses staging file + `sync_all()` + `MoveFileExW(MOVEFILE_WRITE_THROUGH)` (no replace) so a
 //!   power loss or race can never corrupt or overwrite an existing sealed key.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::num::NonZeroUsize;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut};
+use std::ptr::{NonNull, null, null_mut};
 use std::sync::Mutex;
 
 use node_substrate::hal::{HalError, HalFuture, KeyHostSecurityTier, KeyPort};
@@ -25,33 +26,66 @@ use crate::{generate_master_key, random_staging_suffix};
 
 const ENTROPY_DOMAIN: &[u8] = b"noosalt-dpapi-master-key-v1";
 const MAX_DPAPI_BLOB_BYTES: u64 = 16 * 1024;
+const KEY_FILE_NAME: &str = "master.key.dpapi";
 
+/// Owned non-null, non-empty Windows `LocalAlloc` buffer returned by DPAPI FFI.
+/// Zeroizes its contents and calls `LocalFree` exactly once on drop.
 struct DpapiBuffer {
-    ptr: *mut u8,
-    len: usize,
+    ptr: NonNull<u8>,
+    len: NonZeroUsize,
+}
+
+impl DpapiBuffer {
+    /// SAFETY: `blob` must be the output of a successful `CryptProtectData` or `CryptUnprotectData`
+    /// call whose `pbData` (when non-null) is owned via `LocalAlloc` with `cbData` initialized bytes.
+    fn from_output(blob: CRYPT_INTEGER_BLOB, empty_err: &str) -> Result<Self, HalError> {
+        let Some(ptr) = NonNull::new(blob.pbData) else {
+            return Err(HalError::Key(empty_err.into()));
+        };
+        let len_usize = usize::try_from(blob.cbData).unwrap_or(0);
+        let Some(len) = NonZeroUsize::new(len_usize) else {
+            #[allow(
+                unsafe_code,
+                reason = "Free zero-length DPAPI LocalAlloc pointer before returning error"
+            )]
+            // SAFETY: `ptr` is non-null and owned under LocalAlloc from a successful DPAPI call.
+            unsafe {
+                LocalFree(ptr.as_ptr().cast());
+            }
+            return Err(HalError::Key(empty_err.into()));
+        };
+        Ok(Self { ptr, len })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        #[allow(
+            unsafe_code,
+            reason = "Read validated non-null non-empty DPAPI output slice before LocalFree"
+        )]
+        // SAFETY: `self.ptr` is non-null and points to `self.len.get()` initialized bytes.
+        unsafe {
+            std::slice::from_raw_parts(self.ptr.as_ptr(), self.len.get())
+        }
+    }
 }
 
 impl Drop for DpapiBuffer {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            #[allow(
-                unsafe_code,
-                reason = "Windows DPAPI output buffer must be zeroized and freed via LocalFree"
-            )]
-            // SAFETY: `self.ptr` and `self.len` came from CryptProtectData/CryptUnprotectData.
-            unsafe {
-                if self.len > 0 {
-                    std::slice::from_raw_parts_mut(self.ptr, self.len).zeroize();
-                }
-            }
-            #[allow(
-                unsafe_code,
-                reason = "Windows DPAPI output buffer was allocated by LocalAlloc"
-            )]
-            // SAFETY: `self.ptr` is non-null and freed exactly once on Drop.
-            unsafe {
-                LocalFree(self.ptr.cast());
-            }
+        #[allow(
+            unsafe_code,
+            reason = "Windows DPAPI output buffer must be zeroized before LocalFree"
+        )]
+        // SAFETY: `self.ptr` is non-null and owns `self.len.get()` writable bytes from LocalAlloc.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len.get()).zeroize();
+        }
+        #[allow(
+            unsafe_code,
+            reason = "Windows DPAPI output buffer was allocated by LocalAlloc"
+        )]
+        // SAFETY: `self.ptr` is non-null and freed exactly once on Drop.
+        unsafe {
+            LocalFree(self.ptr.as_ptr().cast());
         }
     }
 }
@@ -59,7 +93,6 @@ impl Drop for DpapiBuffer {
 /// Windows DPAPI-sealed installation master key adapter.
 pub struct WindowsDpapiKeyPort {
     dir: PathBuf,
-    path: PathBuf,
     gate: Mutex<()>,
 }
 
@@ -69,10 +102,13 @@ impl WindowsDpapiKeyPort {
         std::fs::create_dir_all(&dir)
             .map_err(|e| HalError::Key(format!("create dpapi dir: {e}")))?;
         Ok(Self {
-            path: dir.join("master.key.dpapi"),
             dir,
             gate: Mutex::new(()),
         })
+    }
+
+    fn key_path(&self) -> PathBuf {
+        self.dir.join(KEY_FILE_NAME)
     }
 }
 
@@ -109,20 +145,11 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, HalError> {
             &mut output,
         )
     };
-    if ok == 0 || output.pbData.is_null() {
+    if ok == 0 {
         return Err(HalError::Key("CryptProtectData failed".into()));
     }
-    let guard = DpapiBuffer {
-        ptr: output.pbData,
-        len: usize::try_from(output.cbData).map_err(|_| HalError::Key("dpapi out len".into()))?,
-    };
-    if guard.len == 0 {
-        return Err(HalError::Key("CryptProtectData returned empty blob".into()));
-    }
-    #[allow(unsafe_code, reason = "Copy DPAPI sealed output before LocalFree")]
-    // SAFETY: `guard.ptr` is non-null and points to `guard.len` initialized bytes from CryptProtectData.
-    let sealed = unsafe { std::slice::from_raw_parts(guard.ptr, guard.len).to_vec() };
-    Ok(sealed)
+    let guard = DpapiBuffer::from_output(output, "CryptProtectData returned empty blob")?;
+    Ok(guard.as_slice().to_vec())
 }
 
 fn dpapi_unprotect(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, HalError> {
@@ -144,7 +171,7 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, HalError> {
     let ok = unsafe {
         CryptUnprotectData(
             &mut input,
-            null_mut(),
+            null(),
             &mut entropy,
             null_mut(),
             null(),
@@ -152,25 +179,11 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, HalError> {
             &mut output,
         )
     };
-    if ok == 0 || output.pbData.is_null() {
+    if ok == 0 {
         return Err(HalError::Key("CryptUnprotectData failed".into()));
     }
-    let guard = DpapiBuffer {
-        ptr: output.pbData,
-        len: usize::try_from(output.cbData).map_err(|_| HalError::Key("dpapi out len".into()))?,
-    };
-    if guard.len == 0 {
-        return Err(HalError::Key(
-            "CryptUnprotectData returned empty plaintext".into(),
-        ));
-    }
-    #[allow(
-        unsafe_code,
-        reason = "Copy DPAPI plaintext output before zeroizing LocalFree"
-    )]
-    // SAFETY: `guard.ptr` is non-null and points to `guard.len` initialized bytes from CryptUnprotectData.
-    let plain = unsafe { std::slice::from_raw_parts(guard.ptr, guard.len).to_vec() };
-    Ok(Zeroizing::new(plain))
+    let guard = DpapiBuffer::from_output(output, "CryptUnprotectData returned empty plaintext")?;
+    Ok(Zeroizing::new(guard.as_slice().to_vec()))
 }
 
 impl KeyPort for WindowsDpapiKeyPort {
@@ -184,14 +197,15 @@ impl KeyPort for WindowsDpapiKeyPort {
                 .gate
                 .lock()
                 .map_err(|_| HalError::Key("dpapi lock poisoned".into()))?;
-            match std::fs::symlink_metadata(&self.path) {
+            let key_path = self.key_path();
+            match std::fs::symlink_metadata(&key_path) {
                 Ok(meta) => {
                     if !meta.is_file() || meta.len() > MAX_DPAPI_BLOB_BYTES {
                         return Err(HalError::Key(
                             "refusing symlink or oversized DPAPI key file".into(),
                         ));
                     }
-                    let file = File::open(&self.path)
+                    let file = File::open(&key_path)
                         .map_err(|e| HalError::Key(format!("open dpapi key: {e}")))?;
                     let mut sealed = Vec::new();
                     file.take(MAX_DPAPI_BLOB_BYTES.saturating_add(1))
@@ -235,7 +249,7 @@ impl KeyPort for WindowsDpapiKeyPort {
             }
 
             let src_w = wide_null_terminated(&staging);
-            let dst_w = wide_null_terminated(&self.path);
+            let dst_w = wide_null_terminated(&key_path);
             #[allow(
                 unsafe_code,
                 reason = "MoveFileExW(MOVEFILE_WRITE_THROUGH) atomic write-through no-replace publish"
@@ -263,7 +277,7 @@ impl KeyPort for WindowsDpapiKeyPort {
                 .gate
                 .lock()
                 .map_err(|_| HalError::Key("dpapi lock poisoned".into()))?;
-            match std::fs::remove_file(&self.path) {
+            match std::fs::remove_file(self.key_path()) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(HalError::Key(format!("remove dpapi key: {e}"))),

@@ -10,11 +10,6 @@
 //! Thin Composition Root (`< 300 LoC`, LayeredKernel & §7.2): wires peripheral drivers strictly
 //! upward through `L2 LocalNode -> L3 FabricNode -> L4 SpaceOs`. Zero business logic.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
-
 use driver_iroh::{IrohDriverConfig, IrohNetDriver};
 use driver_keyhost as kh;
 #[cfg(not(target_arch = "wasm32"))]
@@ -22,22 +17,39 @@ pub use driver_keyhost::NativeKeyMode;
 #[cfg(target_os = "android")]
 pub use driver_keyhost::init_android_keyhost;
 use driver_storage as st;
-use n0_future::task::{AbortOnDropHandle, spawn};
-use n0_future::time::sleep;
-use node_substrate::hal::{
-    EnvPort, HalError, HalFuture, KeyPort, KvNamespace, RawNetPort, RawStorePort,
+use n0_future::{
+    task::{AbortOnDropHandle, spawn},
+    time::sleep,
 };
-use node_substrate::{DeviceIdentity, LocalNode};
-use peer_fabric::{FABRIC_ALPNS, FabricFacade, FabricFuture, FabricNode, PeerCaps, StorageClass};
-use space_os::SpaceOs;
-use space_os::runtime_services::{
-    ClientError, OpenNodeRequest, OpenedPlatformNode, PlatformRuntimeDriver, SysTree,
-    register_platform_driver,
+use node_substrate::{
+    DeviceIdentity, LocalNode,
+    hal::{EnvPort, HalError, HalFuture, KeyPort, KvNamespace, RawNetPort, RawStorePort},
+};
+use peer_fabric::{
+    FABRIC_ALPNS, FabricFacade, FabricFuture, FabricNode, PeerCaps, ProtocolFlags, StorageClass,
+};
+use space_os::{
+    SpaceOs,
+    runtime_services::{
+        ClientError, OpenNodeRequest, OpenedPlatformNode, PlatformRuntimeDriver, SysTree,
+        register_platform_driver,
+    },
+};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, OnceLock},
+    time::Duration,
 };
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub type BootstrapError = ClientError;
-
+/// Transport binding for bootstrap: prevents pairing a `RawNetPort` with an unrelated `IrohNetDriver`.
+pub enum BootstrapNet {
+    Iroh(Arc<IrohNetDriver>),
+    Custom(Arc<dyn RawNetPort>),
+}
 pub struct SystemEnv(Instant);
 impl Default for SystemEnv {
     fn default() -> Self {
@@ -64,7 +76,6 @@ impl EnvPort for SystemEnv {
         Box::pin(async move { sleep(Duration::from_millis(ms)).await })
     }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub struct NativeBootstrapConfig {
@@ -74,7 +85,6 @@ pub struct NativeBootstrapConfig {
     pub storage_class: StorageClass,
     pub iroh: IrohDriverConfig,
 }
-
 pub struct BootstrappedNode {
     pub local: Arc<LocalNode>,
     pub fabric: Arc<FabricNode>,
@@ -94,34 +104,32 @@ impl BootstrappedNode {
         }
     }
 }
-
 fn herr(ctx: &str) -> impl FnOnce(HalError) -> ClientError + '_ {
     move |e| ClientError::from_hal(ctx, &e)
 }
 fn iid(dir: &str) -> String {
     hex::encode(blake3::hash(dir.as_bytes()).as_bytes())
 }
-
 async fn boot_core(
     device: Option<DeviceIdentity>,
     storage_class: StorageClass,
-    net: Arc<dyn RawNetPort>,
+    transport: BootstrapNet,
     store: Arc<dyn RawStorePort>,
     kp: Arc<dyn KeyPort>,
     env: Arc<dyn EnvPort>,
-    iroh: Option<Arc<IrohNetDriver>>,
 ) -> Result<BootstrappedNode, BootstrapError> {
-    let max_frame_bytes = u32::try_from(net.max_mesh_frame_bytes()).unwrap_or(u32::MAX);
+    let (net, iroh) = match transport {
+        BootstrapNet::Iroh(driver) => (Arc::clone(&driver) as Arc<dyn RawNetPort>, Some(driver)),
+        BootstrapNet::Custom(net) => (net, None),
+    };
+    let max_frame = NonZeroU32::new(net.max_mesh_frame_bytes().try_into().unwrap_or(u32::MAX))
+        .ok_or_else(|| ClientError::invalid_input("max_mesh_frame_bytes must be non-zero"))?;
     let local = match device {
         Some(dev) => LocalNode::boot_from_store(dev, net, store, kp, env).await,
         None => LocalNode::open_store(net, store, kp, env).await,
     }
     .map_err(|e| ClientError::from_node("open local node", &e))?;
-    let caps = PeerCaps {
-        storage_class,
-        max_frame_bytes,
-        protocol_flags: 1,
-    };
+    let caps = PeerCaps::new(storage_class, max_frame, ProtocolFlags::V1);
     let fabric = FabricNode::boot(Arc::clone(&local), caps)
         .await
         .map_err(|e| ClientError::from_fabric("boot fabric", &e))?;
@@ -138,7 +146,6 @@ async fn boot_core(
         bg_tasks,
     })
 }
-
 async fn boot_iroh(
     store: Arc<dyn RawStorePort>,
     kp: Arc<dyn KeyPort>,
@@ -147,28 +154,25 @@ async fn boot_iroh(
     class: StorageClass,
 ) -> Result<BootstrappedNode, BootstrapError> {
     let iroh = IrohNetDriver::bind(cfg).await.map_err(herr("iroh"))?;
-    let net: Arc<dyn RawNetPort> = Arc::clone(&iroh) as Arc<dyn RawNetPort>;
     let env: Arc<dyn EnvPort> = Arc::new(SystemEnv::default());
-    boot_core(device, class, net, store, kp, env, Some(iroh)).await
+    boot_core(device, class, BootstrapNet::Iroh(iroh), store, kp, env).await
 }
-
 pub async fn boot_with_ports(
     device: DeviceIdentity,
     storage_class: StorageClass,
-    net: Arc<dyn RawNetPort>,
+    transport: BootstrapNet,
     store: Arc<dyn RawStorePort>,
     key_port: Arc<dyn KeyPort>,
     env: Arc<dyn EnvPort>,
-    iroh: Option<Arc<IrohNetDriver>>,
 ) -> Result<BootstrappedNode, BootstrapError> {
-    boot_core(Some(device), storage_class, net, store, key_port, env, iroh).await
+    boot_core(Some(device), storage_class, transport, store, key_port, env).await
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn boot_native(
     mut cfg: NativeBootstrapConfig,
 ) -> Result<BootstrappedNode, BootstrapError> {
-    cfg.iroh.ensure_alpns(&FABRIC_ALPNS);
+    cfg.iroh.ensure_alpns(&FABRIC_ALPNS).map_err(herr("alpn"))?;
     let store: Arc<dyn RawStorePort> =
         Arc::new(st::SqliteRawStore::open(&cfg.data_dir).map_err(herr("store"))?);
     let kp = kh::open_native_key_port(&cfg.data_dir, cfg.key_mode).map_err(herr("keyhost"))?;
@@ -201,12 +205,11 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
             let kp = kh::open_platform_key_port(d, req.key_file.as_deref(), iid(d))
                 .map_err(herr("keyhost"))?;
             let env = SystemEnv::default();
-            let ns = KvNamespace::Fabric(9);
             let seed = node_substrate::load_or_create_sealed_seed_32(
                 &store,
                 &kp,
                 &env,
-                ns,
+                KvNamespace::Fabric(9),
                 b"endpoint_secret_v1",
             )
             .await
@@ -225,9 +228,8 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
             };
             let node = boot_iroh(store, kp, cfg, None, cls).await?;
             let fabric: Arc<dyn FabricFacade> = Arc::clone(&node.fabric) as Arc<dyn FabricFacade>;
-            let shutdown = Box::new(move || {
-                let fut: FabricFuture<'static, ()> = Box::pin(async move { node.shutdown().await });
-                fut
+            let shutdown = Box::new(move || -> FabricFuture<'static, ()> {
+                Box::pin(async move { node.shutdown().await })
             });
             Ok(OpenedPlatformNode { fabric, shutdown })
         })

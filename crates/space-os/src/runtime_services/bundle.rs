@@ -9,7 +9,7 @@ pub fn inspect_pairing_bundle(bundle_hex: &str) -> Result<BundlePreview, ClientE
     Ok(BundlePreview {
         kind: BundleKind::Pairing,
         id_hex: hex::encode(bundle.offer.ceremony.as_bytes()),
-        user_hex: Some(hex::encode(bundle.offer.user.as_bytes())),
+        user_hex: Some(hex::encode(bundle.offer.user().as_bytes())),
         addrs: bundle.addrs,
     })
 }

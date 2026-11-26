@@ -2,8 +2,10 @@
 //! Peripheral drivers (`driver-iroh`, `driver-storage`, `driver-keyhost`) may ONLY import
 //! `node_substrate::hal::*` and know nothing about `Identity`, `AccessDomain`, or `CausalObject`.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 
 use bytes::Bytes;
@@ -29,12 +31,30 @@ impl fmt::Display for HalError {
 
 impl std::error::Error for HalError {}
 
+/// Validated non-empty TLS/QUIC ALPN identifier (`1..=255` bytes per RFC 7301).
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct AlpnId(pub Vec<u8>);
+pub struct AlpnId(Vec<u8>);
 
 impl AlpnId {
-    pub fn from_bytes(bytes: &[u8]) -> Self {
-        Self(bytes.to_vec())
+    pub const MAX_LEN: usize = 255;
+
+    pub fn try_from_bytes(bytes: &[u8]) -> Result<Self, HalError> {
+        if bytes.is_empty() || bytes.len() > Self::MAX_LEN {
+            return Err(HalError::Net(format!(
+                "invalid ALPN length {} (expected 1..={})",
+                bytes.len(),
+                Self::MAX_LEN
+            )));
+        }
+        Ok(Self(bytes.to_vec()))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
     }
 }
 
@@ -131,10 +151,38 @@ pub struct KeyRange {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PageCursor(pub Vec<u8>);
 
+/// Ordered KV scan page: `next_cursor` is derived solely from `entries.last()` when `has_more`,
+/// making empty pages with dangling cursors (infinite pagination loops) unrepresentable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KvPage {
-    pub entries: Vec<(Vec<u8>, Bytes)>,
-    pub next_cursor: Option<PageCursor>,
+    entries: Vec<(Vec<u8>, Bytes)>,
+    next_cursor: Option<PageCursor>,
+}
+
+impl KvPage {
+    pub fn new(entries: Vec<(Vec<u8>, Bytes)>, has_more: bool) -> Self {
+        let next_cursor = if has_more {
+            entries.last().map(|(k, _)| PageCursor(k.clone()))
+        } else {
+            None
+        };
+        Self {
+            entries,
+            next_cursor,
+        }
+    }
+
+    pub fn entries(&self) -> &[(Vec<u8>, Bytes)] {
+        &self.entries
+    }
+
+    pub fn next_cursor(&self) -> Option<&PageCursor> {
+        self.next_cursor.as_ref()
+    }
+
+    pub fn into_parts(self) -> (Vec<(Vec<u8>, Bytes)>, Option<PageCursor>) {
+        (self.entries, self.next_cursor)
+    }
 }
 
 /// 2. Domain-agnostic transactional ordered KV + flat content-addressed Blob chunk store.
@@ -153,12 +201,16 @@ pub trait RawStorePort: Send + Sync {
         ns: KvNamespace,
         range: KeyRange,
         cursor: Option<PageCursor>,
-        limit: u32,
+        limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>>;
 
     fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>>;
     fn get_blob_chunk(&self, id: BlobChunkId) -> HalFuture<'_, Result<Option<Bytes>, HalError>>;
-    fn has_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<Vec<bool>, HalError>>;
+    /// Returns the exact subset of `ids` currently present in storage.
+    fn has_blob_chunks(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> HalFuture<'_, Result<BTreeSet<BlobChunkId>, HalError>>;
     fn delete_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<(), HalError>>;
     fn list_blob_chunk_ids(&self) -> HalFuture<'_, Result<Vec<BlobChunkId>, HalError>>;
 

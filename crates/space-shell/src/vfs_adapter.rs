@@ -159,7 +159,7 @@ impl SpaceNamespaceBackend {
                     .map_err(map_vfs_err)?;
                 stack.push((cur.clone(), true));
                 for entry in entries {
-                    let child = cur.join_segment(&entry.name).map_err(map_vfs_err)?;
+                    let child = cur.join_validated_segment(&entry.name);
                     stack.push((child, false));
                 }
             } else {
@@ -284,7 +284,7 @@ impl FsBackend for SpaceNamespaceBackend {
         let mut out: Vec<DirEntry> = entries
             .into_iter()
             .map(|e| DirEntry {
-                name: e.name,
+                name: e.name.into_string(),
                 metadata: meta_from_stat(e.kind, e.size, e.readonly),
             })
             .collect();

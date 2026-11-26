@@ -20,10 +20,12 @@ mod wasm {
 
     use send_wrapper::SendWrapper;
     use serde::Serialize;
-    use space_shell::{ShellFsPolicy, ShellSession, TerminalSession, TerminalStatusKind};
+    use space_shell::{
+        ShellFsPolicy, ShellSession, TerminalDimensions, TerminalSession, TerminalSessionStatus,
+    };
     use space_vfs::{
-        Namespace, ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat,
-        VfsWritePolicy,
+        Namespace, ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath,
+        VfsSegment, VfsStat, VfsWritePolicy,
     };
     use wasm_bindgen::prelude::*;
     use wasm_bindgen_futures::{JsFuture, future_to_promise};
@@ -126,9 +128,24 @@ mod wasm {
             })
     }
 
+    struct JsNamespaceMethods {
+        obj: js_sys::Object,
+        stat: js_sys::Function,
+        readdir: js_sys::Function,
+        read: js_sys::Function,
+        write: js_sys::Function,
+        mkdir: js_sys::Function,
+        remove: js_sys::Function,
+        rename: js_sys::Function,
+        mkdir_with_policy: Option<js_sys::Function>,
+        write_with_policy: Option<js_sys::Function>,
+    }
+
     /// Bridges an authenticated host `pid`'s 9P `Namespace` JS callbacks into `VfsBackend`.
+    /// All required JS methods are validated and captured once at construction time so runtime
+    /// property mutation cannot replace or delete methods mid-session.
     struct JsNamespaceBackend {
-        obj: SendWrapper<js_sys::Object>,
+        methods: SendWrapper<JsNamespaceMethods>,
     }
 
     impl JsNamespaceBackend {
@@ -136,28 +153,38 @@ mod wasm {
             let obj: js_sys::Object = value
                 .dyn_into()
                 .map_err(|_| JsError::new("vfsBridge must be an object"))?;
-            for name in [
-                "stat", "readdir", "read", "write", "mkdir", "remove", "rename",
-            ] {
-                if method(&obj, name).is_none() {
-                    return Err(JsError::new(&format!(
-                        "vfsBridge missing required method '{name}'"
-                    )));
-                }
-            }
+            let require = |name: &str| -> Result<js_sys::Function, JsError> {
+                method(&obj, name).ok_or_else(|| {
+                    JsError::new(&format!("vfsBridge missing required method '{name}'"))
+                })
+            };
+            let methods = JsNamespaceMethods {
+                stat: require("stat")?,
+                readdir: require("readdir")?,
+                read: require("read")?,
+                write: require("write")?,
+                mkdir: require("mkdir")?,
+                remove: require("remove")?,
+                rename: require("rename")?,
+                mkdir_with_policy: method(&obj, "mkdirWithPolicy"),
+                write_with_policy: method(&obj, "writeWithPolicy"),
+                obj,
+            };
             Ok(Self {
-                obj: SendWrapper::new(obj),
+                methods: SendWrapper::new(methods),
             })
         }
 
-        async fn call_js(&self, name: &str, args: &[JsValue]) -> Result<JsValue, VfsError> {
-            let func = method(&self.obj, name)
-                .ok_or_else(|| VfsError::Backend(format!("vfsBridge.{name} unavailable")))?;
+        async fn apply_js(
+            &self,
+            func: &js_sys::Function,
+            args: &[JsValue],
+        ) -> Result<JsValue, VfsError> {
             let js_args = js_sys::Array::new();
             for arg in args {
                 js_args.push(arg);
             }
-            let ret = js_sys::Reflect::apply(&func, &self.obj, &js_args)
+            let ret = js_sys::Reflect::apply(func, &self.methods.obj, &js_args)
                 .map_err(|e| map_js_vfs_error(&e))?;
             match ret.dyn_into::<js_sys::Promise>() {
                 Ok(promise) => JsFuture::from(promise)
@@ -172,12 +199,12 @@ mod wasm {
         fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
             Box::pin(async move {
                 let val = self
-                    .call_js("stat", &[JsValue::from_str(path.as_str())])
+                    .apply_js(&self.methods.stat, &[JsValue::from_str(path.as_str())])
                     .await?;
                 let kind_raw = js_sys::Reflect::get(&val, &JsValue::from_str("kind"))
                     .ok()
                     .and_then(|v| v.as_string())
-                    .unwrap_or_else(|| "File".to_owned());
+                    .ok_or_else(|| VfsError::Backend("stat result missing kind".into()))?;
                 let size = js_nonnegative_u64(
                     js_sys::Reflect::get(&val, &JsValue::from_str("size"))
                         .ok()
@@ -187,7 +214,7 @@ mod wasm {
                 let readonly = js_sys::Reflect::get(&val, &JsValue::from_str("readonly"))
                     .ok()
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                    .unwrap_or(true);
                 Ok(VfsStat {
                     path: path.clone(),
                     kind: parse_node_kind(&kind_raw)?,
@@ -212,21 +239,22 @@ mod wasm {
         ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
             Box::pin(async move {
                 let val = self
-                    .call_js("readdir", &[JsValue::from_str(path.as_str())])
+                    .apply_js(&self.methods.readdir, &[JsValue::from_str(path.as_str())])
                     .await?;
                 let arr: js_sys::Array = val
                     .dyn_into()
                     .map_err(|_| VfsError::Backend("readdir did not return an array".into()))?;
                 let mut out = Vec::with_capacity(usize::try_from(arr.length()).unwrap_or(0));
                 for item in arr.iter() {
-                    let name = js_sys::Reflect::get(&item, &JsValue::from_str("name"))
+                    let raw_name = js_sys::Reflect::get(&item, &JsValue::from_str("name"))
                         .ok()
                         .and_then(|v| v.as_string())
                         .ok_or_else(|| VfsError::Backend("readdir entry missing name".into()))?;
+                    let name = VfsSegment::parse(&raw_name)?;
                     let kind_raw = js_sys::Reflect::get(&item, &JsValue::from_str("kind"))
                         .ok()
                         .and_then(|v| v.as_string())
-                        .unwrap_or_else(|| "File".to_owned());
+                        .ok_or_else(|| VfsError::Backend("readdir entry missing kind".into()))?;
                     let size = js_nonnegative_u64(
                         js_sys::Reflect::get(&item, &JsValue::from_str("size"))
                             .ok()
@@ -236,7 +264,7 @@ mod wasm {
                     let readonly = js_sys::Reflect::get(&item, &JsValue::from_str("readonly"))
                         .ok()
                         .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
+                        .unwrap_or(true);
                     out.push(VfsDirEntry {
                         name,
                         kind: parse_node_kind(&kind_raw)?,
@@ -260,7 +288,7 @@ mod wasm {
         fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
             Box::pin(async move {
                 let val = self
-                    .call_js("read", &[JsValue::from_str(path.as_str())])
+                    .apply_js(&self.methods.read, &[JsValue::from_str(path.as_str())])
                     .await?;
                 if let Ok(u8a) = val.clone().dyn_into::<js_sys::Uint8Array>() {
                     return Ok(u8a.to_vec());
@@ -280,7 +308,10 @@ mod wasm {
             Box::pin(async move {
                 let bytes = js_sys::Uint8Array::from(data);
                 let _ = self
-                    .call_js("write", &[JsValue::from_str(path.as_str()), bytes.into()])
+                    .apply_js(
+                        &self.methods.write,
+                        &[JsValue::from_str(path.as_str()), bytes.into()],
+                    )
                     .await?;
                 Ok(())
             })
@@ -289,7 +320,7 @@ mod wasm {
         fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
             Box::pin(async move {
                 let _ = self
-                    .call_js("mkdir", &[JsValue::from_str(path.as_str())])
+                    .apply_js(&self.methods.mkdir, &[JsValue::from_str(path.as_str())])
                     .await?;
                 Ok(())
             })
@@ -301,9 +332,14 @@ mod wasm {
             policy: VfsWritePolicy,
         ) -> ScopedFuture<'a, Result<(), VfsError>> {
             Box::pin(async move {
+                let func = self
+                    .methods
+                    .mkdir_with_policy
+                    .as_ref()
+                    .ok_or(VfsError::Unsupported)?;
                 let _ = self
-                    .call_js(
-                        "mkdirWithPolicy",
+                    .apply_js(
+                        func,
                         &[
                             JsValue::from_str(path.as_str()),
                             JsValue::from_str(write_policy_wire(policy).as_ref()),
@@ -321,10 +357,15 @@ mod wasm {
             policy: VfsWritePolicy,
         ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
             Box::pin(async move {
+                let func = self
+                    .methods
+                    .write_with_policy
+                    .as_ref()
+                    .ok_or(VfsError::Unsupported)?;
                 let bytes = js_sys::Uint8Array::from(data);
                 let val = self
-                    .call_js(
-                        "writeWithPolicy",
+                    .apply_js(
+                        func,
                         &[
                             JsValue::from_str(path.as_str()),
                             bytes.into(),
@@ -339,7 +380,7 @@ mod wasm {
         fn remove<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
             Box::pin(async move {
                 let _ = self
-                    .call_js("remove", &[JsValue::from_str(path.as_str())])
+                    .apply_js(&self.methods.remove, &[JsValue::from_str(path.as_str())])
                     .await?;
                 Ok(())
             })
@@ -352,8 +393,8 @@ mod wasm {
         ) -> ScopedFuture<'a, Result<(), VfsError>> {
             Box::pin(async move {
                 let _ = self
-                    .call_js(
-                        "rename",
+                    .apply_js(
+                        &self.methods.rename,
                         &[
                             JsValue::from_str(from.as_str()),
                             JsValue::from_str(to.as_str()),
@@ -453,15 +494,44 @@ mod wasm {
         }
     }
 
+    enum TerminalSlot {
+        Idle(Box<TerminalSession>),
+        Running {
+            pending_input: Vec<u8>,
+        },
+        Exited {
+            exit_code: i32,
+            transcript: Vec<space_shell::TerminalCommandRecord>,
+            screen_text: String,
+        },
+    }
+
     struct TerminalSessionGuard {
-        slot: Rc<RefCell<Option<TerminalSession>>>,
-        inner: Option<TerminalSession>,
+        slot: Rc<RefCell<TerminalSlot>>,
+        inner: Option<Box<TerminalSession>>,
+        exited: Option<i32>,
     }
 
     impl Drop for TerminalSessionGuard {
         fn drop(&mut self) {
             if let Some(term) = self.inner.take() {
-                *self.slot.borrow_mut() = Some(term);
+                let mut state = self.slot.borrow_mut();
+                if let Some(exit_code) = self.exited {
+                    let transcript = term.take_transcript();
+                    let screen_text = term.screen_text();
+                    *state = TerminalSlot::Exited {
+                        exit_code,
+                        transcript,
+                        screen_text,
+                    };
+                } else {
+                    if let TerminalSlot::Running { pending_input } = &mut *state
+                        && !pending_input.is_empty()
+                    {
+                        let _ = term.send(pending_input);
+                    }
+                    *state = TerminalSlot::Idle(term);
+                }
             }
         }
     }
@@ -469,8 +539,7 @@ mod wasm {
     #[wasm_bindgen]
     pub struct WebTerminalSession {
         ns: Arc<Namespace>,
-        term: Rc<RefCell<Option<TerminalSession>>>,
-        pending_input: Rc<RefCell<Vec<u8>>>,
+        slot: Rc<RefCell<TerminalSlot>>,
     }
 
     #[wasm_bindgen]
@@ -482,16 +551,17 @@ mod wasm {
             rows: u16,
             cols: u16,
         ) -> Result<WebTerminalSession, JsError> {
+            let dims = TerminalDimensions::try_from_u16(rows, cols)
+                .ok_or_else(|| JsError::new("terminal rows and cols must be non-zero"))?;
             let ns = build_namespace(vfs_bridge)?;
             let parsed_cwd = match initial_cwd {
                 Some(raw) => Some(VfsPath::parse(&raw).map_err(|e| JsError::new(&e.to_string()))?),
                 None => None,
             };
-            let term = TerminalSession::new(Arc::clone(&ns), parsed_cwd.as_ref(), rows, cols);
+            let term = TerminalSession::new(Arc::clone(&ns), parsed_cwd.as_ref(), dims);
             Ok(Self {
                 ns,
-                term: Rc::new(RefCell::new(Some(term))),
-                pending_input: Rc::new(RefCell::new(Vec::new())),
+                slot: Rc::new(RefCell::new(TerminalSlot::Idle(Box::new(term)))),
             })
         }
 
@@ -499,63 +569,101 @@ mod wasm {
             if self.ns.is_invalidated() {
                 return Ok(0);
             }
-            if let Some(term) = self.term.borrow().as_ref() {
-                let queued = std::mem::take(&mut *self.pending_input.borrow_mut());
-                if !queued.is_empty() {
-                    let _ = term.send(&queued);
+            let mut state = self.slot.borrow_mut();
+            match &mut *state {
+                TerminalSlot::Idle(term) => Ok(term.send(bytes)),
+                TerminalSlot::Running { pending_input } => {
+                    pending_input.extend_from_slice(bytes);
+                    Ok(bytes.len())
                 }
-                Ok(term.send(bytes))
-            } else {
-                self.pending_input.borrow_mut().extend_from_slice(bytes);
-                Ok(bytes.len())
+                TerminalSlot::Exited { .. } => Ok(0),
             }
         }
 
         #[wasm_bindgen(js_name = runUntilIdle)]
         pub fn run_until_idle(&self) -> js_sys::Promise {
-            let slot = Rc::clone(&self.term);
-            let pending_input = Rc::clone(&self.pending_input);
+            let slot = Rc::clone(&self.slot);
             future_to_promise(async move {
-                let taken = slot
-                    .borrow_mut()
-                    .take()
-                    .ok_or_else(|| JsValue::from(JsError::new("terminal busy")))?;
+                let taken = {
+                    let mut state = slot.borrow_mut();
+                    match std::mem::replace(
+                        &mut *state,
+                        TerminalSlot::Running {
+                            pending_input: Vec::new(),
+                        },
+                    ) {
+                        TerminalSlot::Idle(term) => term,
+                        TerminalSlot::Running { pending_input } => {
+                            *state = TerminalSlot::Running { pending_input };
+                            return Err(JsValue::from(JsError::new("terminal busy")));
+                        }
+                        TerminalSlot::Exited {
+                            exit_code,
+                            transcript,
+                            screen_text,
+                        } => {
+                            *state = TerminalSlot::Exited {
+                                exit_code,
+                                transcript,
+                                screen_text,
+                            };
+                            let obj = js_sys::Object::new();
+                            js_sys::Reflect::set(&obj, &"status".into(), &"exited".into())?;
+                            js_sys::Reflect::set(&obj, &"exitCode".into(), &exit_code.into())?;
+                            let out_u8 = js_sys::Uint8Array::new_with_length(0);
+                            js_sys::Reflect::set(&obj, &"output".into(), &out_u8.into())?;
+                            return Ok(obj.into());
+                        }
+                    }
+                };
                 let mut guard = TerminalSessionGuard {
                     slot: Rc::clone(&slot),
                     inner: Some(taken),
+                    exited: None,
                 };
 
                 let mut combined_output = Vec::new();
-                let (status, exit_code) = loop {
+                let status = loop {
                     let Some(term) = guard.inner.as_mut() else {
                         return Err(JsValue::from(JsError::new("terminal session unavailable")));
                     };
-                    let queued = std::mem::take(&mut *pending_input.borrow_mut());
+                    let queued = match &mut *slot.borrow_mut() {
+                        TerminalSlot::Running { pending_input } => std::mem::take(pending_input),
+                        _ => Vec::new(),
+                    };
                     if !queued.is_empty() {
                         let _ = term.send(&queued);
                     }
                     let res = term.run_until_idle().await;
                     combined_output.extend_from_slice(&res.output);
-                    if res.status == TerminalStatusKind::Exited {
-                        pending_input.borrow_mut().clear();
-                        break (res.status, res.exit_code);
-                    }
-                    if pending_input.borrow().is_empty() {
-                        break (res.status, res.exit_code);
+                    match res.status {
+                        TerminalSessionStatus::Exited { exit_code } => {
+                            guard.exited = Some(exit_code);
+                            break res.status;
+                        }
+                        TerminalSessionStatus::Idle => {
+                            let has_pending = matches!(
+                                &*slot.borrow(),
+                                TerminalSlot::Running { pending_input } if !pending_input.is_empty()
+                            );
+                            if !has_pending {
+                                break res.status;
+                            }
+                        }
                     }
                 };
                 drop(guard);
 
                 let obj = js_sys::Object::new();
-                let status_str = match status {
-                    TerminalStatusKind::Idle => "idle",
-                    TerminalStatusKind::Exited => "exited",
-                };
-                js_sys::Reflect::set(&obj, &"status".into(), &status_str.into())?;
-                if let Some(code) = exit_code {
-                    js_sys::Reflect::set(&obj, &"exitCode".into(), &code.into())?;
-                } else {
-                    js_sys::Reflect::set(&obj, &"exitCode".into(), &JsValue::NULL)?;
+                match status {
+                    TerminalSessionStatus::Idle => {
+                        js_sys::Reflect::set(&obj, &"status".into(), &"idle".into())?;
+                        js_sys::Reflect::set(&obj, &"exitCode".into(), &JsValue::NULL)?;
+                    }
+                    TerminalSessionStatus::Exited { exit_code } => {
+                        js_sys::Reflect::set(&obj, &"status".into(), &"exited".into())?;
+                        js_sys::Reflect::set(&obj, &"exitCode".into(), &exit_code.into())?;
+                    }
                 }
                 let out_u8 = js_sys::Uint8Array::from(combined_output.as_slice());
                 js_sys::Reflect::set(&obj, &"output".into(), &out_u8.into())?;
@@ -565,39 +673,45 @@ mod wasm {
 
         #[wasm_bindgen(js_name = takeOutput)]
         pub fn take_output(&self) -> Result<js_sys::Uint8Array, JsError> {
-            let guard = self.term.borrow();
-            let term = guard
-                .as_ref()
-                .ok_or_else(|| JsError::new("terminal busy"))?;
-            Ok(js_sys::Uint8Array::from(term.take_output().as_slice()))
+            match &*self.slot.borrow() {
+                TerminalSlot::Idle(term) => {
+                    Ok(js_sys::Uint8Array::from(term.take_output().as_slice()))
+                }
+                TerminalSlot::Running { .. } => Err(JsError::new("terminal busy")),
+                TerminalSlot::Exited { .. } => Ok(js_sys::Uint8Array::new_with_length(0)),
+            }
         }
 
         #[wasm_bindgen(js_name = screenText)]
         pub fn screen_text(&self) -> Result<String, JsError> {
-            let guard = self.term.borrow();
-            let term = guard
-                .as_ref()
-                .ok_or_else(|| JsError::new("terminal busy"))?;
-            Ok(term.screen_text())
+            match &*self.slot.borrow() {
+                TerminalSlot::Idle(term) => Ok(term.screen_text()),
+                TerminalSlot::Running { .. } => Err(JsError::new("terminal busy")),
+                TerminalSlot::Exited { screen_text, .. } => Ok(screen_text.clone()),
+            }
         }
 
         pub fn resize(&self, rows: u16, cols: u16) -> Result<(), JsError> {
-            let guard = self.term.borrow();
-            let term = guard
-                .as_ref()
-                .ok_or_else(|| JsError::new("terminal busy"))?;
-            term.resize(rows, cols);
-            Ok(())
+            let dims = TerminalDimensions::try_from_u16(rows, cols)
+                .ok_or_else(|| JsError::new("terminal rows and cols must be non-zero"))?;
+            match &*self.slot.borrow() {
+                TerminalSlot::Idle(term) => {
+                    term.resize(dims);
+                    Ok(())
+                }
+                TerminalSlot::Running { .. } => Err(JsError::new("terminal busy")),
+                TerminalSlot::Exited { .. } => Ok(()),
+            }
         }
 
         #[wasm_bindgen(js_name = takeTranscript)]
         pub fn take_transcript(&self) -> Result<JsValue, JsError> {
-            let guard = self.term.borrow();
-            let term = guard
-                .as_ref()
-                .ok_or_else(|| JsError::new("terminal busy"))?;
-            let list: Vec<JsTranscriptRecord> = term
-                .take_transcript()
+            let records = match &mut *self.slot.borrow_mut() {
+                TerminalSlot::Idle(term) => term.take_transcript(),
+                TerminalSlot::Running { .. } => return Err(JsError::new("terminal busy")),
+                TerminalSlot::Exited { transcript, .. } => std::mem::take(transcript),
+            };
+            let list: Vec<JsTranscriptRecord> = records
                 .into_iter()
                 .map(|r| JsTranscriptRecord {
                     command: r.command,

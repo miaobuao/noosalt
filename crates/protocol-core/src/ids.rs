@@ -7,9 +7,17 @@ use crate::error::DecodeError;
 
 mod sealed {
     pub trait ByteOrderedId {}
+    pub trait Ed25519VerifyingId {}
 }
 
 pub trait ByteOrderedId: sealed::ByteOrderedId + Ord + WireValue {}
+
+/// Marker trait restricted strictly to Ed25519 verifying public-key identities (`UserId`, `DeviceId`).
+/// Prevents passing arbitrary 32-byte IDs (`ObjectId`, `HpkePublicKey`, `ContentHash`, etc.)
+/// to `verify_ed25519`.
+pub trait Ed25519VerifyingId: sealed::Ed25519VerifyingId {
+    fn verifying_bytes(&self) -> &[u8; 32];
+}
 
 macro_rules! define_id32 {
     ($name:ident) => {
@@ -72,6 +80,20 @@ macro_rules! define_id32 {
 
 define_id32!(UserId);
 define_id32!(DeviceId);
+
+impl sealed::Ed25519VerifyingId for UserId {}
+impl Ed25519VerifyingId for UserId {
+    fn verifying_bytes(&self) -> &[u8; 32] {
+        self.as_bytes()
+    }
+}
+
+impl sealed::Ed25519VerifyingId for DeviceId {}
+impl Ed25519VerifyingId for DeviceId {
+    fn verifying_bytes(&self) -> &[u8; 32] {
+        self.as_bytes()
+    }
+}
 define_id32!(SpaceId);
 define_id32!(AccessDomainId);
 define_id32!(DomainControlId);
@@ -327,5 +349,77 @@ impl<T: Ord + WireValue> WireValue for CanonicalSet<T> {
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         Self::decode_bounded(decoder, 4096)
+    }
+}
+
+/// Strictly sorted, duplicate-free, capacity-bounded canonical set encoded as a deterministic CBOR array.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct BoundedCanonicalSet<T: Ord + WireValue, const MAX: usize>(Vec<T>);
+
+impl<T: Ord + WireValue, const MAX: usize> Default for BoundedCanonicalSet<T, MAX> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T: Ord + WireValue, const MAX: usize> BoundedCanonicalSet<T, MAX> {
+    pub fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn try_new(mut members: Vec<T>) -> Result<Self, DecodeError> {
+        if members.len() > 1 {
+            members.sort();
+            members.dedup();
+        }
+        if members.len() > MAX {
+            return Err(DecodeError::LimitExceeded);
+        }
+        Ok(Self(members))
+    }
+
+    pub fn singleton(member: T) -> Result<Self, DecodeError> {
+        if MAX == 0 {
+            return Err(DecodeError::LimitExceeded);
+        }
+        Ok(Self(vec![member]))
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, value: &T) -> bool {
+        self.0.binary_search(value).is_ok()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.0.iter()
+    }
+
+    pub fn into_vec(self) -> Vec<T> {
+        self.0
+    }
+}
+
+impl<T: Ord + WireValue, const MAX: usize> WireValue for BoundedCanonicalSet<T, MAX> {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(self.0.len() as u64);
+        for member in &self.0 {
+            member.encode(encoder);
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let inner = CanonicalSet::<T>::decode_bounded(decoder, MAX)?;
+        Ok(Self(inner.0))
     }
 }

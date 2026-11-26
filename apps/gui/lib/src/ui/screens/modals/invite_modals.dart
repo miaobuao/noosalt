@@ -11,7 +11,7 @@ import '../../widgets/workspace_primitives.dart';
 class TrustedInviteResult {
   final String invitationHex;
   final String domainHex;
-  final MemberRoleDto role;
+  final GrantableRoleDto role;
   final bool restricted;
 
   const TrustedInviteResult({
@@ -25,14 +25,12 @@ class TrustedInviteResult {
 Future<TrustedInviteResult?> showTrustedInviteModal(
   BuildContext context, {
   required String spaceName,
-  required MemberRoleDto requestedRole,
-  String? expectedUserHex,
-  int? maxUses,
+  required GrantableRoleDto requestedRole,
+  required GrantAudienceSpecDto audience,
   BigInt? expiresAtUnixSecs,
   required Future<InvitationCreatedDto> Function(
-    MemberRoleDto role,
-    String? expectedUserHex,
-    int? maxUses,
+    GrantableRoleDto role,
+    GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
   ) onConfirm,
 }) {
@@ -42,32 +40,49 @@ Future<TrustedInviteResult?> showTrustedInviteModal(
     builder: (ctx) => _TrustedInviteDialog(
       spaceName: spaceName,
       requestedRole: requestedRole,
-      expectedUserHex: expectedUserHex,
-      maxUses: maxUses,
+      audience: audience,
       expiresAtUnixSecs: expiresAtUnixSecs,
       onConfirm: onConfirm,
     ),
   );
 }
 
+sealed class _TrustedInviteState {
+  const _TrustedInviteState();
+}
+
+final class _InviteConfirming extends _TrustedInviteState {
+  final String? errorMessage;
+
+  const _InviteConfirming({this.errorMessage});
+}
+
+final class _InviteSubmitting extends _TrustedInviteState {
+  const _InviteSubmitting();
+}
+
+final class _InviteCreated extends _TrustedInviteState {
+  final InvitationCreatedDto created;
+  final bool copied;
+
+  const _InviteCreated(this.created, {this.copied = false});
+}
+
 class _TrustedInviteDialog extends StatefulWidget {
   final String spaceName;
-  final MemberRoleDto requestedRole;
-  final String? expectedUserHex;
-  final int? maxUses;
+  final GrantableRoleDto requestedRole;
+  final GrantAudienceSpecDto audience;
   final BigInt? expiresAtUnixSecs;
   final Future<InvitationCreatedDto> Function(
-    MemberRoleDto role,
-    String? expectedUserHex,
-    int? maxUses,
+    GrantableRoleDto role,
+    GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
   ) onConfirm;
 
   const _TrustedInviteDialog({
     required this.spaceName,
     required this.requestedRole,
-    required this.expectedUserHex,
-    this.maxUses,
+    required this.audience,
     this.expiresAtUnixSecs,
     required this.onConfirm,
   });
@@ -77,15 +92,17 @@ class _TrustedInviteDialog extends StatefulWidget {
 }
 
 class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
-  bool _submitting = false;
-  InvitationCreatedDto? _created;
-  bool _copied = false;
-  String? _errorMessage;
+  _TrustedInviteState _state = const _InviteConfirming();
 
-  String? get _cleanExpected {
-    final trimmed = widget.expectedUserHex?.trim();
-    return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
-  }
+  String? get _targetUserHex => switch (widget.audience.kind) {
+    GrantAudienceDto.targeted => widget.audience.targetUserHex?.trim(),
+    GrantAudienceDto.open => null,
+  };
+
+  int? get _openMaxUses => switch (widget.audience.kind) {
+    GrantAudienceDto.open => widget.audience.maxUses,
+    GrantAudienceDto.targeted => null,
+  };
 
   String _formatExpiryTimestamp(BigInt unixSecs) {
     final dt = DateTime.fromMillisecondsSinceEpoch(
@@ -97,44 +114,41 @@ class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
   }
 
   Future<void> _confirm() async {
-    if (_submitting || _created != null) return;
+    if (_state is! _InviteConfirming) return;
     setState(() {
-      _submitting = true;
-      _errorMessage = null;
+      _state = const _InviteSubmitting();
     });
     try {
       final created = await widget.onConfirm(
         widget.requestedRole,
-        _cleanExpected,
-        _cleanExpected == null ? widget.maxUses : null,
+        widget.audience,
         widget.expiresAtUnixSecs,
       );
       if (!mounted) return;
       setState(() {
-        _created = created;
-        _submitting = false;
+        _state = _InviteCreated(created);
       });
     } on ClientErrorDto catch (e) {
       if (!mounted) return;
       final l10n = AppLocalizations.of(context)!;
       setState(() {
-        _submitting = false;
-        _errorMessage = localizeClientError(l10n, e.code, e.message);
+        _state = _InviteConfirming(
+          errorMessage: localizeClientError(l10n, e.code, e.message),
+        );
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _submitting = false;
-        _errorMessage = e.toString();
+        _state = _InviteConfirming(errorMessage: e.toString());
       });
     }
   }
 
-  Future<void> _copyCode(String bundleHex) async {
-    final ok = await copyTextToClipboard(bundleHex);
+  Future<void> _copyCode(InvitationCreatedDto created) async {
+    final ok = await copyTextToClipboard(created.bundleHex);
     if (!mounted) return;
-    if (ok) {
-      setState(() => _copied = true);
+    if (ok && _state is _InviteCreated) {
+      setState(() => _state = _InviteCreated(created, copied: true));
     }
   }
 
@@ -142,11 +156,16 @@ class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;
-    final created = _created;
-    final expected = _cleanExpected;
+    final current = _state;
+    final created = current is _InviteCreated ? current.created : null;
+    final copied = current is _InviteCreated && current.copied;
+    final submitting = current is _InviteSubmitting;
+    final errorMessage =
+        current is _InviteConfirming ? current.errorMessage : null;
+    final expected = _targetUserHex;
 
     return PopScope(
-      canPop: !_submitting && created == null,
+      canPop: current is _InviteConfirming,
       child: Dialog(
         key: const ValueKey('trusted_invite_dialog'),
         insetPadding: const EdgeInsets.all(20),
@@ -203,7 +222,7 @@ class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
                       height: 1.45,
                     ),
                   ),
-                  if (_errorMessage != null && _errorMessage!.isNotEmpty) ...[
+                  if (errorMessage != null && errorMessage.isNotEmpty) ...[
                     const SizedBox(height: 14),
                     Material(
                       color: cs.errorContainer,
@@ -214,7 +233,7 @@ class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
                           vertical: 10,
                         ),
                         child: Text(
-                          _errorMessage!,
+                          errorMessage,
                           style: TextStyle(
                             color: cs.onErrorContainer,
                             fontSize: 12.5,
@@ -251,7 +270,10 @@ class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
                           child: Align(
                             alignment: Alignment.centerLeft,
                             child: StatusPill(
-                              label: localizeRole(l10n, widget.requestedRole),
+                              label: localizeGrantableRole(
+                                l10n,
+                                widget.requestedRole,
+                              ),
                               color: cs.primary,
                             ),
                           ),
@@ -277,14 +299,14 @@ class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
                             ),
                           ),
                         ),
-                        if (expected == null) ...[
+                        if (widget.audience.kind == GrantAudienceDto.open) ...[
                           const SizedBox(height: 10),
                           _InviteScopeRow(
                             label: l10n.inviteMaxUsesLabel,
                             child: Text(
-                              widget.maxUses == null
+                              _openMaxUses == null
                                   ? l10n.inviteMaxUsesUnlimited
-                                  : l10n.inviteMaxUsesCount(widget.maxUses!),
+                                  : l10n.inviteMaxUsesCount(_openMaxUses!),
                               style: TextStyle(
                                 color: cs.onSurface,
                                 fontSize: 13,
@@ -332,8 +354,8 @@ class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
                       label: l10n.bundleReady,
                       code: created.bundleHex,
                       copyButtonKey: const ValueKey('trusted_invite_copy_code'),
-                      copyLabel: _copied ? l10n.copied : l10n.copyCode,
-                      onCopy: () => unawaited(_copyCode(created.bundleHex)),
+                      copyLabel: copied ? l10n.copied : l10n.copyCode,
+                      onCopy: () => unawaited(_copyCode(created)),
                     ),
                   ],
                   const SizedBox(height: 22),
@@ -346,14 +368,14 @@ class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
                       if (created == null) ...[
                         TextButton(
                           key: const ValueKey('trusted_invite_cancel'),
-                          onPressed: _submitting
+                          onPressed: submitting
                               ? null
                               : () => Navigator.of(context).pop(null),
                           child: Text(l10n.cancel),
                         ),
                         FilledButton(
                           key: const ValueKey('trusted_invite_confirm'),
-                          onPressed: _submitting ? null : _confirm,
+                          onPressed: submitting ? null : _confirm,
                           child: Text(l10n.createInvite),
                         ),
                       ] else
@@ -364,7 +386,8 @@ class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
                               invitationHex: created.invitationHex,
                               domainHex: created.domainHex,
                               role: widget.requestedRole,
-                              restricted: expected != null,
+                              restricted: widget.audience.kind ==
+                                  GrantAudienceDto.targeted,
                             ),
                           ),
                           child: Text(l10n.done),

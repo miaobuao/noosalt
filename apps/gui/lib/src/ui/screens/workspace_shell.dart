@@ -42,30 +42,53 @@ class WorkspaceShell extends StatefulWidget {
   State<WorkspaceShell> createState() => _WorkspaceShellState();
 }
 
+sealed class _AgentDrawerState {
+  const _AgentDrawerState();
+}
+
+final class _AgentDrawerNeverOpened extends _AgentDrawerState {
+  const _AgentDrawerNeverOpened();
+}
+
+final class _AgentDrawerHidden extends _AgentDrawerState {
+  const _AgentDrawerHidden();
+}
+
+final class _AgentDrawerSplit extends _AgentDrawerState {
+  const _AgentDrawerSplit();
+}
+
+final class _AgentDrawerFullscreen extends _AgentDrawerState {
+  const _AgentDrawerFullscreen();
+}
+
 class _WorkspaceShellState extends State<WorkspaceShell> {
   final Set<String> _safeModeSpaces = <String>{};
   bool _sidebarExpanded = false;
   bool _autoSelectScheduled = false;
-  bool _agentOpen = false;
-  bool _agentEverOpened = false;
-  bool _agentExpanded = false;
+  _AgentDrawerState _agentDrawer = const _AgentDrawerNeverOpened();
   double _agentWidth = 420;
   final GlobalKey<DesktopSurfaceState> _compactDesktopKey =
       GlobalKey<DesktopSurfaceState>();
-  ActiveWindowInfo? _compactActiveWindow;
-  String? _compactActiveSpaceHex;
+  ({String spaceHex, ActiveWindowInfo info})? _compactActiveWindow;
+
+  bool get _agentEverOpened => _agentDrawer is! _AgentDrawerNeverOpened;
+  bool get _agentOpen =>
+      _agentDrawer is _AgentDrawerSplit ||
+      _agentDrawer is _AgentDrawerFullscreen;
+  bool get _agentExpanded => _agentDrawer is _AgentDrawerFullscreen;
 
   void _handleCompactActiveWindowChanged(
     String spaceHex,
     ActiveWindowInfo? info,
   ) {
     if (!mounted) return;
-    if (_compactActiveSpaceHex == spaceHex && _compactActiveWindow == info) {
+    final next = info != null ? (spaceHex: spaceHex, info: info) : null;
+    if (_compactActiveWindow == next) {
       return;
     }
     setState(() {
-      _compactActiveSpaceHex = spaceHex;
-      _compactActiveWindow = info;
+      _compactActiveWindow = next;
     });
   }
 
@@ -74,7 +97,6 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     if (!popped) {
       setState(() {
         _compactActiveWindow = null;
-        _compactActiveSpaceHex = null;
       });
       widget.controller.clearSelectedSpace();
     }
@@ -83,20 +105,16 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   void _toggleAgentDrawer() {
     if (widget.controller.nodeId == null) return;
     setState(() {
-      _agentOpen = !_agentOpen;
-      if (_agentOpen) {
-        _agentEverOpened = true;
-      } else {
-        _agentExpanded = false;
-      }
+      _agentDrawer = _agentOpen
+          ? const _AgentDrawerHidden()
+          : const _AgentDrawerSplit();
     });
   }
 
   void _closeAgentDrawer() {
     if (!_agentOpen) return;
     setState(() {
-      _agentOpen = false;
-      _agentExpanded = false;
+      _agentDrawer = const _AgentDrawerHidden();
     });
   }
 
@@ -522,8 +540,11 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                       icon: Icons.auto_awesome_rounded,
                       hidden: !_agentOpen,
                       expanded: _agentExpanded,
-                      onToggleExpand: () =>
-                          setState(() => _agentExpanded = !_agentExpanded),
+                      onToggleExpand: () => setState(() {
+                        _agentDrawer = _agentExpanded
+                            ? const _AgentDrawerSplit()
+                            : const _AgentDrawerFullscreen();
+                      }),
                       onClose: _closeAgentDrawer,
                       onImportFiles: widget.onImportFiles,
                     ),
@@ -692,8 +713,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                     key.value == 'compact_agent_page' &&
                     _agentOpen) {
                   setState(() {
-                    _agentOpen = false;
-                    _agentExpanded = false;
+                    _agentDrawer = const _AgentDrawerHidden();
                   });
                 } else if (key is ValueKey<String> &&
                     key.value.startsWith('compact_space_') &&
@@ -714,9 +734,11 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                     child: Builder(
                       builder: (spaceCtx) {
                         final space = ctrl.selectedSpace!;
+                        final compactEntry = _compactActiveWindow;
                         final activeWin =
-                            _compactActiveSpaceHex == space.spaceHex
-                                ? _compactActiveWindow
+                            compactEntry != null &&
+                                    compactEntry.spaceHex == space.spaceHex
+                                ? compactEntry.info
                                 : null;
                         final headerIconStyle = IconButton.styleFrom(
                           fixedSize: const Size(38, 38),
@@ -756,7 +778,6 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                                                   ?.unfocus();
                                               setState(() {
                                                 _compactActiveWindow = null;
-                                                _compactActiveSpaceHex = null;
                                               });
                                               ctrl.clearSelectedSpace();
                                             },
@@ -2330,7 +2351,6 @@ String _pendingStatusText(
     };
   }
   return switch (pending.phase) {
-    InvitationPhaseDto.imported => l10n.joiningSpaceApplying,
     InvitationPhaseDto.pendingHost => l10n.joiningSpaceWaitingHost,
     InvitationPhaseDto.admitted => l10n.joiningSpaceSyncing,
     InvitationPhaseDto.rejected => l10n.joiningSpaceApplying,

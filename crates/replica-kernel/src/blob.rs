@@ -1,15 +1,153 @@
 //! L1 `Blob` primitive with OpenZFS-style `LSIZE / PSIZE` separation, transparent Zstd chunk
 //! compression, `Off` dedup isolation, and 5-step AEAD-before-decompress `open_chunk`.
 
+use std::fmt;
+use std::num::NonZeroU32;
+
 use protocol_core::{
-    AccessDomainId, AeadBox, BlobChunkId, BlobCompressionPolicy, BlobCompressionV1,
-    ChunkFingerprint, DecodeError, Decoder, DomainControlId, DomainIndexKey, Encoder,
-    MAX_CHUNK_BYTES, ObjectNonce, SchemaVersion, SymmetricKey, WireValue, aead_decrypt,
-    aead_encrypt, compress_blob_chunk, decompress_blob_chunk_exact, derive_content_hash,
+    AEAD_TAG_BYTES, AccessDomainId, BlobChunkId, BlobCompressionPolicy, BlobCompressionV1,
+    ChunkFingerprint, ChunkLogicalLen, DecodeError, Decoder, DomainControlId, DomainIndexKey,
+    Encoder, MAX_AEAD_CIPHERTEXT_BYTES, ObjectNonce, SchemaVersion, SymmetricKey, WireValue,
+    aead_decrypt_detached, aead_encrypt, compress_blob_chunk, decompress_blob_chunk_exact,
+    derive_content_hash,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::KernelError;
+
+/// Maximum permitted encoded (pre-AEAD) byte length of a single chunk (`5 MiB - 16 B` tag).
+pub const MAX_ENCODED_CHUNK_BYTES: u32 = 5 * 1024 * 1024 - 16;
+const _: () =
+    assert!(MAX_ENCODED_CHUNK_BYTES as usize == MAX_AEAD_CIPHERTEXT_BYTES - AEAD_TAG_BYTES);
+
+/// Maximum number of chunks permitted in a single `BlobRef`.
+pub const MAX_BLOB_CHUNKS: usize = 16_384;
+
+/// Per-chunk 32-byte Data Encryption Key (DEK): zeroized on drop, redacted in `Debug`,
+/// and constant-time equality compared via `SymmetricKey`.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ChunkKey(SymmetricKey);
+
+impl ChunkKey {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(SymmetricKey::from_bytes(bytes))
+    }
+
+    pub fn expose_secret(&self) -> &[u8; 32] {
+        self.0.expose_secret()
+    }
+
+    pub fn to_symmetric_key(&self) -> SymmetricKey {
+        self.0.clone()
+    }
+}
+
+impl fmt::Debug for ChunkKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ChunkKey([REDACTED])")
+    }
+}
+
+impl Ord for ChunkKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.expose_secret().cmp(other.0.expose_secret())
+    }
+}
+
+impl PartialOrd for ChunkKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Self-describing chunk codec + logical/encoded length binding.
+/// Structurally eliminates:
+/// - `logical_length == 0` or `> MAX_CHUNK_BYTES`
+/// - `BlobCompressionV1::None` with `encoded_length != logical_length`
+/// - `BlobCompressionV1::Zstd` with `encoded_length == 0` or `> MAX_ENCODED_CHUNK_BYTES`
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ChunkEncoding {
+    None {
+        logical_length: ChunkLogicalLen,
+    },
+    Zstd {
+        logical_length: ChunkLogicalLen,
+        encoded_length: NonZeroU32,
+    },
+}
+
+impl ChunkEncoding {
+    pub const fn none(logical_length: ChunkLogicalLen) -> Self {
+        Self::None { logical_length }
+    }
+
+    pub fn compressed(
+        logical_length: ChunkLogicalLen,
+        encoded_length: u64,
+    ) -> Result<Self, KernelError> {
+        let raw = u32::try_from(encoded_length)
+            .map_err(|_| KernelError::Core(protocol_core::CoreError::InvalidChunkLength))?;
+        if raw == 0 || raw > MAX_ENCODED_CHUNK_BYTES {
+            return Err(KernelError::Core(
+                protocol_core::CoreError::InvalidChunkLength,
+            ));
+        }
+        let encoded_length = NonZeroU32::new(raw).ok_or(KernelError::Core(
+            protocol_core::CoreError::InvalidChunkLength,
+        ))?;
+        Ok(Self::Zstd {
+            logical_length,
+            encoded_length,
+        })
+    }
+
+    pub fn from_parts(
+        compression: BlobCompressionV1,
+        logical_length: u64,
+        encoded_length: u64,
+    ) -> Result<Self, KernelError> {
+        let logical_length = ChunkLogicalLen::try_from_u64(logical_length)?;
+        match compression {
+            BlobCompressionV1::None => {
+                if encoded_length != logical_length.as_u64() {
+                    return Err(KernelError::Core(
+                        protocol_core::CoreError::InvalidChunkLength,
+                    ));
+                }
+                Ok(Self::None { logical_length })
+            }
+            BlobCompressionV1::Zstd => Self::compressed(logical_length, encoded_length),
+        }
+    }
+
+    pub const fn compression(self) -> BlobCompressionV1 {
+        match self {
+            Self::None { .. } => BlobCompressionV1::None,
+            Self::Zstd { .. } => BlobCompressionV1::Zstd,
+        }
+    }
+
+    pub const fn logical_len(self) -> ChunkLogicalLen {
+        match self {
+            Self::None { logical_length } | Self::Zstd { logical_length, .. } => logical_length,
+        }
+    }
+
+    pub const fn logical_length(self) -> u64 {
+        self.logical_len().as_u64()
+    }
+
+    pub const fn encoded_length(self) -> u64 {
+        match self {
+            Self::None { logical_length } => logical_length.as_u64(),
+            Self::Zstd { encoded_length, .. } => encoded_length.get() as u64,
+        }
+    }
+
+    pub const fn physical_length(self) -> u64 {
+        self.encoded_length() + (AEAD_TAG_BYTES as u64)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -36,15 +174,50 @@ impl WireValue for CipherKind {
 /// Carries ONLY physical `encoded_length` (PSIZE); NEVER exposes compression flag or `logical_length`!
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CipherHeaderV1 {
-    pub kind: CipherKind,
-    pub domain_id: AccessDomainId,
-    pub encoded_length: u64,
-    pub nonce: ObjectNonce,
+    kind: CipherKind,
+    domain_id: AccessDomainId,
+    encoded_length: u64,
+    nonce: ObjectNonce,
 }
 
 impl CipherHeaderV1 {
+    pub fn new(
+        kind: CipherKind,
+        domain_id: AccessDomainId,
+        encoded_length: u64,
+        nonce: ObjectNonce,
+    ) -> Result<Self, DecodeError> {
+        if encoded_length > u64::from(MAX_ENCODED_CHUNK_BYTES) {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self {
+            kind,
+            domain_id,
+            encoded_length,
+            nonce,
+        })
+    }
+
+    pub const fn kind(&self) -> CipherKind {
+        self.kind
+    }
+
+    pub const fn domain_id(&self) -> AccessDomainId {
+        self.domain_id
+    }
+
+    pub const fn encoded_length(&self) -> u64 {
+        self.encoded_length
+    }
+
+    pub const fn nonce(&self) -> ObjectNonce {
+        self.nonce
+    }
+
     pub fn validate(&self) -> Result<(), DecodeError> {
-        if self.encoded_length.checked_add(16).is_none() {
+        if self.encoded_length > u64::from(MAX_ENCODED_CHUNK_BYTES)
+            || self.encoded_length.checked_add(16).is_none()
+        {
             return Err(DecodeError::InvalidValue);
         }
         Ok(())
@@ -64,24 +237,41 @@ impl WireValue for CipherHeaderV1 {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         decoder.array(5)?;
         SchemaVersion::decode(decoder)?;
-        let header = Self {
-            kind: CipherKind::decode(decoder)?,
-            domain_id: AccessDomainId::decode(decoder)?,
-            encoded_length: decoder.unsigned()?,
-            nonce: ObjectNonce::decode(decoder)?,
-        };
-        header.validate()?;
-        Ok(header)
+        let kind = CipherKind::decode(decoder)?;
+        let domain_id = AccessDomainId::decode(decoder)?;
+        let encoded_length = decoder.unsigned()?;
+        let nonce = ObjectNonce::decode(decoder)?;
+        Self::new(kind, domain_id, encoded_length, nonce)
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CipherObjectV1 {
-    pub header: CipherHeaderV1,
-    pub ciphertext: Vec<u8>,
+    header: CipherHeaderV1,
+    ciphertext: Vec<u8>,
 }
 
 impl CipherObjectV1 {
+    pub fn new(header: CipherHeaderV1, ciphertext: Vec<u8>) -> Result<Self, DecodeError> {
+        header.validate()?;
+        let expected_ct_len = header
+            .encoded_length
+            .checked_add(AEAD_TAG_BYTES as u64)
+            .ok_or(DecodeError::InvalidValue)?;
+        if ciphertext.len() as u64 != expected_ct_len {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self { header, ciphertext })
+    }
+
+    pub const fn header(&self) -> &CipherHeaderV1 {
+        &self.header
+    }
+
+    pub fn ciphertext(&self) -> &[u8] {
+        &self.ciphertext
+    }
+
     pub fn id(&self) -> BlobChunkId {
         let bytes = self.to_canonical_bytes();
         let hash = derive_content_hash(&bytes);
@@ -101,15 +291,8 @@ impl WireValue for CipherObjectV1 {
         decoder.array(3)?;
         SchemaVersion::decode(decoder)?;
         let header = CipherHeaderV1::decode(decoder)?;
-        let ciphertext = decoder.bounded_bytes(5 * 1024 * 1024)?;
-        let expected_ct_len = header
-            .encoded_length
-            .checked_add(16)
-            .ok_or(DecodeError::InvalidValue)?;
-        if ciphertext.len() as u64 != expected_ct_len {
-            return Err(DecodeError::InvalidValue);
-        }
-        Ok(Self { header, ciphertext })
+        let ciphertext = decoder.bounded_bytes(MAX_AEAD_CIPHERTEXT_BYTES)?;
+        Self::new(header, ciphertext)
     }
 }
 
@@ -118,34 +301,79 @@ impl WireValue for CipherObjectV1 {
 /// and binds `index_phase` so every member with that phase secret derives the identical `DomainIndexKey`.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ChunkDescriptor {
-    pub chunk_id: BlobChunkId,
-    pub domain_id: AccessDomainId,
-    pub encoded_length: u64,
-    pub key: [u8; 32],
-    pub fingerprint: ChunkFingerprint,
-    pub logical_length: u64,
-    pub compression: BlobCompressionV1,
-    pub index_phase: DomainControlId,
-}
-
-impl Drop for ChunkDescriptor {
-    fn drop(&mut self) {
-        self.key.zeroize();
-    }
+    chunk_id: BlobChunkId,
+    domain_id: AccessDomainId,
+    encoding: ChunkEncoding,
+    key: ChunkKey,
+    fingerprint: ChunkFingerprint,
+    index_phase: DomainControlId,
 }
 
 impl ChunkDescriptor {
-    pub fn validate(&self) -> Result<(), KernelError> {
-        if self.logical_length == 0
-            || self.logical_length > MAX_CHUNK_BYTES
-            || self.encoded_length.checked_add(16).is_none()
-            || (self.compression == BlobCompressionV1::None
-                && self.encoded_length != self.logical_length)
-        {
-            return Err(KernelError::Core(
-                protocol_core::CoreError::InvalidChunkLength,
-            ));
+    pub fn new(
+        chunk_id: BlobChunkId,
+        domain_id: AccessDomainId,
+        encoding: ChunkEncoding,
+        key: ChunkKey,
+        fingerprint: ChunkFingerprint,
+        index_phase: DomainControlId,
+    ) -> Self {
+        Self {
+            chunk_id,
+            domain_id,
+            encoding,
+            key,
+            fingerprint,
+            index_phase,
         }
+    }
+
+    pub const fn chunk_id(&self) -> BlobChunkId {
+        self.chunk_id
+    }
+
+    pub const fn domain_id(&self) -> AccessDomainId {
+        self.domain_id
+    }
+
+    pub const fn encoding(&self) -> ChunkEncoding {
+        self.encoding
+    }
+
+    pub const fn compression(&self) -> BlobCompressionV1 {
+        self.encoding.compression()
+    }
+
+    pub const fn logical_len(&self) -> ChunkLogicalLen {
+        self.encoding.logical_len()
+    }
+
+    pub const fn logical_length(&self) -> u64 {
+        self.encoding.logical_length()
+    }
+
+    pub const fn encoded_length(&self) -> u64 {
+        self.encoding.encoded_length()
+    }
+
+    pub const fn physical_length(&self) -> u64 {
+        self.encoding.physical_length()
+    }
+
+    pub const fn key(&self) -> &ChunkKey {
+        &self.key
+    }
+
+    pub const fn fingerprint(&self) -> ChunkFingerprint {
+        self.fingerprint
+    }
+
+    pub const fn index_phase(&self) -> DomainControlId {
+        self.index_phase
+    }
+
+    pub fn validate(&self) -> Result<(), KernelError> {
+        // Invariants are enforced at construction via `ChunkEncoding`.
         Ok(())
     }
 }
@@ -156,56 +384,103 @@ impl WireValue for ChunkDescriptor {
         SchemaVersion.encode(encoder);
         self.chunk_id.encode(encoder);
         self.domain_id.encode(encoder);
-        encoder.unsigned(self.encoded_length);
-        encoder.bytes(&self.key);
+        encoder.unsigned(self.encoding.encoded_length());
+        encoder.bytes(self.key.expose_secret());
         self.fingerprint.encode(encoder);
-        encoder.unsigned(self.logical_length);
-        self.compression.encode(encoder);
+        encoder.unsigned(self.encoding.logical_length());
+        self.encoding.compression().encode(encoder);
         self.index_phase.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         decoder.array(9)?;
         SchemaVersion::decode(decoder)?;
-        let desc = Self {
-            chunk_id: BlobChunkId::decode(decoder)?,
-            domain_id: AccessDomainId::decode(decoder)?,
-            encoded_length: decoder.unsigned()?,
-            key: decoder.fixed_bytes()?,
-            fingerprint: ChunkFingerprint::decode(decoder)?,
-            logical_length: decoder.unsigned()?,
-            compression: BlobCompressionV1::decode(decoder)?,
-            index_phase: DomainControlId::decode(decoder)?,
-        };
-        if desc.validate().is_err() {
-            return Err(DecodeError::InvalidValue);
-        }
-        Ok(desc)
+        let chunk_id = BlobChunkId::decode(decoder)?;
+        let domain_id = AccessDomainId::decode(decoder)?;
+        let encoded_length = decoder.unsigned()?;
+        let key_bytes: [u8; 32] = decoder.fixed_bytes()?;
+        let fingerprint = ChunkFingerprint::decode(decoder)?;
+        let logical_length = decoder.unsigned()?;
+        let compression = BlobCompressionV1::decode(decoder)?;
+        let index_phase = DomainControlId::decode(decoder)?;
+        let encoding = ChunkEncoding::from_parts(compression, logical_length, encoded_length)
+            .map_err(|_| DecodeError::InvalidValue)?;
+        Ok(Self {
+            chunk_id,
+            domain_id,
+            encoding,
+            key: ChunkKey::from_bytes(key_bytes),
+            fingerprint,
+            index_phase,
+        })
     }
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct BlobRef {
-    pub domain: AccessDomainId,
-    pub total_logical_length: u64,
-    pub total_physical_length: u64,
-    pub chunks: Vec<ChunkDescriptor>,
+    domain: AccessDomainId,
+    total_logical_length: u64,
+    total_physical_length: u64,
+    chunks: Vec<ChunkDescriptor>,
 }
 
 impl BlobRef {
+    /// Constructs a validated `BlobRef`, deriving `total_logical_length` and
+    /// `total_physical_length` directly from `chunks` and rejecting cross-domain
+    /// or oversized chunk lists.
+    pub fn new(domain: AccessDomainId, chunks: Vec<ChunkDescriptor>) -> Result<Self, KernelError> {
+        if chunks.len() > MAX_BLOB_CHUNKS {
+            return Err(KernelError::InvalidBlobRange);
+        }
+        let mut total_logical_length: u64 = 0;
+        let mut total_physical_length: u64 = 0;
+        for chunk in &chunks {
+            if chunk.domain_id != domain {
+                return Err(KernelError::CrossDomainBlobForbidden);
+            }
+            total_logical_length = total_logical_length
+                .checked_add(chunk.logical_length())
+                .ok_or(KernelError::InvalidBlobRange)?;
+            total_physical_length = total_physical_length
+                .checked_add(chunk.physical_length())
+                .ok_or(KernelError::InvalidBlobRange)?;
+        }
+        Ok(Self {
+            domain,
+            total_logical_length,
+            total_physical_length,
+            chunks,
+        })
+    }
+
+    pub const fn domain(&self) -> AccessDomainId {
+        self.domain
+    }
+
+    pub const fn total_logical_length(&self) -> u64 {
+        self.total_logical_length
+    }
+
+    pub const fn total_physical_length(&self) -> u64 {
+        self.total_physical_length
+    }
+
+    pub fn chunks(&self) -> &[ChunkDescriptor] {
+        &self.chunks
+    }
+
     pub fn validate(&self) -> Result<(), KernelError> {
         let mut sum_logical: u64 = 0;
         let mut sum_physical: u64 = 0;
         for chunk in &self.chunks {
-            chunk.validate()?;
             if chunk.domain_id != self.domain {
                 return Err(KernelError::CrossDomainBlobForbidden);
             }
             sum_logical = sum_logical
-                .checked_add(chunk.logical_length)
+                .checked_add(chunk.logical_length())
                 .ok_or(KernelError::InvalidBlobRange)?;
             sum_physical = sum_physical
-                .checked_add(chunk.encoded_length.saturating_add(16))
+                .checked_add(chunk.physical_length())
                 .ok_or(KernelError::InvalidBlobRange)?;
         }
         if sum_logical != self.total_logical_length || sum_physical != self.total_physical_length {
@@ -215,7 +490,7 @@ impl BlobRef {
     }
 
     pub fn chunk_ids(&self) -> Vec<BlobChunkId> {
-        self.chunks.iter().map(|c| c.chunk_id).collect()
+        self.chunks.iter().map(ChunkDescriptor::chunk_id).collect()
     }
 }
 
@@ -236,30 +511,52 @@ impl WireValue for BlobRef {
         decoder.array(5)?;
         SchemaVersion::decode(decoder)?;
         let domain = AccessDomainId::decode(decoder)?;
-        let total_logical_length = decoder.unsigned()?;
-        let total_physical_length = decoder.unsigned()?;
-        let count = decoder.bounded_array_len_max(16_384)?;
+        let declared_logical = decoder.unsigned()?;
+        let declared_physical = decoder.unsigned()?;
+        let count = decoder.bounded_array_len_max(MAX_BLOB_CHUNKS)?;
         let mut chunks = Vec::new();
         for _ in 0..count {
             chunks.push(ChunkDescriptor::decode(decoder)?);
         }
-        let blob = Self {
-            domain,
-            total_logical_length,
-            total_physical_length,
-            chunks,
-        };
-        if blob.validate().is_err() {
+        let blob = Self::new(domain, chunks).map_err(|_| DecodeError::InvalidValue)?;
+        if blob.total_logical_length != declared_logical
+            || blob.total_physical_length != declared_physical
+        {
             return Err(DecodeError::InvalidValue);
         }
         Ok(blob)
     }
 }
 
-pub struct SealedChunk {
-    /// `None` when an eligible deduplicated chunk was reused.
-    pub new_object: Option<CipherObjectV1>,
-    pub descriptor: ChunkDescriptor,
+/// Result of sealing one plaintext chunk: either a freshly encrypted `CipherObjectV1` paired with
+/// its matching `ChunkDescriptor`, or a deduplicated reuse of an existing `ChunkDescriptor`.
+pub enum SealedChunk {
+    Fresh {
+        object: CipherObjectV1,
+        descriptor: ChunkDescriptor,
+    },
+    Deduplicated {
+        descriptor: ChunkDescriptor,
+    },
+}
+
+impl SealedChunk {
+    pub const fn descriptor(&self) -> &ChunkDescriptor {
+        match self {
+            Self::Fresh { descriptor, .. } | Self::Deduplicated { descriptor } => descriptor,
+        }
+    }
+
+    pub const fn is_fresh(&self) -> bool {
+        matches!(self, Self::Fresh { .. })
+    }
+
+    pub fn into_parts(self) -> (Option<CipherObjectV1>, ChunkDescriptor) {
+        match self {
+            Self::Fresh { object, descriptor } => (Some(object), descriptor),
+            Self::Deduplicated { descriptor } => (None, descriptor),
+        }
+    }
 }
 
 /// Evaluates whether an existing deduplicated `ChunkDescriptor` may be reused under `policy`,
@@ -269,17 +566,17 @@ pub fn is_dedup_candidate_allowed(
     policy: BlobCompressionPolicy,
     index_domain: AccessDomainId,
     index_phase: DomainControlId,
-    logical_length: u64,
+    logical_length: ChunkLogicalLen,
     existing: &ChunkDescriptor,
 ) -> bool {
-    if existing.domain_id != index_domain
-        || existing.index_phase != index_phase
-        || existing.logical_length != logical_length
+    if existing.domain_id() != index_domain
+        || existing.index_phase() != index_phase
+        || existing.logical_len() != logical_length
     {
         return false;
     }
     match policy {
-        BlobCompressionPolicy::Off => existing.compression == BlobCompressionV1::None,
+        BlobCompressionPolicy::Off => existing.compression() == BlobCompressionV1::None,
         BlobCompressionPolicy::Auto(_) => true,
     }
 }
@@ -292,23 +589,16 @@ pub fn verify_chunk_header_binding(
     header: &CipherHeaderV1,
     ciphertext_len: usize,
 ) -> Result<(), KernelError> {
-    descriptor.validate()?;
-    if header.kind != CipherKind::DataChunk
-        || header.domain_id != descriptor.domain_id
-        || descriptor.domain_id != index_domain
-        || header.encoded_length != descriptor.encoded_length
+    if header.kind() != CipherKind::DataChunk
+        || header.domain_id() != descriptor.domain_id()
+        || descriptor.domain_id() != index_domain
+        || header.encoded_length() != descriptor.encoded_length()
     {
         return Err(KernelError::Core(
             protocol_core::CoreError::AeadDecryptFailed,
         ));
     }
-    let expected_ct = descriptor
-        .encoded_length
-        .checked_add(16)
-        .ok_or(KernelError::Core(
-            protocol_core::CoreError::InvalidChunkLength,
-        ))?;
-    if ciphertext_len as u64 != expected_ct {
+    if ciphertext_len as u64 != descriptor.physical_length() {
         return Err(KernelError::Core(
             protocol_core::CoreError::AeadDecryptFailed,
         ));
@@ -320,15 +610,12 @@ pub fn verify_chunk_header_binding(
 /// that intersect requested logical range `[req_start, req_end)`, failing closed on arithmetic overflow.
 pub fn compute_chunk_overlap(
     chunk_start: u64,
-    logical_length: u64,
+    logical_length: ChunkLogicalLen,
     req_start: u64,
     req_end: u64,
 ) -> Result<Option<(usize, usize)>, KernelError> {
-    if logical_length == 0 || logical_length > MAX_CHUNK_BYTES {
-        return Err(KernelError::InvalidBlobRange);
-    }
     let chunk_end = chunk_start
-        .checked_add(logical_length)
+        .checked_add(logical_length.as_u64())
         .ok_or(KernelError::InvalidBlobRange)?;
     let overlap_start = chunk_start.max(req_start);
     let overlap_end = chunk_end.min(req_end);
@@ -356,61 +643,47 @@ pub fn seal_chunk<F>(
 where
     F: FnOnce(ChunkFingerprint) -> Option<ChunkDescriptor>,
 {
-    let logical_length = plaintext.len() as u64;
-    if logical_length == 0 || logical_length > MAX_CHUNK_BYTES {
-        return Err(KernelError::Core(
-            protocol_core::CoreError::InvalidChunkLength,
-        ));
-    }
+    let logical_len = ChunkLogicalLen::try_from_usize(plaintext.len())?;
     let fingerprint = index.fingerprint(plaintext);
 
     // Check plaintext fingerprint dedup, enforcing LayeredKernel Off dedup isolation
-    // AND phase isolation (`existing.index_phase == index_phase`)!
+    // AND phase isolation (`existing.index_phase() == index_phase`)!
     if let Some(existing) = dedup_lookup(fingerprint)
-        && is_dedup_candidate_allowed(
-            policy,
-            index.domain(),
-            index_phase,
-            logical_length,
-            &existing,
-        )
+        && is_dedup_candidate_allowed(policy, index.domain(), index_phase, logical_len, &existing)
     {
-        return Ok(SealedChunk {
-            new_object: None,
+        return Ok(SealedChunk::Deduplicated {
             descriptor: existing,
         });
     }
 
-    let (compression, encoded) = compress_blob_chunk(plaintext, policy);
-    let encoded_length = encoded.len() as u64;
-    let header = CipherHeaderV1 {
-        kind: CipherKind::DataChunk,
-        domain_id: index.domain(),
-        encoded_length,
+    let compressed = compress_blob_chunk(plaintext, policy);
+    let encoding = ChunkEncoding::from_parts(
+        compressed.codec(),
+        logical_len.as_u64(),
+        compressed.len() as u64,
+    )?;
+    let header = CipherHeaderV1::new(
+        CipherKind::DataChunk,
+        index.domain(),
+        encoding.encoded_length(),
         nonce,
-    };
+    )?;
     let aad = header.to_canonical_bytes();
-    let sym_key = SymmetricKey::from_bytes(dek_bytes);
-    let boxed = aead_encrypt(&sym_key, nonce, &aad, &encoded)?;
-    let object = CipherObjectV1 {
-        header,
-        ciphertext: boxed.ciphertext,
-    };
+    let chunk_key = ChunkKey::from_bytes(dek_bytes);
+    let sym_key = chunk_key.to_symmetric_key();
+    let boxed = aead_encrypt(&sym_key, nonce, &aad, compressed.as_bytes())?;
+    let (_, ciphertext) = boxed.into_parts();
+    let object = CipherObjectV1::new(header, ciphertext)?;
     let chunk_id = object.id();
-    let descriptor = ChunkDescriptor {
+    let descriptor = ChunkDescriptor::new(
         chunk_id,
-        domain_id: index.domain(),
-        encoded_length,
-        key: dek_bytes,
+        index.domain(),
+        encoding,
+        chunk_key,
         fingerprint,
-        logical_length,
-        compression,
         index_phase,
-    };
-    Ok(SealedChunk {
-        new_object: Some(object),
-        descriptor,
-    })
+    );
+    Ok(SealedChunk::Fresh { object, descriptor })
 }
 
 /// 5-step fail-closed chunk read pipeline:
@@ -427,33 +700,27 @@ pub fn open_chunk(
     verify_chunk_header_binding(
         index.domain(),
         descriptor,
-        &object.header,
-        object.ciphertext.len(),
+        object.header(),
+        object.ciphertext().len(),
     )?;
-    if object.id() != descriptor.chunk_id {
+    if object.id() != descriptor.chunk_id() {
         return Err(KernelError::Core(
             protocol_core::CoreError::AeadDecryptFailed,
         ));
     }
 
-    // Step 2: AEAD verify & decrypt strictly BEFORE touching zstd-sys
-    let aad = object.header.to_canonical_bytes();
-    let sym_key = SymmetricKey::from_bytes(descriptor.key);
-    let opened = aead_decrypt(
-        &sym_key,
-        &AeadBox {
-            nonce: object.header.nonce,
-            ciphertext: object.ciphertext.clone(),
-        },
-        &aad,
-    )?;
+    // Step 2: AEAD verify & decrypt strictly BEFORE touching zstd-sys (zero ciphertext clone!)
+    let aad = object.header().to_canonical_bytes();
+    let sym_key = descriptor.key().to_symmetric_key();
+    let opened =
+        aead_decrypt_detached(&sym_key, object.header().nonce(), object.ciphertext(), &aad)?;
 
     // Step 3/4: Fail-closed bounded single-frame decompression with exact logical_length check
     let plaintext =
-        decompress_blob_chunk_exact(descriptor.compression, &opened, descriptor.logical_length)?;
+        decompress_blob_chunk_exact(descriptor.compression(), &opened, descriptor.logical_len())?;
 
     // Step 5: Verify K_index fingerprint over uncompressed plaintext
-    if !index.verify(&plaintext, descriptor.fingerprint) {
+    if !index.verify(&plaintext, descriptor.fingerprint()) {
         return Err(KernelError::Core(
             protocol_core::CoreError::FingerprintMismatch,
         ));
@@ -463,7 +730,7 @@ pub fn open_chunk(
 
 /// Reads an arbitrary logical byte range `[offset, offset + len)` by decrypting & decompressing
 /// ONLY the intersecting FastCDC chunks, resolving each chunk's exact `DomainIndexKey` from its
-/// recorded `chunk.index_phase`.
+/// recorded `chunk.index_phase()`.
 pub fn read_blob_range<F, I>(
     blob: &BlobRef,
     offset: u64,
@@ -475,11 +742,10 @@ where
     F: FnMut(BlobChunkId) -> Option<CipherObjectV1>,
     I: FnMut(DomainControlId) -> Option<DomainIndexKey>,
 {
-    blob.validate()?;
     let end = offset
         .checked_add(len)
         .ok_or(KernelError::InvalidBlobRange)?;
-    if end > blob.total_logical_length {
+    if end > blob.total_logical_length() {
         return Err(KernelError::InvalidBlobRange);
     }
     if len == 0 {
@@ -487,19 +753,19 @@ where
     }
     let mut out = Vec::new();
     let mut cursor: u64 = 0;
-    for chunk in &blob.chunks {
+    for chunk in blob.chunks() {
         let chunk_start = cursor;
         let chunk_end = chunk_start
-            .checked_add(chunk.logical_length)
+            .checked_add(chunk.logical_length())
             .ok_or(KernelError::InvalidBlobRange)?;
         cursor = chunk_end;
 
         if let Some((sel_start, sel_end)) =
-            compute_chunk_overlap(chunk_start, chunk.logical_length, offset, end)?
+            compute_chunk_overlap(chunk_start, chunk.logical_len(), offset, end)?
         {
             let index =
-                index_for_phase(chunk.index_phase).ok_or(KernelError::MissingPhaseSecret)?;
-            let obj = fetch_chunk(chunk.chunk_id).ok_or(KernelError::MissingBlobChunk)?;
+                index_for_phase(chunk.index_phase()).ok_or(KernelError::MissingPhaseSecret)?;
+            let obj = fetch_chunk(chunk.chunk_id()).ok_or(KernelError::MissingBlobChunk)?;
             let plain = open_chunk(&index, chunk, &obj)?;
             let slice = plain
                 .get(sel_start..sel_end)
@@ -524,6 +790,7 @@ mod tests {
         let phase_secret = PhaseSecret::from_bytes([0x55; 32]);
         let index = DomainIndexKey::derive_from_phase_secret(domain, &phase_secret);
         let plaintext = vec![b'A'; 4096];
+        let pt_len = ChunkLogicalLen::try_from_usize(plaintext.len()).unwrap();
 
         let compressed = seal_chunk(
             &index,
@@ -535,28 +802,36 @@ mod tests {
             ObjectNonce::from_bytes([2; 24]),
         )
         .expect("seal compressed");
-        assert_eq!(compressed.descriptor.compression, BlobCompressionV1::Zstd);
+        assert_eq!(
+            compressed.descriptor().compression(),
+            BlobCompressionV1::Zstd
+        );
+        // Debug output must NEVER expose plaintext chunk DEK bytes.
+        assert!(format!("{:?}", compressed.descriptor()).contains("[REDACTED]"));
 
         // Policy::Off MUST NOT reuse an existing Zstd-compressed chunk!
         assert!(!is_dedup_candidate_allowed(
             BlobCompressionPolicy::Off,
             domain,
             phase_a,
-            plaintext.len() as u64,
-            &compressed.descriptor,
+            pt_len,
+            compressed.descriptor(),
         ));
         let off_sealed = seal_chunk(
             &index,
             phase_a,
             &plaintext,
             BlobCompressionPolicy::Off,
-            |_| Some(compressed.descriptor.clone()),
+            |_| Some(compressed.descriptor().clone()),
             [3; 32],
             ObjectNonce::from_bytes([4; 24]),
         )
         .expect("seal off fresh");
-        assert!(off_sealed.new_object.is_some());
-        assert_eq!(off_sealed.descriptor.compression, BlobCompressionV1::None);
+        assert!(off_sealed.is_fresh());
+        assert_eq!(
+            off_sealed.descriptor().compression(),
+            BlobCompressionV1::None
+        );
 
         // Policy::Off MAY reuse an uncompressed chunk in the SAME domain & phase,
         // but NEVER across different domains or phases.
@@ -564,22 +839,22 @@ mod tests {
             BlobCompressionPolicy::Off,
             domain,
             phase_a,
-            plaintext.len() as u64,
-            &off_sealed.descriptor,
+            pt_len,
+            off_sealed.descriptor(),
         ));
         assert!(!is_dedup_candidate_allowed(
             BlobCompressionPolicy::default(),
             other_domain,
             phase_a,
-            plaintext.len() as u64,
-            &off_sealed.descriptor,
+            pt_len,
+            off_sealed.descriptor(),
         ));
         assert!(!is_dedup_candidate_allowed(
             BlobCompressionPolicy::default(),
             domain,
             phase_b,
-            plaintext.len() as u64,
-            &off_sealed.descriptor,
+            pt_len,
+            off_sealed.descriptor(),
         ));
     }
 
@@ -587,30 +862,36 @@ mod tests {
     fn open_chunk_header_binding_and_overlap_fail_closed() {
         let domain = AccessDomainId::from_bytes([0x11; 32]);
         let phase = DomainControlId::from_bytes([0xAA; 32]);
-        let desc = ChunkDescriptor {
-            chunk_id: BlobChunkId::from_bytes([1; 32]),
-            domain_id: domain,
-            encoded_length: 64,
-            key: [2; 32],
-            fingerprint: ChunkFingerprint::from_bytes([3; 32]),
-            logical_length: 64,
-            compression: BlobCompressionV1::None,
-            index_phase: phase,
-        };
-        let header = CipherHeaderV1 {
-            kind: CipherKind::DataChunk,
-            domain_id: domain,
-            encoded_length: 64,
-            nonce: ObjectNonce::from_bytes([4; 24]),
-        };
+        let len64 = ChunkLogicalLen::try_from_u32(64).unwrap();
+        let desc = ChunkDescriptor::new(
+            BlobChunkId::from_bytes([1; 32]),
+            domain,
+            ChunkEncoding::none(len64),
+            ChunkKey::from_bytes([2; 32]),
+            ChunkFingerprint::from_bytes([3; 32]),
+            phase,
+        );
+        let header = CipherHeaderV1::new(
+            CipherKind::DataChunk,
+            domain,
+            64,
+            ObjectNonce::from_bytes([4; 24]),
+        )
+        .unwrap();
         assert!(verify_chunk_header_binding(domain, &desc, &header, 80).is_ok());
         assert!(verify_chunk_header_binding(domain, &desc, &header, 79).is_err());
         assert!(
             verify_chunk_header_binding(AccessDomainId::from_bytes([0x99; 32]), &desc, &header, 80)
                 .is_err()
         );
-        assert_eq!(compute_chunk_overlap(100, 64, 120, 150), Ok(Some((20, 50))));
-        assert_eq!(compute_chunk_overlap(100, 64, 200, 250), Ok(None));
-        assert!(compute_chunk_overlap(u64::MAX - 10, 64, 0, 10).is_err());
+        assert_eq!(
+            compute_chunk_overlap(100, len64, 120, 150),
+            Ok(Some((20, 50)))
+        );
+        assert_eq!(compute_chunk_overlap(100, len64, 200, 250), Ok(None));
+        assert!(compute_chunk_overlap(u64::MAX - 10, len64, 0, 10).is_err());
+
+        // Zstd with 0 encoded_length is rejected at construction and on wire.
+        assert!(ChunkEncoding::compressed(len64, 0).is_err());
     }
 }

@@ -2,6 +2,8 @@
 //! - Plane A: 3 E2EE Gossip topic frames (`RecordPush`, `StateDigest`, `Ephemeral`).
 //! - Plane B: Authenticated `PeerLink` (`Sync` + `Fetch` + `DurableAckV1`).
 
+use std::num::{NonZeroU32, NonZeroU64};
+
 use node_substrate::{
     AccessDomainId, BlobChunkId, CanonicalSet, ContentHash, DecodeError, Decoder, DeviceIdentity,
     DeviceRef, DomainControlId, DomainControlRecordV1, Ed25519Signature, Encoder, HpkeBox,
@@ -9,11 +11,23 @@ use node_substrate::{
     verify_ed25519,
 };
 
-use crate::drop::{DropBucketId, DropEnvelopeV1, DropSubscribeCursor};
+use crate::drop::{
+    DEFAULT_DROP_TTL_MS, DropBucketId, DropEnvelopeV1, DropSubscribeCursor, MAX_DROP_TTL_MS,
+};
 
 pub const PEER_LINK_ALPN: &[u8] = b"noosalt/replication/1";
 const PURPOSE_EPHEMERAL: &[u8] = b"noosalt/ephemeral/v1";
 const PURPOSE_DURABLE_ACK: &[u8] = b"noosalt/durable-ack/v1";
+
+/// Hard payload cap for `GossipFrameV1::Ephemeral`.
+pub const MAX_EPHEMERAL_PAYLOAD_BYTES: usize = 16 * 1024;
+/// Hard UTF-8 byte cap for ephemeral channel names.
+pub const MAX_EPHEMERAL_CHANNEL_BYTES: usize = 128;
+
+const DEFAULT_MAX_FRAME_BYTES: NonZeroU32 = match NonZeroU32::new(48 * 1024) {
+    Some(v) => v,
+    None => unreachable!(),
+};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
@@ -41,19 +55,60 @@ impl WireValue for StorageClass {
     }
 }
 
+/// Validated peer protocol capability flags (fail-closed on unknown bits or zero).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProtocolFlags(u32);
+
+impl ProtocolFlags {
+    pub const V1: Self = Self(1);
+    const VALID_MASK: u32 = Self::V1.0;
+
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        if bits != 0 && (bits & !Self::VALID_MASK) == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for ProtocolFlags {
+    fn default() -> Self {
+        Self::V1
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerCaps {
     pub storage_class: StorageClass,
-    pub max_frame_bytes: u32,
-    pub protocol_flags: u32,
+    pub max_frame_bytes: NonZeroU32,
+    pub protocol_flags: ProtocolFlags,
+}
+
+impl PeerCaps {
+    pub const fn new(
+        storage_class: StorageClass,
+        max_frame_bytes: NonZeroU32,
+        protocol_flags: ProtocolFlags,
+    ) -> Self {
+        Self {
+            storage_class,
+            max_frame_bytes,
+            protocol_flags,
+        }
+    }
 }
 
 impl Default for PeerCaps {
     fn default() -> Self {
         Self {
             storage_class: StorageClass::Durable,
-            max_frame_bytes: 48 * 1024,
-            protocol_flags: 1,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            protocol_flags: ProtocolFlags::V1,
         }
     }
 }
@@ -63,18 +118,21 @@ impl WireValue for PeerCaps {
         encoder.array(4);
         SchemaVersion.encode(encoder);
         self.storage_class.encode(encoder);
-        encoder.unsigned(u64::from(self.max_frame_bytes));
-        encoder.unsigned(u64::from(self.protocol_flags));
+        encoder.unsigned(u64::from(self.max_frame_bytes.get()));
+        encoder.unsigned(u64::from(self.protocol_flags.bits()));
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         decoder.array(4)?;
         SchemaVersion::decode(decoder)?;
         let storage_class = StorageClass::decode(decoder)?;
-        let max_frame_bytes =
+        let raw_max_frame =
+            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        let max_frame_bytes = NonZeroU32::new(raw_max_frame).ok_or(DecodeError::InvalidValue)?;
+        let raw_flags =
             u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
         let protocol_flags =
-            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+            ProtocolFlags::from_bits(raw_flags).ok_or(DecodeError::InvalidValue)?;
         Ok(Self {
             storage_class,
             max_frame_bytes,
@@ -83,10 +141,167 @@ impl WireValue for PeerCaps {
     }
 }
 
+/// Cryptographically authenticated PeerLink identity & capabilities witness.
+/// Private fields prevent forging an unverified peer link outside the handshake completion path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VerifiedFabricPeerLink {
-    pub peer: DeviceRef,
-    pub caps: PeerCaps,
+    peer: DeviceRef,
+    caps: PeerCaps,
+}
+
+impl VerifiedFabricPeerLink {
+    pub(crate) const fn new(peer: DeviceRef, caps: PeerCaps) -> Self {
+        Self { peer, caps }
+    }
+
+    pub const fn peer(&self) -> DeviceRef {
+        self.peer
+    }
+
+    pub const fn caps(&self) -> PeerCaps {
+        self.caps
+    }
+}
+
+/// Explicit object scope for AOI sync & shared intersection (replaces ambiguous `Option<CanonicalSet>`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum ObjectScope {
+    #[default]
+    All,
+    Subset(CanonicalSet<ObjectId>),
+}
+
+impl ObjectScope {
+    pub fn as_subset(&self) -> Option<&CanonicalSet<ObjectId>> {
+        match self {
+            Self::All => None,
+            Self::Subset(set) => Some(set),
+        }
+    }
+
+    pub fn contains(&self, object: &ObjectId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Subset(set) => set.contains(object),
+        }
+    }
+
+    pub fn is_subset_of(&self, outer: &Self) -> bool {
+        match (outer, self) {
+            (Self::All, _) => true,
+            (Self::Subset(outer_set), Self::Subset(inner_set)) => {
+                inner_set.iter().all(|obj| outer_set.contains(obj))
+            }
+            (Self::Subset(_), Self::All) => false,
+        }
+    }
+
+    pub fn intersect(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::All, Self::All) => Self::All,
+            (Self::Subset(a), Self::All) => Self::Subset(a.clone()),
+            (Self::All, Self::Subset(b)) => Self::Subset(b.clone()),
+            (Self::Subset(a), Self::Subset(b)) => {
+                let common: Vec<ObjectId> = a.iter().filter(|id| b.contains(id)).copied().collect();
+                Self::Subset(CanonicalSet::new(common))
+            }
+        }
+    }
+}
+
+impl WireValue for ObjectScope {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.option(self.as_subset());
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decoder.option::<CanonicalSet<ObjectId>>()? {
+            None => Ok(Self::All),
+            Some(set) => Ok(Self::Subset(set)),
+        }
+    }
+}
+
+/// Validated Drop retention TTL strictly in `1..=MAX_DROP_TTL_MS`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct DropTtlMs(NonZeroU64);
+
+impl DropTtlMs {
+    pub const fn new(ms: u64) -> Option<Self> {
+        if ms == 0 || ms > MAX_DROP_TTL_MS {
+            return None;
+        }
+        match NonZeroU64::new(ms) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    pub const fn from_non_zero(ms: NonZeroU64) -> Option<Self> {
+        if ms.get() > MAX_DROP_TTL_MS {
+            None
+        } else {
+            Some(Self(ms))
+        }
+    }
+
+    pub const fn clamped(ms: u64) -> Option<Self> {
+        if ms == 0 {
+            return None;
+        }
+        let capped = if ms > MAX_DROP_TTL_MS {
+            MAX_DROP_TTL_MS
+        } else {
+            ms
+        };
+        match NonZeroU64::new(capped) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    pub const fn clamped_non_zero(ms: NonZeroU64) -> Self {
+        let capped = if ms.get() > MAX_DROP_TTL_MS {
+            MAX_DROP_TTL_MS
+        } else {
+            ms.get()
+        };
+        match NonZeroU64::new(capped) {
+            Some(nz) => Self(nz),
+            None => unreachable!(),
+        }
+    }
+
+    pub const fn default_ttl() -> Self {
+        match Self::new(DEFAULT_DROP_TTL_MS) {
+            Some(v) => v,
+            None => unreachable!(),
+        }
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+
+    pub const fn as_non_zero(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
+impl Default for DropTtlMs {
+    fn default() -> Self {
+        Self::default_ttl()
+    }
+}
+
+impl WireValue for DropTtlMs {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(self.0.get());
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Self::new(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,8 +327,85 @@ impl WireValue for EphemeralClass {
     }
 }
 
-/// Hard payload cap for `GossipFrameV1::Ephemeral`.
-pub const MAX_EPHEMERAL_PAYLOAD_BYTES: usize = 16 * 1024;
+/// Ephemeral frame classification & target binding: makes an `EditDelta` without an `ObjectId`
+/// structurally unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EphemeralTarget {
+    /// Presence / typing / read watermark — optional object scope.
+    Presence { object: Option<ObjectId> },
+    /// Sub-frame collaborative edit preview — ALWAYS bound to a specific `ObjectId`.
+    EditDelta { object: ObjectId },
+}
+
+impl EphemeralTarget {
+    pub const fn class(self) -> EphemeralClass {
+        match self {
+            Self::Presence { .. } => EphemeralClass::Presence,
+            Self::EditDelta { .. } => EphemeralClass::EditDelta,
+        }
+    }
+
+    pub const fn object(self) -> Option<ObjectId> {
+        match self {
+            Self::Presence { object } => object,
+            Self::EditDelta { object } => Some(object),
+        }
+    }
+}
+
+/// Validated non-empty ephemeral channel name (`1..=MAX_EPHEMERAL_CHANNEL_BYTES` UTF-8 bytes).
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct EphemeralChannel(String);
+
+impl EphemeralChannel {
+    pub fn new(raw: impl Into<String>) -> Result<Self, DecodeError> {
+        let s = raw.into();
+        if s.is_empty() {
+            return Err(DecodeError::InvalidValue);
+        }
+        if s.len() > MAX_EPHEMERAL_CHANNEL_BYTES {
+            return Err(DecodeError::LimitExceeded);
+        }
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+/// Validated bounded ephemeral payload (`<= MAX_EPHEMERAL_PAYLOAD_BYTES`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EphemeralPayload(Vec<u8>);
+
+impl EphemeralPayload {
+    pub fn new(bytes: Vec<u8>) -> Result<Self, DecodeError> {
+        if bytes.len() > MAX_EPHEMERAL_PAYLOAD_BYTES {
+            return Err(DecodeError::LimitExceeded);
+        }
+        Ok(Self(bytes))
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GossipFrameV1 {
@@ -131,11 +423,10 @@ pub enum GossipFrameV1 {
         scoped_sync_root: ContentHash,
     },
     Ephemeral {
-        class: EphemeralClass,
-        channel: String,
-        object: Option<ObjectId>,
+        target: EphemeralTarget,
+        channel: EphemeralChannel,
         author: DeviceRef,
-        payload: Vec<u8>,
+        payload: EphemeralPayload,
         signature: Ed25519Signature,
     },
 }
@@ -143,19 +434,17 @@ pub enum GossipFrameV1 {
 impl GossipFrameV1 {
     pub fn sign_ephemeral(
         domain: AccessDomainId,
-        class: EphemeralClass,
-        channel: String,
-        object: Option<ObjectId>,
-        payload: Vec<u8>,
+        target: EphemeralTarget,
+        channel: EphemeralChannel,
+        payload: EphemeralPayload,
         signer: &DeviceIdentity,
     ) -> Self {
         let author = signer.device_ref();
-        let msg = Self::ephemeral_signable(domain, class, &channel, object, author, &payload);
-        let signature = signer.signing_key.sign(PURPOSE_EPHEMERAL, &msg);
+        let msg = Self::ephemeral_signable(domain, target, &channel, author, &payload);
+        let signature = signer.sign(PURPOSE_EPHEMERAL, &msg);
         Self::Ephemeral {
-            class,
+            target,
             channel,
-            object,
             author,
             payload,
             signature,
@@ -164,35 +453,34 @@ impl GossipFrameV1 {
 
     pub fn ephemeral_signable(
         domain: AccessDomainId,
-        class: EphemeralClass,
-        channel: &str,
-        object: Option<ObjectId>,
+        target: EphemeralTarget,
+        channel: &EphemeralChannel,
         author: DeviceRef,
-        payload: &[u8],
+        payload: &EphemeralPayload,
     ) -> Vec<u8> {
         let mut enc = Encoder::default();
         enc.array(7);
         SchemaVersion.encode(&mut enc);
         domain.encode(&mut enc);
-        class.encode(&mut enc);
-        enc.text(channel);
-        enc.option(object.as_ref());
+        target.class().encode(&mut enc);
+        enc.text(channel.as_str());
+        let obj = target.object();
+        enc.option(obj.as_ref());
         author.encode(&mut enc);
-        enc.bytes(payload);
+        enc.bytes(payload.as_slice());
         enc.into_bytes()
     }
 
     pub fn verify_ephemeral_sig(
         domain: AccessDomainId,
-        class: EphemeralClass,
-        channel: &str,
-        object: Option<ObjectId>,
+        target: EphemeralTarget,
+        channel: &EphemeralChannel,
         author: DeviceRef,
-        payload: &[u8],
+        payload: &EphemeralPayload,
         signature: &Ed25519Signature,
     ) -> bool {
-        let msg = Self::ephemeral_signable(domain, class, channel, object, author, payload);
-        verify_ed25519(author.device.as_bytes(), PURPOSE_EPHEMERAL, &msg, signature).is_ok()
+        let msg = Self::ephemeral_signable(domain, target, channel, author, payload);
+        verify_ed25519(&author.device, PURPOSE_EPHEMERAL, &msg, signature).is_ok()
     }
 }
 
@@ -234,9 +522,8 @@ impl WireValue for GossipFrameV1 {
                 scoped_sync_root.encode(encoder);
             }
             Self::Ephemeral {
-                class,
+                target,
                 channel,
-                object,
                 author,
                 payload,
                 signature,
@@ -244,11 +531,12 @@ impl WireValue for GossipFrameV1 {
                 encoder.array(8);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(3);
-                class.encode(encoder);
-                encoder.text(channel);
-                encoder.option(object.as_ref());
+                target.class().encode(encoder);
+                encoder.text(channel.as_str());
+                let obj = target.object();
+                encoder.option(obj.as_ref());
                 author.encode(encoder);
-                encoder.bytes(payload);
+                encoder.bytes(payload.as_slice());
                 signature.encode(encoder);
             }
         }
@@ -272,14 +560,29 @@ impl WireValue for GossipFrameV1 {
                 aoi_scope_hash: ContentHash::decode(decoder)?,
                 scoped_sync_root: ContentHash::decode(decoder)?,
             }),
-            (3, 8) => Ok(Self::Ephemeral {
-                class: EphemeralClass::decode(decoder)?,
-                channel: decoder.text(128)?,
-                object: decoder.option()?,
-                author: DeviceRef::decode(decoder)?,
-                payload: decoder.bounded_bytes(MAX_EPHEMERAL_PAYLOAD_BYTES)?,
-                signature: Ed25519Signature::decode(decoder)?,
-            }),
+            (3, 8) => {
+                let class = EphemeralClass::decode(decoder)?;
+                let channel = EphemeralChannel::new(decoder.text(MAX_EPHEMERAL_CHANNEL_BYTES)?)?;
+                let object: Option<ObjectId> = decoder.option()?;
+                let target = match (class, object) {
+                    (EphemeralClass::Presence, object) => EphemeralTarget::Presence { object },
+                    (EphemeralClass::EditDelta, Some(object)) => {
+                        EphemeralTarget::EditDelta { object }
+                    }
+                    (EphemeralClass::EditDelta, None) => return Err(DecodeError::InvalidValue),
+                };
+                let author = DeviceRef::decode(decoder)?;
+                let payload =
+                    EphemeralPayload::new(decoder.bounded_bytes(MAX_EPHEMERAL_PAYLOAD_BYTES)?)?;
+                let signature = Ed25519Signature::decode(decoder)?;
+                Ok(Self::Ephemeral {
+                    target,
+                    channel,
+                    author,
+                    payload,
+                    signature,
+                })
+            }
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -306,97 +609,198 @@ impl WireValue for AckCoverageKind {
     }
 }
 
+/// Typed scope of a [`DurableAckV1`]: separates domain Sync acks from blind Drop custodian acks
+/// (eliminates `DropBucketId -> AccessDomainId` type-punning and forbids `(DropBucket, FullClosureWithBlobs)`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AckScope {
+    Domain {
+        domain: AccessDomainId,
+        coverage: AckCoverageKind,
+    },
+    DropBucket(DropBucketId),
+}
+
+impl WireValue for AckScope {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::Domain { domain, coverage } => {
+                encoder.array(3);
+                encoder.unsigned(0);
+                domain.encode(encoder);
+                coverage.encode(encoder);
+            }
+            Self::DropBucket(bucket) => {
+                encoder.array(2);
+                encoder.unsigned(1);
+                bucket.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(3)?;
+        let tag = decoder.unsigned()?;
+        match (tag, len) {
+            (0, 3) => Ok(Self::Domain {
+                domain: AccessDomainId::decode(decoder)?,
+                coverage: AckCoverageKind::decode(decoder)?,
+            }),
+            (1, 2) => Ok(Self::DropBucket(DropBucketId::decode(decoder)?)),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// Signed durability receipt backed by L2 `RetentionPinReceipt` (`ttl_ms > 0` by construction).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DurableAckV1 {
-    pub ack_node: DeviceRef,
-    pub domain: AccessDomainId,
-    pub frontier_root: ContentHash,
-    pub coverage: AckCoverageKind,
-    /// Monotonic retention window in milliseconds backed by L2 `RetentionPinReceipt` (P0-3 + P1-4.2).
-    pub ttl_ms: u64,
-    pub signature: Ed25519Signature,
+    ack_node: DeviceRef,
+    scope: AckScope,
+    frontier_root: ContentHash,
+    ttl_ms: NonZeroU64,
+    signature: Ed25519Signature,
 }
 
 impl DurableAckV1 {
     fn signable(
         ack_node: DeviceRef,
-        domain: AccessDomainId,
+        scope: AckScope,
         frontier_root: ContentHash,
-        coverage: AckCoverageKind,
-        ttl_ms: u64,
+        ttl_ms: NonZeroU64,
     ) -> Vec<u8> {
         let mut enc = Encoder::default();
-        enc.array(6);
+        enc.array(5);
         SchemaVersion.encode(&mut enc);
         ack_node.encode(&mut enc);
-        domain.encode(&mut enc);
+        scope.encode(&mut enc);
         frontier_root.encode(&mut enc);
-        coverage.encode(&mut enc);
-        enc.unsigned(ttl_ms);
+        enc.unsigned(ttl_ms.get());
         enc.into_bytes()
     }
 
     pub fn sign(
         signer: &DeviceIdentity,
-        domain: AccessDomainId,
+        scope: AckScope,
         frontier_root: ContentHash,
-        coverage: AckCoverageKind,
-        ttl_ms: u64,
+        ttl_ms: NonZeroU64,
     ) -> Self {
         let ack_node = signer.device_ref();
-        let bytes = Self::signable(ack_node, domain, frontier_root, coverage, ttl_ms);
-        let signature = signer.signing_key.sign(PURPOSE_DURABLE_ACK, &bytes);
+        let bytes = Self::signable(ack_node, scope, frontier_root, ttl_ms);
+        let signature = signer.sign(PURPOSE_DURABLE_ACK, &bytes);
         Self {
             ack_node,
-            domain,
+            scope,
             frontier_root,
-            coverage,
             ttl_ms,
             signature,
         }
     }
 
+    pub const fn ack_node(&self) -> DeviceRef {
+        self.ack_node
+    }
+
+    pub const fn scope(&self) -> AckScope {
+        self.scope
+    }
+
+    pub const fn frontier_root(&self) -> ContentHash {
+        self.frontier_root
+    }
+
+    pub const fn ttl_ms(&self) -> NonZeroU64 {
+        self.ttl_ms
+    }
+
+    pub const fn signature(&self) -> &Ed25519Signature {
+        &self.signature
+    }
+
     pub fn verify(&self) -> bool {
-        let bytes = Self::signable(
-            self.ack_node,
-            self.domain,
-            self.frontier_root,
-            self.coverage,
-            self.ttl_ms,
-        );
+        let bytes = Self::signable(self.ack_node, self.scope, self.frontier_root, self.ttl_ms);
         verify_ed25519(
-            self.ack_node.device.as_bytes(),
+            &self.ack_node.device,
             PURPOSE_DURABLE_ACK,
             &bytes,
             &self.signature,
         )
         .is_ok()
     }
+
+    pub fn into_verified(self) -> Option<VerifiedDurableAck> {
+        self.verify().then_some(VerifiedDurableAck(self))
+    }
 }
 
 impl WireValue for DurableAckV1 {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(7);
+        encoder.array(6);
         SchemaVersion.encode(encoder);
         self.ack_node.encode(encoder);
-        self.domain.encode(encoder);
+        self.scope.encode(encoder);
         self.frontier_root.encode(encoder);
-        self.coverage.encode(encoder);
-        encoder.unsigned(self.ttl_ms);
+        encoder.unsigned(self.ttl_ms.get());
         self.signature.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(7)?;
+        decoder.array(6)?;
         SchemaVersion::decode(decoder)?;
+        let ack_node = DeviceRef::decode(decoder)?;
+        let scope = AckScope::decode(decoder)?;
+        let frontier_root = ContentHash::decode(decoder)?;
+        let ttl_ms = NonZeroU64::new(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)?;
+        let signature = Ed25519Signature::decode(decoder)?;
         Ok(Self {
-            ack_node: DeviceRef::decode(decoder)?,
-            domain: AccessDomainId::decode(decoder)?,
-            frontier_root: ContentHash::decode(decoder)?,
-            coverage: AckCoverageKind::decode(decoder)?,
-            ttl_ms: decoder.unsigned()?,
-            signature: Ed25519Signature::decode(decoder)?,
+            ack_node,
+            scope,
+            frontier_root,
+            ttl_ms,
+            signature,
         })
+    }
+}
+
+/// Cryptographically verified [`DurableAckV1`] witness.
+/// Cannot be constructed without passing Ed25519 signature verification.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedDurableAck(DurableAckV1);
+
+impl VerifiedDurableAck {
+    pub const fn ack(&self) -> &DurableAckV1 {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> DurableAckV1 {
+        self.0
+    }
+
+    pub const fn ack_node(&self) -> DeviceRef {
+        self.0.ack_node
+    }
+
+    pub const fn scope(&self) -> AckScope {
+        self.0.scope
+    }
+
+    pub const fn frontier_root(&self) -> ContentHash {
+        self.0.frontier_root
+    }
+
+    pub const fn ttl_ms(&self) -> NonZeroU64 {
+        self.0.ttl_ms
+    }
+}
+
+impl WireValue for VerifiedDurableAck {
+    fn encode(&self, encoder: &mut Encoder) {
+        self.0.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        DurableAckV1::decode(decoder)?
+            .into_verified()
+            .ok_or(DecodeError::InvalidValue)
     }
 }
 
@@ -404,8 +808,7 @@ impl WireValue for DurableAckV1 {
 pub enum PeerLinkReq {
     Sync {
         domain: AccessDomainId,
-        /// `None` = all objects in domain; `Some(set)` = explicit `AreaOfInterest` scope.
-        aoi_objects: Option<CanonicalSet<ObjectId>>,
+        aoi: ObjectScope,
         known_record_ids: CanonicalSet<RecordId>,
         offered_records: Vec<SignedRecordV1>,
         offered_domain_controls: Vec<DomainControlRecordV1>,
@@ -419,7 +822,7 @@ pub enum PeerLinkReq {
         parent_domain: AccessDomainId,
         bucket: DropBucketId,
         envelope: Box<DropEnvelopeV1>,
-        ttl_ms: u64,
+        ttl_ms: DropTtlMs,
     },
     DropSubscribe {
         parent_domain: AccessDomainId,
@@ -432,7 +835,7 @@ impl WireValue for PeerLinkReq {
         match self {
             Self::Sync {
                 domain,
-                aoi_objects,
+                aoi,
                 known_record_ids,
                 offered_records,
                 offered_domain_controls,
@@ -442,7 +845,7 @@ impl WireValue for PeerLinkReq {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 domain.encode(encoder);
-                encoder.option(aoi_objects.as_ref());
+                aoi.encode(encoder);
                 known_record_ids.encode(encoder);
                 encoder.array(offered_records.len() as u64);
                 for r in offered_records {
@@ -479,7 +882,7 @@ impl WireValue for PeerLinkReq {
                 parent_domain.encode(encoder);
                 bucket.encode(encoder);
                 envelope.encode(encoder);
-                encoder.unsigned(*ttl_ms);
+                ttl_ms.encode(encoder);
             }
             Self::DropSubscribe {
                 parent_domain,
@@ -504,7 +907,7 @@ impl WireValue for PeerLinkReq {
         match (tag, len) {
             (0, 8) => {
                 let domain = AccessDomainId::decode(decoder)?;
-                let aoi_objects = decoder.option()?;
+                let aoi = ObjectScope::decode(decoder)?;
                 let known_record_ids = CanonicalSet::decode(decoder)?;
                 let nr = decoder.bounded_array_len_max(2048)?;
                 let mut offered_records = Vec::new();
@@ -523,7 +926,7 @@ impl WireValue for PeerLinkReq {
                 }
                 Ok(Self::Sync {
                     domain,
-                    aoi_objects,
+                    aoi,
                     known_record_ids,
                     offered_records,
                     offered_domain_controls,
@@ -543,7 +946,7 @@ impl WireValue for PeerLinkReq {
                 parent_domain: AccessDomainId::decode(decoder)?,
                 bucket: DropBucketId::decode(decoder)?,
                 envelope: Box::new(DropEnvelopeV1::decode(decoder)?),
-                ttl_ms: decoder.unsigned()?,
+                ttl_ms: DropTtlMs::decode(decoder)?,
             }),
             (3, 4) => {
                 let parent_domain = AccessDomainId::decode(decoder)?;
@@ -570,7 +973,7 @@ pub struct SyncResponsePayload {
     pub remote_control_head: Option<DomainControlId>,
     pub shared_scope_hash: ContentHash,
     pub shared_scope_root: ContentHash,
-    pub shared_objects: Option<CanonicalSet<ObjectId>>,
+    pub shared_objects: ObjectScope,
     pub peer_aoi_digest: ContentHash,
     pub remote_aoi_version: u64,
     pub durable_ack: Option<DurableAckV1>,
@@ -589,8 +992,8 @@ pub enum PeerLinkResp {
     Unauthorized,
     DropPutOk {
         ack: Box<DurableAckV1>,
-        seq: u64,
-        custodian_boot_epoch: u64,
+        seq: NonZeroU64,
+        custodian_boot_epoch: NonZeroU64,
     },
     DropQuotaExceeded,
     DropRejected,
@@ -618,7 +1021,7 @@ impl WireValue for PeerLinkResp {
                 encoder.option(payload.remote_control_head.as_ref());
                 payload.shared_scope_hash.encode(encoder);
                 payload.shared_scope_root.encode(encoder);
-                encoder.option(payload.shared_objects.as_ref());
+                payload.shared_objects.encode(encoder);
                 payload.peer_aoi_digest.encode(encoder);
                 encoder.unsigned(payload.remote_aoi_version);
                 encoder.option(payload.durable_ack.as_ref());
@@ -655,8 +1058,8 @@ impl WireValue for PeerLinkResp {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(3);
                 ack.encode(encoder);
-                encoder.unsigned(*seq);
-                encoder.unsigned(*custodian_boot_epoch);
+                encoder.unsigned(seq.get());
+                encoder.unsigned(custodian_boot_epoch.get());
             }
             Self::DropQuotaExceeded => {
                 encoder.array(2);
@@ -695,7 +1098,7 @@ impl WireValue for PeerLinkResp {
                 let remote_control_head = decoder.option()?;
                 let shared_scope_hash = ContentHash::decode(decoder)?;
                 let shared_scope_root = ContentHash::decode(decoder)?;
-                let shared_objects = decoder.option()?;
+                let shared_objects = ObjectScope::decode(decoder)?;
                 let peer_aoi_digest = ContentHash::decode(decoder)?;
                 let remote_aoi_version = decoder.unsigned()?;
                 let durable_ack = decoder.option()?;
@@ -705,12 +1108,15 @@ impl WireValue for PeerLinkResp {
                     decoder.array(2)?;
                     let cid = DomainControlId::decode(decoder)?;
                     let boxed = HpkeBox::decode(decoder)?;
-                    if boxed.ciphertext.len() > 128 {
+                    if boxed.ciphertext().len() > 128 {
                         return Err(DecodeError::LimitExceeded);
                     }
                     phase_secret_envelopes.push((cid, boxed));
                 }
                 let has_more_records = decoder.boolean()?;
+                if has_more_records && missing_records.is_empty() {
+                    return Err(DecodeError::InvalidValue);
+                }
                 Ok(Self::Sync(Box::new(SyncResponsePayload {
                     user_controls,
                     domain_controls,
@@ -740,8 +1146,9 @@ impl WireValue for PeerLinkResp {
             (2, 2) => Ok(Self::Unauthorized),
             (3, 5) => Ok(Self::DropPutOk {
                 ack: Box::new(DurableAckV1::decode(decoder)?),
-                seq: decoder.unsigned()?,
-                custodian_boot_epoch: decoder.unsigned()?,
+                seq: NonZeroU64::new(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)?,
+                custodian_boot_epoch: NonZeroU64::new(decoder.unsigned()?)
+                    .ok_or(DecodeError::InvalidValue)?,
             }),
             (4, 2) => Ok(Self::DropQuotaExceeded),
             (5, 2) => Ok(Self::DropRejected),

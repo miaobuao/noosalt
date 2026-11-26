@@ -15,8 +15,25 @@ const String _capNetHttp = 'com.noosalt.net@1:http';
 typedef LocalOriginRpcHandler = Future<Object?> Function(
   BigInt pid,
   String method,
-  Map<String, dynamic> params,
-);
+  Map<String, dynamic> params, {
+  String? connectionId,
+});
+
+sealed class LocalOriginRole {
+  const LocalOriginRole();
+}
+
+final class DesktopOriginRole extends LocalOriginRole {
+  const DesktopOriginRole();
+}
+
+final class ChildOriginRole extends LocalOriginRole {
+  final int? desktopPort;
+
+  const ChildOriginRole({this.desktopPort});
+}
+
+enum _BootPhase { awaitingEntry, awaitingSdk, ready }
 
 typedef LocalOriginErrorEncoder =
     ({String errorCode, String errorMessage}) Function(Object error);
@@ -181,8 +198,7 @@ class LocalOriginServer {
 
   final BigInt pid;
   final LaunchedProcessDto process;
-  final bool isDesktop;
-  final int? desktopPort;
+  final LocalOriginRole role;
   final int port;
   final String bootSecret;
   final String sdkBootSecret;
@@ -200,8 +216,7 @@ class LocalOriginServer {
   final Set<WebSocket> _allSockets = {};
   Map<String, String> _tokens;
   bool _isDark;
-  bool _bootSecretConsumed = false;
-  bool _sdkSecretConsumed = false;
+  _BootPhase _bootPhase = _BootPhase.awaitingEntry;
   bool _closed = false;
 
   late final Set<String> _allowedHosts;
@@ -211,8 +226,7 @@ class LocalOriginServer {
   LocalOriginServer._({
     required this.pid,
     required this.process,
-    required this.isDesktop,
-    required this.desktopPort,
+    required this.role,
     required this.port,
     required this.bootSecret,
     required this.sdkBootSecret,
@@ -238,30 +252,31 @@ class LocalOriginServer {
       'http://127.0.0.1:$port',
       'http://[::1]:$port',
     };
-    if (isDesktop) {
-      _cspHeaderValue =
-          "default-src 'self'; base-uri 'none'; form-action 'none'; "
-          "script-src 'self' 'wasm-unsafe-eval' blob:; "
-          "style-src 'self' 'unsafe-inline' blob:; "
-          "img-src 'self' data: blob:; "
-          "font-src 'self' data: blob:; "
-          "media-src 'self' data: blob:; "
-          "connect-src 'self' ws://localhost:$port; "
-          "frame-ancestors 'none'; "
-          "frame-src http://localhost:*;";
-    } else {
-      final ancestor = desktopPort != null
-          ? 'http://localhost:$desktopPort'
-          : "'none'";
-      _cspHeaderValue =
-          "default-src 'self'; base-uri 'none'; form-action 'none'; "
-          "script-src 'self' 'wasm-unsafe-eval' blob:; "
-          "style-src 'self' 'unsafe-inline' blob:; "
-          "img-src 'self' data: blob:; "
-          "font-src 'self' data: blob:; "
-          "media-src 'self' data: blob:; "
-          "connect-src 'self' ws://localhost:$port; "
-          "frame-ancestors $ancestor;";
+    switch (role) {
+      case DesktopOriginRole():
+        _cspHeaderValue =
+            "default-src 'self'; base-uri 'none'; form-action 'none'; "
+            "script-src 'self' 'wasm-unsafe-eval' blob:; "
+            "style-src 'self' 'unsafe-inline' blob:; "
+            "img-src 'self' data: blob:; "
+            "font-src 'self' data: blob:; "
+            "media-src 'self' data: blob:; "
+            "connect-src 'self' ws://localhost:$port; "
+            "frame-ancestors 'none'; "
+            "frame-src http://localhost:*;";
+      case ChildOriginRole(:final desktopPort):
+        final ancestor = desktopPort != null
+            ? 'http://localhost:$desktopPort'
+            : "'none'";
+        _cspHeaderValue =
+            "default-src 'self'; base-uri 'none'; form-action 'none'; "
+            "script-src 'self' 'wasm-unsafe-eval' blob:; "
+            "style-src 'self' 'unsafe-inline' blob:; "
+            "img-src 'self' data: blob:; "
+            "font-src 'self' data: blob:; "
+            "media-src 'self' data: blob:; "
+            "connect-src 'self' ws://localhost:$port; "
+            "frame-ancestors $ancestor;";
     }
 
     final entryDir = _dirOf(_normalizeRel(process.entryPath));
@@ -280,8 +295,7 @@ class LocalOriginServer {
 
   static Future<LocalOriginServer> start({
     required LaunchedProcessDto process,
-    required bool isDesktop,
-    int? desktopPort,
+    required LocalOriginRole role,
     required Uint8List sdkJsBytes,
     Uint8List? uiKitCssBytes,
     required Map<String, String> tokens,
@@ -310,8 +324,7 @@ class LocalOriginServer {
     return LocalOriginServer._(
       pid: process.pid,
       process: process,
-      isDesktop: isDesktop,
-      desktopPort: desktopPort,
+      role: role,
       port: port,
       bootSecret: _mintRandom256BitHex(),
       sdkBootSecret: _mintRandom256BitHex(),
@@ -531,13 +544,12 @@ class LocalOriginServer {
     }
     final providedSecret = segments[1];
     if (segments.length == 3 && segments[2] == 'noosalt.js') {
-      if (!_bootSecretConsumed ||
-          _sdkSecretConsumed ||
+      if (_bootPhase != _BootPhase.awaitingSdk ||
           !_constantTimeEquals(providedSecret, sdkBootSecret)) {
         await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden');
         return;
       }
-      _sdkSecretConsumed = true;
+      _bootPhase = _BootPhase.ready;
       await _handleSdkBootstrap(req);
       return;
     }
@@ -545,12 +557,12 @@ class LocalOriginServer {
         segments.length == 2 ||
         (segments.length == 3 && segments[2] == 'index.html');
     if (!validSuffix ||
-        _bootSecretConsumed ||
+        _bootPhase != _BootPhase.awaitingEntry ||
         !_constantTimeEquals(providedSecret, bootSecret)) {
       await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden');
       return;
     }
-    _bootSecretConsumed = true;
+    _bootPhase = _BootPhase.awaitingSdk;
     final html = _injectMinimalOriginHead(
       process.entryHtml,
       sdkBootSecret: sdkBootSecret,
@@ -765,6 +777,7 @@ class LocalOriginServer {
         (req.headers.value(HttpHeaders.contentTypeHeader) ?? '').toLowerCase();
     final String method;
     final Map<String, dynamic> params;
+    final String? connectionId;
 
     try {
       if (contentType.startsWith(noosaltFrameMime)) {
@@ -774,11 +787,8 @@ class LocalOriginServer {
         params = rawParams is Map
             ? Map<String, dynamic>.from(rawParams)
             : <String, dynamic>{};
-        params.remove('__connectionId');
         final rawConnId = decoded.header['connectionId'];
-        if (rawConnId != null) {
-          params['__connectionId'] = rawConnId.toString();
-        }
+        connectionId = rawConnId?.toString();
         final binaryKey =
             decoded.header['binaryKey']?.toString() ?? 'bytes';
         if (!const {'bytes', 'data', 'input', 'payload'}.contains(binaryKey)) {
@@ -796,11 +806,8 @@ class LocalOriginServer {
         params = rawParams is Map
             ? Map<String, dynamic>.from(rawParams)
             : <String, dynamic>{};
-        params.remove('__connectionId');
         final rawConnId = decoded['connectionId'];
-        if (rawConnId != null) {
-          params['__connectionId'] = rawConnId.toString();
-        }
+        connectionId = rawConnId?.toString();
       } else {
         await _sendStatus(
           req.response,
@@ -819,7 +826,12 @@ class LocalOriginServer {
     }
 
     try {
-      final result = await _onRpc(pid, method, params);
+      final result = await _onRpc(
+        pid,
+        method,
+        params,
+        connectionId: connectionId,
+      );
       if (_closed) return;
       await _sendRpcSuccess(req.response, method, result);
     } catch (err) {

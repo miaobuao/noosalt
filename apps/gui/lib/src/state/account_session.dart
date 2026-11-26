@@ -3,28 +3,65 @@ import 'dart:async';
 import '../rust/api/dto.dart';
 import '../ui/navigation/workspace_route.dart';
 
+sealed class AccountNodePhase {
+  const AccountNodePhase();
+}
+
+final class AccountNodeClosed extends AccountNodePhase {
+  const AccountNodeClosed();
+}
+
+final class AccountNodeOpen extends AccountNodePhase {
+  final BigInt nodeId;
+
+  const AccountNodeOpen(this.nodeId);
+}
+
+final class AccountNodeOpenFailed extends AccountNodePhase {
+  final ClientErrorDto error;
+
+  const AccountNodeOpenFailed(this.error);
+}
+
+sealed class WatchLinkState {
+  const WatchLinkState();
+}
+
+final class WatchIdle extends WatchLinkState {
+  const WatchIdle();
+}
+
+final class WatchConnected extends WatchLinkState {
+  final StreamSubscription<WatchBatchDto> subscription;
+  final int reconnectAttempts;
+
+  const WatchConnected(this.subscription, {this.reconnectAttempts = 0});
+}
+
+final class WatchReconnecting extends WatchLinkState {
+  final Timer timer;
+  final int reconnectAttempts;
+
+  const WatchReconnecting(this.timer, {required this.reconnectAttempts});
+}
+
 class AccountSession {
   final String accountId;
   String? label;
-  String? userHex;
-  String? deviceHex;
+  AccountIdentityDto? identity;
   final BigInt createdAtMs;
 
-  BigInt? nodeId;
-  ClientErrorCodeDto? openErrorCode;
-  String? openError;
+  AccountNodePhase nodePhase;
 
   NodeStatusDto? status;
   List<SpaceSummaryDto> spaces = const [];
-  String? selectedSpaceHex;
   List<ApproverPairingDto> pairings = const [];
   List<DeviceInfoDto> devices = const [];
   EnrolleePairingDto? enrolleePairing;
   List<PendingInvitationDto> pendingInvitations = const [];
   Map<String, DomainSyncProgressDto> domainSyncProgress = const {};
   SpaceSummaryDto? selectedSpace;
-  ClientErrorCodeDto? errorCode;
-  String? errorDetail;
+  ClientErrorDto? error;
 
   bool syncingPulse = false;
   bool desktopAutoSelectedOnce = false;
@@ -36,44 +73,61 @@ class AccountSession {
   WorkspaceRoutePath? pendingRoute;
   String? pendingAutoSelectDomainHex;
 
-  StreamSubscription<WatchBatchDto>? watchSub;
-  Timer? watchReconnectTimer;
-  int watchReconnectAttempts = 0;
+  WatchLinkState watchLink = const WatchIdle();
   Timer? pulseTimer;
   bool disposed = false;
 
   AccountSession({
     required this.accountId,
     this.label,
-    this.userHex,
-    this.deviceHex,
+    this.identity,
     required this.createdAtMs,
-    this.nodeId,
-    this.openErrorCode,
-    this.openError,
+    required this.nodePhase,
   });
+
+  static AccountNodePhase _phaseFromDto(AccountSessionDto dto) =>
+      switch (dto.nodeState) {
+        AccountNodeStateKindDto.open =>
+          dto.nodeId != null
+              ? AccountNodeOpen(dto.nodeId!)
+              : const AccountNodeClosed(),
+        AccountNodeStateKindDto.failed => AccountNodeOpenFailed(
+          dto.openError ??
+              const ClientErrorDto(
+                code: ClientErrorCodeDto.internal,
+                message: 'failed to open account',
+              ),
+        ),
+        AccountNodeStateKindDto.closed => const AccountNodeClosed(),
+      };
 
   factory AccountSession.fromDto(AccountSessionDto dto) {
     return AccountSession(
       accountId: dto.accountId,
       label: dto.label,
-      userHex: dto.userHex,
-      deviceHex: dto.deviceHex,
+      identity: dto.identity,
       createdAtMs: dto.createdAtMs,
-      nodeId: dto.nodeId,
-      openErrorCode: dto.openErrorCode,
-      openError: dto.openError,
+      nodePhase: _phaseFromDto(dto),
     );
   }
 
-  String? get effectiveUserHex => status?.userHex ?? userHex;
+  BigInt? get nodeId => switch (nodePhase) {
+    AccountNodeOpen(:final nodeId) => nodeId,
+    AccountNodeClosed() || AccountNodeOpenFailed() => null,
+  };
 
-  String? get effectiveDeviceHex => status?.deviceHex ?? deviceHex;
+  ClientErrorDto? get openError => switch (nodePhase) {
+    AccountNodeOpenFailed(:final error) => error,
+    AccountNodeClosed() || AccountNodeOpen() => null,
+  };
+
+  bool get hasOpenError => nodePhase is AccountNodeOpenFailed;
+
+  String? get effectiveUserHex => status?.userHex ?? identity?.userHex;
+
+  String? get effectiveDeviceHex => status?.deviceHex ?? identity?.deviceHex;
 
   bool get isInitialized => effectiveUserHex != null;
-
-  bool get hasOpenError =>
-      nodeId == null && (openErrorCode != null || openError != null);
 
   bool get isEnrolleePairingActive =>
       enrolleePairing != null &&
@@ -87,19 +141,16 @@ class AccountSession {
       spaces.isEmpty;
 
   int get pendingApproverPairingsCount => pairings
-      .where(
-        (p) =>
-            p.phase == ApproverPairingPhaseDto.challenged ||
-            p.phase == ApproverPairingPhaseDto.verified,
-      )
+      .where((p) => p.phase == ApproverPairingPhaseDto.verified)
       .length;
 
   SpaceSummaryDto? get effectiveSelectedSpace {
-    if (selectedSpace == null) {
+    final current = selectedSpace;
+    if (current == null) {
       return null;
     }
     for (final space in spaces) {
-      if (space.spaceHex == selectedSpace!.spaceHex) {
+      if (space.spaceHex == current.spaceHex) {
         return space;
       }
     }
@@ -111,13 +162,14 @@ class AccountSession {
     return devices.any(
       (d) =>
           (d.isLocal || (devHex != null && d.deviceHex == devHex)) &&
-          d.isManagementHost &&
-          !d.isRetired,
+          d.status == DeviceStatusDto.managementHost,
     );
   }
 
   bool get isSoleActiveDevice {
-    final active = devices.where((d) => !d.isRetired).toList();
+    final active = devices
+        .where((d) => d.status != DeviceStatusDto.retired)
+        .toList();
     if (active.length != 1) {
       return false;
     }
@@ -128,43 +180,47 @@ class AccountSession {
 
   void mergeDto(AccountSessionDto dto, {bool preserveExistingOpenError = false}) {
     label = dto.label;
-    if (dto.userHex != null) {
-      userHex = dto.userHex;
+    if (dto.identity != null) {
+      identity = dto.identity;
     }
-    if (dto.deviceHex != null) {
-      deviceHex = dto.deviceHex;
+    final nextPhase = _phaseFromDto(dto);
+    if (nextPhase is AccountNodeClosed &&
+        preserveExistingOpenError &&
+        nodePhase is AccountNodeOpenFailed) {
+      return;
     }
-    if (dto.nodeId != null) {
-      nodeId = dto.nodeId;
-      openErrorCode = null;
-      openError = null;
-    } else if (dto.openErrorCode != null || dto.openError != null) {
-      nodeId = null;
-      openErrorCode = dto.openErrorCode;
-      openError = dto.openError;
-    } else if (!preserveExistingOpenError) {
-      nodeId = null;
-      openErrorCode = null;
-      openError = null;
+    nodePhase = nextPhase;
+  }
+
+  int get currentReconnectAttempts => switch (watchLink) {
+    WatchIdle() => 0,
+    WatchConnected(:final reconnectAttempts) => reconnectAttempts,
+    WatchReconnecting(:final reconnectAttempts) => reconnectAttempts,
+  };
+
+  void cancelWatchLink() {
+    final prev = watchLink;
+    watchLink = const WatchIdle();
+    switch (prev) {
+      case WatchIdle():
+        break;
+      case WatchConnected(:final subscription):
+        unawaited(subscription.cancel());
+      case WatchReconnecting(:final timer):
+        timer.cancel();
     }
   }
 
   void cancelTimersAndWatch() {
     watchRefreshPending = false;
-    watchReconnectTimer?.cancel();
-    watchReconnectTimer = null;
-    watchReconnectAttempts = 0;
+    cancelWatchLink();
     pulseTimer?.cancel();
     pulseTimer = null;
     syncingPulse = false;
-    unawaited(watchSub?.cancel());
-    watchSub = null;
   }
 
   void dispose() {
     disposed = true;
-    unawaited(watchSub?.cancel());
-    watchSub = null;
     cancelTimersAndWatch();
   }
 }

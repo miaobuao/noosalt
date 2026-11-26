@@ -14,8 +14,6 @@ pub const MAX_ACTIVE_STREAMING_SESSIONS_PER_PID: usize = 32;
 pub const MAX_NON_SPACE_BUFFERED_WRITE_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) struct VfsWriteSession {
-    pub node_id: u64,
-    pub pid: u64,
     pub expected_total_size: Option<u64>,
     pub received_bytes: u64,
     pub last_activity_ms: u64,
@@ -23,26 +21,51 @@ pub(crate) struct VfsWriteSession {
 }
 
 pub(crate) struct SaveAsWriteSession {
-    pub node_id: u64,
-    pub pid: u64,
     pub expected_total_size: Option<u64>,
     pub received_bytes: u64,
     pub last_activity_ms: u64,
     pub target: SaveAsStreamTarget,
 }
 
+/// Session entry with immutable `(node_id, pid)` ownership metadata stored outside the
+/// per-session async mutex so quota accounting and ownership checks are lock-free and
+/// never bypassable under contention (eliminating the `try_lock` quota-bypass race).
+/// The inner `Option<T>` is taken by value on commit/abort/eviction so a session can
+/// never be double-committed or used after abort.
+struct TrackedSession<T> {
+    node_id: u64,
+    pid: u64,
+    state: Arc<tokio::sync::Mutex<Option<T>>>,
+}
+
+#[derive(Default)]
+struct StreamingMaps {
+    vfs_writes: BTreeMap<String, TrackedSession<VfsWriteSession>>,
+    save_as_streams: BTreeMap<String, TrackedSession<SaveAsWriteSession>>,
+}
+
+impl StreamingMaps {
+    fn count_active_for_pid(&self, pid: u64) -> usize {
+        let vfs = self.vfs_writes.values().filter(|s| s.pid == pid).count();
+        let save = self
+            .save_as_streams
+            .values()
+            .filter(|s| s.pid == pid)
+            .count();
+        vfs.saturating_add(save)
+    }
+}
+
 pub(crate) struct StreamingSessionRegistry {
     next_seq: AtomicU64,
-    vfs_writes: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<VfsWriteSession>>>>,
-    save_as_streams: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<SaveAsWriteSession>>>>,
+    maps: Mutex<StreamingMaps>,
 }
 
 impl StreamingSessionRegistry {
     pub fn new() -> Self {
         Self {
             next_seq: AtomicU64::new(1),
-            vfs_writes: Mutex::new(BTreeMap::new()),
-            save_as_streams: Mutex::new(BTreeMap::new()),
+            maps: Mutex::new(StreamingMaps::default()),
         }
     }
 
@@ -54,39 +77,12 @@ impl StreamingSessionRegistry {
         format!("{prefix}-{seq}-{suffix}")
     }
 
-    fn count_active_for_pid(&self, pid: u64) -> Result<usize, ClientError> {
-        let mut total = 0_usize;
-        {
-            let guard = self
-                .vfs_writes
-                .lock()
-                .map_err(|_| ClientError::internal("vfs write lock poisoned"))?;
-            for entry in guard.values() {
-                if let Ok(s) = entry.try_lock()
-                    && s.pid == pid
-                {
-                    total = total.saturating_add(1);
-                }
-            }
-        }
-        {
-            let guard = self
-                .save_as_streams
-                .lock()
-                .map_err(|_| ClientError::internal("save_as stream lock poisoned"))?;
-            for entry in guard.values() {
-                if let Ok(s) = entry.try_lock()
-                    && s.pid == pid
-                {
-                    total = total.saturating_add(1);
-                }
-            }
-        }
-        Ok(total)
-    }
-
     pub fn ensure_pid_quota(&self, pid: u64) -> Result<(), ClientError> {
-        if self.count_active_for_pid(pid)? >= MAX_ACTIVE_STREAMING_SESSIONS_PER_PID {
+        let guard = self
+            .maps
+            .lock()
+            .map_err(|_| ClientError::internal("streaming session lock poisoned"))?;
+        if guard.count_active_for_pid(pid) >= MAX_ACTIVE_STREAMING_SESSIONS_PER_PID {
             return Err(ClientError::new(
                 ClientErrorCode::Conflict,
                 "too many active streaming sessions for process",
@@ -98,115 +94,167 @@ impl StreamingSessionRegistry {
     pub fn insert_vfs_write(
         &self,
         session_id: String,
+        node_id: u64,
+        pid: u64,
         session: VfsWriteSession,
     ) -> Result<(), ClientError> {
-        self.ensure_pid_quota(session.pid)?;
         let mut guard = self
-            .vfs_writes
+            .maps
             .lock()
-            .map_err(|_| ClientError::internal("vfs write lock poisoned"))?;
-        guard.insert(session_id, Arc::new(tokio::sync::Mutex::new(session)));
+            .map_err(|_| ClientError::internal("streaming session lock poisoned"))?;
+        if guard.count_active_for_pid(pid) >= MAX_ACTIVE_STREAMING_SESSIONS_PER_PID {
+            return Err(ClientError::new(
+                ClientErrorCode::Conflict,
+                "too many active streaming sessions for process",
+            ));
+        }
+        guard.vfs_writes.insert(
+            session_id,
+            TrackedSession {
+                node_id,
+                pid,
+                state: Arc::new(tokio::sync::Mutex::new(Some(session))),
+            },
+        );
         Ok(())
     }
 
-    pub async fn get_vfs_write(
+    pub fn get_vfs_write(
         &self,
         node_id: u64,
         pid: u64,
         session_id: &str,
-    ) -> Result<Arc<tokio::sync::Mutex<VfsWriteSession>>, ClientError> {
-        let entry = {
-            let guard = self
-                .vfs_writes
-                .lock()
-                .map_err(|_| ClientError::internal("vfs write lock poisoned"))?;
-            guard.get(session_id).cloned().ok_or_else(|| {
-                ClientError::not_found(format!("unknown vfs write session '{session_id}'"))
-            })?
-        };
-        let guard = entry.lock().await;
-        if guard.node_id != node_id || guard.pid != pid {
+    ) -> Result<Arc<tokio::sync::Mutex<Option<VfsWriteSession>>>, ClientError> {
+        let guard = self
+            .maps
+            .lock()
+            .map_err(|_| ClientError::internal("streaming session lock poisoned"))?;
+        let tracked = guard.vfs_writes.get(session_id).ok_or_else(|| {
+            ClientError::not_found(format!("unknown vfs write session '{session_id}'"))
+        })?;
+        if tracked.node_id != node_id || tracked.pid != pid {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "vfs write session belongs to another process",
             ));
         }
-        drop(guard);
-        Ok(entry)
+        Ok(Arc::clone(&tracked.state))
     }
 
-    pub async fn take_vfs_write(
+    pub fn remove_vfs_write_entry(&self, session_id: &str) {
+        if let Ok(mut guard) = self.maps.lock() {
+            guard.vfs_writes.remove(session_id);
+        }
+    }
+
+    pub fn take_vfs_write(
         &self,
         node_id: u64,
         pid: u64,
         session_id: &str,
-    ) -> Result<Arc<tokio::sync::Mutex<VfsWriteSession>>, ClientError> {
-        let entry = self.get_vfs_write(node_id, pid, session_id).await?;
+    ) -> Result<Arc<tokio::sync::Mutex<Option<VfsWriteSession>>>, ClientError> {
         let mut guard = self
-            .vfs_writes
+            .maps
             .lock()
-            .map_err(|_| ClientError::internal("vfs write lock poisoned"))?;
-        guard.remove(session_id).ok_or_else(|| {
+            .map_err(|_| ClientError::internal("streaming session lock poisoned"))?;
+        let Some(tracked) = guard.vfs_writes.get(session_id) else {
+            return Err(ClientError::not_found(format!(
+                "unknown vfs write session '{session_id}'"
+            )));
+        };
+        if tracked.node_id != node_id || tracked.pid != pid {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "vfs write session belongs to another process",
+            ));
+        }
+        let removed = guard.vfs_writes.remove(session_id).ok_or_else(|| {
             ClientError::not_found(format!("unknown vfs write session '{session_id}'"))
         })?;
-        Ok(entry)
+        Ok(removed.state)
     }
 
     pub fn insert_save_as(
         &self,
         session_id: String,
+        node_id: u64,
+        pid: u64,
         session: SaveAsWriteSession,
     ) -> Result<(), ClientError> {
-        self.ensure_pid_quota(session.pid)?;
         let mut guard = self
-            .save_as_streams
+            .maps
             .lock()
-            .map_err(|_| ClientError::internal("save_as stream lock poisoned"))?;
-        guard.insert(session_id, Arc::new(tokio::sync::Mutex::new(session)));
+            .map_err(|_| ClientError::internal("streaming session lock poisoned"))?;
+        if guard.count_active_for_pid(pid) >= MAX_ACTIVE_STREAMING_SESSIONS_PER_PID {
+            return Err(ClientError::new(
+                ClientErrorCode::Conflict,
+                "too many active streaming sessions for process",
+            ));
+        }
+        guard.save_as_streams.insert(
+            session_id,
+            TrackedSession {
+                node_id,
+                pid,
+                state: Arc::new(tokio::sync::Mutex::new(Some(session))),
+            },
+        );
         Ok(())
     }
 
-    pub async fn get_save_as(
+    pub fn get_save_as(
         &self,
         node_id: u64,
         pid: u64,
         session_id: &str,
-    ) -> Result<Arc<tokio::sync::Mutex<SaveAsWriteSession>>, ClientError> {
-        let entry = {
-            let guard = self
-                .save_as_streams
-                .lock()
-                .map_err(|_| ClientError::internal("save_as stream lock poisoned"))?;
-            guard.get(session_id).cloned().ok_or_else(|| {
-                ClientError::not_found(format!("unknown save_as session '{session_id}'"))
-            })?
-        };
-        let guard = entry.lock().await;
-        if guard.node_id != node_id || guard.pid != pid {
+    ) -> Result<Arc<tokio::sync::Mutex<Option<SaveAsWriteSession>>>, ClientError> {
+        let guard = self
+            .maps
+            .lock()
+            .map_err(|_| ClientError::internal("streaming session lock poisoned"))?;
+        let tracked = guard.save_as_streams.get(session_id).ok_or_else(|| {
+            ClientError::not_found(format!("unknown save_as session '{session_id}'"))
+        })?;
+        if tracked.node_id != node_id || tracked.pid != pid {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "save_as session belongs to another process",
             ));
         }
-        drop(guard);
-        Ok(entry)
+        Ok(Arc::clone(&tracked.state))
     }
 
-    pub async fn take_save_as(
+    pub fn remove_save_as_entry(&self, session_id: &str) {
+        if let Ok(mut guard) = self.maps.lock() {
+            guard.save_as_streams.remove(session_id);
+        }
+    }
+
+    pub fn take_save_as(
         &self,
         node_id: u64,
         pid: u64,
         session_id: &str,
-    ) -> Result<Arc<tokio::sync::Mutex<SaveAsWriteSession>>, ClientError> {
-        let entry = self.get_save_as(node_id, pid, session_id).await?;
+    ) -> Result<Arc<tokio::sync::Mutex<Option<SaveAsWriteSession>>>, ClientError> {
         let mut guard = self
-            .save_as_streams
+            .maps
             .lock()
-            .map_err(|_| ClientError::internal("save_as stream lock poisoned"))?;
-        guard.remove(session_id).ok_or_else(|| {
+            .map_err(|_| ClientError::internal("streaming session lock poisoned"))?;
+        let Some(tracked) = guard.save_as_streams.get(session_id) else {
+            return Err(ClientError::not_found(format!(
+                "unknown save_as session '{session_id}'"
+            )));
+        };
+        if tracked.node_id != node_id || tracked.pid != pid {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "save_as session belongs to another process",
+            ));
+        }
+        let removed = guard.save_as_streams.remove(session_id).ok_or_else(|| {
             ClientError::not_found(format!("unknown save_as session '{session_id}'"))
         })?;
-        Ok(entry)
+        Ok(removed.state)
     }
 
     async fn abort_sessions(fabric: &Arc<dyn FabricFacade>, sessions: Vec<BlobWriteSessionId>) {
@@ -223,50 +271,45 @@ impl StreamingSessionRegistry {
         if pids.is_empty() {
             return;
         }
-        let mut session_ids = Vec::new();
-        let vfs_candidates: Vec<(String, Arc<tokio::sync::Mutex<VfsWriteSession>>)> = self
-            .vfs_writes
-            .lock()
-            .map(|g| g.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect())
-            .unwrap_or_default();
-        let mut vfs_remove = Vec::new();
-        for (id, entry) in vfs_candidates {
-            let guard = entry.lock().await;
-            if pids.contains(&guard.pid) {
-                vfs_remove.push((id, guard.target.session_id()));
-            }
-        }
-        if !vfs_remove.is_empty()
-            && let Ok(mut g) = self.vfs_writes.lock()
-        {
-            for (id, opt_sid) in vfs_remove {
-                if g.remove(&id).is_some()
-                    && let Some(sid) = opt_sid
-                {
-                    session_ids.push(sid);
-                }
-            }
-        }
+        let (vfs_removed, save_removed) = {
+            let Ok(mut guard) = self.maps.lock() else {
+                return;
+            };
+            let vfs_keys: Vec<String> = guard
+                .vfs_writes
+                .iter()
+                .filter(|(_, s)| pids.contains(&s.pid))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let vfs_removed: Vec<_> = vfs_keys
+                .into_iter()
+                .filter_map(|k| guard.vfs_writes.remove(&k).map(|t| t.state))
+                .collect();
 
-        let save_candidates: Vec<(String, Arc<tokio::sync::Mutex<SaveAsWriteSession>>)> = self
-            .save_as_streams
-            .lock()
-            .map(|g| g.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect())
-            .unwrap_or_default();
-        let mut save_remove = Vec::new();
-        for (id, entry) in save_candidates {
-            let guard = entry.lock().await;
-            if pids.contains(&guard.pid) {
-                save_remove.push((id, guard.target.stream.session_id));
+            let save_keys: Vec<String> = guard
+                .save_as_streams
+                .iter()
+                .filter(|(_, s)| pids.contains(&s.pid))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let save_removed: Vec<_> = save_keys
+                .into_iter()
+                .filter_map(|k| guard.save_as_streams.remove(&k).map(|t| t.state))
+                .collect();
+            (vfs_removed, save_removed)
+        };
+
+        let mut session_ids = Vec::new();
+        for state in vfs_removed {
+            if let Some(session) = state.lock().await.take()
+                && let Some(sid) = session.target.session_id()
+            {
+                session_ids.push(sid);
             }
         }
-        if !save_remove.is_empty()
-            && let Ok(mut g) = self.save_as_streams.lock()
-        {
-            for (id, sid) in save_remove {
-                if g.remove(&id).is_some() {
-                    session_ids.push(sid);
-                }
+        for state in save_removed {
+            if let Some(session) = state.lock().await.take() {
+                session_ids.push(session.target.stream.session_id());
             }
         }
         Self::abort_sessions(fabric, session_ids).await;
@@ -278,52 +321,63 @@ impl StreamingSessionRegistry {
         pid: u64,
         current_epoch: u64,
     ) {
-        let vfs_candidates: Vec<(String, Arc<tokio::sync::Mutex<VfsWriteSession>>)> = self
-            .vfs_writes
-            .lock()
-            .map(|g| g.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect())
-            .unwrap_or_default();
-        let mut remove_ids = Vec::new();
-        for (id, entry) in vfs_candidates {
-            let guard = entry.lock().await;
-            if guard.pid == pid && guard.target.mount_revocation_epoch() != current_epoch {
-                remove_ids.push((id, guard.target.session_id()));
-            }
-        }
+        let candidates: Vec<(String, Arc<tokio::sync::Mutex<Option<VfsWriteSession>>>)> = {
+            let Ok(guard) = self.maps.lock() else {
+                return;
+            };
+            guard
+                .vfs_writes
+                .iter()
+                .filter(|(_, s)| s.pid == pid)
+                .map(|(k, s)| (k.clone(), Arc::clone(&s.state)))
+                .collect()
+        };
         let mut session_ids = Vec::new();
-        if !remove_ids.is_empty()
-            && let Ok(mut g) = self.vfs_writes.lock()
-        {
-            for (id, opt_sid) in remove_ids {
-                if g.remove(&id).is_some()
-                    && let Some(sid) = opt_sid
+        for (id, state) in candidates {
+            let mut guard = state.lock().await;
+            let stale = guard
+                .as_ref()
+                .is_some_and(|s| s.target.mount_revocation_epoch() != current_epoch);
+            if stale {
+                if let Some(session) = guard.take()
+                    && let Some(sid) = session.target.session_id()
                 {
                     session_ids.push(sid);
                 }
+                drop(guard);
+                self.remove_vfs_write_entry(&id);
             }
         }
         Self::abort_sessions(fabric, session_ids).await;
     }
 
     pub async fn abort_all(&self, fabric: &Arc<dyn FabricFacade>) {
-        let vfs_entries: Vec<Arc<tokio::sync::Mutex<VfsWriteSession>>> = self
-            .vfs_writes
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g).into_values().collect())
-            .unwrap_or_default();
-        let save_entries: Vec<Arc<tokio::sync::Mutex<SaveAsWriteSession>>> = self
-            .save_as_streams
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g).into_values().collect())
-            .unwrap_or_default();
+        let (vfs_entries, save_entries) = {
+            let Ok(mut guard) = self.maps.lock() else {
+                return;
+            };
+            let vfs_entries: Vec<_> = std::mem::take(&mut guard.vfs_writes)
+                .into_values()
+                .map(|t| t.state)
+                .collect();
+            let save_entries: Vec<_> = std::mem::take(&mut guard.save_as_streams)
+                .into_values()
+                .map(|t| t.state)
+                .collect();
+            (vfs_entries, save_entries)
+        };
         let mut session_ids = Vec::new();
-        for entry in vfs_entries {
-            if let Some(sid) = entry.lock().await.target.session_id() {
+        for state in vfs_entries {
+            if let Some(session) = state.lock().await.take()
+                && let Some(sid) = session.target.session_id()
+            {
                 session_ids.push(sid);
             }
         }
-        for entry in save_entries {
-            session_ids.push(entry.lock().await.target.stream.session_id);
+        for state in save_entries {
+            if let Some(session) = state.lock().await.take() {
+                session_ids.push(session.target.stream.session_id());
+            }
         }
         Self::abort_sessions(fabric, session_ids).await;
     }
@@ -334,54 +388,55 @@ impl StreamingSessionRegistry {
         now_ms: u64,
         timeout_ms: u64,
     ) -> usize {
+        let (vfs_candidates, save_candidates) = {
+            let Ok(guard) = self.maps.lock() else {
+                return 0;
+            };
+            let vfs: Vec<_> = guard
+                .vfs_writes
+                .iter()
+                .map(|(k, t)| (k.clone(), Arc::clone(&t.state)))
+                .collect();
+            let save: Vec<_> = guard
+                .save_as_streams
+                .iter()
+                .map(|(k, t)| (k.clone(), Arc::clone(&t.state)))
+                .collect();
+            (vfs, save)
+        };
+
         let mut expired_count = 0_usize;
         let mut session_ids = Vec::new();
 
-        let vfs_candidates: Vec<(String, Arc<tokio::sync::Mutex<VfsWriteSession>>)> = self
-            .vfs_writes
-            .lock()
-            .map(|g| g.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect())
-            .unwrap_or_default();
-        let mut vfs_remove = Vec::new();
-        for (id, entry) in vfs_candidates {
-            let guard = entry.lock().await;
-            if now_ms.saturating_sub(guard.last_activity_ms) > timeout_ms {
-                vfs_remove.push((id, guard.target.session_id()));
-            }
-        }
-        if !vfs_remove.is_empty()
-            && let Ok(mut g) = self.vfs_writes.lock()
-        {
-            for (id, opt_sid) in vfs_remove {
-                if g.remove(&id).is_some() {
-                    if let Some(sid) = opt_sid {
+        for (id, state) in vfs_candidates {
+            let mut guard = state.lock().await;
+            let expired = guard
+                .as_ref()
+                .is_some_and(|s| now_ms.saturating_sub(s.last_activity_ms) > timeout_ms);
+            if expired {
+                if let Some(session) = guard.take() {
+                    if let Some(sid) = session.target.session_id() {
                         session_ids.push(sid);
                     }
                     expired_count = expired_count.saturating_add(1);
                 }
+                drop(guard);
+                self.remove_vfs_write_entry(&id);
             }
         }
 
-        let save_candidates: Vec<(String, Arc<tokio::sync::Mutex<SaveAsWriteSession>>)> = self
-            .save_as_streams
-            .lock()
-            .map(|g| g.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect())
-            .unwrap_or_default();
-        let mut save_remove = Vec::new();
-        for (id, entry) in save_candidates {
-            let guard = entry.lock().await;
-            if now_ms.saturating_sub(guard.last_activity_ms) > timeout_ms {
-                save_remove.push((id, guard.target.stream.session_id));
-            }
-        }
-        if !save_remove.is_empty()
-            && let Ok(mut g) = self.save_as_streams.lock()
-        {
-            for (id, sid) in save_remove {
-                if g.remove(&id).is_some() {
-                    session_ids.push(sid);
+        for (id, state) in save_candidates {
+            let mut guard = state.lock().await;
+            let expired = guard
+                .as_ref()
+                .is_some_and(|s| now_ms.saturating_sub(s.last_activity_ms) > timeout_ms);
+            if expired {
+                if let Some(session) = guard.take() {
+                    session_ids.push(session.target.stream.session_id());
                     expired_count = expired_count.saturating_add(1);
                 }
+                drop(guard);
+                self.remove_save_as_entry(&id);
             }
         }
 

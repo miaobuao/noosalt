@@ -1,46 +1,91 @@
 //! L3 -> L4 sole contract: `FabricFacade` (6 orthogonal primitive groups, LayeredKernel ).
 
+use std::collections::BTreeMap;
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 
 use bytes::Bytes;
 use node_substrate::{
-    AccessDomainId, BlobCompressionPolicy, BlobRef, BlobWriteSessionId, CanonicalSet, DeviceId,
-    DeviceRef, DomainControlId, DomainControlOp, DomainVisibility, EndpointId, GrantAudience,
-    InvitationBundleV1, InvitationId, JoinGrantState, ObjectGenesisV1, ObjectId, PairingBundleV1,
-    PairingCeremonyId, RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage,
-    RecoveryAssistBundleV1, RefScope, RetentionRef, Role, SignedRecordV1, SpaceId, SubkeyClaimV1,
-    TipsQuery, UserControlRecordV1, UserDeviceSummary, UserId, UserIdentity,
+    AccessDomainId, BlobCompressionPolicy, BlobRef, BlobWriteSessionId, BoundedCanonicalSet,
+    DeviceId, DeviceRef, DomainControlId, DomainControlOp, DomainVisibility, EndpointId,
+    GrantAudience, GrantableRole, InvitationBundleV1, InvitationId, JoinGrantState,
+    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectGenesisV1, ObjectId,
+    PairingBundleV1, PairingCeremonyId, RecordId, RecordPayloadV1, RecordPlaintextV1,
+    RecordSummaryPage, RecoveryAssistBundleV1, RefScope, RetentionRef, Role, SignedRecordV1,
+    SpaceId, SubkeyClaimV1, TipsQuery, UserControlRecordV1, UserDeviceSummary, UserId,
+    UserIdentity,
 };
 use tokio::sync::broadcast;
 
 use crate::drop::{DropBucketId, OfflineDeliveryState, UserDropPayloadV1};
 use crate::engine::FabricError;
-use crate::wire::EphemeralClass;
+use crate::wire::{EphemeralChannel, EphemeralPayload, EphemeralTarget, ObjectScope};
 
 pub type FabricFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Phase-carrying local identity status (eliminates `(unlocked: true, user: None)` and keeps
+/// `Uninitialized` distinct from an initialized `Locked` node).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NodeIdentityStatus {
+    Uninitialized,
+    Locked,
+    Unlocked { user: UserId, device: DeviceId },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FabricNodeStatus {
-    pub unlocked: bool,
-    pub user: Option<UserId>,
-    pub device: Option<DeviceId>,
+    pub identity: NodeIdentityStatus,
     pub endpoint: EndpointId,
     pub addrs: Vec<String>,
 }
 
+impl FabricNodeStatus {
+    pub const fn is_unlocked(&self) -> bool {
+        matches!(self.identity, NodeIdentityStatus::Unlocked { .. })
+    }
+
+    pub const fn user(&self) -> Option<UserId> {
+        match self.identity {
+            NodeIdentityStatus::Unlocked { user, .. } => Some(user),
+            NodeIdentityStatus::Uninitialized | NodeIdentityStatus::Locked => None,
+        }
+    }
+
+    pub const fn device(&self) -> Option<DeviceId> {
+        match self.identity {
+            NodeIdentityStatus::Unlocked { device, .. } => Some(device),
+            NodeIdentityStatus::Uninitialized | NodeIdentityStatus::Locked => None,
+        }
+    }
+}
+
+/// Phase-carrying approver pairing snapshot (eliminates dead `Challenged`, redundant `verified: bool`,
+/// and partially populated `(candidate_user, candidate_device)`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ApproverPairingPhase {
+pub enum ApproverPairingStateSnapshot {
     Offered,
-    Challenged,
-    Verified,
-    Approved,
-    Rejected,
+    Verified { candidate: DeviceRef },
+    Approved { candidate: DeviceRef },
+    Rejected { candidate: Option<DeviceRef> },
+}
+
+impl ApproverPairingStateSnapshot {
+    pub const fn is_verified(self) -> bool {
+        matches!(self, Self::Verified { .. } | Self::Approved { .. })
+    }
+
+    pub const fn candidate(self) -> Option<DeviceRef> {
+        match self {
+            Self::Offered => None,
+            Self::Verified { candidate } | Self::Approved { candidate } => Some(candidate),
+            Self::Rejected { candidate } => candidate,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnrolleePairingPhase {
-    Initialized,
     ApproverVerified,
     Enrolled,
     Rejected,
@@ -48,7 +93,6 @@ pub enum EnrolleePairingPhase {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InvitationClaimPhase {
-    Imported,
     Admitted,
     PendingHost,
     Rejected,
@@ -57,10 +101,7 @@ pub enum InvitationClaimPhase {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApproverPairingSnapshot {
     pub ceremony: PairingCeremonyId,
-    pub phase: ApproverPairingPhase,
-    pub verified: bool,
-    pub candidate_user: Option<UserId>,
-    pub candidate_device: Option<DeviceId>,
+    pub state: ApproverPairingStateSnapshot,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,10 +118,10 @@ pub struct PendingInvitationSnapshot {
     pub domain: AccessDomainId,
     pub space: Option<SpaceId>,
     pub hint_space_name: Option<String>,
-    pub role: Role,
+    pub role: GrantableRole,
     pub include_history: bool,
     pub phase: InvitationClaimPhase,
-    pub expires_at_unix_secs: Option<u64>,
+    pub expires_at_unix_secs: Option<NonZeroU64>,
     pub inviter: UserId,
 }
 
@@ -90,7 +131,6 @@ pub struct DomainInfoSnapshot {
     pub parent_domain: Option<AccessDomainId>,
     pub owner: UserId,
     pub local_role: Option<Role>,
-    pub member_count: u64,
     pub members: Vec<(UserId, Role)>,
     pub frozen: bool,
     pub parent_access_blocked: bool,
@@ -99,6 +139,12 @@ pub struct DomainInfoSnapshot {
     pub label: Option<String>,
     pub app_tag: Option<String>,
     pub crypto_ready: bool,
+}
+
+impl DomainInfoSnapshot {
+    pub fn member_count(&self) -> u64 {
+        self.members.len() as u64
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,16 +157,37 @@ pub enum DomainSyncPhase {
     SyncingBodies,
 }
 
+/// Monotonic progress counter storing `(completed, remaining)` so `done() > total()` is unrepresentable.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ProgressCounter {
+    pub completed: u64,
+    pub remaining: u64,
+}
+
+impl ProgressCounter {
+    pub const fn new(completed: u64, remaining: u64) -> Self {
+        Self {
+            completed,
+            remaining,
+        }
+    }
+
+    pub const fn done(self) -> u64 {
+        self.completed
+    }
+
+    pub const fn total(self) -> u64 {
+        self.completed.saturating_add(self.remaining)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DomainSyncProgressSnapshot {
     pub domain: AccessDomainId,
     pub phase: DomainSyncPhase,
-    pub meta_done: u64,
-    pub meta_total: u64,
-    pub files_done: u64,
-    pub files_total: u64,
-    pub bytes_done: u64,
-    pub bytes_total: u64,
+    pub meta: ProgressCounter,
+    pub files: ProgressCounter,
+    pub bytes: ProgressCounter,
 }
 
 #[derive(Clone, Debug)]
@@ -128,17 +195,18 @@ pub struct DomainGenesisSpec {
     pub domain: AccessDomainId,
     pub visibility: DomainVisibility,
     pub parent_domain: Option<AccessDomainId>,
-    pub initial_members: Vec<(UserId, Role)>,
+    /// Initial non-founder members and their grantable roles (the founder is always the local user as `Role::Owner`).
+    pub initial_members: BTreeMap<UserId, GrantableRole>,
 }
 
 #[derive(Clone, Debug)]
 pub struct AppendRecordRequest {
     pub domain: AccessDomainId,
     pub object: ObjectId,
-    pub parents: CanonicalSet<RecordId>,
+    pub parents: BoundedCanonicalSet<RecordId, { MAX_MERGEABLE_PARENTS as usize }>,
     pub subkey: Option<SubkeyClaimV1>,
     pub payload: RecordPayloadV1,
-    pub retained_refs: CanonicalSet<RetentionRef>,
+    pub retained_refs: BoundedCanonicalSet<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -153,27 +221,24 @@ pub struct OpenedRecord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AreaOfInterest {
     pub domain: AccessDomainId,
-    /// `None` = all objects in domain; `Some(set)` = bounded object subset.
-    pub objects: Option<CanonicalSet<ObjectId>>,
+    pub scope: ObjectScope,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EphemeralPublishRequest {
     pub domain: AccessDomainId,
-    pub channel: String,
-    pub class: EphemeralClass,
-    pub object: Option<ObjectId>,
-    pub payload: Vec<u8>,
+    pub channel: EphemeralChannel,
+    pub target: EphemeralTarget,
+    pub payload: EphemeralPayload,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EphemeralMessage {
     pub domain: AccessDomainId,
-    pub channel: String,
-    pub class: EphemeralClass,
-    pub object: Option<ObjectId>,
+    pub channel: EphemeralChannel,
+    pub target: EphemeralTarget,
     pub author: node_substrate::DeviceRef,
-    pub payload: Vec<u8>,
+    pub payload: EphemeralPayload,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -191,9 +256,9 @@ pub enum FabricEvent {
     DropGapDetected {
         custodian: node_substrate::EndpointId,
         bucket: DropBucketId,
-        prev_boot_epoch: u64,
-        new_boot_epoch: u64,
-        expected_seq: u64,
+        prev_boot_epoch: Option<NonZeroU64>,
+        new_boot_epoch: NonZeroU64,
+        expected_seq: NonZeroU64,
         observed_seq: u64,
     },
     DropUserPayloadReceived {
@@ -292,9 +357,9 @@ pub trait FabricFacade: Send + Sync {
         &self,
         domain: AccessDomainId,
         space: Option<SpaceId>,
-        role: Role,
+        role: GrantableRole,
         audience: GrantAudience,
-        expires_at_unix_secs: Option<u64>,
+        expires_at_unix_secs: Option<NonZeroU64>,
         hint_space_name: Option<String>,
     ) -> FabricFuture<'_, Result<(InvitationId, InvitationBundleV1), FabricError>>;
     fn claim_invitation(
@@ -330,7 +395,7 @@ pub trait FabricFacade: Send + Sync {
         domain: AccessDomainId,
         spec: ObjectGenesisV1,
         initial: Option<RecordPayloadV1>,
-        retained_refs: CanonicalSet<RetentionRef>,
+        retained_refs: BoundedCanonicalSet<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>,
     ) -> FabricFuture<'_, Result<(ObjectId, RecordId), FabricError>>;
     fn append_record(
         &self,

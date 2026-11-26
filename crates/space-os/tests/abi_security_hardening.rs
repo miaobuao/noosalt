@@ -5,6 +5,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
@@ -12,10 +13,11 @@ use node_substrate::{
     DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
 };
 use peer_fabric::{
-    AccessDomainId, BlobCompressionPolicy, CanonicalSet, FabricFacade, FabricNode, ObjectId,
-    PeerCaps, RecordPayloadV1, Role, SpaceId, StorageClass, WireValue,
+    AccessDomainId, BlobCompressionPolicy, BoundedCanonicalSet, FabricFacade, FabricNode,
+    GrantableRole, InlinePayload, ObjectId, PeerCaps, ProtocolFlags, RecordPayloadV1, SpaceId,
+    StorageClass, TipsPageLimit, WireValue,
 };
-use space_os::projectors::{DirOpV1, NodeFlags, NodeKind};
+use space_os::projectors::{DirEntryName, DirOpV1, NodeFlags, NodeKind};
 use space_os::runtime_services::manifest::{
     ApprovedMount, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ, CAP_MEMBERS_READ, CAP_NET_HTTP,
     CAP_SERVICE_BACKGROUND, CAP_WM, CONTRACT_SURFACE_DESKTOP, PKG_DESKTOP,
@@ -88,7 +90,7 @@ async fn boot_harness(
     ep_tag: u8,
 ) -> Harness {
     let user = UserIdentity::from_seed([user_seed; 32]);
-    let device = DeviceIdentity::from_seed(user.user_id, [dev_seed; 32]);
+    let device = DeviceIdentity::from_seed(user.user_id(), [dev_seed; 32]);
     let endpoint = EndpointId::from_bytes([ep_tag; 32]);
     let net = hub.register_endpoint(endpoint);
     let key = Arc::new(InMemoryKey::from_seed([ep_tag.wrapping_add(50); 32]));
@@ -106,18 +108,18 @@ async fn boot_harness(
         &user,
         0,
         UserControlOp::AuthorizeDevice {
-            device: device.device_id,
+            device: device.device_id(),
             hpke_pubkey: device.hpke_public_key(),
         },
     );
     local.apply_user_control(uc).await.expect("auth own device");
     let fabric = FabricNode::boot(
         Arc::clone(&local),
-        PeerCaps {
-            storage_class: StorageClass::Durable,
-            max_frame_bytes: 48 * 1024,
-            protocol_flags: 1,
-        },
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(48 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
     )
     .await
     .expect("boot fabric");
@@ -143,12 +145,12 @@ async fn init_space(
     h: &Harness,
     space: SpaceId,
     name: &str,
-    members: Vec<(peer_fabric::UserId, Role)>,
+    members: Vec<(peer_fabric::UserId, GrantableRole)>,
     nonce: [u8; 32],
 ) -> Result<ObjectId, SpaceOsError> {
     let domain = space.default_domain();
     let handle =
-        h.os.create_space(domain, name, "/space", members, nonce)
+        h.os.create_space(domain, name, "/space", members.into_iter().collect(), nonce)
             .await?;
     Ok(handle.root_dir)
 }
@@ -205,7 +207,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
             child_domain,
             "Private DM",
             "/child",
-            vec![],
+            BTreeMap::new(),
             [2; 32],
         )
         .await
@@ -334,7 +336,7 @@ async fn a2_reconcile_personal_bookmarks_cannot_escalate_local_grants() {
     let h = boot_harness(&hub, env, 2, 22, 2).await;
 
     // Initialize Personal Space + Team Space.
-    let personal = SpaceId::personal(h.user.user_id);
+    let personal = SpaceId::personal(h.user.user_id());
     let _p_root = init_space(&h, personal, "Personal", vec![], [10; 32])
         .await
         .expect("init personal");
@@ -733,18 +735,20 @@ async fn a4_cross_domain_dir_entry_blocked_on_walk_and_readdir() {
             domain: space_a.default_domain(),
             object: root_a,
             cursor: None,
-            limit: 16,
+            limit: TipsPageLimit::new(16).expect("limit"),
         })
         .await
         .expect("tips A");
-    let parents_a = CanonicalSet::new(tips_a.items.into_iter().map(|t| t.record_id).collect());
+    let parents_a =
+        BoundedCanonicalSet::try_new(tips_a.items().iter().map(|t| t.record_id).collect())
+            .expect("parents");
     let entry_subkey = peer_fabric::SubkeyClaimV1 {
-        owner_user: h.user.user_id,
+        owner_user: h.user.user_id(),
         nonce: [0xEE; 32],
     };
     let forged_op = DirOpV1::CreateEntry {
         entry_subkey,
-        name: "cross".to_owned(),
+        name: DirEntryName::parse("cross").expect("name"),
         target_domain: space_b.default_domain(),
         target_object: secret_ref.object,
         kind: NodeKind::File,
@@ -755,9 +759,11 @@ async fn a4_cross_domain_dir_entry_blocked_on_walk_and_readdir() {
             domain: space_a.default_domain(),
             object: root_a,
             parents: parents_a,
-            payload: RecordPayloadV1::Inline(forged_op.to_canonical_bytes()),
+            payload: RecordPayloadV1::Inline(
+                InlinePayload::new(forged_op.to_canonical_bytes()).expect("inline"),
+            ),
             subkey: Some(entry_subkey),
-            retained_refs: CanonicalSet::default(),
+            retained_refs: BoundedCanonicalSet::empty(),
         })
         .await
         .expect("append forged cross-domain dir entry");
@@ -845,10 +851,12 @@ async fn d4_strict_cas_rejects_concurrent_multi_tip_clobber_and_allows_explicit_
         .append_record(peer_fabric::AppendRecordRequest {
             domain: space.default_domain(),
             object: obj_ref.object,
-            parents: CanonicalSet::singleton(base_id),
-            payload: RecordPayloadV1::Inline(b"branch-A".to_vec()),
+            parents: BoundedCanonicalSet::singleton(base_id).expect("parents"),
+            payload: RecordPayloadV1::Inline(
+                InlinePayload::new(b"branch-A".to_vec()).expect("inline"),
+            ),
             subkey: None,
-            retained_refs: CanonicalSet::default(),
+            retained_refs: BoundedCanonicalSet::empty(),
         })
         .await
         .expect("append branch A");
@@ -857,10 +865,12 @@ async fn d4_strict_cas_rejects_concurrent_multi_tip_clobber_and_allows_explicit_
         .append_record(peer_fabric::AppendRecordRequest {
             domain: space.default_domain(),
             object: obj_ref.object,
-            parents: CanonicalSet::singleton(base_id),
-            payload: RecordPayloadV1::Inline(b"branch-B".to_vec()),
+            parents: BoundedCanonicalSet::singleton(base_id).expect("parents"),
+            payload: RecordPayloadV1::Inline(
+                InlinePayload::new(b"branch-B".to_vec()).expect("inline"),
+            ),
             subkey: None,
-            retained_refs: CanonicalSet::default(),
+            retained_refs: BoundedCanonicalSet::empty(),
         })
         .await
         .expect("append branch B");
@@ -879,7 +889,7 @@ async fn d4_strict_cas_rejects_concurrent_multi_tip_clobber_and_allows_explicit_
 
     // 2. `begin_streaming_write` with `expected_version_hex = Some(tip_a_hex)` MUST also fail!
     let Err(stream_err) = backend
-        .begin_streaming_write(&doc, Some(tip_a_hex.clone()), BlobCompressionPolicy::Off)
+        .begin_streaming_write(&doc, Some(&tip_a_hex), BlobCompressionPolicy::Off)
         .await
     else {
         panic!("streaming CAS on 2-tip object must fail");
@@ -1130,7 +1140,8 @@ async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
     let dom_b = space_b.default_domain();
 
     // Create a file in Space B
-    let file_b_payload = RecordPayloadV1::Inline(b"space-b-secret".to_vec());
+    let file_b_payload =
+        RecordPayloadV1::Inline(InlinePayload::new(b"space-b-secret".to_vec()).expect("inline"));
     let (file_b, _) = h
         .facade
         .create_object(
@@ -1138,16 +1149,14 @@ async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
             ObjectGenesisV1 {
                 type_id: TypeId::new(TYPE_CORE_FILE).expect("t"),
                 write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-                dag_policy: DagPolicy::Mergeable {
-                    max_parents_per_record: MAX_MERGEABLE_PARENTS,
-                },
+                dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dp"),
                 flags: NodeFlags::NONE.to_object_flags(),
-                creator_user: h.user.user_id,
+                creator_user: h.user.user_id(),
                 creation_nonce: [7u8; 32],
                 initial_content_root: Some(file_b_payload.content_root()),
             },
             Some(file_b_payload),
-            CanonicalSet::new(Vec::new()),
+            BoundedCanonicalSet::empty(),
         )
         .await
         .expect("create file_b");
@@ -1159,17 +1168,17 @@ async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
             domain: dom_a,
             object: root_a,
             cursor: None,
-            limit: 64,
+            limit: TipsPageLimit::new(64).expect("limit"),
         })
         .await
         .expect("tips a");
     let entry_subkey = SubkeyClaimV1 {
-        owner_user: h.user.user_id,
+        owner_user: h.user.user_id(),
         nonce: [9u8; 32],
     };
     let op = DirOpV1::CreateEntry {
         entry_subkey,
-        name: "escape".to_owned(),
+        name: DirEntryName::parse("escape").expect("name"),
         target_domain: dom_b,
         target_object: file_b,
         kind: NodeKind::File,
@@ -1179,10 +1188,15 @@ async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
         .append_record(AppendRecordRequest {
             domain: dom_a,
             object: root_a,
-            parents: CanonicalSet::new(tips_a.items.into_iter().map(|s| s.record_id).collect()),
+            parents: BoundedCanonicalSet::try_new(
+                tips_a.items().iter().map(|s| s.record_id).collect(),
+            )
+            .expect("parents"),
             subkey: Some(entry_subkey),
-            payload: RecordPayloadV1::Inline(op.to_canonical_bytes()),
-            retained_refs: CanonicalSet::new(Vec::new()),
+            payload: RecordPayloadV1::Inline(
+                InlinePayload::new(op.to_canonical_bytes()).expect("inline"),
+            ),
+            retained_refs: BoundedCanonicalSet::empty(),
         })
         .await
         .expect("append cross-domain link");
@@ -1245,7 +1259,7 @@ async fn personal_scope_widening_and_desktop_binding_isolation() {
     let h = boot_harness(&hub, env, 42, 142, 42).await;
     let space_a = SpaceId::from_bytes([0xA2; 32]);
     let space_b = SpaceId::from_bytes([0xB3; 32]);
-    let personal = SpaceId::personal(h.user.user_id);
+    let personal = SpaceId::personal(h.user.user_id());
     let _ = init_space(&h, personal, "Personal", vec![], [40; 32])
         .await
         .expect("personal");
@@ -1568,7 +1582,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
         .await
         .expect("begin dup");
     h.facade
-        .write_blob_chunk(dup_target.session_id, b"123".to_vec().into())
+        .write_blob_chunk(dup_target.session_id(), b"123".to_vec().into())
         .await
         .expect("chunk");
     backend
@@ -1576,7 +1590,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
         .await
         .expect("concurrent create");
     let dup_err = backend
-        .commit_streaming_write(&dup_target)
+        .commit_streaming_write(dup_target)
         .await
         .expect_err("raced new-file streaming commit must fail with AlreadyExists");
     assert_eq!(dup_err, VfsError::AlreadyExists);
@@ -1587,7 +1601,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
         Arc::clone(&h.facade),
         obj_ref.domain,
         obj_ref.object,
-        "secret.bin".to_owned(),
+        space_vfs::VfsSegment::parse("secret.bin").expect("seg"),
         true,
     );
     let large_compressible = vec![b'B'; 65_536];
@@ -1605,15 +1619,15 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
         .iter()
         .find(|r| hex::encode(r.record_id.as_bytes()) == v2)
         .expect("v2 record");
-    match &v2_rec.plaintext.body {
+    match v2_rec.plaintext.body() {
         peer_fabric::RecordBodyV1::Append {
             payload: RecordPayloadV1::External(blob_ref),
         } => {
             assert!(
-                blob_ref.total_physical_length >= blob_ref.total_logical_length,
+                blob_ref.total_physical_length() >= blob_ref.total_logical_length(),
                 "NO_COMPRESS file must remain uncompressed on SpaceResourceBackend::merge_write (physical={}, logical={})",
-                blob_ref.total_physical_length,
-                blob_ref.total_logical_length,
+                blob_ref.total_physical_length(),
+                blob_ref.total_logical_length(),
             );
         }
         other => panic!("expected External BlobRef for 64 KiB payload, got {other:?}"),

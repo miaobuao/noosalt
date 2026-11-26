@@ -1,18 +1,21 @@
 //! L1 `CausalObject`, `SignedRecordV1` DAG, O(1) Self-Certified `SubkeyClaimV1`,
 //! Strict `WritePolicy <-> RefScope` Bijection, Immutable `NO_COMPRESSION`,
-//! Native Same-Scope Parent Supersession, 6-State Admission (`Kernel::accept_record`),
+//! Native Same-Scope Parent Supersession, Admission (`Kernel::accept_record`),
 //! Domain-Agnostic `RetentionPin` (Fail-Closed Monotonic TTL), `ObjectLease`,
 //! and Resumable Step-Bounded Conservative GC with Generation Verification
 //!.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::{NonZeroU8, NonZeroU16};
+use std::ops::Deref;
 
 use protocol_core::{
-    AccessDomainId, AeadBox, BlobChunkId, BlobCompressionV1, CanonicalSet, ContentHash,
-    DecodeError, Decoder, DeviceRef, DomainControlId, Ed25519Signature, Encoder, GroupId, ObjectId,
-    ObjectNonce, PhaseSecret, RecordId, SchemaVersion, StorageEpoch, SubkeyId, TypeId, UserId,
-    WireValue, WriteGrantId, aead_decrypt, aead_encrypt, derive_content_hash, derive_object_id,
-    derive_record_aad, derive_record_id, derive_record_sig_msg, derive_subkey_id, verify_ed25519,
+    AccessDomainId, AeadBox, BlobChunkId, BlobCompressionV1, BoundedCanonicalSet, CanonicalSet,
+    ContentHash, DecodeError, Decoder, DeviceRef, DomainControlId, Ed25519Signature, Encoder,
+    GroupId, ObjectId, ObjectNonce, PhaseSecret, RecordId, SchemaVersion, StorageEpoch, SubkeyId,
+    TypeId, UserId, WireValue, WriteGrantId, aead_decrypt, aead_encrypt, derive_content_hash,
+    derive_object_id, derive_record_aad, derive_record_id, derive_record_sig_msg, derive_subkey_id,
+    verify_ed25519,
 };
 
 use crate::blob::BlobRef;
@@ -27,8 +30,9 @@ pub const MAX_LOG_PARENTS: u8 = 8;
 
 const PURPOSE_SIGNED_RECORD: &[u8] = b"noosalt/signed-record/v1";
 
+/// Validated object-level immutable flags (rejects unknown reserved bits on construction & decode).
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-pub struct ObjectFlags(pub u8);
+pub struct ObjectFlags(u8);
 
 impl ObjectFlags {
     pub const NONE: Self = Self(0);
@@ -36,6 +40,22 @@ impl ObjectFlags {
     pub const NO_ARCHIVE: Self = Self(0x04);
     /// Maps to L4 `VfsNodeFlags::NO_COMPRESS`: immutably forbids compressed Blob chunks on this object.
     pub const NO_COMPRESSION: Self = Self(0x08);
+    pub const VALID_MASK: u8 = Self::NO_ARCHIVE.0 | Self::NO_COMPRESSION.0;
+
+    pub const fn from_bits(bits: u8) -> Result<Self, DecodeError> {
+        if bits & !Self::VALID_MASK != 0 {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self(bits))
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
 
     pub const fn contains(self, flag: Self) -> bool {
         (self.0 & flag.0) == flag.0
@@ -50,7 +70,7 @@ impl WireValue for ObjectFlags {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         let raw = decoder.unsigned()?;
         let bits = u8::try_from(raw).map_err(|_| DecodeError::InvalidValue)?;
-        Ok(Self(bits))
+        Self::from_bits(bits)
     }
 }
 
@@ -134,19 +154,79 @@ impl WireValue for WritePolicy {
     }
 }
 
+/// Validated parent cap (`1..=MAX_MERGEABLE_PARENTS`) for `DagPolicy::Mergeable`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct MergeableParentCap(NonZeroU16);
+
+impl MergeableParentCap {
+    pub const fn new(raw: u16) -> Result<Self, DecodeError> {
+        let Some(nz) = NonZeroU16::new(raw) else {
+            return Err(DecodeError::InvalidValue);
+        };
+        if nz.get() > MAX_MERGEABLE_PARENTS {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self(nz))
+    }
+
+    pub const fn get(self) -> u16 {
+        self.0.get()
+    }
+}
+
+/// Validated parent cap (`1..=MAX_LOG_PARENTS`) for `DagPolicy::AuthorChained`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct LogParentCap(NonZeroU8);
+
+impl LogParentCap {
+    pub const fn new(raw: u8) -> Result<Self, DecodeError> {
+        let Some(nz) = NonZeroU8::new(raw) else {
+            return Err(DecodeError::InvalidValue);
+        };
+        if nz.get() > MAX_LOG_PARENTS {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self(nz))
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0.get()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DagPolicy {
-    Mergeable { max_parents_per_record: u16 },
-    AuthorChained { max_parents: u8 },
+    Mergeable {
+        max_parents_per_record: MergeableParentCap,
+    },
+    AuthorChained {
+        max_parents: LogParentCap,
+    },
 }
 
 impl DagPolicy {
+    pub const fn mergeable(max_parents_per_record: u16) -> Result<Self, DecodeError> {
+        match MergeableParentCap::new(max_parents_per_record) {
+            Ok(cap) => Ok(Self::Mergeable {
+                max_parents_per_record: cap,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub const fn author_chained(max_parents: u8) -> Result<Self, DecodeError> {
+        match LogParentCap::new(max_parents) {
+            Ok(cap) => Ok(Self::AuthorChained { max_parents: cap }),
+            Err(e) => Err(e),
+        }
+    }
+
     pub const fn max_parents(self) -> usize {
         match self {
             Self::Mergeable {
                 max_parents_per_record,
-            } => max_parents_per_record as usize,
-            Self::AuthorChained { max_parents } => max_parents as usize,
+            } => max_parents_per_record.get() as usize,
+            Self::AuthorChained { max_parents } => max_parents.get() as usize,
         }
     }
 }
@@ -159,11 +239,11 @@ impl WireValue for DagPolicy {
                 max_parents_per_record,
             } => {
                 encoder.unsigned(0);
-                encoder.unsigned(u64::from(*max_parents_per_record));
+                encoder.unsigned(u64::from(max_parents_per_record.get()));
             }
             Self::AuthorChained { max_parents } => {
                 encoder.unsigned(1);
-                encoder.unsigned(u64::from(*max_parents));
+                encoder.unsigned(u64::from(max_parents.get()));
             }
         }
     }
@@ -174,20 +254,12 @@ impl WireValue for DagPolicy {
             0 => {
                 let raw = decoder.unsigned()?;
                 let cap = u16::try_from(raw).map_err(|_| DecodeError::InvalidValue)?;
-                if cap == 0 || cap > MAX_MERGEABLE_PARENTS {
-                    return Err(DecodeError::InvalidValue);
-                }
-                Ok(Self::Mergeable {
-                    max_parents_per_record: cap,
-                })
+                Self::mergeable(cap)
             }
             1 => {
                 let raw = decoder.unsigned()?;
                 let cap = u8::try_from(raw).map_err(|_| DecodeError::InvalidValue)?;
-                if cap == 0 || cap > MAX_LOG_PARENTS {
-                    return Err(DecodeError::InvalidValue);
-                }
-                Ok(Self::AuthorChained { max_parents: cap })
+                Self::author_chained(cap)
             }
             _ => Err(DecodeError::InvalidValue),
         }
@@ -314,9 +386,56 @@ pub enum RefScope {
     Subkey(SubkeyId),
 }
 
+/// Validated non-empty inline record payload (`1..=MAX_INLINE_RECORD_BYTES`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InlinePayload(Vec<u8>);
+
+impl InlinePayload {
+    pub fn new(bytes: Vec<u8>) -> Result<Self, KernelError> {
+        if bytes.is_empty() || bytes.len() > MAX_INLINE_RECORD_BYTES {
+            return Err(KernelError::PayloadTooLarge);
+        }
+        Ok(Self(bytes))
+    }
+
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, KernelError> {
+        Self::new(bytes.to_vec())
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl Deref for InlinePayload {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for InlinePayload {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RecordPayloadV1 {
-    Inline(Vec<u8>),
+    Inline(InlinePayload),
     External(BlobRef),
 }
 
@@ -327,14 +446,9 @@ impl RecordPayloadV1 {
 
     pub fn validate(&self, domain: AccessDomainId) -> Result<(), KernelError> {
         match self {
-            Self::Inline(bytes) => {
-                if bytes.is_empty() || bytes.len() > MAX_INLINE_RECORD_BYTES {
-                    return Err(KernelError::PayloadTooLarge);
-                }
-                Ok(())
-            }
+            Self::Inline(_) => Ok(()),
             Self::External(blob) => {
-                if blob.domain != domain {
+                if blob.domain() != domain {
                     return Err(KernelError::CrossDomainBlobForbidden);
                 }
                 blob.validate()
@@ -349,7 +463,7 @@ impl WireValue for RecordPayloadV1 {
             Self::Inline(bytes) => {
                 encoder.array(2);
                 encoder.unsigned(0);
-                encoder.bytes(bytes);
+                encoder.bytes(bytes.as_slice());
             }
             Self::External(blob) => {
                 encoder.array(2);
@@ -362,9 +476,13 @@ impl WireValue for RecordPayloadV1 {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         decoder.array(2)?;
         match decoder.unsigned()? {
-            0 => Ok(Self::Inline(
-                decoder.bounded_bytes(MAX_INLINE_RECORD_BYTES)?,
-            )),
+            0 => {
+                let bytes = decoder.bounded_bytes(MAX_INLINE_RECORD_BYTES)?;
+                if bytes.is_empty() {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::Inline(InlinePayload(bytes)))
+            }
             1 => Ok(Self::External(BlobRef::decode(decoder)?)),
             _ => Err(DecodeError::InvalidValue),
         }
@@ -418,13 +536,107 @@ impl WireValue for RecordBodyV1 {
     }
 }
 
+/// Self-consistent decrypted record plaintext: guarantees `content_root`, `subkey`,
+/// `initial_content_root`, `External` payload retention, and `NO_COMPRESSION` genesis invariants
+/// at construction AND wire decode time.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordPlaintextV1 {
-    pub storage_epoch: StorageEpoch,
-    pub subkey: Option<SubkeyClaimV1>,
-    pub content_root: ContentHash,
-    pub body: RecordBodyV1,
-    pub retained_refs: CanonicalSet<RetentionRef>,
+    storage_epoch: StorageEpoch,
+    subkey: Option<SubkeyClaimV1>,
+    content_root: ContentHash,
+    body: RecordBodyV1,
+    retained_refs: BoundedCanonicalSet<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>,
+}
+
+impl RecordPlaintextV1 {
+    pub fn genesis(
+        storage_epoch: StorageEpoch,
+        spec: ObjectGenesisV1,
+        initial_payload: Option<RecordPayloadV1>,
+        retained_refs: BoundedCanonicalSet<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>,
+    ) -> Result<Self, KernelError> {
+        if matches!(spec.write_policy, WritePolicy::SubkeyAuthorOnly { .. })
+            && (!retained_refs.is_empty()
+                || matches!(initial_payload, Some(RecordPayloadV1::External(_))))
+        {
+            return Err(KernelError::SubkeyGenesisRefsForbidden);
+        }
+        let content_root = match &initial_payload {
+            Some(payload) => {
+                let root = payload.content_root();
+                if spec.initial_content_root != Some(root) {
+                    return Err(KernelError::ContentRootMismatch);
+                }
+                root
+            }
+            None => {
+                if spec.initial_content_root.is_some() {
+                    return Err(KernelError::ContentRootMismatch);
+                }
+                derive_content_hash(b"")
+            }
+        };
+        validate_external_payload_retention(initial_payload.as_ref(), retained_refs.as_slice())?;
+        validate_genesis_retention_refs(initial_payload.as_ref(), retained_refs.as_slice())?;
+        validate_no_compression_flag(
+            spec.flags,
+            initial_payload.as_ref(),
+            retained_refs.as_slice(),
+        )?;
+        Ok(Self {
+            storage_epoch,
+            subkey: None,
+            content_root,
+            body: RecordBodyV1::Genesis {
+                spec,
+                initial_payload,
+            },
+            retained_refs,
+        })
+    }
+
+    pub fn append(
+        storage_epoch: StorageEpoch,
+        subkey: Option<SubkeyClaimV1>,
+        payload: RecordPayloadV1,
+        retained_refs: BoundedCanonicalSet<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>,
+    ) -> Result<Self, KernelError> {
+        let content_root = payload.content_root();
+        validate_external_payload_retention(Some(&payload), retained_refs.as_slice())?;
+        Ok(Self {
+            storage_epoch,
+            subkey,
+            content_root,
+            body: RecordBodyV1::Append { payload },
+            retained_refs,
+        })
+    }
+
+    pub const fn storage_epoch(&self) -> StorageEpoch {
+        self.storage_epoch
+    }
+
+    pub const fn subkey(&self) -> Option<SubkeyClaimV1> {
+        self.subkey
+    }
+
+    pub const fn content_root(&self) -> ContentHash {
+        self.content_root
+    }
+
+    pub const fn body(&self) -> &RecordBodyV1 {
+        &self.body
+    }
+
+    pub const fn retained_refs(
+        &self,
+    ) -> &BoundedCanonicalSet<RetentionRef, MAX_RETAINED_REFS_PER_RECORD> {
+        &self.retained_refs
+    }
+
+    pub fn into_body(self) -> RecordBodyV1 {
+        self.body
+    }
 }
 
 impl WireValue for RecordPlaintextV1 {
@@ -441,12 +653,72 @@ impl WireValue for RecordPlaintextV1 {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         decoder.array(6)?;
         SchemaVersion::decode(decoder)?;
+        let storage_epoch = StorageEpoch::decode(decoder)?;
+        let subkey: Option<SubkeyClaimV1> = decoder.option()?;
+        let content_root = ContentHash::decode(decoder)?;
+        let body = RecordBodyV1::decode(decoder)?;
+        let retained_refs =
+            BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::decode(decoder)?;
+        match &body {
+            RecordBodyV1::Genesis {
+                spec,
+                initial_payload,
+            } => {
+                if subkey.is_some() {
+                    return Err(DecodeError::InvalidValue);
+                }
+                if matches!(spec.write_policy, WritePolicy::SubkeyAuthorOnly { .. })
+                    && (!retained_refs.is_empty()
+                        || matches!(initial_payload, Some(RecordPayloadV1::External(_))))
+                {
+                    return Err(DecodeError::InvalidValue);
+                }
+                match initial_payload {
+                    Some(payload) => {
+                        let expected = payload.content_root();
+                        if spec.initial_content_root != Some(expected) || content_root != expected {
+                            return Err(DecodeError::InvalidValue);
+                        }
+                    }
+                    None => {
+                        if spec.initial_content_root.is_some()
+                            || content_root != derive_content_hash(b"")
+                        {
+                            return Err(DecodeError::InvalidValue);
+                        }
+                    }
+                }
+                validate_external_payload_retention(
+                    initial_payload.as_ref(),
+                    retained_refs.as_slice(),
+                )
+                .map_err(|_| DecodeError::InvalidValue)?;
+                validate_genesis_retention_refs(
+                    initial_payload.as_ref(),
+                    retained_refs.as_slice(),
+                )
+                .map_err(|_| DecodeError::InvalidValue)?;
+                validate_no_compression_flag(
+                    spec.flags,
+                    initial_payload.as_ref(),
+                    retained_refs.as_slice(),
+                )
+                .map_err(|_| DecodeError::InvalidValue)?;
+            }
+            RecordBodyV1::Append { payload } => {
+                if payload.content_root() != content_root {
+                    return Err(DecodeError::InvalidValue);
+                }
+                validate_external_payload_retention(Some(payload), retained_refs.as_slice())
+                    .map_err(|_| DecodeError::InvalidValue)?;
+            }
+        }
         Ok(Self {
-            storage_epoch: StorageEpoch::decode(decoder)?,
-            subkey: decoder.option()?,
-            content_root: ContentHash::decode(decoder)?,
-            body: RecordBodyV1::decode(decoder)?,
-            retained_refs: CanonicalSet::decode_bounded(decoder, MAX_RETAINED_REFS_PER_RECORD)?,
+            storage_epoch,
+            subkey,
+            content_root,
+            body,
+            retained_refs,
         })
     }
 }
@@ -457,7 +729,7 @@ pub struct RecordContextV1 {
     pub object: ObjectId,
     pub author: DeviceRef,
     pub policy_phase: DomainControlId,
-    pub parents: CanonicalSet<RecordId>,
+    pub parents: BoundedCanonicalSet<RecordId, { MAX_MERGEABLE_PARENTS as usize }>,
     pub write_grant: Option<WriteGrantId>,
 }
 
@@ -481,7 +753,7 @@ impl WireValue for RecordContextV1 {
             object: ObjectId::decode(decoder)?,
             author: DeviceRef::decode(decoder)?,
             policy_phase: DomainControlId::decode(decoder)?,
-            parents: CanonicalSet::decode_bounded(decoder, usize::from(MAX_MERGEABLE_PARENTS))?,
+            parents: BoundedCanonicalSet::decode(decoder)?,
             write_grant: decoder.option()?,
         })
     }
@@ -502,13 +774,16 @@ impl SignedRecordV1 {
         nonce: ObjectNonce,
         signer: &DeviceIdentity,
     ) -> Result<Self, KernelError> {
+        if context.author != signer.device_ref() {
+            return Err(KernelError::Unauthorized);
+        }
         let context_bytes = context.to_canonical_bytes();
         let aad = derive_record_aad(&context_bytes);
         let plain_bytes = plaintext.to_canonical_bytes();
         let ciphertext = aead_encrypt(phase_secret.as_key(), nonce, &aad, &plain_bytes)?;
         let ct_bytes = ciphertext.to_canonical_bytes();
         let sig_msg = derive_record_sig_msg(&context_bytes, &ct_bytes);
-        let signature = signer.signing_key.sign(PURPOSE_SIGNED_RECORD, &sig_msg);
+        let signature = signer.sign(PURPOSE_SIGNED_RECORD, &sig_msg);
         Ok(Self {
             context,
             ciphertext,
@@ -525,7 +800,7 @@ impl SignedRecordV1 {
         let ct_bytes = self.ciphertext.to_canonical_bytes();
         let sig_msg = derive_record_sig_msg(&context_bytes, &ct_bytes);
         verify_ed25519(
-            self.context.author.device.as_bytes(),
+            &self.context.author.device,
             PURPOSE_SIGNED_RECORD,
             &sig_msg,
             &self.signature,
@@ -572,22 +847,76 @@ pub enum AdmissionOrigin {
     Remote,
 }
 
+/// Exact kernel admission state for every tracked `RecordId`.
+/// Carries `(domain, policy_phase)` inline inside `PendingDependency` so pending metadata
+/// can never leak or desynchronize from admission status.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InboundState {
-    ReceivedCiphertext,
-    DurablyStaged,
-    OuterAuthenticated,
-    PendingDependency,
+pub enum RecordAdmissionState {
+    PendingDependency {
+        domain: AccessDomainId,
+        policy_phase: DomainControlId,
+    },
     DeterministicallyRejected,
     Admitted,
 }
 
+/// Closed set of reasons a locally-authored record is diverted to `LocalWorkRoot`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum LocalWorkReason {
+    ClosedPhase = 1,
+    DomainFrozen = 2,
+    PreRotationBarrierActive = 3,
+}
+
+impl LocalWorkReason {
+    pub const fn as_kernel_error(self) -> KernelError {
+        match self {
+            Self::ClosedPhase => KernelError::ClosedPhase,
+            Self::DomainFrozen => KernelError::DomainFrozen,
+            Self::PreRotationBarrierActive => KernelError::PreRotationBarrierActive,
+        }
+    }
+
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_code(code: u8) -> Result<Self, DecodeError> {
+        match code {
+            1 => Ok(Self::ClosedPhase),
+            2 => Ok(Self::DomainFrozen),
+            3 => Ok(Self::PreRotationBarrierActive),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+impl WireValue for LocalWorkReason {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(u64::from(self.code()));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let code = u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        Self::from_code(code)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalWorkEntry {
-    pub domain: AccessDomainId,
-    pub object: ObjectId,
-    pub reason: KernelError,
+    pub reason: LocalWorkReason,
     pub record: SignedRecordV1,
+}
+
+impl LocalWorkEntry {
+    pub const fn domain(&self) -> AccessDomainId {
+        self.record.context.domain
+    }
+
+    pub const fn object(&self) -> ObjectId {
+        self.record.context.object
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -609,18 +938,63 @@ pub enum AcceptOutcome {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObjectState {
-    pub domain: AccessDomainId,
-    pub object: ObjectId,
-    pub genesis: ObjectGenesisV1,
-    pub genesis_record_ids: BTreeSet<RecordId>,
-    pub admitted_records: BTreeMap<RecordId, (SignedRecordV1, RecordPlaintextV1, RefScope)>,
-    pub tips: BTreeSet<RecordId>,
-    pub causal_height: BTreeMap<RecordId, u64>,
+    domain: AccessDomainId,
+    object: ObjectId,
+    genesis: ObjectGenesisV1,
+    genesis_record_ids: BTreeSet<RecordId>,
+    admitted_records: BTreeMap<RecordId, (SignedRecordV1, RecordPlaintextV1, RefScope)>,
+    tips: BTreeSet<RecordId>,
+    causal_height: BTreeMap<RecordId, u64>,
     /// Native L1 Same-Scope active retained refs: `(scope, record_id) -> retained_refs`.
-    pub active_refs: BTreeMap<(RefScope, RecordId), Vec<RetentionRef>>,
+    active_refs: BTreeMap<(RefScope, RecordId), Vec<RetentionRef>>,
 }
 
 impl ObjectState {
+    pub const fn domain(&self) -> AccessDomainId {
+        self.domain
+    }
+
+    pub const fn object(&self) -> ObjectId {
+        self.object
+    }
+
+    pub const fn genesis(&self) -> &ObjectGenesisV1 {
+        &self.genesis
+    }
+
+    pub const fn genesis_record_ids(&self) -> &BTreeSet<RecordId> {
+        &self.genesis_record_ids
+    }
+
+    pub const fn admitted_records(
+        &self,
+    ) -> &BTreeMap<RecordId, (SignedRecordV1, RecordPlaintextV1, RefScope)> {
+        &self.admitted_records
+    }
+
+    pub fn admitted_record(
+        &self,
+        rid: RecordId,
+    ) -> Option<&(SignedRecordV1, RecordPlaintextV1, RefScope)> {
+        self.admitted_records.get(&rid)
+    }
+
+    pub const fn tips(&self) -> &BTreeSet<RecordId> {
+        &self.tips
+    }
+
+    pub fn causal_height(&self, rid: RecordId) -> Option<u64> {
+        self.causal_height.get(&rid).copied()
+    }
+
+    pub const fn causal_heights(&self) -> &BTreeMap<RecordId, u64> {
+        &self.causal_height
+    }
+
+    pub const fn active_refs(&self) -> &BTreeMap<(RefScope, RecordId), Vec<RetentionRef>> {
+        &self.active_refs
+    }
+
     pub fn live_causal_refs(&self) -> BTreeSet<RetentionRef> {
         let mut out = BTreeSet::new();
         for refs in self.active_refs.values() {
@@ -676,7 +1050,6 @@ impl ObjectState {
                 })
                 .collect();
             if ready.is_empty() {
-                // Defensive break against malformed cycles (impossible in valid DAGs).
                 ordered.extend(remaining.iter().copied());
                 break;
             }
@@ -691,13 +1064,13 @@ impl ObjectState {
             let Some((rec, pt, scope)) = self.admitted_records.get(&rid) else {
                 continue;
             };
-            let is_genesis = matches!(pt.body, RecordBodyV1::Genesis { .. });
+            let is_genesis = matches!(pt.body(), RecordBodyV1::Genesis { .. });
             let same_domain_refs: Vec<RetentionRef> = pt
-                .retained_refs
+                .retained_refs()
                 .iter()
                 .filter(|r| match r {
                     RetentionRef::Object { domain: d, .. } => *d == self.domain,
-                    RetentionRef::Blob(b) => b.domain == self.domain,
+                    RetentionRef::Blob(b) => b.domain() == self.domain,
                 })
                 .cloned()
                 .collect();
@@ -787,14 +1160,19 @@ pub struct ObjectLease {
     pub chunks: BTreeSet<BlobChunkId>,
 }
 
+/// Phase-carrying conservative GC mark state (makes `(initialized: false, completed: true)` unrepresentable).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct GcMarkCheckpoint {
-    pub start_generation: u64,
-    pub worklist: Vec<(AccessDomainId, ObjectId)>,
-    pub visited_objects: BTreeSet<(AccessDomainId, ObjectId)>,
-    pub visited_chunks: BTreeSet<BlobChunkId>,
-    pub initialized: bool,
-    pub completed: bool,
+pub enum GcMarkState {
+    #[default]
+    Idle,
+    Marking {
+        worklist: Vec<(AccessDomainId, ObjectId)>,
+        visited_objects: BTreeSet<(AccessDomainId, ObjectId)>,
+        visited_chunks: BTreeSet<BlobChunkId>,
+    },
+    Completed {
+        visited_chunks: BTreeSet<BlobChunkId>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -809,7 +1187,6 @@ pub enum GcStepOutcome {
     },
 }
 
-/// Pure checks extracted for reuse by `Kernel::accept_record` and Kani proofs.
 /// Pure RBAC decision predicate for `BaseWritePolicy`.
 /// Shared directly between production admission / `EditDelta` checks and Kani symbolic verification.
 pub const fn evaluate_base_write_policy(
@@ -841,7 +1218,7 @@ pub const fn merge_retention_pin_ttl(existing_remaining_ms: u64, incoming_ttl_ms
 
 pub fn validate_external_payload_retention(
     payload: Option<&RecordPayloadV1>,
-    retained_refs: &CanonicalSet<RetentionRef>,
+    retained_refs: &[RetentionRef],
 ) -> Result<(), KernelError> {
     if let Some(RecordPayloadV1::External(blob)) = payload
         && !retained_refs
@@ -853,28 +1230,53 @@ pub fn validate_external_payload_retention(
     Ok(())
 }
 
+/// P0-1 exact equality binding Genesis `retained_refs` to `ObjectGenesisV1.initial_content_root`:
+/// - `Genesis(None)` / `Genesis(Some(Inline(_)))` => `retained_refs == {}`
+/// - `Genesis(Some(External(blob)))` => `retained_refs == { RetentionRef::Blob(blob) }`
+/// Guarantees all legal encapsulations of the same `ObjectId` declare identical initial refs.
+pub fn validate_genesis_retention_refs(
+    initial_payload: Option<&RecordPayloadV1>,
+    retained_refs: &[RetentionRef],
+) -> Result<(), KernelError> {
+    match initial_payload {
+        None | Some(RecordPayloadV1::Inline(_)) => {
+            if !retained_refs.is_empty() {
+                return Err(KernelError::InvalidGenesisRetentionRefs);
+            }
+        }
+        Some(RecordPayloadV1::External(blob)) => {
+            if retained_refs.len() != 1
+                || !matches!(&retained_refs[0], RetentionRef::Blob(b) if b == blob)
+            {
+                return Err(KernelError::InvalidGenesisRetentionRefs);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_no_compression_flag(
     flags: ObjectFlags,
     payload: Option<&RecordPayloadV1>,
-    retained_refs: &CanonicalSet<RetentionRef>,
+    retained_refs: &[RetentionRef],
 ) -> Result<(), KernelError> {
     if !flags.contains(ObjectFlags::NO_COMPRESSION) {
         return Ok(());
     }
     if let Some(RecordPayloadV1::External(blob)) = payload
         && blob
-            .chunks
+            .chunks()
             .iter()
-            .any(|c| c.compression != BlobCompressionV1::None)
+            .any(|c| c.compression() != BlobCompressionV1::None)
     {
         return Err(KernelError::CompressionForbiddenForObject);
     }
     for r in retained_refs.iter() {
         if let RetentionRef::Blob(blob) = r
             && blob
-                .chunks
+                .chunks()
                 .iter()
-                .any(|c| c.compression != BlobCompressionV1::None)
+                .any(|c| c.compression() != BlobCompressionV1::None)
         {
             return Err(KernelError::CompressionForbiddenForObject);
         }
@@ -885,25 +1287,159 @@ pub fn validate_no_compression_flag(
 /// 100% pure synchronous L1 Security Kernel.
 #[derive(Clone, Default)]
 pub struct Kernel {
-    pub users: BTreeMap<UserId, UserControlState>,
-    pub domains: BTreeMap<AccessDomainId, DomainState>,
-    pub phase_secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret>,
-    pub objects: BTreeMap<(AccessDomainId, ObjectId), ObjectState>,
-    pub record_states: BTreeMap<RecordId, InboundState>,
-    /// Tracks `(domain, policy_phase)` for live `PendingDependency` records so sealing a phase
-    /// prunes obsolete pending entries and prevents permanent GC paralysis (P1-2).
-    pub pending_dep_meta: BTreeMap<RecordId, (AccessDomainId, DomainControlId)>,
-    pub local_works: Vec<LocalWorkEntry>,
-    pub retention_pins: BTreeMap<RecordId, RetentionPin>,
-    pub history_retained_chunks: BTreeSet<BlobChunkId>,
-    pub object_leases: BTreeMap<LeaseId, ObjectLease>,
-    pub next_lease_id: u64,
+    users: BTreeMap<UserId, UserControlState>,
+    domains: BTreeMap<AccessDomainId, DomainState>,
+    phase_secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret>,
+    objects: BTreeMap<(AccessDomainId, ObjectId), ObjectState>,
+    record_states: BTreeMap<RecordId, RecordAdmissionState>,
+    local_works: Vec<LocalWorkEntry>,
+    retention_pins: BTreeMap<RecordId, RetentionPin>,
+    history_retained_chunks: BTreeSet<BlobChunkId>,
+    object_leases: BTreeMap<LeaseId, ObjectLease>,
+    next_lease_id: u64,
     /// Monotonic generation bumped on ANY addition/mutation to retention roots (P0-1).
-    pub retention_root_generation: u64,
-    pub gc_checkpoint: GcMarkCheckpoint,
+    retention_root_generation: u64,
+    gc_state: GcMarkState,
 }
 
 impl Kernel {
+    pub const fn users(&self) -> &BTreeMap<UserId, UserControlState> {
+        &self.users
+    }
+
+    pub fn user(&self, user: UserId) -> Option<&UserControlState> {
+        self.users.get(&user)
+    }
+
+    pub const fn domains(&self) -> &BTreeMap<AccessDomainId, DomainState> {
+        &self.domains
+    }
+
+    pub fn domain(&self, domain: AccessDomainId) -> Option<&DomainState> {
+        self.domains.get(&domain)
+    }
+
+    pub const fn phase_secrets(&self) -> &BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret> {
+        &self.phase_secrets
+    }
+
+    pub fn phase_secret(
+        &self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+    ) -> Option<&PhaseSecret> {
+        self.phase_secrets.get(&(domain, phase))
+    }
+
+    pub const fn objects(&self) -> &BTreeMap<(AccessDomainId, ObjectId), ObjectState> {
+        &self.objects
+    }
+
+    pub fn object(&self, domain: AccessDomainId, object: ObjectId) -> Option<&ObjectState> {
+        self.objects.get(&(domain, object))
+    }
+
+    pub fn record_state(&self, rid: RecordId) -> Option<RecordAdmissionState> {
+        self.record_states.get(&rid).copied()
+    }
+
+    pub fn has_pending_dependencies(&self) -> bool {
+        self.record_states
+            .values()
+            .any(|s| matches!(s, RecordAdmissionState::PendingDependency { .. }))
+    }
+
+    pub fn local_works(&self) -> &[LocalWorkEntry] {
+        &self.local_works
+    }
+
+    pub const fn retention_pins(&self) -> &BTreeMap<RecordId, RetentionPin> {
+        &self.retention_pins
+    }
+
+    pub const fn history_retained_chunks(&self) -> &BTreeSet<BlobChunkId> {
+        &self.history_retained_chunks
+    }
+
+    pub const fn object_leases(&self) -> &BTreeMap<LeaseId, ObjectLease> {
+        &self.object_leases
+    }
+
+    pub const fn retention_root_generation(&self) -> u64 {
+        self.retention_root_generation
+    }
+
+    pub fn restore_local_work(&mut self, entry: LocalWorkEntry) {
+        self.local_works.push(entry);
+        self.bump_retention_gen();
+    }
+
+    pub fn insert_history_retained_chunk(&mut self, chunk_id: BlobChunkId) {
+        if self.history_retained_chunks.insert(chunk_id) {
+            self.bump_retention_gen();
+        }
+    }
+
+    pub fn remove_history_retained_chunk(&mut self, chunk_id: BlobChunkId) -> bool {
+        let existed = self.history_retained_chunks.remove(&chunk_id);
+        if existed {
+            self.bump_retention_gen();
+        }
+        existed
+    }
+
+    /// Clears decrypted in-memory session state on `LocalNode::lock()` (zeroizes phase secrets
+    /// and evicts decrypted objects, admission states, and in-progress GC mark state).
+    pub fn clear_session_state(&mut self) {
+        self.phase_secrets.clear();
+        self.objects.clear();
+        self.record_states.clear();
+        self.gc_state = GcMarkState::Idle;
+        self.bump_retention_gen();
+    }
+
+    /// Re-anchors all persisted `RetentionPin`s at `(boot_epoch, mono_ms)` and returns snapshots for durable persistence.
+    pub fn reanchor_all_retention_pins(
+        &mut self,
+        boot_epoch: u64,
+        mono_ms: u64,
+    ) -> Vec<RetentionPin> {
+        let mut out = Vec::with_capacity(self.retention_pins.len());
+        for pin in self.retention_pins.values_mut() {
+            pin.reanchor(boot_epoch, mono_ms);
+            out.push(pin.clone());
+        }
+        out
+    }
+
+    /// Extends an existing runtime `ObjectLease` with additional chunk IDs and bumps retention generation.
+    pub fn extend_object_lease_chunks(
+        &mut self,
+        id: LeaseId,
+        chunks: impl IntoIterator<Item = BlobChunkId>,
+    ) -> bool {
+        let Some(lease) = self.object_leases.get_mut(&id) else {
+            return false;
+        };
+        lease.chunks.extend(chunks);
+        self.bump_retention_gen();
+        true
+    }
+
+    /// Replaces the chunk set of an existing runtime `ObjectLease` and bumps retention generation.
+    pub fn replace_object_lease_chunks(
+        &mut self,
+        id: LeaseId,
+        chunks: BTreeSet<BlobChunkId>,
+    ) -> bool {
+        let Some(lease) = self.object_leases.get_mut(&id) else {
+            return false;
+        };
+        lease.chunks = chunks;
+        self.bump_retention_gen();
+        true
+    }
+
     fn bump_retention_gen(&mut self) -> u64 {
         self.retention_root_generation = self.retention_root_generation.saturating_add(1);
         self.retention_root_generation
@@ -927,14 +1463,10 @@ impl Kernel {
             .domains
             .get(&domain)
             .ok_or(KernelError::UnknownDomain)?;
-        let &ctrl_idx = dom
-            .seq_by_control
-            .get(&phase)
+        let ctrl_rec = dom
+            .control_record_by_id(phase)
             .ok_or(KernelError::InvalidControlChain)?;
-        if let Some(expected_commit) = dom
-            .control_records
-            .get(ctrl_idx)
-            .and_then(|c| c.phase_secret_commit)
+        if let Some(expected_commit) = ctrl_rec.phase_secret_commit
             && protocol_core::derive_phase_secret_commit(domain, &secret) != expected_commit
         {
             return Err(KernelError::Unauthorized);
@@ -956,8 +1488,8 @@ impl Kernel {
         let domain_id = record.domain;
         let cid = if let Some(existing) = self.domains.get(&domain_id).cloned() {
             let parent = existing
-                .genesis
-                .parent_domain
+                .genesis()
+                .parent_domain()
                 .and_then(|pid| self.domains.get(&pid))
                 .cloned();
             let mut updated = existing;
@@ -968,12 +1500,12 @@ impl Kernel {
             cid
         } else {
             let parent_id = match &record.op {
-                crate::domain::DomainControlOp::Genesis { spec, .. } => spec.parent_domain,
+                crate::domain::DomainControlOp::Genesis { spec, .. } => spec.parent_domain(),
                 _ => return Err(KernelError::UnknownDomain),
             };
             let parent = parent_id.and_then(|pid| self.domains.get(&pid)).cloned();
             let state = DomainState::from_genesis(record, &self.users, parent.as_ref())?;
-            let cid = state.head;
+            let cid = state.head();
             self.domains.insert(domain_id, state);
             cid
         };
@@ -989,7 +1521,7 @@ impl Kernel {
         let Some(sealed_phases) = self
             .domains
             .get(&domain_id)
-            .map(|d| d.sealed_phases.clone())
+            .map(|d| d.sealed_phases().clone())
         else {
             return;
         };
@@ -1031,7 +1563,7 @@ impl Kernel {
                 obj.admitted_records.remove(rid);
                 obj.genesis_record_ids.remove(rid);
                 self.record_states
-                    .insert(*rid, InboundState::DeterministicallyRejected);
+                    .insert(*rid, RecordAdmissionState::DeterministicallyRejected);
             }
             if obj.genesis_record_ids.is_empty() || obj.admitted_records.is_empty() {
                 empty_objects.push((d, obj_id));
@@ -1045,22 +1577,23 @@ impl Kernel {
         // P1-2: Prune stale `PendingDependency` entries whose phase is now sealed so they never
         // permanently paralyze node-wide conservative GC.
         let mut resolved_pending = Vec::new();
-        for (&rid, &(d, phase)) in &self.pending_dep_meta {
-            if d == domain_id
+        for (&rid, &state) in &self.record_states {
+            if let RecordAdmissionState::PendingDependency {
+                domain: d,
+                policy_phase: phase,
+            } = state
+                && d == domain_id
                 && let Some(allowed) = sealed_phases.get(&phase)
             {
                 resolved_pending.push((rid, allowed.contains(&rid)));
             }
         }
         for (rid, is_allowed) in resolved_pending {
-            self.pending_dep_meta.remove(&rid);
-            if self.record_states.get(&rid) == Some(&InboundState::PendingDependency) {
-                if is_allowed {
-                    self.record_states.remove(&rid);
-                } else {
-                    self.record_states
-                        .insert(rid, InboundState::DeterministicallyRejected);
-                }
+            if is_allowed {
+                self.record_states.remove(&rid);
+            } else {
+                self.record_states
+                    .insert(rid, RecordAdmissionState::DeterministicallyRejected);
             }
         }
     }
@@ -1070,7 +1603,7 @@ impl Kernel {
             return;
         };
         for state in self.domains.values_mut() {
-            if state.genesis.parent_domain == Some(updated_parent_id) {
+            if state.genesis().parent_domain() == Some(updated_parent_id) {
                 state.evaluate_parent_freeze(Some(&parent_snap));
             }
         }
@@ -1081,10 +1614,10 @@ impl Kernel {
             return true;
         };
         let parent = dom
-            .genesis
-            .parent_domain
+            .genesis()
+            .parent_domain()
             .and_then(|pid| self.domains.get(&pid));
-        dom.frozen || dom.has_unrotated_parent_revocation(parent)
+        dom.is_frozen() || dom.has_unrotated_parent_revocation(parent)
     }
 
     /// Returns all currently admitted record IDs for `(domain, phase)`, used to populate
@@ -1119,8 +1652,8 @@ impl Kernel {
             return Vec::new();
         };
         let max_seq = up_to_control
-            .and_then(|cid| dom.seq_by_control.get(&cid).copied())
-            .unwrap_or_else(|| dom.control_records.len().saturating_sub(1));
+            .and_then(|cid| dom.seq_of(cid))
+            .unwrap_or_else(|| dom.control_count().saturating_sub(1));
         let mut ids = Vec::new();
         for ((d, _), obj) in &self.objects {
             if *d != domain {
@@ -1128,14 +1661,10 @@ impl Kernel {
             }
             for (&rid, (signed, _, _)) in &obj.admitted_records {
                 let p = signed.context.policy_phase;
-                if dom.sealed_phases.contains_key(&p) {
+                if dom.sealed_phases().contains_key(&p) {
                     continue;
                 }
-                if dom
-                    .seq_by_control
-                    .get(&p)
-                    .is_some_and(|&seq| seq <= max_seq)
-                {
+                if dom.seq_of(p).is_some_and(|seq| seq <= max_seq) {
                     ids.push(rid);
                 }
             }
@@ -1158,10 +1687,7 @@ impl Kernel {
         };
         let in_group = match policy {
             BaseWritePolicy::Group(g) => {
-                let groups_at_phase = domain
-                    .groups_by_control
-                    .get(&phase)
-                    .unwrap_or(&domain.groups);
+                let groups_at_phase = domain.groups_at(phase).unwrap_or(domain.groups());
                 groups_at_phase
                     .get(&g)
                     .is_some_and(|members| members.contains(&author))
@@ -1186,10 +1712,10 @@ impl Kernel {
             return false;
         };
         let parent = dom
-            .genesis
-            .parent_domain
+            .genesis()
+            .parent_domain()
             .and_then(|pid| self.domains.get(&pid));
-        if dom.frozen || dom.has_unrotated_parent_revocation(parent) {
+        if dom.is_frozen() || dom.has_unrotated_parent_revocation(parent) {
             return false;
         }
         let Some(role) = dom.effective_role(user, parent) else {
@@ -1203,7 +1729,7 @@ impl Kernel {
         };
         let genesis = &obj.genesis;
         if dom
-            .write_grants
+            .write_grants()
             .values()
             .any(|g| g.object == object && g.grantee == user)
         {
@@ -1214,7 +1740,7 @@ impl Kernel {
         };
         Self::check_base_write_policy(
             dom,
-            dom.head,
+            dom.head(),
             parent,
             base_policy,
             user,
@@ -1229,7 +1755,7 @@ impl Kernel {
         origin: AdmissionOrigin,
     ) -> AcceptOutcome {
         let record_id = record.record_id();
-        if self.record_states.get(&record_id) == Some(&InboundState::Admitted) {
+        if self.record_states.get(&record_id) == Some(&RecordAdmissionState::Admitted) {
             let scope = self
                 .objects
                 .get(&(record.context.domain, record.context.object))
@@ -1247,12 +1773,12 @@ impl Kernel {
         // 1. Outer signature + user existence check
         if let Err(err) = record.verify_outer_signature() {
             self.record_states
-                .insert(record_id, InboundState::DeterministicallyRejected);
+                .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
             return AcceptOutcome::DeterministicallyRejected(err);
         }
         let Some(user_state) = self.users.get(&record.context.author.user).cloned() else {
             self.record_states
-                .insert(record_id, InboundState::DeterministicallyRejected);
+                .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
             return AcceptOutcome::DeterministicallyRejected(KernelError::UnknownUser);
         };
 
@@ -1265,27 +1791,21 @@ impl Kernel {
             };
         };
         let parent_domain = domain
-            .genesis
-            .parent_domain
+            .genesis()
+            .parent_domain()
             .and_then(|pid| self.domains.get(&pid))
             .cloned();
 
         // Ensure referenced policy_phase exists in domain control history (else PendingDependency for control backfill).
         // P1-2: Never let a non-member of `domain` poison `record_states` with an unresolvable `PendingDependency`!
-        if !domain
-            .members_by_control
-            .contains_key(&record.context.policy_phase)
-        {
-            let author_known_in_domain = domain
-                .members_by_control
-                .values()
-                .any(|m| m.contains_key(&record.context.author.user));
-            if author_known_in_domain {
-                self.record_states
-                    .insert(record_id, InboundState::PendingDependency);
-                self.pending_dep_meta.insert(
+        if !domain.has_control(record.context.policy_phase) {
+            if domain.was_user_ever_member(record.context.author.user) {
+                self.record_states.insert(
                     record_id,
-                    (record.context.domain, record.context.policy_phase),
+                    RecordAdmissionState::PendingDependency {
+                        domain: record.context.domain,
+                        policy_phase: record.context.policy_phase,
+                    },
                 );
             }
             return AcceptOutcome::PendingDependency {
@@ -1298,15 +1818,13 @@ impl Kernel {
         // D6b: Check `HistorySeal` BEFORE `is_device_active` so legitimately sealed historical
         // records remain replayable even after the author's old device was retired; unsealed
         // writes still strictly require a currently active device!
-        let sealed_entry = domain.sealed_phases.get(&record.context.policy_phase);
+        let sealed_entry = domain.sealed_phases().get(&record.context.policy_phase);
         if let Some(allowed_set) = sealed_entry {
             if !allowed_set.contains(&record_id) {
                 match origin {
                     AdmissionOrigin::Local => {
                         let entry = LocalWorkEntry {
-                            domain: record.context.domain,
-                            object: record.context.object,
-                            reason: KernelError::ClosedPhase,
+                            reason: LocalWorkReason::ClosedPhase,
                             record,
                         };
                         self.local_works.push(entry.clone());
@@ -1314,44 +1832,36 @@ impl Kernel {
                         return AcceptOutcome::RoutedToLocalWork(Box::new(entry));
                     }
                     AdmissionOrigin::Remote => {
-                        self.pending_dep_meta.remove(&record_id);
                         self.record_states
-                            .insert(record_id, InboundState::DeterministicallyRejected);
+                            .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                         return AcceptOutcome::DeterministicallyRejected(KernelError::ClosedPhase);
                     }
                 }
             }
             if !user_state.was_device_ever_authorized(record.context.author.device) {
-                self.pending_dep_meta.remove(&record_id);
                 self.record_states
-                    .insert(record_id, InboundState::DeterministicallyRejected);
+                    .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                 return AcceptOutcome::DeterministicallyRejected(KernelError::DeviceRetired);
             }
             // Record IS covered by `HistorySeal` from an ever-authorized device: allow historical catchup!
         } else {
             if !user_state.is_device_active(record.context.author.device) {
-                self.pending_dep_meta.remove(&record_id);
                 self.record_states
-                    .insert(record_id, InboundState::DeterministicallyRejected);
+                    .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                 return AcceptOutcome::DeterministicallyRejected(KernelError::DeviceRetired);
             }
             // Phase is NOT sealed yet -> enforce fail-closed Frozen / pre-rotation barrier!
-            let barrier_reason = if domain.frozen {
-                Some(KernelError::DomainFrozen)
+            let barrier_reason = if domain.is_frozen() {
+                Some(LocalWorkReason::DomainFrozen)
             } else if domain.has_unrotated_parent_revocation(parent_domain.as_ref()) {
-                Some(KernelError::PreRotationBarrierActive)
+                Some(LocalWorkReason::PreRotationBarrierActive)
             } else {
                 None
             };
             if let Some(reason) = barrier_reason {
                 match origin {
                     AdmissionOrigin::Local => {
-                        let entry = LocalWorkEntry {
-                            domain: record.context.domain,
-                            object: record.context.object,
-                            reason,
-                            record,
-                        };
+                        let entry = LocalWorkEntry { reason, record };
                         self.local_works.push(entry.clone());
                         self.bump_retention_gen();
                         return AcceptOutcome::RoutedToLocalWork(Box::new(entry));
@@ -1367,17 +1877,18 @@ impl Kernel {
                             .is_none()
                         {
                             self.record_states
-                                .insert(record_id, InboundState::DeterministicallyRejected);
+                                .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                             return AcceptOutcome::DeterministicallyRejected(
                                 KernelError::Unauthorized,
                             );
                         }
                         // Hold remote unsealed tainted record in PendingDependency until rotation/HistorySeal decides!
-                        self.record_states
-                            .insert(record_id, InboundState::PendingDependency);
-                        self.pending_dep_meta.insert(
+                        self.record_states.insert(
                             record_id,
-                            (record.context.domain, record.context.policy_phase),
+                            RecordAdmissionState::PendingDependency {
+                                domain: record.context.domain,
+                                policy_phase: record.context.policy_phase,
+                            },
                         );
                         return AcceptOutcome::PendingDependency {
                             record_id,
@@ -1400,11 +1911,12 @@ impl Kernel {
                 )
                 .is_some()
             {
-                self.record_states
-                    .insert(record_id, InboundState::PendingDependency);
-                self.pending_dep_meta.insert(
+                self.record_states.insert(
                     record_id,
-                    (record.context.domain, record.context.policy_phase),
+                    RecordAdmissionState::PendingDependency {
+                        domain: record.context.domain,
+                        policy_phase: record.context.policy_phase,
+                    },
                 );
             }
             return AcceptOutcome::PendingDependency {
@@ -1416,29 +1928,16 @@ impl Kernel {
         let plaintext = match record.open_plaintext(phase_secret) {
             Ok(pt) => pt,
             Err(err) => {
-                self.pending_dep_meta.remove(&record_id);
                 self.record_states
-                    .insert(record_id, InboundState::DeterministicallyRejected);
+                    .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                 return AcceptOutcome::DeterministicallyRejected(err);
             }
         };
-        // Clear any prior PendingDependency metadata; re-inserted below only if parked again.
-        self.pending_dep_meta.remove(&record_id);
-
-        if plaintext.retained_refs.len() > MAX_RETAINED_REFS_PER_RECORD {
-            self.pending_dep_meta.remove(&record_id);
-            self.record_states
-                .insert(record_id, InboundState::DeterministicallyRejected);
-            return AcceptOutcome::DeterministicallyRejected(
-                KernelError::RetainedRefsLimitExceeded,
-            );
-        }
 
         // P1-3: Evaluate WriteGrant against the per-phase snapshot for order-independent replay!
         let grants_at_phase = domain
-            .write_grants_by_control
-            .get(&record.context.policy_phase)
-            .unwrap_or(&domain.write_grants);
+            .write_grants_at(record.context.policy_phase)
+            .unwrap_or(domain.write_grants());
         let has_valid_grant = record.context.write_grant.is_some_and(|gid| {
             grants_at_phase.get(&gid).is_some_and(|g| {
                 g.object == record.context.object && g.grantee == record.context.author.user
@@ -1448,33 +1947,16 @@ impl Kernel {
         let obj_key = (record.context.domain, record.context.object);
         let phase = record.context.policy_phase;
 
-        match &plaintext.body {
+        match plaintext.body() {
             RecordBodyV1::Genesis {
                 spec,
                 initial_payload,
             } => {
                 if !record.context.parents.is_empty() {
                     self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
+                        .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                     return AcceptOutcome::DeterministicallyRejected(
                         KernelError::InvalidBodyForParents,
-                    );
-                }
-                // P0-2: Genesis MUST always have `subkey == None` (`RefScope::Object`).
-                if plaintext.subkey.is_some() {
-                    self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
-                    return AcceptOutcome::DeterministicallyRejected(KernelError::SubkeyForbidden);
-                }
-                // P0-2: SubkeyAuthorOnly objects MUST NOT smuggle un-supersedeable refs in Genesis!
-                if matches!(spec.write_policy, WritePolicy::SubkeyAuthorOnly { .. })
-                    && (!plaintext.retained_refs.is_empty()
-                        || matches!(initial_payload, Some(RecordPayloadV1::External(_))))
-                {
-                    self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
-                    return AcceptOutcome::DeterministicallyRejected(
-                        KernelError::SubkeyGenesisRefsForbidden,
                     );
                 }
                 // Immutable ObjectId derivation check (Assertion #2).
@@ -1482,49 +1964,16 @@ impl Kernel {
                     || spec.creator_user != record.context.author.user
                 {
                     self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
+                        .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                     return AcceptOutcome::DeterministicallyRejected(
                         KernelError::InvalidGenesisBinding,
                     );
                 }
-                if let Some(payload) = initial_payload {
-                    if let Err(err) = payload.validate(record.context.domain) {
-                        self.record_states
-                            .insert(record_id, InboundState::DeterministicallyRejected);
-                        return AcceptOutcome::DeterministicallyRejected(err);
-                    }
-                    let root = payload.content_root();
-                    if spec.initial_content_root != Some(root) || plaintext.content_root != root {
-                        self.record_states
-                            .insert(record_id, InboundState::DeterministicallyRejected);
-                        return AcceptOutcome::DeterministicallyRejected(
-                            KernelError::ContentRootMismatch,
-                        );
-                    }
-                } else if spec.initial_content_root.is_some() {
+                if let Some(payload) = initial_payload
+                    && let Err(err) = payload.validate(record.context.domain)
+                {
                     self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
-                    return AcceptOutcome::DeterministicallyRejected(
-                        KernelError::ContentRootMismatch,
-                    );
-                }
-                // P1-4.1: External(blob) MUST appear in `retained_refs`.
-                if let Err(err) = validate_external_payload_retention(
-                    initial_payload.as_ref(),
-                    &plaintext.retained_refs,
-                ) {
-                    self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
-                    return AcceptOutcome::DeterministicallyRejected(err);
-                }
-                // P1-4.3: Immutable `NO_COMPRESSION` check.
-                if let Err(err) = validate_no_compression_flag(
-                    spec.flags,
-                    initial_payload.as_ref(),
-                    &plaintext.retained_refs,
-                ) {
-                    self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
+                        .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                     return AcceptOutcome::DeterministicallyRejected(err);
                 }
 
@@ -1535,12 +1984,12 @@ impl Kernel {
                     parent_domain.as_ref(),
                 ) else {
                     self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
+                        .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                     return AcceptOutcome::DeterministicallyRejected(KernelError::Unauthorized);
                 };
                 if !author_role.can_edit() && !has_valid_grant {
                     self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
+                        .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                     return AcceptOutcome::DeterministicallyRejected(KernelError::Unauthorized);
                 }
 
@@ -1551,7 +2000,8 @@ impl Kernel {
                         .admitted_records
                         .insert(record_id, (record, plaintext, RefScope::Object));
                     existing.causal_height.insert(record_id, 0);
-                    self.record_states.insert(record_id, InboundState::Admitted);
+                    self.record_states
+                        .insert(record_id, RecordAdmissionState::Admitted);
                     return AcceptOutcome::Admitted {
                         record_id,
                         scope: RefScope::Object,
@@ -1562,11 +2012,11 @@ impl Kernel {
                 }
 
                 let same_domain_refs: Vec<RetentionRef> = plaintext
-                    .retained_refs
+                    .retained_refs()
                     .iter()
                     .filter(|r| match r {
                         RetentionRef::Object { domain: d, .. } => *d == record.context.domain,
-                        RetentionRef::Blob(b) => b.domain == record.context.domain,
+                        RetentionRef::Blob(b) => b.domain() == record.context.domain,
                     })
                     .cloned()
                     .collect();
@@ -1575,8 +2025,9 @@ impl Kernel {
                 if !same_domain_refs.is_empty() {
                     active_refs.insert((RefScope::Object, record_id), same_domain_refs.clone());
                 }
+                let spec_clone = spec.clone();
                 let mut admitted_records = BTreeMap::new();
-                admitted_records.insert(record_id, (record, plaintext.clone(), RefScope::Object));
+                admitted_records.insert(record_id, (record, plaintext, RefScope::Object));
                 let mut genesis_record_ids = BTreeSet::new();
                 genesis_record_ids.insert(record_id);
                 let mut tips = BTreeSet::new();
@@ -1589,7 +2040,7 @@ impl Kernel {
                     ObjectState {
                         domain: obj_key.0,
                         object: obj_key.1,
-                        genesis: spec.clone(),
+                        genesis: spec_clone,
                         genesis_record_ids,
                         admitted_records,
                         tips,
@@ -1597,7 +2048,8 @@ impl Kernel {
                         active_refs,
                     },
                 );
-                self.record_states.insert(record_id, InboundState::Admitted);
+                self.record_states
+                    .insert(record_id, RecordAdmissionState::Admitted);
                 self.bump_retention_gen();
                 AcceptOutcome::Admitted {
                     record_id,
@@ -1610,38 +2062,24 @@ impl Kernel {
             RecordBodyV1::Append { payload } => {
                 if record.context.parents.is_empty() {
                     self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
+                        .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                     return AcceptOutcome::DeterministicallyRejected(
                         KernelError::InvalidBodyForParents,
                     );
                 }
                 if let Err(err) = payload.validate(record.context.domain) {
                     self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
-                    return AcceptOutcome::DeterministicallyRejected(err);
-                }
-                if payload.content_root() != plaintext.content_root {
-                    self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
-                    return AcceptOutcome::DeterministicallyRejected(
-                        KernelError::ContentRootMismatch,
-                    );
-                }
-                // P1-4.1: External(blob) MUST appear in `retained_refs`.
-                if let Err(err) =
-                    validate_external_payload_retention(Some(payload), &plaintext.retained_refs)
-                {
-                    self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
+                        .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                     return AcceptOutcome::DeterministicallyRejected(err);
                 }
 
                 let Some(obj) = self.objects.get(&obj_key) else {
-                    self.record_states
-                        .insert(record_id, InboundState::PendingDependency);
-                    self.pending_dep_meta.insert(
+                    self.record_states.insert(
                         record_id,
-                        (record.context.domain, record.context.policy_phase),
+                        RecordAdmissionState::PendingDependency {
+                            domain: record.context.domain,
+                            policy_phase: record.context.policy_phase,
+                        },
                     );
                     return AcceptOutcome::PendingDependency {
                         record_id,
@@ -1653,16 +2091,16 @@ impl Kernel {
                 if let Err(err) = validate_no_compression_flag(
                     obj.genesis.flags,
                     Some(payload),
-                    &plaintext.retained_refs,
+                    plaintext.retained_refs().as_slice(),
                 ) {
                     self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
+                        .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                     return AcceptOutcome::DeterministicallyRejected(err);
                 }
 
                 if record.context.parents.len() > obj.genesis.dag_policy.max_parents() {
                     self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
+                        .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                     return AcceptOutcome::DeterministicallyRejected(
                         KernelError::InvalidParentCount,
                     );
@@ -1679,16 +2117,16 @@ impl Kernel {
                     .is_none()
                 {
                     self.record_states
-                        .insert(record_id, InboundState::DeterministicallyRejected);
+                        .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                     return AcceptOutcome::DeterministicallyRejected(KernelError::Unauthorized);
                 }
 
                 // P0-2: Strict `WritePolicy <-> subkey <-> RefScope` bijection + O(1) self-certified SubkeyClaimV1.
                 let scope = match obj.genesis.write_policy {
                     WritePolicy::Direct(base) => {
-                        if plaintext.subkey.is_some() {
+                        if plaintext.subkey().is_some() {
                             self.record_states
-                                .insert(record_id, InboundState::DeterministicallyRejected);
+                                .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                             return AcceptOutcome::DeterministicallyRejected(
                                 KernelError::SubkeyForbidden,
                             );
@@ -1703,7 +2141,7 @@ impl Kernel {
                         );
                         if !base_ok && !has_valid_grant {
                             self.record_states
-                                .insert(record_id, InboundState::DeterministicallyRejected);
+                                .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                             return AcceptOutcome::DeterministicallyRejected(
                                 KernelError::Unauthorized,
                             );
@@ -1711,9 +2149,9 @@ impl Kernel {
                         RefScope::Object
                     }
                     WritePolicy::SubkeyAuthorOnly { base } => {
-                        let Some(claim) = plaintext.subkey else {
+                        let Some(claim) = plaintext.subkey() else {
                             self.record_states
-                                .insert(record_id, InboundState::DeterministicallyRejected);
+                                .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                             return AcceptOutcome::DeterministicallyRejected(
                                 KernelError::SubkeyRequired,
                             );
@@ -1737,7 +2175,7 @@ impl Kernel {
                         let owner_ok = record.context.author.user == claim.owner_user || is_admin;
                         if (!base_ok && !has_valid_grant) || !owner_ok {
                             self.record_states
-                                .insert(record_id, InboundState::DeterministicallyRejected);
+                                .insert(record_id, RecordAdmissionState::DeterministicallyRejected);
                             return AcceptOutcome::DeterministicallyRejected(
                                 KernelError::SubkeyUnauthorized,
                             );
@@ -1757,11 +2195,12 @@ impl Kernel {
                     .copied()
                     .collect();
                 if !missing_parents.is_empty() {
-                    self.record_states
-                        .insert(record_id, InboundState::PendingDependency);
-                    self.pending_dep_meta.insert(
+                    self.record_states.insert(
                         record_id,
-                        (record.context.domain, record.context.policy_phase),
+                        RecordAdmissionState::PendingDependency {
+                            domain: record.context.domain,
+                            policy_phase: record.context.policy_phase,
+                        },
                     );
                     return AcceptOutcome::PendingDependency {
                         record_id,
@@ -1800,11 +2239,11 @@ impl Kernel {
                 }
 
                 let same_domain_refs: Vec<RetentionRef> = plaintext
-                    .retained_refs
+                    .retained_refs()
                     .iter()
                     .filter(|r| match r {
                         RetentionRef::Object { domain: d, .. } => *d == record.context.domain,
-                        RetentionRef::Blob(b) => b.domain == record.context.domain,
+                        RetentionRef::Blob(b) => b.domain() == record.context.domain,
                     })
                     .cloned()
                     .collect();
@@ -1818,7 +2257,8 @@ impl Kernel {
                     .insert(record_id, max_parent_height.saturating_add(1));
                 obj.admitted_records
                     .insert(record_id, (record, plaintext, scope));
-                self.record_states.insert(record_id, InboundState::Admitted);
+                self.record_states
+                    .insert(record_id, RecordAdmissionState::Admitted);
                 self.bump_retention_gen();
 
                 AcceptOutcome::Admitted {
@@ -1833,11 +2273,6 @@ impl Kernel {
     }
 
     // ==================== Retention Pins & Runtime Object Leases (P0-1 / P0-3 / P1-4.2) ====================
-
-    pub fn register_retention_pin(&mut self, pin: RetentionPin) -> u64 {
-        self.retention_pins.insert(pin.pin_id, pin);
-        self.bump_retention_gen()
-    }
 
     /// Registers or monotonically extends a `RetentionPin`: NEVER truncates an active pin's
     /// remaining TTL and unions protected chunk sets (prevents TTL truncation / early eviction).
@@ -1863,6 +2298,13 @@ impl Kernel {
             .insert(incoming.pin_id, incoming.clone());
         let generation = self.bump_retention_gen();
         (incoming, generation)
+    }
+
+    /// Restores a previously persisted `RetentionPin` verbatim during cold-boot WAL replay
+    /// without resetting its checkpoint boot epoch or monotonic timestamp.
+    pub fn restore_retention_pin(&mut self, pin: RetentionPin) -> u64 {
+        self.retention_pins.insert(pin.pin_id, pin);
+        self.bump_retention_gen()
     }
 
     pub fn release_retention_pin(&mut self, pin_id: RecordId) -> bool {
@@ -1896,7 +2338,7 @@ impl Kernel {
     fn seed_gc_objects(&self) -> Vec<(AccessDomainId, ObjectId)> {
         let mut seeds = BTreeSet::new();
         for (&domain_id, dom) in &self.domains {
-            if dom.domain_roots.is_empty() {
+            if dom.domain_roots().is_empty() {
                 // Conservative fail-closed fallback when a domain has not anchored a DomainRoot yet.
                 for &(d, obj_id) in self.objects.keys() {
                     if d == domain_id {
@@ -1904,7 +2346,7 @@ impl Kernel {
                     }
                 }
             } else {
-                for &root_obj in &dom.domain_roots {
+                for &root_obj in dom.domain_roots() {
                     seeds.insert((domain_id, root_obj));
                 }
             }
@@ -1915,15 +2357,15 @@ impl Kernel {
             }
         }
         for work in &self.local_works {
-            seeds.insert((work.domain, work.object));
+            seeds.insert((work.domain(), work.object()));
             if let Some(secret) = self
                 .phase_secrets
-                .get(&(work.domain, work.record.context.policy_phase))
+                .get(&(work.domain(), work.record.context.policy_phase))
                 && let Ok(pt) = work.record.open_plaintext(secret)
             {
-                for r in pt.retained_refs.iter() {
+                for r in pt.retained_refs().iter() {
                     if let RetentionRef::Object { domain, object } = r
-                        && *domain == work.domain
+                        && *domain == work.domain()
                     {
                         seeds.insert((*domain, *object));
                     }
@@ -1980,10 +2422,10 @@ impl Kernel {
         for work in &self.local_works {
             if let Some(secret) = self
                 .phase_secrets
-                .get(&(work.domain, work.record.context.policy_phase))
+                .get(&(work.domain(), work.record.context.policy_phase))
                 && let Ok(pt) = work.record.open_plaintext(secret)
             {
-                for r in pt.retained_refs.iter() {
+                for r in pt.retained_refs().iter() {
                     if let RetentionRef::Blob(blob) = r {
                         for id in blob.chunk_ids() {
                             protected.insert(id);
@@ -2012,11 +2454,7 @@ impl Kernel {
         boot_epoch: u64,
         mono_ms: u64,
     ) -> Option<Vec<BlobChunkId>> {
-        let has_pending = self
-            .record_states
-            .values()
-            .any(|s| *s == InboundState::PendingDependency);
-        if has_pending {
+        if self.has_pending_dependencies() {
             return None;
         }
         let protected = self.protected_blob_chunks(boot_epoch, mono_ms);
@@ -2037,64 +2475,70 @@ impl Kernel {
         mono_ms: u64,
         step_budget: usize,
     ) -> GcStepOutcome {
-        let has_pending = self
-            .record_states
-            .values()
-            .any(|s| *s == InboundState::PendingDependency);
-        if has_pending {
+        if self.has_pending_dependencies() {
             return GcStepOutcome::ConservativeAbortPendingDeps;
         }
 
-        if self.gc_checkpoint.completed || !self.gc_checkpoint.initialized {
-            self.gc_checkpoint = GcMarkCheckpoint {
-                start_generation: self.retention_root_generation,
+        if !matches!(self.gc_state, GcMarkState::Marking { .. }) {
+            self.gc_state = GcMarkState::Marking {
                 worklist: self.seed_gc_objects(),
                 visited_objects: BTreeSet::new(),
                 visited_chunks: BTreeSet::new(),
-                initialized: true,
-                completed: false,
             };
         }
 
         let mut steps = 0usize;
         let max_steps = step_budget.max(1);
-        while steps < max_steps
-            && let Some(key) = self.gc_checkpoint.worklist.pop()
+        if let GcMarkState::Marking {
+            worklist,
+            visited_objects,
+            visited_chunks,
+        } = &mut self.gc_state
         {
-            if !self.gc_checkpoint.visited_objects.insert(key) {
-                continue;
-            }
-            steps = steps.saturating_add(1);
-            if let Some(obj) = self.objects.get(&key) {
-                for id in obj.live_blob_chunks() {
-                    self.gc_checkpoint.visited_chunks.insert(id);
+            while steps < max_steps
+                && let Some(key) = worklist.pop()
+            {
+                if !visited_objects.insert(key) {
+                    continue;
                 }
-                for child_obj in obj.live_same_domain_objects() {
-                    let child_key = (key.0, child_obj);
-                    if !self.gc_checkpoint.visited_objects.contains(&child_key) {
-                        self.gc_checkpoint.worklist.push(child_key);
+                steps = steps.saturating_add(1);
+                if let Some(obj) = self.objects.get(&key) {
+                    for id in obj.live_blob_chunks() {
+                        visited_chunks.insert(id);
+                    }
+                    for child_obj in obj.live_same_domain_objects() {
+                        let child_key = (key.0, child_obj);
+                        if !visited_objects.contains(&child_key) {
+                            worklist.push(child_key);
+                        }
                     }
                 }
             }
+            if !worklist.is_empty() {
+                return GcStepOutcome::BudgetPaused {
+                    visited: visited_chunks.len(),
+                };
+            }
         }
 
-        if !self.gc_checkpoint.worklist.is_empty() {
-            return GcStepOutcome::BudgetPaused {
-                visited: self.gc_checkpoint.visited_chunks.len(),
-            };
-        }
-
-        // Mark completed! Merge all current retention roots (including any roots added since start_generation).
+        // Mark completed! Merge all current retention roots.
+        let mut final_visited = match std::mem::take(&mut self.gc_state) {
+            GcMarkState::Marking { visited_chunks, .. } => visited_chunks,
+            GcMarkState::Completed { visited_chunks } => visited_chunks,
+            GcMarkState::Idle => BTreeSet::new(),
+        };
         for id in self.protected_blob_chunks(boot_epoch, mono_ms) {
-            self.gc_checkpoint.visited_chunks.insert(id);
+            final_visited.insert(id);
         }
-        self.gc_checkpoint.completed = true;
 
         let reclaimable: Vec<BlobChunkId> = stored_chunks
             .iter()
-            .filter(|id| !self.gc_checkpoint.visited_chunks.contains(id))
+            .filter(|id| !final_visited.contains(id))
             .copied()
             .collect();
+        self.gc_state = GcMarkState::Completed {
+            visited_chunks: final_visited,
+        };
         GcStepOutcome::Complete {
             reclaimable,
             verified_generation: self.retention_root_generation,
@@ -2105,12 +2549,13 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blob::ChunkDescriptor;
+    use crate::blob::{ChunkDescriptor, ChunkEncoding, ChunkKey};
     use crate::domain::{
-        DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainVisibility, Role,
+        DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainTopology, DomainVisibility,
+        GrantableRole, Role,
     };
     use crate::identity::{DeviceIdentity, UserControlOp, UserControlRecordV1, UserIdentity};
-    use protocol_core::{ChunkFingerprint, DeviceId};
+    use protocol_core::{ChunkFingerprint, ChunkLogicalLen, DeviceId};
 
     #[test]
     fn evaluate_base_write_policy_enforces_rbac_matrix_and_denies_viewer_creator() {
@@ -2189,28 +2634,23 @@ mod tests {
     #[test]
     fn validate_no_compression_flag_and_external_payload_retention_fail_closed() {
         let domain = AccessDomainId::from_bytes([0x33; 32]);
-        let zstd_chunk = ChunkDescriptor {
-            chunk_id: BlobChunkId::from_bytes([1; 32]),
-            domain_id: domain,
-            encoded_length: 128,
-            key: [2; 32],
-            fingerprint: ChunkFingerprint::from_bytes([3; 32]),
-            logical_length: 4096,
-            compression: BlobCompressionV1::Zstd,
-            index_phase: DomainControlId::from_bytes([4; 32]),
-        };
-        let zstd_blob = BlobRef {
+        let encoding =
+            ChunkEncoding::compressed(ChunkLogicalLen::try_from_u32(4096).expect("len"), 128)
+                .expect("zstd");
+        let zstd_chunk = ChunkDescriptor::new(
+            BlobChunkId::from_bytes([1; 32]),
             domain,
-            total_logical_length: 4096,
-            total_physical_length: 128 + 16,
-            chunks: vec![zstd_chunk],
-        };
+            encoding,
+            ChunkKey::from_bytes([2; 32]),
+            ChunkFingerprint::from_bytes([3; 32]),
+            DomainControlId::from_bytes([4; 32]),
+        );
+        let zstd_blob = BlobRef::new(domain, vec![zstd_chunk]).expect("blob");
         let payload = RecordPayloadV1::External(zstd_blob.clone());
-        let empty_refs = CanonicalSet::default();
-        let bound_refs = CanonicalSet::singleton(RetentionRef::Blob(zstd_blob));
+        let bound_refs = [RetentionRef::Blob(zstd_blob)];
 
         assert_eq!(
-            validate_external_payload_retention(Some(&payload), &empty_refs),
+            validate_external_payload_retention(Some(&payload), &[]),
             Err(KernelError::MissingPayloadRetentionRef)
         );
         assert_eq!(
@@ -2232,8 +2672,8 @@ mod tests {
         let mut kernel = Kernel::default();
         let owner = UserIdentity::from_seed([1; 32]);
         let member = UserIdentity::from_seed([2; 32]);
-        let owner_dev = DeviceIdentity::from_seed(owner.user_id, [11; 32]);
-        let member_dev = DeviceIdentity::from_seed(member.user_id, [12; 32]);
+        let owner_dev = DeviceIdentity::from_seed(owner.user_id(), [11; 32]);
+        let member_dev = DeviceIdentity::from_seed(member.user_id(), [12; 32]);
 
         for (u, d) in [(&owner, &owner_dev), (&member, &member_dev)] {
             kernel
@@ -2241,7 +2681,7 @@ mod tests {
                     u,
                     0,
                     UserControlOp::AuthorizeDevice {
-                        device: d.device_id,
+                        device: d.device_id(),
                         hpke_pubkey: d.hpke_public_key(),
                     },
                 ))
@@ -2260,11 +2700,10 @@ mod tests {
                 spec: DomainGenesisV1 {
                     domain: parent_id,
                     visibility: DomainVisibility::PrivateEncrypted,
-                    parent_domain: None,
-                    parent_control_anchor: None,
-                    founder: owner.user_id,
+                    topology: DomainTopology::Root,
+                    founder: owner.user_id(),
                 },
-                initial_members: vec![(owner.user_id, Role::Owner), (member.user_id, Role::Editor)],
+                initial_members: BTreeMap::from([(member.user_id(), GrantableRole::Editor)]),
             },
             &owner_dev,
         );
@@ -2272,7 +2711,7 @@ mod tests {
         kernel.apply_domain_control(parent_gen).expect("parent gen");
         let parent_secret = PhaseSecret::from_bytes([0x41; 32]);
         kernel
-            .register_phase_secret(parent_id, parent_anchor, parent_secret.clone())
+            .register_phase_secret(parent_id, parent_anchor, parent_secret)
             .expect("parent secret");
 
         let child_gen = DomainControlRecordV1::sign(
@@ -2285,11 +2724,13 @@ mod tests {
                 spec: DomainGenesisV1 {
                     domain: child_id,
                     visibility: DomainVisibility::PrivateEncrypted,
-                    parent_domain: Some(parent_id),
-                    parent_control_anchor: Some(parent_anchor),
-                    founder: owner.user_id,
+                    topology: DomainTopology::ManagedChild {
+                        parent_domain: parent_id,
+                        parent_control_anchor: parent_anchor,
+                    },
+                    founder: owner.user_id(),
                 },
-                initial_members: vec![(owner.user_id, Role::Owner), (member.user_id, Role::Editor)],
+                initial_members: BTreeMap::from([(member.user_id(), GrantableRole::Editor)]),
             },
             &owner_dev,
         );
@@ -2303,11 +2744,9 @@ mod tests {
         let genesis = ObjectGenesisV1 {
             type_id: TypeId::new("core.file@1").expect("tid"),
             write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-            dag_policy: DagPolicy::Mergeable {
-                max_parents_per_record: 8,
-            },
+            dag_policy: DagPolicy::mergeable(8).expect("dag"),
             flags: ObjectFlags::NONE,
-            creator_user: owner.user_id,
+            creator_user: owner.user_id(),
             creation_nonce: [7; 32],
             initial_content_root: None,
         };
@@ -2317,19 +2756,16 @@ mod tests {
             object: obj_id,
             author: owner_dev.device_ref(),
             policy_phase: child_phase,
-            parents: CanonicalSet::default(),
+            parents: BoundedCanonicalSet::default(),
             write_grant: None,
         };
-        let plaintext = RecordPlaintextV1 {
-            storage_epoch: StorageEpoch(0),
-            subkey: None,
-            content_root: derive_content_hash(b""),
-            body: RecordBodyV1::Genesis {
-                spec: genesis,
-                initial_payload: None,
-            },
-            retained_refs: CanonicalSet::default(),
-        };
+        let plaintext = RecordPlaintextV1::genesis(
+            StorageEpoch(0),
+            genesis,
+            None,
+            BoundedCanonicalSet::default(),
+        )
+        .expect("genesis pt");
         let signed = SignedRecordV1::seal_and_sign(
             context,
             &plaintext,
@@ -2344,7 +2780,7 @@ mod tests {
         ));
 
         // Before parent revocation, Owner CAN edit the child object.
-        assert!(kernel.can_user_edit_object(child_id, obj_id, owner.user_id));
+        assert!(kernel.can_user_edit_object(child_id, obj_id, owner.user_id()));
 
         // Revoke `member` in parent -> child MUST immediately hit the pre-rotation barrier!
         let rev = DomainControlRecordV1::sign(
@@ -2354,15 +2790,13 @@ mod tests {
             0,
             None,
             DomainControlOp::RemoveMember {
-                user: member.user_id,
-                seal_prev_phase: true,
-                sealed_records: CanonicalSet::default(),
+                user: member.user_id(),
             },
             &owner_dev,
         );
         kernel.apply_domain_control(rev).expect("revoke member");
         assert!(
-            !kernel.can_user_edit_object(child_id, obj_id, owner.user_id),
+            !kernel.can_user_edit_object(child_id, obj_id, owner.user_id()),
             "can_user_edit_object MUST fail closed while child has unrotated parent revocation!"
         );
     }
@@ -2381,50 +2815,37 @@ mod tests {
         };
         let dummy_sig = Ed25519Signature::from_bytes([0u8; 64]);
         let make_blob = |cid: BlobChunkId| {
-            RetentionRef::Blob(BlobRef {
+            let desc = ChunkDescriptor::new(
+                cid,
                 domain,
-                total_logical_length: 64,
-                total_physical_length: 80,
-                chunks: vec![ChunkDescriptor {
-                    chunk_id: cid,
-                    domain_id: domain,
-                    encoded_length: 64,
-                    key: [0; 32],
-                    fingerprint: ChunkFingerprint::from_bytes([0; 32]),
-                    logical_length: 64,
-                    compression: BlobCompressionV1::None,
-                    index_phase: phase,
-                }],
-            })
-        };
-        let make_rec = |parents: CanonicalSet<RecordId>,
-                        body: RecordBodyV1,
-                        refs: CanonicalSet<RetentionRef>| {
-            (
-                SignedRecordV1 {
-                    context: RecordContextV1 {
-                        domain,
-                        object: obj_id,
-                        author,
-                        policy_phase: phase,
-                        parents,
-                        write_grant: None,
-                    },
-                    ciphertext: AeadBox {
-                        nonce: ObjectNonce::from_bytes([0; 24]),
-                        ciphertext: Vec::new(),
-                    },
-                    signature: dummy_sig,
+                ChunkEncoding::None {
+                    logical_length: ChunkLogicalLen::try_from_u32(64).expect("len"),
                 },
-                RecordPlaintextV1 {
-                    storage_epoch: StorageEpoch(0),
-                    subkey: None,
-                    content_root: ContentHash::from_bytes([0; 32]),
-                    body,
-                    retained_refs: refs,
-                },
-            )
+                ChunkKey::from_bytes([0; 32]),
+                ChunkFingerprint::from_bytes([0; 32]),
+                phase,
+            );
+            RetentionRef::Blob(BlobRef::new(domain, vec![desc]).expect("blob"))
         };
+        let make_signed = |parents: BoundedCanonicalSet<
+            RecordId,
+            { MAX_MERGEABLE_PARENTS as usize },
+        >| {
+            SignedRecordV1 {
+                context: RecordContextV1 {
+                    domain,
+                    object: obj_id,
+                    author,
+                    policy_phase: phase,
+                    parents,
+                    write_grant: None,
+                },
+                ciphertext: AeadBox::from_parts(ObjectNonce::from_bytes([0; 24]), vec![0u8; 16])
+                    .expect("aead"),
+                signature: dummy_sig,
+            }
+        };
+        let dummy_inline = || RecordPayloadV1::Inline(InlinePayload::from_slice(b"x").expect("in"));
 
         let c_gen = BlobChunkId::from_bytes([1; 32]);
         let c_upd = BlobChunkId::from_bytes([2; 32]);
@@ -2437,9 +2858,7 @@ mod tests {
         let genesis_spec = ObjectGenesisV1 {
             type_id: TypeId::new("core.file@1").expect("tid"),
             write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-            dag_policy: DagPolicy::Mergeable {
-                max_parents_per_record: 8,
-            },
+            dag_policy: DagPolicy::mergeable(8).expect("dag"),
             flags: ObjectFlags::NONE,
             creator_user: author.user,
             creation_nonce: [0; 32],
@@ -2462,62 +2881,106 @@ mod tests {
 
                             let mut admitted = BTreeMap::new();
                             let mut gen_ids = BTreeSet::from([r_ga]);
-                            let (s, p) = make_rec(
-                                CanonicalSet::default(),
-                                RecordBodyV1::Genesis {
-                                    spec: genesis_spec.clone(),
-                                    initial_payload: None,
-                                },
-                                CanonicalSet::singleton(make_blob(c_gen)),
+                            admitted.insert(
+                                r_ga,
+                                (
+                                    make_signed(BoundedCanonicalSet::default()),
+                                    RecordPlaintextV1::genesis(
+                                        StorageEpoch(0),
+                                        genesis_spec.clone(),
+                                        None,
+                                        BoundedCanonicalSet::singleton(make_blob(c_gen))
+                                            .expect("ref"),
+                                    )
+                                    .expect("pt"),
+                                    RefScope::Object,
+                                ),
                             );
-                            admitted.insert(r_ga, (s, p, RefScope::Object));
                             if has_dup_gen {
                                 gen_ids.insert(r_gb);
-                                let (s, p) = make_rec(
-                                    CanonicalSet::default(),
-                                    RecordBodyV1::Genesis {
-                                        spec: genesis_spec.clone(),
-                                        initial_payload: None,
-                                    },
-                                    CanonicalSet::singleton(make_blob(c_gen)),
+                                admitted.insert(
+                                    r_gb,
+                                    (
+                                        make_signed(BoundedCanonicalSet::default()),
+                                        RecordPlaintextV1::genesis(
+                                            StorageEpoch(0),
+                                            genesis_spec.clone(),
+                                            None,
+                                            BoundedCanonicalSet::singleton(make_blob(c_gen))
+                                                .expect("ref"),
+                                        )
+                                        .expect("pt"),
+                                        RefScope::Object,
+                                    ),
                                 );
-                                admitted.insert(r_gb, (s, p, RefScope::Object));
                             }
                             if has_obj_upd {
-                                let (s, p) = make_rec(
-                                    CanonicalSet::singleton(r_ga),
-                                    RecordBodyV1::Append {
-                                        payload: RecordPayloadV1::Inline(Vec::new()),
-                                    },
-                                    CanonicalSet::singleton(make_blob(c_upd)),
+                                admitted.insert(
+                                    r_o1,
+                                    (
+                                        make_signed(
+                                            BoundedCanonicalSet::singleton(r_ga).expect("p"),
+                                        ),
+                                        RecordPlaintextV1::append(
+                                            StorageEpoch(0),
+                                            None,
+                                            dummy_inline(),
+                                            BoundedCanonicalSet::singleton(make_blob(c_upd))
+                                                .expect("ref"),
+                                        )
+                                        .expect("pt"),
+                                        RefScope::Object,
+                                    ),
                                 );
-                                admitted.insert(r_o1, (s, p, RefScope::Object));
                             }
-                            let (s, p) = make_rec(
-                                CanonicalSet::singleton(r_ga),
-                                RecordBodyV1::Append {
-                                    payload: RecordPayloadV1::Inline(Vec::new()),
-                                },
-                                CanonicalSet::singleton(make_blob(c_k1)),
+                            admitted.insert(
+                                r_s1a,
+                                (
+                                    make_signed(BoundedCanonicalSet::singleton(r_ga).expect("p")),
+                                    RecordPlaintextV1::append(
+                                        StorageEpoch(0),
+                                        None,
+                                        dummy_inline(),
+                                        BoundedCanonicalSet::singleton(make_blob(c_k1))
+                                            .expect("ref"),
+                                    )
+                                    .expect("pt"),
+                                    k1,
+                                ),
                             );
-                            admitted.insert(r_s1a, (s, p, k1));
-                            let (s, p) = make_rec(
-                                CanonicalSet::singleton(r_ga),
-                                RecordBodyV1::Append {
-                                    payload: RecordPayloadV1::Inline(Vec::new()),
-                                },
-                                CanonicalSet::singleton(make_blob(c_k2)),
+                            admitted.insert(
+                                r_s2a,
+                                (
+                                    make_signed(BoundedCanonicalSet::singleton(r_ga).expect("p")),
+                                    RecordPlaintextV1::append(
+                                        StorageEpoch(0),
+                                        None,
+                                        dummy_inline(),
+                                        BoundedCanonicalSet::singleton(make_blob(c_k2))
+                                            .expect("ref"),
+                                    )
+                                    .expect("pt"),
+                                    k2,
+                                ),
                             );
-                            admitted.insert(r_s2a, (s, p, k2));
                             if has_k1_sup {
-                                let (s, p) = make_rec(
-                                    CanonicalSet::new(vec![r_s1a, r_s2a]),
-                                    RecordBodyV1::Append {
-                                        payload: RecordPayloadV1::Inline(Vec::new()),
-                                    },
-                                    CanonicalSet::default(),
+                                admitted.insert(
+                                    r_s1b,
+                                    (
+                                        make_signed(
+                                            BoundedCanonicalSet::try_new(vec![r_s1a, r_s2a])
+                                                .expect("p"),
+                                        ),
+                                        RecordPlaintextV1::append(
+                                            StorageEpoch(0),
+                                            None,
+                                            dummy_inline(),
+                                            BoundedCanonicalSet::default(),
+                                        )
+                                        .expect("pt"),
+                                        k1,
+                                    ),
                                 );
-                                admitted.insert(r_s1b, (s, p, k1));
                             }
 
                             let mut obj = ObjectState {
@@ -2541,10 +3004,10 @@ mod tests {
                             let mut users_map = BTreeMap::new();
                             users_map.insert(
                                 author.user,
-                                UserControlState {
-                                    active_devices: BTreeMap::from([(author.device, true)]),
-                                    ..UserControlState::default()
-                                },
+                                UserControlState::from_test_active_devices(
+                                    author.user,
+                                    &[author.device],
+                                ),
                             );
                             let dom_gen = DomainControlRecordV1 {
                                 domain,
@@ -2557,11 +3020,10 @@ mod tests {
                                     spec: DomainGenesisV1 {
                                         domain,
                                         visibility: DomainVisibility::PrivateEncrypted,
-                                        parent_domain: None,
-                                        parent_control_anchor: None,
+                                        topology: DomainTopology::Root,
                                         founder: author.user,
                                     },
-                                    initial_members: vec![(author.user, Role::Owner)],
+                                    initial_members: BTreeMap::new(),
                                 },
                                 history_seal: None,
                                 phase_secret_commit: None,
@@ -2576,7 +3038,10 @@ mod tests {
                             if has_pending {
                                 kernel.record_states.insert(
                                     RecordId::from_bytes([0xFE; 32]),
-                                    InboundState::PendingDependency,
+                                    RecordAdmissionState::PendingDependency {
+                                        domain,
+                                        policy_phase: phase,
+                                    },
                                 );
                             }
                             let _ = kernel.upsert_retention_pin(
@@ -2621,5 +3086,145 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn genesis_none_payload_rejects_non_empty_content_root() {
+        let user = UserIdentity::from_seed([0x43; 32]).user_id();
+        let spec = ObjectGenesisV1 {
+            type_id: TypeId::new("core.file@1").expect("tid"),
+            write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+            dag_policy: DagPolicy::mergeable(4).expect("dag"),
+            flags: ObjectFlags::NONE,
+            creator_user: user,
+            creation_nonce: [0x44; 32],
+            initial_content_root: None,
+        };
+        let mut enc = Encoder::default();
+        enc.array(6);
+        SchemaVersion.encode(&mut enc);
+        StorageEpoch(0).encode(&mut enc);
+        enc.option::<SubkeyClaimV1>(None);
+        derive_content_hash(b"forged-non-empty-root").encode(&mut enc);
+        RecordBodyV1::Genesis {
+            spec,
+            initial_payload: None,
+        }
+        .encode(&mut enc);
+        BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::empty().encode(&mut enc);
+        let bytes = enc.into_bytes();
+        assert_eq!(
+            RecordPlaintextV1::from_canonical_bytes(&bytes),
+            Err(DecodeError::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn p0_1_genesis_retained_refs_exact_equality_enforced_for_direct_and_decode() {
+        let domain = AccessDomainId::from_bytes([0x55; 32]);
+        let user = UserIdentity::from_seed([0x56; 32]).user_id();
+        let extra_obj = RetentionRef::Object {
+            domain,
+            object: ObjectId::from_bytes([0x77; 32]),
+        };
+        let extra_set = BoundedCanonicalSet::singleton(extra_obj.clone()).expect("set");
+
+        // 1. Direct Genesis(None) with extra Object ref MUST be rejected (constructor + CBOR decode).
+        let spec_none = ObjectGenesisV1 {
+            type_id: TypeId::new("core.file@1").expect("tid"),
+            write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+            dag_policy: DagPolicy::mergeable(4).expect("dag"),
+            flags: ObjectFlags::NONE,
+            creator_user: user,
+            creation_nonce: [0x57; 32],
+            initial_content_root: None,
+        };
+        assert_eq!(
+            RecordPlaintextV1::genesis(StorageEpoch(0), spec_none.clone(), None, extra_set.clone()),
+            Err(KernelError::InvalidGenesisRetentionRefs)
+        );
+        // Raw CBOR decode must also reject forged Genesis(None) with extra retained_refs.
+        let mut enc = Encoder::default();
+        enc.array(6);
+        SchemaVersion.encode(&mut enc);
+        StorageEpoch(0).encode(&mut enc);
+        enc.option::<SubkeyClaimV1>(None);
+        derive_content_hash(b"").encode(&mut enc);
+        RecordBodyV1::Genesis {
+            spec: spec_none,
+            initial_payload: None,
+        }
+        .encode(&mut enc);
+        extra_set.encode(&mut enc);
+        assert_eq!(
+            RecordPlaintextV1::from_canonical_bytes(&enc.into_bytes()),
+            Err(DecodeError::InvalidValue)
+        );
+
+        // 2. Direct Genesis(Some(Inline)) with extra ref MUST be rejected; empty refs succeeds.
+        let inline = RecordPayloadV1::Inline(InlinePayload::new(b"hello".to_vec()).expect("in"));
+        let spec_inline = ObjectGenesisV1 {
+            type_id: TypeId::new("core.file@1").expect("tid"),
+            write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+            dag_policy: DagPolicy::mergeable(4).expect("dag"),
+            flags: ObjectFlags::NONE,
+            creator_user: user,
+            creation_nonce: [0x58; 32],
+            initial_content_root: Some(inline.content_root()),
+        };
+        assert_eq!(
+            RecordPlaintextV1::genesis(
+                StorageEpoch(0),
+                spec_inline.clone(),
+                Some(inline.clone()),
+                extra_set.clone(),
+            ),
+            Err(KernelError::InvalidGenesisRetentionRefs)
+        );
+        assert!(
+            RecordPlaintextV1::genesis(
+                StorageEpoch(0),
+                spec_inline,
+                Some(inline),
+                BoundedCanonicalSet::empty(),
+            )
+            .is_ok()
+        );
+
+        // 3. Direct Genesis(Some(External(blob))) MUST have retained_refs == { Blob(blob) } exactly!
+        let blob = BlobRef::new(domain, ContentHash::from_bytes([0x59; 32]), 0, Vec::new());
+        let ext = RecordPayloadV1::External(blob.clone());
+        let spec_ext = ObjectGenesisV1 {
+            type_id: TypeId::new("core.file@1").expect("tid"),
+            write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+            dag_policy: DagPolicy::mergeable(4).expect("dag"),
+            flags: ObjectFlags::NONE,
+            creator_user: user,
+            creation_nonce: [0x5A; 32],
+            initial_content_root: Some(ext.content_root()),
+        };
+        let blob_plus_extra = BoundedCanonicalSet::try_new(vec![
+            RetentionRef::Blob(blob.clone()),
+            extra_obj,
+        ])
+        .expect("pair");
+        assert_eq!(
+            RecordPlaintextV1::genesis(
+                StorageEpoch(0),
+                spec_ext.clone(),
+                Some(ext.clone()),
+                blob_plus_extra,
+            ),
+            Err(KernelError::InvalidGenesisRetentionRefs)
+        );
+        assert!(
+            RecordPlaintextV1::genesis(
+                StorageEpoch(0),
+                spec_ext,
+                Some(ext),
+                BoundedCanonicalSet::singleton(RetentionRef::Blob(blob)).expect("s"),
+            )
+            .is_ok()
+        );
     }
 }

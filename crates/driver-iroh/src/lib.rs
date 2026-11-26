@@ -14,7 +14,7 @@
 //! Strictly domain-agnostic: zero identity handshakes, zero `PeerCaps`, zero `AccessDomain`,
 //! zero hardcoded L3 ALPNs, and zero business or replication protocol knowledge.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{Ipv4Addr, SocketAddr};
@@ -35,7 +35,7 @@ use node_substrate::hal::{
     TopicId,
 };
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 /// Explicit `iroh-gossip` configured max message size.
 pub const GOSSIP_CONFIG_MAX_MESSAGE_SIZE: usize = 64 * 1024;
@@ -58,54 +58,67 @@ const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded channel capacity for inbound raw streams and mesh events.
 const CHANNEL_CAPACITY: usize = 512;
 
-/// Configuration for binding [`IrohNetDriver`].
-#[derive(Clone, Default)]
-pub struct IrohDriverConfig {
-    /// Non-gossip ALPN protocols accepted by this endpoint (supplied by composition root).
-    /// `iroh_gossip::ALPN` is always registered automatically.
-    pub alpns: Vec<AlpnId>,
-    /// Optional explicit 32-byte endpoint secret key seed (zeroized on drop).
-    pub secret_key_bytes: Option<[u8; 32]>,
-    /// Native-only loopback mode disabling external relays (for deterministic local/LAN tests).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub loopback_only: bool,
-    /// Optional explicit native bind address.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub bind_addr: Option<SocketAddr>,
+/// Zeroized-on-drop, redacted-in-Debug 32-byte iroh endpoint secret key seed.
+#[derive(Clone)]
+pub struct EndpointSecretSeed(Zeroizing<[u8; 32]>);
+
+impl EndpointSecretSeed {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub fn from_zeroizing(bytes: Zeroizing<[u8; 32]>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn expose_secret(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
-impl fmt::Debug for IrohDriverConfig {
+impl fmt::Debug for EndpointSecretSeed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = f.debug_struct("IrohDriverConfig");
-        s.field("alpns", &self.alpns).field(
-            "secret_key_bytes",
-            &self.secret_key_bytes.as_ref().map(|_| "<redacted>"),
-        );
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            s.field("loopback_only", &self.loopback_only)
-                .field("bind_addr", &self.bind_addr);
-        }
-        s.finish()
+        f.write_str("<redacted>")
     }
 }
 
-impl Drop for IrohDriverConfig {
-    fn drop(&mut self) {
-        if let Some(ref mut secret) = self.secret_key_bytes {
-            secret.zeroize();
-        }
+/// Native transport binding mode for [`IrohDriverConfig`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IrohTransportMode {
+    /// Relay-assisted + direct IP transport (default production mode).
+    RelayEnabled { bind_addr: Option<SocketAddr> },
+    /// Direct IP / loopback only with relays disabled (deterministic local/LAN tests).
+    DirectOnly { bind_addr: Option<SocketAddr> },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for IrohTransportMode {
+    fn default() -> Self {
+        Self::RelayEnabled { bind_addr: None }
     }
+}
+
+/// Configuration for binding [`IrohNetDriver`].
+#[derive(Clone, Debug, Default)]
+pub struct IrohDriverConfig {
+    /// Deduplicated non-gossip ALPN protocols accepted by this endpoint (supplied by composition root).
+    /// `iroh_gossip::ALPN` is always registered automatically.
+    pub alpns: BTreeSet<AlpnId>,
+    /// Optional explicit 32-byte endpoint secret key seed (zeroized on drop, redacted in Debug).
+    pub secret_key_bytes: Option<EndpointSecretSeed>,
+    /// Native transport relay & socket binding mode.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub transport_mode: IrohTransportMode,
 }
 
 impl IrohDriverConfig {
-    /// Ensures every protocol ALPN in `required` is present in `self.alpns`.
-    pub fn ensure_alpns(&mut self, required: &[&[u8]]) {
+    /// Ensures every protocol ALPN in `required` is validated and present in `self.alpns`.
+    pub fn ensure_alpns(&mut self, required: &[&[u8]]) -> Result<(), HalError> {
         for alpn in required {
-            if !self.alpns.iter().any(|a| a.0.as_slice() == *alpn) {
-                self.alpns.push(AlpnId::from_bytes(alpn));
-            }
+            self.alpns.insert(AlpnId::try_from_bytes(alpn)?);
         }
+        Ok(())
     }
 
     /// Builds a platform-ready config with required ALPNs, optional bind address, and endpoint seed.
@@ -113,20 +126,33 @@ impl IrohDriverConfig {
         required_alpns: &[&[u8]],
         bind_addr: Option<&str>,
         no_relay: bool,
-        secret_key_bytes: [u8; 32],
+        secret_key_bytes: Zeroizing<[u8; 32]>,
     ) -> Result<Self, HalError> {
-        let mut cfg = Self::default();
-        cfg.secret_key_bytes = Some(secret_key_bytes);
-        cfg.ensure_alpns(required_alpns);
+        let mut cfg = Self {
+            alpns: BTreeSet::new(),
+            secret_key_bytes: Some(EndpointSecretSeed::from_zeroizing(secret_key_bytes)),
+            #[cfg(not(target_arch = "wasm32"))]
+            transport_mode: IrohTransportMode::default(),
+        };
+        cfg.ensure_alpns(required_alpns)?;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            cfg.loopback_only = no_relay;
-            if let Some(raw) = bind_addr {
-                cfg.bind_addr = Some(
+            let parsed_addr = match bind_addr {
+                Some(raw) => Some(
                     raw.parse()
                         .map_err(|e| HalError::Net(format!("invalid bind_addr: {e}")))?,
-                );
-            }
+                ),
+                None => None,
+            };
+            cfg.transport_mode = if no_relay {
+                IrohTransportMode::DirectOnly {
+                    bind_addr: parsed_addr,
+                }
+            } else {
+                IrohTransportMode::RelayEnabled {
+                    bind_addr: parsed_addr,
+                }
+            };
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -146,13 +172,37 @@ struct ActiveTopic {
     _forwarder: AbortOnDropHandle<()>,
 }
 
-struct DriverState {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InboundPool {
+    Gossip,
+    Stream,
+}
+
+struct RunningDriverState {
     topics: BTreeMap<TopicId, ActiveTopic>,
     outbound_conns: BTreeMap<(EndpointId, AlpnId), Connection>,
     inbound_conns: BTreeMap<EndpointId, Vec<Connection>>,
     gossip_inbound_conns: BTreeMap<EndpointId, Vec<Connection>>,
-    mesh_tx: Option<mpsc::Sender<MeshEvent>>,
-    closed: bool,
+    mesh_tx: mpsc::Sender<MeshEvent>,
+}
+
+impl RunningDriverState {
+    fn inbound_pool_mut(
+        &mut self,
+        pool: InboundPool,
+    ) -> &mut BTreeMap<EndpointId, Vec<Connection>> {
+        match pool {
+            InboundPool::Gossip => &mut self.gossip_inbound_conns,
+            InboundPool::Stream => &mut self.inbound_conns,
+        }
+    }
+}
+
+/// Phase-carrying driver lifecycle state: when `Closed`, `mesh_tx` and all active connection/topic
+/// maps are structurally absent (preventing closed-driver leaks or stale `mesh_tx` handles).
+enum DriverState {
+    Running(RunningDriverState),
+    Closed,
 }
 
 /// Real `iroh` + `iroh-gossip` peripheral driver implementing [`RawNetPort`].
@@ -173,7 +223,7 @@ impl IrohNetDriver {
     pub async fn bind(mut config: IrohDriverConfig) -> Result<Arc<Self>, HalError> {
         let mut alpn_bytes: Vec<Vec<u8>> = std::mem::take(&mut config.alpns)
             .into_iter()
-            .map(|a| a.0)
+            .map(AlpnId::into_bytes)
             .collect();
         if !alpn_bytes.iter().any(|a| a.as_slice() == iroh_gossip::ALPN) {
             alpn_bytes.push(iroh_gossip::ALPN.to_vec());
@@ -181,27 +231,29 @@ impl IrohNetDriver {
 
         #[cfg(not(target_arch = "wasm32"))]
         let builder = {
-            let mut b = if config.loopback_only {
-                let bind = config
-                    .bind_addr
-                    .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-                Endpoint::builder(presets::Minimal)
-                    .relay_mode(RelayMode::Disabled)
-                    .clear_ip_transports()
-                    .bind_addr(bind)
-                    .map_err(|e| HalError::Net(format!("iroh bind_addr: {e}")))?
-            } else {
-                let mut b = Endpoint::builder(presets::N0);
-                if let Some(bind) = config.bind_addr {
-                    b = b
+            let mut b = match config.transport_mode {
+                IrohTransportMode::DirectOnly { bind_addr } => {
+                    let bind =
+                        bind_addr.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+                    Endpoint::builder(presets::Minimal)
+                        .relay_mode(RelayMode::Disabled)
                         .clear_ip_transports()
                         .bind_addr(bind)
-                        .map_err(|e| HalError::Net(format!("iroh bind_addr: {e}")))?;
+                        .map_err(|e| HalError::Net(format!("iroh bind_addr: {e}")))?
                 }
-                b
+                IrohTransportMode::RelayEnabled { bind_addr } => {
+                    let mut b = Endpoint::builder(presets::N0);
+                    if let Some(bind) = bind_addr {
+                        b = b
+                            .clear_ip_transports()
+                            .bind_addr(bind)
+                            .map_err(|e| HalError::Net(format!("iroh bind_addr: {e}")))?;
+                    }
+                    b
+                }
             };
             if let Some(ref secret) = config.secret_key_bytes {
-                b = b.secret_key(SecretKey::from_bytes(secret));
+                b = b.secret_key(SecretKey::from_bytes(secret.expose_secret()));
             }
             b.alpns(alpn_bytes)
         };
@@ -210,7 +262,7 @@ impl IrohNetDriver {
         let builder = {
             let mut b = Endpoint::builder(presets::N0);
             if let Some(ref secret) = config.secret_key_bytes {
-                b = b.secret_key(SecretKey::from_bytes(secret));
+                b = b.secret_key(SecretKey::from_bytes(secret.expose_secret()));
             }
             b.alpns(alpn_bytes)
         };
@@ -233,14 +285,13 @@ impl IrohNetDriver {
         let local_id = EndpointId::from_bytes(*endpoint.id().as_bytes());
         let (mesh_tx, mesh_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (inbound_tx, inbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let state = Arc::new(Mutex::new(DriverState {
+        let state = Arc::new(Mutex::new(DriverState::Running(RunningDriverState {
             topics: BTreeMap::new(),
             outbound_conns: BTreeMap::new(),
             inbound_conns: BTreeMap::new(),
             gossip_inbound_conns: BTreeMap::new(),
-            mesh_tx: Some(mesh_tx),
-            closed: false,
-        }));
+            mesh_tx,
+        })));
 
         let accept_ep = endpoint.clone();
         let accept_gossip = gossip.clone();
@@ -276,7 +327,7 @@ impl IrohNetDriver {
     /// Closes all topics (terminating `next_mesh_event()` cleanly with `None`), cached peer
     /// connections, `iroh-gossip`, and the underlying `iroh::Endpoint`.
     pub async fn close(&self) {
-        let (conns, topics) = {
+        let taken = {
             let Ok(mut guard) = self.state.lock() else {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -286,24 +337,25 @@ impl IrohNetDriver {
                 self.endpoint.close().await;
                 return;
             };
-            guard.closed = true;
-            // Dropping `mesh_tx` plus all topic forwarders causes `next_mesh_event()` to yield `None`.
-            guard.mesh_tx = None;
-            let mut conns: Vec<Connection> = std::mem::take(&mut guard.outbound_conns)
-                .into_values()
-                .collect();
-            for list in std::mem::take(&mut guard.inbound_conns).into_values() {
-                conns.extend(list);
-            }
-            for list in std::mem::take(&mut guard.gossip_inbound_conns).into_values() {
-                conns.extend(list);
-            }
-            let topics = std::mem::take(&mut guard.topics);
-            (conns, topics)
+            std::mem::replace(&mut *guard, DriverState::Closed)
         };
-        drop(topics);
-        for conn in conns {
-            conn.close(VarInt::from_u32(0), b"driver-shutdown");
+        if let DriverState::Running(running) = taken {
+            // Dropping `running.mesh_tx` plus `running.topics` causes `next_mesh_event()` to yield `None`.
+            drop(running.mesh_tx);
+            drop(running.topics);
+            for conn in running.outbound_conns.into_values() {
+                conn.close(VarInt::from_u32(0), b"driver-shutdown");
+            }
+            for list in running.inbound_conns.into_values() {
+                for conn in list {
+                    conn.close(VarInt::from_u32(0), b"driver-shutdown");
+                }
+            }
+            for list in running.gossip_inbound_conns.into_values() {
+                for conn in list {
+                    conn.close(VarInt::from_u32(0), b"driver-shutdown");
+                }
+            }
         }
         #[expect(
             clippy::let_underscore_must_use,
@@ -323,14 +375,14 @@ impl IrohNetDriver {
                 .state
                 .lock()
                 .map_err(|_| HalError::Net("driver state lock poisoned".into()))?;
-            if guard.closed {
+            let DriverState::Running(running) = &mut *guard else {
                 return Err(HalError::Closed);
-            }
+            };
             // Opportunistically sweep closed outbound connections to prevent unbounded growth.
-            guard
+            running
                 .outbound_conns
                 .retain(|_, c| c.close_reason().is_none());
-            guard.outbound_conns.get(&(peer, alpn.clone())).cloned()
+            running.outbound_conns.get(&(peer, alpn.clone())).cloned()
         };
         if let Some(conn) = cached {
             return Ok(conn);
@@ -340,18 +392,27 @@ impl IrohNetDriver {
             .map_err(|e| HalError::Net(format!("invalid peer endpoint id: {e}")))?;
         let conn = self
             .endpoint
-            .connect(remote_key, &alpn.0)
+            .connect(remote_key, alpn.as_bytes())
             .await
             .map_err(|e| HalError::Net(format!("iroh connect: {e}")))?;
 
-        if let Ok(mut guard) = self.state.lock() {
-            if guard.closed {
+        let displaced = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| HalError::Net("driver state lock poisoned".into()))?;
+            let DriverState::Running(running) = &mut *guard else {
                 conn.close(VarInt::from_u32(0), b"driver-closed");
                 return Err(HalError::Closed);
-            }
-            guard
+            };
+            running
                 .outbound_conns
-                .insert((peer, alpn.clone()), conn.clone());
+                .insert((peer, alpn.clone()), conn.clone())
+        };
+        if let Some(old) = displaced
+            && old.stable_id() != conn.stable_id()
+        {
+            old.close(VarInt::from_u32(0), b"outbound-replaced");
         }
         Ok(conn)
     }
@@ -413,11 +474,13 @@ impl RawNetPort for IrohNetDriver {
                     .state
                     .lock()
                     .map_err(|_| HalError::Net("driver state lock poisoned".into()))?;
-                if guard.closed {
+                let DriverState::Running(running) = &*guard else {
                     return Err(HalError::Closed);
-                }
-                let tx = guard.mesh_tx.clone().ok_or(HalError::Closed)?;
-                (guard.topics.get(&topic).map(|t| t.sender.clone()), tx)
+                };
+                (
+                    running.topics.get(&topic).map(|t| t.sender.clone()),
+                    running.mesh_tx.clone(),
+                )
             };
 
             if let Some(sender) = existing_sender {
@@ -444,10 +507,10 @@ impl RawNetPort for IrohNetDriver {
                 .state
                 .lock()
                 .map_err(|_| HalError::Net("driver state lock poisoned".into()))?;
-            if guard.closed {
+            let DriverState::Running(running) = &mut *guard else {
                 return Err(HalError::Closed);
-            }
-            guard.topics.insert(
+            };
+            running.topics.insert(
                 topic,
                 ActiveTopic {
                     sender,
@@ -466,7 +529,10 @@ impl RawNetPort for IrohNetDriver {
                     .state
                     .lock()
                     .map_err(|_| HalError::Net("driver state lock poisoned".into()))?;
-                guard.topics.remove(&topic)
+                match &mut *guard {
+                    DriverState::Running(running) => running.topics.remove(&topic),
+                    DriverState::Closed => None,
+                }
             };
             drop(removed);
             Ok(())
@@ -487,10 +553,10 @@ impl RawNetPort for IrohNetDriver {
                     .state
                     .lock()
                     .map_err(|_| HalError::Net("driver state lock poisoned".into()))?;
-                if guard.closed {
+                let DriverState::Running(running) = &*guard else {
                     return Err(HalError::Closed);
-                }
-                guard
+                };
+                running
                     .topics
                     .get(&topic)
                     .map(|t| t.sender.clone())
@@ -526,12 +592,13 @@ impl RawNetPort for IrohNetDriver {
                 Err(_) => {
                     // Evict ONLY if the cached entry is still this exact failed connection (`stable_id`).
                     if let Ok(mut guard) = self.state.lock()
-                        && guard
+                        && let DriverState::Running(running) = &mut *guard
+                        && running
                             .outbound_conns
                             .get(&(peer, alpn.clone()))
                             .is_some_and(|c| c.stable_id() == failed_id)
                     {
-                        guard.outbound_conns.remove(&(peer, alpn.clone()));
+                        running.outbound_conns.remove(&(peer, alpn.clone()));
                     }
                     let fresh = self.get_or_connect(peer, &alpn).await?;
                     let (send, recv) = fresh
@@ -557,22 +624,25 @@ impl RawNetPort for IrohNetDriver {
                 let Ok(mut guard) = self.state.lock() else {
                     return;
                 };
+                let DriverState::Running(running) = &mut *guard else {
+                    return;
+                };
                 let mut list = Vec::new();
-                let keys: Vec<(EndpointId, AlpnId)> = guard
+                let keys: Vec<(EndpointId, AlpnId)> = running
                     .outbound_conns
                     .keys()
                     .filter(|(p, _)| *p == peer)
                     .cloned()
                     .collect();
                 for k in keys {
-                    if let Some(c) = guard.outbound_conns.remove(&k) {
+                    if let Some(c) = running.outbound_conns.remove(&k) {
                         list.push(c);
                     }
                 }
-                if let Some(in_list) = guard.inbound_conns.remove(&peer) {
+                if let Some(in_list) = running.inbound_conns.remove(&peer) {
                     list.extend(in_list);
                 }
-                if let Some(g_list) = guard.gossip_inbound_conns.remove(&peer) {
+                if let Some(g_list) = running.gossip_inbound_conns.remove(&peer) {
                     list.extend(g_list);
                 }
                 list
@@ -620,17 +690,15 @@ struct InboundConnGuard {
     state: Arc<Mutex<DriverState>>,
     peer: EndpointId,
     stable_id: usize,
-    is_gossip: bool,
+    pool: InboundPool,
 }
 
 impl Drop for InboundConnGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.state.lock() {
-            let map = if self.is_gossip {
-                &mut guard.gossip_inbound_conns
-            } else {
-                &mut guard.inbound_conns
-            };
+        if let Ok(mut guard) = self.state.lock()
+            && let DriverState::Running(running) = &mut *guard
+        {
+            let map = running.inbound_pool_mut(self.pool);
             if let Some(list) = map.get_mut(&self.peer) {
                 list.retain(|c| c.stable_id() != self.stable_id && c.close_reason().is_none());
                 if list.is_empty() {
@@ -683,12 +751,15 @@ async fn run_accept_loop(
                     let Some(Ok(conn)) = conn_res else {
                         return;
                     };
-                    let alpn = conn.alpn().to_vec();
-                    let is_gossip = alpn.as_slice() == iroh_gossip::ALPN;
-                    let slot_permit = if is_gossip {
-                        gossip_sem.try_acquire_owned().ok()
+                    let alpn_bytes = conn.alpn().to_vec();
+                    let pool = if alpn_bytes.as_slice() == iroh_gossip::ALPN {
+                        InboundPool::Gossip
                     } else {
-                        stream_sem.try_acquire_owned().ok()
+                        InboundPool::Stream
+                    };
+                    let slot_permit = match pool {
+                        InboundPool::Gossip => gossip_sem.try_acquire_owned().ok(),
+                        InboundPool::Stream => stream_sem.try_acquire_owned().ok(),
                     };
                     let Some(_slot_permit) = slot_permit else {
                         conn.close(VarInt::from_u32(0), b"inbound-capacity");
@@ -701,16 +772,11 @@ async fn run_accept_loop(
                             conn.close(VarInt::from_u32(0), b"driver-poisoned");
                             return;
                         };
-                        if guard.closed {
+                        let DriverState::Running(running) = &mut *guard else {
                             conn.close(VarInt::from_u32(0), b"driver-closed");
                             return;
-                        }
-                        let map = if is_gossip {
-                            &mut guard.gossip_inbound_conns
-                        } else {
-                            &mut guard.inbound_conns
                         };
-                        let list = map.entry(peer).or_default();
+                        let list = running.inbound_pool_mut(pool).entry(peer).or_default();
                         list.retain(|c| c.close_reason().is_none());
                         if list.len() >= MAX_INBOUND_CONNS_PER_PEER {
                             conn.close(VarInt::from_u32(0), b"per-peer-limit");
@@ -722,10 +788,10 @@ async fn run_accept_loop(
                         state: Arc::clone(&state),
                         peer,
                         stable_id,
-                        is_gossip,
+                        pool,
                     };
 
-                    if is_gossip {
+                    if pool == InboundPool::Gossip {
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "per-connection gossip handler failure closes only that peer connection"
@@ -733,7 +799,10 @@ async fn run_accept_loop(
                         let _ = gossip.handle_connection(conn).await;
                         return;
                     }
-                    let alpn_id = AlpnId(alpn);
+                    let Ok(alpn_id) = AlpnId::try_from_bytes(&alpn_bytes) else {
+                        conn.close(VarInt::from_u32(0), b"invalid-alpn");
+                        return;
+                    };
                     while let Ok((send, recv)) = conn.accept_bi().await {
                         let inbound = InboundRawStream {
                             peer,
@@ -750,35 +819,19 @@ async fn run_accept_loop(
     }
 }
 
-struct SendHalfState {
-    stream: SendStream,
-    finished: bool,
+/// Phase-carrying send-half state: transitions to `Poisoned` and resets the stream on any partial
+/// write error so subsequent `send_frame` calls can never corrupt framing mid-stream.
+enum SendHalfState {
+    Open(SendStream),
+    Finished,
+    Poisoned,
 }
 
-impl Drop for SendHalfState {
-    fn drop(&mut self) {
-        if !self.finished {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "Drop cannot propagate QUIC stream reset errors"
-            )]
-            let _ = self.stream.reset(VarInt::from_u32(0));
-        }
-    }
-}
-
-struct RecvHalfState {
-    stream: RecvStream,
-}
-
-impl Drop for RecvHalfState {
-    fn drop(&mut self) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "Drop cannot propagate QUIC recv stop errors"
-        )]
-        let _ = self.stream.stop(VarInt::from_u32(0));
-    }
+/// Phase-carrying receive-half state: transitions to `Closed` on `close()`, EOF, or protocol error
+/// so post-close reads never pull stale bytes from a stopped stream.
+enum RecvHalfState {
+    Open(RecvStream),
+    Closed,
 }
 
 /// Framed length-delimited QUIC bidirectional stream implementing [`ByteStream`].
@@ -787,14 +840,30 @@ struct IrohByteStream {
     recv: AsyncMutex<RecvHalfState>,
 }
 
+impl Drop for IrohByteStream {
+    fn drop(&mut self) {
+        if let SendHalfState::Open(stream) = self.send.get_mut() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate QUIC stream reset errors"
+            )]
+            let _ = stream.reset(VarInt::from_u32(0));
+        }
+        if let RecvHalfState::Open(stream) = self.recv.get_mut() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate QUIC recv stop errors"
+            )]
+            let _ = stream.stop(VarInt::from_u32(0));
+        }
+    }
+}
+
 impl IrohByteStream {
     fn new(send: SendStream, recv: RecvStream) -> Self {
         Self {
-            send: AsyncMutex::new(SendHalfState {
-                stream: send,
-                finished: false,
-            }),
-            recv: AsyncMutex::new(RecvHalfState { stream: recv }),
+            send: AsyncMutex::new(SendHalfState::Open(send)),
+            recv: AsyncMutex::new(RecvHalfState::Open(recv)),
         }
     }
 }
@@ -810,20 +879,34 @@ impl ByteStream for IrohByteStream {
                 )));
             }
             let mut guard = self.send.lock().await;
-            if guard.finished {
+            let SendHalfState::Open(stream) = &mut *guard else {
                 return Err(HalError::Closed);
-            }
+            };
             let len_bytes = (frame.len() as u64).to_be_bytes();
-            guard
-                .stream
-                .write_all(&len_bytes)
-                .await
-                .map_err(|e| HalError::Net(format!("quic write len: {e}")))?;
-            guard
-                .stream
-                .write_all(&frame)
-                .await
-                .map_err(|e| HalError::Net(format!("quic write body: {e}")))?;
+            if let Err(e) = stream.write_all(&len_bytes).await {
+                if let SendHalfState::Open(mut bad) =
+                    std::mem::replace(&mut *guard, SendHalfState::Poisoned)
+                {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "resetting poisoned stream after partial write failure"
+                    )]
+                    let _ = bad.reset(VarInt::from_u32(0));
+                }
+                return Err(HalError::Net(format!("quic write len: {e}")));
+            }
+            if let Err(e) = stream.write_all(&frame).await {
+                if let SendHalfState::Open(mut bad) =
+                    std::mem::replace(&mut *guard, SendHalfState::Poisoned)
+                {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "resetting poisoned stream after partial body write failure"
+                    )]
+                    let _ = bad.reset(VarInt::from_u32(0));
+                }
+                return Err(HalError::Net(format!("quic write body: {e}")));
+            }
             Ok(())
         })
     }
@@ -831,34 +914,49 @@ impl ByteStream for IrohByteStream {
     fn recv_frame(&self) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
         Box::pin(async move {
             let mut guard = self.recv.lock().await;
+            let RecvHalfState::Open(stream) = &mut *guard else {
+                return Ok(None);
+            };
             let mut header = [0u8; 8];
-            match guard.stream.read_exact(&mut header).await {
+            match stream.read_exact(&mut header).await {
                 Ok(()) => {}
-                Err(ReadExactError::FinishedEarly(0)) => return Ok(None),
-                Err(e) => return Err(HalError::Net(format!("quic read header: {e}"))),
+                Err(ReadExactError::FinishedEarly(0)) => {
+                    *guard = RecvHalfState::Closed;
+                    return Ok(None);
+                }
+                Err(e) => {
+                    *guard = RecvHalfState::Closed;
+                    return Err(HalError::Net(format!("quic read header: {e}")));
+                }
             }
             let declared = u64::from_be_bytes(header);
-            let length = usize::try_from(declared)
+            let Some(length) = usize::try_from(declared)
                 .ok()
                 .filter(|n| *n <= MAX_STREAM_FRAME_BYTES)
-                .ok_or_else(|| {
-                    HalError::Net(format!(
-                        "incoming frame length {declared} exceeds cap {MAX_STREAM_FRAME_BYTES}"
-                    ))
-                })?;
+            else {
+                *guard = RecvHalfState::Closed;
+                return Err(HalError::Net(format!(
+                    "incoming frame length {declared} exceeds cap {MAX_STREAM_FRAME_BYTES}"
+                )));
+            };
             let mut buf = Vec::new();
             while buf.len() < length {
                 let remaining = length.saturating_sub(buf.len());
-                let Some(chunk) = guard
-                    .stream
-                    .read_chunk(remaining)
-                    .await
-                    .map_err(|e| HalError::Net(format!("quic read chunk: {e}")))?
-                else {
-                    return Err(HalError::Net("unexpected EOF mid-frame".into()));
+                let chunk = match stream.read_chunk(remaining).await {
+                    Ok(Some(c)) => c,
+                    Ok(None) => {
+                        *guard = RecvHalfState::Closed;
+                        return Err(HalError::Net("unexpected EOF mid-frame".into()));
+                    }
+                    Err(e) => {
+                        *guard = RecvHalfState::Closed;
+                        return Err(HalError::Net(format!("quic read chunk: {e}")));
+                    }
                 };
-                buf.try_reserve(chunk.len())
-                    .map_err(|e| HalError::Net(format!("frame alloc: {e}")))?;
+                if let Err(e) = buf.try_reserve(chunk.len()) {
+                    *guard = RecvHalfState::Closed;
+                    return Err(HalError::Net(format!("frame alloc: {e}")));
+                }
                 buf.extend_from_slice(&chunk);
             }
             Ok(Some(Bytes::from(buf)))
@@ -868,21 +966,27 @@ impl ByteStream for IrohByteStream {
     fn close(&self) -> HalFuture<'_, ()> {
         Box::pin(async move {
             let mut s = self.send.lock().await;
-            if !s.finished {
+            if let SendHalfState::Open(mut stream) =
+                std::mem::replace(&mut *s, SendHalfState::Finished)
+            {
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "stream may already be reset or closed by remote peer"
                 )]
-                let _ = s.stream.finish();
-                s.finished = true;
+                let _ = stream.finish();
             }
             drop(s);
             let mut r = self.recv.lock().await;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "recv half may already be closed"
-            )]
-            let _ = r.stream.stop(VarInt::from_u32(0));
+            // Dropping the taken `RecvStream` after stop() guarantees subsequent `recv_frame()` returns None.
+            if let RecvHalfState::Open(mut stream) =
+                std::mem::replace(&mut *r, RecvHalfState::Closed)
+            {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "recv half may already be closed"
+                )]
+                let _ = stream.stop(VarInt::from_u32(0));
+            }
         })
     }
 }
@@ -895,12 +999,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn driver_iroh_enforces_frame_bounds_and_clean_close_terminates_mesh() {
-        let test_alpn = AlpnId::from_bytes(b"test/driver-iroh/1");
+        let test_alpn = AlpnId::try_from_bytes(b"test/driver-iroh/1").expect("alpn");
         let cfg = IrohDriverConfig {
-            alpns: vec![test_alpn.clone()],
+            alpns: BTreeSet::from([test_alpn.clone()]),
             secret_key_bytes: None,
-            loopback_only: true,
-            bind_addr: None,
+            transport_mode: IrohTransportMode::DirectOnly { bind_addr: None },
         };
         let a = IrohNetDriver::bind(cfg.clone()).await.expect("bind a");
         let b = IrohNetDriver::bind(cfg).await.expect("bind b");
@@ -968,8 +1071,10 @@ mod tests {
 
     #[test]
     fn iroh_driver_config_debug_redacts_secret_key() {
-        let mut cfg = IrohDriverConfig::default();
-        cfg.secret_key_bytes = Some([0xAB; 32]);
+        let cfg = IrohDriverConfig {
+            secret_key_bytes: Some(EndpointSecretSeed::from_bytes([0xAB; 32])),
+            ..IrohDriverConfig::default()
+        };
         let rendered = format!("{cfg:?}");
         assert!(rendered.contains("<redacted>"));
         assert!(!rendered.contains("171"));

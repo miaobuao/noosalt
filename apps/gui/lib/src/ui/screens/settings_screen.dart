@@ -1317,7 +1317,7 @@ class _StorageSettingsSection extends StatelessWidget {
     final l10n = AppLocalizations.of(context)!;
     final status = controller.status;
     final active = controller.activeAccount;
-    final deviceHex = status?.deviceHex ?? active?.deviceHex;
+    final deviceHex = status?.deviceHex ?? active?.effectiveDeviceHex;
     final cardSurface = isCompact ? cs.surface : cs.surfaceContainerLow;
     final dividerColor = cs.outlineVariant.withValues(alpha: 0.35);
 

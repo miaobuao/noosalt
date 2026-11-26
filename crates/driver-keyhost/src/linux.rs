@@ -13,20 +13,20 @@ use secret_service::EncryptionType;
 use secret_service::blocking::{Collection, SecretService};
 use zeroize::Zeroizing;
 
-use crate::generate_master_key;
+use crate::{InstallationId, generate_master_key};
 
 const CONTENT_TYPE: &str = "application/vnd.noosalt.master-key-v1";
 
 /// Linux OS Keychain adapter backed by Freedesktop Secret Service.
 pub struct LinuxSecretServiceKeyPort {
-    installation_id: String,
+    installation_id: InstallationId,
     gate: Mutex<()>,
 }
 
 impl LinuxSecretServiceKeyPort {
-    pub fn new(installation_id: impl Into<String>) -> Self {
+    pub fn new(installation_id: InstallationId) -> Self {
         Self {
-            installation_id: installation_id.into(),
+            installation_id,
             gate: Mutex::new(()),
         }
     }

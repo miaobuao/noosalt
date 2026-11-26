@@ -321,6 +321,11 @@ pub struct VfsLogEventDto {
 
 impl From<model::VfsLogEventInfo> for VfsLogEventDto {
     fn from(v: model::VfsLogEventInfo) -> Self {
+        let has_conflict = v.has_conflict();
+        let (redacted, body) = match v.content {
+            model::VfsLogEventContentInfo::Active(bytes) => (false, Some(bytes)),
+            model::VfsLogEventContentInfo::Redacted => (true, None),
+        };
         Self {
             subkey_owner_hex: v.subkey_owner_hex,
             subkey_nonce_hex: v.subkey_nonce_hex,
@@ -329,9 +334,9 @@ impl From<model::VfsLogEventInfo> for VfsLogEventDto {
             storage_epoch: v.storage_epoch,
             latest_record_hex: v.latest_record_hex,
             active_record_hexes: v.active_record_hexes,
-            body: v.body,
-            redacted: v.redacted,
-            has_conflict: v.has_conflict,
+            body,
+            redacted,
+            has_conflict,
         }
     }
 }

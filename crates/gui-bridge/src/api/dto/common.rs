@@ -81,20 +81,10 @@ impl From<ClientError> for ClientErrorDto {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LockStateDto {
+pub enum NodeIdentityStateDto {
+    Uninitialized,
     Locked,
-    Locking,
     Unlocked,
-}
-
-impl From<model::LockState> for LockStateDto {
-    fn from(v: model::LockState) -> Self {
-        match v {
-            model::LockState::Locked => Self::Locked,
-            model::LockState::Locking => Self::Locking,
-            model::LockState::Unlocked => Self::Unlocked,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -116,13 +106,29 @@ impl From<model::MemberRole> for MemberRoleDto {
     }
 }
 
-impl From<MemberRoleDto> for model::MemberRole {
-    fn from(v: MemberRoleDto) -> Self {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrantableRoleDto {
+    Manager,
+    Editor,
+    Viewer,
+}
+
+impl From<model::GrantableRoleKind> for GrantableRoleDto {
+    fn from(v: model::GrantableRoleKind) -> Self {
         match v {
-            MemberRoleDto::Owner => Self::Owner,
-            MemberRoleDto::Manager => Self::Manager,
-            MemberRoleDto::Editor => Self::Editor,
-            MemberRoleDto::Viewer => Self::Viewer,
+            model::GrantableRoleKind::Manager => Self::Manager,
+            model::GrantableRoleKind::Editor => Self::Editor,
+            model::GrantableRoleKind::Viewer => Self::Viewer,
+        }
+    }
+}
+
+impl From<GrantableRoleDto> for model::GrantableRoleKind {
+    fn from(v: GrantableRoleDto) -> Self {
+        match v {
+            GrantableRoleDto::Manager => Self::Manager,
+            GrantableRoleDto::Editor => Self::Editor,
+            GrantableRoleDto::Viewer => Self::Viewer,
         }
     }
 }
@@ -130,15 +136,12 @@ impl From<MemberRoleDto> for model::MemberRole {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WatchEventKindDto {
     HostChanged,
-    OperationUpdated,
     DomainConverged,
-    DomainSyncProgress,
     SpaceChanged,
     ResourceUpdated,
     OutboxUpdated,
     PairingUpdated,
     InvitationUpdated,
-    PeerSynced,
     LocalRetired,
 }
 
@@ -146,15 +149,12 @@ impl From<model::WatchEventKind> for WatchEventKindDto {
     fn from(v: model::WatchEventKind) -> Self {
         match v {
             model::WatchEventKind::HostChanged => Self::HostChanged,
-            model::WatchEventKind::OperationUpdated => Self::OperationUpdated,
             model::WatchEventKind::DomainConverged => Self::DomainConverged,
-            model::WatchEventKind::DomainSyncProgress => Self::DomainSyncProgress,
             model::WatchEventKind::SpaceChanged => Self::SpaceChanged,
             model::WatchEventKind::ResourceUpdated => Self::ResourceUpdated,
             model::WatchEventKind::OutboxUpdated => Self::OutboxUpdated,
             model::WatchEventKind::PairingUpdated => Self::PairingUpdated,
             model::WatchEventKind::InvitationUpdated => Self::InvitationUpdated,
-            model::WatchEventKind::PeerSynced => Self::PeerSynced,
             model::WatchEventKind::LocalRetired => Self::LocalRetired,
         }
     }

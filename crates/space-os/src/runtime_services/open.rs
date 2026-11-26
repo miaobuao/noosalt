@@ -26,11 +26,24 @@ pub struct OpenHandlerCandidate {
     pub match_reason: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum OpenDecisionKind {
-    AutoLaunch,
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PackageTargetRef {
+    pub app_id: String,
+    #[serde(default)]
+    pub source_space_hex: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OpenDecision {
+    AutoLaunch(PackageTargetRef),
     Choose,
     NoHandler,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ActiveOpenPreference {
+    pub scope: BindingScope,
+    pub target: PackageTargetRef,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -41,14 +54,8 @@ pub struct OpenResolution {
     pub extension: String,
     pub action: String,
     pub writable: bool,
-    pub decision: OpenDecisionKind,
-    pub auto_app_id: Option<String>,
-    #[serde(default)]
-    pub auto_source_space_hex: Option<String>,
-    pub active_pref_scope: Option<BindingScope>,
-    pub active_pref_app_id: Option<String>,
-    #[serde(default)]
-    pub active_pref_source_space_hex: Option<String>,
+    pub decision: OpenDecision,
+    pub active_pref: Option<ActiveOpenPreference>,
     pub candidates: Vec<OpenHandlerCandidate>,
 }
 
@@ -174,7 +181,7 @@ pub fn resolve_open_candidates(
         .map(|(f, _)| format!("{f}/*"))
         .unwrap_or_default();
 
-    let mut matched_pref: Option<(BindingScope, String, Option<String>)> = None;
+    let mut active_pref: Option<ActiveOpenPreference> = None;
     for scope in [BindingScope::Space, BindingScope::Global] {
         let keys: Vec<(BindingMatchKind, &str)> = [
             (!content.extension.is_empty())
@@ -193,54 +200,49 @@ pub fn resolve_open_candidates(
                 .find(|p| p.scope == scope && p.match_kind == kind && p.key == key)
                 && let Some(cand) = find_candidate_for_binding(&candidates, binding)
             {
-                matched_pref = Some((scope, cand.app_id.clone(), cand.source_space_hex.clone()));
+                active_pref = Some(ActiveOpenPreference {
+                    scope,
+                    target: PackageTargetRef {
+                        app_id: cand.app_id.clone(),
+                        source_space_hex: cand.source_space_hex.clone(),
+                    },
+                });
                 break;
             }
         }
-        if matched_pref.is_some() {
+        if active_pref.is_some() {
             break;
         }
     }
 
-    let (active_pref_scope, active_pref_app_id, active_pref_source_space_hex) = match matched_pref {
-        Some((s, app, src)) => (Some(s), Some(app), src),
-        None => (None, None, None),
-    };
-
-    let (decision, auto_app_id, auto_source_space_hex) = if candidates.is_empty() {
-        (OpenDecisionKind::NoHandler, None, None)
+    let decision = if candidates.is_empty() {
+        OpenDecision::NoHandler
     } else if req.force_chooser {
-        (OpenDecisionKind::Choose, None, None)
-    } else if let Some(ref pref_app) = active_pref_app_id {
-        (
-            OpenDecisionKind::AutoLaunch,
-            Some(pref_app.clone()),
-            active_pref_source_space_hex.clone(),
-        )
+        OpenDecision::Choose
+    } else if let Some(ref pref) = active_pref {
+        OpenDecision::AutoLaunch(pref.target.clone())
     } else {
         let exact_matches: Vec<&OpenHandlerCandidate> = candidates
             .iter()
             .filter(|c| c.tier == MatchTier::Exact)
             .collect();
         if exact_matches.len() == 1 {
-            (
-                OpenDecisionKind::AutoLaunch,
-                Some(exact_matches[0].app_id.clone()),
-                exact_matches[0].source_space_hex.clone(),
-            )
+            OpenDecision::AutoLaunch(PackageTargetRef {
+                app_id: exact_matches[0].app_id.clone(),
+                source_space_hex: exact_matches[0].source_space_hex.clone(),
+            })
         } else {
             let non_fallback: Vec<&OpenHandlerCandidate> = candidates
                 .iter()
                 .filter(|c| c.tier != MatchTier::Fallback)
                 .collect();
             if non_fallback.len() == 1 {
-                (
-                    OpenDecisionKind::AutoLaunch,
-                    Some(non_fallback[0].app_id.clone()),
-                    non_fallback[0].source_space_hex.clone(),
-                )
+                OpenDecision::AutoLaunch(PackageTargetRef {
+                    app_id: non_fallback[0].app_id.clone(),
+                    source_space_hex: non_fallback[0].source_space_hex.clone(),
+                })
             } else {
-                (OpenDecisionKind::Choose, None, None)
+                OpenDecision::Choose
             }
         }
     };
@@ -253,11 +255,7 @@ pub fn resolve_open_candidates(
         action: action.to_owned(),
         writable: req.writable,
         decision,
-        auto_app_id,
-        auto_source_space_hex,
-        active_pref_scope,
-        active_pref_app_id,
-        active_pref_source_space_hex,
+        active_pref,
         candidates,
     }
 }
