@@ -49,11 +49,14 @@ pub(crate) enum PairingDeliveryState {
 }
 
 /// Phase-carrying approver pairing state: makes missing candidate metadata on
-/// `Verified`/`Approved` or conflicting `(consumed, delivering)` booleans unrepresentable.
+/// `Verified`/`Approving`/`Approved` or conflicting `(consumed, delivering)` booleans unrepresentable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ApproverPairingState {
     Offered,
     Verified {
+        candidate: PairingCandidate,
+    },
+    Approving {
         candidate: PairingCandidate,
     },
     Approved {
@@ -78,7 +81,8 @@ impl ApproverPairingEntry {
     pub fn snapshot(&self) -> ApproverPairingSnapshot {
         let state = match self.state {
             ApproverPairingState::Offered => ApproverPairingStateSnapshot::Offered,
-            ApproverPairingState::Verified { candidate } => {
+            ApproverPairingState::Verified { candidate }
+            | ApproverPairingState::Approving { candidate } => {
                 ApproverPairingStateSnapshot::Verified {
                     candidate: candidate.device_ref(),
                 }
@@ -540,11 +544,13 @@ impl FabricNode {
                                 }
                                 ApproverPairingState::Verified { candidate }
                                     if candidate.device == candidate_device
-                                        && candidate.hpke == candidate_hpke =>
+                                        && candidate.hpke == candidate_hpke
+                                        && candidate.endpoint == candidate_endpoint =>
                                 {
                                     PairingWireResp::Pending
                                 }
                                 ApproverPairingState::Verified { .. }
+                                | ApproverPairingState::Approving { .. }
                                 | ApproverPairingState::Approved { .. }
                                 | ApproverPairingState::Rejected { .. } => {
                                     PairingWireResp::Rejected {
@@ -615,6 +621,7 @@ impl FabricNode {
                                             PollAction::Deliver(candidate.hpke)
                                         }
                                         ApproverPairingState::Verified { candidate }
+                                        | ApproverPairingState::Approving { candidate }
                                             if candidate.device == candidate_device =>
                                         {
                                             e.seen_poll_nonces.insert(poll_nonce);
@@ -628,6 +635,7 @@ impl FabricNode {
                                         }
                                         ApproverPairingState::Offered
                                         | ApproverPairingState::Verified { .. }
+                                        | ApproverPairingState::Approving { .. }
                                         | ApproverPairingState::Approved { .. }
                                         | ApproverPairingState::Rejected { .. } => {
                                             PollAction::Unauthorized
@@ -697,7 +705,10 @@ impl FabricNode {
             return Ok(());
         };
         let req = InvitationWireReq::from_canonical_bytes(&frame).map_err(KernelError::from)?;
-        let resp = match self.process_inbound_invitation_claim(req).await {
+        let resp = match self
+            .process_inbound_invitation_claim(inbound.peer, req)
+            .await
+        {
             Ok(admitted) => admitted,
             Err(err) => InvitationWireResp::Rejected {
                 reason: err.to_string(),
@@ -714,8 +725,12 @@ impl FabricNode {
 
     async fn process_inbound_invitation_claim(
         &self,
+        transport_peer: EndpointId,
         req: InvitationWireReq,
     ) -> Result<InvitationWireResp, FabricError> {
+        if req.claimer_endpoint != transport_peer {
+            return Err(FabricError::Unauthorized);
+        }
         req.invitation.verify()?;
         // Cryptographically authenticate the claimer device over the invitation & endpoint
         // BEFORE accepting any user controls or admitting the claimer.
@@ -742,19 +757,14 @@ impl FabricNode {
             .domain_state(domain)?
             .and_then(|d| d.join_grants().get(&grant_id).cloned())
             .ok_or(FabricError::Unauthorized)?;
-        if on_chain_grant.is_revoked() {
+        if on_chain_grant.is_revoked() || *on_chain_grant.spec() != req.invitation.grant {
             return Err(FabricError::Unauthorized);
         }
         let now_secs = self.node.env().wall_clock_ms() / 1000;
         if on_chain_grant
             .spec()
             .expires_at_unix_secs
-            .is_some_and(|exp| now_secs > exp)
-            || req
-                .invitation
-                .grant
-                .expires_at_unix_secs
-                .is_some_and(|exp| now_secs > exp)
+            .is_some_and(|exp| now_secs >= exp)
         {
             return Err(FabricError::Unauthorized);
         }
@@ -1213,29 +1223,47 @@ impl FabricNode {
         &self,
         ceremony: PairingCeremonyId,
     ) -> Result<ApproverPairingSnapshot, FabricError> {
+        let now_mono = self.node.env().monotonic_ms();
         let candidate = {
-            let guard = self
+            let mut guard = self
                 .ceremonies
                 .lock()
                 .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            guard
+                .approver_pairings
+                .retain(|_, e| now_mono.saturating_sub(e.created_mono_ms) < PAIRING_OFFER_TTL_MS);
             let entry = guard
                 .approver_pairings
-                .get(&ceremony)
+                .get_mut(&ceremony)
                 .ok_or(FabricError::Unauthorized)?;
             match entry.state {
-                ApproverPairingState::Verified { candidate } => candidate,
+                ApproverPairingState::Verified { candidate } => {
+                    entry.state = ApproverPairingState::Approving { candidate };
+                    candidate
+                }
                 ApproverPairingState::Offered
+                | ApproverPairingState::Approving { .. }
                 | ApproverPairingState::Approved { .. }
                 | ApproverPairingState::Rejected { .. } => return Err(FabricError::Unauthorized),
             }
         };
-        let _ = self
+        if let Err(err) = self
             .node
             .apply_local_user_control(UserControlOp::AuthorizeDevice {
                 device: candidate.device,
                 hpke_pubkey: candidate.hpke,
             })
-            .await?;
+            .await
+        {
+            // Roll back `Approving -> Verified` ONLY when `AuthorizeDevice` itself did not commit.
+            if let Ok(mut guard) = self.ceremonies.lock()
+                && let Some(entry) = guard.approver_pairings.get_mut(&ceremony)
+                && matches!(entry.state, ApproverPairingState::Approving { .. })
+            {
+                entry.state = ApproverPairingState::Verified { candidate };
+            }
+            return Err(err.into());
+        }
         let _ = self
             .node
             .apply_local_user_control(UserControlOp::SetDeviceEndpoint {
@@ -1254,7 +1282,7 @@ impl FabricNode {
                 .approver_pairings
                 .get_mut(&ceremony)
                 .ok_or(FabricError::Unauthorized)?;
-            let ApproverPairingState::Verified { candidate } = entry.state else {
+            let ApproverPairingState::Approving { candidate } = entry.state else {
                 return Err(FabricError::Unauthorized);
             };
             entry.state = ApproverPairingState::Approved {
@@ -1378,6 +1406,17 @@ impl FabricNode {
                             domain_controls,
                             phase_secrets,
                         } => {
+                            // Fail-closed: reject empty or foreign-domain control payloads BEFORE
+                            // mutating local state!
+                            if domain_controls.is_empty()
+                                || domain_controls
+                                    .iter()
+                                    .any(|dc| dc.domain != bundle.invitation.domain)
+                            {
+                                phase = InvitationClaimPhase::Rejected;
+                                stream.close().await;
+                                break;
+                            }
                             for uc in member_user_controls {
                                 #[expect(
                                     clippy::let_underscore_must_use,
@@ -1387,6 +1426,15 @@ impl FabricNode {
                             }
                             for dc in domain_controls {
                                 let _ = self.node.apply_domain_control(dc).await?;
+                            }
+                            if self
+                                .node
+                                .effective_role(bundle.invitation.domain, dev.user_id())?
+                                .is_none()
+                            {
+                                phase = InvitationClaimPhase::Rejected;
+                                stream.close().await;
+                                break;
                             }
                             for (cid, sec) in phase_secrets {
                                 self.node
@@ -1471,6 +1519,11 @@ impl FabricNode {
         user_identity: &UserIdentity,
         assist: RecoveryAssistBundleV1,
     ) -> Result<DeviceRef, FabricError> {
+        // Fail-closed BEFORE dialing helper: never burn the helper's single-use assist secret
+        // or append orphan UserControl records when this node already holds a persisted identity.
+        if self.node.has_persisted_identity().await? {
+            return Err(FabricError::Unauthorized);
+        }
         let net = self.node.raw_net();
         net.add_peer_addrs(assist.endpoint, assist.addrs.clone());
         let stream = net
