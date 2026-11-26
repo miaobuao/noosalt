@@ -4,9 +4,11 @@
  * Restraint rule (`AGENTS.md`):
  * TLA+ is strictly reserved for asynchronous distributed protocols and concurrent
  * state-machine interleavings where model checking actually searches for counterexamples:
- *   1. ManagedSubdomainRevocation  — parent/child control chains, interval revocation,
- *      pre-rotation fail-closed barrier, two-tier takeover competition.
- *   2. CausalDagAndConcurrentGC    — arbitrary-order DAG admission, same-scope supersession,
+ *   1. ManagedSubdomainRevocation  — parent/child control chain history, child local revocation,
+ *      interval revocation, pre-rotation fail-closed barrier, terminal FreezeEpoch certified base,
+ *      and unified parent single-seat takeover (P0-2 + P0-3).
+ *   2. CausalDagAndConcurrentGC    — arbitrary-order DAG admission, exact Genesis retained_refs
+ *      equality (P0-1), same-scope supersession, IndeterminateCommit latch (P1-5),
  *      and concurrent step-bounded Mark/Lease/Pin/Crash/Sweep interleavings.
  *   3. SyncObligationAndDrop       — 4-party asynchronous Gossip/PeerLink/Drop obligation
  *      safety & liveness under silent drops, TTL expiry, and out-of-order cursors.
@@ -18,36 +20,36 @@ export const FORMAL_MODELS = [
   {
     id: 'managed-subdomain-revocation',
     module: 'ManagedSubdomainRevocation',
-    assertions: ['#1', '#9', 'INV-20', 'INV-21'],
+    assertions: ['#1', '#9', 'INV-20', 'INV-21', 'P0-2', 'P0-3'],
     witnesses: [
       'childFrozen = TRUE',
-      'childOwner = "Cand"',
-      'childEpoch = 1',
-      'childMembers = {"Owner", "Cand"}',
+      'owner |-> "Cand"',
+      'isFreezeBase |-> TRUE',
+      'childRevokedUsers = {"Member"}',
     ],
     mutations: [
       {
         name: 'drop-anti-hijack-child-member-guard',
-        before: '    /\\ candUser \\in childMembers',
-        after: '    /\\ TRUE',
+        before: '          /\\ candUser \\in base.members',
+        after: '          /\\ TRUE',
         violation: /Invariant NoOutsiderHijack is violated/,
       },
       {
         name: 'endpoint-only-interval-membership-check',
-        before: 'LET survivors == { u \\in childMembers : ContinuousMember(u, childAnchor, targetAnchor) }',
-        after: 'LET survivors == { u \\in childMembers : u \\in parentLog[targetAnchor] }',
+        before: '    /\\ LET survivors == { u \\in childMembers : ContinuousMember(u, childAnchor, targetAnchor) }',
+        after: '    /\\ LET survivors == { u \\in childMembers : u \\in parentLog[targetAnchor] }',
         violation: /Invariant IntervalRevocationNeverResurrects is violated/,
       },
       {
         name: 'drop-parent-single-seat-uniqueness',
-        before: '    /\\ e \\notin DOMAIN parentGrants\n    /\\ parentGrants\' = (e :> <<u, d>>) @@ parentGrants',
-        after: '    /\\ parentGrants\' = (e :> <<u, d>>) @@ parentGrants',
+        before: '    /\\ e \\notin DOMAIN parentGrants\n    /\\ parentGrants\' = (e :> [base |-> baseIdx, user |-> u, dev |-> d]) @@ parentGrants',
+        after: '    /\\ parentGrants\' = (e :> [base |-> baseIdx, user |-> u, dev |-> d]) @@ parentGrants',
         violation: /Invariant (UniqueSuccessorPerEpoch|AuthorizedDeviceOnly) is violated/,
       },
       {
         name: 'drop-exact-device-ref-guard',
-        before: '            \\/ (path = "ParentArb" /\\ nextEpoch \\in DOMAIN parentGrants /\\ parentGrants[nextEpoch] = <<candUser, candDev>>) )',
-        after: '            \\/ (path = "ParentArb" /\\ nextEpoch \\in DOMAIN parentGrants /\\ parentGrants[nextEpoch][1] = candUser) )',
+        before: '          /\\ nextEpoch \\in DOMAIN parentGrants /\\ parentGrants[nextEpoch] = [base |-> baseIdx, user |-> candUser, dev |-> candDev]',
+        after: '          /\\ nextEpoch \\in DOMAIN parentGrants /\\ parentGrants[nextEpoch].base = baseIdx /\\ parentGrants[nextEpoch].user = candUser',
         violation: /Invariant AuthorizedDeviceOnly is violated/,
       },
       {
@@ -56,19 +58,48 @@ export const FORMAL_MODELS = [
         after: '    /\\ TRUE',
         violation: /Invariant PreRotationBarrierNeverLeaks is violated/,
       },
+      {
+        name: 'allow-historical-base-control-rollback',
+        before: '          /\\ baseIdx = Len(childLog) /\\ base.isFreezeBase',
+        after: '          /\\ TRUE',
+        violation: /Invariant RevokedChildMemberNeverTakeover is violated/,
+      },
+      {
+        name: 'allow-unilateral-designated-path-a',
+        before: '          /\\ nextEpoch \\in DOMAIN parentGrants /\\ parentGrants[nextEpoch] = [base |-> baseIdx, user |-> candUser, dev |-> candDev]',
+        after: '          /\\ ((nextEpoch \\in DOMAIN parentGrants /\\ parentGrants[nextEpoch] = [base |-> baseIdx, user |-> candUser, dev |-> candDev]) \\/ (base.designated = <<candUser, candDev>>))',
+        violation: /Invariant (AuthorizedDeviceOnly|UniqueSuccessorPerEpoch) is violated/,
+      },
     ],
   },
   {
     id: 'causal-dag-concurrent-gc',
     module: 'CausalDagAndConcurrentGC',
-    assertions: ['#10', '#12', '#14', 'INV-22', 'INV-23'],
+    assertions: ['#10', '#12', '#14', 'INV-22', 'INV-23', 'P0-1', 'P1-5'],
     witnesses: [
       'admitted = {"gA", "gB", "o1", "s1a", "s2a", "s1b"}',
-      'dynamicCommitted = {5}',
+      'commitIndeterminate = TRUE',
       'wallClockJumped = TRUE',
       'gcPhase = "MarkedComplete"',
     ],
     mutations: [
+      {
+        name: 'allow-extra-genesis-retained-refs',
+        before: '    /\\ GenesisRefsExact(r)',
+        after: '    /\\ TRUE',
+        violation: /Invariant GenesisRefsOrderIndependent is violated/,
+      },
+      {
+        name: 'allow-sweep-while-commit-indeterminate',
+        before: `GcSweep ==
+    /\\ ~commitIndeterminate
+    /\\ gcPhase = "MarkedComplete"
+    /\\ pending = {}`,
+        after: `GcSweep ==
+    /\\ gcPhase = "MarkedComplete"
+    /\\ pending = {}`,
+        violation: /Invariant NoDiskCommittedBlobDeleted is violated/,
+      },
       {
         name: 'gc-sweep-ignores-rootgen-advance',
         before: `    /\\ LET effectiveProtected ==
@@ -80,9 +111,11 @@ export const FORMAL_MODELS = [
       {
         name: 'gc-sweep-allows-pending-deps',
         before: `GcSweep ==
+    /\\ ~commitIndeterminate
     /\\ gcPhase = "MarkedComplete"
     /\\ pending = {}`,
         after: `GcSweep ==
+    /\\ ~commitIndeterminate
     /\\ gcPhase \\in {"Marking", "MarkedComplete"}`,
         violation: /Invariant (NoLiveCausalBlobDeleted|NoLeasedBlobDeleted|NoActivePinnedBlobDeleted) is violated/,
       },
@@ -108,12 +141,14 @@ export const FORMAL_MODELS = [
         before: `    /\\ wallClockJumped' = TRUE
     \\* Untrusted wall clock jump MUST NEVER expire a monotonic RetentionPin!
     /\\ UNCHANGED <<admitted, pending, genesisApplied, activeRefs, storedBlobs,
-                   leasedBlobs, dynamicCommitted, pinActive, monoTickExpired, rootGen,
+                   leasedBlobs, dynamicCommitted, diskCommittedOnly, commitIndeterminate,
+                   pinActive, monoTickExpired, rootGen,
                    gcPhase, gcStartGen, gcVisited, gcMarkIdx, crashed>>`,
         after: `    /\\ wallClockJumped' = TRUE
     /\\ pinActive' = FALSE
     /\\ UNCHANGED <<admitted, pending, genesisApplied, activeRefs, storedBlobs,
-                   leasedBlobs, dynamicCommitted, monoTickExpired, rootGen,
+                   leasedBlobs, dynamicCommitted, diskCommittedOnly, commitIndeterminate,
+                   monoTickExpired, rootGen,
                    gcPhase, gcStartGen, gcVisited, gcMarkIdx, crashed>>`,
         violation: /Invariant WallClockJumpNeverExpiresPin is violated/,
       },
