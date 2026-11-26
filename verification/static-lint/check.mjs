@@ -749,6 +749,113 @@ export function checkI18nAndFlutterText({ enArbText, zhArbText, appLocales, dart
   return errors;
 }
 
+export function checkKaniAuthenticityAndParity(rustFiles, miseTomlText) {
+  const errors = [];
+  const kaniCrates = new Set();
+  const stubPattern = /\b(?:fn\s+model_[a-zA-Z0-9_]*|enum\s+Stub[a-zA-Z0-9_]*|struct\s+Stub[a-zA-Z0-9_]*)\b/;
+
+  for (const file of rustFiles) {
+    const clean = stripRustTestsAndComments(file.text);
+    const hasKaniProof = /#\[\s*kani::proof\s*\]/.test(clean);
+    const isKaniFile = file.relPath.endsWith('kani_proofs.rs') || hasKaniProof;
+    if (!isKaniFile) continue;
+
+    if (hasKaniProof && file.crateName) {
+      kaniCrates.add(file.crateName);
+    }
+
+    const lines = clean.split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      if (stubPattern.test(lines[i])) {
+        errors.push(
+          `${file.relPath}:${i + 1}: Kani proof must verify real production functions directly, not shadow stub/model (${lines[i].trim()})`,
+        );
+      }
+    }
+  }
+
+  const kaniSectionMatch = miseTomlText.match(/\[tasks\.check-kani\][\s\S]*?(?=\n\[|$)/);
+  const kaniSection = kaniSectionMatch ? kaniSectionMatch[0] : '';
+  for (const crateName of [...kaniCrates].sort()) {
+    const expectedFlag = new RegExp(`cargo\\s+kani\\s+-p\\s+${crateName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+    if (!expectedFlag.test(kaniSection)) {
+      errors.push(
+        `mise.toml [tasks.check-kani] is missing 'cargo kani -p ${crateName}' even though ${crateName} defines #[kani::proof] harnesses`,
+      );
+    }
+  }
+  return errors;
+}
+
+export function checkAuthzNoWildcardAllow(rustFiles) {
+  const errors = [];
+  const authzFnRe = /\bfn\s+(evaluate_base_write_policy|check_base_write_policy|can_user_edit_object|has_domain_mount|verify_ephemeral_sig|check_epoch_and_cap)\b/g;
+
+  for (const file of rustFiles) {
+    const clean = stripRustTestsAndComments(file.text);
+    for (const match of clean.matchAll(authzFnRe)) {
+      const fnName = match[1];
+      const braceStart = clean.indexOf('{', match.index);
+      if (braceStart === -1) continue;
+      let depth = 0;
+      let braceEnd = braceStart;
+      for (let i = braceStart; i < clean.length; i += 1) {
+        if (clean[i] === '{') depth += 1;
+        else if (clean[i] === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            braceEnd = i;
+            break;
+          }
+        }
+      }
+      const body = clean.slice(braceStart, braceEnd + 1);
+      if (/\b_\s*=>\s*(?:true|Ok\(\(\)\))\b/.test(body)) {
+        errors.push(
+          `${file.relPath}: authorization function '${fnName}' must be fail-closed and exhaustive (wildcard '_ => true' / '_ => Ok(())' is forbidden)`,
+        );
+      }
+    }
+  }
+  return errors;
+}
+
+export function checkConstantTimeSecretCompareInCeremonies(rustFiles) {
+  const errors = [];
+  const secretIdentRe = /\b[a-z0-9_]*(?:secret|token|mac|commitment|preimage)[a-z0-9_]*\b/i;
+  const eqCompareRe = /([a-zA-Z0-9_().]+)\s*(?:==|!=)\s*([a-zA-Z0-9_().]+)/g;
+
+  for (const file of rustFiles) {
+    if (!file.relPath.endsWith('/ceremony.rs') && !file.relPath.endsWith('/ceremonies.rs')) {
+      continue;
+    }
+    const clean = stripRustTestsAndComments(file.text);
+    const lines = clean.split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      for (const m of line.matchAll(eqCompareRe)) {
+        const lhs = m[1];
+        const rhs = m[2];
+        // Ignore Option/length/non-secret metadata checks like `secret.len() == 32` or `is_none()`
+        if (
+          /\.len\(\)$/.test(lhs) ||
+          /^\d+$/.test(rhs) ||
+          /^(?:None|Some|true|false)$/.test(rhs) ||
+          /^(?:None|Some|true|false)$/.test(lhs)
+        ) {
+          continue;
+        }
+        if (secretIdentRe.test(lhs) || secretIdentRe.test(rhs)) {
+          errors.push(
+            `${file.relPath}:${i + 1}: ceremony secret/MAC comparison must use constant-time ct_eq helper instead of '${m[0]}'`,
+          );
+        }
+      }
+    }
+  }
+  return errors;
+}
+
 export function checkWebSandbox(dartSurfaceText, childHostText) {
   const errors = [];
   if (!dartSurfaceText.includes("'allow-scripts'") && !dartSurfaceText.includes('"allow-scripts"')) {
@@ -891,6 +998,8 @@ export function runAllStaticLintChecks(repoRoot = root) {
     ? readdirSync(distRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name)
     : [];
 
+  const miseTomlText = readFileSync(join(repoRoot, 'mise.toml'), 'utf8');
+
   const allErrors = [
     ...checkWorkspaceDag(wsPackages),
     ...checkCrateLintParity(rootTomlText, memberManifests),
@@ -898,6 +1007,9 @@ export function runAllStaticLintChecks(repoRoot = root) {
     ...checkBoundedDecoderAllocations(rustFiles),
     ...checkNoEmptyErrDiscard(rustFiles),
     ...checkRustPurity(rustFiles),
+    ...checkKaniAuthenticityAndParity(rustFiles, miseTomlText),
+    ...checkAuthzNoWildcardAllow(rustFiles),
+    ...checkConstantTimeSecretCompareInCeremonies(rustFiles),
     ...checkNodeBootstrapThinness(rustFiles),
     ...checkSchemaVersion(manifests, rustFiles),
     ...checkI18nAndFlutterText({ enArbText, zhArbText, appLocales, dartFiles }),

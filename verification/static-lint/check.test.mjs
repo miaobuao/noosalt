@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  checkAuthzNoWildcardAllow,
   checkBoundedDecoderAllocations,
+  checkConstantTimeSecretCompareInCeremonies,
   checkCrateLintParity,
   checkGeneratedDrift,
   checkI18nAndFlutterText,
+  checkKaniAuthenticityAndParity,
   checkNodeBootstrapThinness,
   checkNoEmptyErrDiscard,
   checkPanicFreeCrates,
@@ -285,4 +288,86 @@ pub fn bypass2(cond: bool) {
   assert.equal(bad.length, 2);
   assert.match(bad[0], /empty `if let Err\(\.\.\.\) = \.\.\. \{\}`/);
   assert.match(bad[1], /empty `if let Err\(\.\.\.\) = \.\.\. \{\}`/);
+});
+
+test('checkKaniAuthenticityAndParity forbids shadow model/stub proofs and enforces mise check-kani parity', () => {
+  const miseToml = `
+[tasks.check-kani]
+run = [
+  "cargo kani -p replica-kernel",
+]
+`;
+  assert.deepEqual(
+    checkKaniAuthenticityAndParity(
+      [
+        {
+          crateName: 'replica-kernel',
+          relPath: 'crates/replica-kernel/src/kani_proofs.rs',
+          text: '#[kani::proof]\nfn real_proof() { assert!(prod_fn()); }',
+        },
+      ],
+      miseToml,
+    ),
+    [],
+  );
+
+  const bad = checkKaniAuthenticityAndParity(
+    [
+      {
+        crateName: 'replica-kernel',
+        relPath: 'crates/replica-kernel/src/kani_proofs.rs',
+        text: 'enum StubErr { A }\nfn model_fake() {}\n#[kani::proof]\nfn p() {}',
+      },
+      {
+        crateName: 'peer-fabric',
+        relPath: 'crates/peer-fabric/src/kani_proofs.rs',
+        text: '#[kani::proof]\nfn q() {}',
+      },
+    ],
+    miseToml,
+  );
+  assert.equal(bad.length, 3);
+  assert.ok(bad.some((e) => e.includes('enum StubErr')));
+  assert.ok(bad.some((e) => e.includes('fn model_fake')));
+  assert.ok(bad.some((e) => e.includes('cargo kani -p peer-fabric')));
+});
+
+test('checkAuthzNoWildcardAllow rejects wildcard allow arms in authorization functions', () => {
+  assert.deepEqual(
+    checkAuthzNoWildcardAllow([
+      {
+        relPath: 'crates/replica-kernel/src/causal.rs',
+        text: 'pub fn evaluate_base_write_policy(x: u8) -> bool { match x { 0 => true, _ => false } }',
+      },
+    ]),
+    [],
+  );
+  const bad = checkAuthzNoWildcardAllow([
+    {
+      relPath: 'crates/replica-kernel/src/causal.rs',
+      text: 'pub fn evaluate_base_write_policy(x: u8) -> bool { match x { 0 => false, _ => true } }',
+    },
+  ]);
+  assert.equal(bad.length, 1);
+  assert.match(bad[0], /fail-closed and exhaustive/);
+});
+
+test('checkConstantTimeSecretCompareInCeremonies rejects non-ct ==/!= on ceremony secrets and MACs', () => {
+  assert.deepEqual(
+    checkConstantTimeSecretCompareInCeremonies([
+      {
+        relPath: 'crates/peer-fabric/src/ceremonies.rs',
+        text: 'fn ok(secret: &[u8], expected: &[u8]) -> bool { secret.len() == 32 && ct_eq_32(secret, expected) }',
+      },
+    ]),
+    [],
+  );
+  const bad = checkConstantTimeSecretCompareInCeremonies([
+    {
+      relPath: 'crates/peer-fabric/src/ceremonies.rs',
+      text: 'fn bad(invite_secret: [u8; 32], incoming_secret: [u8; 32]) -> bool { invite_secret == incoming_secret }',
+    },
+  ]);
+  assert.equal(bad.length, 1);
+  assert.match(bad[0], /constant-time ct_eq/);
 });
