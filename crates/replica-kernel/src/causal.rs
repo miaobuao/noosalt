@@ -1057,6 +1057,12 @@ impl ObjectState {
         }
 
         let mut canonical_genesis_refs_inserted = false;
+        let has_non_genesis = self
+            .admitted_records
+            .values()
+            .any(|(_, pt, _)| !matches!(pt.body(), RecordBodyV1::Genesis { .. }));
+        let canonical_genesis_tip = self.genesis_record_ids.iter().next().copied();
+
         for rid in ordered {
             let Some((rec, pt, scope)) = self.admitted_records.get(&rid) else {
                 continue;
@@ -1074,7 +1080,9 @@ impl ObjectState {
 
             if is_genesis {
                 self.causal_height.insert(rid, 0);
-                self.tips.insert(rid);
+                if !has_non_genesis && canonical_genesis_tip == Some(rid) {
+                    self.tips.insert(rid);
+                }
                 if !canonical_genesis_refs_inserted && !same_domain_refs.is_empty() {
                     self.active_refs
                         .insert((RefScope::Object, rid), same_domain_refs);
@@ -1093,8 +1101,9 @@ impl ObjectState {
                         self.active_refs.remove(&(*scope, p));
                     }
                 }
-                if *scope == RefScope::Object {
-                    for &gid in &self.genesis_record_ids {
+                for &gid in &self.genesis_record_ids {
+                    self.tips.remove(&gid);
+                    if *scope == RefScope::Object {
                         self.active_refs.remove(&(RefScope::Object, gid));
                     }
                 }
@@ -1991,13 +2000,22 @@ impl Kernel {
                     return AcceptOutcome::DeterministicallyRejected(KernelError::Unauthorized);
                 }
 
-                // Genesis idempotence: never resurrect initial retained_refs!
+                // Genesis idempotence: never resurrect initial retained_refs, and maintain
+                // arrival-order-independent canonical tips across alternate Genesis encapsulations.
                 if let Some(existing) = self.objects.get_mut(&obj_key) {
                     existing.genesis_record_ids.insert(record_id);
                     existing
                         .admitted_records
                         .insert(record_id, (record, plaintext, RefScope::Object));
                     existing.causal_height.insert(record_id, 0);
+                    let has_non_genesis =
+                        existing.admitted_records.len() > existing.genesis_record_ids.len();
+                    if !has_non_genesis {
+                        existing.tips.clear();
+                        if let Some(&canonical_gid) = existing.genesis_record_ids.iter().next() {
+                            existing.tips.insert(canonical_gid);
+                        }
+                    }
                     self.record_states
                         .insert(record_id, RecordAdmissionState::Admitted);
                     return AcceptOutcome::Admitted {
@@ -2225,14 +2243,15 @@ impl Kernel {
                         superseded_parents.push(p);
                     }
                 }
-                // First non-genesis RefScope::Object record also supersedes canonical genesis initial ref.
-                if scope == RefScope::Object {
-                    for &gid in &obj.genesis_record_ids {
-                        if obj.active_refs.remove(&(RefScope::Object, gid)).is_some()
-                            && !superseded_parents.contains(&gid)
-                        {
-                            superseded_parents.push(gid);
-                        }
+                // Any non-genesis Append causally supersedes all alternate encapsulations of the
+                // immutable Genesis as tips; RefScope::Object appends also supersede initial refs.
+                for &gid in &obj.genesis_record_ids {
+                    obj.tips.remove(&gid);
+                    if scope == RefScope::Object
+                        && obj.active_refs.remove(&(RefScope::Object, gid)).is_some()
+                        && !superseded_parents.contains(&gid)
+                    {
+                        superseded_parents.push(gid);
                     }
                 }
 

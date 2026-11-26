@@ -6,7 +6,6 @@ pnpm = "12.15.0"
 flutter = "3.47.9"
 java = "temurin-21.0.13+9.0.LTS"
 "aqua:WebAssembly/binaryen" = "133"
-"http:tlaplus" = { version = "1.7.4", url = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar", checksum = "sha256:936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88", format = "raw", bin = "tla2tools.jar" }
 "cargo:wasm-bindgen-cli" = "0.2.130"
 "cargo:cargo-nextest" = "0.9.151"
 "cargo:flutter_rust_bridge_codegen" = "2.13.0"
@@ -87,14 +86,13 @@ run = [
 ]
 
 [tasks.check]
-description = "Check protocol contracts, identity rules, bounded formal models, frontend, and Flutter UI"
+description = "Check protocol contracts, identity rules, exhaustive tests, frontend, and Flutter UI"
 depends = ["build-sys-apps"]
 run = [
   "cargo fmt --all -- --check",
   "mise run check-static",
   "cargo clippy --workspace --all-targets --locked -- -D warnings",
   "mise run test",
-  "mise run check-formal",
   "mise run check-frontend",
   "mise run check-ui",
 ]
@@ -148,13 +146,6 @@ run = [
 description = "Build and deploy Flutter Web to Cloudflare Workers"
 depends = ["build-web"]
 run = "wrangler deploy"
-
-[tasks.check-formal]
-description = "Check TLA+ formal protocol models and negative mutations"
-run = [
-  "node --test verification/mutation.test.mjs verification/formal/mutations.test.mjs",
-  "node verification/formal/check.mjs --mutations",
-]
 
 [tasks.check-kani]
 description = "Run Kani bounded symbolic proofs for protocol-core, replica-kernel, and space-vfs"

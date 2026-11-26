@@ -1,8 +1,7 @@
 /**
  * Declarative cross-layer Rust security code-level mutation catalog.
  *
- * Unlike `.tla` model mutations (which only prove TLA+ spec self-consistency),
- * every mutant here deletes or weakens a REAL production security gate in Rust
+ * Every mutant here deletes or weakens a REAL production security gate in Rust
  * across L1 (`replica-kernel`), L2 (`node-substrate`), L3 (`peer-fabric`), and L4 (`space-os`).
  *
  * Acceptance law:
@@ -194,5 +193,25 @@ export const CODE_SECURITY_MUTATIONS = [
             let _ = (&rec.scope, &scope_by_rid, &mut superseded_by_subkey);
         }`,
     cargoArgs: ['test', '-p', 'space-os', '--locked', '--lib', 'projectors::tests'],
+  },
+  {
+    id: 'l1-alternate-genesis-tips-divergence',
+    layer: 'L1',
+    invariant: 'Any non-genesis Append MUST supersede all alternate Genesis encapsulations from tips',
+    file: 'crates/replica-kernel/src/causal.rs',
+    before: `                for &gid in &obj.genesis_record_ids {
+                    obj.tips.remove(&gid);
+                    if scope == RefScope::Object`,
+    after: `                for &gid in &obj.genesis_record_ids {
+                    if scope == RefScope::Object`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--test',
+      'exhaustive_convergence',
+      'history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_permutations',
+    ],
   },
 ];
