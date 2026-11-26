@@ -14,21 +14,24 @@ export interface DraftVfsAdapter {
   remove(path: string): Promise<void>;
 }
 
+export type DraftAttachment =
+  | { kind: "none" }
+  | { kind: "ready"; file: PickedFilePayload }
+  | { kind: "corrupt"; name: string };
+
+export const NO_DRAFT_ATTACHMENT: DraftAttachment = { kind: "none" };
+
 export interface ConversationDraft {
   text: string;
-  attachment: PickedFilePayload | null;
-  attachmentCorrupt?: boolean;
-  corruptAttachmentName?: string;
+  attachment: DraftAttachment;
 }
 
 export interface FailedOutgoingDraft {
   conversationId: string;
   clientMessageId: string;
   body: string;
-  attachment: PickedFilePayload | null;
+  attachment: DraftAttachment;
   errorMessage: string;
-  attachmentCorrupt?: boolean;
-  corruptAttachmentName?: string;
 }
 
 export interface PersistedDraftsState {
@@ -63,26 +66,17 @@ interface FailedDraftRecordV1 {
   updatedAtMs: number;
 }
 
-type AttachmentReadResult =
-  | { kind: "none" }
-  | { kind: "ok"; attachment: PickedFilePayload }
-  | { kind: "corrupt"; name: string };
-
 const textEncoder = new TextEncoder();
 let generationSeq = 0;
 
 export const EMPTY_CONVERSATION_DRAFT: ConversationDraft = {
   text: "",
-  attachment: null,
+  attachment: NO_DRAFT_ATTACHMENT,
 };
 
 export function hasDraftContent(draft: ConversationDraft | undefined): boolean {
   if (!draft) return false;
-  return (
-    draft.text.trim().length > 0 ||
-    draft.attachment !== null ||
-    Boolean(draft.attachmentCorrupt)
-  );
+  return draft.text.trim().length > 0 || draft.attachment.kind !== "none";
 }
 
 export function encodeDraftKey(raw: string): string {
@@ -211,8 +205,6 @@ async function writeImmutableAttachmentChunks(
       );
     }
   } catch (err) {
-    // Clean up partially written chunks of the aborted new generation without touching
-    // any previously committed generation referenced by `${prefix}.json`.
     for (let i = 0; i < chunkCount; i += 1) {
       await removeQuietly(vfs, chunkPath(prefix, generation, i));
     }
@@ -230,9 +222,9 @@ async function readAttachmentChunks(
   vfs: DraftVfsAdapter,
   prefix: string,
   meta: AttachmentMetaV1 | null,
-): Promise<AttachmentReadResult> {
+): Promise<DraftAttachment> {
   if (!meta) {
-    return { kind: "none" };
+    return NO_DRAFT_ATTACHMENT;
   }
   const fallbackName =
     typeof meta.name === "string" && meta.name.length > 0
@@ -258,7 +250,7 @@ async function readAttachmentChunks(
     return { kind: "corrupt", name: fallbackName };
   }
   if (expectedSize === 0 && chunkCount === 0) {
-    return { kind: "ok", attachment: { name: meta.name, bytes: new Uint8Array(0) } };
+    return { kind: "ready", file: { name: meta.name, bytes: new Uint8Array(0) } };
   }
   const parts: Uint8Array[] = [];
   let actualSize = 0;
@@ -281,7 +273,7 @@ async function readAttachmentChunks(
     combined.set(part, offset);
     offset += part.byteLength;
   }
-  return { kind: "ok", attachment: { name: meta.name, bytes: combined } };
+  return { kind: "ready", file: { name: meta.name, bytes: combined } };
 }
 
 async function readComposerDraftNonce(
@@ -338,27 +330,17 @@ export async function saveComposerDraft(
   const cleanId = conversationId.trim();
   if (!cleanId) return;
   const prefix = composerBasePrefix(cleanId);
-  if (
-    draft.text.length === 0 &&
-    draft.attachment === null &&
-    !draft.attachmentCorrupt
-  ) {
+  if (draft.text.length === 0 && draft.attachment.kind === "none") {
     await deleteComposerDraft(vfs, cleanId);
     return;
   }
   await ensureDraftsDir(vfs);
-  const preserveCorruptAttachment =
-    Boolean(draft.attachmentCorrupt) && draft.attachment === null;
+  const preserveCorruptAttachment = draft.attachment.kind === "corrupt";
   let attMeta: AttachmentMetaV1 | null;
-  if (preserveCorruptAttachment) {
-    // Preserve the existing on-disk attachment descriptor (and any surviving chunks)
-    // until the user explicitly removes or replaces the corrupt attachment.
+  if (draft.attachment.kind === "corrupt") {
     attMeta =
       (await readExistingComposerAttachmentMeta(vfs, prefix)) ?? {
-        name:
-          draft.corruptAttachmentName && draft.corruptAttachmentName.length > 0
-            ? draft.corruptAttachmentName
-            : "attachment",
+        name: draft.attachment.name.length > 0 ? draft.attachment.name : "attachment",
         size: -1,
         chunkCount: 1,
         generation: "corrupt",
@@ -367,7 +349,7 @@ export async function saveComposerDraft(
     attMeta = await writeImmutableAttachmentChunks(
       vfs,
       prefix,
-      draft.attachment,
+      draft.attachment.kind === "ready" ? draft.attachment.file : null,
       chunkBytes,
     );
   }
@@ -421,7 +403,7 @@ export async function saveFailedDraft(
   const attMeta = await writeImmutableAttachmentChunks(
     vfs,
     prefix,
-    draft.attachment,
+    draft.attachment.kind === "ready" ? draft.attachment.file : null,
     chunkBytes,
   );
   const record: FailedDraftRecordV1 = {
@@ -521,33 +503,16 @@ export async function loadAllPersistedDrafts(
         obj.attachment && typeof obj.attachment === "object"
           ? (obj.attachment as AttachmentMetaV1)
           : null;
-      const attResult = await readAttachmentChunks(vfs, prefix, attMeta);
+      const attachment = await readAttachmentChunks(vfs, prefix, attMeta);
       const draftNonce =
         typeof obj.draftNonce === "string" && obj.draftNonce.length > 0
           ? obj.draftNonce
           : undefined;
-      if (attResult.kind === "corrupt") {
+      if (attachment.kind !== "none" || text.length > 0) {
         composerEntries.push({
           convId,
           draftNonce,
-          draft: {
-            text,
-            attachment: null,
-            attachmentCorrupt: true,
-            corruptAttachmentName: attResult.name,
-          },
-        });
-      } else if (attResult.kind === "ok") {
-        composerEntries.push({
-          convId,
-          draftNonce,
-          draft: { text, attachment: attResult.attachment },
-        });
-      } else if (text.length > 0) {
-        composerEntries.push({
-          convId,
-          draftNonce,
-          draft: { text, attachment: null },
+          draft: { text, attachment },
         });
       }
       continue;
@@ -576,31 +541,22 @@ export async function loadAllPersistedDrafts(
         obj.attachment && typeof obj.attachment === "object"
           ? (obj.attachment as AttachmentMetaV1)
           : null;
-      const attResult = await readAttachmentChunks(vfs, prefix, attMeta);
-      if (attResult.kind === "none" && body.length === 0) continue;
+      const attachment = await readAttachmentChunks(vfs, prefix, attMeta);
+      if (attachment.kind === "none" && body.length === 0) continue;
       const updatedAtMs =
         typeof obj.updatedAtMs === "number" && Number.isFinite(obj.updatedAtMs)
           ? obj.updatedAtMs
           : 0;
-      const draft: FailedOutgoingDraft =
-        attResult.kind === "corrupt"
-          ? {
-              conversationId: convId,
-              clientMessageId,
-              body,
-              attachment: null,
-              errorMessage,
-              attachmentCorrupt: true,
-              corruptAttachmentName: attResult.name,
-            }
-          : {
-              conversationId: convId,
-              clientMessageId,
-              body,
-              attachment: attResult.kind === "ok" ? attResult.attachment : null,
-              errorMessage,
-            };
-      failedWithTs.push({ updatedAtMs, draft });
+      failedWithTs.push({
+        updatedAtMs,
+        draft: {
+          conversationId: convId,
+          clientMessageId,
+          body,
+          attachment,
+          errorMessage,
+        },
+      });
     }
   }
 
@@ -608,8 +564,6 @@ export async function loadAllPersistedDrafts(
   for (const item of composerEntries) {
     const superseded = supersededNoncesByConv.get(item.convId);
     if (item.draftNonce && superseded?.has(item.draftNonce)) {
-      // Reconcile an interrupted commitOutgoingSendIntent (crash between saving f_<id>
-      // and deleting d_<conv>): complete deletion and never restore both copies.
       await deleteComposerDraft(vfs, item.convId);
       continue;
     }

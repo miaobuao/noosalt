@@ -11,6 +11,7 @@ import {
   isRecoverableLength,
   isRetryableAssistantError,
   retryDelayMs,
+  type Api,
   type AssistantMessage,
   type ImageContent,
   type JsonObject,
@@ -167,7 +168,7 @@ interface ActiveRunInternal {
   agent: Agent;
   provider: LlmProviderProfile;
   modelId: string;
-  model: Model<any>;
+  model: Model<Api>;
   streamFn: StreamFn;
   cancelRequested: boolean;
   cancelReason?: string;
@@ -185,23 +186,45 @@ interface ActiveRunInternal {
   }>;
 }
 
-export interface StartRunInput {
+interface StartRunInputBase {
   threadId: string;
   runId?: string;
   trigger: RunTrigger;
-  promptText?: string;
-  attachments?: AttachmentRef[];
-  images?: ImageContent[];
-  source?: UserItemSource;
-  meta?: Record<string, unknown>;
-  skipAppendUser?: boolean;
-  continueOnly?: boolean;
   mode?: "auto" | "queue" | "steer" | "restart";
   freshContext?: boolean;
   providerId?: string;
   model?: string;
   thinkingLevel?: AgentThinkingLevel;
 }
+
+export type StartRunInput =
+  | (StartRunInputBase & {
+      continueOnly: true;
+      skipAppendUser?: undefined;
+      promptText?: undefined;
+      attachments?: undefined;
+      images?: undefined;
+      source?: undefined;
+      meta?: undefined;
+    })
+  | (StartRunInputBase & {
+      continueOnly?: false;
+      skipAppendUser: true;
+      promptText?: string;
+      attachments?: AttachmentRef[];
+      images?: ImageContent[];
+      source?: UserItemSource;
+      meta?: Record<string, unknown>;
+    })
+  | (StartRunInputBase & {
+      continueOnly?: false;
+      skipAppendUser?: false;
+      promptText: string;
+      attachments?: AttachmentRef[];
+      images?: ImageContent[];
+      source?: UserItemSource;
+      meta?: Record<string, unknown>;
+    });
 
 export interface StartRunResult {
   threadId: string;
@@ -215,6 +238,10 @@ export interface StartRunResult {
   }>;
 }
 
+export type CompactThreadResult =
+  | { compacted: true }
+  | { compacted: false; reason: string };
+
 export interface AgentLoopService {
   startOrSteerRun(input: StartRunInput): Promise<StartRunResult>;
   abortRun(threadId: string, reason?: string): Promise<boolean>;
@@ -224,7 +251,7 @@ export interface AgentLoopService {
     threadId: string,
     reason: "manual" | "threshold" | "overflow",
     customInstructions?: string,
-  ): Promise<{ compacted: boolean; reason?: string }>;
+  ): Promise<CompactThreadResult>;
   retryErroredMessage(threadId: string, failedEventId?: string): Promise<void>;
   toggleQueueKind(threadId: string, promptId: string): Promise<void>;
   removeQueuedPrompt(threadId: string, promptId: string): Promise<void>;
@@ -672,9 +699,7 @@ export const agentLoopPlugin: Plugin = {
       const resolved = config.resolveTargetModel({
         providerId: input.providerId ?? initialThread.providerId ?? undefined,
         model: input.model ?? initialThread.modelId ?? undefined,
-        thinkingLevel:
-          input.thinkingLevel ??
-          (initialThread.thinkingLevel as AgentThinkingLevel | undefined),
+        thinkingLevel: input.thinkingLevel ?? initialThread.thinkingLevel ?? undefined,
       });
 
       // Append clean item.user before compilation unless already persisted (e.g. delegation/resume)
@@ -1179,14 +1204,40 @@ export const agentLoopPlugin: Plugin = {
           unsub();
           liveStream.endRun(input.threadId);
           try {
-            await threads.append(input.threadId, {
-              type: "run.transition",
-              runId,
-              status: terminalStatus,
-              trigger: input.trigger,
-              ...(finalSummary ? { summary: finalSummary } : {}),
-              ...(finalError ? { error: finalError } : {}),
-            });
+            if (terminalStatus === "waiting") {
+              await threads.append(input.threadId, {
+                type: "run.transition",
+                runId,
+                status: "waiting",
+                trigger: input.trigger,
+              });
+            } else if (terminalStatus === "completed") {
+              await threads.append(input.threadId, {
+                type: "run.transition",
+                runId,
+                status: "completed",
+                trigger: input.trigger,
+                ...(finalSummary ? { summary: finalSummary } : {}),
+              });
+            } else if (terminalStatus === "failed") {
+              await threads.append(input.threadId, {
+                type: "run.transition",
+                runId,
+                status: "failed",
+                trigger: input.trigger,
+                ...(finalSummary ? { summary: finalSummary } : {}),
+                error: finalError ?? "Assistant run failed",
+              });
+            } else {
+              await threads.append(input.threadId, {
+                type: "run.transition",
+                runId,
+                status: terminalStatus,
+                trigger: input.trigger,
+                ...(finalSummary ? { summary: finalSummary } : {}),
+                ...(finalError ? { error: finalError } : {}),
+              });
+            }
           } catch {
             // Thread may have been deleted while active
           }
@@ -1336,7 +1387,7 @@ export const agentLoopPlugin: Plugin = {
         handler: async (args, { threadId }) => {
           const norm = args.trim().toLowerCase() as AgentThinkingLevel;
           const st = await threads.get(threadId);
-          const cur = (st.thinkingLevel as AgentThinkingLevel) ?? config.getThinkingLevel();
+          const cur = st.thinkingLevel ?? config.getThinkingLevel();
           const next = THINKING_CYCLE.includes(norm)
             ? norm
             : THINKING_CYCLE[(THINKING_CYCLE.indexOf(cur) + 1) % THINKING_CYCLE.length]!;

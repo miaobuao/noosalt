@@ -41,7 +41,7 @@ const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
 const MAX_OUTPUT_ITEMS = 100_000;
 const DEFAULT_TOOL_SEARCH_LIMIT = 8;
 
-export type CodemodeMode = "on" | "only" | "off";
+export type CodemodeMode = "on" | "off";
 
 export interface CodemodeSourceOptions {
   maxOutputTokens?: number;
@@ -53,14 +53,30 @@ export interface CodemodeStoreDelta {
   delete: string[];
 }
 
-export interface CodemodeNestedCallRecord {
+interface CodemodeNestedCallBase {
   id: string;
   name: string;
   args: string;
-  status: "running" | "ok" | "error" | "cancelled";
-  durationMs?: number;
-  error?: string;
 }
+
+export type CodemodeNestedCallRecord =
+  | (CodemodeNestedCallBase & {
+      status: "running";
+    })
+  | (CodemodeNestedCallBase & {
+      status: "ok";
+      durationMs: number;
+    })
+  | (CodemodeNestedCallBase & {
+      status: "error";
+      durationMs: number;
+      error: string;
+    })
+  | (CodemodeNestedCallBase & {
+      status: "cancelled";
+      durationMs?: number;
+      error?: string;
+    });
 
 export interface CodemodeDetails {
   code: string;
@@ -75,18 +91,30 @@ export interface CodemodeOutputItem {
   console?: boolean;
 }
 
-export interface CodemodeRunResult {
-  ok: boolean;
-  value?: unknown;
-  output: CodemodeOutputItem[];
-  storeWrites: CodemodeStoreDelta;
-  error?: {
-    kind: "script" | "timeout" | "aborted" | "sandbox";
-    name?: string;
-    message: string;
-    stack?: string;
-  };
-}
+export type CodemodeRunError =
+  | {
+      kind: "script";
+      name?: string;
+      message: string;
+      stack?: string;
+    }
+  | {
+      kind: "timeout" | "aborted" | "sandbox";
+      message: string;
+    };
+
+export type CodemodeRunResult =
+  | {
+      ok: true;
+      value?: unknown;
+      output: CodemodeOutputItem[];
+      storeWrites: CodemodeStoreDelta;
+    }
+  | {
+      ok: false;
+      output: CodemodeOutputItem[];
+      error: CodemodeRunError;
+    };
 
 export interface CodemodeToolEntry {
   name: string;
@@ -578,7 +606,6 @@ export function createWorkerCodemodeExecutor(
       return {
         ok: false,
         output: [],
-        storeWrites: { set: {}, delete: [] },
         error: {
           kind: "script",
           name: err instanceof Error ? err.name : "SyntaxError",
@@ -591,7 +618,6 @@ export function createWorkerCodemodeExecutor(
       return {
         ok: false,
         output: [],
-        storeWrites: { set: {}, delete: [] },
         error: { kind: "aborted", message: "Execution aborted by user" },
       };
     }
@@ -693,7 +719,6 @@ export function createWorkerCodemodeExecutor(
           finish({
             ok: false,
             output,
-            storeWrites: { set: {}, delete: [] },
             error: {
               kind: "script",
               name: parsedErr.name,
@@ -709,21 +734,18 @@ export function createWorkerCodemodeExecutor(
           finish({
             ok: false,
             output,
-            storeWrites: { set: {}, delete: [] },
             error: { kind: "timeout", message: info.message },
           });
         } else if (info.kind === "aborted") {
           finish({
             ok: false,
             output,
-            storeWrites: { set: {}, delete: [] },
             error: { kind: "aborted", message: info.message },
           });
         } else {
           finish({
             ok: false,
             output,
-            storeWrites: { set: {}, delete: [] },
             error: {
               kind: "script",
               name: "SyntaxError",
@@ -872,13 +894,13 @@ export function createCodemodeTool(
         description: samples.get(tool.name) ?? tool.description,
         execute: async (args, callSignal) => {
           const nestedCallId = `${toolCallId}/${++callSeq}`;
-          const record: CodemodeNestedCallRecord = {
+          const baseRecord = {
             id: nestedCallId,
             name: tool.name,
             args: previewArgs(args),
-            status: "running",
           };
-          calls.push(record);
+          const recordIdx = calls.length;
+          calls.push({ ...baseRecord, status: "running" });
           publish();
           const callStart = performance.now();
 
@@ -903,9 +925,12 @@ export function createCodemodeTool(
                 });
                 if (gate?.block) {
                   const reason = gate.reason || `Tool "${tool.name}" blocked`;
-                  record.durationMs = Math.round(performance.now() - callStart);
-                  record.status = "error";
-                  record.error = reason;
+                  calls[recordIdx] = {
+                    ...baseRecord,
+                    status: "error",
+                    durationMs: Math.round(performance.now() - callStart),
+                    error: reason,
+                  };
                   publish();
                   throw new Error(reason);
                 }
@@ -913,29 +938,33 @@ export function createCodemodeTool(
 
               result = await tool.execute(nestedCallId, args, callSignal);
             }
-            record.durationMs = Math.round(performance.now() - callStart);
+            const durationMs = Math.round(performance.now() - callStart);
             const text = textOfResult(result);
             if ((result as { isError?: boolean }).isError) {
-              record.status = callSignal.aborted ? "cancelled" : "error";
-              record.error =
+              const errMsg =
                 text.length > ERROR_PREVIEW_CHARS
                   ? `${sliceHead(text, ERROR_PREVIEW_CHARS - 3)}...`
                   : text || `Tool "${tool.name}" failed`;
+              calls[recordIdx] = callSignal.aborted
+                ? { ...baseRecord, status: "cancelled", durationMs, error: errMsg }
+                : { ...baseRecord, status: "error", durationMs, error: errMsg };
               publish();
               throw new Error(text || `Tool "${tool.name}" failed`);
             }
-            record.status = "ok";
+            calls[recordIdx] = { ...baseRecord, status: "ok", durationMs };
             publish();
             return text;
           } catch (err) {
-            if (record.status === "running") {
-              record.durationMs = Math.round(performance.now() - callStart);
-              record.status = callSignal.aborted ? "cancelled" : "error";
+            if (calls[recordIdx]?.status === "running") {
+              const durationMs = Math.round(performance.now() - callStart);
               const msg = err instanceof Error ? err.message : String(err);
-              record.error =
+              const clipped =
                 msg.length > ERROR_PREVIEW_CHARS
                   ? `${sliceHead(msg, ERROR_PREVIEW_CHARS - 3)}...`
                   : msg;
+              calls[recordIdx] = callSignal.aborted
+                ? { ...baseRecord, status: "cancelled", durationMs, error: clipped }
+                : { ...baseRecord, status: "error", durationMs, error: clipped };
               publish();
             }
             throw err;
@@ -988,8 +1017,11 @@ export function createCodemodeTool(
         signal,
       });
 
-      for (const c of calls) {
-        if (c.status === "running") c.status = "cancelled";
+      for (let i = 0; i < calls.length; i += 1) {
+        const c = calls[i]!;
+        if (c.status === "running") {
+          calls[i] = { id: c.id, name: c.name, args: c.args, status: "cancelled" };
+        }
       }
 
       const combinedOutput: CodemodeOutputItem[] = [...runResult.output];
@@ -1010,7 +1042,7 @@ export function createCodemodeTool(
       }
 
       let formatted = formatScriptOutput(combinedOutput);
-      if (!runResult.ok && runResult.error) {
+      if (!runResult.ok) {
         const errHead =
           runResult.error.kind === "script"
             ? runResult.error.stack ||

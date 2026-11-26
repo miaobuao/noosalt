@@ -1,22 +1,31 @@
 import type { Tool } from "@earendil-works/pi-ai";
 import type { NoosaltApi } from "@noosalt/sdk";
 import type {
+  ActiveThreadRunStatus,
+  AgentThinkingLevel,
+  ApprovalResolution,
   AttachmentRef,
   CompactionRecord,
+  DelegationDelivery,
   DelegationRecord,
+  DelegationRecordOutcome,
   NewThreadEvent,
+  PlanApprovalResolution,
   RuntimeRequestRecord,
+  RuntimeRequestResolution,
   SessionStorageMode,
   ThreadActor,
   ThreadEvent,
   ThreadMetaPatch,
   ThreadOrigin,
   ThreadPolicy,
+  ThreadRunRecord,
   ThreadSearchMatch,
   ThreadShell,
   ThreadState,
   ThreadStatus,
   TimelineItem,
+  UserInputResolution,
 } from "../../domain/types.ts";
 import type { Plugin } from "../../kernel/kernel.ts";
 import { TOKENS } from "../../kernel/tokens.ts";
@@ -81,14 +90,13 @@ export function createThreadEvents(opts?: {
   policy?: ThreadPolicy;
   providerId?: string;
   modelId?: string;
-  thinkingLevel?: string;
+  thinkingLevel?: AgentThinkingLevel;
 }): ThreadEvent[] {
   const id = opts?.id?.trim() || `thr_${generateUuid()}`;
   const now = Date.now();
   const createdBy = opts?.createdBy ?? "user";
   const origin: ThreadOrigin = opts?.origin ?? {
     kind: "root",
-    parentThreadId: null,
     rootThreadId: id,
   };
   const policy = opts?.policy ?? defaultPolicyForOrigin(createdBy, origin);
@@ -137,14 +145,281 @@ export function mergeThreadEventLogs(
   return sortEventsDeterministic([...byId.values()]);
 }
 
-function isThreadEventRecord(raw: unknown): raw is ThreadEvent {
-  if (!raw || typeof raw !== "object") return false;
-  const obj = raw as Record<string, unknown>;
+const VALID_RUNTIME_MODES = new Set<string>(["read-only", "approval-required", "auto"]);
+const VALID_INTERACTION_MODES = new Set<string>(["default", "plan"]);
+const VALID_ACTORS = new Set<string>(["user", "agent", "system"]);
+const VALID_USER_SOURCES = new Set<string>([
+  "human",
+  "delegation",
+  "merge_back",
+  "wake",
+  "side_chat_seed",
+  "request_resume",
+  "skill",
+]);
+const VALID_RUN_TRIGGERS = new Set<string>([
+  "user",
+  "agent",
+  "delegation",
+  "wake",
+  "request_resume",
+]);
+const VALID_ACTIVE_RUN_STATUSES = new Set<string>(["queued", "running", "waiting"]);
+const VALID_RESPONSE_CAPS = new Set<string>(["live", "message", "not_resumable"]);
+const VALID_THINKING_LEVELS = new Set<string>(["off", "minimal", "low", "medium", "high"]);
+const VALID_DELIVERED_VIA = new Set<string>(["wait", "status", "read", "wake", "cancel"]);
+const VALID_REQUEST_DECISIONS = new Set<string>([
+  "approve_once",
+  "approve_session",
+  "approve_plan",
+  "revise_plan",
+  "decline",
+  "answered",
+  "cancel",
+]);
+
+function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
+  return Boolean(raw && typeof raw === "object" && !Array.isArray(raw));
+}
+
+function isValidThreadPolicy(raw: unknown): raw is ThreadPolicy {
+  if (!isPlainRecord(raw)) return false;
   return (
-    typeof obj.id === "string" &&
-    typeof obj.ts === "number" &&
-    typeof obj.type === "string"
+    typeof raw.runtimeMode === "string" &&
+    VALID_RUNTIME_MODES.has(raw.runtimeMode) &&
+    typeof raw.interactionMode === "string" &&
+    VALID_INTERACTION_MODES.has(raw.interactionMode) &&
+    typeof raw.maxDelegationDepth === "number" &&
+    Number.isFinite(raw.maxDelegationDepth)
   );
+}
+
+function isValidThreadOrigin(raw: unknown): raw is ThreadOrigin {
+  if (!isPlainRecord(raw)) return false;
+  if (typeof raw.rootThreadId !== "string") return false;
+  if (raw.kind === "root") return true;
+  if (raw.kind === "fork") {
+    return (
+      typeof raw.parentThreadId === "string" &&
+      raw.parentThreadId.length > 0 &&
+      (raw.sourceEventId === null ||
+        raw.sourceEventId === undefined ||
+        typeof raw.sourceEventId === "string")
+    );
+  }
+  if (raw.kind === "subagent" || raw.kind === "side_chat") {
+    return typeof raw.parentThreadId === "string" && raw.parentThreadId.length > 0;
+  }
+  return false;
+}
+
+function isValidContextBaseline(raw: unknown): boolean {
+  if (!isPlainRecord(raw)) return false;
+  return isPlainRecord(raw.sections) && Array.isArray(raw.tools);
+}
+
+function isValidRuntimeRequestResolution(raw: unknown): raw is RuntimeRequestResolution {
+  if (!isPlainRecord(raw)) return false;
+  if (typeof raw.decision !== "string" || !VALID_REQUEST_DECISIONS.has(raw.decision)) {
+    return false;
+  }
+  if (raw.feedback !== undefined && typeof raw.feedback !== "string") return false;
+  if (raw.decision === "answered") {
+    return isPlainRecord(raw.answers);
+  }
+  return true;
+}
+
+function isThreadEventRecord(raw: unknown): raw is ThreadEvent {
+  if (!isPlainRecord(raw)) return false;
+  if (typeof raw.id !== "string" || raw.id.length === 0) return false;
+  if (typeof raw.ts !== "number" || !Number.isFinite(raw.ts)) return false;
+  if (typeof raw.type !== "string") return false;
+
+  switch (raw.type) {
+    case "thread.created":
+      return (
+        typeof raw.threadId === "string" &&
+        raw.threadId.length > 0 &&
+        isValidThreadOrigin(raw.origin) &&
+        isValidThreadPolicy(raw.policy) &&
+        typeof raw.title === "string" &&
+        typeof raw.createdBy === "string" &&
+        VALID_ACTORS.has(raw.createdBy)
+      );
+
+    case "thread.meta": {
+      if (!isPlainRecord(raw.patch)) return false;
+      const p = raw.patch;
+      if (p.policy !== undefined && !isValidThreadPolicy(p.policy)) return false;
+      if (
+        p.thinkingLevel !== undefined &&
+        (typeof p.thinkingLevel !== "string" || !VALID_THINKING_LEVELS.has(p.thinkingLevel))
+      ) {
+        return false;
+      }
+      return true;
+    }
+
+    case "item.user":
+      return (
+        typeof raw.text === "string" &&
+        typeof raw.source === "string" &&
+        VALID_USER_SOURCES.has(raw.source)
+      );
+
+    case "item.assistant":
+      return (
+        isPlainRecord(raw.message) &&
+        raw.message.role === "assistant" &&
+        Array.isArray(raw.message.content)
+      );
+
+    case "item.tool_result":
+      return (
+        isPlainRecord(raw.message) &&
+        raw.message.role === "toolResult" &&
+        typeof raw.message.toolCallId === "string" &&
+        typeof raw.message.toolName === "string" &&
+        Array.isArray(raw.message.content)
+      );
+
+    case "item.custom_message":
+      return (
+        typeof raw.customType === "string" &&
+        typeof raw.content === "string" &&
+        typeof raw.display === "boolean"
+      );
+
+    case "context.baseline":
+      return isValidContextBaseline(raw.baseline);
+
+    case "context.section_patched":
+      return (
+        (raw.layer === "instruction" || raw.layer === "runtime_fact") &&
+        isPlainRecord(raw.patches) &&
+        typeof raw.reason === "string"
+      );
+
+    case "tools.loadout_patched":
+      return (
+        typeof raw.reason === "string" &&
+        (raw.added === undefined || Array.isArray(raw.added)) &&
+        (raw.removed === undefined ||
+          (Array.isArray(raw.removed) && raw.removed.every((x) => typeof x === "string")))
+      );
+
+    case "context.edited":
+      return (
+        typeof raw.targetEventId === "string" &&
+        (raw.replacement === null ||
+          (isPlainRecord(raw.replacement) && typeof raw.replacement.content === "string"))
+      );
+
+    case "context.compacted":
+      return (
+        typeof raw.summary === "string" &&
+        typeof raw.firstKeptEventId === "string" &&
+        typeof raw.tokensBefore === "number" &&
+        Number.isFinite(raw.tokensBefore) &&
+        isValidContextBaseline(raw.baselineSnapshot)
+      );
+
+    case "run.transition": {
+      if (
+        typeof raw.runId !== "string" ||
+        typeof raw.trigger !== "string" ||
+        !VALID_RUN_TRIGGERS.has(raw.trigger) ||
+        typeof raw.status !== "string"
+      ) {
+        return false;
+      }
+      if (VALID_ACTIVE_RUN_STATUSES.has(raw.status)) return true;
+      if (raw.status === "completed") return true;
+      if (raw.status === "failed") return typeof raw.error === "string";
+      return raw.status === "interrupted" || raw.status === "cancelled";
+    }
+
+    case "queue.updated":
+      return Array.isArray(raw.items) && typeof raw.held === "boolean";
+
+    case "request.opened": {
+      if (
+        typeof raw.requestId !== "string" ||
+        typeof raw.responseCapability !== "string" ||
+        !VALID_RESPONSE_CAPS.has(raw.responseCapability) ||
+        !isPlainRecord(raw.payload)
+      ) {
+        return false;
+      }
+      const payload = raw.payload;
+      if (raw.kind === "approval") {
+        return (
+          typeof payload.toolCallId === "string" &&
+          typeof payload.toolName === "string" &&
+          isPlainRecord(payload.args)
+        );
+      }
+      if (raw.kind === "user_input") {
+        return typeof payload.toolCallId === "string" && Array.isArray(payload.questions);
+      }
+      if (raw.kind === "plan_approval") {
+        return (
+          typeof payload.planId === "string" &&
+          typeof payload.title === "string" &&
+          typeof payload.path === "string" &&
+          typeof payload.markdown === "string" &&
+          typeof payload.toolCallId === "string"
+        );
+      }
+      return false;
+    }
+
+    case "request.resolved":
+      if (typeof raw.requestId !== "string") return false;
+      if (raw.status === "resolved") {
+        return isValidRuntimeRequestResolution(raw.resolution);
+      }
+      if (raw.status === "cancelled" || raw.status === "expired") {
+        return raw.resolution === undefined || isValidRuntimeRequestResolution(raw.resolution);
+      }
+      return false;
+
+    case "delegation.transition": {
+      if (
+        typeof raw.taskId !== "string" ||
+        typeof raw.childThreadId !== "string" ||
+        typeof raw.title !== "string" ||
+        !isValidThreadPolicy(raw.policy) ||
+        typeof raw.task !== "string" ||
+        (raw.mode !== "async" && raw.mode !== "wait") ||
+        typeof raw.status !== "string" ||
+        typeof raw.workState !== "string"
+      ) {
+        return false;
+      }
+      if (raw.delivered === true) {
+        if (typeof raw.deliveredVia !== "string" || !VALID_DELIVERED_VIA.has(raw.deliveredVia)) {
+          return false;
+        }
+      } else if (raw.deliveredVia !== undefined) {
+        return false;
+      }
+      if (VALID_ACTIVE_RUN_STATUSES.has(raw.status)) {
+        return raw.workState === "working" || raw.workState === "waiting_for_children";
+      }
+      if (raw.workState !== "result_available") return false;
+      if (raw.status === "completed") return true;
+      if (raw.status === "failed") return typeof raw.error === "string";
+      return raw.status === "interrupted" || raw.status === "cancelled";
+    }
+
+    case "custom.state":
+      return typeof raw.namespace === "string";
+
+    default:
+      return false;
+  }
 }
 
 export function parseThreadEventsJsonl(raw: string): ThreadEvent[] {
@@ -272,7 +547,6 @@ export function createEmptyThreadState(
 ): ThreadState {
   const origin: ThreadOrigin = {
     kind: "root",
-    parentThreadId: null,
     rootThreadId: threadId,
   };
   return {
@@ -570,35 +844,61 @@ export function reduceThreadEvent(prev: ThreadState, ev: ThreadEvent): ThreadSta
     case "run.transition": {
       const runs = [...prev.runs];
       const existingIdx = runs.findIndex((r) => r.runId === ev.runId);
-      if (existingIdx >= 0) {
-        const existing = runs[existingIdx]!;
-        runs[existingIdx] = {
-          ...existing,
+      const existing = existingIdx >= 0 ? runs[existingIdx]! : undefined;
+      const base = {
+        runId: ev.runId,
+        ordinal: existing ? existing.ordinal : runs.length + 1,
+        trigger: existing ? existing.trigger : ev.trigger,
+        startedPolicy: ev.startedPolicy ?? existing?.startedPolicy,
+        providerId: ev.providerId ?? existing?.providerId ?? null,
+        modelId: ev.modelId ?? existing?.modelId ?? null,
+        startedAt: existing ? existing.startedAt : ev.ts,
+      };
+      let nextRun: ThreadRunRecord;
+      if (ev.status === "queued" || ev.status === "running" || ev.status === "waiting") {
+        nextRun = {
+          ...base,
           status: ev.status,
-          ...(ev.providerId !== undefined ? { providerId: ev.providerId } : {}),
-          ...(ev.modelId !== undefined ? { modelId: ev.modelId } : {}),
-          ...(ev.startedPolicy !== undefined ? { startedPolicy: ev.startedPolicy } : {}),
-          ...(ev.summary !== undefined ? { summary: ev.summary } : {}),
-          ...(ev.error !== undefined ? { error: ev.error } : {}),
-          ...(ev.structuredOutput !== undefined ? { structuredOutput: ev.structuredOutput } : {}),
-          completedAt: isTerminalRunStatus(ev.status) ? ev.ts : existing.completedAt,
+          completedAt: null,
+          summary: null,
+          error: null,
+        };
+      } else if (ev.status === "completed") {
+        nextRun = {
+          ...base,
+          status: "completed",
+          completedAt: ev.ts,
+          summary: ev.summary ?? existing?.summary ?? null,
+          error: null,
+          ...(ev.structuredOutput !== undefined
+            ? { structuredOutput: ev.structuredOutput }
+            : existing?.status === "completed" && existing.structuredOutput !== undefined
+              ? { structuredOutput: existing.structuredOutput }
+              : {}),
+        };
+      } else if (ev.status === "failed") {
+        nextRun = {
+          ...base,
+          status: "failed",
+          completedAt: ev.ts,
+          summary: ev.summary ?? existing?.summary ?? null,
+          error: ev.error,
+        };
+      } else if (ev.status === "cancelled" || ev.status === "interrupted") {
+        nextRun = {
+          ...base,
+          status: ev.status,
+          completedAt: ev.ts,
+          summary: ev.summary ?? existing?.summary ?? null,
+          error: ev.error ?? existing?.error ?? null,
         };
       } else {
-        runs.push({
-          runId: ev.runId,
-          ordinal: runs.length + 1,
-          status: ev.status,
-          trigger: ev.trigger,
-          startedPolicy: ev.startedPolicy,
-          providerId: ev.providerId ?? null,
-          modelId: ev.modelId ?? null,
-          startedAt: ev.ts,
-          completedAt: isTerminalRunStatus(ev.status) ? ev.ts : null,
-          summary: ev.summary ?? null,
-          error: ev.error ?? null,
-          structuredOutput: ev.structuredOutput,
-        });
+        const _exhaustive: never = ev;
+        return _exhaustive;
       }
+      if (existingIdx >= 0) runs[existingIdx] = nextRun;
+      else runs.push(nextRun);
+
       const nextActiveRunId = isTerminalRunStatus(ev.status)
         ? prev.activeRunId === ev.runId
           ? null
@@ -630,17 +930,21 @@ export function reduceThreadEvent(prev: ThreadState, ev: ThreadEvent): ThreadSta
     case "request.opened": {
       const nextRequests = [...prev.requests];
       const idx = nextRequests.findIndex((r) => r.requestId === ev.requestId);
-      const record: RuntimeRequestRecord = {
+      const base = {
         requestId: ev.requestId,
         threadId: prev.id,
         threadTitle: prev.title,
-        kind: ev.kind,
-        status: "pending",
+        status: "pending" as const,
         responseCapability: ev.responseCapability,
-        payload: ev.payload,
         openedAt: idx >= 0 ? nextRequests[idx]!.openedAt : ev.ts,
         resolvedAt: null,
       };
+      const record: RuntimeRequestRecord =
+        ev.kind === "approval"
+          ? { ...base, kind: "approval", payload: ev.payload }
+          : ev.kind === "user_input"
+            ? { ...base, kind: "user_input", payload: ev.payload }
+            : { ...base, kind: "plan_approval", payload: ev.payload };
       if (idx >= 0) nextRequests[idx] = record;
       else nextRequests.push(record);
       return {
@@ -652,16 +956,72 @@ export function reduceThreadEvent(prev: ThreadState, ev: ThreadEvent): ThreadSta
     }
 
     case "request.resolved": {
-      const nextRequests = prev.requests.map((req) =>
-        req.requestId === ev.requestId
-          ? {
-              ...req,
-              status: ev.status,
-              resolvedAt: ev.ts,
-              resolution: ev.resolution,
-            }
-          : req,
-      );
+      const nextRequests: RuntimeRequestRecord[] = prev.requests.map((req): RuntimeRequestRecord => {
+        if (req.requestId !== ev.requestId) return req;
+        const common = {
+          requestId: req.requestId,
+          threadId: req.threadId,
+          threadTitle: req.threadTitle,
+          responseCapability: req.responseCapability,
+          openedAt: req.openedAt,
+          resolvedAt: ev.ts,
+        };
+        if (req.kind === "approval") {
+          const res = ev.resolution as ApprovalResolution | undefined;
+          if (ev.status === "resolved" && res) {
+            return {
+              ...common,
+              kind: "approval",
+              payload: req.payload,
+              status: "resolved",
+              resolution: res,
+            };
+          }
+          return {
+            ...common,
+            kind: "approval",
+            payload: req.payload,
+            status: ev.status === "resolved" ? "cancelled" : ev.status,
+            ...(res ? { resolution: res } : {}),
+          };
+        }
+        if (req.kind === "user_input") {
+          const res = ev.resolution as UserInputResolution | undefined;
+          if (ev.status === "resolved" && res) {
+            return {
+              ...common,
+              kind: "user_input",
+              payload: req.payload,
+              status: "resolved",
+              resolution: res,
+            };
+          }
+          return {
+            ...common,
+            kind: "user_input",
+            payload: req.payload,
+            status: ev.status === "resolved" ? "cancelled" : ev.status,
+            ...(res ? { resolution: res } : {}),
+          };
+        }
+        const res = ev.resolution as PlanApprovalResolution | undefined;
+        if (ev.status === "resolved" && res) {
+          return {
+            ...common,
+            kind: "plan_approval",
+            payload: req.payload,
+            status: "resolved",
+            resolution: res,
+          };
+        }
+        return {
+          ...common,
+          kind: "plan_approval",
+          payload: req.payload,
+          status: ev.status === "resolved" ? "cancelled" : ev.status,
+          ...(res ? { resolution: res } : {}),
+        };
+      });
       return {
         ...prev,
         updatedAt,
@@ -676,6 +1036,57 @@ export function reduceThreadEvent(prev: ThreadState, ev: ThreadEvent): ThreadSta
         (d) => d.taskId === ev.taskId || d.childThreadId === ev.childThreadId,
       );
       const prevRec = existingIdx >= 0 ? delegations[existingIdx] : undefined;
+      const delivery: DelegationDelivery =
+        ev.delivered === true
+          ? { delivered: true, deliveredVia: ev.deliveredVia }
+          : ev.delivered === false
+            ? { delivered: false, deliveredVia: null }
+            : prevRec?.delivered
+              ? { delivered: true, deliveredVia: prevRec.deliveredVia }
+              : { delivered: false, deliveredVia: null };
+
+      let outcome: DelegationRecordOutcome;
+      if (ev.status === "queued" || ev.status === "running" || ev.status === "waiting") {
+        outcome = {
+          status: ev.status as ActiveThreadRunStatus,
+          workState: ev.workState,
+          completedAt: null,
+          summary: null,
+          error: null,
+        };
+      } else if (ev.status === "completed") {
+        const prevStructured =
+          prevRec?.status === "completed" ? prevRec.structuredOutput : undefined;
+        const structuredOutput = ev.structuredOutput ?? prevStructured;
+        outcome = {
+          status: "completed",
+          workState: "result_available",
+          completedAt: prevRec?.completedAt ?? ev.ts,
+          summary: ev.summary ?? prevRec?.summary ?? null,
+          error: null,
+          ...(structuredOutput !== undefined ? { structuredOutput } : {}),
+        };
+      } else if (ev.status === "failed") {
+        outcome = {
+          status: "failed",
+          workState: "result_available",
+          completedAt: prevRec?.completedAt ?? ev.ts,
+          summary: ev.summary ?? prevRec?.summary ?? null,
+          error: ev.error,
+        };
+      } else if (ev.status === "cancelled" || ev.status === "interrupted") {
+        outcome = {
+          status: ev.status,
+          workState: "result_available",
+          completedAt: prevRec?.completedAt ?? ev.ts,
+          summary: ev.summary ?? prevRec?.summary ?? null,
+          error: ev.error ?? prevRec?.error ?? null,
+        };
+      } else {
+        const _exhaustive: never = ev;
+        return _exhaustive;
+      }
+
       const nextRec: DelegationRecord = {
         taskId: ev.taskId,
         childThreadId: ev.childThreadId,
@@ -683,22 +1094,14 @@ export function reduceThreadEvent(prev: ThreadState, ev: ThreadEvent): ThreadSta
         policy: ev.policy,
         task: ev.task,
         mode: ev.mode,
-        status: ev.status,
-        workState: ev.workState,
         hasPendingRequest: ev.hasPendingRequest ?? prevRec?.hasPendingRequest,
         outputSchema: ev.outputSchema ?? prevRec?.outputSchema,
-        structuredOutput: ev.structuredOutput ?? prevRec?.structuredOutput,
-        delivered: ev.delivered ?? prevRec?.delivered ?? false,
-        deliveredVia: ev.deliveredVia ?? prevRec?.deliveredVia ?? null,
         providerId: ev.providerId ?? prevRec?.providerId ?? null,
         modelId: ev.modelId ?? prevRec?.modelId ?? null,
         spawnedAt: prevRec?.spawnedAt ?? ev.ts,
         updatedAt: ev.ts,
-        completedAt: isTerminalRunStatus(ev.status)
-          ? prevRec?.completedAt ?? ev.ts
-          : prevRec?.completedAt ?? null,
-        summary: ev.summary ?? prevRec?.summary ?? null,
-        error: ev.error ?? prevRec?.error ?? null,
+        ...delivery,
+        ...outcome,
       };
       if (existingIdx >= 0) delegations[existingIdx] = nextRec;
       else delegations.push(nextRec);
@@ -724,20 +1127,25 @@ export function reduceThreadEvent(prev: ThreadState, ev: ThreadEvent): ThreadSta
 
 export function normalizeLoadedThreadState(state: ThreadState): ThreadState {
   let requestsChanged = false;
-  const requests = state.requests.map((req) => {
+  const requests: RuntimeRequestRecord[] = state.requests.map((req): RuntimeRequestRecord => {
     if (req.status !== "pending") return req;
     requestsChanged = true;
     if (req.kind === "approval") {
       return {
-        ...req,
-        status: "expired" as const,
-        responseCapability: "not_resumable" as const,
-        resolvedAt: req.resolvedAt ?? state.updatedAt,
+        requestId: req.requestId,
+        threadId: req.threadId,
+        threadTitle: req.threadTitle,
+        kind: "approval",
+        payload: req.payload,
+        openedAt: req.openedAt,
+        status: "expired",
+        responseCapability: "not_resumable",
+        resolvedAt: state.updatedAt,
       };
     }
     return {
       ...req,
-      responseCapability: "message" as const,
+      responseCapability: "message",
     };
   });
 
@@ -1040,7 +1448,7 @@ export function createThreadStorePlugin(
           merge: (logs) => mergeThreadEventLogs(logs),
           serialize: serializeThreadEventsJsonl,
         });
-        if (!res.exists || !res.value || res.value.length === 0) {
+        if (!res.exists || res.value.length === 0) {
           knownTips.delete(tipKey);
           return null;
         }

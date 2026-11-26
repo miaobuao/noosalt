@@ -2,29 +2,39 @@ import mitt from "mitt";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
 import type {
+  ApprovalRequestRecord,
+  ApprovalResolution,
   ContextLayer,
   McpServerProfile,
+  PlanApprovalRequestRecord,
+  PlanApprovalResolution,
   ProviderSummary,
   RuntimeRequestRecord,
-  RuntimeRequestResolution,
   ThreadOrigin,
   ThreadOriginKind,
   ThreadPolicy,
   ThreadShell,
   ThreadState,
   ToolEffect,
+  UserInputRequestRecord,
+  UserInputResolution,
   UserItemSource,
 } from "../../domain/types.ts";
 import type { Plugin } from "../../kernel/kernel.ts";
 import { TOKENS } from "../../kernel/tokens.ts";
 
 export type AppEvents = {
-  "thread:changed": {
-    threadId: string;
-    kind: "created" | "event" | "updated" | "deleted" | "reloaded";
-    shell?: ThreadShell;
-    state?: ThreadState;
-  };
+  "thread:changed":
+    | {
+        threadId: string;
+        kind: "deleted";
+      }
+    | {
+        threadId: string;
+        kind: "created" | "event" | "updated" | "reloaded";
+        shell: ThreadShell;
+        state: ThreadState;
+      };
   "thread:switched": { threadId: string; prevThreadId: string | null };
   "threads:list": { shells: ThreadShell[] };
   "requests:changed": { requests: RuntimeRequestRecord[] };
@@ -115,11 +125,16 @@ export interface ToolCallHookPayload {
   policy: ThreadPolicy;
 }
 
-export type ToolCallHookResult = {
-  block?: boolean;
-  reason?: string;
-  args?: Record<string, unknown>;
-} | void;
+export type ToolCallHookResult =
+  | {
+      block: true;
+      reason?: string;
+    }
+  | {
+      block?: false;
+      args?: Record<string, unknown>;
+    }
+  | void;
 
 export interface ToolResultHookPayload {
   threadId: string;
@@ -138,12 +153,25 @@ export type ToolResultHookResult = {
   details?: unknown;
 } | void;
 
-export interface RequestResolvedHookPayload {
-  request: RuntimeRequestRecord;
-  resolution: RuntimeRequestResolution;
-  threadState: ThreadState;
-  hadLiveWaiter: boolean;
-}
+export type RequestResolvedHookPayload =
+  | {
+      request: ApprovalRequestRecord;
+      resolution: ApprovalResolution;
+      threadState: ThreadState;
+      hadLiveWaiter: boolean;
+    }
+  | {
+      request: UserInputRequestRecord;
+      resolution: UserInputResolution;
+      threadState: ThreadState;
+      hadLiveWaiter: boolean;
+    }
+  | {
+      request: PlanApprovalRequestRecord;
+      resolution: PlanApprovalResolution;
+      threadState: ThreadState;
+      hadLiveWaiter: boolean;
+    };
 
 export interface HookMap {
   input: (payload: InputHookPayload) => Promise<InputHookResult> | InputHookResult;

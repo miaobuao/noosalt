@@ -1,5 +1,7 @@
 import { Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
+  EMPTY_SEARCH_STATS,
+  FileTooLargeError,
   FindReplaceBar,
   GoToLineBar,
   HistoryList,
@@ -9,6 +11,9 @@ import {
   encodeDocumentText,
   formatByteSize,
   readFileBytesStreamed,
+  type DocumentLoadState,
+  type EditorBanner,
+  type EditorOverlay,
   type EolStyle,
   type FindQueryState,
   type SearchStats,
@@ -65,9 +70,9 @@ export function App() {
   const [hasBom, setHasBom] = createSignal(false);
   const [isDirty, setIsDirty] = createSignal(false);
 
-  const [fileState, setFileState] = createSignal<
-    "ready" | "loading" | "syncing" | "binary" | "too-large" | "error"
-  >("ready");
+  const [docState, setDocState] = createSignal<DocumentLoadState>({
+    kind: "ready",
+  });
   const [byteLength, setByteLength] = createSignal(0);
   const [loadedVersionHex, setLoadedVersionHex] = createSignal<string | null>(
     null,
@@ -76,16 +81,12 @@ export function App() {
     "editor",
   );
   const [viewMode, setViewMode] = createSignal<MarkdownViewMode>("live");
-  const [remoteBannerKind, setRemoteBannerKind] = createSignal<
-    "updated" | "conflict" | "removed" | null
-  >(null);
-  const [saveError, setSaveError] = createSignal<string | null>(null);
-  const [loadError, setLoadError] = createSignal<string | null>(null);
+  const [banner, setBanner] = createSignal<EditorBanner | null>(null);
   const [saving, setSaving] = createSignal(false);
   const [versions, setVersions] = createSignal<FileVersion[]>([]);
 
   const [prefs, setPrefs] = createSignal<MarkdownPrefs>(defaultMarkdownPrefs());
-  const [prefsOpen, setPrefsOpen] = createSignal(false);
+  const [overlay, setOverlay] = createSignal<EditorOverlay>("none");
 
   const [metrics, setMetrics] = createSignal<MarkdownMetricsSnapshot>({
     line: 1,
@@ -102,8 +103,6 @@ export function App() {
     readingMinutes: 0,
   });
 
-  const [findOpen, setFindOpen] = createSignal(false);
-  const [showReplace, setShowReplace] = createSignal(false);
   const [findFocusSeq, setFindFocusSeq] = createSignal(0);
   const [findQuery, setFindQuery] = createSignal<FindQueryState>({
     search: "",
@@ -112,12 +111,12 @@ export function App() {
     wholeWord: false,
     regexp: false,
   });
-  const [searchStats, setSearchStats] = createSignal<SearchStats>({
-    activeIndex: 0,
-    total: 0,
-    invalidRegex: false,
-  });
-  const [gotoOpen, setGotoOpen] = createSignal(false);
+  const [searchStats, setSearchStats] = createSignal<SearchStats>(EMPTY_SEARCH_STATS);
+
+  const findOpen = () => overlay() === "find" || overlay() === "replace";
+  const showReplace = () => overlay() === "replace";
+  const gotoOpen = () => overlay() === "goto";
+  const prefsOpen = () => overlay() === "prefs";
 
   const prefsSaver = createMarkdownPrefsSaver();
   let controller: MarkdownEditorController | null = null;
@@ -160,11 +159,11 @@ export function App() {
   );
 
   const isEditorVisible = createMemo(
-    () => activeTab() === "editor" && fileState() === "ready",
+    () => activeTab() === "editor" && docState().kind === "ready",
   );
 
   const canSave = createMemo(() => {
-    if (!canWrite() || fileState() !== "ready" || saving()) {
+    if (!canWrite() || docState().kind !== "ready" || saving()) {
       return false;
     }
     return target() ? isDirty() : true;
@@ -214,7 +213,7 @@ export function App() {
   }
 
   function recomputeDirty(docLen?: number) {
-    if (fileState() !== "ready") {
+    if (docState().kind !== "ready") {
       setIsDirty(false);
       return;
     }
@@ -233,7 +232,7 @@ export function App() {
   }
 
   function handleDocChange(docLength: number) {
-    if (saveError()) setSaveError(null);
+    if (banner()?.kind === "save-error") setBanner(null);
     recomputeDirty(docLength);
     setByteLength(docLength);
     scheduleMetadataRefresh();
@@ -244,8 +243,6 @@ export function App() {
 
   function openFindBar(withReplace: boolean) {
     if (!isEditorVisible()) return;
-    setGotoOpen(false);
-    setPrefsOpen(false);
     const sel = controller?.getSelectionSingleLine() || "";
     if (sel) {
       const nextQuery: FindQueryState = { ...findQuery(), search: sel };
@@ -256,15 +253,13 @@ export function App() {
     } else if (findQuery().search && controller) {
       setSearchStats(controller.applySearch(findQuery()));
     }
-    setFindOpen(true);
-    if (withReplace && canWrite() && viewMode() !== "reading") {
-      setShowReplace(true);
-    }
+    const openReplace = withReplace && canWrite() && viewMode() !== "reading";
+    setOverlay(openReplace ? "replace" : "find");
     setFindFocusSeq((n) => n + 1);
   }
 
   function closeFindBar() {
-    setFindOpen(false);
+    setOverlay("none");
     controller?.clearSearch();
     controller?.focus();
   }
@@ -279,10 +274,8 @@ export function App() {
 
   function openGotoBar() {
     if (!isEditorVisible()) return;
-    setFindOpen(false);
-    setPrefsOpen(false);
     controller?.clearSearch();
-    setGotoOpen(true);
+    setOverlay("goto");
   }
 
   async function loadHistory() {
@@ -314,12 +307,10 @@ export function App() {
     loadAbort = abortController;
 
     setTarget(nextTarget);
-    if (isNewTarget || fileState() !== "ready") {
-      setFileState("loading");
-      setLoadError(null);
-      setSaveError(null);
+    if (isNewTarget || docState().kind !== "ready") {
+      setDocState({ kind: "loading" });
+      setBanner(null);
       setLoadedVersionHex(null);
-      setRemoteBannerKind(null);
     }
 
     try {
@@ -327,11 +318,12 @@ export function App() {
         signal: abortController.signal,
       });
       if (seq !== openSeq) return;
+      const versionHex = st.kind === "File" ? (st.versionHex ?? null) : null;
 
       if (typeof st.size === "number" && st.size > MAX_EDITABLE_BYTES) {
         setByteLength(st.size);
-        setLoadedVersionHex(st.versionHex || null);
-        setFileState("too-large");
+        setLoadedVersionHex(versionHex);
+        setDocState({ kind: "too-large", byteLength: st.size });
         setIsDirty(false);
         return;
       }
@@ -344,14 +336,12 @@ export function App() {
       if (seq !== openSeq) return;
 
       const decoded = decodeDocumentBytes(bytes);
-      setLoadError(null);
-      setSaveError(null);
-      setLoadedVersionHex(st.versionHex || null);
-      setRemoteBannerKind(null);
+      setBanner(null);
+      setLoadedVersionHex(versionHex);
       setByteLength(decoded.byteLength);
 
-      if (decoded.isBinary) {
-        setFileState("binary");
+      if (decoded.kind === "binary") {
+        setDocState({ kind: "binary", byteLength: decoded.byteLength });
         setSavedText("");
         setSavedEol("LF");
         setCurrentEol("LF");
@@ -364,7 +354,7 @@ export function App() {
         setCurrentEol(decoded.eol);
         setHasBom(decoded.hasBom);
         setIsDirty(false);
-        setFileState("ready");
+        setDocState({ kind: "ready" });
         refreshDerivedMetadata(decoded.text);
         if (controller) {
           controller.loadDocument(decoded.text, {
@@ -384,18 +374,18 @@ export function App() {
       }
     } catch (err) {
       if (seq !== openSeq || abortController.signal.aborted) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === "__TOO_LARGE__") {
-        setFileState("too-large");
+      if (err instanceof FileTooLargeError) {
+        setByteLength(err.actualBytes);
+        setDocState({ kind: "too-large", byteLength: err.actualBytes });
         setIsDirty(false);
         return;
       }
+      const msg = err instanceof Error ? err.message : String(err);
       if (
         isNoosaltError(err, "MissingObject") ||
         /missingObject|still syncing/i.test(msg)
       ) {
-        setFileState("syncing");
-        setLoadError(null);
+        setDocState({ kind: "syncing" });
         setLoadedVersionHex(null);
         syncRetryTimer = setTimeout(() => {
           syncRetryTimer = null;
@@ -403,22 +393,21 @@ export function App() {
           if (
             active &&
             active.path === nextTarget.path &&
-            fileState() === "syncing"
+            docState().kind === "syncing"
           ) {
             void loadTargetFile(active);
           }
         }, 1000);
       } else {
-        setFileState("error");
-        setLoadError(msg);
+        setDocState({ kind: "error", message: msg });
       }
     }
   }
 
   async function saveAsNewFile() {
-    if (!canWrite() || fileState() !== "ready" || saving()) return;
+    if (!canWrite() || docState().kind !== "ready" || saving()) return;
     setSaving(true);
-    setSaveError(null);
+    setBanner(null);
     try {
       const text = controller ? controller.getText() : "";
       const eol = currentEol();
@@ -432,8 +421,8 @@ export function App() {
         setByteLength(bytes.byteLength);
         setIsDirty(false);
         const st = await noosalt.vfs.stat(createdTarget.path).catch(() => null);
-        setLoadedVersionHex(st?.versionHex || null);
-        setRemoteBannerKind(null);
+        setLoadedVersionHex(st?.kind === "File" ? (st.versionHex ?? null) : null);
+        setBanner(null);
       }
     } catch {
       // Cancelled or rejected by user.
@@ -443,7 +432,7 @@ export function App() {
   }
 
   async function saveCurrentFile() {
-    if (!canWrite() || fileState() !== "ready" || saving()) return;
+    if (!canWrite() || docState().kind !== "ready" || saving()) return;
     const curTarget = target();
     if (!curTarget) {
       await saveAsNewFile();
@@ -452,7 +441,7 @@ export function App() {
     if (!isDirty()) return;
 
     setSaving(true);
-    setSaveError(null);
+    setBanner(null);
     try {
       const nextText = controller ? controller.getText() : "";
       const nextEol = currentEol();
@@ -470,17 +459,22 @@ export function App() {
         setLoadedVersionHex(nextVer);
       } else {
         const st = await noosalt.vfs.stat(curTarget.path).catch(() => null);
-        if (st?.versionHex) setLoadedVersionHex(st.versionHex);
+        if (st?.kind === "File" && st.versionHex) {
+          setLoadedVersionHex(st.versionHex);
+        }
       }
-      setRemoteBannerKind(null);
+      setBanner(null);
       if (activeTab() === "history") {
         await loadHistory().catch(() => {});
       }
     } catch (err) {
       if (isNoosaltError(err, "Conflict")) {
-        setRemoteBannerKind("conflict");
+        setBanner({ kind: "remote-conflict" });
       } else {
-        setSaveError(err instanceof Error ? err.message : String(err));
+        setBanner({
+          kind: "save-error",
+          message: err instanceof Error ? err.message : String(err),
+        });
       }
     } finally {
       setSaving(false);
@@ -490,16 +484,17 @@ export function App() {
   async function handleRemoteSync() {
     const cur = target();
     if (!cur || !cur.path) return;
-    if (fileState() === "syncing" || fileState() === "error") {
+    const curKind = docState().kind;
+    if (curKind === "syncing" || curKind === "error") {
       clearSyncRetryTimer();
       await loadTargetFile(cur);
       return;
     }
     try {
       const st = await noosalt.vfs.stat(cur.path);
-      if (st.versionHex && st.versionHex !== loadedVersionHex()) {
+      if (st.kind === "File" && st.versionHex && st.versionHex !== loadedVersionHex()) {
         if (isDirty()) {
-          setRemoteBannerKind("updated");
+          setBanner({ kind: "remote-updated" });
         } else {
           await loadTargetFile(cur, { preserveScroll: true });
         }
@@ -507,7 +502,7 @@ export function App() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (isNoosaltError(err, "NotFound") || /notFound|not found/i.test(msg)) {
-        setRemoteBannerKind("removed");
+        setBanner({ kind: "remote-removed" });
       }
     }
   }
@@ -555,8 +550,7 @@ export function App() {
     const offTarget = noosalt.onOpenTarget((nextTarget) => {
       if (nextTarget && nextTarget.path) {
         setActiveTab("editor");
-        setFindOpen(false);
-        setGotoOpen(false);
+        setOverlay("none");
         void loadTargetFile(nextTarget);
       }
     });
@@ -582,12 +576,36 @@ export function App() {
     });
   });
 
-  const showStatusCard = () =>
-    activeTab() === "editor" &&
-    (fileState() === "loading" ||
-      fileState() === "syncing" ||
-      fileState() === "error" ||
-      fileState() === "too-large");
+  const showStatusCard = () => {
+    if (activeTab() !== "editor") return false;
+    const k = docState().kind;
+    return k === "loading" || k === "syncing" || k === "error" || k === "too-large";
+  };
+
+  const bannerText = () => {
+    const b = banner();
+    if (!b) return "";
+    switch (b.kind) {
+      case "save-error":
+        return b.message;
+      case "remote-conflict":
+        return dict().remoteConflict;
+      case "remote-updated":
+        return dict().remoteUpdated;
+      case "remote-removed":
+        return dict().remoteRemoved;
+    }
+  };
+
+  const bannerIsWarn = () => {
+    const b = banner();
+    return (
+      b !== null &&
+      (b.kind === "save-error" ||
+        b.kind === "remote-conflict" ||
+        b.kind === "remote-removed")
+    );
+  };
 
   const modeLabelFull = () => {
     const m = viewMode();
@@ -730,7 +748,7 @@ export function App() {
                 onSaveAs={() => {
                   void saveAsNewFile();
                 }}
-                onOpenChange={setPrefsOpen}
+                onOpenChange={(open) => setOverlay(open ? "prefs" : "none")}
               />
             </div>
           </div>
@@ -768,35 +786,21 @@ export function App() {
 
       <div
         class={
-          remoteBannerKind() === null && !saveError()
+          banner() === null
             ? "hidden"
-            : `ns-banner${
-                remoteBannerKind() === "removed" ||
-                remoteBannerKind() === "conflict" ||
-                !!saveError()
-                  ? " warn"
-                  : ""
-              }`
+            : `ns-banner${bannerIsWarn() ? " warn" : ""}`
         }
         id="remoteBanner"
       >
         <span class="flex-1" id="remoteBannerText">
-          {saveError()
-            ? saveError()!
-            : remoteBannerKind() === "conflict"
-              ? dict().remoteConflict
-              : remoteBannerKind() === "updated"
-                ? dict().remoteUpdated
-                : remoteBannerKind() === "removed"
-                  ? dict().remoteRemoved
-                  : ""}
+          {bannerText()}
         </span>
         <div class="inline-flex shrink-0 items-center gap-1">
           <Show
             when={
               canWrite() &&
-              (remoteBannerKind() === "conflict" ||
-                remoteBannerKind() === "removed")
+              (banner()?.kind === "remote-conflict" ||
+                banner()?.kind === "remote-removed")
             }
           >
             <NsButton
@@ -815,8 +819,8 @@ export function App() {
             size="sm"
             id="reloadFileBtn"
             class={
-              remoteBannerKind() === "updated" ||
-              remoteBannerKind() === "conflict"
+              banner()?.kind === "remote-updated" ||
+              banner()?.kind === "remote-conflict"
                 ? "min-h-7"
                 : "!hidden"
             }
@@ -850,7 +854,9 @@ export function App() {
         focusSeq={findFocusSeq()}
         dict={dict()}
         onQueryChange={updateFindQuery}
-        onToggleReplace={() => setShowReplace((v) => !v)}
+        onToggleReplace={() =>
+          setOverlay((cur) => (cur === "replace" ? "find" : "replace"))
+        }
         onFindNext={() => {
           if (controller) {
             setSearchStats(controller.findNext(findQuery()));
@@ -881,7 +887,7 @@ export function App() {
         dict={dict()}
         onJump={(line, col) => controller?.gotoLine(line, col)}
         onClose={() => {
-          setGotoOpen(false);
+          setOverlay("none");
           controller?.focus();
         }}
       />
@@ -935,7 +941,7 @@ export function App() {
 
           <div
             class={
-              activeTab() === "editor" && fileState() === "binary"
+              activeTab() === "editor" && docState().kind === "binary"
                 ? "ns-empty"
                 : "hidden"
             }
@@ -958,15 +964,23 @@ export function App() {
           >
             <div class="ns-card flex max-w-[360px] flex-col items-center gap-2.5 text-center">
               <div class="ns-empty-title" id="fileStatusText">
-                {fileState() === "loading"
-                  ? dict().loadingFile
-                  : fileState() === "syncing"
-                    ? dict().syncingBlocks
-                    : fileState() === "too-large"
-                      ? dict().tooLargeTitle
-                      : loadError() || ""}
+                {(() => {
+                  const st = docState();
+                  switch (st.kind) {
+                    case "loading":
+                      return dict().loadingFile;
+                    case "syncing":
+                      return dict().syncingBlocks;
+                    case "too-large":
+                      return dict().tooLargeTitle;
+                    case "error":
+                      return st.message;
+                    default:
+                      return "";
+                  }
+                })()}
               </div>
-              <Show when={fileState() === "too-large"}>
+              <Show when={docState().kind === "too-large"}>
                 <div class="text-[12.5px] text-ns-muted">
                   {dict().tooLargeHint(
                     formatByteSize(byteLength()),
@@ -974,7 +988,7 @@ export function App() {
                   )}
                 </div>
               </Show>
-              <Show when={fileState() === "error" && !!loadError()}>
+              <Show when={docState().kind === "error"}>
                 <NsButton
                   variant="tonal"
                   id="retryFileBtn"

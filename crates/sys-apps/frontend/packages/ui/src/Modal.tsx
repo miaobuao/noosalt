@@ -2,21 +2,33 @@ import { Show, createEffect, createSignal, type JSX } from "solid-js";
 import * as Dialog from "@kobalte/core/dialog";
 import { cn } from "./cn";
 
-export interface PromptModalProps {
+interface PromptModalBaseProps {
   open: boolean;
   title: string;
   body?: string;
-  hasInput?: boolean;
-  initialValue?: string;
-  placeholder?: string;
   confirmLabel: string;
-  cancelLabel: string;
   destructive?: boolean;
-  singleAction?: boolean;
-  selectStem?: boolean;
   children?: JSX.Element;
-  onResult: (value: string | boolean | null) => void;
 }
+
+export type PromptModalProps =
+  | (PromptModalBaseProps & {
+      mode: "alert";
+      onClose: () => void;
+    })
+  | (PromptModalBaseProps & {
+      mode: "confirm";
+      cancelLabel: string;
+      onResult: (confirmed: boolean) => void;
+    })
+  | (PromptModalBaseProps & {
+      mode: "prompt";
+      cancelLabel: string;
+      initialValue?: string;
+      placeholder?: string;
+      selectStem?: boolean;
+      onResult: (value: string | null) => void;
+    });
 
 export function PromptModal(props: PromptModalProps) {
   const [val, setVal] = createSignal("");
@@ -26,16 +38,37 @@ export function PromptModal(props: PromptModalProps) {
 
   createEffect(() => {
     if (!props.open) return;
-    setVal(props.initialValue || "");
+    setVal(props.mode === "prompt" ? (props.initialValue || "") : "");
   });
 
-  const confirmDisabled = () => !!props.hasInput && val().trim().length === 0;
+  const confirmDisabled = () =>
+    props.mode === "prompt" && val().trim().length === 0;
+
+  function dismiss() {
+    if (props.mode === "alert") {
+      props.onClose();
+    } else if (props.mode === "confirm") {
+      props.onResult(false);
+    } else {
+      props.onResult(null);
+    }
+  }
+
+  function submit() {
+    if (props.mode === "alert") {
+      props.onClose();
+    } else if (props.mode === "confirm") {
+      props.onResult(true);
+    } else {
+      props.onResult(val().trim());
+    }
+  }
 
   return (
     <Dialog.Root
       open={props.open}
       onOpenChange={(open) => {
-        if (!open) props.onResult(null);
+        if (!open) dismiss();
       }}
     >
       <Dialog.Portal>
@@ -57,7 +90,7 @@ export function PromptModal(props: PromptModalProps) {
                 ) {
                   return;
                 }
-                if (props.hasInput && inputRef) {
+                if (props.mode === "prompt" && inputRef) {
                   inputRef.focus();
                   if (props.selectStem && inputRef.value) {
                     const dot = inputRef.value.lastIndexOf(".");
@@ -81,18 +114,18 @@ export function PromptModal(props: PromptModalProps) {
                 </Dialog.Description>
               )}
             </Show>
-            <Show when={props.hasInput}>
+            <Show when={props.mode === "prompt"}>
               <input
                 ref={inputRef}
                 type="text"
                 class="ns-input w-full rounded-ns-sm border-2 border-transparent bg-ns-surface-low px-3.5 py-2 text-[14px] text-ns-ink outline-none focus:border-ns-primary"
                 value={val()}
-                placeholder={props.placeholder || ""}
+                placeholder={props.mode === "prompt" ? (props.placeholder || "") : ""}
                 onInput={(e) => setVal(e.currentTarget.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !confirmDisabled()) {
                     e.preventDefault();
-                    props.onResult(val().trim());
+                    submit();
                   }
                 }}
               />
@@ -101,15 +134,15 @@ export function PromptModal(props: PromptModalProps) {
               <div class="ns-modal-extra">{props.children}</div>
             </Show>
             <div class="ns-modal-actions mt-1 flex justify-end gap-2">
-              <Show when={!props.singleAction}>
+              <Show when={props.mode !== "alert"}>
                 <button
                   type="button"
                   class={cn(
                     "ns-btn ns-btn-text inline-flex min-h-9 cursor-pointer items-center justify-center rounded-ns-pill px-3 text-[12.5px] font-semibold text-ns-primary hover:bg-ns-surface-container",
                   )}
-                  onClick={() => props.onResult(null)}
+                  onClick={() => dismiss()}
                 >
-                  {props.cancelLabel}
+                  {props.mode !== "alert" ? props.cancelLabel : ""}
                 </button>
               </Show>
               <button
@@ -122,7 +155,7 @@ export function PromptModal(props: PromptModalProps) {
                     : "ns-btn-primary bg-ns-primary text-ns-on-primary hover:brightness-106",
                 )}
                 disabled={confirmDisabled()}
-                onClick={() => props.onResult(props.hasInput ? val().trim() : true)}
+                onClick={() => submit()}
               >
                 {props.confirmLabel}
               </button>

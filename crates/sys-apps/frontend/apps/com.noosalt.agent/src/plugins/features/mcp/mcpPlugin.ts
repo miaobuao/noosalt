@@ -1,3 +1,4 @@
+import { obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { NoosaltApi } from "@noosalt/sdk";
 import type { McpServerProfile } from "../../../domain/types.ts";
 import type { Plugin } from "../../../kernel/kernel.ts";
@@ -134,7 +135,7 @@ export function createMcpPlugin(http: NoosaltApi["http"]): Plugin {
                   );
                   if (!res.ok) {
                     throw new Error(
-                      `MCP tool ${server.name}/${remoteTool.name} failed: ${res.error ?? "unknown error"}`,
+                      `MCP tool ${server.name}/${remoteTool.name} failed: ${res.error}`,
                     );
                   }
                   const textParts = res.content.map((block) => {
@@ -223,19 +224,12 @@ export function createMcpPlugin(http: NoosaltApi["http"]): Plugin {
           label: "mcp",
           description:
             "Unified client for connected Remote HTTP MCP servers. Use action='list_servers', action='list_tools' (caches remote tools into catalog), or action='call_tool'.",
-          parameters: {
-            type: "object",
-            properties: {
-              action: {
-                type: "string",
-                enum: ["list_servers", "list_tools", "call_tool"],
-              },
-              server: { type: "string" },
-              tool: { type: "string" },
-              arguments: { type: "object" },
-            },
-            required: ["action"],
-          } as any,
+          parameters: obj({
+            action: oneOf(["list_servers", "list_tools", "call_tool"]),
+            server: opt(str()),
+            tool: opt(str()),
+            arguments: opt(obj({}, { open: true })),
+          }),
           async execute(_toolCallId, params: Record<string, unknown>, signal) {
             const action = String(params.action ?? "").trim();
             const enabled = getEnabledServers();
@@ -273,7 +267,7 @@ export function createMcpPlugin(http: NoosaltApi["http"]): Plugin {
                   content: [
                     {
                       type: "text",
-                      text: `Failed to list tools from ${target.name} (${target.url}): ${res.error ?? "unknown error"}`,
+                      text: `Failed to list tools from ${target.name} (${target.url}): ${res.error}`,
                     },
                   ],
                   isError: true,
@@ -320,7 +314,7 @@ export function createMcpPlugin(http: NoosaltApi["http"]): Plugin {
                   content: [
                     {
                       type: "text",
-                      text: `MCP tool ${target.name}/${toolName} failed: ${res.error ?? "unknown error"}`,
+                      text: `MCP tool ${target.name}/${toolName} failed: ${res.error}`,
                     },
                   ],
                   isError: true,

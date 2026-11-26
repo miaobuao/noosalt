@@ -14,21 +14,22 @@ import {
 } from "@noosalt/ui";
 import type {
   PlanApprovalRequestPayload,
-  RuntimeRequestRecord,
-  RuntimeRequestResolution,
+  PlanApprovalRequestRecord,
+  PlanApprovalResolution,
   TimelineItem,
-  UserInputRequestPayload,
+  UserInputRequestRecord,
+  UserInputResolution,
 } from "../domain/types.ts";
 import type { AgentMessages } from "../locales";
 import { MarkdownView } from "./MarkdownView";
 
 export function ProposedPlanCard(props: {
-  request?: RuntimeRequestRecord;
+  request?: PlanApprovalRequestRecord;
   payload: PlanApprovalRequestPayload;
   statusOverride?: "proposed" | "approved";
   isDark?: boolean;
   t: () => AgentMessages;
-  onResolve?: (resolution: RuntimeRequestResolution) => void | Promise<void>;
+  onResolve?: (resolution: PlanApprovalResolution) => void | Promise<void>;
 }) {
   const [reviseOpen, setReviseOpen] = createSignal(false);
   const [feedback, setFeedback] = createSignal("");
@@ -36,9 +37,13 @@ export function ProposedPlanCard(props: {
   const [submitting, setSubmitting] = createSignal(false);
 
   const isPending = () => props.request?.status === "pending";
-  const isApproved = () =>
-    props.statusOverride === "approved" ||
-    props.request?.resolution?.decision === "approve_plan";
+  const isApproved = () => {
+    if (props.statusOverride === "approved") return true;
+    const req = props.request;
+    return Boolean(
+      req && req.status !== "pending" && req.resolution?.decision === "approve_plan",
+    );
+  };
   const statusLabel = () =>
     isApproved() ? props.t().planApprovedBadge : props.t().planProposedBadge;
 
@@ -173,11 +178,11 @@ export function ProposedPlanCard(props: {
 }
 
 export function AskUserPanel(props: {
-  request: RuntimeRequestRecord;
+  request: UserInputRequestRecord;
   t: () => AgentMessages;
-  onResolve: (resolution: RuntimeRequestResolution) => void | Promise<void>;
+  onResolve: (resolution: UserInputResolution) => void | Promise<void>;
 }) {
-  const payload = () => props.request.payload as UserInputRequestPayload;
+  const payload = () => props.request.payload;
   const [activeIdx, setActiveIdx] = createSignal(0);
   const [selectedMap, setSelectedMap] = createSignal<Record<string, string[]>>({});
   const [customTextMap, setCustomTextMap] = createSignal<Record<string, string>>({});

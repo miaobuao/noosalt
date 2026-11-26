@@ -214,3 +214,21 @@ test("CRDT Bundle skips corrupt AppendLog delta records and serializes concurren
   doc.dispose();
   reopened.dispose();
 });
+
+test("lwwMapCrdtCodec rejects prototype pollution keys, NaN HLC, and malformed snapshots", () => {
+  const enc = new TextEncoder();
+  assert.throws(() =>
+    lwwMapCrdtCodec.decodeDelta(enc.encode(JSON.stringify({ key: "__proto__", value: 1, hlc: 1 }))),
+  );
+  assert.throws(() =>
+    lwwMapCrdtCodec.decodeDelta(enc.encode(JSON.stringify({ key: "constructor", value: 1, hlc: 1 }))),
+  );
+  assert.throws(() =>
+    lwwMapCrdtCodec.decodeDelta(enc.encode(JSON.stringify({ key: "", value: 1, hlc: 1 }))),
+  );
+  assert.throws(() =>
+    lwwMapCrdtCodec.decodeDelta(enc.encode(JSON.stringify({ key: "ok", value: 1, hlc: "not-a-num" }))),
+  );
+  assert.throws(() => lwwMapCrdtCodec.importSnapshot({ entries: { bad: { hlc: "x" } } }));
+  assert.throws(() => lwwMapCrdtCodec.importSnapshot(null));
+});

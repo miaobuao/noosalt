@@ -9,11 +9,12 @@ export interface FindQueryState {
   regexp: boolean;
 }
 
-export interface SearchStats {
-  activeIndex: number; // 1-based when > 0
-  total: number;
-  invalidRegex: boolean;
-}
+export type SearchStats =
+  | { kind: "empty" }
+  | { kind: "invalid-regex" }
+  | { kind: "matches"; total: number; activeIndex: number | null };
+
+export const EMPTY_SEARCH_STATS: SearchStats = { kind: "empty" };
 
 const MAX_COUNTED_MATCHES = 10_000;
 
@@ -34,21 +35,23 @@ export function computeSearchStats(
   raw: FindQueryState,
 ): SearchStats {
   if (!raw.search) {
-    return { activeIndex: 0, total: 0, invalidRegex: false };
+    return { kind: "empty" };
   }
   if (!query.valid) {
-    return { activeIndex: 0, total: 0, invalidRegex: raw.regexp };
+    return raw.regexp
+      ? { kind: "invalid-regex" }
+      : { kind: "matches", total: 0, activeIndex: null };
   }
   const cursor = query.getCursor(state);
   const main = state.selection.main;
   let total = 0;
-  let activeIndex = 0;
+  let activeIndex: number | null = null;
   let step = cursor.next();
   while (!step.done && total < MAX_COUNTED_MATCHES) {
     total++;
     const { from, to } = step.value;
     if (
-      activeIndex === 0 &&
+      activeIndex === null &&
       ((from === main.from && to === main.to) ||
         (main.empty && main.head >= from && main.head <= to))
     ) {
@@ -56,5 +59,5 @@ export function computeSearchStats(
     }
     step = cursor.next();
   }
-  return { activeIndex, total, invalidRegex: false };
+  return { kind: "matches", total, activeIndex };
 }

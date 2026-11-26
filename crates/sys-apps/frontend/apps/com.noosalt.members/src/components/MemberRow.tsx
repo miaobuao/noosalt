@@ -22,7 +22,7 @@ export interface MemberRowProps {
 }
 
 export function MemberRow(props: MemberRowProps) {
-  const isOwner = () => !!props.member.isOwner || props.member.role === "Owner";
+  const isOwner = () => props.member.role === "Owner";
 
   return (
     <div

@@ -3,7 +3,8 @@ import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
   CAP_MEMBERS_MANAGE,
   noosalt,
-  type GrantAudienceKind,
+  type GrantAudienceInput,
+  type GrantableRole,
   type MemberInfo,
   type MemberRole,
   type SpaceGrantInfo,
@@ -17,24 +18,29 @@ import {
 } from "@noosalt/ui";
 import {
   InviteCard,
-  type ExpiryPreset,
-  type ExpiryUnit,
-  type MaxUsesPreset,
+  type InviteAudienceDraft,
+  type InviteExpiryDraft,
 } from "./components/InviteCard";
 import { MemberRow } from "./components/MemberRow";
 import { getMembersDict } from "./locales";
 
-function invitableRoles(spaceRole?: string): MemberRole[] {
+function invitableRoles(spaceRole?: MemberRole): GrantableRole[] {
   if (spaceRole === "Owner") return ["Manager", "Editor", "Viewer"];
   if (spaceRole === "Manager") return ["Editor", "Viewer"];
   return [];
 }
 
 function roleRank(m: MemberInfo): number {
-  if (m.isOwner || m.role === "Owner") return 0;
-  if (m.role === "Manager") return 1;
-  if (m.role === "Editor") return 2;
-  return 3;
+  switch (m.role) {
+    case "Owner":
+      return 0;
+    case "Manager":
+      return 1;
+    case "Editor":
+      return 2;
+    case "Viewer":
+      return 3;
+  }
 }
 
 function shortHex(hex: string): string {
@@ -48,6 +54,55 @@ function formatExpiryTimestamp(unixSecs: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function resolveAudienceInput(draft: InviteAudienceDraft): GrantAudienceInput | null {
+  if (draft.kind === "targeted") {
+    const trimmed = draft.targetUserHex.trim();
+    if (trimmed.length === 0) return null;
+    return { kind: "targeted", targetUserHex: trimmed };
+  }
+  switch (draft.maxUses.kind) {
+    case "single":
+      return { kind: "open", maxUses: 1 };
+    case "unlimited":
+      return { kind: "open", maxUses: null };
+    case "custom": {
+      const parsed = Number.parseInt(draft.maxUses.raw.trim(), 10);
+      return {
+        kind: "open",
+        maxUses: Number.isFinite(parsed) && parsed >= 1 ? parsed : 1,
+      };
+    }
+  }
+}
+
+function resolveExpiresAtUnixSecs(draft: InviteExpiryDraft): number | null {
+  let offsetSecs: number | null;
+  switch (draft.kind) {
+    case "never":
+      offsetSecs = null;
+      break;
+    case "1h":
+      offsetSecs = 3600;
+      break;
+    case "24h":
+      offsetSecs = 86400;
+      break;
+    case "7d":
+      offsetSecs = 7 * 86400;
+      break;
+    case "custom": {
+      const raw = Number.parseInt(draft.raw.trim(), 10);
+      const count = Number.isFinite(raw) && raw >= 1 ? raw : 1;
+      const mult =
+        draft.unit === "minutes" ? 60 : draft.unit === "hours" ? 3600 : 86400;
+      offsetSecs = count * mult;
+      break;
+    }
+  }
+  if (offsetSecs === null) return null;
+  return Math.floor(Date.now() / 1000) + offsetSecs;
+}
+
 const MEMBER_ROW_STRIDE = 72;
 const VIRTUAL_OVERSCAN = 6;
 
@@ -58,14 +113,14 @@ export function App() {
 
   const [members, setMembers] = createSignal<MemberInfo[]>([]);
   const [grants, setGrants] = createSignal<SpaceGrantInfo[]>([]);
-  const [selectedRole, setSelectedRole] = createSignal<MemberRole>("Editor");
-  const [audience, setAudience] = createSignal<GrantAudienceKind>("open");
-  const [expectedUserHex, setExpectedUserHex] = createSignal("");
-  const [maxUsesPreset, setMaxUsesPreset] = createSignal<MaxUsesPreset>("single");
-  const [customMaxUses, setCustomMaxUses] = createSignal("5");
-  const [expiryPreset, setExpiryPreset] = createSignal<ExpiryPreset>("never");
-  const [customExpiry, setCustomExpiry] = createSignal("2");
-  const [expiryUnit, setExpiryUnit] = createSignal<ExpiryUnit>("hours");
+  const [selectedRole, setSelectedRole] = createSignal<GrantableRole>("Editor");
+  const [audienceDraft, setAudienceDraft] = createSignal<InviteAudienceDraft>({
+    kind: "open",
+    maxUses: { kind: "single" },
+  });
+  const [expiryDraft, setExpiryDraft] = createSignal<InviteExpiryDraft>({
+    kind: "never",
+  });
   const [revokingId, setRevokingId] = createSignal<string | null>(null);
   const [searchQuery, setSearchQuery] = createSignal("");
   const [busy, setBusy] = createSignal(false);
@@ -78,12 +133,12 @@ export function App() {
   let scrollBodyEl: HTMLDivElement | undefined;
   let membersListEl: HTMLDivElement | undefined;
 
-  const allowedRoles = createMemo(() => invitableRoles(meta().env?.spaceRole));
+  const allowedRoles = createMemo(() => invitableRoles(meta().env.spaceRole));
   const canManage = createMemo(() =>
-    (meta().capabilities || []).includes(CAP_MEMBERS_MANAGE),
+    meta().capabilities.includes(CAP_MEMBERS_MANAGE),
   );
   const canInvite = createMemo(() => allowedRoles().length > 0 && canManage());
-  const selfHex = createMemo(() => String(meta().env?.userHex || "").toLowerCase());
+  const selfHex = createMemo(() => String(meta().env.userHex || "").toLowerCase());
 
   createEffect(() => {
     const roles = allowedRoles();
@@ -195,48 +250,20 @@ export function App() {
     }
   }
 
-  function resolveMaxUses(): number | null {
-    if (audience() !== "open") return null;
-    const preset = maxUsesPreset();
-    if (preset === "single") return 1;
-    if (preset === "unlimited") return null;
-    const parsed = Number.parseInt(customMaxUses().trim(), 10);
-    return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
-  }
-
-  function resolveExpiresAtUnixSecs(): number | null {
-    const preset = expiryPreset();
-    let offsetSecs: number | null = null;
-    if (preset === "1h") offsetSecs = 3600;
-    else if (preset === "24h") offsetSecs = 86400;
-    else if (preset === "7d") offsetSecs = 7 * 86400;
-    else if (preset === "custom") {
-      const raw = Number.parseInt(customExpiry().trim(), 10);
-      const count = Number.isFinite(raw) && raw >= 1 ? raw : 1;
-      const unit = expiryUnit();
-      const mult = unit === "minutes" ? 60 : unit === "hours" ? 3600 : 86400;
-      offsetSecs = count * mult;
-    }
-    if (offsetSecs === null) return null;
-    return Math.floor(Date.now() / 1000) + offsetSecs;
-  }
-
   async function createInvite() {
     if (busy()) return;
+    const audience = resolveAudienceInput(audienceDraft());
+    if (!audience) return;
     setBusy(true);
     setErrorMsg(null);
     try {
-      const rawExpected = expectedUserHex().trim();
-      const targetUser =
-        audience() === "targeted" && rawExpected.length > 0 ? rawExpected : null;
       const res = await noosalt.members.createInvite({
         role: selectedRole(),
-        expectedUserHex: targetUser,
-        maxUses: targetUser ? null : resolveMaxUses(),
-        expiresAtUnixSecs: resolveExpiresAtUnixSecs(),
+        audience,
+        expiresAtUnixSecs: resolveExpiresAtUnixSecs(expiryDraft()),
       });
-      if (res && res.created && res.invitationHex) {
-        setLastInviteShortId(String(res.invitationHex).slice(0, 8));
+      if (res.status === "created") {
+        setLastInviteShortId(res.invitationHex.slice(0, 8));
         await refreshMembers();
       }
     } catch (err) {
@@ -262,10 +289,16 @@ export function App() {
 
   function grantStatusLabel(g: SpaceGrantInfo): string {
     const d = dict();
-    if (g.revoked) return d.grantStatusRevoked;
-    if (g.expired) return d.grantStatusExpired;
-    if (g.exhausted) return d.grantStatusExhausted;
-    return d.grantStatusActive;
+    switch (g.lifecycle) {
+      case "revoked":
+        return d.grantStatusRevoked;
+      case "expired":
+        return d.grantStatusExpired;
+      case "exhausted":
+        return d.grantStatusExhausted;
+      case "active":
+        return d.grantStatusActive;
+    }
   }
 
   createEffect(() => {
@@ -355,27 +388,14 @@ export function App() {
           visible={canInvite()}
           roles={allowedRoles()}
           selectedRole={selectedRole()}
-          audience={audience()}
-          expectedUserHex={expectedUserHex()}
-          maxUsesPreset={maxUsesPreset()}
-          customMaxUses={customMaxUses()}
-          expiryPreset={expiryPreset()}
-          customExpiry={customExpiry()}
-          expiryUnit={expiryUnit()}
+          audience={audienceDraft()}
+          expiry={expiryDraft()}
           busy={busy()}
           lastInviteShortId={lastInviteShortId()}
           dict={dict()}
           onSelectRole={(r) => setSelectedRole(r)}
-          onSelectAudience={(a) => {
-            setAudience(a);
-            if (a === "open") setExpectedUserHex("");
-          }}
-          onExpectedInput={(v) => setExpectedUserHex(v)}
-          onSelectMaxUsesPreset={(p) => setMaxUsesPreset(p)}
-          onCustomMaxUsesInput={(v) => setCustomMaxUses(v)}
-          onSelectExpiryPreset={(p) => setExpiryPreset(p)}
-          onCustomExpiryInput={(v) => setCustomExpiry(v)}
-          onSelectExpiryUnit={(u) => setExpiryUnit(u)}
+          onChangeAudience={(next) => setAudienceDraft(next)}
+          onChangeExpiry={(next) => setExpiryDraft(next)}
           onCreateInvite={() => {
             createInvite().catch(() => {});
           }}
@@ -414,18 +434,22 @@ export function App() {
                         </div>
                         <div class="flex flex-wrap gap-2.5 text-[12px] text-ns-muted">
                           <span>
-                            {g.audienceKind === "open"
+                            {g.audience.kind === "open"
                               ? dict().audienceOpen
-                              : shortHex(String(g.targetUserHex || ""))}
+                              : shortHex(g.audience.targetUserHex)}
                           </span>
-                          <Show when={g.audienceKind === "open"}>
-                            <span>
-                              {g.maxUses !== null && g.maxUses !== undefined
-                                ? dict().usesSummary(g.uses, g.maxUses)
-                                : dict().usesUnlimited(g.uses)}
-                            </span>
+                          <Show
+                            when={g.audience.kind === "open" ? g.audience : null}
+                          >
+                            {(openAud) => (
+                              <span>
+                                {openAud().maxUses !== null
+                                  ? dict().usesSummary(g.uses, openAud().maxUses!)
+                                  : dict().usesUnlimited(g.uses)}
+                              </span>
+                            )}
                           </Show>
-                          <Show when={g.expiresAtUnixSecs !== null && g.expiresAtUnixSecs !== undefined}>
+                          <Show when={g.expiresAtUnixSecs !== null}>
                             <span>
                               {dict().expiryAt(
                                 formatExpiryTimestamp(Number(g.expiresAtUnixSecs)),
@@ -434,7 +458,7 @@ export function App() {
                           </Show>
                         </div>
                       </div>
-                      <Show when={!g.revoked}>
+                      <Show when={g.lifecycle !== "revoked"}>
                         <NsButton
                           variant="text"
                           disabled={revokingId() === g.grantIdHex}

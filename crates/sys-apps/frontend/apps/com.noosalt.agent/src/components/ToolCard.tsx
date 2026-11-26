@@ -3,10 +3,9 @@ import { diffWordsWithSpace, parsePatch } from "diff";
 import type { ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentMessages } from "../locales";
 import type {
-  ApprovalRequestPayload,
+  ApprovalRequestRecord,
+  ApprovalResolution,
   DelegationRecord,
-  RuntimeRequestRecord,
-  RuntimeRequestResolution,
 } from "../domain/types";
 import type { CodemodeNestedCallRecord } from "../plugins/features/codemode/codemodePlugin";
 import {
@@ -468,8 +467,8 @@ const OPEN_THREAD_BTN_CLS =
   "inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ns-primary/30 bg-ns-primary/9 px-[7px] font-[inherit] text-[10.5px] font-semibold text-ns-primary transition hover:border-ns-primary/50 hover:bg-ns-primary/16";
 
 export function ApprovalCard(props: {
-  request: RuntimeRequestRecord;
-  onResolve?: (resolution: RuntimeRequestResolution) => void | Promise<void>;
+  request: ApprovalRequestRecord;
+  onResolve?: (resolution: ApprovalResolution) => void | Promise<void>;
   childContext?: ChildApprovalContext;
   queueMeta?: {
     index: number;
@@ -483,7 +482,7 @@ export function ApprovalCard(props: {
   const [declineOpen, setDeclineOpen] = createSignal(false);
   const [feedback, setFeedback] = createSignal("");
 
-  const payload = () => props.request.payload as ApprovalRequestPayload;
+  const payload = () => props.request.payload;
   const targetPath = (): string => {
     const p = payload().args.path;
     return typeof p === "string" ? p : "";
@@ -753,9 +752,9 @@ export function ToolCallCard(props: {
   result?: ToolResultMessage;
   liveDetails?: Record<string, unknown>;
   running: boolean;
-  pendingApproval?: RuntimeRequestRecord;
-  expiredRequest?: RuntimeRequestRecord;
-  onResolveRequest?: (requestId: string, resolution: RuntimeRequestResolution) => void | Promise<void>;
+  pendingApproval?: ApprovalRequestRecord;
+  expiredRequest?: ApprovalRequestRecord;
+  onResolveRequest?: (requestId: string, resolution: ApprovalResolution) => void | Promise<void>;
   liveSubagent?: DelegationRecord;
   isLinkedThreadRunning?: boolean;
   onOpenThread?: (threadId: string) => void;
@@ -788,34 +787,43 @@ export function ToolCallCard(props: {
   const nestedCalls = (): CodemodeNestedCallRecord[] => {
     const nativeCalls = props.result?.nestedCalls?.calls;
     if (Array.isArray(nativeCalls) && nativeCalls.length > 0) {
-      return nativeCalls.map((c) => ({
-        id: c.id,
-        name: c.name,
-        args: c.arguments ? JSON.stringify(c.arguments) : c.argumentsBytes ? `(${c.argumentsBytes}B)` : "",
-        status: c.status === "unfinished" ? "running" : c.status,
-        durationMs: c.durationMs,
-        error: c.error,
-      }));
+      return nativeCalls.map((c): CodemodeNestedCallRecord => {
+        const base = {
+          id: c.id,
+          name: c.name,
+          args: c.arguments
+            ? JSON.stringify(c.arguments)
+            : c.argumentsBytes
+              ? `(${c.argumentsBytes}B)`
+              : "",
+        };
+        if (c.status === "ok") {
+          return { ...base, status: "ok", durationMs: c.durationMs ?? 0 };
+        }
+        if (c.status === "error") {
+          return {
+            ...base,
+            status: "error",
+            durationMs: c.durationMs ?? 0,
+            error: c.error ?? "Tool error",
+          };
+        }
+        return { ...base, status: "running" };
+      });
     }
     const d = details();
     return Array.isArray(d?.calls) ? (d.calls as CodemodeNestedCallRecord[]) : [];
   };
 
   const diffText = () => {
-    const dp =
-      props.pendingApproval && "diffPreview" in props.pendingApproval.payload
-        ? props.pendingApproval.payload.diffPreview
-        : undefined;
+    const dp = props.pendingApproval?.payload.diffPreview;
     if (dp?.diff) return dp.diff;
     const d = details();
     return typeof d?.diff === "string" ? d.diff : "";
   };
 
   const diffStats = () => {
-    const dp =
-      props.pendingApproval && "diffPreview" in props.pendingApproval.payload
-        ? props.pendingApproval.payload.diffPreview
-        : undefined;
+    const dp = props.pendingApproval?.payload.diffPreview;
     const added =
       dp?.addedLines ??
       (typeof details()?.addedLines === "number"
@@ -1216,9 +1224,9 @@ export function ToolCallCard(props: {
                             <span class="min-w-0 flex-1 truncate text-ns-muted">
                               {call.args}
                             </span>
-                            <Show when={typeof call.durationMs === "number"}>
+                            <Show when={call.status !== "running" && typeof call.durationMs === "number"}>
                               <span class="shrink-0 text-[10.5px] text-ns-muted">
-                                {call.durationMs}ms
+                                {call.status !== "running" ? `${call.durationMs}ms` : ""}
                               </span>
                             </Show>
                           </div>

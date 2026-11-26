@@ -1,34 +1,38 @@
-import { For, Show } from "solid-js";
-import type { GrantAudienceKind, MemberRole } from "@noosalt/sdk";
+import { For, Match, Show, Switch } from "solid-js";
+import type { GrantableRole } from "@noosalt/sdk";
 import { NsButton, NsSelect, cn } from "@noosalt/ui";
 import type { MembersDict } from "../locales";
 
-export type MaxUsesPreset = "single" | "unlimited" | "custom";
-export type ExpiryPreset = "never" | "1h" | "24h" | "7d" | "custom";
 export type ExpiryUnit = "minutes" | "hours" | "days";
+
+export type OpenMaxUsesDraft =
+  | { kind: "single" }
+  | { kind: "unlimited" }
+  | { kind: "custom"; raw: string };
+
+export type InviteAudienceDraft =
+  | { kind: "open"; maxUses: OpenMaxUsesDraft }
+  | { kind: "targeted"; targetUserHex: string };
+
+export type InviteExpiryDraft =
+  | { kind: "never" }
+  | { kind: "1h" }
+  | { kind: "24h" }
+  | { kind: "7d" }
+  | { kind: "custom"; raw: string; unit: ExpiryUnit };
 
 export interface InviteCardProps {
   visible: boolean;
-  roles: MemberRole[];
-  selectedRole: MemberRole;
-  audience: GrantAudienceKind;
-  expectedUserHex: string;
-  maxUsesPreset: MaxUsesPreset;
-  customMaxUses: string;
-  expiryPreset: ExpiryPreset;
-  customExpiry: string;
-  expiryUnit: ExpiryUnit;
+  roles: GrantableRole[];
+  selectedRole: GrantableRole;
+  audience: InviteAudienceDraft;
+  expiry: InviteExpiryDraft;
   busy: boolean;
   lastInviteShortId: string | null;
   dict: MembersDict;
-  onSelectRole: (role: MemberRole) => void;
-  onSelectAudience: (audience: GrantAudienceKind) => void;
-  onExpectedInput: (val: string) => void;
-  onSelectMaxUsesPreset: (preset: MaxUsesPreset) => void;
-  onCustomMaxUsesInput: (val: string) => void;
-  onSelectExpiryPreset: (preset: ExpiryPreset) => void;
-  onCustomExpiryInput: (val: string) => void;
-  onSelectExpiryUnit: (unit: ExpiryUnit) => void;
+  onSelectRole: (role: GrantableRole) => void;
+  onChangeAudience: (next: InviteAudienceDraft) => void;
+  onChangeExpiry: (next: InviteExpiryDraft) => void;
   onCreateInvite: () => void;
 }
 
@@ -40,6 +44,11 @@ const CHIP_IDLE =
   "border-ns-border bg-ns-surface-low font-medium text-ns-ink hover:bg-ns-surface-container";
 
 export function InviteCard(props: InviteCardProps) {
+  const canSubmit = () =>
+    !props.busy &&
+    (props.audience.kind === "open" ||
+      props.audience.targetUserHex.trim().length > 0);
+
   return (
     <section
       class={props.visible ? "ns-card flex flex-col gap-3" : "hidden"}
@@ -76,92 +85,158 @@ export function InviteCard(props: InviteCardProps) {
           <button
             type="button"
             id="audienceOpenBtn"
-            class={cn(CHIP_BASE, props.audience === "open" ? CHIP_ACTIVE : CHIP_IDLE)}
+            class={cn(
+              CHIP_BASE,
+              props.audience.kind === "open" ? CHIP_ACTIVE : CHIP_IDLE,
+            )}
             disabled={props.busy}
-            onClick={() => props.onSelectAudience("open")}
+            onClick={() => {
+              if (props.audience.kind !== "open") {
+                props.onChangeAudience({
+                  kind: "open",
+                  maxUses: { kind: "single" },
+                });
+              }
+            }}
           >
             {props.dict.audienceOpen}
           </button>
           <button
             type="button"
             id="audienceTargetedBtn"
-            class={cn(CHIP_BASE, props.audience === "targeted" ? CHIP_ACTIVE : CHIP_IDLE)}
+            class={cn(
+              CHIP_BASE,
+              props.audience.kind === "targeted" ? CHIP_ACTIVE : CHIP_IDLE,
+            )}
             disabled={props.busy}
-            onClick={() => props.onSelectAudience("targeted")}
+            onClick={() => {
+              if (props.audience.kind !== "targeted") {
+                props.onChangeAudience({ kind: "targeted", targetUserHex: "" });
+              }
+            }}
           >
             {props.dict.audienceTargeted}
           </button>
         </div>
-        <Show
-          when={props.audience === "targeted"}
-          fallback={
-            <>
-              <span class="text-[11.5px] font-semibold text-ns-muted">
-                {props.dict.maxUsesLabel}
-              </span>
-              <div class="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  id="maxUsesSingleBtn"
-                  class={cn(
-                    CHIP_BASE,
-                    props.maxUsesPreset === "single" ? CHIP_ACTIVE : CHIP_IDLE,
-                  )}
-                  disabled={props.busy}
-                  onClick={() => props.onSelectMaxUsesPreset("single")}
-                >
-                  {props.dict.maxUsesSingle}
-                </button>
-                <button
-                  type="button"
-                  id="maxUsesUnlimitedBtn"
-                  class={cn(
-                    CHIP_BASE,
-                    props.maxUsesPreset === "unlimited" ? CHIP_ACTIVE : CHIP_IDLE,
-                  )}
-                  disabled={props.busy}
-                  onClick={() => props.onSelectMaxUsesPreset("unlimited")}
-                >
-                  {props.dict.maxUsesUnlimited}
-                </button>
-                <button
-                  type="button"
-                  id="maxUsesCustomBtn"
-                  class={cn(
-                    CHIP_BASE,
-                    props.maxUsesPreset === "custom" ? CHIP_ACTIVE : CHIP_IDLE,
-                  )}
-                  disabled={props.busy}
-                  onClick={() => props.onSelectMaxUsesPreset("custom")}
-                >
-                  {props.dict.maxUsesCustom}
-                </button>
-                <Show when={props.maxUsesPreset === "custom"}>
-                  <input
-                    type="number"
-                    min="1"
-                    class="ns-input min-h-[30px] w-[84px] px-2.5 py-1 text-[12.5px]"
-                    id="customMaxUsesInput"
-                    placeholder={props.dict.maxUsesPlaceholder}
-                    value={props.customMaxUses}
-                    onInput={(e) => props.onCustomMaxUsesInput(e.currentTarget.value)}
-                  />
-                </Show>
-              </div>
-            </>
-          }
-        >
-          <input
-            type="text"
-            class="ns-input ns-mono"
-            id="expectedUserInput"
-            placeholder={props.dict.expectedPlaceholder}
-            autocomplete="off"
-            spellcheck={false}
-            value={props.expectedUserHex}
-            onInput={(e) => props.onExpectedInput(e.currentTarget.value)}
-          />
-        </Show>
+        <Switch>
+          <Match when={props.audience.kind === "targeted" ? props.audience : null}>
+            {(targeted) => (
+              <input
+                type="text"
+                class="ns-input ns-mono"
+                id="expectedUserInput"
+                placeholder={props.dict.expectedPlaceholder}
+                autocomplete="off"
+                spellcheck={false}
+                value={targeted().targetUserHex}
+                onInput={(e) =>
+                  props.onChangeAudience({
+                    kind: "targeted",
+                    targetUserHex: e.currentTarget.value,
+                  })
+                }
+              />
+            )}
+          </Match>
+          <Match when={props.audience.kind === "open" ? props.audience : null}>
+            {(openDraft) => (
+              <>
+                <span class="text-[11.5px] font-semibold text-ns-muted">
+                  {props.dict.maxUsesLabel}
+                </span>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    id="maxUsesSingleBtn"
+                    class={cn(
+                      CHIP_BASE,
+                      openDraft().maxUses.kind === "single"
+                        ? CHIP_ACTIVE
+                        : CHIP_IDLE,
+                    )}
+                    disabled={props.busy}
+                    onClick={() =>
+                      props.onChangeAudience({
+                        kind: "open",
+                        maxUses: { kind: "single" },
+                      })
+                    }
+                  >
+                    {props.dict.maxUsesSingle}
+                  </button>
+                  <button
+                    type="button"
+                    id="maxUsesUnlimitedBtn"
+                    class={cn(
+                      CHIP_BASE,
+                      openDraft().maxUses.kind === "unlimited"
+                        ? CHIP_ACTIVE
+                        : CHIP_IDLE,
+                    )}
+                    disabled={props.busy}
+                    onClick={() =>
+                      props.onChangeAudience({
+                        kind: "open",
+                        maxUses: { kind: "unlimited" },
+                      })
+                    }
+                  >
+                    {props.dict.maxUsesUnlimited}
+                  </button>
+                  <button
+                    type="button"
+                    id="maxUsesCustomBtn"
+                    class={cn(
+                      CHIP_BASE,
+                      openDraft().maxUses.kind === "custom"
+                        ? CHIP_ACTIVE
+                        : CHIP_IDLE,
+                    )}
+                    disabled={props.busy}
+                    onClick={() => {
+                      const prev = openDraft().maxUses;
+                      props.onChangeAudience({
+                        kind: "open",
+                        maxUses: {
+                          kind: "custom",
+                          raw: prev.kind === "custom" ? prev.raw : "5",
+                        },
+                      });
+                    }}
+                  >
+                    {props.dict.maxUsesCustom}
+                  </button>
+                  <Show
+                    when={(() => {
+                      const mu = openDraft().maxUses;
+                      return mu.kind === "custom" ? mu : null;
+                    })()}
+                  >
+                    {(custom) => (
+                      <input
+                        type="number"
+                        min="1"
+                        class="ns-input min-h-[30px] w-[84px] px-2.5 py-1 text-[12.5px]"
+                        id="customMaxUsesInput"
+                        placeholder={props.dict.maxUsesPlaceholder}
+                        value={custom().raw}
+                        onInput={(e) =>
+                          props.onChangeAudience({
+                            kind: "open",
+                            maxUses: {
+                              kind: "custom",
+                              raw: e.currentTarget.value,
+                            },
+                          })
+                        }
+                      />
+                    )}
+                  </Show>
+                </div>
+              </>
+            )}
+          </Match>
+        </Switch>
       </div>
 
       <div class="flex flex-col gap-2">
@@ -171,65 +246,103 @@ export function InviteCard(props: InviteCardProps) {
         <div class="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            class={cn(CHIP_BASE, props.expiryPreset === "never" ? CHIP_ACTIVE : CHIP_IDLE)}
+            class={cn(
+              CHIP_BASE,
+              props.expiry.kind === "never" ? CHIP_ACTIVE : CHIP_IDLE,
+            )}
             disabled={props.busy}
-            onClick={() => props.onSelectExpiryPreset("never")}
+            onClick={() => props.onChangeExpiry({ kind: "never" })}
           >
             {props.dict.expiryNever}
           </button>
           <button
             type="button"
-            class={cn(CHIP_BASE, props.expiryPreset === "1h" ? CHIP_ACTIVE : CHIP_IDLE)}
+            class={cn(
+              CHIP_BASE,
+              props.expiry.kind === "1h" ? CHIP_ACTIVE : CHIP_IDLE,
+            )}
             disabled={props.busy}
-            onClick={() => props.onSelectExpiryPreset("1h")}
+            onClick={() => props.onChangeExpiry({ kind: "1h" })}
           >
             {props.dict.expiry1h}
           </button>
           <button
             type="button"
-            class={cn(CHIP_BASE, props.expiryPreset === "24h" ? CHIP_ACTIVE : CHIP_IDLE)}
+            class={cn(
+              CHIP_BASE,
+              props.expiry.kind === "24h" ? CHIP_ACTIVE : CHIP_IDLE,
+            )}
             disabled={props.busy}
-            onClick={() => props.onSelectExpiryPreset("24h")}
+            onClick={() => props.onChangeExpiry({ kind: "24h" })}
           >
             {props.dict.expiry24h}
           </button>
           <button
             type="button"
-            class={cn(CHIP_BASE, props.expiryPreset === "7d" ? CHIP_ACTIVE : CHIP_IDLE)}
+            class={cn(
+              CHIP_BASE,
+              props.expiry.kind === "7d" ? CHIP_ACTIVE : CHIP_IDLE,
+            )}
             disabled={props.busy}
-            onClick={() => props.onSelectExpiryPreset("7d")}
+            onClick={() => props.onChangeExpiry({ kind: "7d" })}
           >
             {props.dict.expiry7d}
           </button>
           <button
             type="button"
-            class={cn(CHIP_BASE, props.expiryPreset === "custom" ? CHIP_ACTIVE : CHIP_IDLE)}
+            class={cn(
+              CHIP_BASE,
+              props.expiry.kind === "custom" ? CHIP_ACTIVE : CHIP_IDLE,
+            )}
             disabled={props.busy}
-            onClick={() => props.onSelectExpiryPreset("custom")}
+            onClick={() => {
+              const cur = props.expiry;
+              props.onChangeExpiry(
+                cur.kind === "custom"
+                  ? cur
+                  : { kind: "custom", raw: "2", unit: "hours" },
+              );
+            }}
           >
             {props.dict.expiryCustom}
           </button>
-          <Show when={props.expiryPreset === "custom"}>
-            <input
-              type="number"
-              min="1"
-              class="ns-input min-h-[30px] w-[84px] px-2.5 py-1 text-[12.5px]"
-              id="customExpiryInput"
-              placeholder={props.dict.expiryPlaceholder}
-              value={props.customExpiry}
-              onInput={(e) => props.onCustomExpiryInput(e.currentTarget.value)}
-            />
-            <NsSelect<ExpiryUnit>
-              id="expiryUnitSelect"
-              value={props.expiryUnit}
-              onChange={(unit) => props.onSelectExpiryUnit(unit)}
-              options={[
-                { value: "minutes", label: props.dict.unitMinutes },
-                { value: "hours", label: props.dict.unitHours },
-                { value: "days", label: props.dict.unitDays },
-              ]}
-              triggerClass="min-h-[30px] py-1 px-2.5 text-[12.5px]"
-            />
+          <Show when={props.expiry.kind === "custom" ? props.expiry : null}>
+            {(custom) => (
+              <>
+                <input
+                  type="number"
+                  min="1"
+                  class="ns-input min-h-[30px] w-[84px] px-2.5 py-1 text-[12.5px]"
+                  id="customExpiryInput"
+                  placeholder={props.dict.expiryPlaceholder}
+                  value={custom().raw}
+                  onInput={(e) =>
+                    props.onChangeExpiry({
+                      kind: "custom",
+                      raw: e.currentTarget.value,
+                      unit: custom().unit,
+                    })
+                  }
+                />
+                <NsSelect<ExpiryUnit>
+                  id="expiryUnitSelect"
+                  value={custom().unit}
+                  onChange={(unit) =>
+                    props.onChangeExpiry({
+                      kind: "custom",
+                      raw: custom().raw,
+                      unit,
+                    })
+                  }
+                  options={[
+                    { value: "minutes", label: props.dict.unitMinutes },
+                    { value: "hours", label: props.dict.unitHours },
+                    { value: "days", label: props.dict.unitDays },
+                  ]}
+                  triggerClass="min-h-[30px] py-1 px-2.5 text-[12.5px]"
+                />
+              </>
+            )}
           </Show>
         </div>
       </div>
@@ -251,7 +364,7 @@ export function InviteCard(props: InviteCardProps) {
         <NsButton
           variant="primary"
           id="createInviteBtn"
-          disabled={props.busy}
+          disabled={!canSubmit()}
           onClick={() => props.onCreateInvite()}
         >
           {props.dict.createInvite}

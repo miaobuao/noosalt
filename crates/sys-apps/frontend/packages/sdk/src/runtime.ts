@@ -2,21 +2,31 @@ import type {
   AppEnv,
   BeginSaveAsOptions,
   CallOptions,
+  DomainsServiceConnection,
   HttpFetchResponse,
   HttpRequest,
   HttpStreamMeta,
+  LaunchedProcess,
+  LaunchedProcessBase,
   NoosaltApi,
   NoosaltErrorCode,
+  NoosaltServiceConnection,
   OpenTarget,
+  PackagesChangeEvent,
+  PartialSessionMeta,
   PickedFilePayload,
+  PubsubServiceConnection,
+  PubsubWatchEvent,
   SaveAsStreamSession,
   ServiceEvent,
   SessionMeta,
   ShellPtyOpenResult,
   ShellPtyPollResult,
+  SpaceChangeEvent,
   VfsBeginWriteOptions,
   VfsLogEvent,
   VfsLogMutationOp,
+  VfsMountInfo,
   VfsReadChunk,
   VfsWriteChunkAck,
   VfsWriteSession,
@@ -26,12 +36,51 @@ import { collectTransferables } from "./transferables.ts";
 
 export const NOOSALT_FRAME_MIME = "application/x-noosalt-frame";
 
+const VALID_ERROR_CODES: ReadonlySet<NoosaltErrorCode> = new Set<NoosaltErrorCode>([
+  "InvalidInput",
+  "NotFound",
+  "AlreadyExists",
+  "DuplicateAccount",
+  "PermissionDenied",
+  "WrongPassword",
+  "UnsupportedCardType",
+  "KeyHostUnavailable",
+  "StorageBusy",
+  "StorageCorrupt",
+  "StorageError",
+  "MissingObject",
+  "NetworkError",
+  "DeviceRetired",
+  "Conflict",
+  "ReadOnly",
+  "NotADirectory",
+  "IsADirectory",
+  "SessionInvalidated",
+  "Cancelled",
+  "Unsupported",
+  "Internal",
+]);
+
+function normalizeErrorCode(
+  raw: unknown,
+  fallback: NoosaltErrorCode = "Internal",
+): NoosaltErrorCode {
+  if (typeof raw === "string" && VALID_ERROR_CODES.has(raw as NoosaltErrorCode)) {
+    return raw as NoosaltErrorCode;
+  }
+  return fallback;
+}
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
 export interface NativeBootConfig {
   rpcUrl: string;
   httpProxyUrl?: string;
   eventsUrl: string;
   rpcToken: string;
-  meta: Partial<SessionMeta>;
+  meta: PartialSessionMeta;
 }
 
 declare const __NOOSALT_BOOT__: NativeBootConfig | undefined;
@@ -59,6 +108,16 @@ export interface RuntimeHostEnv {
   webSocketFactory?: (url: string) => RuntimeWebSocketLike;
   messageChannelFactory?: () => { port1: MessagePort; port2: MessagePort };
 }
+
+type RuntimeTransport =
+  | { kind: "uninitialized" }
+  | {
+      kind: "native";
+      boot: NativeBootConfig;
+      ws: RuntimeWebSocketLike | null;
+      disposed: boolean;
+    }
+  | { kind: "port"; port: MessagePort };
 
 export function encodeBinaryRpcFrame(
   header: Record<string, unknown>,
@@ -88,9 +147,12 @@ export function decodeBinaryRpcFrame(buf: ArrayBuffer): {
   const headerJson = new TextDecoder("utf-8").decode(
     new Uint8Array(buf, 4, metaLen),
   );
-  const header = JSON.parse(headerJson) as Record<string, unknown>;
+  const parsed: unknown = JSON.parse(headerJson);
+  if (!isPlainRecord(parsed)) {
+    throw new Error("invalid noosalt binary frame header");
+  }
   const payload = new Uint8Array(buf.slice(4 + metaLen));
-  return { header, payload };
+  return { header: parsed, payload };
 }
 
 function isBinaryLike(val: unknown): val is ArrayBufferView | ArrayBuffer {
@@ -122,19 +184,13 @@ export function extractRequestBinaryParam(
   }
 
   const nested = params.payload;
-  if (
-    nested !== null &&
-    typeof nested === "object" &&
-    !Array.isArray(nested) &&
-    !isBinaryLike(nested)
-  ) {
-    const nestedObj = nested as Record<string, unknown>;
+  if (isPlainRecord(nested) && !isBinaryLike(nested)) {
     for (const subKey of ["bytes", "data", "input"]) {
-      const subVal = nestedObj[subKey];
+      const subVal = nested[subKey];
       if (isBinaryLike(subVal)) {
         const restNested: Record<string, unknown> = {};
-        for (const k of Object.keys(nestedObj)) {
-          if (k !== subKey) restNested[k] = nestedObj[k];
+        for (const k of Object.keys(nested)) {
+          if (k !== subKey) restNested[k] = nested[k];
         }
         const scalarParams: Record<string, unknown> = {};
         for (const k of Object.keys(params)) {
@@ -153,6 +209,161 @@ export function extractRequestBinaryParam(
   }
 
   return null;
+}
+
+function parsePubsubWatchEvent(raw: Record<string, unknown>): PubsubWatchEvent | null {
+  switch (raw.kind) {
+    case "recordAccepted":
+      if (
+        typeof raw.domainHex !== "string" ||
+        typeof raw.objectHex !== "string" ||
+        typeof raw.recordHex !== "string"
+      ) {
+        return null;
+      }
+      return {
+        kind: "recordAccepted",
+        domainHex: raw.domainHex,
+        objectHex: raw.objectHex,
+        recordHex: raw.recordHex,
+        publishedAtMs: typeof raw.publishedAtMs === "number" ? raw.publishedAtMs : 0,
+      };
+    case "domainUpdated":
+      if (typeof raw.domainHex !== "string" || typeof raw.controlHex !== "string") {
+        return null;
+      }
+      return {
+        kind: "domainUpdated",
+        domainHex: raw.domainHex,
+        controlHex: raw.controlHex,
+        publishedAtMs: typeof raw.publishedAtMs === "number" ? raw.publishedAtMs : 0,
+      };
+    case "domainsChanged":
+      if (typeof raw.parentDomainHex !== "string") {
+        return null;
+      }
+      return {
+        kind: "domainsChanged",
+        parentDomainHex: raw.parentDomainHex,
+        publishedAtMs: typeof raw.publishedAtMs === "number" ? raw.publishedAtMs : 0,
+      };
+    case "ephemeral":
+      if (
+        typeof raw.channel !== "string" ||
+        (raw.class !== "Presence" && raw.class !== "EditDelta")
+      ) {
+        return null;
+      }
+      return {
+        kind: "ephemeral",
+        domainHex: typeof raw.domainHex === "string" ? raw.domainHex : "",
+        channel: raw.channel,
+        class: raw.class,
+        path: typeof raw.path === "string" ? raw.path : null,
+        objectHex: typeof raw.objectHex === "string" ? raw.objectHex : null,
+        authorUserHex: typeof raw.authorUserHex === "string" ? raw.authorUserHex : "",
+        authorDeviceHex: typeof raw.authorDeviceHex === "string" ? raw.authorDeviceHex : "",
+        publishedAtMs: typeof raw.publishedAtMs === "number" ? raw.publishedAtMs : 0,
+      };
+    case "topic":
+      if (typeof raw.topic !== "string") {
+        return null;
+      }
+      return {
+        kind: "topic",
+        topic: raw.topic,
+        senderAppId: typeof raw.senderAppId === "string" ? raw.senderAppId : "",
+        senderPid: typeof raw.senderPid === "number" ? raw.senderPid : 0,
+        spaceHex: typeof raw.spaceHex === "string" ? raw.spaceHex : "",
+        publishedAtMs: typeof raw.publishedAtMs === "number" ? raw.publishedAtMs : 0,
+        payload: raw.payload ?? null,
+      };
+    default:
+      return null;
+  }
+}
+
+function normalizeLaunchedProcess(raw: unknown): LaunchedProcess {
+  if (!isPlainRecord(raw)) {
+    throw new Error("invalid launched process payload");
+  }
+  const launchUrl =
+    typeof raw.launchUrl === "string" && raw.launchUrl.length > 0
+      ? raw.launchUrl
+      : null;
+  const attachNonce =
+    typeof raw.attachNonce === "string" && raw.attachNonce.length > 0
+      ? raw.attachNonce
+      : null;
+  if (launchUrl !== null && attachNonce !== null) {
+    throw new Error("launched process cannot specify both launchUrl and attachNonce");
+  }
+  if (launchUrl === null && attachNonce === null) {
+    throw new Error("launched process requires either launchUrl or attachNonce");
+  }
+  const { launchUrl: _l, attachNonce: _a, ...rest } = raw;
+  const base = rest as unknown as LaunchedProcessBase;
+  return {
+    ...base,
+    transport:
+      launchUrl !== null
+        ? { kind: "native", launchUrl }
+        : { kind: "web", attachNonce: attachNonce! },
+  };
+}
+
+function parseWmEvent(raw: unknown): WmEvent | null {
+  if (!isPlainRecord(raw) || typeof raw.kind !== "string") return null;
+  switch (raw.kind) {
+    case "window-opened": {
+      if (typeof raw.reusedExisting !== "boolean" || !isPlainRecord(raw.process)) {
+        return null;
+      }
+      const target = isPlainRecord(raw.target)
+        ? (raw.target as unknown as OpenTarget)
+        : null;
+      if (raw.reusedExisting) {
+        if (typeof raw.process.pid !== "number") return null;
+        return {
+          kind: "window-opened",
+          reusedExisting: true,
+          process: {
+            ...(raw.process as Partial<LaunchedProcessBase>),
+            pid: raw.process.pid,
+          },
+          target,
+        };
+      }
+      try {
+        return {
+          kind: "window-opened",
+          reusedExisting: false,
+          process: normalizeLaunchedProcess(raw.process),
+          target,
+        };
+      } catch {
+        return null;
+      }
+    }
+    case "target-updated":
+      if (typeof raw.pid !== "number" || !isPlainRecord(raw.target)) return null;
+      return {
+        kind: "target-updated",
+        pid: raw.pid,
+        target: raw.target as unknown as OpenTarget,
+      };
+    case "mounts-updated":
+      if (typeof raw.pid !== "number" || !Array.isArray(raw.mounts)) return null;
+      return {
+        kind: "mounts-updated",
+        pid: raw.pid,
+        mounts: raw.mounts as VfsMountInfo[],
+      };
+    case "navigate-back":
+      return { kind: "navigate-back" };
+    default:
+      return null;
+  }
 }
 
 export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
@@ -212,6 +423,29 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       : toUint8Array(content);
   }
 
+  function normalizeLogEvent(raw: Record<string, unknown>): VfsLogEvent {
+    const base = {
+      subkeyOwnerHex: String(raw.subkeyOwnerHex ?? ""),
+      subkeyNonceHex: String(raw.subkeyNonceHex ?? ""),
+      subkeyIdHex: String(raw.subkeyIdHex ?? ""),
+      authorUserHex: String(raw.authorUserHex ?? ""),
+      storageEpoch: Number(raw.storageEpoch ?? 0),
+      latestRecordHex: String(raw.latestRecordHex ?? ""),
+      activeRecordHexes: Array.isArray(raw.activeRecordHexes)
+        ? raw.activeRecordHexes.map((x) => String(x))
+        : [],
+      hasConflict: Boolean(raw.hasConflict),
+    };
+    if (raw.redacted === true) {
+      return { ...base, redacted: true };
+    }
+    return {
+      ...base,
+      redacted: false,
+      body: toUint8Array(raw.body),
+    };
+  }
+
   function stripCallOptions<T extends Record<string, unknown>>(
     opts?: T,
   ): { rest: Record<string, unknown>; callOpts: CallOptions | undefined } {
@@ -225,18 +459,43 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     };
   }
 
-  let hostPort: MessagePort | null = null;
-  let transportReady = false;
-  let sessionMeta: SessionMeta = { abiVersion: 1 };
+  function mergeEnv(base: AppEnv, patch?: Partial<AppEnv>): AppEnv {
+    if (!patch) return { ...base };
+    const pointer =
+      patch.pointer === "coarse" || patch.pointer === "fine"
+        ? patch.pointer
+        : base.pointer;
+    return { ...base, ...patch, pointer };
+  }
+
+  const defaultEnv: AppEnv = {
+    locale: "en",
+    isDark: false,
+    pointer: "fine",
+    spaceHex: "",
+    spaceName: "",
+    spaceRole: "Viewer",
+    canWriteSpace: false,
+  };
+
+  let transport: RuntimeTransport = { kind: "uninitialized" };
+  let sessionMeta: SessionMeta = {
+    abiVersion: 1,
+    mounts: [],
+    capabilities: [],
+    launchTarget: null,
+    env: { ...defaultEnv },
+    tokens: {},
+  };
   let nextId = 1;
   const pending = new Map<
     number,
     { resolve: (v: unknown) => void; reject: (err: Error) => void; cleanup?: () => void }
   >();
   const envListeners = new Set<(meta: SessionMeta) => void>();
-  const spaceChangeListeners = new Set<(msg: unknown) => void>();
+  const spaceChangeListeners = new Set<(ev: SpaceChangeEvent) => void>();
   const openTargetListeners = new Set<(target: OpenTarget) => void>();
-  const packagesChangeListeners = new Set<(msg: unknown) => void>();
+  const packagesChangeListeners = new Set<(ev: PackagesChangeEvent) => void>();
   const wmEventListeners = new Set<(ev: WmEvent) => void>();
   let nextStreamSeq = 1;
   const activeHttpStreams = new Map<
@@ -249,7 +508,10 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       cleanup: () => void;
     }
   >();
-  const serviceEventListeners = new Map<string, Set<(ev: ServiceEvent) => void>>();
+  const serviceEventListeners = new Map<
+    string,
+    Set<(ev: ServiceEvent<unknown>) => void>
+  >();
   let readyResolve!: (meta: SessionMeta) => void;
   const readyPromise = new Promise<SessionMeta>((resolve) => {
     readyResolve = resolve;
@@ -282,25 +544,20 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   }
 
   function applyDesignTokens(
-    tokens: Record<string, string> | undefined,
-    env: Partial<AppEnv> | undefined,
+    tokens: Record<string, string>,
+    env: AppEnv,
   ): void {
     const root = doc.documentElement;
     if (!root) return;
-    const e: Partial<AppEnv> = env || sessionMeta.env || {};
-    if (typeof e.isDark === "boolean") {
-      root.dataset.nsTheme = e.isDark ? "dark" : "light";
-      root.dataset.theme = e.isDark ? "dark" : "light";
+    root.dataset.nsTheme = env.isDark ? "dark" : "light";
+    root.dataset.theme = env.isDark ? "dark" : "light";
+    if (env.locale) {
+      root.dataset.nsLocale = env.locale;
+      root.lang = env.locale.startsWith("zh") ? "zh-CN" : "en";
     }
-    if (typeof e.locale === "string" && e.locale) {
-      root.dataset.nsLocale = e.locale;
-      root.lang = e.locale.startsWith("zh") ? "zh-CN" : "en";
-    }
-    if (typeof e.pointer === "string" && e.pointer) {
-      root.dataset.nsPointer = e.pointer;
-    }
+    root.dataset.nsPointer = env.pointer;
 
-    const css = tokensToCss(tokens || {}, e);
+    const css = tokensToCss(tokens, env);
     let styleEl = doc.getElementById("noosalt-tokens");
     if (!styleEl) {
       styleEl = doc.createElement("style");
@@ -311,20 +568,21 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   }
 
   function currentEnvCopy(): AppEnv {
-    const defaults: AppEnv = {
-      locale: "en",
-      isDark: false,
-      pointer: "fine",
-      spaceHex: "",
-      spaceName: "",
-      spaceRole: "Viewer",
-      canWriteSpace: false,
+    return { ...sessionMeta.env };
+  }
+
+  function snapshotSessionMeta(): SessionMeta {
+    return {
+      ...sessionMeta,
+      env: currentEnvCopy(),
+      tokens: { ...sessionMeta.tokens },
+      mounts: sessionMeta.mounts.slice(),
+      capabilities: sessionMeta.capabilities.slice(),
     };
-    return Object.assign(defaults, sessionMeta.env || {});
   }
 
   function notifyEnvListeners(): void {
-    const metaCopy: SessionMeta = { ...sessionMeta, env: currentEnvCopy() };
+    const metaCopy = snapshotSessionMeta();
     for (const fn of envListeners) {
       try {
         fn(metaCopy);
@@ -346,16 +604,14 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
 
   function handleHostEvent(msg: Record<string, unknown>): boolean {
     if (msg.event === "host-update") {
-      const nextMeta = (msg.meta as Partial<SessionMeta>) || {};
+      const nextMeta = isPlainRecord(msg.meta)
+        ? (msg.meta as PartialSessionMeta)
+        : {};
       if (nextMeta.env) {
-        sessionMeta.env = Object.assign({}, sessionMeta.env || {}, nextMeta.env);
+        sessionMeta.env = mergeEnv(sessionMeta.env, nextMeta.env);
       }
       if (nextMeta.tokens) {
-        sessionMeta.tokens = Object.assign(
-          {},
-          sessionMeta.tokens || {},
-          nextMeta.tokens,
-        );
+        sessionMeta.tokens = Object.assign({}, sessionMeta.tokens, nextMeta.tokens);
       }
       if (Array.isArray(nextMeta.mounts)) {
         sessionMeta.mounts = nextMeta.mounts;
@@ -365,22 +621,30 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       return true;
     }
     if (msg.event === "space-changed") {
-      notifySet(spaceChangeListeners, msg);
+      notifySet(spaceChangeListeners, {
+        event: "space-changed",
+        seq: typeof msg.seq === "number" ? msg.seq : 0,
+      });
       return true;
     }
     if (msg.event === "open-target") {
-      const tgt = (msg.target as OpenTarget) || null;
+      const tgt = isPlainRecord(msg.target)
+        ? (msg.target as unknown as OpenTarget)
+        : null;
       sessionMeta.launchTarget = tgt;
       if (tgt) notifySet(openTargetListeners, tgt);
       return true;
     }
     if (msg.event === "packages-changed") {
-      notifySet(packagesChangeListeners, msg);
+      notifySet(packagesChangeListeners, {
+        event: "packages-changed",
+        seq: typeof msg.seq === "number" ? msg.seq : 0,
+      });
       return true;
     }
     if (msg.event === "wm-event") {
-      const ev = (msg.payload ?? msg) as WmEvent;
-      if (ev && typeof ev.kind === "string") {
+      const ev = parseWmEvent(msg.payload ?? msg);
+      if (ev) {
         notifySet(wmEventListeners, ev);
       }
       return true;
@@ -416,10 +680,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       } else if (kind === "error") {
         activeHttpStreams.delete(streamId);
         entry.cleanup();
-        const code =
-          typeof msg.errorCode === "string" && msg.errorCode
-            ? (msg.errorCode as NoosaltErrorCode)
-            : "NetworkError";
+        const code = normalizeErrorCode(msg.errorCode, "NetworkError");
         const message = String(msg.errorMessage ?? "http stream failed");
         entry.reject(new RuntimeNoosaltError(code, message));
       }
@@ -433,17 +694,21 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       if (!listeners || listeners.size === 0) return true;
       const serviceId =
         typeof msg.serviceId === "string" ? msg.serviceId : "";
-      const rawData =
-        msg.data && typeof msg.data === "object"
-          ? (msg.data as Record<string, unknown>)
-          : {};
+      const rawData = isPlainRecord(msg.data) ? msg.data : {};
+      const parsedData: unknown =
+        serviceId === "com.noosalt.pubsub@1"
+          ? parsePubsubWatchEvent(rawData)
+          : rawData;
+      if (serviceId === "com.noosalt.pubsub@1" && parsedData === null) {
+        return true;
+      }
       const payload =
         msg.payload !== undefined
           ? toUint8Array(msg.payload)
           : msg.payloadBase64 !== undefined
             ? toUint8Array(msg.payloadBase64)
             : new Uint8Array(0);
-      const ev: ServiceEvent = {
+      const ev: ServiceEvent<unknown> = {
         connectionId,
         serviceId,
         appId: typeof rawData.appId === "string" ? rawData.appId : undefined,
@@ -462,7 +727,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
               ? rawData.senderDeviceHex
               : undefined,
         payload,
-        raw: rawData,
+        raw: parsedData,
       };
       notifySet(listeners, ev);
       return true;
@@ -470,11 +735,22 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     return false;
   }
 
-  function finalizeSessionInit(meta: Partial<SessionMeta>): void {
-    transportReady = true;
-    sessionMeta = Object.assign({ abiVersion: 1 as const }, meta || {});
+  function finalizeSessionInit(meta: PartialSessionMeta): void {
+    const nextEnv = mergeEnv(defaultEnv, meta.env);
+    const nextTokens = meta.tokens ? { ...meta.tokens } : {};
+    const nextMounts = Array.isArray(meta.mounts) ? meta.mounts : [];
+    const nextCaps = Array.isArray(meta.capabilities) ? meta.capabilities : [];
+    sessionMeta = {
+      ...meta,
+      abiVersion: 1,
+      env: nextEnv,
+      tokens: nextTokens,
+      mounts: nextMounts,
+      capabilities: nextCaps,
+      launchTarget: meta.launchTarget ?? null,
+    };
     applyDesignTokens(sessionMeta.tokens, sessionMeta.env);
-    readyResolve(sessionMeta);
+    readyResolve(snapshotSessionMeta());
     notifyEnvListeners();
     if (sessionMeta.launchTarget) {
       notifySet(openTargetListeners, sessionMeta.launchTarget);
@@ -482,12 +758,10 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   }
 
   // ---- Transport 1: Native Per-Process Loopback HTTP/WS Direct Binary RPC ----
-  let nativeWs: RuntimeWebSocketLike | null = null;
-  let nativeDisposed = false;
   let wsReconnectDelayMs = 250;
 
   function connectNativeEvents(boot: NativeBootConfig): void {
-    if (nativeDisposed) return;
+    if (transport.kind !== "native" || transport.disposed) return;
     const factory =
       hostEnv?.webSocketFactory ??
       (typeof WebSocket !== "undefined"
@@ -501,7 +775,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     } catch {
       return;
     }
-    nativeWs = ws;
+    transport.ws = ws;
     ws.onopen = () => {
       wsReconnectDelayMs = 250;
       try {
@@ -513,8 +787,8 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     ws.onmessage = (ev) => {
       if (typeof ev.data !== "string") return;
       try {
-        const msg = JSON.parse(ev.data) as Record<string, unknown>;
-        if (msg && typeof msg === "object") {
+        const msg: unknown = JSON.parse(ev.data);
+        if (isPlainRecord(msg)) {
           handleHostEvent(msg);
         }
       } catch {
@@ -522,8 +796,9 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       }
     };
     ws.onclose = () => {
-      if (nativeWs === ws) nativeWs = null;
-      if (nativeDisposed) return;
+      if (transport.kind !== "native") return;
+      if (transport.ws === ws) transport.ws = null;
+      if (transport.disposed) return;
       const delay = wsReconnectDelayMs;
       wsReconnectDelayMs = Math.min(2000, wsReconnectDelayMs * 2);
       setTimeout(() => connectNativeEvents(boot), delay);
@@ -610,11 +885,8 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     if (contentType.startsWith(NOOSALT_FRAME_MIME)) {
       const buf = await response.arrayBuffer();
       const { header, payload } = decodeBinaryRpcFrame(buf);
-      if (!header.ok) {
-        const rawCode =
-          typeof header.errorCode === "string" && header.errorCode
-            ? (header.errorCode as NoosaltErrorCode)
-            : "Internal";
+      if (header.ok !== true) {
+        const rawCode = normalizeErrorCode(header.errorCode, "Internal");
         const errMsg = String(header.errorMessage ?? header.error ?? "rpc error");
         throw new RuntimeNoosaltError(rawCode, errMsg);
       }
@@ -629,22 +901,21 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       }
       const binaryKey =
         typeof header.binaryKey === "string" ? header.binaryKey : "bytes";
-      const baseResult =
-        header.result && typeof header.result === "object"
-          ? Object.assign({}, header.result as Record<string, unknown>)
-          : {};
+      const baseResult = isPlainRecord(header.result)
+        ? Object.assign({}, header.result)
+        : {};
       baseResult[binaryKey] = payload;
       return baseResult as unknown as T;
     }
 
-    const json = (await response.json()) as Record<string, unknown>;
-    if (json.ok) {
+    const json: unknown = await response.json();
+    if (!isPlainRecord(json)) {
+      throw new RuntimeNoosaltError("Internal", "malformed rpc response");
+    }
+    if (json.ok === true) {
       return json.result as T;
     }
-    const rawCode =
-      typeof json.errorCode === "string" && json.errorCode
-        ? (json.errorCode as NoosaltErrorCode)
-        : "Internal";
+    const rawCode = normalizeErrorCode(json.errorCode, "Internal");
     const errMsg = String(json.errorMessage ?? json.error ?? "rpc error");
     throw new RuntimeNoosaltError(rawCode, errMsg);
   }
@@ -652,8 +923,8 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   // ---- Transport 2: Web MessagePort (Direct to window.top or parent) ----
   function wirePort(port: MessagePort): void {
     port.onmessage = (ev: MessageEvent) => {
-      const msg = ev.data as Record<string, unknown> | null;
-      if (!msg) return;
+      if (!isPlainRecord(ev.data)) return;
+      const msg = ev.data;
       if (handleHostEvent(msg)) {
         return;
       }
@@ -662,13 +933,10 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       if (!waiter) return;
       pending.delete(msg.id);
       waiter.cleanup?.();
-      if (msg.ok) {
+      if (msg.ok === true) {
         waiter.resolve(msg.result);
       } else {
-        const rawCode =
-          typeof msg.errorCode === "string" && msg.errorCode
-            ? (msg.errorCode as NoosaltErrorCode)
-            : "Internal";
+        const rawCode = normalizeErrorCode(msg.errorCode, "Internal");
         const errMsg = String(msg.errorMessage ?? msg.error ?? "rpc error");
         waiter.reject(new RuntimeNoosaltError(rawCode, errMsg));
       }
@@ -676,14 +944,15 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     if (typeof port.start === "function") port.start();
   }
 
-  function attachPort(port: MessagePort, meta: Partial<SessionMeta>): void {
-    if (hostPort !== null) return;
-    hostPort = port;
+  function attachPort(port: MessagePort, meta: PartialSessionMeta): void {
+    if (transport.kind !== "uninitialized") return;
+    transport = { kind: "port", port };
     wirePort(port);
     finalizeSessionInit(meta);
   }
 
   if (nativeBoot) {
+    transport = { kind: "native", boot: nativeBoot, ws: null, disposed: false };
     try {
       win.history?.replaceState(null, "", "/");
     } catch {
@@ -692,9 +961,10 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     win.addEventListener(
       "pagehide",
       () => {
-        nativeDisposed = true;
+        if (transport.kind !== "native") return;
+        transport.disposed = true;
         try {
-          nativeWs?.close();
+          transport.ws?.close();
         } catch {
           // Ignore close errors on unload.
         }
@@ -708,16 +978,14 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       hostEnv?.messageChannelFactory ?? (() => new MessageChannel());
     const ch = chFactory();
     const topTarget = win.top ?? win.parent;
-    let initialized = false;
     ch.port1.onmessage = (ev: MessageEvent) => {
-      const data = (ev.data || {}) as {
-        type?: string;
-        meta?: Partial<SessionMeta>;
-      };
-      if (initialized) return;
+      if (transport.kind !== "uninitialized") return;
+      const data = isPlainRecord(ev.data) ? ev.data : {};
       if (data.type === "noosalt:init") {
-        initialized = true;
-        attachPort(ch.port1, data.meta || {});
+        attachPort(
+          ch.port1,
+          isPlainRecord(data.meta) ? (data.meta as PartialSessionMeta) : {},
+        );
       }
     };
     if (typeof ch.port1.start === "function") ch.port1.start();
@@ -729,18 +997,18 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   } else {
     function onInitMessage(ev: MessageEvent): void {
       if (ev.source !== win.parent) return;
-      if (hostPort !== null) return;
-      const data = (ev.data || {}) as {
-        type?: string;
-        meta?: Partial<SessionMeta>;
-      };
+      if (transport.kind !== "uninitialized") return;
+      const data = isPlainRecord(ev.data) ? ev.data : {};
       if (
         (data.type === "noosalt:init" || data.type === "noosalt:desktop-init") &&
         ev.ports &&
         ev.ports[0]
       ) {
         win.removeEventListener("message", onInitMessage);
-        attachPort(ev.ports[0], data.meta || {});
+        attachPort(
+          ev.ports[0],
+          isPlainRecord(data.meta) ? (data.meta as PartialSessionMeta) : {},
+        );
       }
     }
     win.addEventListener("message", onInitMessage);
@@ -752,10 +1020,6 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     extra?: Record<string, unknown>,
     opts?: CallOptions,
   ): Promise<T> {
-    if (nativeBoot) {
-      await readyPromise;
-      return callNative<T>(nativeBoot, method, params, extra, opts);
-    }
     const signal = opts?.signal;
     if (signal?.aborted) {
       throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
@@ -764,6 +1028,13 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     if (signal?.aborted) {
       throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
     }
+    if (transport.kind === "native") {
+      return callNative<T>(transport.boot, method, params, extra, opts);
+    }
+    if (transport.kind !== "port") {
+      throw new RuntimeNoosaltError("SessionInvalidated", "host transport is not attached");
+    }
+    const activePort = transport.port;
     return new Promise<T>((resolve, reject) => {
       const id = nextId++;
       let cleaned = false;
@@ -794,9 +1065,9 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       );
       const transferables = collectTransferables(payload);
       if (transferables.length > 0) {
-        hostPort!.postMessage(payload, transferables);
+        activePort.postMessage(payload, transferables);
       } else {
-        hostPort!.postMessage(payload);
+        activePort.postMessage(payload);
       }
     });
   }
@@ -890,10 +1161,6 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     if (signal?.aborted) {
       throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
     }
-    await readyPromise;
-    if (signal?.aborted) {
-      throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
-    }
     const streamId = `http-${nextStreamSeq++}`;
     return new Promise<HttpStreamMeta>((resolve, reject) => {
       let cleaned = false;
@@ -946,9 +1213,9 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     onChunk: (chunk: Uint8Array) => void,
     opts?: CallOptions,
   ): Promise<HttpStreamMeta> {
-    if (nativeBoot) {
-      await readyPromise;
-      return streamHttpNative(nativeBoot, req, onChunk, opts);
+    await readyPromise;
+    if (transport.kind === "native") {
+      return streamHttpNative(transport.boot, req, onChunk, opts);
     }
     return streamHttpWeb(req, onChunk, opts);
   }
@@ -990,23 +1257,82 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     };
   }
 
+  async function connectImpl(
+    serviceId: "com.noosalt.domains@1",
+    versionRange?: string,
+    opts?: CallOptions,
+  ): Promise<DomainsServiceConnection>;
+  async function connectImpl(
+    serviceId: "com.noosalt.pubsub@1",
+    versionRange?: string,
+    opts?: CallOptions,
+  ): Promise<PubsubServiceConnection>;
+  async function connectImpl(
+    serviceId: string,
+    versionRange?: string,
+    opts?: CallOptions,
+  ): Promise<NoosaltServiceConnection>;
+  async function connectImpl(
+    serviceId: string,
+    versionRange?: string,
+    opts?: CallOptions,
+  ): Promise<
+    NoosaltServiceConnection | DomainsServiceConnection | PubsubServiceConnection
+  > {
+    const res = await call<{ connectionId?: string; serviceId?: string }>(
+      "sys.connect",
+      { serviceId, versionRange },
+      undefined,
+      opts,
+    );
+    const connectionId = res?.connectionId || serviceId;
+    const resolvedServiceId = res?.serviceId || serviceId;
+    return {
+      serviceId: resolvedServiceId,
+      connectionId,
+      call: <T = unknown>(
+        method: string,
+        params?: Record<string, unknown>,
+        callOpts?: CallOptions,
+      ) => call<T>(method, params, { connectionId }, callOpts),
+      onEvent: (fn: (ev: ServiceEvent<unknown>) => void) => {
+        if (typeof fn !== "function") return () => {};
+        let set = serviceEventListeners.get(connectionId);
+        if (!set) {
+          set = new Set();
+          serviceEventListeners.set(connectionId, set);
+        }
+        set.add(fn);
+        return () => {
+          const current = serviceEventListeners.get(connectionId);
+          if (!current) return;
+          current.delete(fn);
+          if (current.size === 0) {
+            serviceEventListeners.delete(connectionId);
+          }
+        };
+      },
+      close: async () => {
+        serviceEventListeners.delete(connectionId);
+        await call<void>("sys.disconnect", { connectionId });
+      },
+    } as NoosaltServiceConnection;
+  }
+
   const api: NoosaltApi = {
     abiVersion: 1,
     ready: () => readyPromise,
-    info: () => ({ ...sessionMeta }),
+    info: snapshotSessionMeta,
     env: currentEnvCopy,
-    tokens: () => Object.assign({}, sessionMeta.tokens || {}),
-    capabilities: () =>
-      Array.isArray(sessionMeta.capabilities)
-        ? sessionMeta.capabilities.slice()
-        : [],
+    tokens: () => Object.assign({}, sessionMeta.tokens),
+    capabilities: () => sessionMeta.capabilities.slice(),
     tokensToCss,
     onEnvChange: (fn) => {
       if (typeof fn !== "function") return () => {};
       envListeners.add(fn);
-      if (transportReady) {
+      if (transport.kind !== "uninitialized") {
         try {
-          fn({ ...sessionMeta, env: currentEnvCopy() });
+          fn(snapshotSessionMeta());
         } catch {
           // Ignore listener init errors.
         }
@@ -1022,7 +1348,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     onOpenTarget: (fn) => {
       if (typeof fn !== "function") return () => {};
       openTargetListeners.add(fn);
-      if (transportReady && sessionMeta.launchTarget) {
+      if (transport.kind !== "uninitialized" && sessionMeta.launchTarget) {
         try {
           fn(sessionMeta.launchTarget);
         } catch {
@@ -1036,46 +1362,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       packagesChangeListeners.add(fn);
       return () => packagesChangeListeners.delete(fn);
     },
-    connect: async (serviceId, versionRange, opts) => {
-      const res = await call<{ connectionId?: string; serviceId?: string }>(
-        "sys.connect",
-        { serviceId, versionRange },
-        undefined,
-        opts,
-      );
-      const connectionId = res?.connectionId || serviceId;
-      const resolvedServiceId = res?.serviceId || serviceId;
-      return {
-        serviceId: resolvedServiceId,
-        connectionId,
-        call: <T = unknown>(
-          method: string,
-          params?: Record<string, unknown>,
-          callOpts?: CallOptions,
-        ) => call<T>(method, params, { connectionId }, callOpts),
-        onEvent: (fn) => {
-          if (typeof fn !== "function") return () => {};
-          let set = serviceEventListeners.get(connectionId);
-          if (!set) {
-            set = new Set();
-            serviceEventListeners.set(connectionId, set);
-          }
-          set.add(fn);
-          return () => {
-            const current = serviceEventListeners.get(connectionId);
-            if (!current) return;
-            current.delete(fn);
-            if (current.size === 0) {
-              serviceEventListeners.delete(connectionId);
-            }
-          };
-        },
-        close: async () => {
-          serviceEventListeners.delete(connectionId);
-          await call<void>("sys.disconnect", { connectionId });
-        },
-      };
-    },
+    connect: connectImpl,
     vfs: {
       stat: (path, opts) => call("vfs.stat", { path }, undefined, opts),
       readdir: (path, opts) => call("vfs.readdir", { path }, undefined, opts),
@@ -1245,16 +1532,13 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           opts,
         ),
       appendLog: async (path, content, opts) => {
-        const res = await call<VfsLogEvent & { body?: unknown }>(
+        const res = await call<Record<string, unknown>>(
           "vfs.appendLog",
           { path, bytes: normalizeContentBytes(content) },
           undefined,
           opts,
         );
-        return {
-          ...res,
-          body: res.body !== null && res.body !== undefined ? toUint8Array(res.body) : null,
-        };
+        return normalizeLogEvent(res);
       },
       mutateLog: (path, ownerHex, nonceHex, parentRecordHexes, op: VfsLogMutationOp, opts) => {
         const params: Record<string, unknown> = {
@@ -1281,14 +1565,11 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           params.direction = opts.direction;
         }
         const res = await call<{
-          events: Array<VfsLogEvent & { body?: unknown }>;
+          events: Array<Record<string, unknown>>;
           nextCursor?: string | null;
         }>("vfs.readLog", params, undefined, opts);
         return {
-          events: (res.events || []).map((ev) => ({
-            ...ev,
-            body: ev.body !== null && ev.body !== undefined ? toUint8Array(ev.body) : null,
-          })),
+          events: (res.events || []).map((ev) => normalizeLogEvent(ev)),
           nextCursor: res.nextCursor ?? null,
         };
       },
@@ -1316,7 +1597,9 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
             params.text = content.text;
           }
         }
-        const { rest, callOpts } = stripCallOptions(opts);
+        const { rest, callOpts } = stripCallOptions(
+          opts as Record<string, unknown> | undefined,
+        );
         Object.assign(params, rest);
         return call("sys.saveAs", params, undefined, callOpts);
       },
@@ -1409,25 +1692,33 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           bytes: toUint8Array((f as unknown as { bytes?: unknown }).bytes),
         }));
       },
-      launchTarget: () => sessionMeta.launchTarget || null,
+      launchTarget: () => sessionMeta.launchTarget,
     },
     pkg: {
       listInstalled: (opts) => call("pkg.listInstalled", {}, undefined, opts),
       listCatalog: (opts) => call("pkg.listCatalog", {}, undefined, opts),
       inspect: (appId, opts) => {
-        const { rest, callOpts } = stripCallOptions(opts as Record<string, unknown> | undefined);
+        const { rest, callOpts } = stripCallOptions(
+          opts as Record<string, unknown> | undefined,
+        );
         return call("pkg.inspect", Object.assign({ appId }, rest), undefined, callOpts);
       },
       install: (appId, opts) => {
-        const { rest, callOpts } = stripCallOptions(opts as Record<string, unknown> | undefined);
+        const { rest, callOpts } = stripCallOptions(
+          opts as Record<string, unknown> | undefined,
+        );
         return call("pkg.install", Object.assign({ appId }, rest), undefined, callOpts);
       },
       update: (appId, opts) => {
-        const { rest, callOpts } = stripCallOptions(opts as Record<string, unknown> | undefined);
+        const { rest, callOpts } = stripCallOptions(
+          opts as Record<string, unknown> | undefined,
+        );
         return call("pkg.update", Object.assign({ appId }, rest), undefined, callOpts);
       },
       uninstall: (appId, opts) => {
-        const { rest, callOpts } = stripCallOptions(opts as Record<string, unknown> | undefined);
+        const { rest, callOpts } = stripCallOptions(
+          opts as Record<string, unknown> | undefined,
+        );
         return call("pkg.uninstall", Object.assign({ appId }, rest), undefined, callOpts);
       },
     },
@@ -1438,9 +1729,17 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         call("bindings.clear", { scope, matchKind, key }, undefined, opts),
     },
     proc: {
-      spawn: (appId, opts) => {
-        const { rest, callOpts } = stripCallOptions(opts);
-        return call("proc.spawn", Object.assign({ appId }, rest), undefined, callOpts);
+      spawn: async (appId, opts) => {
+        const { rest, callOpts } = stripCallOptions(
+          opts as Record<string, unknown> | undefined,
+        );
+        const raw = await call<unknown>(
+          "proc.spawn",
+          Object.assign({ appId }, rest),
+          undefined,
+          callOpts,
+        );
+        return normalizeLaunchedProcess(raw);
       },
       list: (opts) => call("proc.list", {}, undefined, opts),
       kill: (pid, opts) => call("proc.kill", { pid }, undefined, opts),
@@ -1486,8 +1785,8 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           undefined,
           opts,
         ),
-      ptyOpen: async (opts) => {
-        const res = await call<ShellPtyOpenResult>(
+      ptyOpen: async (opts): Promise<ShellPtyOpenResult> => {
+        const res = await call<Record<string, unknown>>(
           "shell.ptyOpen",
           {
             initialCwd: opts?.initialCwd ?? null,
@@ -1497,25 +1796,34 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           undefined,
           opts,
         );
-        return {
-          ptyId: Number(res.ptyId),
-          status: res.status,
-          exitCode: res.exitCode ?? null,
-          output: toUint8Array(res.output),
-        };
+        const ptyId = Number(res.ptyId);
+        const output = toUint8Array(res.output);
+        if (res.status === "Exited") {
+          return {
+            ptyId,
+            status: "Exited",
+            exitCode: typeof res.exitCode === "number" ? res.exitCode : 0,
+            output,
+          };
+        }
+        return { ptyId, status: "Idle", output };
       },
-      ptyWrite: async (ptyId, input, opts) => {
-        const res = await call<ShellPtyPollResult>(
+      ptyWrite: async (ptyId, input, opts): Promise<ShellPtyPollResult> => {
+        const res = await call<Record<string, unknown>>(
           "shell.ptyWrite",
           { ptyId, input: toUint8Array(input) },
           undefined,
           opts,
         );
-        return {
-          status: res.status,
-          exitCode: res.exitCode ?? null,
-          output: toUint8Array(res.output),
-        };
+        const output = toUint8Array(res.output);
+        if (res.status === "Exited") {
+          return {
+            status: "Exited",
+            exitCode: typeof res.exitCode === "number" ? res.exitCode : 0,
+            output,
+          };
+        }
+        return { status: "Idle", output };
       },
       ptyResize: (ptyId, rows, cols, opts) =>
         call("shell.ptyResize", { ptyId, rows, cols }, undefined, opts),
@@ -1533,7 +1841,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       list: (opts) => call("members.list", {}, undefined, opts),
       createInvite: (opts) => {
         const { rest, callOpts } = stripCallOptions(
-          opts as Record<string, unknown> | undefined,
+          opts as unknown as Record<string, unknown>,
         );
         return call("members.createInvite", rest, undefined, callOpts);
       },

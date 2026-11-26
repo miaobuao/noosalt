@@ -14,11 +14,15 @@ export interface ReadMergedSpaceFileOptions<T> {
   serialize: (value: T) => string;
 }
 
-export interface ReadMergedSpaceFileResult<T> {
-  exists: boolean;
-  value: T | null;
-  tipHexes: string[];
-}
+export type ReadMergedSpaceFileResult<T> =
+  | {
+      exists: true;
+      value: T;
+      tipHexes: string[];
+    }
+  | {
+      exists: false;
+    };
 
 export async function readMergedSpaceFile<T>(
   opts: ReadMergedSpaceFileOptions<T>,
@@ -54,7 +58,7 @@ export async function readMergedSpaceFile<T>(
     const raw = await vfs.readText(path);
     return { exists: true, value: parse(raw), tipHexes: [] };
   } catch {
-    return { exists: false, value: null, tipHexes: [] };
+    return { exists: false };
   }
 }
 

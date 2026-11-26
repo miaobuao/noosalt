@@ -17,17 +17,25 @@ import type { HookMap } from "../core/eventBusPlugin.ts";
 
 export type { WorkerLike };
 
-export interface LoadedExtensionInfo {
+type LoadedExtensionSource =
+  | { source: "home"; path: string }
+  | { source: "inline" };
+
+type LoadedExtensionStatus =
+  | { status: "active" }
+  | { status: "error"; error: string };
+
+interface LoadedExtensionBase {
   id: string;
   name: string;
-  source: "home" | "inline";
-  path?: string;
   tools: string[];
   commands: string[];
   sections: string[];
-  status: "active" | "error";
-  error?: string;
 }
+
+export type LoadedExtensionInfo = LoadedExtensionBase &
+  LoadedExtensionSource &
+  LoadedExtensionStatus;
 
 export interface UserExtensionsService {
   getLoaded(): LoadedExtensionInfo[];
@@ -395,13 +403,13 @@ export function createUserExtensionsPlugin(
         };
       };
 
-      const loadWorkerExtension = async (spec: {
-        id: string;
-        name: string;
-        source: "home" | "inline";
-        path?: string;
-        rawSource: string;
-      }): Promise<LoadedExtensionInfo> => {
+      type ExtensionLoadSpec =
+        | { id: string; name: string; source: "home"; path: string; rawSource: string }
+        | { id: string; name: string; source: "inline"; rawSource: string };
+
+      const loadWorkerExtension = async (
+        spec: ExtensionLoadSpec,
+      ): Promise<LoadedExtensionInfo> => {
         unloadOne(spec.id);
 
         const prepared = prepareUserExtensionSource(spec.rawSource);
@@ -603,9 +611,11 @@ export function createUserExtensionsPlugin(
             offInitError();
             cleanup();
             if (!initialized) {
-              reject(
-                new Error(info.event?.message || info.message || `Extension "${spec.name}" worker error`),
-              );
+              const errMsg =
+                info.kind === "error"
+                  ? info.event?.message || info.message
+                  : info.message;
+              reject(new Error(errMsg || `Extension "${spec.name}" worker error`));
             }
           });
         });
@@ -763,16 +773,18 @@ export function createUserExtensionsPlugin(
           }
         }
 
-        const info: LoadedExtensionInfo = {
+        const baseInfo = {
           id: spec.id,
           name: spec.name,
-          source: spec.source,
-          ...(spec.path ? { path: spec.path } : {}),
           tools: initInfo.tools.map((t) => t.name),
           commands: initInfo.commands.map((c) => c.name),
           sections: sectionKeys,
-          status: "active",
+          status: "active" as const,
         };
+        const info: LoadedExtensionInfo =
+          spec.source === "home"
+            ? { ...baseInfo, source: "home", path: spec.path }
+            : { ...baseInfo, source: "inline" };
         loaded.set(spec.id, { info, dispose: cleanup });
         return info;
       };

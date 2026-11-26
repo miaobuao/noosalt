@@ -29,19 +29,28 @@ export interface McpRemoteToolInfo {
   annotations?: McpToolAnnotations;
 }
 
-export interface McpListToolsResult {
-  ok: boolean;
-  latencyMs: number;
-  tools: McpRemoteToolInfo[];
-  error?: string;
-}
+export type McpListToolsResult =
+  | {
+      ok: true;
+      latencyMs: number;
+      tools: McpRemoteToolInfo[];
+    }
+  | {
+      ok: false;
+      latencyMs: number;
+      error: string;
+    };
 
-export interface McpCallToolResult {
-  ok: boolean;
-  isError: boolean;
-  content: unknown[];
-  error?: string;
-}
+export type McpCallToolResult =
+  | {
+      ok: true;
+      isError: boolean;
+      content: unknown[];
+    }
+  | {
+      ok: false;
+      error: string;
+    };
 
 const piSchemaMcpValidator: jsonSchemaValidator = {
   getValidator<T>(schema: JsonSchemaType): JsonSchemaValidator<T> {
@@ -197,7 +206,6 @@ export async function mcpListRemoteTools(
     return {
       ok: false,
       latencyMs: Math.max(1, Math.round(performance.now() - started)),
-      tools: [],
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -228,8 +236,6 @@ export async function mcpCallRemoteTool(
   } catch (err) {
     return {
       ok: false,
-      isError: true,
-      content: [],
       error: err instanceof Error ? err.message : String(err),
     };
   }

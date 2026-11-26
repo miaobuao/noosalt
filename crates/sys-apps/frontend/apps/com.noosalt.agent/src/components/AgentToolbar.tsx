@@ -31,8 +31,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
   const s = () => props.state;
   const thread = () => s().currentThread();
   const t = () => s().t();
-  const isSubagent = () =>
-    thread().origin.kind === "subagent" && Boolean(thread().origin.parentThreadId);
+  const isSubagent = () => thread().origin.kind === "subagent";
 
   const runtimeLabel = () => {
     const m = s().currentRuntimeMode();
@@ -128,7 +127,6 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
                 onOpenChange={(open) => {
                   s().setSessionsMenuOpen(open);
                   if (open) {
-                    s().setModelMenuOpen(false);
                     void s().refreshThreads();
                   }
                 }}
@@ -175,9 +173,9 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
                         void s().openThreadById(
                           item.id,
                           item.storage,
-                          item.searchEventId
+                          item.searchMatch?.source === "message"
                             ? {
-                                targetEntryUuid: item.searchEventId,
+                                targetEntryUuid: item.searchMatch.eventId,
                                 highlightQuery: s().threadSearchQuery().trim(),
                               }
                             : undefined,
@@ -357,9 +355,10 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
       </header>
 
       <Show
-        when={
-          thread().origin.kind === "subagent" ? thread().origin.parentThreadId : null
-        }
+        when={(() => {
+          const origin = thread().origin;
+          return origin.kind === "subagent" ? origin.parentThreadId : null;
+        })()}
       >
         {(parentId) => (
           <div

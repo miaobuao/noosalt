@@ -2,6 +2,7 @@ import { For, Show, createMemo } from "solid-js";
 import { NsButton, NsIconButton, XIcon, cn } from "@noosalt/ui";
 import type { FilesDict } from "../locales";
 import type {
+  FailedUploadTaskItem,
   UploadProgress,
   UploadTaskItem,
   UploadTaskStatus,
@@ -41,7 +42,9 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
   };
 
   const failedTasks = createMemo(() =>
-    (props.progress?.tasks ?? []).filter((t) => t.status === "failed"),
+    (props.progress?.tasks ?? []).filter(
+      (t): t is FailedUploadTaskItem => t.status === "failed",
+    ),
   );
   const doneTasks = createMemo(() =>
     (props.progress?.tasks ?? []).filter((t) => t.status === "done"),
@@ -51,13 +54,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
   );
 
   const uniqueFailureReasons = createMemo(() =>
-    Array.from(
-      new Set(
-        failedTasks()
-          .map((t) => t.error)
-          .filter((msg): msg is string => Boolean(msg)),
-      ),
-    ),
+    Array.from(new Set(failedTasks().map((t) => t.error).filter(Boolean))),
   );
 
   const hasIssues = () => {

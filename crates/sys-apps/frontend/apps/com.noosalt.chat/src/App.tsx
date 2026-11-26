@@ -10,10 +10,11 @@ import {
   SRV_DOMAINS,
   SRV_PUBSUB,
   noosalt,
+  type DomainsServiceConnection,
   type MemberInfo,
-  type NoosaltServiceConnection,
   type PickedFilePayload,
-  type ServiceEvent,
+  type PubsubServiceConnection,
+  type PubsubServiceEvent,
 } from "@noosalt/sdk";
 import { useLocale, useNoosaltEnv } from "@noosalt/sdk-solid";
 import { EmptyState, PromptModal } from "@noosalt/ui";
@@ -21,12 +22,14 @@ import {
   DEFAULT_MESSAGE_PAGE_LIMIT,
   MAX_MESSAGE_PAGE_LIMIT,
   clampMessageLimit,
+  conversationDomainHex,
   findExistingUnblockedDm,
   findLatestPeerMessage,
   formatByteSize,
   formatMessageTime,
   generateClientMessageId,
   groupConversations,
+  isConversationBlocked,
   mergeConversationMessage,
   pruneExpiredTyping,
   resolveConversationDisplayTitle,
@@ -52,6 +55,7 @@ import { streamSaveAttachment, streamUploadAttachment } from "./chatTransfer";
 import { getChatDict } from "./locales";
 import {
   EMPTY_CONVERSATION_DRAFT,
+  NO_DRAFT_ATTACHMENT,
   commitOutgoingSendIntent,
   deleteComposerDraft,
   deleteFailedDraft,
@@ -62,6 +66,12 @@ import {
   type ConversationDraft,
   type FailedOutgoingDraft,
 } from "./draftStore";
+
+type CreateModalState =
+  | { kind: "none" }
+  | { kind: "channel"; busy: boolean }
+  | { kind: "dm"; busy: boolean }
+  | { kind: "group"; title: string; selectedPeers: string[]; busy: boolean };
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -95,15 +105,12 @@ export function App() {
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
   const [mobilePane, setMobilePane] = createSignal<"list" | "thread">("thread");
 
-  const [channelModalOpen, setChannelModalOpen] = createSignal(false);
-  const [dmModalOpen, setDmModalOpen] = createSignal(false);
-  const [groupModalOpen, setGroupModalOpen] = createSignal(false);
-  const [groupTitle, setGroupTitle] = createSignal("");
-  const [groupSelectedPeers, setGroupSelectedPeers] = createSignal<string[]>([]);
-  const [modalBusy, setModalBusy] = createSignal(false);
+  const [createModal, setCreateModal] = createSignal<CreateModalState>({
+    kind: "none",
+  });
 
-  let domainsConn: NoosaltServiceConnection | null = null;
-  let pubsubConn: NoosaltServiceConnection | null = null;
+  let domainsConn: DomainsServiceConnection | null = null;
+  let pubsubConn: PubsubServiceConnection | null = null;
   const watchedChildDomains = new Set<string>();
   let pubsubSyncQueue: Promise<void> = Promise.resolve();
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -140,7 +147,14 @@ export function App() {
     return draftsByConv()[id] ?? EMPTY_CONVERSATION_DRAFT;
   });
   const composerText = createMemo(() => activeDraft().text);
-  const pendingAttachment = createMemo(() => activeDraft().attachment);
+  const pendingAttachment = createMemo(() => {
+    const att = activeDraft().attachment;
+    return att.kind === "ready" ? att.file : null;
+  });
+  const activeCorruptAttachmentName = createMemo(() => {
+    const att = activeDraft().attachment;
+    return att.kind === "corrupt" ? att.name : null;
+  });
   const activeMessages = createMemo(() => {
     const id = activeId();
     if (!id) return [];
@@ -169,7 +183,7 @@ export function App() {
   const canSendInActive = createMemo(() => {
     const conv = activeConv();
     if (!conv) return false;
-    if (conv.parentAccessBlocked) return false;
+    if (isConversationBlocked(conv)) return false;
     if (conv.kind === "SpaceChannel" && !env().canWriteSpace) return false;
     return true;
   });
@@ -203,17 +217,9 @@ export function App() {
     const snapshot: ConversationDraft = {
       text: draft.text,
       attachment: draft.attachment,
-      ...(draft.attachmentCorrupt
-        ? {
-            attachmentCorrupt: true,
-            corruptAttachmentName: draft.corruptAttachmentName,
-          }
-        : {}),
     };
     enqueueVfsOp(`c:${conversationId}`, () =>
-      snapshot.text.length === 0 &&
-      snapshot.attachment === null &&
-      !snapshot.attachmentCorrupt
+      snapshot.text.length === 0 && snapshot.attachment.kind === "none"
         ? deleteComposerDraft(noosalt.vfs, conversationId)
         : saveComposerDraft(noosalt.vfs, conversationId, snapshot),
     ).catch(() => {});
@@ -260,8 +266,7 @@ export function App() {
       updatedDraft = updater(current);
       if (
         updatedDraft.text.length === 0 &&
-        updatedDraft.attachment === null &&
-        !updatedDraft.attachmentCorrupt
+        updatedDraft.attachment.kind === "none"
       ) {
         if (!(conversationId in prev)) return prev;
         const copy = { ...prev };
@@ -440,9 +445,9 @@ export function App() {
         if (!pubsubConn || disposed) return;
         const childDomains = Array.from(
           new Set(
-            items
-              .filter((c) => c.kind !== "SpaceChannel" && Boolean(c.domainHex))
-              .map((c) => c.domainHex),
+            items.flatMap((c) =>
+              c.kind !== "SpaceChannel" && c.domainHex ? [c.domainHex] : [],
+            ),
           ),
         );
         const newlyAdded = childDomains.filter((d) => !watchedChildDomains.has(d));
@@ -527,11 +532,9 @@ export function App() {
     }, 200);
   }
 
-  function handlePubsubEvent(ev: ServiceEvent) {
-    const kind = typeof ev.raw?.kind === "string" ? ev.raw.kind : "";
-    if (kind === "ephemeral") {
-      const ch = ev.channel ?? (typeof ev.raw?.channel === "string" ? ev.raw.channel : "");
-      if (ch === "chat.typing") {
+  function handlePubsubEvent(ev: PubsubServiceEvent) {
+    if (ev.raw.kind === "ephemeral") {
+      if (ev.raw.channel === "chat.typing") {
         let parsed: { conversationId?: unknown } = {};
         if (ev.payload && ev.payload.byteLength > 0) {
           try {
@@ -544,20 +547,17 @@ export function App() {
         }
         const convId =
           typeof parsed.conversationId === "string" ? parsed.conversationId : "";
-        const evDomainHex =
-          typeof ev.raw?.domainHex === "string" ? ev.raw.domainHex.trim().toLowerCase() : "";
-        const rawAuthor =
-          typeof ev.raw?.authorUserHex === "string"
-            ? ev.raw.authorUserHex
-            : ev.senderUserHex ?? "";
-        const sender = rawAuthor.trim().toLowerCase();
+        const evDomainHex = ev.raw.domainHex.trim().toLowerCase();
+        const sender = (ev.raw.authorUserHex || ev.senderUserHex || "")
+          .trim()
+          .toLowerCase();
         const targetConv = convId
           ? conversations().find((c) => c.conversationId === convId)
           : undefined;
         const domainMatches =
-          Boolean(targetConv) &&
-          Boolean(evDomainHex) &&
-          targetConv!.domainHex.trim().toLowerCase() === evDomainHex;
+          targetConv !== undefined &&
+          evDomainHex.length > 0 &&
+          conversationDomainHex(targetConv).trim().toLowerCase() === evDomainHex;
         if (convId && domainMatches && sender && sender !== selfHex()) {
           setTypingByConv((prev) => ({
             ...prev,
@@ -574,19 +574,20 @@ export function App() {
   }
 
   function publishTypingSignal(conv: ConversationSummary) {
-    if (!pubsubConn || conv.parentAccessBlocked) return;
+    if (!pubsubConn || isConversationBlocked(conv)) return;
     const payload = textEncoder.encode(
       JSON.stringify({ conversationId: conv.conversationId }),
     );
-    const params: Record<string, unknown> = {
-      channel: "chat.typing",
-      class: "Presence",
-      payload,
-    };
-    if (conv.kind !== "SpaceChannel" && conv.domainHex) {
-      params.domainHex = conv.domainHex;
-    }
-    pubsubConn.call("publish", params).catch(() => {});
+    pubsubConn
+      .call("publish", {
+        channel: "chat.typing",
+        class: "Presence",
+        ...(conv.kind !== "SpaceChannel" && conv.domainHex
+          ? { domainHex: conv.domainHex }
+          : {}),
+        payload,
+      })
+      .catch(() => {});
   }
 
   function handleComposerInput(nextValue: string) {
@@ -625,8 +626,9 @@ export function App() {
   }
 
   async function createChannel(rawTitle: string) {
-    if (modalBusy()) return;
-    setModalBusy(true);
+    const modal = createModal();
+    if (modal.kind !== "channel" || modal.busy) return;
+    setCreateModal({ kind: "channel", busy: true });
     try {
       const created = await createSpaceChannel({
         vfs: noosalt.vfs,
@@ -634,32 +636,34 @@ export function App() {
         rawTitle,
         members: members(),
       });
-      setChannelModalOpen(false);
+      setCreateModal({ kind: "none" });
       await refreshAll(true);
       if (created?.conversationId) {
         await selectConversation(created.conversationId);
       }
       setErrorMsg(null);
     } catch (err) {
+      setCreateModal((cur) =>
+        cur.kind === "channel" ? { kind: "channel", busy: false } : cur,
+      );
       setErrorMsg(errText(err, dict().actionFailed));
-    } finally {
-      setModalBusy(false);
     }
   }
 
   async function openOrCreateDm(peerUserHex: string) {
-    if (!domainsConn || modalBusy()) return;
+    const modal = createModal();
+    if (!domainsConn || modal.kind !== "dm" || modal.busy) return;
     const existing = findExistingUnblockedDm(
       conversations(),
       peerUserHex,
       selfHex(),
     );
     if (existing) {
-      setDmModalOpen(false);
+      setCreateModal({ kind: "none" });
       await selectConversation(existing.conversationId);
       return;
     }
-    setModalBusy(true);
+    setCreateModal({ kind: "dm", busy: true });
     try {
       const created = await createPrivateConversation({
         vfs: noosalt.vfs,
@@ -668,61 +672,70 @@ export function App() {
         kind: "Dm",
         participantUserHexes: [peerUserHex],
       });
-      setDmModalOpen(false);
+      setCreateModal({ kind: "none" });
       await refreshAll(true);
       if (created?.conversationId) {
         await selectConversation(created.conversationId);
       }
       setErrorMsg(null);
     } catch (err) {
+      setCreateModal((cur) =>
+        cur.kind === "dm" ? { kind: "dm", busy: false } : cur,
+      );
       setErrorMsg(errText(err, dict().actionFailed));
-    } finally {
-      setModalBusy(false);
     }
   }
 
   function openNewGroupModal(preselectPeers: string[]) {
-    setGroupTitle("");
     const self = selfHex();
     const cleaned = preselectPeers
       .map((u) => u.trim().toLowerCase())
       .filter((u) => Boolean(u) && u !== self);
-    setGroupSelectedPeers(Array.from(new Set(cleaned)));
-    setGroupModalOpen(true);
+    setCreateModal({
+      kind: "group",
+      title: "",
+      selectedPeers: Array.from(new Set(cleaned)),
+      busy: false,
+    });
   }
 
   function toggleGroupPeer(userHex: string) {
     const clean = userHex.trim().toLowerCase();
-    setGroupSelectedPeers((prev) =>
-      prev.includes(clean) ? prev.filter((p) => p !== clean) : [...prev, clean],
-    );
+    setCreateModal((cur) => {
+      if (cur.kind !== "group") return cur;
+      const next = cur.selectedPeers.includes(clean)
+        ? cur.selectedPeers.filter((p) => p !== clean)
+        : [...cur.selectedPeers, clean];
+      return { ...cur, selectedPeers: next };
+    });
   }
 
   async function createPrivateGroup() {
-    if (!domainsConn || modalBusy()) return;
-    const peers = groupSelectedPeers();
-    if (peers.length === 0) return;
-    setModalBusy(true);
+    const modal = createModal();
+    if (!domainsConn || modal.kind !== "group" || modal.busy) return;
+    if (modal.selectedPeers.length === 0) return;
+    setCreateModal({ ...modal, busy: true });
     try {
-      const cleanTitle = groupTitle().trim();
+      const cleanTitle = modal.title.trim();
       const created = await createPrivateConversation({
         vfs: noosalt.vfs,
         domainsConn,
         spaceHex: env().spaceHex || "",
         kind: "PrivateGroup",
         title: cleanTitle || null,
-        participantUserHexes: peers,
+        participantUserHexes: modal.selectedPeers,
       });
-      setGroupModalOpen(false);
+      setCreateModal({ kind: "none" });
       await refreshAll(true);
       if (created?.conversationId) {
         await selectConversation(created.conversationId);
       }
       setErrorMsg(null);
     } catch (err) {
+      setCreateModal((cur) =>
+        cur.kind === "group" ? { ...cur, busy: false } : cur,
+      );
       setErrorMsg(errText(err, dict().actionFailed));
-    } finally {
-      setModalBusy(false);
     }
   }
 
@@ -737,9 +750,7 @@ export function App() {
         conv.conversationId,
         (prev) => ({
           ...prev,
-          attachment: first,
-          attachmentCorrupt: false,
-          corruptAttachmentName: undefined,
+          attachment: { kind: "ready", file: first },
         }),
         true,
       );
@@ -756,9 +767,7 @@ export function App() {
       conv.conversationId,
       (prev) => ({
         ...prev,
-        attachment: null,
-        attachmentCorrupt: false,
-        corruptAttachmentName: undefined,
+        attachment: NO_DRAFT_ATTACHMENT,
       }),
       true,
     );
@@ -817,7 +826,9 @@ export function App() {
         conversationId: conv.conversationId,
         clientMessageId,
         body,
-        attachment,
+        attachment: attachment
+          ? { kind: "ready", file: attachment }
+          : NO_DRAFT_ATTACHMENT,
         errorMessage: msg,
       };
       setFailedDrafts((prev) => {
@@ -837,14 +848,12 @@ export function App() {
     const conv = activeConv();
     if (!conv || !canSendInActive() || sending()) return;
     const draft = draftsByConv()[conv.conversationId] ?? EMPTY_CONVERSATION_DRAFT;
-    if (draft.attachmentCorrupt) {
-      setErrorMsg(
-        dict().draftAttachmentCorrupt(draft.corruptAttachmentName || ""),
-      );
+    if (draft.attachment.kind === "corrupt") {
+      setErrorMsg(dict().draftAttachmentCorrupt(draft.attachment.name));
       return;
     }
     const body = draft.text.trim();
-    const att = draft.attachment;
+    const att = draft.attachment.kind === "ready" ? draft.attachment.file : null;
     if (!body && !att) return;
 
     const clientMessageId = generateClientMessageId();
@@ -857,7 +866,7 @@ export function App() {
       conversationId: conv.conversationId,
       clientMessageId,
       body,
-      attachment: att,
+      attachment: draft.attachment,
       errorMessage: "",
     };
 
@@ -894,10 +903,8 @@ export function App() {
   }
 
   async function retryDraft(draft: FailedOutgoingDraft) {
-    if (draft.attachmentCorrupt) {
-      setErrorMsg(
-        dict().draftAttachmentCorrupt(draft.corruptAttachmentName || ""),
-      );
+    if (draft.attachment.kind === "corrupt") {
+      setErrorMsg(dict().draftAttachmentCorrupt(draft.attachment.name));
       return;
     }
     const conv = conversations().find(
@@ -908,7 +915,7 @@ export function App() {
       conv,
       draft.clientMessageId,
       draft.body,
-      draft.attachment,
+      draft.attachment.kind === "ready" ? draft.attachment.file : null,
     );
   }
 
@@ -1100,7 +1107,7 @@ export function App() {
                   id="newChannelBtn"
                   title={dict().newChannel}
                   aria-label={dict().newChannel}
-                  onClick={() => setChannelModalOpen(true)}
+                  onClick={() => setCreateModal({ kind: "channel", busy: false })}
                 >
                   +
                 </button>
@@ -1148,7 +1155,7 @@ export function App() {
                     id="newDmBtn"
                     title={dict().newDm}
                     aria-label={dict().newDm}
-                    onClick={() => setDmModalOpen(true)}
+                    onClick={() => setCreateModal({ kind: "dm", busy: false })}
                   >
                     +
                   </button>
@@ -1311,18 +1318,21 @@ export function App() {
                 {(err) => <div class="ns-banner warn">{err()}</div>}
               </Show>
 
-              <Show when={conv().parentAccessBlocked}>
+              <Show when={isConversationBlocked(conv())}>
                 <div class="ns-banner warn" id="parentBlockedBanner">
                   {dict().parentBlockedBanner}
                 </div>
               </Show>
 
               <Show
-                when={
-                  conv().kind !== "SpaceChannel" &&
-                  !conv().parentAccessBlocked &&
-                  conv().inviteDeliveryStatus === "Pending"
-                }
+                when={(() => {
+                  const c = conv();
+                  return (
+                    c.kind !== "SpaceChannel" &&
+                    !c.parentAccessBlocked &&
+                    c.inviteDeliveryStatus === "Pending"
+                  );
+                })()}
               >
                 <div class="ns-banner" id="invitePendingBanner">
                   {dict().invitePendingBanner}
@@ -1477,22 +1487,36 @@ export function App() {
                           <Show when={draft.body.length > 0}>
                             <div>{draft.body}</div>
                           </Show>
-                          <Show when={draft.attachment}>
+                          <Show
+                            when={
+                              draft.attachment.kind === "ready"
+                                ? draft.attachment.file
+                                : null
+                            }
+                          >
                             {(att) => (
                               <span class="ns-pill">{att().name}</span>
                             )}
                           </Show>
-                          <Show when={draft.attachmentCorrupt}>
-                            <span class="ns-pill ns-pill-warn">
-                              {draft.corruptAttachmentName
-                                ? `${draft.corruptAttachmentName} · ${dict().draftAttachmentCorruptShort}`
-                                : dict().draftAttachmentCorruptShort}
-                            </span>
+                          <Show
+                            when={
+                              draft.attachment.kind === "corrupt"
+                                ? draft.attachment
+                                : null
+                            }
+                          >
+                            {(corrupt) => (
+                              <span class="ns-pill ns-pill-warn">
+                                {corrupt().name
+                                  ? `${corrupt().name} · ${dict().draftAttachmentCorruptShort}`
+                                  : dict().draftAttachmentCorruptShort}
+                              </span>
+                            )}
                           </Show>
                         </div>
                         <div class="msg-foot">
                           <span>{dict().failedToSend}</span>
-                          <Show when={!draft.attachmentCorrupt}>
+                          <Show when={draft.attachment.kind !== "corrupt"}>
                             <button
                               type="button"
                               class="ns-btn ns-btn-text"
@@ -1524,11 +1548,11 @@ export function App() {
               </Show>
 
               <div class="composer-wrap">
-                <Show when={activeDraft().attachmentCorrupt}>
+                <Show when={activeCorruptAttachmentName() !== null}>
                   <div class="pending-att-bar">
                     <span class="ns-pill ns-pill-warn">
-                      {activeDraft().corruptAttachmentName
-                        ? `${activeDraft().corruptAttachmentName} · ${dict().draftAttachmentCorruptShort}`
+                      {activeCorruptAttachmentName()
+                        ? `${activeCorruptAttachmentName()} · ${dict().draftAttachmentCorruptShort}`
                         : dict().draftAttachmentCorruptShort}
                     </span>
                     <button
@@ -1634,132 +1658,153 @@ export function App() {
       </main>
 
       <PromptModal
-        open={channelModalOpen()}
+        mode="prompt"
+        open={createModal().kind === "channel"}
         title={dict().newChannelTitle}
-        hasInput={true}
         placeholder={dict().newChannelPlaceholder}
         confirmLabel={dict().create}
         cancelLabel={dict().cancel}
         onResult={(res) => {
-          if (typeof res === "string" && res.trim().length > 0) {
+          if (res !== null && res.trim().length > 0) {
             createChannel(res.trim()).catch(() => {});
           } else {
-            setChannelModalOpen(false);
+            setCreateModal({ kind: "none" });
           }
         }}
       />
 
-      <Show when={dmModalOpen()}>
-        <div
-          class="ns-modal-backdrop"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setDmModalOpen(false);
-          }}
-        >
-          <div class="ns-modal" role="dialog" aria-modal="true">
-            <h3 class="ns-modal-title">{dict().newDmTitle}</h3>
-            <div class="modal-member-list">
-              <Show
-                when={otherMembers().length > 0}
-                fallback={<div class="modal-notice">{dict().noOtherMembers}</div>}
-              >
-                <For each={otherMembers()}>
-                  {(m) => (
-                    <button
-                      type="button"
-                      class="modal-member-row"
-                      disabled={modalBusy()}
-                      onClick={() => {
-                        openOrCreateDm(m.userHex).catch(() => {});
-                      }}
-                    >
-                      <span class="ns-mono">{shortHex(m.userHex)}</span>
-                      <span class="ns-pill">
-                        {dict().roleLabels[m.role] || m.role}
-                      </span>
-                    </button>
-                  )}
-                </For>
-              </Show>
-            </div>
-            <div class="ns-modal-actions">
-              <button
-                type="button"
-                class="ns-btn ns-btn-text"
-                onClick={() => setDmModalOpen(false)}
-              >
-                {dict().cancel}
-              </button>
-            </div>
-          </div>
-        </div>
-      </Show>
-
-      <Show when={groupModalOpen()}>
-        <div
-          class="ns-modal-backdrop"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setGroupModalOpen(false);
-          }}
-        >
-          <div class="ns-modal" role="dialog" aria-modal="true">
-            <h3 class="ns-modal-title">{dict().newGroupTitle}</h3>
-            <div class="modal-notice">{dict().groupHistoryNotice}</div>
-            <input
-              type="text"
-              class="ns-input"
-              placeholder={dict().groupTitlePlaceholder}
-              value={groupTitle()}
-              onInput={(e) => setGroupTitle(e.currentTarget.value)}
-            />
-            <div class="chat-section-label">{dict().selectMembers}</div>
-            <div class="modal-member-list">
-              <Show
-                when={otherMembers().length > 0}
-                fallback={<div class="modal-notice">{dict().noOtherMembers}</div>}
-              >
-                <For each={otherMembers()}>
-                  {(m) => {
-                    const normalized = () => m.userHex.trim().toLowerCase();
-                    const isSelected = () =>
-                      groupSelectedPeers().includes(normalized());
-                    return (
+      <Show when={createModal().kind === "dm" ? createModal() : null}>
+        {(dmModal) => (
+          <div
+            class="ns-modal-backdrop"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setCreateModal({ kind: "none" });
+            }}
+          >
+            <div class="ns-modal" role="dialog" aria-modal="true">
+              <h3 class="ns-modal-title">{dict().newDmTitle}</h3>
+              <div class="modal-member-list">
+                <Show
+                  when={otherMembers().length > 0}
+                  fallback={<div class="modal-notice">{dict().noOtherMembers}</div>}
+                >
+                  <For each={otherMembers()}>
+                    {(m) => (
                       <button
                         type="button"
-                        class={`modal-member-row${isSelected() ? " selected" : ""}`}
-                        onClick={() => toggleGroupPeer(m.userHex)}
+                        class="modal-member-row"
+                        disabled={(() => {
+                          const m = dmModal();
+                          return m.kind === "dm" && m.busy;
+                        })()}
+                        onClick={() => {
+                          openOrCreateDm(m.userHex).catch(() => {});
+                        }}
                       >
                         <span class="ns-mono">{shortHex(m.userHex)}</span>
                         <span class="ns-pill">
                           {dict().roleLabels[m.role] || m.role}
                         </span>
                       </button>
-                    );
-                  }}
-                </For>
-              </Show>
-            </div>
-            <div class="ns-modal-actions">
-              <button
-                type="button"
-                class="ns-btn ns-btn-text"
-                onClick={() => setGroupModalOpen(false)}
-              >
-                {dict().cancel}
-              </button>
-              <button
-                type="button"
-                class="ns-btn ns-btn-primary"
-                disabled={modalBusy() || groupSelectedPeers().length === 0}
-                onClick={() => {
-                  createPrivateGroup().catch(() => {});
-                }}
-              >
-                {dict().create}
-              </button>
+                    )}
+                  </For>
+                </Show>
+              </div>
+              <div class="ns-modal-actions">
+                <button
+                  type="button"
+                  class="ns-btn ns-btn-text"
+                  onClick={() => setCreateModal({ kind: "none" })}
+                >
+                  {dict().cancel}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
+        )}
+      </Show>
+
+      <Show when={createModal().kind === "group" ? createModal() : null}>
+        {(groupModal) => {
+          const gm = () => {
+            const cur = groupModal();
+            return cur.kind === "group" ? cur : null;
+          };
+          return (
+            <div
+              class="ns-modal-backdrop"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setCreateModal({ kind: "none" });
+              }}
+            >
+              <div class="ns-modal" role="dialog" aria-modal="true">
+                <h3 class="ns-modal-title">{dict().newGroupTitle}</h3>
+                <div class="modal-notice">{dict().groupHistoryNotice}</div>
+                <input
+                  type="text"
+                  class="ns-input"
+                  placeholder={dict().groupTitlePlaceholder}
+                  value={gm()?.title ?? ""}
+                  onInput={(e) => {
+                    const value = e.currentTarget.value;
+                    setCreateModal((cur) =>
+                      cur.kind === "group" ? { ...cur, title: value } : cur,
+                    );
+                  }}
+                />
+                <div class="chat-section-label">{dict().selectMembers}</div>
+                <div class="modal-member-list">
+                  <Show
+                    when={otherMembers().length > 0}
+                    fallback={<div class="modal-notice">{dict().noOtherMembers}</div>}
+                  >
+                    <For each={otherMembers()}>
+                      {(m) => {
+                        const normalized = () => m.userHex.trim().toLowerCase();
+                        const isSelected = () =>
+                          (gm()?.selectedPeers ?? []).includes(normalized());
+                        return (
+                          <button
+                            type="button"
+                            class={`modal-member-row${isSelected() ? " selected" : ""}`}
+                            onClick={() => toggleGroupPeer(m.userHex)}
+                          >
+                            <span class="ns-mono">{shortHex(m.userHex)}</span>
+                            <span class="ns-pill">
+                              {dict().roleLabels[m.role] || m.role}
+                            </span>
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </Show>
+                </div>
+                <div class="ns-modal-actions">
+                  <button
+                    type="button"
+                    class="ns-btn ns-btn-text"
+                    onClick={() => setCreateModal({ kind: "none" })}
+                  >
+                    {dict().cancel}
+                  </button>
+                  <button
+                    type="button"
+                    class="ns-btn ns-btn-primary"
+                    disabled={
+                      (gm()?.busy ?? false) ||
+                      (gm()?.selectedPeers.length ?? 0) === 0
+                    }
+                    onClick={() => {
+                      createPrivateGroup().catch(() => {});
+                    }}
+                  >
+                    {dict().create}
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        }}
       </Show>
     </div>
   );

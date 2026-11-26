@@ -325,23 +325,19 @@ export function App() {
     },
   });
 
-  const renderShelfGrid = (items: RankedPackage[] | PackageSummary[], isRanked: boolean) => (
+  const renderShelfGrid = (
+    items: Array<{ pkg: PackageSummary; highlightIndices?: number[] }>,
+  ) => (
     <div class="grid grid-cols-1 gap-x-5 gap-y-1 md:grid-cols-2">
       <For each={items}>
-        {(entry) => {
-          const pkg = () =>
-            isRanked ? (entry as RankedPackage).pkg : (entry as PackageSummary);
-          const indices = () =>
-            isRanked ? (entry as RankedPackage).indices : undefined;
-          return (
-            <PackageCard
-              variant="row"
-              pkg={pkg()}
-              highlightIndices={indices()}
-              {...makeCardActions()}
-            />
-          );
-        }}
+        {(entry) => (
+          <PackageCard
+            variant="row"
+            pkg={entry.pkg}
+            highlightIndices={entry.highlightIndices}
+            {...makeCardActions()}
+          />
+        )}
       </For>
     </div>
   );
@@ -365,9 +361,9 @@ export function App() {
       class="min-h-0 flex-1"
       value={activeTab()}
       onChange={(next) => {
-        const tab = next as "packages" | "defaults";
-        setActiveTab(tab);
-        if (tab === "defaults") {
+        if (next !== "packages" && next !== "defaults") return;
+        setActiveTab(next);
+        if (next === "defaults") {
           void refreshAll();
         }
       }}
@@ -510,7 +506,12 @@ export function App() {
                     />
                   }
                 >
-                  {renderShelfGrid(searchResults(), true)}
+                  {renderShelfGrid(
+                    searchResults().map((r) => ({
+                      pkg: r.pkg,
+                      highlightIndices: r.indices,
+                    })),
+                  )}
                 </Show>
               </section>
             }
@@ -585,7 +586,7 @@ export function App() {
                       />
                     }
                   >
-                    {renderShelfGrid(filteredPkgs(), false)}
+                    {renderShelfGrid(filteredPkgs().map((pkg) => ({ pkg })))}
                   </Show>
                 </section>
               }
@@ -632,7 +633,7 @@ export function App() {
                   <h2 class="m-0 text-[16px] font-bold tracking-[-0.015em] text-ns-ink">
                     {dict().moreSpaceApps}
                   </h2>
-                  {renderShelfGrid(moreSpacePkgs(), false)}
+                  {renderShelfGrid(moreSpacePkgs().map((pkg) => ({ pkg })))}
                 </section>
               </Show>
 
@@ -641,7 +642,7 @@ export function App() {
                 <h2 class="m-0 text-[17px] font-bold tracking-[-0.015em] text-ns-ink">
                   {dict().systemPackages}
                 </h2>
-                {renderShelfGrid(sysPkgs(), false)}
+                {renderShelfGrid(sysPkgs().map((pkg) => ({ pkg })))}
               </section>
             </Show>
           </Show>

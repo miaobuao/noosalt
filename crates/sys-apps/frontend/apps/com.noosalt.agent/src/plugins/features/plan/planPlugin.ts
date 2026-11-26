@@ -125,7 +125,7 @@ export function createPlanPlugin(
               },
             });
 
-            if (outcome.resolved && outcome.resolution) {
+            if (outcome.resolved) {
               if (outcome.resolution.decision === "approve_plan") {
                 await threads.patchMeta(ctx.threadId, {
                   activePlan: {
@@ -247,14 +247,18 @@ export function createPlanPlugin(
               },
             });
 
-            if (outcome.resolved && outcome.resolution) {
+            if (outcome.resolved) {
+              const answers =
+                outcome.resolution.decision === "answered"
+                  ? outcome.resolution.answers
+                  : {};
               return {
                 content: [
                   {
                     type: "text",
                     text: JSON.stringify({
                       status: outcome.resolution.decision,
-                      answers: outcome.resolution.answers ?? {},
+                      answers,
                       feedback: outcome.resolution.feedback,
                     }),
                   },
@@ -262,7 +266,7 @@ export function createPlanPlugin(
                 details: {
                   requestId: outcome.requestId,
                   status: outcome.resolution.decision,
-                  answers: outcome.resolution.answers ?? {},
+                  answers,
                 },
               };
             }
@@ -326,15 +330,15 @@ export function createPlanPlugin(
 
       const offRequestResolved = bus.hook(
         "request_resolved",
-        async ({ request, resolution, threadState, hadLiveWaiter }) => {
+        async (payload) => {
           if (
-            hadLiveWaiter ||
-            request.kind !== "plan_approval" ||
-            !("planId" in request.payload) ||
-            resolution.decision !== "approve_plan"
+            payload.hadLiveWaiter ||
+            payload.request.kind !== "plan_approval" ||
+            payload.resolution.decision !== "approve_plan"
           ) {
             return;
           }
+          const { request, threadState } = payload;
           await threads.patchMeta(request.threadId, {
             activePlan: {
               planId: request.payload.planId,

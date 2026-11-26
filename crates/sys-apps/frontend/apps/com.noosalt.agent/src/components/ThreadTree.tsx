@@ -10,7 +10,7 @@ import {
   PinIcon,
   TrashIcon,
 } from "@noosalt/ui";
-import type { ThreadShell } from "../domain/types";
+import type { ThreadSearchMatch, ThreadShell } from "../domain/types";
 import type { AgentMessages } from "../locales";
 import {
   formatRelativeTime,
@@ -19,11 +19,7 @@ import {
 import { renderHighlightedText } from "./MarkdownView";
 
 export interface ThreadRowItem extends ThreadShell {
-  searchSnippet?: string;
-  searchSource?: "title" | "message";
-  searchMessageRole?: "user" | "assistant";
-  searchEventId?: string;
-  searchMessageTs?: number;
+  searchMatch?: ThreadSearchMatch;
 }
 
 export interface ThreadTreeProps {
@@ -231,7 +227,7 @@ export function ThreadTree(props: ThreadTreeProps) {
     const hasChildren = node.children.length > 0;
     const relTime = () =>
       formatRelativeTime(
-        session.searchMessageTs ?? session.updatedAt,
+        session.searchMatch?.messageTs ?? session.updatedAt,
         props.isZh,
         props.nowMs,
       );
@@ -258,7 +254,7 @@ export function ThreadTree(props: ThreadTreeProps) {
                 }`}
                 onDblClick={(ev) => props.onStartRename(session, ev)}
               >
-                {props.isSearchMode && !session.searchSnippet
+                {props.isSearchMode && !session.searchMatch?.snippet
                   ? renderHighlightedText(
                       session.title || props.t().untitledSession,
                       props.searchQuery,
@@ -326,7 +322,7 @@ export function ThreadTree(props: ThreadTreeProps) {
               <span
                 class="text-[10.5px] leading-none whitespace-nowrap text-ns-muted/75 tabular-nums group-focus-within/row:hidden group-hover/row:hidden"
                 title={new Date(
-                  session.searchMessageTs ?? session.updatedAt,
+                  session.searchMatch?.messageTs ?? session.updatedAt,
                 ).toLocaleString()}
               >
                 {relTime()}
@@ -399,20 +395,18 @@ export function ThreadTree(props: ThreadTreeProps) {
           </div>
         </div>
 
-        <Show when={session.searchSnippet}>
-          {(snippet) => (
+        <Show when={session.searchMatch}>
+          {(match) => (
             <div
               class="truncate text-[11px] leading-snug text-ns-muted"
               data-testid="agent-thread-search-snippet"
             >
-              <Show
-                when={session.searchSource && session.searchSource !== "title"}
-              >
+              <Show when={match().source === "message"}>
                 <span class="font-semibold text-ns-ink opacity-72">
                   {props.t().bodyMatchTag} ·{" "}
                 </span>
               </Show>
-              {renderHighlightedText(snippet(), props.searchQuery)}
+              {renderHighlightedText(match().snippet, props.searchQuery)}
             </div>
           )}
         </Show>

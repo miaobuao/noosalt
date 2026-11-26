@@ -74,14 +74,8 @@ export function buildThreadTree<T extends ThreadShell>(
   const topLevel: T[] = [];
 
   for (const s of visible) {
-    const pid = s.origin.parentThreadId;
-    if (
-      pid &&
-      visibleSet.has(pid) &&
-      (s.origin.kind === "subagent" ||
-        s.origin.kind === "fork" ||
-        s.origin.kind === "side_chat")
-    ) {
+    if (s.origin.kind !== "root" && visibleSet.has(s.origin.parentThreadId)) {
+      const pid = s.origin.parentThreadId;
       const list = childrenByParent.get(pid);
       if (list) list.push(s);
       else childrenByParent.set(pid, [s]);

@@ -1,8 +1,8 @@
 import type {
   CallOptions,
   NoosaltApi,
-  NoosaltServiceConnection,
-  ServiceEvent,
+  PubsubServiceConnection,
+  PubsubServiceEvent,
   VfsLogEvent,
 } from "./types.ts";
 
@@ -36,7 +36,7 @@ export interface CrdtCodec<TState, TDelta, TSnapshot = TState> {
   decodeDelta(bytes: Uint8Array): TDelta;
   applyDelta(state: TState, delta: TDelta, meta: { recordHex: string; authorUserHex: string }): TState;
   exportSnapshot(state: TState): TSnapshot;
-  importSnapshot(snapshot: TSnapshot): TState;
+  importSnapshot(snapshot: unknown): TState;
 }
 
 export type CrdtBundleVfs = Pick<
@@ -48,7 +48,7 @@ export interface OpenCrdtBundleOptions<TState, TDelta, TSnapshot = TState> {
   vfs: CrdtBundleVfs;
   bundleDir: string;
   codec: CrdtCodec<TState, TDelta, TSnapshot>;
-  pubsub?: NoosaltServiceConnection | null;
+  pubsub?: PubsubServiceConnection | null;
   channel?: string;
   compactThresholdOps?: number;
 }
@@ -64,17 +64,53 @@ export interface CrdtBundleHandle<TState, TDelta> {
   applyDelta(delta: TDelta, opts?: CallOptions): Promise<{ state: TState; event: VfsLogEvent }>;
   compact(opts?: CallOptions): Promise<CausalFrontierV1>;
   publishPresence(payload: Uint8Array | string, opts?: CallOptions): Promise<void>;
-  onEphemeralDelta(fn: (delta: TDelta, raw: ServiceEvent) => void): () => void;
-  onPresence(fn: (payload: Uint8Array, raw: ServiceEvent) => void): () => void;
+  onEphemeralDelta(fn: (delta: TDelta, raw: PubsubServiceEvent) => void): () => void;
+  onPresence(fn: (payload: Uint8Array, raw: PubsubServiceEvent) => void): () => void;
   dispose(): void;
 }
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isSafeMapKey(key: unknown): key is string {
+  return typeof key === "string" && key.length > 0 && !FORBIDDEN_KEYS.has(key);
+}
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
 function normalizeDir(dir: string): string {
   const trimmed = dir.trim().replace(/\/+$/, "");
   return trimmed || "/";
+}
+
+function parseSnapshotEnvelope(raw: unknown): CrdtSnapshotEnvelopeV1<unknown> | null {
+  if (!isPlainRecord(raw) || raw.schemaVersion !== 1) return null;
+  const frontier = raw.frontier;
+  if (
+    !isPlainRecord(frontier) ||
+    frontier.schemaVersion !== 1 ||
+    !Array.isArray(frontier.coveredRecordHexes) ||
+    typeof frontier.updatedAtMs !== "number" ||
+    !Number.isFinite(frontier.updatedAtMs)
+  ) {
+    return null;
+  }
+  const coveredRecordHexes = frontier.coveredRecordHexes.filter(
+    (recHex): recHex is string => typeof recHex === "string" && recHex.length > 0,
+  );
+  return {
+    schemaVersion: 1,
+    frontier: {
+      schemaVersion: 1,
+      coveredRecordHexes,
+      updatedAtMs: frontier.updatedAtMs,
+    },
+    snapshot: raw.snapshot,
+  };
 }
 
 const MAX_LOG_REPLAY_PAGES = 1024;
@@ -137,8 +173,8 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
     return run;
   }
 
-  const deltaListeners = new Set<(delta: TDelta, raw: ServiceEvent) => void>();
-  const presenceListeners = new Set<(payload: Uint8Array, raw: ServiceEvent) => void>();
+  const deltaListeners = new Set<(delta: TDelta, raw: PubsubServiceEvent) => void>();
+  const presenceListeners = new Set<(payload: Uint8Array, raw: PubsubServiceEvent) => void>();
 
   async function reloadUnlocked(opts?: CallOptions): Promise<TState> {
     let nextState = codec.createInitialState();
@@ -150,18 +186,16 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
         vfs.readText(snapshotPath, opts),
         vfs.stat(snapshotPath, opts).catch(() => null),
       ]);
-      const parsed = JSON.parse(rawText) as CrdtSnapshotEnvelopeV1<TSnapshot>;
-      if (parsed && parsed.schemaVersion === 1 && parsed.frontier?.schemaVersion === 1) {
+      const parsed = parseSnapshotEnvelope(JSON.parse(rawText));
+      if (parsed) {
         nextState = codec.importSnapshot(parsed.snapshot);
-        for (const recHex of parsed.frontier.coveredRecordHexes || []) {
-          if (typeof recHex === "string" && recHex.length > 0) {
-            nextSnapshotCovered.add(recHex);
-          }
+        for (const recHex of parsed.frontier.coveredRecordHexes) {
+          nextSnapshotCovered.add(recHex);
         }
-        nextVersionHex = st?.versionHex ?? null;
+        nextVersionHex = st?.kind === "File" ? (st.versionHex ?? null) : null;
       }
     } catch {
-      // No snapshot yet; replay ops from empty state.
+      // No snapshot yet or invalid snapshot; replay ops from empty state.
     }
 
     const events = await readAllLogEvents(vfs, opsPath, opts);
@@ -169,7 +203,7 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
     let tailCount = 0;
 
     for (const ev of events) {
-      if (ev.redacted || !ev.body) continue;
+      if (ev.redacted) continue;
       if (nextApplied.has(ev.latestRecordHex)) continue;
       let delta: TDelta;
       try {
@@ -221,17 +255,15 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
   if (pubsub) {
     offPubsub = pubsub.onEvent((ev) => {
       if (ev.raw.kind !== "ephemeral") return;
-      const evChan = ev.channel ?? (typeof ev.raw.channel === "string" ? ev.raw.channel : "");
-      if (evChan !== channel) return;
-      const cls = ev.raw.class;
-      if (cls === "EditDelta" && ev.payload.byteLength > 0) {
+      if (ev.raw.channel !== channel) return;
+      if (ev.raw.class === "EditDelta" && ev.payload.byteLength > 0) {
         try {
           const decoded = codec.decodeDelta(ev.payload);
           for (const fn of deltaListeners) fn(decoded, ev);
         } catch {
           // Ignore malformed advisory ephemeral delta.
         }
-      } else if (cls === "Presence") {
+      } else if (ev.raw.class === "Presence") {
         for (const fn of presenceListeners) fn(ev.payload, ev);
       }
     });
@@ -309,11 +341,17 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
 }
 
 /**
- * Deterministic LWW-Map + appendable text codec demonstrating pure user-space CRDT convergence
+ * Deterministic LWW-Map codec demonstrating pure user-space CRDT convergence
  * over `AppendLog` + `CausalFrontierV1` snapshots without any native kernel CRDT engine.
  */
+export interface LwwMapEntry {
+  value: unknown;
+  hlc: number;
+  recordHex: string;
+}
+
 export interface LwwMapState {
-  entries: Record<string, { value: unknown; hlc: number; recordHex: string }>;
+  entries: Record<string, LwwMapEntry>;
 }
 
 export interface LwwMapDelta {
@@ -322,24 +360,90 @@ export interface LwwMapDelta {
   hlc: number;
 }
 
+function emptyEntries(): Record<string, LwwMapEntry> {
+  return Object.create(null) as Record<string, LwwMapEntry>;
+}
+
 export const lwwMapCrdtCodec: CrdtCodec<LwwMapState, LwwMapDelta, LwwMapState> = {
-  createInitialState: () => ({ entries: {} }),
-  encodeDelta: (delta) => textEncoder.encode(JSON.stringify(delta)),
-  decodeDelta: (bytes) => JSON.parse(textDecoder.decode(bytes)) as LwwMapDelta,
+  createInitialState: () => ({ entries: emptyEntries() }),
+  encodeDelta: (delta) => {
+    if (!isSafeMapKey(delta.key)) {
+      throw new Error("invalid LWW-Map delta key");
+    }
+    if (typeof delta.hlc !== "number" || !Number.isFinite(delta.hlc)) {
+      throw new Error("invalid LWW-Map delta hlc");
+    }
+    return textEncoder.encode(JSON.stringify(delta));
+  },
+  decodeDelta: (bytes) => {
+    const parsed: unknown = JSON.parse(textDecoder.decode(bytes));
+    if (!isPlainRecord(parsed)) {
+      throw new Error("LWW-Map delta must be an object");
+    }
+    if (!isSafeMapKey(parsed.key)) {
+      throw new Error("invalid LWW-Map delta key");
+    }
+    if (typeof parsed.hlc !== "number" || !Number.isFinite(parsed.hlc)) {
+      throw new Error("invalid LWW-Map delta hlc");
+    }
+    return {
+      key: parsed.key,
+      value: parsed.value,
+      hlc: parsed.hlc,
+    };
+  },
   applyDelta(state, delta, meta) {
-    const prev = state.entries[delta.key];
+    if (!isSafeMapKey(delta.key) || !Number.isFinite(delta.hlc)) {
+      return state;
+    }
+    const prev = Object.hasOwn(state.entries, delta.key)
+      ? state.entries[delta.key]
+      : undefined;
     const wins =
       !prev ||
       delta.hlc > prev.hlc ||
       (delta.hlc === prev.hlc && meta.recordHex > prev.recordHex);
     if (!wins) return state;
-    return {
-      entries: {
-        ...state.entries,
-        [delta.key]: { value: delta.value, hlc: delta.hlc, recordHex: meta.recordHex },
-      },
+    const next = Object.assign(emptyEntries(), state.entries);
+    next[delta.key] = {
+      value: delta.value,
+      hlc: delta.hlc,
+      recordHex: meta.recordHex,
     };
+    return { entries: next };
   },
-  exportSnapshot: (state) => ({ entries: { ...state.entries } }),
-  importSnapshot: (snap) => ({ entries: { ...snap?.entries } }),
+  exportSnapshot: (state) => {
+    const out: Record<string, LwwMapEntry> = {};
+    for (const key of Object.keys(state.entries)) {
+      if (isSafeMapKey(key)) {
+        out[key] = state.entries[key]!;
+      }
+    }
+    return { entries: out };
+  },
+  importSnapshot: (snap) => {
+    const entries = emptyEntries();
+    if (!isPlainRecord(snap) || !isPlainRecord(snap.entries)) {
+      throw new Error("invalid LWW-Map snapshot");
+    }
+    for (const [key, rawEntry] of Object.entries(snap.entries)) {
+      if (!isSafeMapKey(key) || !isPlainRecord(rawEntry)) {
+        throw new Error("invalid LWW-Map snapshot entry");
+      }
+      if (
+        typeof rawEntry.hlc !== "number" ||
+        !Number.isFinite(rawEntry.hlc) ||
+        typeof rawEntry.recordHex !== "string" ||
+        rawEntry.recordHex.length === 0
+      ) {
+        throw new Error("invalid LWW-Map snapshot entry metadata");
+      }
+      entries[key] = {
+        value: rawEntry.value,
+        hlc: rawEntry.hlc,
+        recordHex: rawEntry.recordHex,
+      };
+    }
+    return { entries };
+  },
 };

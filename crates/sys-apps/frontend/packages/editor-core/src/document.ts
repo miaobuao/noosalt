@@ -2,12 +2,26 @@ import type { NoosaltApi } from "@noosalt/sdk";
 
 export type EolStyle = "LF" | "CRLF";
 
-export interface DecodedDocument {
-  isBinary: boolean;
-  text: string;
-  eol: EolStyle;
-  hasBom: boolean;
-  byteLength: number;
+export type DecodedDocument =
+  | { kind: "binary"; byteLength: number }
+  | {
+      kind: "text";
+      text: string;
+      eol: EolStyle;
+      hasBom: boolean;
+      byteLength: number;
+    };
+
+export class FileTooLargeError extends Error {
+  readonly maxBytes: number;
+  readonly actualBytes: number;
+
+  constructor(maxBytes: number, actualBytes: number) {
+    super(`File size ${actualBytes} exceeds limit ${maxBytes}`);
+    this.name = "FileTooLargeError";
+    this.maxBytes = maxBytes;
+    this.actualBytes = actualBytes;
+  }
 }
 
 export const LARGE_FILE_THRESHOLD_BYTES = 1024 * 1024; // 1 MiB
@@ -26,13 +40,7 @@ export function decodeDocumentBytes(bytes: Uint8Array): DecodedDocument {
   const byteLength = bytes.byteLength;
   for (let i = 0; i < byteLength; i++) {
     if (bytes[i] === 0) {
-      return {
-        isBinary: true,
-        text: "",
-        eol: "LF",
-        hasBom: false,
-        byteLength,
-      };
+      return { kind: "binary", byteLength };
     }
   }
 
@@ -47,13 +55,7 @@ export function decodeDocumentBytes(bytes: Uint8Array): DecodedDocument {
   try {
     rawText = new TextDecoder("utf-8", { fatal: true }).decode(payload);
   } catch {
-    return {
-      isBinary: true,
-      text: "",
-      eol: "LF",
-      hasBom: false,
-      byteLength,
-    };
+    return { kind: "binary", byteLength };
   }
 
   let crlfCount = 0;
@@ -76,7 +78,7 @@ export function decodeDocumentBytes(bytes: Uint8Array): DecodedDocument {
       : rawText;
 
   return {
-    isBinary: false,
+    kind: "text",
     text: normalized,
     eol,
     hasBom,
@@ -145,7 +147,7 @@ export async function readFileBytesStreamed(
         offset += chunk.data.byteLength;
       }
       if (total > maxBytes) {
-        throw new Error("__TOO_LARGE__");
+        throw new FileTooLargeError(maxBytes, total);
       }
       if (chunk.eof || chunk.data.byteLength === 0) {
         break;

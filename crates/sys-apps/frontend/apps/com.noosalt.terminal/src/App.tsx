@@ -474,9 +474,9 @@ export function App() {
               const tabPanes = () => countPanes(tab.root);
               const tabSession = () => sessions.get(tab.activePaneId);
               const dotClass = () => {
-                const st = tabSession()?.state();
-                if (st === "exited") return "bg-ns-error";
-                if (st === "connecting") return "bg-ns-primary animate-pulse";
+                const st = tabSession()?.status();
+                if (!st || st.kind === "connecting") return "bg-ns-primary animate-pulse";
+                if (st.kind === "exited" || st.kind === "error") return "bg-ns-error";
                 return isSelected() ? "bg-ns-success" : "bg-ns-outline";
               };
               return (
@@ -541,7 +541,7 @@ export function App() {
         </div>
 
         <div class="flex shrink-0 items-center gap-1">
-          <Show when={activeSession()?.state() === "connecting"}>
+          <Show when={activeSession()?.status().kind === "connecting"}>
             <span
               class="hidden px-1 text-[12px] text-ns-muted md:inline"
               id="terminalStatus"
@@ -549,23 +549,35 @@ export function App() {
               {dict().connecting}
             </span>
           </Show>
-          <Show when={activeSession()?.state() === "exited"}>
-            <span
-              class="hidden px-1 text-[12px] text-ns-muted md:inline"
-              id="terminalStatus"
-            >
-              {dict().exited(activeSession()?.exitCode() ?? null)}
-            </span>
-            <NsButton
-              variant="tonal"
-              size="sm"
-              id="restartSessionBtn"
-              onClick={() => {
-                void activeSession()?.restart();
-              }}
-            >
-              {dict().restart}
-            </NsButton>
+          <Show
+            when={(() => {
+              const st = activeSession()?.status();
+              return st && (st.kind === "exited" || st.kind === "error") ? st : null;
+            })()}
+          >
+            {(stopped) => (
+              <>
+                <span
+                  class="hidden px-1 text-[12px] text-ns-muted md:inline"
+                  id="terminalStatus"
+                >
+                  {(() => {
+                    const st = stopped();
+                    return dict().exited(st.kind === "exited" ? st.exitCode : null);
+                  })()}
+                </span>
+                <NsButton
+                  variant="tonal"
+                  size="sm"
+                  id="restartSessionBtn"
+                  onClick={() => {
+                    void activeSession()?.restart();
+                  }}
+                >
+                  {dict().restart}
+                </NsButton>
+              </>
+            )}
           </Show>
 
           <Show when={activePaneCount() > 1 || activeTab().zoomedPaneId !== null}>
