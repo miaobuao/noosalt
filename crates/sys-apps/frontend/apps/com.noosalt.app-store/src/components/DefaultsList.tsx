@@ -7,10 +7,15 @@ import type {
 } from "@noosalt/sdk";
 import { AppIcon, EmptyState, NsButton } from "@noosalt/ui";
 import type { StoreDict } from "../locales";
+import {
+  isPrivilegedContractBinding,
+  makeInstalledKey,
+} from "../storage/storeSync";
 
 export interface DefaultsListProps {
   bindings: BindingEntry[];
   catalog?: PackageSummary[];
+  spaceNames?: Map<string, string>;
   busy: boolean;
   dict: StoreDict;
   onClear: (
@@ -28,27 +33,44 @@ function matchKindLabel(dict: StoreDict, kind: BindingMatchKind): string {
 }
 
 export function DefaultsList(props: DefaultsListProps) {
-  const pkgMap = createMemo(() => {
+  const pkgByKey = createMemo(() => {
     const map = new Map<string, PackageSummary>();
     for (const p of props.catalog || []) {
-      map.set(p.appId, p);
+      map.set(makeInstalledKey(p.appId, p.sourceSpaceHex ?? null), p);
+    }
+    return map;
+  });
+  const pkgById = createMemo(() => {
+    const map = new Map<string, PackageSummary>();
+    for (const p of props.catalog || []) {
+      if (!map.has(p.appId)) map.set(p.appId, p);
     }
     return map;
   });
 
-  const spaceBindings = () => props.bindings.filter((b) => b.scope === "Space");
-  const globalBindings = () => props.bindings.filter((b) => b.scope === "Global");
+  const spaceBindings = createMemo(() =>
+    props.bindings.filter((b) => b.scope === "Space"),
+  );
+  const globalBindings = createMemo(() =>
+    props.bindings.filter((b) => b.scope === "Global"),
+  );
 
-  const renderGroup = (title: string, items: BindingEntry[]) => (
-    <Show when={items.length > 0}>
+  const renderGroup = (title: () => string, items: () => BindingEntry[]) => (
+    <Show when={items().length > 0}>
       <section class="flex flex-col gap-2.5">
         <div class="px-1 text-[12px] font-bold tracking-[0.04em] text-ns-muted uppercase">
-          {title}
+          {title()}
         </div>
         <div class="divide-y divide-ns-border overflow-hidden rounded-[16px] border border-ns-border bg-ns-surface-low">
-          <For each={items}>
+          <For each={items()}>
             {(b) => {
-              const targetPkg = () => pkgMap().get(b.targetPackageId);
+              const targetPkg = () =>
+                pkgByKey().get(
+                  makeInstalledKey(
+                    b.targetPackageId,
+                    b.targetSourceSpaceHex ?? null,
+                  ),
+                ) ?? pkgById().get(b.targetPackageId);
               const appDisplay = () =>
                 targetPkg()?.name || b.targetPackageId;
               return (
@@ -76,7 +98,16 @@ export function DefaultsList(props: DefaultsListProps) {
                             ? `${appDisplay()} · ${b.targetUnitId}`
                             : appDisplay(),
                           b.targetSourceSpaceHex
-                            ? props.dict.crossSpaceOrigin(b.targetSourceSpaceHex)
+                            ? (() => {
+                                const name = props.spaceNames?.get(
+                                  b.targetSourceSpaceHex.toLowerCase(),
+                                );
+                                return name
+                                  ? props.dict.fromSpaceName(name)
+                                  : props.dict.crossSpaceOrigin(
+                                      b.targetSourceSpaceHex,
+                                    );
+                              })()
                             : null,
                         ]
                           .filter(Boolean)
@@ -84,17 +115,26 @@ export function DefaultsList(props: DefaultsListProps) {
                       </div>
                     </div>
                   </div>
-                  <NsButton
-                    variant="outlined"
-                    size="sm"
-                    class="rounded-full px-3.5 text-[12px]"
-                    data-clear-pref={`${b.scope}:${b.key}`}
-                    data-clear-binding={`${b.scope}:${b.matchKind}:${b.key}`}
-                    disabled={props.busy}
-                    onClick={() => props.onClear(b.scope, b.matchKind, b.key)}
+                  <Show
+                    when={!isPrivilegedContractBinding(b.matchKind, b.key)}
+                    fallback={
+                      <span class="inline-flex h-[28px] shrink-0 items-center rounded-full bg-ns-surface-container px-3 text-[11.5px] font-medium text-ns-muted">
+                        {props.dict.hostManagedBinding}
+                      </span>
+                    }
                   >
-                    {props.dict.reset}
-                  </NsButton>
+                    <NsButton
+                      variant="outlined"
+                      size="sm"
+                      class="rounded-full px-3.5 text-[12px]"
+                      data-clear-pref={`${b.scope}:${b.key}`}
+                      data-clear-binding={`${b.scope}:${b.matchKind}:${b.key}`}
+                      disabled={props.busy}
+                      onClick={() => props.onClear(b.scope, b.matchKind, b.key)}
+                    >
+                      {props.dict.reset}
+                    </NsButton>
+                  </Show>
                 </div>
               );
             }}
@@ -110,8 +150,8 @@ export function DefaultsList(props: DefaultsListProps) {
       fallback={<EmptyState title={props.dict.noDefaults} />}
     >
       <div class="mx-auto flex w-full max-w-[840px] flex-col gap-6">
-        {renderGroup(props.dict.spaceScope, spaceBindings())}
-        {renderGroup(props.dict.globalScope, globalBindings())}
+        {renderGroup(() => props.dict.spaceScope, spaceBindings)}
+        {renderGroup(() => props.dict.globalScope, globalBindings)}
       </div>
     </Show>
   );

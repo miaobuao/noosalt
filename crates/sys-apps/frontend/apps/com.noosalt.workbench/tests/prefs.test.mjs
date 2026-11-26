@@ -1,0 +1,204 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  WORKBENCH_PREFS_PATH,
+  applyPrefsToSpaces,
+  emptyWorkbenchPrefsDocument,
+  loadAndReconcileWorkbenchPrefs,
+  mergeWorkbenchPrefsDocuments,
+  moveSpaceInOrder,
+  mutateWorkbenchPrefsDocument,
+  parseWorkbenchPrefsDocument,
+  setSpaceAliasInPrefs,
+  setSpaceGroupInPrefs,
+  setSpaceOrderInPrefs,
+} from "../src/storage/workbenchPrefs.ts";
+
+const PERSONAL = "0".repeat(64);
+const TEAM_A = "a".repeat(64);
+const TEAM_B = "b".repeat(64);
+const TEAM_C = "c".repeat(64);
+
+function makeSpace(spaceHex, name, isPersonal = false) {
+  return {
+    spaceHex,
+    name,
+    isPersonal,
+    role: "Owner",
+    syncState: "synced",
+    peerCount: 0,
+    canWrite: true,
+    iconSvg: null,
+  };
+}
+
+function createMockPrefsVfs(initialTips = []) {
+  let tips = [...initialTips];
+  const mergedWrites = [];
+  const writes = [];
+  const versions = new Map();
+  for (const tip of initialTips) {
+    versions.set(tip.versionHex, tip.text);
+  }
+  return {
+    mergedWrites,
+    writes,
+    async readTips(path) {
+      assert.equal(path, WORKBENCH_PREFS_PATH);
+      return tips.map(({ versionHex, timestampMs }) => ({
+        versionHex,
+        authorHex: "0".repeat(64),
+        timestampMs: timestampMs ?? 1,
+        sizeBytes: (versions.get(versionHex) ?? "").length,
+      }));
+    },
+    async readVersionText(path, versionHex) {
+      assert.equal(path, WORKBENCH_PREFS_PATH);
+      if (!versions.has(versionHex)) throw new Error("missing version");
+      return versions.get(versionHex);
+    },
+    async mergeWrite(path, parentVersionHexes, content) {
+      assert.equal(path, WORKBENCH_PREFS_PATH);
+      const text = typeof content === "string" ? content : new TextDecoder().decode(content);
+      const nextHex = `p-${mergedWrites.length + 1}`.padEnd(64, "0");
+      mergedWrites.push({ parentVersionHexes, text, nextHex });
+      versions.set(nextHex, text);
+      tips = [{ versionHex: nextHex, text, timestampMs: Date.now() }];
+      return nextHex;
+    },
+    async writeText(path, text) {
+      assert.equal(path, WORKBENCH_PREFS_PATH);
+      writes.push(text);
+      const nextHex = `w-${writes.length}`.padEnd(64, "0");
+      versions.set(nextHex, text);
+      tips = [{ versionHex: nextHex, text, timestampMs: Date.now() }];
+    },
+  };
+}
+
+test("workbenchPrefs merges concurrent multi-device tips commutatively and restores Space order, aliases, and groups on cold recovery", async () => {
+  let devA = emptyWorkbenchPrefsDocument();
+  devA = setSpaceOrderInPrefs(devA, [PERSONAL, TEAM_B, TEAM_A], 1000);
+  devA = setSpaceAliasInPrefs(devA, TEAM_A, "Design HQ", 1010);
+  devA = setSpaceGroupInPrefs(devA, TEAM_A, "Work", 1015);
+
+  let devB = emptyWorkbenchPrefsDocument();
+  devB = setSpaceOrderInPrefs(devB, [PERSONAL, TEAM_C, TEAM_B, TEAM_A], 1020);
+  devB = setSpaceAliasInPrefs(devB, TEAM_B, "Ops Desk", 1005);
+
+  // Commutativity check
+  assert.deepEqual(
+    mergeWorkbenchPrefsDocuments([parseWorkbenchPrefsDocument(devA), parseWorkbenchPrefsDocument(devB)]),
+    mergeWorkbenchPrefsDocuments([parseWorkbenchPrefsDocument(devB), parseWorkbenchPrefsDocument(devA)]),
+  );
+
+  // Reconcile both tips on a freshly recovered second device
+  const vfs = createMockPrefsVfs([
+    { versionHex: "1".repeat(64), text: JSON.stringify(devA) },
+    { versionHex: "2".repeat(64), text: JSON.stringify(devB) },
+  ]);
+  const res = await loadAndReconcileWorkbenchPrefs(vfs);
+  assert.equal(res.reconciled, true);
+  assert.equal(vfs.mergedWrites.length, 1);
+  assert.deepEqual(res.doc.spaceOrder.order, [PERSONAL, TEAM_C, TEAM_B, TEAM_A]);
+
+  const rawSpaces = [
+    makeSpace(PERSONAL, "Personal", true),
+    makeSpace(TEAM_A, "Original A"),
+    makeSpace(TEAM_B, "Original B"),
+    makeSpace(TEAM_C, "Original C"),
+  ];
+  const ordered = applyPrefsToSpaces(rawSpaces, res.doc);
+  assert.deepEqual(
+    ordered.map((s) => [s.spaceHex, s.name]),
+    [
+      [PERSONAL, "Personal"],
+      [TEAM_C, "Original C"],
+      [TEAM_B, "Ops Desk"],
+      [TEAM_A, "Design HQ"],
+    ],
+  );
+});
+
+test("workbenchPrefs logical-clock bumps let re-aliasing beat tombstones and moveSpaceInOrder reorders cleanly", async () => {
+  const vfs = createMockPrefsVfs();
+  await mutateWorkbenchPrefsDocument(vfs, (d) => setSpaceAliasInPrefs(d, TEAM_A, "Alpha", 5000));
+  await mutateWorkbenchPrefsDocument(vfs, (d) => setSpaceAliasInPrefs(d, TEAM_A, null, 5000));
+  const afterRestore = await mutateWorkbenchPrefsDocument(vfs, (d) =>
+    setSpaceAliasInPrefs(d, TEAM_A, "Alpha Restored", 4900),
+  );
+  const entry = afterRestore.aliases.find((a) => a.spaceHex === TEAM_A);
+  assert.ok(entry);
+  assert.equal(entry.deleted, undefined);
+  assert.equal(entry.alias, "Alpha Restored");
+  assert.equal(entry.updatedAtMs, 5002);
+
+  const spaces = [
+    makeSpace(PERSONAL, "Personal", true),
+    makeSpace(TEAM_A, "A"),
+    makeSpace(TEAM_B, "B"),
+  ];
+  assert.deepEqual(moveSpaceInOrder(spaces, TEAM_B, -1), [PERSONAL, TEAM_B, TEAM_A]);
+  assert.deepEqual(moveSpaceInOrder(spaces, PERSONAL, -1), [PERSONAL, TEAM_A, TEAM_B]);
+
+  // Transient readVersionText I/O error propagates instead of wiping prefs.
+  const failingVfs = {
+    async readTips() {
+      return [{ versionHex: "e".repeat(64), authorHex: "0".repeat(64), timestampMs: 1, sizeBytes: 10 }];
+    },
+    async readVersionText() {
+      throw new Error("storage offline");
+    },
+    async mergeWrite() {
+      throw new Error("must not write");
+    },
+    async writeText() {
+      throw new Error("must not write");
+    },
+  };
+  await assert.rejects(() => loadAndReconcileWorkbenchPrefs(failingVfs), /storage offline/);
+
+  // Transient readTips error must ALSO propagate instead of overwriting prefs with empty doc.
+  const failingTipsVfs = {
+    async readTips() {
+      const err = new Error("storage busy");
+      err.code = "StorageBusy";
+      throw err;
+    },
+    async readVersionText() {
+      throw new Error("unreachable");
+    },
+    async mergeWrite() {
+      throw new Error("must not write");
+    },
+    async writeText() {
+      throw new Error("must not overwrite prefs on transient readTips failure");
+    },
+  };
+  await assert.rejects(
+    () => mutateWorkbenchPrefsDocument(failingTipsVfs, (d) => setSpaceAliasInPrefs(d, TEAM_A, "X", 6000)),
+    /storage busy/,
+  );
+
+  // Mutating when multiple tips exist performs ONE single mergeWrite (zero DAG fork).
+  const multiVfs = createMockPrefsVfs([
+    { versionHex: "1".repeat(64), text: JSON.stringify(setSpaceAliasInPrefs(emptyWorkbenchPrefsDocument(), TEAM_A, "A", 100)) },
+    { versionHex: "2".repeat(64), text: JSON.stringify(setSpaceAliasInPrefs(emptyWorkbenchPrefsDocument(), TEAM_B, "B", 101)) },
+  ]);
+  const mergedOut = await mutateWorkbenchPrefsDocument(multiVfs, (d) =>
+    setSpaceAliasInPrefs(d, TEAM_C, "C", 102),
+  );
+  assert.equal(multiVfs.mergedWrites.length, 1);
+  assert.deepEqual(multiVfs.mergedWrites[0].parentVersionHexes, ["1".repeat(64), "2".repeat(64)]);
+  assert.equal(mergedOut.aliases.length, 3);
+
+  // Huge timestamps are clamped safely below MAX_SAFE_INTEGER.
+  const clamped = parseWorkbenchPrefsDocument({
+    schemaVersion: 1,
+    spaceOrder: { order: [PERSONAL], updatedAtMs: 1e20 },
+    aliases: [{ spaceHex: TEAM_A, alias: "X", updatedAtMs: 1e20 }],
+    groups: [],
+  });
+  assert.ok(clamped.spaceOrder.updatedAtMs < Number.MAX_SAFE_INTEGER);
+  assert.ok(clamped.aliases[0].updatedAtMs < Number.MAX_SAFE_INTEGER);
+});

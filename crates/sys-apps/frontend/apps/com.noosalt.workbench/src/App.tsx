@@ -52,6 +52,17 @@ import type {
   SurfaceId,
 } from "./layout/types";
 import { getWorkbenchDict } from "./locales";
+import {
+  applyPrefsToSpaces,
+  emptyWorkbenchPrefsDocument,
+  loadAndReconcileWorkbenchPrefs,
+  mergeWorkbenchPrefsDocuments,
+  moveSpaceInOrder,
+  mutateWorkbenchPrefsDocument,
+  setSpaceAliasInPrefs,
+  setSpaceOrderInPrefs,
+  type WorkbenchPrefsDocument,
+} from "./storage/workbenchPrefs";
 
 const LAYOUT_STORE_PATH = "/var/workbench-layout.json";
 
@@ -89,7 +100,19 @@ export default function App() {
   const dict = createMemo(() => getWorkbenchDict(locale()));
 
   const [viewport, setViewport] = createSignal<CompositorViewportInfo>(defaultViewport());
-  const [spaces, setSpaces] = createSignal<SpaceStatusSummary[]>([]);
+  const [rawSpaces, setRawSpaces] = createSignal<SpaceStatusSummary[]>([]);
+  const [workbenchPrefs, setWorkbenchPrefs] = createSignal<WorkbenchPrefsDocument>(
+    emptyWorkbenchPrefsDocument(),
+  );
+  const spaces = createMemo(() => applyPrefsToSpaces(rawSpaces(), workbenchPrefs()));
+  const aliasedSpaceHexes = createMemo(() => {
+    const set = new Set<string>();
+    for (const a of workbenchPrefs().aliases) {
+      if (!a.deleted && a.alias) set.add(a.spaceHex);
+    }
+    return set;
+  });
+  const [spaceMenuOpen, setSpaceMenuOpen] = createSignal(false);
   const [activeSpaceHex, setActiveSpaceHex] = createSignal<string | null>(null);
   const [spaceAppsByDomain, setSpaceAppsByDomain] = createSignal<
     Record<string, PackageSummary[]>
@@ -121,6 +144,7 @@ export default function App() {
   let pendingActiveWindowInst: InstanceRecord | null | undefined = undefined;
   let commitRaf: number | null = null;
   let persistTimer: number | null = null;
+  let prefsWriteQueue: Promise<void> = Promise.resolve();
   let workspaceCanvasEl: HTMLDivElement | undefined;
   let pinnedContainerEl: HTMLElement | undefined;
   const slotElements = new Map<SurfaceId, HTMLDivElement>();
@@ -427,7 +451,7 @@ export default function App() {
       }
     }
 
-    const isMenu = quickSwitcherOpen();
+    const isMenu = quickSwitcherOpen() || spaceMenuOpen();
     const isDrag = dragActive();
     let overlaySession: OverlaySession | null = null;
     if (isMenu) {
@@ -460,10 +484,16 @@ export default function App() {
       resolvedActiveTarget = ack.activeTarget;
       setActiveTarget(ack.activeTarget);
     } catch (err) {
+      if (overlaySession) {
+        activeOverlaySession = null;
+      }
       if (isNoosaltError(err, "StaleFocusGrant") || isNoosaltError(err, "InvalidInput")) {
         const retryCommit: CompositorFrameCommit = {
           ...commit,
           revision: ++frameRevision,
+          shellLayer: "bottom",
+          focusPolicy: "on_demand",
+          overlaySession: null,
           focusIntent: { kind: "preserve" },
         };
         try {
@@ -521,10 +551,42 @@ export default function App() {
     }
   }
 
+  async function refreshWorkbenchPrefs(): Promise<void> {
+    try {
+      const res = await loadAndReconcileWorkbenchPrefs(api.vfs);
+      setWorkbenchPrefs(res.doc);
+    } catch {
+      // Keep cached preferences on transient VFS failure.
+    }
+  }
+
+  function enqueuePrefsMutation(
+    mutator: (current: WorkbenchPrefsDocument) => WorkbenchPrefsDocument,
+  ): void {
+    setWorkbenchPrefs((prev) => mutator(prev));
+    prefsWriteQueue = prefsWriteQueue
+      .then(async () => {
+        const updated = await mutateWorkbenchPrefsDocument(api.vfs, mutator);
+        setWorkbenchPrefs((prev) => mergeWorkbenchPrefsDocuments([prev, updated]));
+      })
+      .catch(() => {
+        void refreshWorkbenchPrefs();
+      });
+  }
+
+  function handleMoveSpace(spaceHex: string, delta: -1 | 1): void {
+    const nextOrder = moveSpaceInOrder(spaces(), spaceHex, delta);
+    enqueuePrefsMutation((cur) => setSpaceOrderInPrefs(cur, nextOrder));
+  }
+
+  function handleSetSpaceAlias(spaceHex: string, alias: string | null): void {
+    enqueuePrefsMutation((cur) => setSpaceAliasInPrefs(cur, spaceHex, alias));
+  }
+
   async function refreshSpaces(): Promise<void> {
     try {
       const list = await api.spaces.list();
-      setSpaces(list);
+      setRawSpaces(list);
       const curHex = activeSpaceHex();
       if (!curHex || !list.some((s) => s.spaceHex === curHex)) {
         const personal = list.find((s) => s.isPersonal) ?? list[0] ?? null;
@@ -723,6 +785,13 @@ export default function App() {
       scheduleFrameCommit();
     } else if (ev.kind === "seat_focus_changed") {
       setActiveTarget(ev.activeTarget);
+      if (
+        ev.activeTarget === "workbench" &&
+        (spaceMenuOpen() || quickSwitcherOpen()) &&
+        !activeOverlaySession
+      ) {
+        scheduleFrameCommit();
+      }
     } else if (ev.kind === "surface_interacted") {
       const inst = instancesBySurface().get(ev.surfaceId) ?? null;
       if (!compact() && isSurfacePinned(pinnedPane(), ev.surfaceId)) {
@@ -744,10 +813,12 @@ export default function App() {
     } else if (ev.kind === "overlay_session_ended") {
       activeOverlaySession = null;
       setQuickSwitcherOpen(false);
+      setSpaceMenuOpen(false);
       setDragActive(false);
       scheduleFrameCommit();
     } else if (ev.kind === "shortcut_triggered") {
       if (ev.shortcutId === "quick-switcher") {
+        setSpaceMenuOpen(false);
         pendingOverlayGrantId = ev.grantId;
         pendingFocusIntent = {
           kind: "activate",
@@ -763,8 +834,9 @@ export default function App() {
       }
     } else if (ev.kind === "system_back_triggered") {
       const hex = activeSpaceHex();
-      if (quickSwitcherOpen()) {
+      if (quickSwitcherOpen() || spaceMenuOpen()) {
         setQuickSwitcherOpen(false);
+        setSpaceMenuOpen(false);
         scheduleFrameCommit();
       } else if (hex && compact()) {
         updateWorkspace(hex, (ws) => compactPopBack(ws));
@@ -921,12 +993,16 @@ export default function App() {
   createEffect(() => {
     const canHandle =
       quickSwitcherOpen() ||
+      spaceMenuOpen() ||
       (compact() && activeWorkspace().activeNavEntryId !== null);
     api.compositor.setCanHandleBack(canHandle).catch(() => {});
   });
 
   createEffect(() => {
     const nowCompact = compact();
+    if (nowCompact && spaceMenuOpen()) {
+      setSpaceMenuOpen(false);
+    }
     if (wasCompact && !nowCompact) {
       // Strip any pinned surfaces that were visited in compact navStack so desktop never duplicates them.
       for (const pinnedSid of pinnedPane().tabs) {
@@ -939,6 +1015,7 @@ export default function App() {
     void sidebarCollapsed();
     void effectiveSidebarCollapsed();
     void quickSwitcherOpen();
+    void spaceMenuOpen();
     scheduleFrameCommit();
   });
 
@@ -946,12 +1023,16 @@ export default function App() {
     const offWm = api.wm.subscribe(handleWmEvent);
     const offComp = api.compositor.subscribe(handleCompositorEvent);
     const offSpaces = api.spaces.subscribe((next) => {
-      setSpaces(next);
+      setRawSpaces(next);
       if (!activeSpaceHex() && next.length > 0) {
         const personal = next.find((s) => s.isPersonal) ?? next[0]!;
         setActiveSpaceHex(personal.spaceHex);
         void refreshPackagesForSpace(personal.spaceHex);
       }
+      void refreshWorkbenchPrefs();
+    });
+    const offSpaceChange = api.onSpaceChange(() => {
+      void refreshWorkbenchPrefs();
     });
     const offPkgs = api.onPackagesChange(() => {
       const hex = activeSpaceHex();
@@ -976,6 +1057,7 @@ export default function App() {
       offWm();
       offComp();
       offSpaces();
+      offSpaceChange();
       offPkgs();
       window.removeEventListener("keydown", onKeyDown);
       resizeObserver?.disconnect();
@@ -1035,6 +1117,7 @@ export default function App() {
       .catch(() => {});
 
     await refreshSpaces();
+    await refreshWorkbenchPrefs();
 
     try {
       const snap = await api.wm.snapshot();
@@ -1101,7 +1184,16 @@ export default function App() {
           dict={dict()}
           spaces={spaces()}
           activeSpaceHex={activeSpaceHex()}
+          aliasedSpaceHexes={aliasedSpaceHexes()}
+          menuOpen={spaceMenuOpen()}
           onSelectSpace={handleSelectSpace}
+          onMoveSpace={handleMoveSpace}
+          onSetSpaceAlias={handleSetSpaceAlias}
+          onMenuOpenChange={(open) => {
+            if (open) setQuickSwitcherOpen(false);
+            setSpaceMenuOpen(open);
+            scheduleFrameCommit();
+          }}
           onHostAction={handleHostAction}
         />
       </Show>

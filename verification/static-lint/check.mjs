@@ -13,25 +13,25 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
  * point strictly downward to explicitly approved crates.
  */
 export const WORKSPACE_LAYER_DAG = {
-  // L0: Pure deterministic CBOR, domain-separated crypto, isolated zstd blob compression,
+  // Pure deterministic CBOR, domain-separated crypto, isolated zstd blob compression,
   // pure VFS path/trait kernel, and embedded web asset container
   'protocol-core': [],
   'space-vfs': [],
   'sys-apps': [],
-  // L1: Pure synchronous replica/causal state-machine kernel
+  // Pure synchronous replica/causal state-machine kernel
   'replica-kernel': ['protocol-core'],
-  // L2: Single-node durable substrate & HAL ports
+  // Single-node durable substrate & HAL ports
   'node-substrate': ['replica-kernel'],
-  // Peripheral Drivers (depend strictly on L2 node_substrate::hal::*)
+  // Peripheral Drivers (depend strictly on node_substrate::hal::*)
   'driver-iroh': ['node-substrate'],
   'driver-storage': ['node-substrate'],
   'driver-keyhost': ['node-substrate'],
-  // L3: Event-driven fabric (Gossip Pub/Sub + PeerLink Sync/Fetch + Blind Drop)
+  // Event-driven fabric (Gossip Pub/Sub + PeerLink Sync/Fetch + Blind Drop)
   'peer-fabric': ['node-substrate'],
   // Sandboxed POSIX Shell (native + standalone wasm32 worker entry)
   'space-shell': ['space-vfs'],
   'space-shell-wasm': ['space-shell', 'space-vfs'],
-  // L4: Space OS (projectors -> vfs -> runtime_services; space-shell strictly native-only)
+  // Space OS (projectors -> vfs -> runtime_services; space-shell strictly native-only)
   'space-os': ['peer-fabric', 'space-shell', 'space-vfs'],
   // Thin Composition Root (< 300 LoC, zero business logic)
   'node-bootstrap': [
@@ -491,18 +491,18 @@ export function checkRustPurity(rustFiles) {
     if (relPath !== 'crates/protocol-core/src/blob_compression.rs' && /\bzstd(?:_sys)?\b/.test(clean)) {
       errors.push(`${relPath}: zstd usage is strictly isolated to crates/protocol-core/src/blob_compression.rs`);
     }
-    // 2. L0/L1 pure synchronous: forbid async/Future in protocol-core and replica-kernel
+    // 2. Pure synchronous core: forbid async/Future in protocol-core and replica-kernel
     if ((crateName === 'protocol-core' || crateName === 'replica-kernel') && /\basync\s+fn\b/.test(clean)) {
-      errors.push(`${relPath}: async fn is forbidden in pure synchronous L0/L1 crate ${crateName}`);
+      errors.push(`${relPath}: async fn is forbidden in pure synchronous crate ${crateName}`);
     }
-    // 3. L2/L3 zero vendor leakage (iroh / rusqlite / web_sys) & L2 zero L3 distributed protocol concepts
+    // 3. Substrate/fabric zero vendor leakage (iroh / rusqlite / web_sys) & substrate zero distributed protocol concepts
     if ((crateName === 'node-substrate' || crateName === 'peer-fabric')
       && /\b(?:iroh|rusqlite|web_sys)\b/.test(clean)) {
       errors.push(`${relPath}: vendor driver dependency (iroh/rusqlite/web_sys) is forbidden in ${crateName}`);
     }
     if (crateName === 'node-substrate'
       && /\b(?:SyncObligation|StateDigest|DropBucket|CustodyManifest|PeerCaps)\b/.test(clean)) {
-      errors.push(`${relPath}: L3 distributed protocol concept is forbidden in domain-agnostic L2 node-substrate`);
+      errors.push(`${relPath}: distributed protocol concept is forbidden in domain-agnostic node-substrate`);
     }
     // 3b. Peripheral driver purity: driver-* may ONLY import node_substrate::hal::*
     if (driverCrates.has(crateName)) {
@@ -513,7 +513,7 @@ export function checkRustPurity(rustFiles) {
         errors.push(`${relPath}: peripheral driver ${crateName} must remain domain/identity-agnostic`);
       }
     }
-    // 4. L4 space-os strict internal unidirectional isolation: projectors -> vfs -> runtime_services
+    // 4. space-os strict internal unidirectional isolation: projectors -> vfs -> runtime_services
     if (
       (relPath === 'crates/space-os/src/projectors.rs' || relPath.startsWith('crates/space-os/src/projectors/'))
       && /\bcrate::(?:vfs|runtime_services)\b/.test(clean)
@@ -568,6 +568,8 @@ export function checkSchemaVersion(manifests, rustFiles) {
       'com.noosalt.shell@1:exec',
       'com.noosalt.service@1:background',
       'com.noosalt.domains@1:manage',
+      'com.noosalt.spaces@1:mount_files',
+      'com.noosalt.spaces@1:mount_apps',
     ]);
     const capLists = [];
     if (Array.isArray(noosalt.capabilities)) capLists.push(noosalt.capabilities);
@@ -955,6 +957,104 @@ export function checkGuiLayerDag(dartFiles) {
   return errors;
 }
 
+export function checkCapabilityAndBoundaryInvariants({
+  manifests,
+  rustFiles,
+  dartFiles,
+  forbiddenExistingPaths = [],
+}) {
+  const errors = [];
+
+  for (const relPath of forbiddenExistingPaths) {
+    errors.push(`Forbidden legacy file must remain deleted: ${relPath}`);
+  }
+
+  const forbiddenRustSymbols = [
+    'sync_personal_state',
+    'CatalogSourceCache',
+    'list_catalog_packages',
+  ];
+  for (const { relPath, text } of rustFiles) {
+    const code = stripRustTestsAndComments(text);
+    for (const sym of forbiddenRustSymbols) {
+      if (new RegExp(`\\b${sym}\\b`).test(code)) {
+        errors.push(
+          `${relPath}: legacy symbol '${sym}' is forbidden in production Rust`,
+        );
+      }
+    }
+  }
+
+  const CAP_MOUNT_FILES = 'com.noosalt.spaces@1:mount_files';
+  const CAP_MOUNT_APPS = 'com.noosalt.spaces@1:mount_apps';
+  const CAP_NET_HTTP = 'com.noosalt.net@1:http';
+  for (const { relPath, text } of manifests) {
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    const noosalt = parsed?.noosalt;
+    if (!noosalt || typeof noosalt !== 'object') continue;
+    const capIds = new Set();
+    const collectCaps = (caps) => {
+      if (!Array.isArray(caps)) return;
+      for (const c of caps) {
+        if (typeof c === 'string') {
+          capIds.add(c);
+        } else if (c && typeof c === 'object' && typeof c.id === 'string') {
+          capIds.add(c.id);
+        }
+      }
+    };
+    collectCaps(noosalt.capabilities);
+    if (Array.isArray(noosalt.units)) {
+      for (const unit of noosalt.units) {
+        if (unit && typeof unit === 'object') {
+          collectCaps(unit.capabilities);
+        }
+      }
+    }
+    if (capIds.has(CAP_MOUNT_FILES) && capIds.has(CAP_NET_HTTP)) {
+      errors.push(
+        `${relPath}: '${CAP_MOUNT_FILES}' is strictly mutually exclusive with '${CAP_NET_HTTP}' across all units of a package`,
+      );
+    }
+    if (capIds.has(CAP_MOUNT_FILES) && capIds.has(CAP_MOUNT_APPS)) {
+      errors.push(
+        `${relPath}: '${CAP_MOUNT_FILES}' is strictly mutually exclusive with '${CAP_MOUNT_APPS}' across all units of a package`,
+      );
+    }
+  }
+
+  const forbiddenDartSymbols = ['syncPersonalState', 'listCatalogPackages'];
+  for (const { relPath, text } of dartFiles) {
+    const code = stripDartComments(text)
+      .replace(/'(?:\\.|[^'\\])*'/g, "''")
+      .replace(/"(?:\\.|[^"\\])*"/g, '""');
+    for (const sym of forbiddenDartSymbols) {
+      if (new RegExp(`\\b${sym}\\b`).test(code)) {
+        errors.push(
+          `${relPath}: legacy symbol '${sym}' is forbidden in Dart host code`,
+        );
+      }
+    }
+    if (
+      relPath.startsWith('apps/gui/lib/src/runtime/') ||
+      relPath.startsWith('apps/gui/lib/src/host/')
+    ) {
+      if (/if\s*\([^)]*\bisPersonal\b[^)]*\)[\s\S]{0,160}throw\b/.test(code)) {
+        errors.push(
+          `${relPath}: must not enforce personal-space invite/permission guards in Dart (enforce in kernel)`,
+        );
+      }
+    }
+  }
+
+  return errors;
+}
+
 export function checkWebSandbox(stageWebText, stagePageText) {
   const errors = [];
   const webCode = stripDartComments(stageWebText);
@@ -1100,6 +1200,10 @@ export function runAllStaticLintChecks(repoRoot = root) {
     : [];
 
   const miseTomlText = readFileSync(join(repoRoot, 'mise.toml'), 'utf8');
+  const forbiddenLegacyFiles = [
+    'crates/space-os/src/runtime_services/personal.rs',
+    'crates/sys-apps/frontend/apps/com.noosalt.workbench/src/components/CompanionSlot.tsx',
+  ].filter((rel) => existsSync(join(repoRoot, rel)));
 
   const allErrors = [
     ...legacyManifestErrors,
@@ -1116,6 +1220,12 @@ export function runAllStaticLintChecks(repoRoot = root) {
     ...checkSchemaVersion(manifests, rustFiles),
     ...checkI18nAndFlutterText({ enArbText, zhArbText, appLocales, dartFiles }),
     ...checkGuiLayerDag(dartFiles),
+    ...checkCapabilityAndBoundaryInvariants({
+      manifests,
+      rustFiles,
+      dartFiles,
+      forbiddenExistingPaths: forbiddenLegacyFiles,
+    }),
     ...checkWebSandbox(stageWebText, stagePageText),
     ...checkGeneratedDrift({
       rustApiTexts,

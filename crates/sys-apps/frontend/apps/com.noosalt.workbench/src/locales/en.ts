@@ -34,6 +34,12 @@ export const en = {
   safeModeBadge: "Safe Mode",
   runningTasks: "Running",
   noSpaces: "No spaces yet",
+  moveSpaceUp: "Move up",
+  moveSpaceDown: "Move down",
+  renameSpaceAlias: "Set alias",
+  clearSpaceAlias: "Reset name",
+  spaceAliasPlaceholder: "Custom display name...",
+  save: "Save",
 };
 
 export type WorkbenchDict = typeof en;

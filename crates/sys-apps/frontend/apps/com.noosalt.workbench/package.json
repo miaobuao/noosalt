@@ -28,6 +28,12 @@
         "launchType": "singleton",
         "exported": true,
         "provides": ["com.noosalt.surface.workbench@1"],
+        "storage": {
+          "domainData": {
+            "writable": true,
+            "reason": "Sync Space rail ordering, aliases, and groups across devices"
+          }
+        },
         "capabilities": [
           {
             "id": "com.noosalt.wm@1",
