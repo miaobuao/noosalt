@@ -95,7 +95,7 @@ fn retention_pin_monotonic_ttl_fail_closed_laws() {
 }
 
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(34)]
 fn external_payload_retention_empty_rejected() {
     let domain = AccessDomainId::from_bytes([7; 32]);
     let compressed: bool = kani::any();
@@ -108,6 +108,7 @@ fn external_payload_retention_empty_rejected() {
     let desc = ChunkDescriptor {
         chunk_id: BlobChunkId::from_bytes([2; 32]),
         domain_id: domain,
+        index_phase: crate::DomainControlId::from_bytes([1; 32]),
         encoded_length: 4096,
         key: [3; 32],
         fingerprint: ChunkFingerprint::from_bytes([4; 32]),
@@ -155,6 +156,7 @@ fn external_payload_retention_singleton_and_no_compression() {
     let desc = ChunkDescriptor {
         chunk_id: BlobChunkId::from_bytes([2; 32]),
         domain_id: domain,
+        index_phase: crate::DomainControlId::from_bytes([1; 32]),
         encoded_length: 4096,
         key: [3; 32],
         fingerprint: ChunkFingerprint::from_bytes([4; 32]),

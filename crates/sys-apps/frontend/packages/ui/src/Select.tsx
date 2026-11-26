@@ -1,4 +1,4 @@
-import { createSignal } from "solid-js";
+import { createSignal, onMount } from "solid-js";
 import * as KobalteSelect from "@kobalte/core/select";
 import { Check, ChevronDown } from "lucide-solid";
 import { cn } from "./cn";
@@ -29,6 +29,11 @@ export function NsSelect<T extends string = string>(props: NsSelectProps<T>) {
   const [portalMount, setPortalMount] = createSignal<Node | undefined>(
     undefined,
   );
+  let triggerEl: HTMLButtonElement | undefined;
+  const resolvePortalMount = () => {
+    setPortalMount(triggerEl?.closest('[role="dialog"]') ?? undefined);
+  };
+  onMount(resolvePortalMount);
   const selectedOption = () =>
     props.options.find((o) => o.value === props.value) ?? null;
 
@@ -37,6 +42,9 @@ export function NsSelect<T extends string = string>(props: NsSelectProps<T>) {
       value={selectedOption()}
       onChange={(next) => {
         if (next) props.onChange(next.value);
+      }}
+      onOpenChange={(open) => {
+        if (open) resolvePortalMount();
       }}
       options={[...props.options]}
       optionValue="value"
@@ -62,9 +70,13 @@ export function NsSelect<T extends string = string>(props: NsSelectProps<T>) {
     >
       <KobalteSelect.Trigger
         ref={(el: HTMLButtonElement) => {
+          triggerEl = el;
           // Mount the select dropdown inside any enclosing modal dialog so the dialog's
           // `aria-hidden` and focus/pointer isolation do not hide the listbox options.
-          setPortalMount(el.closest('[role="dialog"]') ?? undefined);
+          // Defer with queueMicrotask as well because Solid runs `ref` before attaching
+          // the trigger to its parent dialog node in the DOM.
+          resolvePortalMount();
+          queueMicrotask(resolvePortalMount);
         }}
         id={props.id}
         aria-label={props["aria-label"]}
