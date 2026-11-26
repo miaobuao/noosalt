@@ -8,8 +8,7 @@
     )
 )]
 
-//! Peripheral domain-agnostic storage driver implementing ONLY `node_substrate::hal::RawStorePort`
-//!:
+//! Peripheral domain-agnostic storage driver implementing ONLY `node_substrate::hal::RawStorePort`:
 //! - Native: SQLite WAL (`PRAGMA synchronous=FULL`, `fullfsync=ON`, exclusive writer lock) with
 //!   ordered KV table (`WITHOUT ROWID`) and flat content-addressed opaque Blob chunk table.
 //! - Web (`wasm32`): Strict-durability IndexedDB (`durability: "strict"`) with synchronized

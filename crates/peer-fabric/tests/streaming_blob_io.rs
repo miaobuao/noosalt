@@ -1,4 +1,4 @@
-//! Wave 3 Streaming & Range-Selective Blob I/O Regression Tests.
+//! Streaming & Range-Selective Blob I/O Regression Tests.
 //!
 //! Proves:
 //! 1. `LocalNode::read_blob_range` fetches and decrypts ONLY the FastCDC chunks intersecting

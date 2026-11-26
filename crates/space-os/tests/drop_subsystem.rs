@@ -1,5 +1,5 @@
-//! Stage 2B Adversarial Verification Suite: Isolated `Drop` Blind Store-and-Forward Subsystem
-//!.
+//! Adversarial Verification Suite: Isolated `Drop` Blind Store-and-Forward Subsystem
+//! (custodian isolation, durable obligations, TTL expiry, and out-of-order PendingDependency cursors).
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -457,7 +457,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
     }
     assert!(saw_invite_ev, "Carol must observe HPKE ChildDomainInvite");
 
-    // 8. Live zero-polling push + LayeredKernel WriteGrantDelivery via HPKE `drop-user`!
+    // 8. Live zero-polling push + WriteGrantDelivery via HPKE `drop-user`!
     //    Alice reconnects to Custodian (still partitioned from Carol!) and uploads a new record + WriteGrant.
     hub.set_partition(alice.endpoint, custodian.endpoint, false);
     let before_ids: BTreeSet<_> = child_records.iter().map(|r| r.record_id()).collect();
@@ -556,11 +556,11 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
     sub_handle.abort();
 }
 
-/// Test 2: Deadlock-free HRW candidate selection + `OfflineDeliveryObligation` honesty (`INV-24`):
-/// - Normal `Durable` peer sync NEVER satisfies `OfflineDeliveryObligation` (Assertion #4).
-/// - `CustodianCovered` is NEVER conflated with `RecipientDelivered` (Assertion #13).
+/// Test 2: Deadlock-free HRW candidate selection + `OfflineDeliveryObligation` honesty:
+/// - Normal `Durable` peer sync NEVER satisfies `OfflineDeliveryObligation`.
+/// - `CustodianCovered` is NEVER conflated with `RecipientDelivered`.
 /// - Wall-clock jump NEVER expires `CustodianCovered`; monotonic TTL expiry explicitly transitions
-///   to `DeliveryWindowExpired` (Assertion #5) and survives crash/restart without reusing expired acks.
+///   to `DeliveryWindowExpired` and survives crash/restart without reusing expired acks.
 /// - Renewal + recipient sync transitions to `RecipientDelivered`.
 #[tokio::test]
 async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewal() {
@@ -727,7 +727,7 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         .await
         .expect("register offline obl");
 
-    // 3. Assertion #4 & INV-24: Online Durable peer Bob syncs & then goes offline ->
+    // 3. Online Durable peer Bob syncs & then goes offline ->
     //    OfflineDeliveryObligation MUST remain Pending!
     alice
         .fabric
@@ -741,7 +741,7 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         .expect("obl");
     assert!(
         matches!(obl_after_bob.state, OfflineDeliveryState::Pending { .. }),
-        "Durable peer alone MUST NEVER satisfy OfflineDeliveryObligation (INV-24 / Assertion #4)"
+        "Durable peer alone MUST NEVER satisfy OfflineDeliveryObligation"
     );
 
     // 4. Fulfill via blind Drop custodian (TTL = 5_000ms) -> transitions to CustodianCovered (NOT RecipientDelivered!)
@@ -761,7 +761,7 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         .expect("fulfill via drop");
     assert!(
         matches!(state, OfflineDeliveryState::CustodianCovered { .. }),
-        "Must be CustodianCovered, NEVER conflated with RecipientDelivered (Assertion #13)"
+        "Must be CustodianCovered, NEVER conflated with RecipientDelivered"
     );
 
     // 5. Untrusted wall-clock jump (+10 years) MUST NOT expire CustodianCovered!
@@ -781,7 +781,7 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         OfflineDeliveryState::CustodianCovered { .. }
     ));
 
-    // 6. Monotonic TTL expires BEFORE Carol comes online (Assertion #5) -> explicit DeliveryWindowExpired!
+    // 6. Monotonic TTL expires BEFORE Carol comes online -> explicit DeliveryWindowExpired!
     env.advance_ms(6_000);
     let changed_exp = alice
         .fabric
@@ -1054,7 +1054,7 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
 }
 
 /// Test 4: Out-of-order `Drop` delivery (`N` depends on `N+1`), ZERO head-of-line blocking,
-/// crash/restart durability of `PendingDependency` + cursor (`INV-25`, Assertion #16b),
+/// crash/restart durability of `PendingDependency` + cursor,
 /// and Custodian `boot_epoch` reset triggering automatic fallback `Sync` (mirroring `DropCursorAndSharedAoi.tla`).
 #[tokio::test]
 async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_gap_sync() {
@@ -1242,7 +1242,7 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
     assert_eq!(
         bob_restarted.fabric.pending_drop_dependencies().len(),
         1,
-        "PendingDependency MUST survive receiver crash/restart (INV-25)"
+        "PendingDependency MUST survive receiver crash/restart"
     );
 
     // 4. Upload rec1 SECOND (seq = 2); Bob re-subscribes -> receives seq=2, admits rec1,
@@ -1379,7 +1379,7 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
     );
 }
 
-/// Test 5 (P0-1 Regression): Unprivileged `ChildDomainInvite` forgery AND `PhaseSecret` overwrite
+/// Test 5: Unprivileged `ChildDomainInvite` forgery AND `PhaseSecret` overwrite
 /// attacks MUST be blocked deterministically; write-once `PhaseSecret` immutability is preserved.
 #[tokio::test]
 async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
@@ -1613,7 +1613,7 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
     );
 }
 
-/// Test 6 (P0-2 Regression): TTL truncation attack blocked (`upsert_retention_pin` monotonic),
+/// Test 6: TTL truncation attack blocked (`upsert_retention_pin` monotonic),
 /// duplicate renewal under tight quota deduplicates without double-counting, and `Ephemeral`
 /// custodian self-rejects `Drop(Put)`.
 #[tokio::test]
@@ -1825,7 +1825,7 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
     );
 }
 
-/// Test 7 (P0-3 Regression): Out-of-order `WriteGrantDelivery` (arriving BEFORE `ChildDomainInvite`)
+/// Test 7: Out-of-order `WriteGrantDelivery` (arriving BEFORE `ChildDomainInvite`)
 /// is durably staged in `PendingDependency`, survives receiver crash/restart, and drains cleanly
 /// once `ChildDomainInvite` arrives.
 #[tokio::test]
@@ -2027,7 +2027,7 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
     );
 }
 
-/// Test 8 (P0-4 Regression): Disjoint-AOI recipient Sync NEVER falsely marks `RecipientDelivered`,
+/// Test 8: Disjoint-AOI recipient Sync NEVER falsely marks `RecipientDelivered`,
 /// and sender crash/reboot while `CustodianCovered` (even before TTL) fails CLOSED to
 /// `DeliveryWindowExpired`.
 #[tokio::test]
@@ -2244,7 +2244,7 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
     );
 }
 
-/// Test 9 (P1-5 / P1-6 / P1-7 Regression):
+/// Test 9: Bucket isolation, cross-bucket rejection, live post-revocation cutoff, and TTL expiry:
 /// - Cross-user `drop-user` subscribe rejected (`Unauthorized`).
 /// - Cross-bucket envelope type injection rejected (`Rejected`).
 /// - Live post-revocation push cutoff on active `Drop(Subscribe)` stream.
@@ -2325,7 +2325,7 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
             .head(),
     );
 
-    // P1-5a: Bob (same parent_domain, NOT Carol) tries to subscribe to Carol's drop-user bucket!
+    // 1. Bob (same parent_domain, NOT Carol) tries to subscribe to Carol's drop-user bucket!
     let spy_res = bob
         .fabric
         .subscribe_drop(custodian.endpoint, parent_domain, vec![carol_user_bucket])
@@ -2335,7 +2335,7 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
         "Cross-user drop-user subscribe MUST fail with Unauthorized!"
     );
 
-    // P1-5b: Cross-bucket injection (DomainRecord into drop-user bucket) MUST be Rejected!
+    // 2. Cross-bucket injection (DomainRecord into drop-user bucket) MUST be Rejected!
     let p1 =
         RecordPayloadV1::Inline(InlinePayload::new(b"cross-bucket-probe".to_vec()).expect("in"));
     let (obj_id, rec1_id) = alice
@@ -2375,7 +2375,7 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
         .expect("cross put");
     assert_eq!(cross_put, DropPutDecision::Rejected);
 
-    // P1-5c: Live post-revocation push cutoff!
+    // 3. Live post-revocation push cutoff!
     // Carol holds an open Drop(Subscribe) stream on `dom_bucket`.
     hub.set_partition(alice.endpoint, carol.endpoint, true);
     let carol_sub = carol
@@ -2446,7 +2446,7 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
     );
     carol_sub.abort();
 
-    // P1-6 & P1-7: Advance monotonic clock past 5_000ms TTL so seq=1 expires,
+    // Advance monotonic clock past 5_000ms TTL so seq=1 expires,
     // sweep via Bob subscribe (emptied bucket -> min_available_seq == 0, latest_seq == 1 -> DropGapDetected!),
     // AND verify expired RetentionPin does NOT resurrect across custodian reboot!
     env.advance_ms(6_000);

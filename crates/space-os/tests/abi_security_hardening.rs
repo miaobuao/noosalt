@@ -1,7 +1,7 @@
-//! Wave 2 ABI Security & Collaboration Integrity Regression Suite (A1, A2, A3, A4, D4, D5).
+//! ABI Security & Collaboration Integrity Regression Suite.
 //!
 //! Exercises the real L1–L4 stack (`LocalNode -> FabricNode -> ProcessManager / SpaceVfsBackend`)
-//! with deterministic in-memory HAL to prove each Wave 2 vulnerability is closed.
+//! with deterministic in-memory HAL to verify each ABI security boundary is closed.
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::BTreeMap;
@@ -1399,7 +1399,7 @@ async fn personal_scope_widening_and_desktop_binding_isolation() {
             .expect("spawn custom desktop");
     assert_eq!(desktop2.app_id, app_id);
 
-    // 4. P0-7: install_or_update_package_for_pid rejects stale expected_source_hash_hex
+    // 4. install_or_update_package_for_pid rejects stale expected_source_hash_hex
     //    and succeeds with unique staging dir on same-hash reinstall!
     let mismatch =
         h.pm.install_or_update_package_for_pid(

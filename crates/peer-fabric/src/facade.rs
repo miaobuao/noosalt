@@ -1,4 +1,4 @@
-//! L3 -> L4 sole contract: `FabricFacade` (6 orthogonal primitive groups, LayeredKernel ).
+//! L3 -> L4 sole contract: `FabricFacade` (6 orthogonal primitive groups).
 
 use std::collections::BTreeMap;
 use std::future::Future;

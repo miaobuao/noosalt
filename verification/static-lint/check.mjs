@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
 /**
- * Explicit workspace crate dependency allowlist enforcing the LayeredKernel strict adjacent
+ * Explicit workspace crate dependency allowlist enforcing the strict adjacent
  * 6-layer vertical backbone + peripheral drivers (15 crates total).
  * Every workspace crate must appear here, and normal/build dependencies may only
  * point strictly downward to explicitly approved crates.
@@ -481,7 +481,7 @@ export function checkRustPurity(rustFiles) {
     }
   }
 
-  // LayeredKernel architectural isolation guards across the entire 15-crate workspace
+  // Strict architectural isolation guards across the entire 15-crate workspace
   const driverCrates = new Set(['driver-iroh', 'driver-storage', 'driver-keyhost']);
   for (const { crateName, relPath, text } of rustFiles) {
     if (relPath === 'crates/gui-bridge/src/frb_generated.rs') continue;

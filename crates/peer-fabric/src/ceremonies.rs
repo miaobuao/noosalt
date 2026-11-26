@@ -370,7 +370,7 @@ impl FabricNode {
 
     /// Collects all domain bootstrap bundles for `for_user` in topological order (root domains
     /// before managed child domains) AND all co-member `UserControlRecordV1` chains needed to
-    /// replay those domains cleanly without `UnknownUser` or `MissingParentControlAnchor` (P1-1).
+    /// replay those domains cleanly without `UnknownUser` or `MissingParentControlAnchor`.
     fn collect_bootstrap_state(
         &self,
         for_user: UserId,
@@ -1504,7 +1504,7 @@ impl FabricNode {
             return Err(FabricError::Unauthorized);
         };
 
-        // P2-2: Cryptographically verify `existing_user_controls` belong strictly to `user_identity`
+        // Cryptographically verify `existing_user_controls` belong strictly to `user_identity`
         // and form a valid signed UserControlState chain BEFORE choosing `next_seq` & signing with root key!
         if existing_user_controls.is_empty()
             || existing_user_controls

@@ -1,4 +1,4 @@
-//! Stage 3 Real Peripheral Driver Integration Verification Suite:
+//! Real Peripheral Driver Integration Verification Suite:
 //! - Real `SqliteRawStore` (WAL + `PRAGMA synchronous=FULL` + exclusive writer lock) + `FileKeyPort`
 //!   (`0o600`) crash/restart durability & GC reclamation.
 //! - Real 3-node `IrohNetDriver` (real QUIC + real `iroh-gossip` over loopback `MemoryLookup`)
@@ -345,7 +345,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
     .await
     .expect("boot custodian");
 
-    // Verify configured max_mesh_frame_bytes matches LayeredKernel (64 KiB - 16 KiB = 48 KiB).
+    // Verify configured max_mesh_frame_bytes matches the gossip headroom budget (64 KiB - 16 KiB = 48 KiB).
     let alice_iroh = alice.iroh.as_ref().expect("alice iroh");
     let bob_iroh = bob.iroh.as_ref().expect("bob iroh");
     let cust_iroh = custodian.iroh.as_ref().expect("cust iroh");

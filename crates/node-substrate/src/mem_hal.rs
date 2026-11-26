@@ -1,5 +1,5 @@
 //! Deterministic in-memory HAL implementations (`InMemoryRawNet`, `InMemoryRawStore`,
-//! `InMemoryKey`, `DeterministicEnv`) enabling Stage 2A vertical-slice tests and DST chaos
+//! `InMemoryKey`, `DeterministicEnv`) enabling end-to-end vertical-slice tests and DST chaos
 //! (including silent Gossip drops with zero `Lagged`, network partitions, and crash/restart).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -413,21 +413,21 @@ impl InMemoryRawStore {
         Self::default()
     }
 
-    /// Fault injection: makes the next `commit_batch` fail atomically without modifying `live` (P1-4.4).
+    /// Fault injection: makes the next `commit_batch` fail atomically without modifying `live`.
     pub fn set_fail_next_commit(&self, fail: bool) {
         if let Ok(mut st) = self.inner.lock() {
             st.fail_next_commit = fail;
         }
     }
 
-    /// Fault injection: makes the next `flush_durable` fail before updating `durable` (P1-4.4 / P1-5).
+    /// Fault injection: makes the next `flush_durable` fail before updating `durable`.
     pub fn set_fail_next_flush(&self, fail: bool) {
         if let Ok(mut st) = self.inner.lock() {
             st.fail_next_flush = fail;
         }
     }
 
-    /// Fault injection: persists `live` to `durable` FIRST and THEN returns an I/O error (P1-5).
+    /// Fault injection: persists `live` to `durable` FIRST and THEN returns an I/O error.
     pub fn set_fail_next_flush_after_durable(&self, fail: bool) {
         if let Ok(mut st) = self.inner.lock() {
             st.fail_next_flush_after_durable = fail;
@@ -765,7 +765,7 @@ impl DeterministicEnv {
         }
     }
 
-    /// Jumps ONLY the untrusted wall clock (forward or backward) without touching `monotonic_ms` (P1-4.2).
+    /// Jumps ONLY the untrusted wall clock (forward or backward) without touching `monotonic_ms`.
     pub fn jump_wall_clock_ms(&self, new_wall_ms: u64) {
         if let Ok(mut st) = self.state.lock() {
             st.wall_clock_ms = new_wall_ms;
