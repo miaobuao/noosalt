@@ -17,12 +17,15 @@ export const PKG_AGENT = "com.noosalt.agent" as const;
 export const PKG_CHAT = "com.noosalt.chat" as const;
 
 export const CONTRACT_SURFACE_WORKBENCH = "com.noosalt.surface.workbench@1" as const;
+export const CONTRACT_SURFACE_FILES = "com.noosalt.surface.files@1" as const;
 export const CONTRACT_BUILDER_STATIC = "com.noosalt.builder.static@1" as const;
 export const CONTRACT_BUILDER_TSX = "com.noosalt.builder.tsx@1" as const;
 
 export const CAP_WM = "com.noosalt.wm@1" as const;
 export const CAP_COMPOSITOR = "com.noosalt.compositor@1" as const;
 export const CAP_SPACES_READ = "com.noosalt.spaces@1:read" as const;
+export const CAP_SPACES_MOUNT_FILES = "com.noosalt.spaces@1:mount_files" as const;
+export const CAP_SPACES_MOUNT_APPS = "com.noosalt.spaces@1:mount_apps" as const;
 export const CAP_ACTIONS_INVOKE = "com.noosalt.actions@1:invoke" as const;
 export const CAP_PKG_READ = "com.noosalt.pkg@1:read" as const;
 export const CAP_PKG_MANAGE = "com.noosalt.pkg@1:manage" as const;

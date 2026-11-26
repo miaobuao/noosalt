@@ -212,9 +212,6 @@ Stream<WatchBatchDto> watchEvents({
 Future<Uint8List> readSysAsset({required String path}) =>
     GuiBridgeLib.instance.api.crateApiReadSysAsset(path: path);
 
-Future<void> syncPersonalState({required BigInt nodeId}) =>
-    GuiBridgeLib.instance.api.crateApiSyncPersonalState(nodeId: nodeId);
-
 Future<LaunchedProcessDto> procSpawnApp({
   required BigInt nodeId,
   required BigInt desktopPid,
@@ -283,44 +280,52 @@ Future<List<PackageSummaryDto>> pkgListInstalled({
   pid: pid,
 );
 
-Future<List<PackageSummaryDto>> pkgListCatalog({
-  required BigInt nodeId,
-  required BigInt pid,
-}) =>
-    GuiBridgeLib.instance.api.crateApiPkgListCatalog(nodeId: nodeId, pid: pid);
-
-Future<PackageSummaryDto> pkgInspectCatalog({
+Future<PackageSummaryDto> pkgInspectSource({
   required BigInt nodeId,
   required BigInt pid,
   String? sourceSpaceHex,
-  required String appId,
-}) => GuiBridgeLib.instance.api.crateApiPkgInspectCatalog(
+  required String sourcePath,
+}) => GuiBridgeLib.instance.api.crateApiPkgInspectSource(
   nodeId: nodeId,
   pid: pid,
   sourceSpaceHex: sourceSpaceHex,
-  appId: appId,
+  sourcePath: sourcePath,
 );
 
-Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
+Future<PackageInstallOutcomeDto> pkgInstallFromSource({
   required BigInt nodeId,
   required BigInt pid,
   String? sourceSpaceHex,
-  required String appId,
+  required String sourcePath,
   required List<AppMountSpecDto> approvedMounts,
   required List<String> approvedCapabilities,
   required PackageAvailabilityDto availability,
   required BigInt installedAtMs,
   String? expectedSourceHashHex,
-}) => GuiBridgeLib.instance.api.crateApiPkgInstallOrUpdate(
+}) => GuiBridgeLib.instance.api.crateApiPkgInstallFromSource(
   nodeId: nodeId,
   pid: pid,
   sourceSpaceHex: sourceSpaceHex,
-  appId: appId,
+  sourcePath: sourcePath,
   approvedMounts: approvedMounts,
   approvedCapabilities: approvedCapabilities,
   availability: availability,
   installedAtMs: installedAtMs,
   expectedSourceHashHex: expectedSourceHashHex,
+);
+
+Future<PackageUpdateOutcomeDto> pkgUpdateIfNotExpanded({
+  required BigInt nodeId,
+  required BigInt pid,
+  String? sourceSpaceHex,
+  required String sourcePath,
+  required BigInt installedAtMs,
+}) => GuiBridgeLib.instance.api.crateApiPkgUpdateIfNotExpanded(
+  nodeId: nodeId,
+  pid: pid,
+  sourceSpaceHex: sourceSpaceHex,
+  sourcePath: sourcePath,
+  installedAtMs: installedAtMs,
 );
 
 Future<PackageUninstallOutcomeDto> pkgUninstall({
@@ -468,6 +473,36 @@ Future<void> bindingsClear({
   scope: scope,
   matchKind: matchKind,
   key: key,
+);
+
+Future<void> bindingsSetPrivilegedContract({
+  required BigInt nodeId,
+  required String spaceHex,
+  required BindingScopeDto scope,
+  required String contract,
+  required String targetPackageId,
+  String? targetSourceSpaceHex,
+  String? targetUnitId,
+}) => GuiBridgeLib.instance.api.crateApiBindingsSetPrivilegedContract(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+  scope: scope,
+  contract: contract,
+  targetPackageId: targetPackageId,
+  targetSourceSpaceHex: targetSourceSpaceHex,
+  targetUnitId: targetUnitId,
+);
+
+Future<void> bindingsClearPrivilegedContract({
+  required BigInt nodeId,
+  required String spaceHex,
+  required BindingScopeDto scope,
+  required String contract,
+}) => GuiBridgeLib.instance.api.crateApiBindingsClearPrivilegedContract(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+  scope: scope,
+  contract: contract,
 );
 
 Future<VfsStatDto> vfsStat({

@@ -755,6 +755,13 @@ pub struct PackageInstallOutcomeInfo {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageUpdateOutcomeInfo {
+    pub reapproval_required: bool,
+    pub summary: PackageSummaryInfo,
+    pub killed_pids: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackageUninstallOutcomeInfo {
     pub removed: bool,
     pub killed_pids: Vec<u64>,

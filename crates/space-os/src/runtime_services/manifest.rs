@@ -25,12 +25,15 @@ pub const PKG_AGENT: &str = "com.noosalt.agent";
 pub const PKG_CHAT: &str = "com.noosalt.chat";
 
 pub const CONTRACT_SURFACE_WORKBENCH: &str = "com.noosalt.surface.workbench@1";
+pub const CONTRACT_SURFACE_FILES: &str = "com.noosalt.surface.files@1";
 pub const CONTRACT_BUILDER_STATIC: &str = "com.noosalt.builder.static@1";
 pub const CONTRACT_BUILDER_TSX: &str = "com.noosalt.builder.tsx@1";
 
 pub const CAP_WM: &str = "com.noosalt.wm@1";
 pub const CAP_COMPOSITOR: &str = "com.noosalt.compositor@1";
 pub const CAP_SPACES_READ: &str = "com.noosalt.spaces@1:read";
+pub const CAP_SPACES_MOUNT_FILES: &str = "com.noosalt.spaces@1:mount_files";
+pub const CAP_SPACES_MOUNT_APPS: &str = "com.noosalt.spaces@1:mount_apps";
 pub const CAP_PKG_READ: &str = "com.noosalt.pkg@1:read";
 pub const CAP_PKG_MANAGE: &str = "com.noosalt.pkg@1:manage";
 pub const CAP_BINDINGS_MANAGE: &str = "com.noosalt.bindings@1";
@@ -160,10 +163,30 @@ pub fn capability_tier(id: &str) -> Option<CapabilityTier> {
         | CAP_WM
         | CAP_COMPOSITOR
         | CAP_SPACES_READ
+        | CAP_SPACES_MOUNT_FILES
+        | CAP_SPACES_MOUNT_APPS
         | CAP_ACTIONS_INVOKE
         | CAP_SERVICE_BACKGROUND => Some(CapabilityTier::Tier2),
         _ => None,
     }
+}
+
+/// Enforces hard capability mutual-exclusion invariants shared across manifest validation
+/// and runtime process creation:
+/// - `spaces@1:mount_files` (cross-space plaintext files) MUST NEVER coexist with `net@1:http`.
+/// - `spaces@1:mount_files` MUST NEVER coexist with `spaces@1:mount_apps` (distinct `/spaces/*` roots).
+pub fn validate_capability_mutual_exclusion(cap_ids: &BTreeSet<String>) -> Result<(), VfsError> {
+    if cap_ids.contains(CAP_SPACES_MOUNT_FILES) && cap_ids.contains(CAP_NET_HTTP) {
+        return Err(VfsError::InvalidInput(format!(
+            "cannot combine '{CAP_SPACES_MOUNT_FILES}' with '{CAP_NET_HTTP}'"
+        )));
+    }
+    if cap_ids.contains(CAP_SPACES_MOUNT_FILES) && cap_ids.contains(CAP_SPACES_MOUNT_APPS) {
+        return Err(VfsError::InvalidInput(format!(
+            "cannot combine '{CAP_SPACES_MOUNT_FILES}' with '{CAP_SPACES_MOUNT_APPS}'"
+        )));
+    }
+    Ok(())
 }
 
 fn is_ui_or_control_plane_capability(id: &str) -> bool {
@@ -1246,6 +1269,7 @@ impl AppManifest {
                     )));
                 }
             }
+            validate_capability_mutual_exclusion(&seen_caps)?;
 
             unit.provides = unit
                 .provides
@@ -1347,6 +1371,8 @@ impl AppManifest {
             self.launch_type = self.units[0].launch_type;
         }
         self.capabilities = self.all_capabilities();
+        let pkg_cap_set: BTreeSet<String> = self.capabilities.iter().cloned().collect();
+        validate_capability_mutual_exclusion(&pkg_cap_set)?;
         self.requested_mounts = self.all_requested_mounts();
         self.file_handlers = self.derived_file_handlers();
         self.services = self.derived_services();
@@ -1591,8 +1617,18 @@ impl AppManifest {
                 }
                 continue;
             };
+            if old_unit.kind != inc_unit.kind {
+                return true;
+            }
             if !old_unit.exported && inc_unit.exported && inc_has_any_grant {
                 return true;
+            }
+            for inc_trig in &inc_unit.triggers {
+                if !matches!(inc_trig, UnitTrigger::Intent { .. })
+                    && !old_unit.triggers.contains(inc_trig)
+                {
+                    return true;
+                }
             }
             let old_caps: BTreeMap<&str, &CapabilityGrantSpec> = old_unit
                 .capabilities

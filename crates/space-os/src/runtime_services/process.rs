@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::{Arc, RwLock};
 
 use peer_fabric::{
-    AccessDomainId, BlobCompressionPolicy, BlobWriteSessionId, FabricFacade, ObjectId, SpaceId,
-    UserId,
+    AccessDomainId, BlobCompressionPolicy, BlobWriteSessionId, FabricFacade, ObjectId, Role,
+    SpaceId, UserId,
 };
 use serde::{Deserialize, Serialize};
 use space_vfs::{
@@ -16,9 +16,9 @@ use space_vfs::{
 use tokio::sync::Mutex;
 
 use super::bindings::{
-    BindingEntry, BindingMatchKind, BindingScope, clear_binding, list_bindings,
-    normalize_binding_key, purge_all_space_bindings_for_package, purge_global_bindings_for_package,
-    resolve_contract_binding, set_binding,
+    BindingEntry, BindingMatchKind, BindingScope, clear_binding, is_local_only_binding,
+    list_bindings, normalize_binding_key, purge_all_space_bindings_for_package,
+    purge_global_bindings_for_package, resolve_contract_binding, set_binding,
 };
 use super::content_type::sniff_content_type;
 use super::instances::{
@@ -30,11 +30,12 @@ use super::manifest::{
     Actor, ApprovedMount, CAP_BINDINGS_MANAGE, CAP_COMPOSITOR, CAP_DOMAINS_MANAGE,
     CAP_DOMAINS_READ, CAP_INTENT_OPEN, CAP_INTENT_SAVE_AS, CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ,
     CAP_NET_HTTP, CAP_PKG_MANAGE, CAP_PKG_READ, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH,
-    CAP_SERVICE_BACKGROUND, CAP_SHELL_EXEC, CAP_SPACES_READ, CAP_WM, CONTRACT_SURFACE_WORKBENCH,
-    ContextDomain, DomainKind, LaunchType, PKG_AGENT, PKG_WORKBENCH, PackageRef, RequestedMount,
-    UnitActivation, UnitKind, UnitSpec, UnitSubject, UnitTrigger, collect_tree_entries,
-    guess_bundle_mime, http_host_matches_pattern, is_reserved_system_package,
-    load_safe_icon_data_url, topic_pattern_matches, validate_app_mount_point, validate_event_topic,
+    CAP_SERVICE_BACKGROUND, CAP_SHELL_EXEC, CAP_SPACES_MOUNT_APPS, CAP_SPACES_MOUNT_FILES,
+    CAP_SPACES_READ, CAP_WM, CONTRACT_SURFACE_WORKBENCH, ContextDomain, DomainKind, LaunchType,
+    PKG_AGENT, PKG_WORKBENCH, PackageRef, RequestedMount, UnitActivation, UnitKind, UnitSpec,
+    UnitSubject, UnitTrigger, collect_tree_entries, guess_bundle_mime, http_host_matches_pattern,
+    is_reserved_system_package, load_safe_icon_data_url, topic_pattern_matches,
+    validate_app_mount_point, validate_capability_mutual_exclusion, validate_event_topic,
     validate_package_id,
 };
 use super::model::{ApprovedHttpHostInfo, HttpHostPolicyDecision};
@@ -42,13 +43,12 @@ use super::open::{
     OpenDecision, OpenHandlerCandidate, OpenResolution, OpenResolveRequest, resolve_open_candidates,
 };
 use super::package::{
-    CatalogSourceCache, PackageAvailabilityScope, PackageSummary, ResolvedRunnablePackage,
-    inspect_catalog_package, install_or_update_package, is_package_installed_in_any_space,
-    list_catalog_packages, list_installed_packages, list_installed_unit_sources,
-    parse_space_id_hex, reconcile_personal_packages, resolve_builtin_package,
-    resolve_runnable_package, uninstall_package,
+    PackageAvailabilityScope, PackageSummary, ResolvedRunnablePackage, UpdateIfNotExpandedOutcome,
+    inspect_source_package, install_from_source, is_package_installed_in_any_space,
+    list_installed_packages, list_installed_unit_sources, parse_source_package_path,
+    parse_space_id_hex, ready_personal_space, resolve_builtin_package, resolve_runnable_package,
+    uninstall_package, update_if_not_expanded,
 };
-use super::personal::{PERSONAL_PKG_BOOKMARKS_PATH, ready_personal_space};
 use super::sys_tree::SysTree;
 use crate::projectors::NodeKind;
 use crate::vfs::{
@@ -407,6 +407,12 @@ pub struct CommittedOpen {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackageInstallOutcome {
     pub summary: PackageSummary,
+    pub killed_pids: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageUpdateOutcome {
+    pub outcome: UpdateIfNotExpandedOutcome,
     pub killed_pids: Vec<u64>,
 }
 
@@ -1096,13 +1102,36 @@ impl VfsBackend for NamespaceReadBridge {
     }
 }
 
-#[derive(Clone, Eq, PartialEq)]
-struct PersonalReconcileWatermark {
-    personal_space: SpaceId,
-    bookmarks_target: (AccessDomainId, ObjectId),
-    bookmarks_tips: Vec<String>,
-    ready_spaces: BTreeSet<SpaceId>,
-    registry_generation: u64,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CrossSpaceMountMode {
+    Files,
+    Apps,
+}
+
+impl CrossSpaceMountMode {
+    fn from_caps(caps: &BTreeSet<String>) -> Option<Self> {
+        if caps.contains(CAP_SPACES_MOUNT_FILES) {
+            Some(Self::Files)
+        } else if caps.contains(CAP_SPACES_MOUNT_APPS) {
+            Some(Self::Apps)
+        } else {
+            None
+        }
+    }
+
+    fn partition_path(self) -> &'static str {
+        match self {
+            Self::Files => "/files",
+            Self::Apps => "/apps",
+        }
+    }
+
+    fn label_prefix(self) -> &'static str {
+        match self {
+            Self::Files => "spaces-files",
+            Self::Apps => "spaces-apps",
+        }
+    }
 }
 
 const HTTP_HOST_APPROVALS_PATH: &str = "/net/host_approvals.json";
@@ -1236,9 +1265,6 @@ pub struct ProcessManager {
     processes: RwLock<BTreeMap<u64, Arc<AppProcess>>>,
     next_pid: AtomicU64,
     registry_lock: Mutex<()>,
-    registry_generation: AtomicU64,
-    personal_reconcile_watermark: StdMutex<Option<PersonalReconcileWatermark>>,
-    catalog_cache: CatalogSourceCache,
     ephemeral_http_approvals: RwLock<BTreeSet<HttpHostApprovalKey>>,
     instances: RwLock<InstanceRegistry>,
 }
@@ -1253,9 +1279,6 @@ impl ProcessManager {
             processes: RwLock::new(BTreeMap::new()),
             next_pid: AtomicU64::new(1),
             registry_lock: Mutex::new(()),
-            registry_generation: AtomicU64::new(1),
-            personal_reconcile_watermark: StdMutex::new(None),
-            catalog_cache: CatalogSourceCache::default(),
             ephemeral_http_approvals: RwLock::new(BTreeSet::new()),
             instances: RwLock::new(InstanceRegistry::new()),
         }
@@ -1273,75 +1296,161 @@ impl ProcessManager {
         self.sys.backend()
     }
 
-    async fn list_ready_root_spaces(&self) -> Result<BTreeSet<SpaceId>, VfsError> {
+    async fn space_is_ready(&self, space: SpaceId) -> bool {
+        self.fabric
+            .domain_info(space.default_domain())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|info| info.crypto_ready && !info.domain_roots.is_empty())
+    }
+
+    async fn list_ready_root_spaces_with_access(&self) -> Result<Vec<(SpaceId, bool, bool)>, VfsError> {
         let domains = self.fabric.list_domains().await.map_err(map_fabric_err)?;
-        let mut ready = BTreeSet::new();
+        let mut ready = Vec::new();
         for domain in domains {
             if let Ok(Some(info)) = self.fabric.domain_info(domain).await
                 && info.parent_domain.is_none()
                 && info.crypto_ready
                 && !info.domain_roots.is_empty()
+                && info.local_role.is_some()
+                && !info.parent_access_blocked
             {
-                ready.insert(SpaceId::from_domain(domain));
+                let active = !info.frozen;
+                let files_writable =
+                    active && matches!(info.local_role, Some(role) if role.can_edit());
+                let apps_writable =
+                    active && matches!(info.local_role, Some(Role::Owner | Role::Manager));
+                ready.push((SpaceId::from_domain(domain), files_writable, apps_writable));
             }
         }
+        ready.sort_by_key(|(sp, _, _)| *sp);
         Ok(ready)
     }
 
-    async fn reconcile_personal_cached(&self) -> Result<(), VfsError> {
-        let current_gen = self.registry_generation.load(Ordering::Acquire);
-        let Some(personal) = ready_personal_space(&self.fabric).await? else {
-            return Ok(());
+    /// Synchronizes `/spaces/<spaceHex>` mounts on all active processes holding
+    /// `com.noosalt.spaces@1:mount_files` or `com.noosalt.spaces@1:mount_apps`.
+    /// Returns the PIDs whose mount table changed so callers can prune ephemeral/streaming state.
+    pub async fn refresh_cross_space_mounts(&self) -> Result<Vec<u64>, VfsError> {
+        let targets: Vec<(Arc<AppProcess>, CrossSpaceMountMode)> = {
+            let map = self
+                .processes
+                .read()
+                .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+            map.values()
+                .filter_map(|p| {
+                    if p.namespace.is_invalidated() {
+                        return None;
+                    }
+                    CrossSpaceMountMode::from_caps(&p.capabilities)
+                        .map(|mode| (Arc::clone(p), mode))
+                })
+                .collect()
         };
-        let path = VfsPath::parse(PERSONAL_PKG_BOOKMARKS_PATH)?;
-        let backend = SpaceVfsBackend::for_space(Arc::clone(&self.fabric), personal);
-        let resolved = match backend.resolve_object_ref(&path).await {
-            Ok(obj_ref) => {
-                if obj_ref.kind == NodeKind::Dir {
-                    return Err(VfsError::IsADirectory);
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ready_spaces = self.list_ready_root_spaces_with_access().await?;
+        let mut updated_pids = Vec::new();
+        for (proc_ref, mode) in targets {
+            let partition = VfsPath::parse(mode.partition_path())?;
+            let desired: BTreeMap<String, (SpaceId, bool)> = ready_spaces
+                .iter()
+                .map(|&(sp, files_w, apps_w)| {
+                    let writable = match mode {
+                        CrossSpaceMountMode::Files => files_w,
+                        CrossSpaceMountMode::Apps => apps_w,
+                    };
+                    (format!("/spaces/{}", hex::encode(sp.as_bytes())), (sp, writable))
+                })
+                .collect();
+
+            let mut sm = proc_ref
+                .space_mounts
+                .write()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+
+            let existing_spaces: Vec<(String, bool)> = sm
+                .iter()
+                .filter(|m| m.mount_point.starts_with("/spaces/"))
+                .map(|m| (m.mount_point.clone(), m.writable))
+                .collect();
+
+            let mut unchanged: BTreeSet<String> = BTreeSet::new();
+            let mut changed = false;
+            let mut process_dead = false;
+            for (mp_str, cur_writable) in existing_spaces {
+                match desired.get(&mp_str) {
+                    Some(&(_, want_writable)) if want_writable == cur_writable => {
+                        unchanged.insert(mp_str);
+                    }
+                    _ => {
+                        let mp = VfsPath::parse(&mp_str)?;
+                        match proc_ref.namespace.unbind(&mp) {
+                            Ok(_) => {
+                                sm.retain(|m| m.mount_point != mp_str);
+                                changed = true;
+                            }
+                            Err(VfsError::SessionInvalidated) => {
+                                process_dead = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                 }
-                let tips = backend.read_tips(&path).await?;
-                let mut tip_hexes: Vec<String> = tips.into_iter().map(|t| t.version_hex).collect();
-                tip_hexes.sort();
-                Some(((obj_ref.domain, obj_ref.object), tip_hexes))
             }
-            Err(VfsError::NotFound) => None,
-            Err(e) => return Err(e),
-        };
-        let Some((target, tip_hexes)) = resolved else {
-            return Ok(());
-        };
-        let ready_spaces = self.list_ready_root_spaces().await?;
+            if process_dead {
+                continue;
+            }
 
-        if let Ok(guard) = self.personal_reconcile_watermark.lock()
-            && let Some(ref wm) = *guard
-            && wm.personal_space == personal
-            && wm.bookmarks_target == target
-            && wm.bookmarks_tips == tip_hexes
-            && wm.ready_spaces == ready_spaces
-            && wm.registry_generation == current_gen
-        {
-            return Ok(());
-        }
-
-        let all_settled =
-            Box::pin(reconcile_personal_packages(&self.fabric, &self.local_fs)).await?;
-
-        let after_gen = self.registry_generation.load(Ordering::Acquire);
-        if let Ok(mut guard) = self.personal_reconcile_watermark.lock() {
-            if all_settled {
-                *guard = Some(PersonalReconcileWatermark {
-                    personal_space: personal,
-                    bookmarks_target: target,
-                    bookmarks_tips: tip_hexes,
-                    ready_spaces,
-                    registry_generation: after_gen,
-                });
-            } else {
-                *guard = None;
+            for (mp_str, (sp, writable)) in desired {
+                if unchanged.contains(&mp_str) {
+                    continue;
+                }
+                let mp = VfsPath::parse(&mp_str)?;
+                let space_backend = Arc::new(SpaceVfsBackend::for_space(
+                    Arc::clone(&self.fabric),
+                    sp,
+                ));
+                let sub: Arc<dyn VfsBackend> = if writable {
+                    Arc::new(SubtreeBackend::new(
+                        Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
+                        partition.clone(),
+                    ))
+                } else {
+                    Arc::new(ReadOnlyBackend::new(Arc::new(SubtreeBackend::new(
+                        Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
+                        partition.clone(),
+                    ))))
+                };
+                match proc_ref.namespace.bind(
+                    mp,
+                    sub,
+                    writable,
+                    format!("{}:{}", mode.label_prefix(), hex::encode(sp.as_bytes())),
+                ) {
+                    Ok(()) => {
+                        sm.push(BoundSpaceMount {
+                            backend: space_backend,
+                            mount_point: mp_str,
+                            space_subpath: mode.partition_path().to_owned(),
+                            writable,
+                        });
+                        changed = true;
+                    }
+                    Err(VfsError::SessionInvalidated) => {
+                        process_dead = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if changed && !process_dead {
+                updated_pids.push(proc_ref.pid);
             }
         }
-        Ok(())
+        Ok(updated_pids)
     }
 
     pub fn invalidate_all(&self) {
@@ -1500,6 +1609,8 @@ impl ProcessManager {
         let dev_backend = Arc::new(DevBackend::new(pid, &space_hex, &pkg.app_id));
 
         let granted_caps: BTreeSet<String> = pkg.approved_capabilities.iter().cloned().collect();
+        validate_capability_mutual_exclusion(&granted_caps)
+            .map_err(|_| VfsError::PermissionDenied)?;
         let ns = Arc::new(Namespace::new());
 
         if granted_caps.contains(CAP_WM) || granted_caps.contains(CAP_SHELL_EXEC) {
@@ -1635,15 +1746,13 @@ impl ProcessManager {
             format!("app:{}", pkg.app_id),
         )?;
 
-        if let Some(default_space) = space
-            && domain_kind == DomainKind::Space
-        {
+        if !pkg.approved_mounts.is_empty() && self.space_is_ready(context_space).await {
             let space_backend = Arc::new(SpaceVfsBackend::for_space(
                 Arc::clone(&self.fabric),
-                default_space,
+                context_space,
             ));
             for mut m in pkg.approved_mounts {
-                m.writable = m.writable && can_write_space;
+                m.writable = m.writable && can_write_context;
                 let mp = validate_app_mount_point(&m.mount_point)?;
                 let requested_sub = VfsPath::parse(&m.space_subpath)?;
                 let anchored_sub = anchor_files_subpath(&requested_sub)?;
@@ -1668,6 +1777,47 @@ impl ProcessManager {
             }
         }
 
+        if let Some(cross_mode) = CrossSpaceMountMode::from_caps(&granted_caps) {
+            let partition = VfsPath::parse(cross_mode.partition_path())?;
+            let ready_spaces = self.list_ready_root_spaces_with_access().await?;
+            for (sp, files_w, apps_w) in ready_spaces {
+                let writable = match cross_mode {
+                    CrossSpaceMountMode::Files => files_w,
+                    CrossSpaceMountMode::Apps => apps_w,
+                };
+                let sp_hex = hex::encode(sp.as_bytes());
+                let mp_str = format!("/spaces/{sp_hex}");
+                let mp = VfsPath::parse(&mp_str)?;
+                let space_backend = Arc::new(SpaceVfsBackend::for_space(
+                    Arc::clone(&self.fabric),
+                    sp,
+                ));
+                let sub: Arc<dyn VfsBackend> = if writable {
+                    Arc::new(SubtreeBackend::new(
+                        Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
+                        partition.clone(),
+                    ))
+                } else {
+                    Arc::new(ReadOnlyBackend::new(Arc::new(SubtreeBackend::new(
+                        Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
+                        partition.clone(),
+                    ))))
+                };
+                ns.bind(
+                    mp,
+                    sub,
+                    writable,
+                    format!("{}:{sp_hex}", cross_mode.label_prefix()),
+                )?;
+                effective_mounts.push(BoundSpaceMount {
+                    backend: space_backend,
+                    mount_point: mp_str,
+                    space_subpath: cross_mode.partition_path().to_owned(),
+                    writable,
+                });
+            }
+        }
+
         let entry_path = VfsPath::parse("/app")?.join(&pkg.manifest.entry)?;
         let entry_bytes = ns.read(&entry_path).await?;
         let entry_html = String::from_utf8(entry_bytes)
@@ -1685,11 +1835,7 @@ impl ProcessManager {
             package_ref,
             package_revision_hex: pkg.tree_hash_hex.clone(),
             unit_id,
-            space: if domain_kind == DomainKind::Space {
-                space
-            } else {
-                Some(context_space)
-            },
+            space: Some(context_space),
             source_space: pkg.source_space,
             app_id: pkg.app_id.clone(),
             name: pkg.manifest.name.clone(),
@@ -1734,11 +1880,6 @@ impl ProcessManager {
         Ok((proc_arc, launched))
     }
 
-    pub async fn sync_personal_state(&self) -> Result<(), VfsError> {
-        let _guard = self.registry_lock.lock().await;
-        self.reconcile_personal_cached().await
-    }
-
     pub fn ensure_workbench(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
         if proc_ref.has_capability(CAP_WM) && proc_ref.has_capability(CAP_COMPOSITOR) {
@@ -1758,7 +1899,7 @@ impl ProcessManager {
     }
 
     /// Spawns the global Session Workbench (`com.noosalt.surface.workbench@1`) bound to the
-    /// account's personal Home domain (or local-only `/var` cold-start if Home is not yet synced,
+    /// account's default personal volume (or local-only `/var` cold-start if not yet synced,
     /// NEVER creating a duplicate personal root domain).
     ///
     /// Device-local contract bindings are honored only in `SessionGraphical`; `SessionRescue`
@@ -1772,26 +1913,17 @@ impl ProcessManager {
         };
 
         let _guard = self.registry_lock.lock().await;
-        if !rescue_mode {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort personal bookmark reconciliation before workbench launch"
-            )]
-            let _ = self.reconcile_personal_cached().await;
-        }
         let (mut resolved, target_unit_id) = if rescue_mode {
             (
                 resolve_builtin_package(&self.sys, PKG_WORKBENCH).await?,
                 None,
             )
         } else if let Some(home) = ready_home {
-            let bindings = list_bindings(&self.fabric, &self.local_fs, home).await?;
+            let bindings = list_bindings(&self.local_fs, home).await?;
             if let Some(binding) = resolve_contract_binding(&bindings, CONTRACT_SURFACE_WORKBENCH) {
                 match resolve_runnable_package(
-                    &self.fabric,
                     &self.sys,
                     &self.local_fs,
-                    &self.catalog_cache,
                     home,
                     binding.target_source_space_hex.as_deref(),
                     &binding.target_package_id,
@@ -1905,20 +2037,11 @@ impl ProcessManager {
         };
 
         let _guard = self.registry_lock.lock().await;
-        if !wb.safe_mode {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort personal bookmark reconciliation before instance launch"
-            )]
-            let _ = self.reconcile_personal_cached().await;
-        }
         let mut resolved = match resolved_space {
             Some(sp) => {
                 resolve_runnable_package(
-                    &self.fabric,
                     &self.sys,
                     &self.local_fs,
-                    &self.catalog_cache,
                     sp,
                     source_space_hex,
                     app_id,
@@ -2270,14 +2393,9 @@ impl ProcessManager {
         let desktop_space = desktop.require_space()?;
         let can_write = self.space_is_writable(desktop_space).await?;
         let _guard = self.registry_lock.lock().await;
-        if !desktop.safe_mode {
-            self.reconcile_personal_cached().await?;
-        }
         let mut resolved = resolve_runnable_package(
-            &self.fabric,
             &self.sys,
             &self.local_fs,
-            &self.catalog_cache,
             desktop_space,
             source_space_hex,
             app_id,
@@ -2317,7 +2435,6 @@ impl ProcessManager {
         &self,
         space: SpaceId,
     ) -> Result<Vec<PackageSummary>, VfsError> {
-        self.reconcile_personal_cached().await?;
         list_installed_packages(&self.sys, &self.local_fs, space).await
     }
 
@@ -2338,58 +2455,42 @@ impl ProcessManager {
             .await
     }
 
-    pub async fn list_catalog_packages(
-        &self,
-        space: SpaceId,
-    ) -> Result<Vec<PackageSummary>, VfsError> {
-        let _guard = self.registry_lock.lock().await;
-        self.reconcile_personal_cached().await?;
-        list_catalog_packages(
-            &self.fabric,
-            &self.sys,
-            &self.local_fs,
-            &self.catalog_cache,
-            space,
-        )
-        .await
-    }
-
-    pub async fn list_catalog_packages_for_pid(
-        &self,
-        pid: u64,
-    ) -> Result<Vec<PackageSummary>, VfsError> {
-        let proc_ref = self.ensure_pkg_read(pid)?;
-        self.list_catalog_packages(proc_ref.require_space()?).await
-    }
-
-    pub async fn inspect_catalog_package(
+    pub async fn inspect_source_package(
         &self,
         space: SpaceId,
         source_space_hex: Option<&str>,
-        app_id: &str,
+        source_path: &str,
     ) -> Result<PackageSummary, VfsError> {
         let _guard = self.registry_lock.lock().await;
-        self.reconcile_personal_cached().await?;
-        inspect_catalog_package(
+        inspect_source_package(
             &self.fabric,
             &self.sys,
             &self.local_fs,
-            &self.catalog_cache,
             space,
             source_space_hex,
-            app_id,
+            source_path,
         )
         .await
     }
 
-    pub async fn inspect_catalog_package_for_pid(
+    pub async fn inspect_source_package_for_pid(
         &self,
         pid: u64,
         source_space_hex: Option<&str>,
-        app_id: &str,
+        source_path: &str,
     ) -> Result<PackageSummary, VfsError> {
         let proc_ref = self.ensure_pkg_read(pid)?;
-        self.inspect_catalog_package(proc_ref.require_space()?, source_space_hex, app_id)
+        let own_space = proc_ref.require_space()?;
+        if let Some(raw_src) = source_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            let src_space = parse_space_id_hex(raw_src)?;
+            if src_space != own_space
+                && !(proc_ref.has_capability(CAP_SPACES_MOUNT_APPS)
+                    || proc_ref.has_capability(CAP_PKG_MANAGE))
+            {
+                return Err(VfsError::PermissionDenied);
+            }
+        }
+        self.inspect_source_package(own_space, source_space_hex, source_path)
             .await
     }
 
@@ -2397,20 +2498,20 @@ impl ProcessManager {
         clippy::too_many_arguments,
         reason = "explicit API/protocol parameters match bridge or workflow call contract"
     )]
-    pub async fn install_or_update_package(
+    pub async fn install_from_source(
         &self,
         target_space: SpaceId,
         source_space: Option<SpaceId>,
-        app_id: &str,
+        source_path: &str,
         approved_mounts: Vec<ApprovedMount>,
         approved_capabilities: Vec<String>,
         availability: PackageAvailabilityScope,
         installed_at_ms: u64,
     ) -> Result<PackageInstallOutcome, VfsError> {
-        Box::pin(self.install_or_update_package_checked(
+        Box::pin(self.install_from_source_checked(
             target_space,
             source_space,
-            app_id,
+            source_path,
             approved_mounts,
             approved_capabilities,
             availability,
@@ -2424,11 +2525,11 @@ impl ProcessManager {
         clippy::too_many_arguments,
         reason = "explicit API/protocol parameters match bridge or workflow call contract"
     )]
-    pub async fn install_or_update_package_checked(
+    pub async fn install_from_source_checked(
         &self,
         target_space: SpaceId,
         source_space: Option<SpaceId>,
-        app_id: &str,
+        source_path: &str,
         approved_mounts: Vec<ApprovedMount>,
         approved_capabilities: Vec<String>,
         availability: PackageAvailabilityScope,
@@ -2436,16 +2537,15 @@ impl ProcessManager {
         expected_source_hash_hex: Option<&str>,
     ) -> Result<PackageInstallOutcome, VfsError> {
         let src_space = source_space.unwrap_or(target_space);
+        let (_, app_id) = parse_source_package_path(source_path)?;
         let _guard = self.registry_lock.lock().await;
-        self.reconcile_personal_cached().await?;
-        let summary = Box::pin(install_or_update_package(
+        let summary = Box::pin(install_from_source(
             &self.fabric,
             &self.sys,
             &self.local_fs,
-            &self.catalog_cache,
             target_space,
             src_space,
-            app_id,
+            source_path,
             approved_mounts,
             approved_capabilities,
             availability,
@@ -2453,8 +2553,7 @@ impl ProcessManager {
             expected_source_hash_hex,
         ))
         .await?;
-        self.registry_generation.fetch_add(1, Ordering::AcqRel);
-        let killed_pids = self.kill_processes_for_package(Some(src_space), app_id)?;
+        let killed_pids = self.kill_processes_for_package(Some(src_space), &app_id)?;
         Ok(PackageInstallOutcome {
             summary,
             killed_pids,
@@ -2465,11 +2564,11 @@ impl ProcessManager {
         clippy::too_many_arguments,
         reason = "explicit API/protocol parameters match bridge or workflow call contract"
     )]
-    pub async fn install_or_update_package_for_pid(
+    pub async fn install_from_source_for_pid(
         &self,
         pid: u64,
         source_space_hex: Option<&str>,
-        app_id: &str,
+        source_path: &str,
         approved_mounts: Vec<ApprovedMount>,
         approved_capabilities: Vec<String>,
         availability: PackageAvailabilityScope,
@@ -2482,15 +2581,69 @@ impl ProcessManager {
             Some(raw) => Some(parse_space_id_hex(raw)?),
             None => None,
         };
-        Box::pin(self.install_or_update_package_checked(
+        Box::pin(self.install_from_source_checked(
             target_space,
             source_space,
-            app_id,
+            source_path,
             approved_mounts,
             approved_capabilities,
             availability,
             installed_at_ms,
             expected_source_hash_hex,
+        ))
+        .await
+    }
+
+    pub async fn update_if_not_expanded(
+        &self,
+        target_space: SpaceId,
+        source_space: Option<SpaceId>,
+        source_path: &str,
+        installed_at_ms: u64,
+    ) -> Result<PackageUpdateOutcome, VfsError> {
+        let src_space = source_space.unwrap_or(target_space);
+        let (_, app_id) = parse_source_package_path(source_path)?;
+        let _guard = self.registry_lock.lock().await;
+        let outcome = Box::pin(update_if_not_expanded(
+            &self.fabric,
+            &self.local_fs,
+            target_space,
+            src_space,
+            source_path,
+            installed_at_ms,
+        ))
+        .await?;
+        let killed_pids = match &outcome {
+            UpdateIfNotExpandedOutcome::Updated(_) => {
+                self.kill_processes_for_package(Some(src_space), &app_id)?
+            }
+            UpdateIfNotExpandedOutcome::Unchanged(_)
+            | UpdateIfNotExpandedOutcome::ReapprovalRequired(_) => Vec::new(),
+        };
+        Ok(PackageUpdateOutcome {
+            outcome,
+            killed_pids,
+        })
+    }
+
+    pub async fn update_if_not_expanded_for_pid(
+        &self,
+        pid: u64,
+        source_space_hex: Option<&str>,
+        source_path: &str,
+        installed_at_ms: u64,
+    ) -> Result<PackageUpdateOutcome, VfsError> {
+        let proc_ref = self.ensure_pkg_manage(pid)?;
+        let target_space = proc_ref.require_space()?;
+        let source_space = match source_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(parse_space_id_hex(raw)?),
+            None => None,
+        };
+        Box::pin(self.update_if_not_expanded(
+            target_space,
+            source_space,
+            source_path,
+            installed_at_ms,
         ))
         .await
     }
@@ -2501,29 +2654,15 @@ impl ProcessManager {
         app_id: &str,
     ) -> Result<PackageUninstallOutcome, VfsError> {
         let _guard = self.registry_lock.lock().await;
-        self.reconcile_personal_cached().await?;
-        let removed =
-            uninstall_package(&self.fabric, &self.local_fs, source_space, app_id, 0).await?;
+        let removed = uninstall_package(&self.local_fs, source_space, app_id).await?;
         let mut killed_pids = Vec::new();
         if removed {
-            self.registry_generation.fetch_add(1, Ordering::AcqRel);
             let source_hex = hex::encode(source_space.as_bytes());
-            purge_all_space_bindings_for_package(
-                &self.fabric,
-                &self.local_fs,
-                app_id,
-                Some(&source_hex),
-            )
-            .await?;
+            purge_all_space_bindings_for_package(&self.local_fs, app_id, Some(&source_hex)).await?;
             if !is_package_installed_in_any_space(&self.local_fs, Some(&source_hex), app_id).await?
             {
-                purge_global_bindings_for_package(
-                    &self.fabric,
-                    &self.local_fs,
-                    app_id,
-                    Some(&source_hex),
-                )
-                .await?;
+                purge_global_bindings_for_package(&self.local_fs, app_id, Some(&source_hex))
+                    .await?;
             }
             killed_pids = self.kill_processes_for_package(Some(source_space), app_id)?;
         }
@@ -2575,7 +2714,7 @@ impl ProcessManager {
 
     pub async fn list_bindings(&self, space: SpaceId) -> Result<Vec<BindingEntry>, VfsError> {
         let _guard = self.registry_lock.lock().await;
-        list_bindings(&self.fabric, &self.local_fs, space).await
+        list_bindings(&self.local_fs, space).await
     }
 
     pub async fn list_bindings_for_pid(&self, pid: u64) -> Result<Vec<BindingEntry>, VfsError> {
@@ -2590,9 +2729,9 @@ impl ProcessManager {
         clippy::too_many_arguments,
         reason = "explicit API/protocol parameters match bridge or workflow call contract"
     )]
-    pub async fn set_binding_for_pid(
+    async fn validate_and_set_binding(
         &self,
-        pid: u64,
+        proc_space: SpaceId,
         scope: BindingScope,
         match_kind: BindingMatchKind,
         key: &str,
@@ -2600,8 +2739,6 @@ impl ProcessManager {
         target_source_space_hex: Option<String>,
         target_unit_id: Option<String>,
     ) -> Result<(), VfsError> {
-        let proc_ref = self.ensure_bindings_manage(pid)?;
-        let proc_space = proc_ref.require_space()?;
         validate_package_id(target_package_id)?;
         let _guard = self.registry_lock.lock().await;
         let installed = self.list_installed_unlocked(proc_space).await?;
@@ -2651,7 +2788,6 @@ impl ProcessManager {
         }
         let resolved_src_hex = pkg.source_space_hex.clone();
         set_binding(
-            &self.fabric,
             &self.local_fs,
             proc_space,
             scope,
@@ -2659,6 +2795,69 @@ impl ProcessManager {
             key,
             target_package_id,
             resolved_src_hex,
+            target_unit_id,
+        )
+        .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    )]
+    pub async fn set_binding_for_pid(
+        &self,
+        pid: u64,
+        scope: BindingScope,
+        match_kind: BindingMatchKind,
+        key: &str,
+        target_package_id: &str,
+        target_source_space_hex: Option<String>,
+        target_unit_id: Option<String>,
+    ) -> Result<(), VfsError> {
+        let proc_ref = self.ensure_bindings_manage(pid)?;
+        if is_local_only_binding(match_kind, key) {
+            return Err(VfsError::PermissionDenied);
+        }
+        self.validate_and_set_binding(
+            proc_ref.require_space()?,
+            scope,
+            match_kind,
+            key,
+            target_package_id,
+            target_source_space_hex,
+            target_unit_id,
+        )
+        .await
+    }
+
+    /// Trusted host-only operation for modifying device-local privileged surface contracts
+    /// (`com.noosalt.surface.workbench@1`, `com.noosalt.surface.files@1`) after explicit native
+    /// user confirmation. Ordinary user-space `set_binding_for_pid` always denies these keys.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    )]
+    pub async fn set_privileged_contract_binding(
+        &self,
+        space: SpaceId,
+        scope: BindingScope,
+        contract: &str,
+        target_package_id: &str,
+        target_source_space_hex: Option<String>,
+        target_unit_id: Option<String>,
+    ) -> Result<(), VfsError> {
+        if !is_local_only_binding(BindingMatchKind::Contract, contract) {
+            return Err(VfsError::InvalidInput(format!(
+                "contract '{contract}' is not a privileged local-only surface contract"
+            )));
+        }
+        self.validate_and_set_binding(
+            space,
+            scope,
+            BindingMatchKind::Contract,
+            contract,
+            target_package_id,
+            target_source_space_hex,
             target_unit_id,
         )
         .await
@@ -2672,7 +2871,7 @@ impl ProcessManager {
         key: &str,
     ) -> Result<(), VfsError> {
         let _guard = self.registry_lock.lock().await;
-        clear_binding(&self.fabric, &self.local_fs, space, scope, match_kind, key).await
+        clear_binding(&self.local_fs, space, scope, match_kind, key).await
     }
 
     pub async fn clear_binding_for_pid(
@@ -2683,6 +2882,9 @@ impl ProcessManager {
         key: &str,
     ) -> Result<(), VfsError> {
         let proc_ref = self.ensure_bindings_manage(pid)?;
+        if is_local_only_binding(match_kind, key) {
+            return Err(VfsError::PermissionDenied);
+        }
         self.clear_binding(proc_ref.require_space()?, scope, match_kind, key)
             .await
     }
@@ -2696,21 +2898,24 @@ impl ProcessManager {
         writable: bool,
     ) -> Result<Vec<MountInfo>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if proc_ref.domain_kind == DomainKind::Space
-            && let Some(own_space) = proc_ref.space
-            && own_space != target_space
-        {
+        let info = self
+            .fabric
+            .domain_info(target_space.default_domain())
+            .await
+            .map_err(map_fabric_err)?
+            .ok_or(VfsError::NotFound)?;
+        if info.parent_domain.is_some() || info.local_role.is_none() || info.parent_access_blocked {
             return Err(VfsError::PermissionDenied);
         }
-        if proc_ref.domain_kind == DomainKind::Home
-            && target_space == SpaceId::personal(proc_ref.actor)
-        {
-            return Err(VfsError::PermissionDenied);
-        }
-        let can_write = self.space_is_writable(target_space).await?;
+        let can_write = !info.frozen && matches!(info.local_role, Some(role) if role.can_edit());
         let effective_writable = writable && can_write;
-        let mp = if proc_ref.domain_kind == DomainKind::Home && mount_point.starts_with("/ctx/") {
-            VfsPath::parse(mount_point)?
+        let mp = if mount_point.starts_with("/ctx/") {
+            let parsed = VfsPath::parse(mount_point)?;
+            let ctx_root = VfsPath::parse("/ctx")?;
+            match parsed.strip_prefix(&ctx_root) {
+                Some(rel) if !rel.is_root() => parsed,
+                _ => return Err(VfsError::PermissionDenied),
+            }
         } else {
             validate_app_mount_point(mount_point)?
         };
@@ -2776,8 +2981,13 @@ impl ProcessManager {
         mount_point: &str,
     ) -> Result<Vec<MountInfo>, VfsError> {
         let proc_ref = self.process(pid)?;
-        let mp = if proc_ref.domain_kind == DomainKind::Home && mount_point.starts_with("/ctx/") {
-            VfsPath::parse(mount_point)?
+        let mp = if mount_point.starts_with("/ctx/") {
+            let parsed = VfsPath::parse(mount_point)?;
+            let ctx_root = VfsPath::parse("/ctx")?;
+            match parsed.strip_prefix(&ctx_root) {
+                Some(rel) if !rel.is_root() => parsed,
+                _ => return Err(VfsError::PermissionDenied),
+            }
         } else {
             validate_app_mount_point(mount_point)?
         };
@@ -2924,7 +3134,7 @@ impl ProcessManager {
         raw_path: &str,
         raw_action: &str,
         force_chooser: bool,
-    ) -> Result<(OpenResolution, VfsPath, ResolvedCallerSource, bool), VfsError> {
+    ) -> Result<(OpenResolution, VfsPath, ResolvedCallerSource, SpaceId, bool), VfsError> {
         if !caller.has_capability(CAP_INTENT_OPEN) {
             return Err(VfsError::PermissionDenied);
         }
@@ -2945,8 +3155,24 @@ impl ProcessManager {
         }
         let file_name = vfs_path.file_name().ok_or(VfsError::InvalidPath)?;
         let source = caller.resolve_caller_source(&vfs_path)?;
-        let caller_space = caller.require_space()?;
-        let space_writable = self.space_is_writable(caller_space).await?;
+        let target_space = match &source {
+            ResolvedCallerSource::Space { space_backend, .. } => {
+                let dom = space_backend.domain();
+                match self
+                    .fabric
+                    .domain_info(dom)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|info| info.parent_domain)
+                {
+                    Some(parent) => SpaceId::from_domain(parent),
+                    None => SpaceId::from_domain(dom),
+                }
+            }
+            ResolvedCallerSource::NonSpace { .. } => caller.require_space()?,
+        };
+        let space_writable = self.space_is_writable(target_space).await?;
         let source_writable = match &source {
             ResolvedCallerSource::Space { writable, .. } => *writable && space_writable,
             ResolvedCallerSource::NonSpace { writable, .. } => *writable,
@@ -2963,8 +3189,8 @@ impl ProcessManager {
             };
             sniff_content_type(file_name, &prefix_bytes)
         };
-        let installed = self.list_installed_unlocked(caller_space).await?;
-        let bindings = list_bindings(&self.fabric, &self.local_fs, caller_space).await?;
+        let installed = self.list_installed_unlocked(target_space).await?;
+        let bindings = list_bindings(&self.local_fs, target_space).await?;
 
         let resolution = resolve_open_candidates(
             &installed,
@@ -2978,7 +3204,7 @@ impl ProcessManager {
                 force_chooser,
             },
         );
-        Ok((resolution, vfs_path, source, space_writable))
+        Ok((resolution, vfs_path, source, target_space, space_writable))
     }
 
     pub async fn resolve_open(
@@ -2990,7 +3216,7 @@ impl ProcessManager {
     ) -> Result<OpenResolution, VfsError> {
         let caller = self.process(caller_pid)?;
         let _guard = self.registry_lock.lock().await;
-        let (resolution, _, _, _) = self
+        let (resolution, _, _, _, _) = self
             .resolve_open_inner(&caller, raw_path, raw_action, force_chooser)
             .await?;
         Ok(resolution)
@@ -3017,12 +3243,6 @@ impl ProcessManager {
         }
         let caller_space = caller.require_space()?;
         let is_session_workbench = desktop.has_capability(CAP_COMPOSITOR);
-        if !is_session_workbench {
-            let desktop_space = desktop.require_space()?;
-            if caller_space != desktop_space {
-                return Err(VfsError::PermissionDenied);
-            }
-        }
         if save_binding.is_some()
             && !(desktop.has_capability(CAP_BINDINGS_MANAGE)
                 || caller.has_capability(CAP_BINDINGS_MANAGE))
@@ -3031,8 +3251,14 @@ impl ProcessManager {
         }
 
         let _guard = self.registry_lock.lock().await;
-        let (resolution, vfs_path, source, can_write) =
+        let (resolution, vfs_path, source, target_space, can_write) =
             Box::pin(self.resolve_open_inner(&caller, raw_path, raw_action, true)).await?;
+        if !is_session_workbench {
+            let desktop_space = desktop.require_space()?;
+            if caller_space != desktop_space && target_space != desktop_space {
+                return Err(VfsError::PermissionDenied);
+            }
+        }
         if matches!(resolution.decision, OpenDecision::NoHandler) {
             return Err(VfsError::NotFound);
         }
@@ -3052,7 +3278,7 @@ impl ProcessManager {
         } else if req_src.is_some() || matching_cands.len() == 1 {
             matching_cands[0].clone()
         } else {
-            let cur_hex = hex::encode(caller_space.as_bytes());
+            let cur_hex = hex::encode(target_space.as_bytes());
             if let Some(pref) = matching_cands
                 .iter()
                 .find(|c| c.built_in || c.source_space_hex.as_deref() == Some(cur_hex.as_str()))
@@ -3092,9 +3318,8 @@ impl ProcessManager {
                 }
             };
             Box::pin(set_binding(
-                &self.fabric,
                 &self.local_fs,
-                caller_space,
+                target_space,
                 scope,
                 actual_kind,
                 &key,
@@ -3108,11 +3333,9 @@ impl ProcessManager {
         let file_name = vfs_path.file_segment().ok_or(VfsError::InvalidPath)?;
 
         let mut resolved_pkg = Box::pin(resolve_runnable_package(
-            &self.fabric,
             &self.sys,
             &self.local_fs,
-            &self.catalog_cache,
-            caller_space,
+            target_space,
             chosen_cand.source_space_hex.as_deref(),
             target_app_id,
             desktop.safe_mode,
@@ -3158,7 +3381,7 @@ impl ProcessManager {
             };
             if let Some((existing_proc, existing_target)) = self.find_existing_open_file(
                 desktop_pid,
-                caller_space,
+                target_space,
                 target_app_id,
                 resolved_source_space,
                 target_ref,
@@ -3177,7 +3400,7 @@ impl ProcessManager {
         if launch_type == LaunchType::Singleton
             && let Some(existing_proc) = self.find_running_child(
                 desktop_pid,
-                caller_space,
+                target_space,
                 target_app_id,
                 resolved_source_space,
             )?
@@ -3223,7 +3446,7 @@ impl ProcessManager {
         let title = resolved_pkg.manifest.name.clone();
         let app_id_owned = resolved_pkg.app_id.clone();
         let (target_proc, mut launched) = Box::pin(self.build_and_register_process(
-            Some(caller_space),
+            Some(target_space),
             resolved_pkg,
             SpawnProcessOptions {
                 ppid: Some(desktop_pid),
@@ -3258,10 +3481,16 @@ impl ProcessManager {
             None
         };
         if let Ok(mut guard) = self.instances.write() {
+            let reg_space_hex = hex::encode(
+                target_proc
+                    .space
+                    .unwrap_or(target_space)
+                    .as_bytes(),
+            );
             let _ = guard.register_new_running(
                 launched.pid,
-                hex::encode(caller_space.as_bytes()),
-                DomainKind::Space,
+                reg_space_hex,
+                target_proc.domain_kind,
                 &pkg_ref,
                 app_id_owned,
                 unit_id,
@@ -3486,6 +3715,17 @@ impl ProcessManager {
             return Err(VfsError::PermissionDenied);
         }
         Ok(proc_ref)
+    }
+
+    /// Authoritative kernel guard for external member invitations: requires `CAP_MEMBERS_MANAGE`
+    /// and unconditionally forbids inviting external members into the actor's default personal volume.
+    pub fn ensure_invitable_space(&self, pid: u64) -> Result<SpaceId, VfsError> {
+        let proc_ref = self.ensure_members_manage(pid)?;
+        let space = proc_ref.require_space()?;
+        if space == SpaceId::personal(proc_ref.actor) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(space)
     }
 
     /// `:manage` does NOT implicitly grant `:read`; callers needing both must declare both.
@@ -3757,7 +3997,6 @@ impl ProcessManager {
     ) -> Result<Vec<UnitTriggerMatch>, VfsError> {
         let sources = {
             let _guard = self.registry_lock.lock().await;
-            self.reconcile_personal_cached().await?;
             list_installed_unit_sources(&self.sys, &self.local_fs, space).await?
         };
         let mut out = Vec::new();
@@ -3802,7 +4041,6 @@ impl ProcessManager {
         };
         let sources = {
             let _guard = self.registry_lock.lock().await;
-            self.reconcile_personal_cached().await?;
             list_installed_unit_sources(&self.sys, &self.local_fs, space).await?
         };
         let mut out = Vec::new();
@@ -3896,12 +4134,9 @@ impl ProcessManager {
         unit_id_trimmed: &str,
     ) -> Result<(ResolvedRunnablePackage, UnitSpec, bool), VfsError> {
         let can_write = self.space_is_writable(space).await?;
-        self.reconcile_personal_cached().await?;
         let mut resolved = resolve_runnable_package(
-            &self.fabric,
             &self.sys,
             &self.local_fs,
-            &self.catalog_cache,
             space,
             source_space_hex,
             app_id,

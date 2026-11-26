@@ -21,8 +21,7 @@ use space_os::runtime_services::manifest::{
     CONTRACT_SURFACE_WORKBENCH, PKG_WORKBENCH, PackageRef,
 };
 use space_os::runtime_services::model::HttpHostPolicyDecision;
-use space_os::runtime_services::package::PackageAvailabilityScope;
-use space_os::runtime_services::personal::PERSONAL_PKG_BOOKMARKS_PATH;
+use space_os::runtime_services::package::{PackageAvailabilityScope, UpdateIfNotExpandedOutcome};
 use space_os::runtime_services::process::{ProcessManager, TargetKind};
 use space_os::runtime_services::sys_tree::SysTree;
 use space_os::vfs::SpaceVfsBackend;
@@ -375,7 +374,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
     let caps = vec![CAP_NET_HTTP.to_owned(), CAP_SERVICE_BACKGROUND.to_owned()];
     alice
         .pm
-        .install_or_update_package(
+        .install_from_source(
             space_a,
             Some(space_a),
             app_id,
@@ -388,7 +387,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
         .expect("alice install A");
     alice
         .pm
-        .install_or_update_package(
+        .install_from_source(
             space_b,
             Some(space_b),
             app_id,
@@ -400,7 +399,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
         .await
         .expect("alice install B");
     bob.pm
-        .install_or_update_package(
+        .install_from_source(
             space_a,
             Some(space_a),
             app_id,
@@ -644,7 +643,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
     .await;
     alice
         .pm
-        .install_or_update_package(
+        .install_from_source(
             space_a,
             Some(space_a),
             app_id,
@@ -752,7 +751,7 @@ async fn five_partition_write_policy_jail_and_deterministic_conflict_merge_with_
     .await;
     alice
         .pm
-        .install_or_update_package(
+        .install_from_source(
             space,
             Some(space),
             files_app_id,
@@ -1033,8 +1032,8 @@ async fn five_partition_write_policy_jail_and_deterministic_conflict_merge_with_
     );
 }
 
-/// Verifies strict package.json validation rules and permission-set hash expansion blocking
-/// during Personal Space bookmark reconciliation.
+/// Verifies strict package.json validation rules and permission-set expansion blocking
+/// during `update_if_not_expanded`.
 #[tokio::test]
 async fn package_json_validation_and_permission_hash_expansion_guard() {
     // 1. Unknown field rejection (deny_unknown_fields).
@@ -1227,7 +1226,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         .is_err()
     );
 
-    // 6. Permission-set hash expansion blocks silent Personal Space bookmark auto-update!
+    // 6. Permission-set expansion requires re-approval in `update_if_not_expanded`.
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(103, 1_760_000_000_000));
     let h = boot_harness(&hub, env, 30, 130, 30).await;
@@ -1263,7 +1262,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     )
     .await;
     let v1_out =
-        h.pm.install_or_update_package(
+        h.pm.install_from_source(
             team,
             Some(team),
             app_id,
@@ -1276,7 +1275,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         .expect("install v1");
     let v1_hash = v1_out.summary.installed_hash_hex.expect("v1 hash");
 
-    // Now v2 adds a new HTTP host (`evil.example.com`) -> permission_set_hash changes!
+    // Now v2 adds a new HTTP host (`evil.example.com`) -> permission surface widens!
     let pkg_v2 = serde_json::json!({
         "name": app_id,
         "version": "2.0.0",
@@ -1298,51 +1297,24 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     )
     .await;
     let v2_meta =
-        h.pm.inspect_catalog_package(team, None, app_id)
+        h.pm.inspect_source_package(team, None, app_id)
             .await
             .expect("inspect v2");
-    let v2_hash = v2_meta.source_hash_hex.expect("v2 hash");
-    let v2_manifest = AppManifest::parse_validated(pkg_v2.to_string().as_bytes(), app_id, false)
-        .expect("parse v2");
+    assert_ne!(v2_meta.source_hash_hex.as_deref(), Some(v1_hash.as_str()));
 
-    // Push a Personal Space bookmark advertising v2 with expanded hosts.
-    let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), personal);
-    let team_hex = hex::encode(team.as_bytes());
-    let bm_doc = serde_json::json!({
-        "schema_version": 1,
-        "packages": [{
-            "app_id": app_id,
-            "source_space_hex": team_hex,
-            "source_path": format!("/apps/{app_id}"),
-            "availability": "SpaceScoped",
-            "enabled_spaces": [team_hex],
-            "installed_hash_hex": v2_hash,
-            "permission_set_hash_hex": v2_manifest.compute_permission_set_hash(
-                &v2_hash,
-                &[CAP_NET_HTTP.to_owned()],
-                &[],
-            ),
-            "installed_at_ms": 1_000,
-            "updated_at_ms": 9_999,
-            "removed": false,
-            "approved_mounts": [],
-            "space_approved_mounts": {},
-            "approved_capabilities": [CAP_NET_HTTP],
-            "manifest": serde_json::to_value(&v2_manifest).expect("ser v2")
-        }]
-    });
-    personal_backend
-        .write(
-            &VfsPath::parse(PERSONAL_PKG_BOOKMARKS_PATH).expect("p"),
-            bm_doc.to_string().as_bytes(),
-        )
-        .await
-        .expect("write expanded bookmark");
-    h.pm.sync_personal_state()
-        .await
-        .expect("reconcile should not crash");
+    let update_out =
+        h.pm.update_if_not_expanded(team, Some(team), app_id, 2_000)
+            .await
+            .expect("update_if_not_expanded");
+    assert!(
+        matches!(
+            update_out.outcome,
+            UpdateIfNotExpandedOutcome::ReapprovalRequired(_)
+        ),
+        "update_if_not_expanded MUST require re-approval when HTTP hosts widen"
+    );
 
-    // Local device MUST stay pinned on v1_hash because permission_set_hash changed!
+    // Local device MUST stay pinned on v1_hash because permission surface widened!
     let installed = h.pm.list_installed_packages(team).await.expect("list");
     let p = installed
         .iter()
@@ -1351,54 +1323,9 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     assert_eq!(
         p.installed_hash_hex.as_deref(),
         Some(v1_hash.as_str()),
-        "reconcile_personal_packages MUST block automatic update when permission_set_hash changes"
+        "local package MUST stay pinned on v1 when re-approval is required"
     );
-
-    // 7. Spoofed Personal Space bookmark carrying unchanged v1 `bm.manifest` alongside expanded v2
-    //    `installed_hash_hex` MUST STILL be blocked because reconcile reads authoritative package.json!
-    let v1_manifest = AppManifest::parse_validated(pkg_v1.to_string().as_bytes(), app_id, false)
-        .expect("parse v1");
-    let spoofed_bm_doc = serde_json::json!({
-        "schema_version": 1,
-        "packages": [{
-            "app_id": app_id,
-            "source_space_hex": team_hex,
-            "source_path": format!("/apps/{app_id}"),
-            "availability": "SpaceScoped",
-            "enabled_spaces": [team_hex],
-            "installed_hash_hex": v2_hash,
-            "permission_set_hash_hex": v1_manifest.compute_permission_set_hash(
-                &v2_hash,
-                &[CAP_NET_HTTP.to_owned()],
-                &[],
-            ),
-            "installed_at_ms": 1_000,
-            "updated_at_ms": 19_999,
-            "removed": false,
-            "approved_mounts": [],
-            "space_approved_mounts": {},
-            "approved_capabilities": [CAP_NET_HTTP],
-            "manifest": serde_json::to_value(&v1_manifest).expect("ser v1")
-        }]
-    });
-    personal_backend
-        .write(
-            &VfsPath::parse(PERSONAL_PKG_BOOKMARKS_PATH).expect("p"),
-            spoofed_bm_doc.to_string().as_bytes(),
-        )
-        .await
-        .expect("write spoofed bookmark");
-    h.pm.sync_personal_state().await.expect("reconcile spoofed");
-    let installed_after_spoof = h.pm.list_installed_packages(team).await.expect("list");
-    let p_spoof = installed_after_spoof
-        .iter()
-        .find(|x| x.app_id == app_id)
-        .expect("installed");
-    assert_eq!(
-        p_spoof.installed_hash_hex.as_deref(),
-        Some(v1_hash.as_str()),
-        "spoofed Personal Space bookmark with stale v1 manifest MUST NOT bypass expansion guard"
-    );
+    let _ = personal;
 
     // 8. Per-unit has_expanded_permissions catches unit-level privilege shifts, exported flips,
     //    new privileged units, and widened contextMounts!

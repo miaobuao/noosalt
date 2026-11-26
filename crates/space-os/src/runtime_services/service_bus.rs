@@ -1781,7 +1781,7 @@ mod tests {
                 )
                 .await
                 .expect("write html");
-            pm.install_or_update_package(
+            pm.install_from_source(
                 space,
                 Some(space),
                 app_id,
@@ -2143,7 +2143,7 @@ mod tests {
             .spawn_workbench(TargetKind::SessionGraphical)
             .await
             .expect("workbench");
-        pm.install_or_update_package(
+        pm.install_from_source(
             space,
             Some(space),
             app_id,
@@ -2313,7 +2313,7 @@ mod tests {
             )
             .await
             .expect("write html");
-        pm.install_or_update_package(
+        pm.install_from_source(
             space,
             Some(space),
             app_watch_id,
@@ -2565,7 +2565,7 @@ mod tests {
                 )
                 .await
                 .expect("html");
-            pm.install_or_update_package(
+            pm.install_from_source(
                 space,
                 Some(space),
                 app_id,

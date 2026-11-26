@@ -542,7 +542,7 @@ export interface PackageSummary {
 
 export type PackageInstallResult =
   | { status: "cancelled" }
-  | { status: "installed"; summary: PackageSummary; killedPids: number[] };
+  | { status: "installed" | "updated"; summary: PackageSummary; killedPids: number[] };
 
 export type LaunchedProcessTransport =
   | { kind: "native"; launchUrl: string }
@@ -1155,14 +1155,16 @@ export interface NoosaltApi {
   };
   pkg: {
     listInstalled: (opts?: ListInstalledOptions) => Promise<PackageSummary[]>;
-    listCatalog: (opts?: CallOptions) => Promise<PackageSummary[]>;
-    inspect: (appId: string, opts?: PackageCallOptions) => Promise<PackageSummary>;
-    install: (
-      appId: string,
+    inspectSource: (
+      sourcePath: string,
+      opts?: PackageCallOptions,
+    ) => Promise<PackageSummary>;
+    installFromSource: (
+      sourcePath: string,
       opts?: PackageCallOptions,
     ) => Promise<PackageInstallResult>;
-    update: (
-      appId: string,
+    updateIfNotExpanded: (
+      sourcePath: string,
       opts?: PackageCallOptions,
     ) => Promise<PackageInstallResult>;
     uninstall: (

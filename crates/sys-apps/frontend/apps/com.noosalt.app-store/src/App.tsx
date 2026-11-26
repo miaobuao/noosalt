@@ -13,6 +13,7 @@ import {
   noosalt,
   type BindingEntry,
   type PackageSummary,
+  type VfsDirEntry,
 } from "@noosalt/sdk";
 import { useLocale } from "@noosalt/sdk-solid";
 import {
@@ -91,12 +92,8 @@ export function App() {
     setErrorMsg(detail ? `${dict().opError}: ${detail}` : dict().opError);
   }
 
-  const spacePkgs = createMemo(() =>
-    catalog().filter((p) => String(p.sourcePath || "").startsWith("/space")),
-  );
-  const sysPkgs = createMemo(() =>
-    catalog().filter((p) => !String(p.sourcePath || "").startsWith("/space")),
-  );
+  const spacePkgs = createMemo(() => catalog().filter((p) => !p.builtIn));
+  const sysPkgs = createMemo(() => catalog().filter((p) => p.builtIn));
   const updatePkgs = createMemo(() =>
     catalog().filter((p) => p.installStatus === "UpdateAvailable"),
   );
@@ -187,13 +184,51 @@ export function App() {
     ),
   );
 
+  async function discoverSourcePackages(): Promise<PackageSummary[]> {
+    const mounts = await noosalt.vfs.mounts();
+    const spaceMounts = (mounts || []).filter((m) =>
+      m.mountPoint.startsWith("/spaces/"),
+    );
+    const discovered: PackageSummary[] = [];
+    for (const mount of spaceMounts) {
+      const sourceSpaceHex = mount.mountPoint.slice("/spaces/".length);
+      if (!sourceSpaceHex || sourceSpaceHex.includes("/")) continue;
+      let entries: VfsDirEntry[] = [];
+      try {
+        entries = await noosalt.vfs.readdir(mount.mountPoint);
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (entry.kind !== "Directory") continue;
+        try {
+          const summary = await noosalt.pkg.inspectSource(entry.name, {
+            sourceSpaceHex,
+          });
+          discovered.push(summary);
+        } catch {
+          // Ignore non-package or invalid directories under /spaces/<spaceHex>.
+        }
+      }
+    }
+    return discovered;
+  }
+
   async function refreshAll() {
     try {
-      const [cat, bd] = await Promise.all([
-        noosalt.pkg.listCatalog(),
+      const [installed, discovered, bd] = await Promise.all([
+        noosalt.pkg.listInstalled(),
+        discoverSourcePackages(),
         noosalt.bindings.list(),
       ]);
-      setCatalog(cat || []);
+      const byKey = new Map<string, PackageSummary>();
+      for (const pkg of installed || []) {
+        byKey.set(packageKey(pkg), pkg);
+      }
+      for (const pkg of discovered) {
+        byKey.set(packageKey(pkg), pkg);
+      }
+      setCatalog(Array.from(byKey.values()));
       setBindings(bd || []);
     } catch (err) {
       reportError(err);
@@ -219,7 +254,7 @@ export function App() {
     if (pending.length === 0 || busy()) return;
     await runAction(async () => {
       for (const pkg of pending) {
-        await noosalt.pkg.update(
+        await noosalt.pkg.updateIfNotExpanded(
           pkg.appId,
           pkg.sourceSpaceHex ? { sourceSpaceHex: pkg.sourceSpaceHex } : undefined,
         );
@@ -276,7 +311,7 @@ export function App() {
     onSelect: (pkg: PackageSummary) => setSelectedPkgKey(packageKey(pkg)),
     onInstall: (id: string, sourceSpaceHex: string | null) => {
       void runAction(() =>
-        noosalt.pkg.install(
+        noosalt.pkg.installFromSource(
           id,
           sourceSpaceHex ? { sourceSpaceHex } : undefined,
         ),
@@ -284,7 +319,7 @@ export function App() {
     },
     onUpdate: (id: string, sourceSpaceHex: string | null) => {
       void runAction(() =>
-        noosalt.pkg.update(
+        noosalt.pkg.updateIfNotExpanded(
           id,
           sourceSpaceHex ? { sourceSpaceHex } : undefined,
         ),

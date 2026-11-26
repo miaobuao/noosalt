@@ -477,6 +477,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  PackageUpdateOutcomeDto dco_decode_package_update_outcome_dto(dynamic raw);
+
+  @protected
   PairingCandidateDto dco_decode_pairing_candidate_dto(dynamic raw);
 
   @protected
@@ -1194,6 +1197,11 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   PackageUninstallOutcomeDto sse_decode_package_uninstall_outcome_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PackageUpdateOutcomeDto sse_decode_package_update_outcome_dto(
     SseDeserializer deserializer,
   );
 
@@ -2105,6 +2113,12 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_package_uninstall_outcome_dto(
     PackageUninstallOutcomeDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_package_update_outcome_dto(
+    PackageUpdateOutcomeDto self,
     SseSerializer serializer,
   );
 
