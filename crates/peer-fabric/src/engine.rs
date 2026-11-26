@@ -2578,9 +2578,12 @@ impl FabricFacade for FabricNode {
                     .ok_or(FabricError::Unauthorized)?;
                 let candidate = match entry.state {
                     ApproverPairingState::Offered => None,
-                    ApproverPairingState::Verified { candidate }
-                    | ApproverPairingState::Approved { candidate, .. } => Some(candidate),
+                    ApproverPairingState::Verified { candidate } => Some(candidate),
                     ApproverPairingState::Rejected { candidate } => candidate,
+                    ApproverPairingState::Approving { .. }
+                    | ApproverPairingState::Approved { .. } => {
+                        return Err(FabricError::Unauthorized);
+                    }
                 };
                 entry.state = ApproverPairingState::Rejected { candidate };
                 entry.snapshot()

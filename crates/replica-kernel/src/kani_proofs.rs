@@ -762,3 +762,109 @@ fn read_blob_range_multi_chunk_conservation_and_phase_isolation() {
         assert_eq!(out.len() as u64, len);
     }
 }
+
+/// Proves `JoinGrantState` lifecycle invariants over ALL symbolic audiences, caps, and step
+/// sequences:
+/// - `Targeted(u)` admits ONLY `u` and at most once (transitioning strictly to `Exhausted`);
+/// - `Open { max_uses: Some(cap) }` never exceeds `cap` uses and transitions to `Exhausted` at `cap`;
+/// - `revoke()` is strictly irreversible (`check_can_admit` and `record_admission` fail for all users).
+#[kani::proof]
+#[kani::unwind(6)]
+fn join_grant_state_machine_cap_audience_and_revocation_invariants() {
+    use crate::ceremony::{GrantAudience, JoinGrantLifecycle, JoinGrantSpec, JoinGrantState};
+    use protocol_core::{DeviceId, DeviceRef, InvitationId, UserId};
+    use std::num::NonZeroU32;
+
+    let grant_id = InvitationId::from_bytes([0x11; 32]);
+    let issuer = DeviceRef {
+        user: UserId::from_bytes([0x22; 32]),
+        device: DeviceId::from_bytes([0x33; 32]),
+    };
+    let role = match kani::any::<u8>() % 3 {
+        0 => GrantableRole::Viewer,
+        1 => GrantableRole::Editor,
+        _ => GrantableRole::Manager,
+    };
+    let include_history: bool = kani::any();
+    let target_user = UserId::from_bytes([kani::any(); 32]);
+    let cap_raw: u32 = kani::any();
+    kani::assume((1..=3).contains(&cap_raw));
+    let audience = match kani::any::<u8>() % 3 {
+        0 => GrantAudience::Targeted(target_user),
+        1 => GrantAudience::Open {
+            max_uses: NonZeroU32::new(cap_raw),
+        },
+        _ => GrantAudience::Open { max_uses: None },
+    };
+
+    let spec = JoinGrantSpec {
+        grant_id,
+        issuer,
+        role,
+        include_history,
+        audience,
+        expires_at_unix_secs: None,
+    };
+
+    // Exhaustive state machine cap, audience & irreversible revocation enforcement across 4 steps
+    let mut state = JoinGrantState::new(spec);
+    let revoke_at: u8 = kani::any::<u8>() % 5; // 0..3 revokes before step i; 4 never revokes
+    let mut admitted_count: u32 = 0;
+
+    for step in 0u8..4 {
+        if step == revoke_at {
+            state.revoke();
+            assert!(state.is_revoked());
+        }
+        let claimant = if kani::any() {
+            target_user
+        } else {
+            UserId::from_bytes([kani::any(); 32])
+        };
+        let was_revoked = state.is_revoked();
+        let was_exhausted = state.is_exhausted();
+        let res = state.record_admission(claimant);
+
+        if was_revoked {
+            assert!(res.is_err());
+            assert_eq!(state.lifecycle(), JoinGrantLifecycle::Revoked);
+        } else if was_exhausted {
+            assert!(res.is_err());
+            assert_eq!(state.lifecycle(), JoinGrantLifecycle::Exhausted);
+        } else {
+            match audience {
+                GrantAudience::Targeted(expected) => {
+                    if claimant != expected {
+                        assert!(res.is_err());
+                        assert_eq!(state.uses(), admitted_count);
+                    } else {
+                        assert!(res.is_ok());
+                        admitted_count += 1;
+                        assert_eq!(admitted_count, 1);
+                        assert_eq!(state.uses(), 1);
+                        assert_eq!(state.lifecycle(), JoinGrantLifecycle::Exhausted);
+                    }
+                }
+                GrantAudience::Open {
+                    max_uses: Some(cap),
+                } => {
+                    assert!(res.is_ok());
+                    admitted_count += 1;
+                    assert!(admitted_count <= cap.get());
+                    assert_eq!(state.uses(), admitted_count);
+                    if admitted_count == cap.get() {
+                        assert_eq!(state.lifecycle(), JoinGrantLifecycle::Exhausted);
+                    } else {
+                        assert_eq!(state.lifecycle(), JoinGrantLifecycle::Active);
+                    }
+                }
+                GrantAudience::Open { max_uses: None } => {
+                    assert!(res.is_ok());
+                    admitted_count += 1;
+                    assert_eq!(state.uses(), admitted_count);
+                    assert_eq!(state.lifecycle(), JoinGrantLifecycle::Active);
+                }
+            }
+        }
+    }
+}

@@ -408,9 +408,20 @@ pub fn project_file_history(records: &[OpenedRecord]) -> Vec<FileVersionView> {
 pub fn project_file(records: &[OpenedRecord]) -> FileProjection {
     let heights = compute_dag_heights(records);
     let mut consumed: BTreeSet<RecordId> = BTreeSet::new();
+    let mut has_non_genesis = false;
     for rec in records {
+        if matches!(rec.plaintext.body(), RecordBodyV1::Append { .. }) {
+            has_non_genesis = true;
+        }
         for &p in rec.signed.context.parents.iter() {
             consumed.insert(p);
+        }
+    }
+    if has_non_genesis {
+        for rec in records {
+            if matches!(rec.plaintext.body(), RecordBodyV1::Genesis { .. }) {
+                consumed.insert(rec.record_id);
+            }
         }
     }
 
@@ -958,6 +969,7 @@ pub fn project_log(
 ) -> LogProjection {
     struct EventBucket {
         claim: SubkeyClaimV1,
+        has_append_origin: bool,
         origin_epoch: StorageEpoch,
         origin_height: u64,
         origin_rid: RecordId,
@@ -979,9 +991,9 @@ pub fn project_log(
     let mut superseded_by_subkey: BTreeMap<SubkeyId, BTreeSet<RecordId>> = BTreeMap::new();
 
     for rec in records {
-        // Unconditionally mirror L1 Same-Scope Parent Supersession BEFORE decoding `LogPayloadV1`
+        // Unconditionally mirror Same-Scope Parent Supersession BEFORE decoding `LogPayloadV1`
         // so corrupt/mismatched records in `RefScope::Subkey(sid)` still consume their same-scope
-        // parents and guarantee `L4 visible ⊆ L1 retained`.
+        // parents and guarantee `visible ⊆ retained`.
         if let RefScope::Subkey(sid) = rec.scope {
             let expected_scope = RefScope::Subkey(sid);
             let sup = superseded_by_subkey.entry(sid).or_default();
@@ -1013,6 +1025,7 @@ pub fn project_log(
                 let sid = event_subkey.subkey_id(domain, log_object);
                 let bucket = buckets.entry(sid).or_insert_with(|| EventBucket {
                     claim: event_subkey,
+                    has_append_origin: true,
                     origin_epoch: rec.plaintext.storage_epoch(),
                     origin_height: h,
                     origin_rid: rec.record_id,
@@ -1021,9 +1034,12 @@ pub fn project_log(
                     all_rids: BTreeSet::new(),
                     superseded: BTreeSet::new(),
                 });
-                if (rec.plaintext.storage_epoch(), h, rec.record_id)
-                    < (bucket.origin_epoch, bucket.origin_height, bucket.origin_rid)
+                let candidate_origin = (rec.plaintext.storage_epoch(), h, rec.record_id);
+                if !bucket.has_append_origin
+                    || candidate_origin
+                        < (bucket.origin_epoch, bucket.origin_height, bucket.origin_rid)
                 {
+                    bucket.has_append_origin = true;
                     bucket.origin_epoch = rec.plaintext.storage_epoch();
                     bucket.origin_height = h;
                     bucket.origin_rid = rec.record_id;
@@ -1040,9 +1056,17 @@ pub fn project_log(
                 if rec.plaintext.subkey() != Some(target_subkey) {
                     continue;
                 }
+                // Only the subkey's true owner may edit active message text; non-owner admins
+                // (Managers/Owners) may ONLY redact via `LogMutationOp::Redact`.
+                if matches!(op, LogMutationOp::Edit(_))
+                    && target_subkey.owner_user != rec.signed.context.author.user
+                {
+                    continue;
+                }
                 let sid = target_subkey.subkey_id(domain, log_object);
                 let bucket = buckets.entry(sid).or_insert_with(|| EventBucket {
                     claim: target_subkey,
+                    has_append_origin: false,
                     origin_epoch: rec.plaintext.storage_epoch(),
                     origin_height: h,
                     origin_rid: rec.record_id,
@@ -1051,6 +1075,16 @@ pub fn project_log(
                     all_rids: BTreeSet::new(),
                     superseded: BTreeSet::new(),
                 });
+                if !bucket.has_append_origin {
+                    let candidate_origin = (rec.plaintext.storage_epoch(), h, rec.record_id);
+                    if candidate_origin
+                        < (bucket.origin_epoch, bucket.origin_height, bucket.origin_rid)
+                    {
+                        bucket.origin_epoch = rec.plaintext.storage_epoch();
+                        bucket.origin_height = h;
+                        bucket.origin_rid = rec.record_id;
+                    }
+                }
                 bucket.all_rids.insert(rec.record_id);
                 match op {
                     LogMutationOp::Edit(new_body) => {
