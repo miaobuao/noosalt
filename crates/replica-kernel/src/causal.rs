@@ -693,11 +693,8 @@ impl WireValue for RecordPlaintextV1 {
                     retained_refs.as_slice(),
                 )
                 .map_err(|_| DecodeError::InvalidValue)?;
-                validate_genesis_retention_refs(
-                    initial_payload.as_ref(),
-                    retained_refs.as_slice(),
-                )
-                .map_err(|_| DecodeError::InvalidValue)?;
+                validate_genesis_retention_refs(initial_payload.as_ref(), retained_refs.as_slice())
+                    .map_err(|_| DecodeError::InvalidValue)?;
                 validate_no_compression_flag(
                     spec.flags,
                     initial_payload.as_ref(),
@@ -1230,9 +1227,10 @@ pub fn validate_external_payload_retention(
     Ok(())
 }
 
-/// P0-1 exact equality binding Genesis `retained_refs` to `ObjectGenesisV1.initial_content_root`:
+/// Exact equality binding Genesis `retained_refs` to `ObjectGenesisV1.initial_content_root`:
 /// - `Genesis(None)` / `Genesis(Some(Inline(_)))` => `retained_refs == {}`
 /// - `Genesis(Some(External(blob)))` => `retained_refs == { RetentionRef::Blob(blob) }`
+///
 /// Guarantees all legal encapsulations of the same `ObjectId` declare identical initial refs.
 pub fn validate_genesis_retention_refs(
     initial_payload: Option<&RecordPayloadV1>,
@@ -2855,6 +2853,11 @@ mod tests {
         let c_pinned = BlobChunkId::from_bytes([6; 32]);
         let c_garbage = BlobChunkId::from_bytes([7; 32]);
 
+        let gen_blob = match make_blob(c_gen) {
+            RetentionRef::Blob(b) => b,
+            RetentionRef::Object { .. } => unreachable!(),
+        };
+        let gen_payload = RecordPayloadV1::External(gen_blob);
         let genesis_spec = ObjectGenesisV1 {
             type_id: TypeId::new("core.file@1").expect("tid"),
             write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
@@ -2862,7 +2865,7 @@ mod tests {
             flags: ObjectFlags::NONE,
             creator_user: author.user,
             creation_nonce: [0; 32],
-            initial_content_root: None,
+            initial_content_root: Some(gen_payload.content_root()),
         };
         let k1 = RefScope::Subkey(SubkeyId::from_bytes([0xA1; 32]));
         let k2 = RefScope::Subkey(SubkeyId::from_bytes([0xA2; 32]));
@@ -2888,7 +2891,7 @@ mod tests {
                                     RecordPlaintextV1::genesis(
                                         StorageEpoch(0),
                                         genesis_spec.clone(),
-                                        None,
+                                        Some(gen_payload.clone()),
                                         BoundedCanonicalSet::singleton(make_blob(c_gen))
                                             .expect("ref"),
                                     )
@@ -2905,7 +2908,7 @@ mod tests {
                                         RecordPlaintextV1::genesis(
                                             StorageEpoch(0),
                                             genesis_spec.clone(),
-                                            None,
+                                            Some(gen_payload.clone()),
                                             BoundedCanonicalSet::singleton(make_blob(c_gen))
                                                 .expect("ref"),
                                         )
@@ -3120,7 +3123,7 @@ mod tests {
     }
 
     #[test]
-    fn p0_1_genesis_retained_refs_exact_equality_enforced_for_direct_and_decode() {
+    fn genesis_retained_refs_exact_equality_enforced_for_direct_and_decode() {
         let domain = AccessDomainId::from_bytes([0x55; 32]);
         let user = UserIdentity::from_seed([0x56; 32]).user_id();
         let extra_obj = RetentionRef::Object {
@@ -3192,7 +3195,7 @@ mod tests {
         );
 
         // 3. Direct Genesis(Some(External(blob))) MUST have retained_refs == { Blob(blob) } exactly!
-        let blob = BlobRef::new(domain, ContentHash::from_bytes([0x59; 32]), 0, Vec::new());
+        let blob = BlobRef::new(domain, Vec::new()).expect("blob");
         let ext = RecordPayloadV1::External(blob.clone());
         let spec_ext = ObjectGenesisV1 {
             type_id: TypeId::new("core.file@1").expect("tid"),
@@ -3203,11 +3206,9 @@ mod tests {
             creation_nonce: [0x5A; 32],
             initial_content_root: Some(ext.content_root()),
         };
-        let blob_plus_extra = BoundedCanonicalSet::try_new(vec![
-            RetentionRef::Blob(blob.clone()),
-            extra_obj,
-        ])
-        .expect("pair");
+        let blob_plus_extra =
+            BoundedCanonicalSet::try_new(vec![RetentionRef::Blob(blob.clone()), extra_obj])
+                .expect("pair");
         assert_eq!(
             RecordPlaintextV1::genesis(
                 StorageEpoch(0),
@@ -3226,5 +3227,197 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn duplicate_genesis_commitment_opposite_arrival_orders_converge_identically() {
+        let user = UserIdentity::from_seed([0x61; 32]);
+        let dev = DeviceIdentity::from_seed(user.user_id(), [0x62; 32]);
+        let uc = UserControlRecordV1::sign(
+            &user,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: dev.device_id(),
+                hpke_pubkey: dev.hpke_public_key(),
+            },
+        );
+        let dom_id = AccessDomainId::from_bytes([0x63; 32]);
+        let dc = DomainControlRecordV1::sign(
+            dom_id,
+            None,
+            0,
+            0,
+            None,
+            DomainControlOp::Genesis {
+                spec: DomainGenesisV1 {
+                    domain: dom_id,
+                    visibility: DomainVisibility::PrivateEncrypted,
+                    topology: DomainTopology::Root,
+                    founder: user.user_id(),
+                },
+                initial_members: BTreeMap::new(),
+            },
+            &dev,
+        );
+        let phase = dc.control_id();
+        let secret = PhaseSecret::from_bytes([0x64; 32]);
+
+        let spec = ObjectGenesisV1 {
+            type_id: TypeId::new("core.file@1").expect("tid"),
+            write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+            dag_policy: DagPolicy::mergeable(4).expect("dag"),
+            flags: ObjectFlags::NONE,
+            creator_user: user.user_id(),
+            creation_nonce: [0x65; 32],
+            initial_content_root: None,
+        };
+        let oid = spec.derive_object_id(dom_id);
+
+        // Two distinct valid Genesis records for the SAME ObjectGenesisV1 (different nonces/timestamps)
+        // MUST carry identical empty retained_refs (exact equality).
+        let pt_valid_1 = RecordPlaintextV1::genesis(
+            StorageEpoch(10),
+            spec.clone(),
+            None,
+            BoundedCanonicalSet::empty(),
+        )
+        .expect("g1");
+        let pt_valid_2 = RecordPlaintextV1::genesis(
+            StorageEpoch(20),
+            spec.clone(),
+            None,
+            BoundedCanonicalSet::empty(),
+        )
+        .expect("g2");
+        let g1 = SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain: dom_id,
+                object: oid,
+                author: dev.device_ref(),
+                policy_phase: phase,
+                parents: BoundedCanonicalSet::empty(),
+                write_grant: None,
+            },
+            &pt_valid_1,
+            &secret,
+            ObjectNonce::from_bytes([1; 24]),
+            &dev,
+        )
+        .expect("seal g1");
+        let g2 = SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain: dom_id,
+                object: oid,
+                author: dev.device_ref(),
+                policy_phase: phase,
+                parents: BoundedCanonicalSet::empty(),
+                write_grant: None,
+            },
+            &pt_valid_2,
+            &secret,
+            ObjectNonce::from_bytes([2; 24]),
+            &dev,
+        )
+        .expect("seal g2");
+
+        // Hand-craft a forged raw CBOR Genesis carrying an extra RetentionRef::Object(X)
+        // under the EXACT same ObjectGenesisV1 and validly encrypted + signed by the same author!
+        let extra_ref = RetentionRef::Object {
+            domain: dom_id,
+            object: ObjectId::from_bytes([0xEE; 32]),
+        };
+        let mut forged_enc = Encoder::default();
+        forged_enc.array(6);
+        SchemaVersion.encode(&mut forged_enc);
+        StorageEpoch(30).encode(&mut forged_enc);
+        forged_enc.option::<SubkeyClaimV1>(None);
+        derive_content_hash(b"").encode(&mut forged_enc);
+        RecordBodyV1::Genesis {
+            spec,
+            initial_payload: None,
+        }
+        .encode(&mut forged_enc);
+        BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::singleton(extra_ref)
+            .expect("singleton")
+            .encode(&mut forged_enc);
+        let forged_plain = forged_enc.into_bytes();
+        let forged_ctx = RecordContextV1 {
+            domain: dom_id,
+            object: oid,
+            author: dev.device_ref(),
+            policy_phase: phase,
+            parents: BoundedCanonicalSet::empty(),
+            write_grant: None,
+        };
+        let forged_ctx_bytes = forged_ctx.to_canonical_bytes();
+        let forged_aad = derive_record_aad(&forged_ctx_bytes);
+        let forged_ct = aead_encrypt(
+            secret.as_key(),
+            ObjectNonce::from_bytes([3; 24]),
+            &forged_aad,
+            &forged_plain,
+        )
+        .expect("seal");
+        let sig_msg = derive_record_sig_msg(&forged_ctx_bytes, &forged_ct.to_canonical_bytes());
+        let forged_sig = dev.sign(PURPOSE_SIGNED_RECORD, &sig_msg);
+        let g_forged = SignedRecordV1 {
+            context: forged_ctx,
+            ciphertext: forged_ct,
+            signature: forged_sig,
+        };
+
+        let make_kernel = || {
+            let mut k = Kernel::default();
+            k.apply_user_control(uc.clone()).expect("uc");
+            k.apply_domain_control(dc.clone()).expect("dc");
+            k.register_phase_secret(dom_id, phase, secret.clone())
+                .expect("sec");
+            k
+        };
+
+        // Order A: [g1, g_forged, g2]
+        let mut ka = make_kernel();
+        assert!(matches!(
+            ka.accept_record(g1.clone(), AdmissionOrigin::Remote),
+            AcceptOutcome::Admitted { .. }
+        ));
+        assert!(matches!(
+            ka.accept_record(g_forged.clone(), AdmissionOrigin::Remote),
+            AcceptOutcome::DeterministicallyRejected(KernelError::Decode(_))
+        ));
+        assert!(matches!(
+            ka.accept_record(g2.clone(), AdmissionOrigin::Remote),
+            AcceptOutcome::Admitted { .. }
+        ));
+
+        // Order B: [g_forged, g2, g1]
+        let mut kb = make_kernel();
+        assert!(matches!(
+            kb.accept_record(g_forged, AdmissionOrigin::Remote),
+            AcceptOutcome::DeterministicallyRejected(KernelError::Decode(_))
+        ));
+        assert!(matches!(
+            kb.accept_record(g2, AdmissionOrigin::Remote),
+            AcceptOutcome::Admitted { .. }
+        ));
+        assert!(matches!(
+            kb.accept_record(g1, AdmissionOrigin::Remote),
+            AcceptOutcome::Admitted { .. }
+        ));
+
+        // Both orders yield identical live retention edges (empty) and protected chunks (empty).
+        assert_eq!(
+            ka.protected_blob_chunks(0, 0),
+            kb.protected_blob_chunks(0, 0)
+        );
+        let obj_a = ka.objects.get(&(dom_id, oid)).expect("obj a");
+        let obj_b = kb.objects.get(&(dom_id, oid)).expect("obj b");
+        assert_eq!(obj_a.active_refs, obj_b.active_refs);
+        assert!(obj_a.active_refs.is_empty());
+        assert_eq!(
+            obj_a.live_same_domain_objects(),
+            obj_b.live_same_domain_objects()
+        );
+        assert!(obj_a.live_same_domain_objects().is_empty());
     }
 }

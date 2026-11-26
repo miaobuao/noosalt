@@ -1562,7 +1562,9 @@ async fn kernel_hardening_and_persist_before_commit() {
     );
     alice.local.release_object_lease(comp_lease).expect("rel");
 
-    // 5. P1-4.4: Persist-Before-Commit: injected commit_batch / flush_durable failure leaves in-memory state UNCHANGED!
+    // 5. Persist-Before-Commit + IndeterminateCommit Recovery Barrier:
+    // (a) commit_batch failure: latches IndeterminateCommit, leaves memory untouched, blocks subsequent
+    //     writes & GC Sweep until recover_from_store() reconciles with RawStorePort.
     let count_before = alice.local.domain_record_ids(domain).expect("ids").len();
     alice.store.set_fail_next_commit(true);
     let err1 = alice
@@ -1576,32 +1578,224 @@ async fn kernel_hardening_and_persist_before_commit() {
         )
         .await;
     assert!(err1.is_err());
+    assert!(
+        alice.local.is_commit_indeterminate(),
+        "commit_batch I/O error MUST latch IndeterminateCommit"
+    );
     assert_eq!(
         alice.local.domain_record_ids(domain).expect("ids").len(),
         count_before,
-        "P1-4.4: commit_batch failure must NOT mutate in-memory Kernel"
+        "commit_batch failure must NOT mutate in-memory Kernel"
     );
+    // Subsequent write and GC sweep MUST be blocked while indeterminate.
+    assert!(
+        alice
+            .os
+            .vfs()
+            .write_file(
+                &plain_path,
+                b"blocked-while-indeterminate",
+                BlobCompressionPolicy::default(),
+                NodeFlags::NONE,
+            )
+            .await
+            .is_err(),
+        "subsequent write MUST fail while IndeterminateCommit is latched"
+    );
+    assert!(
+        alice.local.step_conservative_gc(64).await.is_err(),
+        "GC Mark/Sweep MUST fail while IndeterminateCommit is latched"
+    );
+    // Recover cleanly from RawStorePort -> unlatches and verifies disk did not commit the failed batch.
+    alice
+        .fabric
+        .recover_from_store()
+        .await
+        .expect("recover after commit_batch failure");
+    assert!(!alice.local.is_commit_indeterminate());
     assert_eq!(
         alice.os.vfs().read_file(&plain_path).await.expect("read"),
         b"v1"
     );
 
+    // (b) flush_durable failure BEFORE durable barrier: `live` already absorbed `commit_batch`,
+    //     while `durable` has NOT updated yet. A power-loss crash (`crash_and_recover`) sees old
+    //     `v1`, whereas in-process `recover_from_store()` establishes a fresh durable barrier and
+    //     reconciles memory with `live` so memory & store never diverge and `commit_seq` never collides.
     alice.store.set_fail_next_flush(true);
     let err2 = alice
         .os
         .vfs()
         .write_file(
             &plain_path,
-            b"must-not-commit-on-flush-error",
+            b"reconciled-from-live-wal",
             BlobCompressionPolicy::default(),
             NodeFlags::NONE,
         )
         .await;
     assert!(err2.is_err());
+    assert!(alice.local.is_commit_indeterminate());
     assert_eq!(
         alice.local.domain_record_ids(domain).expect("ids").len(),
         count_before,
-        "P1-4.4: flush_durable failure must NOT mutate in-memory Kernel"
+        "flush_durable failure must NOT mutate in-memory Kernel before recovery"
+    );
+    // Verify a cold crash snapshot before recovery still only has `v1` (unflushed write dropped on power loss).
+    let crashed_store = alice.store.crash_and_recover();
+    let crashed_node = LocalNode::boot_from_store(
+        alice.device.clone(),
+        hub.register_endpoint(EndpointId::from_bytes([0xE9; 32])),
+        Arc::new(crashed_store),
+        Arc::new(InMemoryKey::from_seed([22u8.wrapping_add(100); 32])),
+        Arc::clone(&env) as Arc<dyn node_substrate::EnvPort>,
+    )
+    .await
+    .expect("cold boot crashed store");
+    assert_eq!(
+        crashed_node.domain_record_ids(domain).expect("ids").len(),
+        count_before,
+        "unflushed write must not appear after sudden power loss"
+    );
+    // Now recover live node from store -> flushes live WAL and reconciles memory cleanly.
+    alice
+        .fabric
+        .recover_from_store()
+        .await
+        .expect("recover after flush error");
+    assert_eq!(
+        alice.os.vfs().read_file(&plain_path).await.expect("read"),
+        b"reconciled-from-live-wal"
+    );
+    let count_after_b = alice.local.domain_record_ids(domain).expect("ids").len();
+    assert_eq!(count_after_b, count_before + 1);
+
+    // (c) Post-durable flush error: blob chunk is written on disk (no pending runtime lease),
+    //     then `append_record` persists the External record to `durable` FIRST and THEN
+    //     `flush_durable` returns an I/O error.
+    //     Memory has NOT seen the record, so allowing subsequent writes would overwrite the same
+    //     `commit_seq`, and allowing GC Sweep would delete the disk-committed blob chunk.
+    let big_persisted = vec![b'P'; 80 * 1024];
+    let sess = alice
+        .local
+        .begin_blob_write(domain, BlobCompressionPolicy::default())
+        .expect("begin blob");
+    alice
+        .local
+        .write_blob_chunk(sess, &big_persisted)
+        .await
+        .expect("write blob chunk");
+    let (blob_ref, blob_lease) = alice
+        .local
+        .commit_blob_write(sess)
+        .await
+        .expect("commit blob");
+    let plain_tips = alice
+        .fabric
+        .read_tips(peer_fabric::TipsQuery {
+            domain,
+            object: plain_obj,
+            cursor: None,
+            limit: peer_fabric::TipsPageLimit::DEFAULT,
+        })
+        .await
+        .expect("tips");
+    let plain_parents =
+        BoundedCanonicalSet::try_new(plain_tips.items().iter().map(|t| t.record_id).collect())
+            .expect("parents");
+    alice.store.set_fail_next_flush_after_durable(true);
+    let err3 = alice
+        .fabric
+        .append_record(peer_fabric::AppendRecordRequest {
+            domain,
+            object: plain_obj,
+            parents: plain_parents,
+            payload: RecordPayloadV1::External(blob_ref.clone()),
+            subkey: None,
+            retained_refs: BoundedCanonicalSet::singleton(RetentionRef::Blob(blob_ref))
+                .expect("blob ref"),
+        })
+        .await;
+    assert!(err3.is_err());
+    // Even if the temporary upload lease is now released, IndeterminateCommit MUST prevent GC Sweep
+    // from deleting the disk-committed blob before recover_from_store() reconciles it.
+    alice
+        .local
+        .release_object_lease(blob_lease)
+        .expect("release lease");
+    assert!(
+        alice.local.is_commit_indeterminate(),
+        "post-durable flush error MUST latch IndeterminateCommit"
+    );
+    // Memory did NOT apply it yet, AND both writes & GC MUST be blocked.
+    assert_eq!(
+        alice.local.domain_record_ids(domain).expect("ids").len(),
+        count_after_b
+    );
+    assert!(
+        alice.local.step_conservative_gc(64).await.is_err(),
+        "GC MUST NOT sweep while post-durable flush error is unrecovered"
+    );
+    assert!(
+        alice
+            .os
+            .vfs()
+            .write_file(
+                &plain_path,
+                b"must-not-overwrite-commit-seq",
+                BlobCompressionPolicy::default(),
+                NodeFlags::NONE,
+            )
+            .await
+            .is_err(),
+        "subsequent write MUST NOT overwrite disk-committed commit_seq"
+    );
+    // Reconcile memory against authoritative RawStorePort!
+    alice
+        .fabric
+        .recover_from_store()
+        .await
+        .expect("recover after post-durable flush error");
+    assert!(!alice.local.is_commit_indeterminate());
+    // Disk-committed large External file MUST now be reconciled into memory and readable intact!
+    assert_eq!(
+        alice
+            .os
+            .vfs()
+            .read_file(&plain_path)
+            .await
+            .expect("read reconciled disk-committed blob"),
+        big_persisted
+    );
+    // GC runs cleanly AFTER recovery without deleting the reconciled blob, and new writes advance commit_seq!
+    let _ = alice.local.step_conservative_gc(64).await.expect("gc ok");
+    assert_eq!(
+        alice
+            .os
+            .vfs()
+            .read_file(&plain_path)
+            .await
+            .expect("blob survives post-recovery GC"),
+        big_persisted
+    );
+    alice
+        .os
+        .vfs()
+        .write_file(
+            &plain_path,
+            b"v3-after-recovery",
+            BlobCompressionPolicy::default(),
+            NodeFlags::NONE,
+        )
+        .await
+        .expect("subsequent write after recovery succeeds cleanly");
+    assert_eq!(
+        alice
+            .os
+            .vfs()
+            .read_file(&plain_path)
+            .await
+            .expect("read v3"),
+        b"v3-after-recovery"
     );
 }
 
@@ -1972,7 +2166,7 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
     )
     .await;
 
-    // ── Child 1: Path B (Parent Blind Single-Seat Arbitration) ──
+    // ── Child 1: Certified FreezeEpoch + Parent Single-Seat Arbitration ──
     let team_id = AccessDomainId::from_bytes([0xEA; 32]);
     let team = carol
         .os
@@ -1989,7 +2183,7 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         )
         .await
         .expect("team child");
-    // Carol writes a historical file BEFORE being revoked!
+    // Carol writes a historical file BEFORE sealing epoch 0!
     let hist_path = VfsPath::parse("/team/history.txt").expect("p");
     let (hist_obj, hist_rid) = carol
         .os
@@ -2002,7 +2196,7 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         )
         .await
         .expect("hist file");
-    let team_base_control = carol
+    let phase0_control = carol
         .local
         .domain_state(team_id)
         .expect("s")
@@ -2010,9 +2204,24 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         .head();
     let phase0_secret = carol
         .local
-        .domain_phase_secret(team_id, team_base_control)
+        .domain_phase_secret(team_id, phase0_control)
         .expect("sec")
         .expect("exists");
+    // Carol executes terminal FreezeEpoch to produce a protocol-certified takeover base!
+    let team_base_control = carol
+        .os
+        .freeze_child_epoch(team_id, Some(alice.device.device_ref()))
+        .await
+        .expect("carol freezes epoch 0");
+    // After FreezeEpoch, Carol MUST NOT be able to append any further same-epoch control op!
+    assert!(
+        carol
+            .os
+            .set_designated_successor(team_id, Some(dave.device.device_ref()))
+            .await
+            .is_err(),
+        "FreezeEpoch MUST terminally forbid any further same-epoch control op"
+    );
 
     // Share team child with Alice, Alice2, Dave, and Outsider (even if Outsider learns control metadata!)
     share_domain_bootstrap(
@@ -2050,11 +2259,10 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         .await
         .expect("hijack child");
     let hijack_base = carol
-        .local
-        .domain_state(hijack_id)
-        .expect("s")
-        .expect("e")
-        .head();
+        .os
+        .freeze_child_epoch(hijack_id, None)
+        .await
+        .expect("freeze hijack child");
     share_domain_bootstrap(
         &carol,
         &[&alice, &outsider],
@@ -2064,40 +2272,43 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
     )
     .await;
 
-    // ── Child 3: Path A (Pre-Authorized DesignatedSuccessor DeviceRef) ──
-    let auto_id = AccessDomainId::from_bytes([0xEC; 32]);
-    let auto_child = carol
+    // ── Child 3: Uncertified Child (only advisory SetDesignatedSuccessor, NO FreezeEpoch!) ──
+    // Without a terminal FreezeEpoch, neither advisory DesignatedSuccessor nor
+    // a parent blind grant may take over (prevents historical base_control revocation rollback).
+    let uncertified_id = AccessDomainId::from_bytes([0xEC; 32]);
+    let uncertified_child = carol
         .os
         .create_child_domain(
             space_id,
-            auto_id,
-            "Auto Takeover",
+            uncertified_id,
+            "Uncertified Child",
             "/auto",
             BTreeMap::from([(alice.user.user_id(), GrantableRole::Editor)]),
             [33; 32],
         )
         .await
-        .expect("auto child");
-    carol
+        .expect("uncertified child");
+    let uncertified_base = carol
         .os
-        .set_designated_successor(auto_id, Some(alice.device.device_ref()))
+        .set_designated_successor(uncertified_id, Some(alice.device.device_ref()))
         .await
-        .expect("set designated successor");
+        .expect("set advisory designated successor");
     share_domain_bootstrap(
         &carol,
         &[&alice, &alice2],
-        auto_id,
-        auto_child.root_dir,
+        uncertified_id,
+        uncertified_child.root_dir,
         "/auto",
     )
     .await;
     alice
         .fabric
-        .sync_with_peer(carol.endpoint, auto_id)
+        .sync_with_peer(carol.endpoint, uncertified_id)
         .await
-        .expect("alice sync auto root_dir before takeover");
+        .expect("alice sync uncertified child");
 
-    // Anti-hijack check 1: Parent admin CANNOT hijack a child while Carol (Owner) is STILL active!
+    // Anti-hijack check 1: Parent admin CANNOT hijack a child while Carol (Owner) is STILL active
+    // in parent Space — even when Carol has already issued FreezeEpoch!
     let epoch_1 = NonZeroU64::new(1).expect("nz");
     let premature_grant = alice
         .os
@@ -2113,12 +2324,7 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
     assert!(
         alice
             .os
-            .claim_child_takeover(
-                team_id,
-                TakeoverProof::ParentArbitration {
-                    parent_grant_control: premature_grant,
-                },
-            )
+            .claim_child_takeover(team_id, TakeoverProof::new(premature_grant))
             .await
             .is_err(),
         "MUST reject takeover while current child Owner is still active in parent Space"
@@ -2176,18 +2382,43 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
     assert!(
         outsider
             .os
-            .claim_child_takeover(
-                hijack_id,
-                TakeoverProof::ParentArbitration {
-                    parent_grant_control: hijack_grant,
-                },
-            )
+            .claim_child_takeover(hijack_id, TakeoverProof::new(hijack_grant))
             .await
             .is_err(),
         "L1 MUST reject parent blind arbitration targeting an outsider who was not a child member!"
     );
 
-    // Wrong-device check: Alice's Dev2 (!= authorized Alice Dev1) MUST fail Path B AND Path A!
+    // Certified-base check: Parent grants takeover on UNCERTIFIED child (no FreezeEpoch) -> MUST fail with TakeoverBaseNotCertified!
+    let uncertified_grant = alice
+        .os
+        .authorize_child_takeover(
+            space_id,
+            uncertified_id,
+            epoch_1,
+            uncertified_base,
+            alice.device.device_ref(),
+        )
+        .await
+        .expect("parent blind grant on uncertified base");
+    assert!(
+        alice
+            .os
+            .claim_child_takeover(uncertified_id, TakeoverProof::new(uncertified_grant))
+            .await
+            .is_err(),
+        "L1 MUST reject takeover when base_control is NOT a terminal FreezeEpoch"
+    );
+    assert!(
+        alice
+            .local
+            .domain_state(uncertified_id)
+            .expect("s")
+            .expect("e")
+            .is_frozen(),
+        "uncertified child stays Frozen read-only archive when owner is unexpectedly revoked"
+    );
+
+    // Wrong-device check: Alice's Dev2 (!= authorized Alice Dev1) MUST fail takeover!
     alice2
         .fabric
         .sync_with_peer(alice.endpoint, space_id)
@@ -2196,42 +2427,24 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
     assert!(
         alice2
             .os
-            .claim_child_takeover(
-                team_id,
-                TakeoverProof::ParentArbitration {
-                    parent_grant_control: premature_grant,
-                },
-            )
+            .claim_child_takeover(team_id, TakeoverProof::new(premature_grant))
             .await
             .is_err(),
-        "Wrong device (Alice Dev2 != Alice Dev1) MUST be rejected on Path B takeover"
-    );
-    assert!(
-        alice2
-            .os
-            .claim_child_takeover(auto_id, TakeoverProof::DesignatedSuccessor)
-            .await
-            .is_err(),
-        "Wrong device (Alice Dev2 != Alice Dev1) MUST be rejected on Path A DesignatedSuccessor takeover"
+        "Wrong device (Alice Dev2 != Alice Dev1) MUST be rejected on takeover"
     );
 
-    // ── Path B succeeds on exact authorized device Alice Dev1! ──
+    // ── Unified certified takeover succeeds on exact authorized device Alice Dev1! ──
     let new_phase_head = alice
         .os
-        .claim_child_takeover(
-            team_id,
-            TakeoverProof::ParentArbitration {
-                parent_grant_control: premature_grant,
-            },
-        )
+        .claim_child_takeover(team_id, TakeoverProof::new(premature_grant))
         .await
-        .expect("Alice Dev1 seamlessly claims Path B takeover");
+        .expect("Alice Dev1 seamlessly claims certified takeover");
     let team_after = alice.local.domain_state(team_id).expect("s").expect("e");
     assert!(!team_after.is_frozen());
     assert_eq!(team_after.owner_epoch(), 1);
     assert_eq!(team_after.current_owner(), alice.user.user_id());
     assert!(!team_after.members().contains_key(&carol.user.user_id()));
-    assert!(team_after.sealed_phases().contains_key(&team_base_control));
+    assert!(team_after.sealed_phases().contains_key(&phase0_control));
 
     // Original team domain seamlessly continues accepting writes on original VFS path!
     let cont_path = VfsPath::parse("/team/continued.txt").expect("p");
@@ -2283,7 +2496,7 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
             domain: team_id,
             object: hist_obj,
             author: carol.device.device_ref(),
-            policy_phase: team_base_control,
+            policy_phase: phase0_control,
             parents: BoundedCanonicalSet::singleton(hist_rid).expect("parents"),
             write_grant: None,
         },
@@ -2331,32 +2544,5 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
             .await
             .expect("dave reads new Phase 1 file"),
         b"seamless post-takeover write"
-    );
-
-    // ── Path A (Pre-Authorized DesignatedSuccessor) succeeds on Alice Dev1 WITHOUT any parent arbitration! ──
-    alice
-        .os
-        .claim_child_takeover(auto_id, TakeoverProof::DesignatedSuccessor)
-        .await
-        .expect("Alice Dev1 seamlessly claims Path A DesignatedSuccessor takeover");
-    alice
-        .os
-        .vfs()
-        .write_file(
-            &VfsPath::parse("/auto/seamless.txt").expect("p"),
-            b"zero-admin-friction takeover",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
-        .await
-        .expect("write after Path A takeover");
-    assert_eq!(
-        alice
-            .os
-            .vfs()
-            .read_file(&VfsPath::parse("/auto/seamless.txt").expect("p"))
-            .await
-            .expect("read Path A"),
-        b"zero-admin-friction takeover"
     );
 }

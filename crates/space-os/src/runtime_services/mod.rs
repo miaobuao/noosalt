@@ -284,6 +284,24 @@ impl SpaceOs {
             .await?)
     }
 
+    /// Seals the current `owner_epoch` of a managed child domain as a terminal certified freeze base,
+    /// closing all prior unsealed phases and preventing any subsequent same-epoch control mutation.
+    pub async fn freeze_child_epoch(
+        &self,
+        domain: AccessDomainId,
+        designated_successor: Option<DeviceRef>,
+    ) -> Result<DomainControlId, SpaceOsError> {
+        Ok(self
+            .fabric
+            .apply_domain_control(
+                domain,
+                DomainControlOp::FreezeEpoch {
+                    designated_successor,
+                },
+            )
+            .await?)
+    }
+
     pub async fn authorize_child_takeover(
         &self,
         parent_domain: AccessDomainId,

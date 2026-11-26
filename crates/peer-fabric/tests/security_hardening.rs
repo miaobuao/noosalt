@@ -1881,8 +1881,25 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         )
         .expect("r_out");
 
-        // Parent removes u_owner (making child takeover eligible) AND grants arbitration to u_arb
-        // at owner_epoch = 1 based on c1; concurrently u_ed claims DesignatedSuccessor at owner_epoch = 1!
+        // Owner seals epoch 0 with a terminal FreezeEpoch carrying HistorySeal({r0, r_in}),
+        // excluding r_out. Advisory designated_successor is d_ed, while parent grants single-seat
+        // arbitration to d_arb on the certified FreezeEpoch base.
+        let seal_set =
+            BoundedCanonicalSet::try_new(vec![r0.record_id(), r_in.record_id()]).expect("seal");
+        let c_freeze = DomainControlRecordV1::sign_with_seal(
+            c_dom,
+            Some(c1),
+            2,
+            0,
+            Some(p0),
+            DomainControlOp::FreezeEpoch {
+                designated_successor: Some(d_ed.device_ref()),
+            },
+            Some(HistorySealV1::Inline(seal_set)),
+            &d_owner,
+        );
+        let c2 = c_freeze.control_id();
+
         let p_rm_owner = DomainControlRecordV1::sign(
             p_dom,
             Some(p0),
@@ -1904,42 +1921,39 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             DomainControlOp::AuthorizeChildTakeover {
                 child_domain: c_dom,
                 target_owner_epoch: NonZeroU64::MIN,
-                base_control: c1,
+                base_control: c2,
                 successor: d_arb.device_ref(),
             },
             &d_parent,
         );
         let p2 = p_grant.control_id();
-        let seal_set =
-            BoundedCanonicalSet::try_new(vec![r0.record_id(), r_in.record_id()]).expect("seal");
-        let take_succ = DomainControlRecordV1::sign_with_seal(
+        // Wrong-device claim by advisory successor d_ed referencing p2 MUST be rejected.
+        let take_wrong_dev = DomainControlRecordV1::sign_with_seal(
             c_dom,
-            Some(c1),
-            2,
+            Some(c2),
+            3,
             1,
             Some(p2),
             DomainControlOp::ClaimTakeover {
-                proof: TakeoverProof::DesignatedSuccessor,
+                proof: TakeoverProof::new(p2),
             },
-            Some(HistorySealV1::Inline(seal_set.clone())),
+            Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
             &d_ed,
         );
         let take_arb = DomainControlRecordV1::sign_with_seal(
             c_dom,
-            Some(c1),
-            2,
+            Some(c2),
+            3,
             1,
             Some(p2),
             DomainControlOp::ClaimTakeover {
-                proof: TakeoverProof::ParentArbitration {
-                    parent_grant_control: p2,
-                },
+                proof: TakeoverProof::new(p2),
             },
-            Some(HistorySealV1::Inline(seal_set)),
+            Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
             &d_arb,
         );
 
-        // Replica 1: sees r_out BEFORE seal, and sees DesignatedSuccessor BEFORE ParentArbitration!
+        // Replica 1: admits r_out BEFORE c_freeze/seal arrives -> retroactive seal eviction.
         let k1 = LocalNode::boot_from_store(
             d_owner.clone(),
             hub.register_endpoint(EndpointId::from_bytes([0xE1; 32])),
@@ -1979,18 +1993,21 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
                 .expect("r_out"),
             AcceptOutcome::Admitted { .. }
         ));
-        for dc in [&p_rm_owner, &p_grant] {
+        for dc in [&c_freeze, &p_rm_owner, &p_grant] {
             k1.apply_domain_control(dc.clone()).await.expect("k1 p");
         }
-        k1.apply_domain_control(take_succ.clone())
-            .await
-            .expect("k1 succ");
+        assert!(
+            k1.apply_domain_control(take_wrong_dev.clone())
+                .await
+                .is_err(),
+            "advisory successor d_ed without parent grant MUST be rejected"
+        );
         k1.apply_domain_control(take_arb.clone())
             .await
             .expect("k1 arb");
 
-        // Replica 2: learns RetireDevice(d_ed) FIRST, applies ParentArbitration BEFORE DesignatedSuccessor,
-        // and replays r_in AFTER d_ed is retired (D6b)!
+        // Replica 2: learns RetireDevice(d_ed) FIRST, applies c_freeze + take_arb BEFORE records,
+        // and replays r_in AFTER d_ed is retired.
         let k2 = LocalNode::boot_from_store(
             d_arb.clone(),
             hub.register_endpoint(EndpointId::from_bytes([0xE2; 32])),
@@ -2003,11 +2020,18 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         for uc in [&uc_parent, &uc_owner, &uc_ed_0, &uc_ed_retire, &uc_arb] {
             k2.apply_user_control(uc.clone()).await.expect("k2 uc");
         }
-        for dc in [&p_gen, &c_gen, &c_succ, &p_rm_owner, &p_grant, &take_arb] {
+        for dc in [
+            &p_gen,
+            &c_gen,
+            &c_succ,
+            &c_freeze,
+            &p_rm_owner,
+            &p_grant,
+            &take_arb,
+        ] {
             k2.apply_domain_control(dc.clone()).await.expect("k2 dc");
         }
-        // Attempting DesignatedSuccessor AFTER ParentArbitration at same epoch MUST be rejected!
-        assert!(k2.apply_domain_control(take_succ).await.is_err());
+        assert!(k2.apply_domain_control(take_wrong_dev).await.is_err());
         k2.register_phase_secret(c_dom, c0, p_sec.clone())
             .await
             .expect("s");
@@ -2018,14 +2042,14 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
                 .expect("k2 r0"),
             AcceptOutcome::Admitted { .. }
         ));
-        // D6b: r_in from NOW-RETIRED d_ed is inside HistorySeal -> MUST still replay cleanly!
+        // r_in from now-retired d_ed is inside HistorySeal -> MUST still replay cleanly.
         assert!(matches!(
             k2.admit_record_with_fabric_ops(r_in.clone(), AdmissionOrigin::Remote, Vec::new())
                 .await
                 .expect("k2 r_in"),
             AcceptOutcome::Admitted { .. }
         ));
-        // r_out NOT in HistorySeal -> MUST be rejected!
+        // r_out NOT in HistorySeal -> MUST be rejected.
         assert_eq!(
             k2.admit_record_with_fabric_ops(r_out, AdmissionOrigin::Remote, Vec::new())
                 .await
@@ -2033,7 +2057,7 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             AcceptOutcome::DeterministicallyRejected(KernelError::ClosedPhase)
         );
 
-        // D6a + D6c convergence: BOTH replicas have identical owner (u_arb) and identical admitted record set {r0, r_in} (r_out evicted from k1)!
+        // Convergence: BOTH replicas have identical owner (u_arb) and identical admitted record set {r0, r_in} (r_out evicted from k1).
         assert_eq!(
             k1.domain_state(c_dom)
                 .expect("d1")

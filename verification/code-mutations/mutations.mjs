@@ -1,9 +1,9 @@
 /**
- * Declarative cross-layer Rust security & LayeredKernel code-level mutation catalog.
+ * Declarative cross-layer Rust security code-level mutation catalog.
  *
  * Unlike `.tla` model mutations (which only prove TLA+ spec self-consistency),
  * every mutant here deletes or weakens a REAL production security gate in Rust
- * across L1 (`replica-kernel`), L3 (`peer-fabric`), and L4 (`space-os`).
+ * across L1 (`replica-kernel`), L2 (`node-substrate`), L3 (`peer-fabric`), and L4 (`space-os`).
  *
  * Acceptance law:
  * - Every `before` anchor MUST match EXACTLY ONCE in its target file (no stale or ambiguous anchors).
@@ -114,5 +114,85 @@ export const CODE_SECURITY_MUTATIONS = [
             return Err(VfsError::PermissionDenied);
         }`,
     cargoArgs: ['test', '-p', 'space-os', '--locked', '--test', 'vertical_slice'],
+  },
+  {
+    id: 'l1-genesis-extra-retained-refs-bypass',
+    layer: 'L1',
+    invariant: 'Genesis retained_refs MUST strictly equal {} or {Blob(blob)}',
+    file: 'crates/replica-kernel/src/causal.rs',
+    before: `        None | Some(RecordPayloadV1::Inline(_)) => {
+            if !retained_refs.is_empty() {
+                return Err(KernelError::InvalidGenesisRetentionRefs);
+            }
+        }`,
+    after: `        None | Some(RecordPayloadV1::Inline(_)) => {
+            let _ = retained_refs;
+        }`,
+    cargoArgs: ['test', '-p', 'replica-kernel', '--locked', '--lib', 'genesis_retained_refs_exact_equality'],
+  },
+  {
+    id: 'l1-takeover-uncertified-base-bypass',
+    layer: 'L1',
+    invariant: 'ClaimTakeover MUST require a terminal FreezeEpoch certified head',
+    file: 'crates/replica-kernel/src/domain.rs',
+    before: `        if base_cid != self.head() || !is_epoch_sealed || !self.head_entry().is_freeze_base {
+            return Err(KernelError::TakeoverBaseNotCertified);
+        }`,
+    after: `        if base_cid != self.head() {
+            return Err(KernelError::TakeoverBaseNotCertified);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'historical_base_control_cannot_rollback_child_revocation_in_any_order',
+    ],
+  },
+  {
+    id: 'l2-indeterminate-commit-gate-bypass',
+    layer: 'L2',
+    invariant: 'IndeterminateCommit latch MUST block subsequent writes and GC Sweep until recover_from_store()',
+    file: 'crates/node-substrate/src/engine.rs',
+    before: `        if let Some(reason) = guard.as_ref() {
+            return Err(NodeError::IndeterminateCommit(reason.clone()));
+        }`,
+    after: `        if false && guard.is_some() {
+            return Err(NodeError::IndeterminateCommit(String::new()));
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'vertical_slice',
+      'kernel_hardening_and_persist_before_commit',
+    ],
+  },
+  {
+    id: 'l4-project-dir-invalid-op-parent-supersession-bypass',
+    layer: 'L4',
+    invariant: 'project_dir MUST consume same-scope parents even on invalid DirOpV1 so L4 visible ⊆ L1 retained',
+    file: 'crates/space-os/src/projectors.rs',
+    before: `        // Unconditionally mirror L1 Same-Scope Parent Supersession BEFORE decoding \`DirOpV1\`!
+        // Even if a Byzantine record carries invalid CBOR, illegal entry name bytes, mismatched
+        // \`entry_subkey\`, or missing \`retained_refs\`, L1 has ALREADY superseded its same-scope
+        // parents and released their old \`RetentionRef\` edges. Consuming them here guarantees
+        // \`L4 visible ⊆ L1 retained\` (no visible directory entry can ever point to GC'd data).
+        if let RefScope::Subkey(sid) = rec.scope {
+            let expected_scope = RefScope::Subkey(sid);
+            let sup = superseded_by_subkey.entry(sid).or_default();
+            for &p in rec.signed.context.parents.iter() {
+                if scope_by_rid.get(&p) == Some(&expected_scope) {
+                    sup.insert(p);
+                }
+            }
+        }`,
+    after: `        if false {
+            let _ = (&rec.scope, &scope_by_rid, &mut superseded_by_subkey);
+        }`,
+    cargoArgs: ['test', '-p', 'space-os', '--locked', '--lib', 'projectors::tests'],
   },
 ];

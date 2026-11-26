@@ -121,6 +121,7 @@ pub fn map_kernel_error_code(err: &KernelError) -> ClientErrorCode {
         | KernelError::ClosedPhase
         | KernelError::TakeoverAlreadyAuthorized
         | KernelError::TakeoverOwnerStillActive
+        | KernelError::TakeoverBaseNotCertified
         | KernelError::QuotaExceeded => ClientErrorCode::Conflict,
         KernelError::Decode(_) => ClientErrorCode::StorageCorrupt,
         _ => ClientErrorCode::InvalidInput,
@@ -133,6 +134,7 @@ pub fn map_node_error_code(err: &NodeError) -> ClientErrorCode {
         NodeError::Kernel(k) => map_kernel_error_code(k),
         NodeError::SessionNotFound => ClientErrorCode::NotFound,
         NodeError::QuotaExceeded => ClientErrorCode::Conflict,
+        NodeError::IndeterminateCommit(_) => ClientErrorCode::StorageError,
         NodeError::Hal(hal) => {
             let text = hal.to_string().to_ascii_lowercase();
             if text.contains("busy") || text.contains("locked by another") {

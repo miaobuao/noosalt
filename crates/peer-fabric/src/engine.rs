@@ -26,10 +26,9 @@ use node_substrate::{
     MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, MeshEvent, NodeError, ObjectGenesisV1,
     ObjectId, ObjectLease, ObjectNonce, PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1,
     RecordPlaintextV1, RecordSummaryPage, RetentionPinRequest, RetentionRef, Role, SchemaVersion,
-    SealChunkCoord, SealChunkCount, SignedRecordV1, StorageEpoch, SymmetricKey, TakeoverProof,
-    TipsQuery, TopicId, UserId, WireValue, aead_decrypt, aead_encrypt, derive_content_hash,
-    derive_history_seal_root, derive_phase_secret_commit, derive_topic_keys, domain_separated_hash,
-    hpke_seal,
+    SealChunkCoord, SealChunkCount, SignedRecordV1, StorageEpoch, SymmetricKey, TipsQuery, TopicId,
+    UserId, WireValue, aead_decrypt, aead_encrypt, derive_content_hash, derive_history_seal_root,
+    derive_phase_secret_commit, derive_topic_keys, domain_separated_hash, hpke_seal,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::Semaphore;
@@ -431,6 +430,100 @@ impl FabricNode {
             fabric.join_domain_topic(domain).await?;
         }
         Ok(fabric)
+    }
+
+    /// Reconciles L2 `LocalNode` and L3 `FabricNode` in-memory state with authoritative persisted
+    /// `RawStorePort` state after an `IndeterminateCommit` I/O failure.
+    pub async fn recover_from_store(&self) -> Result<(), FabricError> {
+        self.node.recover_from_store().await?;
+
+        let mut recovered_obligations = BTreeMap::new();
+        let kv = self.node.fabric_kv();
+        let mut cursor = None;
+        loop {
+            let (entries, next_cursor) = kv
+                .scan_prefix(
+                    FabricBucket::Obligations as u8,
+                    Vec::new(),
+                    cursor,
+                    SCAN_PAGE_LIMIT,
+                )
+                .await?
+                .into_parts();
+            for (_, val) in entries {
+                if let Ok(entry) = SyncObligationEntry::from_canonical_bytes(&val) {
+                    recovered_obligations.insert(entry.record_id, entry);
+                }
+            }
+            match next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+
+        let stale_leases = if let Ok(mut st) = self.state.lock() {
+            let mut leases: Vec<LeaseId> = st
+                .pending_blob_leases
+                .values()
+                .flat_map(|v| v.iter().copied())
+                .collect();
+            leases.extend(st.pending_object_leases.values().copied());
+            st.pending_blob_leases.clear();
+            st.pending_object_leases.clear();
+            st.converged_shared.clear();
+            st.obligations = recovered_obligations;
+            leases
+        } else {
+            Vec::new()
+        };
+        for lid in stale_leases {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort release of stale runtime leases during store recovery"
+            )]
+            let _ = self.node.release_object_lease(lid);
+        }
+
+        self.boot_drop_subsystem().await?;
+        for domain in self.node.list_domains()? {
+            self.refresh_or_leave_domain_topic(domain).await?;
+        }
+        Ok(())
+    }
+
+    /// Prunes any local `SyncObligation` entries whose record was retroactively evicted by
+    /// `reconcile_sealed_objects` when a `HistorySeal` arrived out of order.
+    async fn prune_evicted_obligations(&self, domain: AccessDomainId) -> Result<(), FabricError> {
+        let admitted: BTreeSet<RecordId> =
+            self.node.domain_record_ids(domain)?.into_iter().collect();
+        let evicted_ids: Vec<RecordId> = self
+            .state
+            .lock()
+            .map(|st| {
+                st.obligations
+                    .values()
+                    .filter(|o| o.domain == domain && !admitted.contains(&o.record_id))
+                    .map(|o| o.record_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if evicted_ids.is_empty() {
+            return Ok(());
+        }
+        let ops: Vec<FabricKvOp> = evicted_ids
+            .iter()
+            .map(|rid| FabricKvOp::Delete {
+                bucket: FabricBucket::Obligations as u8,
+                key: rid.as_bytes().to_vec(),
+            })
+            .collect();
+        self.node.fabric_kv().commit(ops).await?;
+        if let Ok(mut st) = self.state.lock() {
+            for rid in evicted_ids {
+                st.obligations.remove(&rid);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn known_peers_snapshot(&self) -> Vec<EndpointId> {
@@ -1520,6 +1613,9 @@ impl FabricNode {
         }
         if controls_applied || secrets_updated {
             self.refresh_or_leave_domain_topic(domain).await?;
+        }
+        if controls_applied {
+            self.prune_evicted_obligations(domain).await?;
         }
 
         // Admit pulled records (P1-4: strictly scoped to `domain`)!
@@ -2721,21 +2817,13 @@ impl FabricFacade for FabricNode {
             let (mut prev_cid, mut next_seq, owner_epoch, must_rotate_secret, needs_seal) =
                 match &op {
                     DomainControlOp::ClaimTakeover { proof } => {
-                        let base_cid = match *proof {
-                            TakeoverProof::DesignatedSuccessor => dom.head(),
-                            TakeoverProof::ParentArbitration {
-                                parent_grant_control,
-                            } => {
-                                let target_epoch =
-                                    NonZeroU64::new(dom.owner_epoch().saturating_add(1))
-                                        .unwrap_or(NonZeroU64::MAX);
-                                parent_state
-                                    .as_ref()
-                                    .and_then(|p| p.child_takeover_grant(domain, target_epoch))
-                                    .filter(|g| g.grant_control_id == parent_grant_control)
-                                    .map_or(dom.head(), |g| g.base_control)
-                            }
-                        };
+                        let target_epoch = NonZeroU64::new(dom.owner_epoch().saturating_add(1))
+                            .unwrap_or(NonZeroU64::MAX);
+                        let base_cid = parent_state
+                            .as_ref()
+                            .and_then(|p| p.child_takeover_grant(domain, target_epoch))
+                            .filter(|g| g.grant_control_id == proof.parent_grant_control)
+                            .map_or(dom.head(), |g| g.base_control);
                         let base_idx = dom.seq_of(base_cid).unwrap_or(0);
                         let base_epoch = dom.epoch_at(base_cid).unwrap_or(0);
                         (
@@ -2746,7 +2834,9 @@ impl FabricFacade for FabricNode {
                             true,
                         )
                     }
-                    DomainControlOp::RemoveMember { .. } => (
+                    DomainControlOp::RemoveMember { .. }
+                    | DomainControlOp::RotatePhase
+                    | DomainControlOp::FreezeEpoch { .. } => (
                         Some(dom.head()),
                         dom.control_count() as u64,
                         dom.owner_epoch(),
@@ -2759,13 +2849,6 @@ impl FabricFacade for FabricNode {
                         dom.owner_epoch(),
                         true,
                         parent_strips_member,
-                    ),
-                    DomainControlOp::RotatePhase => (
-                        Some(dom.head()),
-                        dom.control_count() as u64,
-                        dom.owner_epoch(),
-                        true,
-                        true,
                     ),
                     DomainControlOp::SetMemberRole { user, role } => {
                         let is_downgrade = dom
@@ -2890,6 +2973,7 @@ impl FabricFacade for FabricNode {
                 &dev,
             );
             let new_head = self.node.apply_domain_control(record).await?;
+            self.prune_evicted_obligations(domain).await?;
 
             // Release temporary ObjectLease if a DomainRoot was just anchored.
             if let Some(root_obj) = anchored_root_obj {
