@@ -3,7 +3,7 @@
 //! Native Same-Scope Parent Supersession, Admission (`Kernel::accept_record`),
 //! Domain-Agnostic `RetentionPin` (Fail-Closed Monotonic TTL), `ObjectLease`,
 //! and Resumable Step-Bounded Conservative GC with Generation Verification
-//!.
+//! (causal DAG admission, retention pins, leases, and conservative GC).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU8, NonZeroU16};
@@ -1109,7 +1109,7 @@ impl ObjectState {
     }
 }
 
-/// Domain-agnostic persistent retention pin with Fail-Closed Monotonic Clock TTL (P0-3 + P1-4.2).
+/// Domain-agnostic persistent retention pin with Fail-Closed Monotonic Clock TTL.
 /// Immune to wall-clock forward/backward jumps and never trusts wall-clock across crash/reboot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RetentionPin {
@@ -1147,7 +1147,7 @@ impl RetentionPin {
 }
 
 /// Runtime non-persistent lease protecting chunks and objects across `commit_blob_write -> admit_record`,
-/// `create_object -> link_child_in_dir`, and active streaming reads (P0-1).
+/// `create_object -> link_child_in_dir`, and active streaming reads.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct LeaseId(pub u64);
 
@@ -1295,7 +1295,7 @@ pub struct Kernel {
     history_retained_chunks: BTreeSet<BlobChunkId>,
     object_leases: BTreeMap<LeaseId, ObjectLease>,
     next_lease_id: u64,
-    /// Monotonic generation bumped on ANY addition/mutation to retention roots (P0-1).
+    /// Monotonic generation bumped on ANY addition/mutation to retention roots.
     retention_root_generation: u64,
     gc_state: GcMarkState,
 }
@@ -1572,7 +1572,7 @@ impl Kernel {
         for key in empty_objects {
             self.objects.remove(&key);
         }
-        // P1-2: Prune stale `PendingDependency` entries whose phase is now sealed so they never
+        // Prune stale `PendingDependency` entries whose phase is now sealed so they never
         // permanently paralyze node-wide conservative GC.
         let mut resolved_pending = Vec::new();
         for (&rid, &state) in &self.record_states {
@@ -1746,7 +1746,7 @@ impl Kernel {
         )
     }
 
-    /// Unique semantic admission entry (`Kernel::accept_record`, §3.2.5 & Stage 2A.5).
+    /// Unique semantic admission entry (`Kernel::accept_record`).
     pub fn accept_record(
         &mut self,
         record: SignedRecordV1,
@@ -1795,7 +1795,7 @@ impl Kernel {
             .cloned();
 
         // Ensure referenced policy_phase exists in domain control history (else PendingDependency for control backfill).
-        // P1-2: Never let a non-member of `domain` poison `record_states` with an unresolvable `PendingDependency`!
+        // Never let a non-member of `domain` poison `record_states` with an unresolvable `PendingDependency`!
         if !domain.has_control(record.context.policy_phase) {
             if domain.was_user_ever_member(record.context.author.user) {
                 self.record_states.insert(
@@ -1932,7 +1932,7 @@ impl Kernel {
             }
         };
 
-        // P1-3: Evaluate WriteGrant against the per-phase snapshot for order-independent replay!
+        // Evaluate WriteGrant against the per-phase snapshot for order-independent replay!
         let grants_at_phase = domain
             .write_grants_at(record.context.policy_phase)
             .unwrap_or(domain.write_grants());
@@ -1957,7 +1957,7 @@ impl Kernel {
                         KernelError::InvalidBodyForParents,
                     );
                 }
-                // Immutable ObjectId derivation check (Assertion #2).
+                // Immutable ObjectId derivation check.
                 if spec.derive_object_id(record.context.domain) != record.context.object
                     || spec.creator_user != record.context.author.user
                 {
@@ -1991,7 +1991,7 @@ impl Kernel {
                     return AcceptOutcome::DeterministicallyRejected(KernelError::Unauthorized);
                 }
 
-                // Genesis idempotence (Assertion #14): never resurrect initial retained_refs!
+                // Genesis idempotence: never resurrect initial retained_refs!
                 if let Some(existing) = self.objects.get_mut(&obj_key) {
                     existing.genesis_record_ids.insert(record_id);
                     existing
@@ -2085,7 +2085,7 @@ impl Kernel {
                     };
                 };
 
-                // P1-4.3: Immutable `NO_COMPRESSION` enforcement on every Append!
+                // Immutable `NO_COMPRESSION` enforcement on every Append!
                 if let Err(err) = validate_no_compression_flag(
                     obj.genesis.flags,
                     Some(payload),
@@ -2104,7 +2104,7 @@ impl Kernel {
                     );
                 }
 
-                // INV-20 / F-14: Author MUST hold an active effective role at `phase` even when
+                // Author MUST hold an active effective role at `phase` even when
                 // presenting a delegated `WriteGrant` (revocation ALWAYS subordinates WriteGrant).
                 if domain
                     .effective_role_at_phase(
@@ -2119,7 +2119,7 @@ impl Kernel {
                     return AcceptOutcome::DeterministicallyRejected(KernelError::Unauthorized);
                 }
 
-                // P0-2: Strict `WritePolicy <-> subkey <-> RefScope` bijection + O(1) self-certified SubkeyClaimV1.
+                // Strict `WritePolicy <-> subkey <-> RefScope` bijection + O(1) self-certified SubkeyClaimV1.
                 let scope = match obj.genesis.write_policy {
                     WritePolicy::Direct(base) => {
                         if plaintext.subkey().is_some() {
@@ -2270,7 +2270,7 @@ impl Kernel {
         }
     }
 
-    // ==================== Retention Pins & Runtime Object Leases (P0-1 / P0-3 / P1-4.2) ====================
+    // ==================== Retention Pins & Runtime Object Leases ====================
 
     /// Registers or monotonically extends a `RetentionPin`: NEVER truncates an active pin's
     /// remaining TTL and unions protected chunk sets (prevents TTL truncation / early eviction).
@@ -2443,7 +2443,7 @@ impl Kernel {
         protected
     }
 
-    /// Re-verifies sweep candidates inside L2's Async Write/Sweep Gate (P0-1).
+    /// Re-verifies sweep candidates inside L2's Async Write/Sweep Gate.
     /// Returns `None` if an unresolved `PendingDependency` appeared (conservative abort),
     /// otherwise filters out ANY chunk protected by concurrent commits, leases, or pins!
     pub fn filter_still_reclaimable(

@@ -1,4 +1,4 @@
-//! L3 Event-Driven Fabric engine (`FabricNode`, Stage 2A pure backbone without `Drop`):
+//! L3 Event-Driven Fabric engine (`FabricNode`, pure backbone without `Drop`):
 //! - Bidirectional Ed25519 `PeerLink` handshake over L2 `RawNetPort`
 //! - E2EE Gossip Pub/Sub (3 frames: `RecordPush`, `StateDigest`, `Ephemeral`)
 //! - `Sync` + `Fetch` with Shared AOI intersection $S$ convergence cache & immediate invalidation
@@ -345,9 +345,9 @@ struct FabricRuntimeState {
     converged_shared: BTreeMap<(EndpointId, AccessDomainId), ConvergedSharedCache>,
     /// Durable SyncObligations mirrored in memory and persisted in `FabricKv`.
     obligations: BTreeMap<RecordId, SyncObligationEntry>,
-    /// Automatic runtime ObjectLeases bridging `commit_blob_write -> admit_record` (P0-1 / P1-9).
+    /// Automatic runtime ObjectLeases bridging `commit_blob_write -> admit_record`.
     pending_blob_leases: BTreeMap<Vec<BlobChunkId>, Vec<LeaseId>>,
-    /// Automatic runtime ObjectLeases bridging `create_object -> link_child_in_dir / SetDomainRoot` (P0-1 / P1-4.1).
+    /// Automatic runtime ObjectLeases bridging `create_object -> link_child_in_dir / SetDomainRoot`.
     pending_object_leases: BTreeMap<(AccessDomainId, ObjectId), LeaseId>,
     /// Deduplication set for background mesh-triggered Sync tasks.
     #[cfg(not(target_arch = "wasm32"))]
@@ -371,7 +371,7 @@ pub struct FabricNode {
 
 impl FabricNode {
     /// Boots L3 `FabricNode` over an L2 `LocalNode`, automatically recovering all durable
-    /// `SyncObligation` entries and isolated `Drop` subsystem state from `FabricKv` after crash/restart (`INV-17` / `INV-25`).
+    /// `SyncObligation` entries and isolated `Drop` subsystem state from `FabricKv` after crash/restart.
     pub async fn boot(node: Arc<LocalNode>, caps: PeerCaps) -> Result<Arc<Self>, FabricError> {
         let (events_tx, _) = broadcast::channel(512);
         let mut st = FabricRuntimeState::default();
@@ -617,7 +617,7 @@ impl FabricNode {
     }
 
     /// Refreshes the gossip topic for `domain`, immediately leaving any stale topic if the local
-    /// user lost membership OR if `dom.head()` rotated to a phase whose secret we do not hold (P1-3).
+    /// user lost membership OR if `dom.head()` rotated to a phase whose secret we do not hold.
     pub async fn refresh_or_leave_domain_topic(
         &self,
         domain: AccessDomainId,
@@ -748,7 +748,7 @@ impl FabricNode {
         domain: AccessDomainId,
         frame: &GossipFrameV1,
     ) -> Result<(), FabricError> {
-        // P1-3: Never broadcast on a frozen/pre-rotation-barrier domain or stale superseded topic!
+        // Never broadcast on a frozen/pre-rotation-barrier domain or stale superseded topic!
         let Some(dom) = self.node.domain_state(domain)? else {
             self.leave_domain_topic(domain).await;
             return Ok(());
@@ -914,7 +914,7 @@ impl FabricNode {
 
     /// Portable async loop draining inbound `RawNetPort` mesh events (for `node-bootstrap` on native & Web).
     /// Dispatches network Sync/Fetch follow-ups concurrently with bounded concurrency and deduplication
-    /// so a slow/unreachable peer NEVER stalls the mesh event loop (P1-2).
+    /// so a slow/unreachable peer NEVER stalls the mesh event loop.
     pub async fn run_mesh_event_loop(self: Arc<Self>) {
         let net = self.node.raw_net();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1083,12 +1083,12 @@ impl FabricNode {
                     )]
                     let _ = self.refresh_or_leave_domain_topic(domain).await;
                 }
-                // Check peer's effective authorization in `domain` (INV-26: domain-scoped check!)
+                // Check peer's effective authorization in `domain` (domain-scoped check!)
                 if self.node.effective_role(domain, peer.user)?.is_none() {
                     return Ok(PeerLinkResp::Unauthorized);
                 }
 
-                // Admit any offered records in causal order (P1-4: strictly scoped to `domain`!)
+                // Admit any offered records in causal order (strictly scoped to `domain`!)
                 let mut pending: Vec<SignedRecordV1> = offered_records
                     .into_iter()
                     .filter(|rec| rec.context.domain == domain)
@@ -1145,7 +1145,7 @@ impl FabricNode {
                     self.compute_scoped_root(domain, &shared_s)?;
                 let (_, peer_aoi_digest) = self.compute_scoped_root(domain, &local_aoi)?;
 
-                // Return records missing from requester within shared_s, bounded per round (P1-7).
+                // Return records missing from requester within shared_s, bounded per round.
                 let all_local_records = self.node.domain_records(domain)?;
                 let mut missing_records = Vec::new();
                 let mut packed_bytes = 0usize;
@@ -1169,7 +1169,7 @@ impl FabricNode {
                 }
 
                 // Collect LIVE blob chunks referenced in shared_s and verify local residency +
-                // register a per-(peer, domain) L2 RetentionPin BEFORE issuing FullClosureWithBlobs DurableAckV1 (D2 / P1-8)!
+                // register a per-(peer, domain) L2 RetentionPin BEFORE issuing FullClosureWithBlobs DurableAckV1!
                 let (all_blobs_present, shared_chunks) = self
                     .collect_blobs_for_domain(domain, shared_s.as_subset())
                     .await?;
@@ -1316,7 +1316,7 @@ impl FabricNode {
                 if self.node.effective_role(domain, peer.user)?.is_none() {
                     return Ok(PeerLinkResp::Unauthorized);
                 }
-                // P1-5: Deduplicate chunk_ids and cap packed response size strictly under the 8 MiB stream frame limit!
+                // Deduplicate chunk_ids and cap packed response size strictly under the 8 MiB stream frame limit!
                 let mut chunks = Vec::new();
                 let mut seen = BTreeSet::new();
                 let mut total_bytes = 0usize;
@@ -1438,7 +1438,7 @@ impl FabricNode {
 
     /// Executes an authenticated `Sync` (+ on-demand `Fetch` for missing Blob chunks) with `peer`
     /// for `domain`, updating the Shared AOI $S$ convergence cache and satisfying `SyncObligation`s.
-    /// Paginates cleanly across multiple rounds when records exceed per-frame bounds (P1-7).
+    /// Paginates cleanly across multiple rounds when records exceed per-frame bounds.
     pub async fn sync_with_peer(
         &self,
         peer: EndpointId,
@@ -1482,8 +1482,8 @@ impl FabricNode {
             .and_then(|st| st.aoi.get(&domain).cloned())
             .unwrap_or((0, ObjectScope::All));
 
-        // P1-8: Scope `known_record_ids` & `offered_records` strictly to `local_aoi`, and bound
-        // `offered_records` per round to stay safely within stream frame & decoder limits (P1-7).
+        // Scope `known_record_ids` & `offered_records` strictly to `local_aoi`, and bound
+        // `offered_records` per round to stay safely within stream frame & decoder limits.
         let aoi_records: Vec<SignedRecordV1> = self
             .node
             .domain_records(domain)?
@@ -1564,7 +1564,7 @@ impl FabricNode {
             )]
             let _ = self.node.apply_user_control(uc).await;
         }
-        // P1-4: Only accept domain controls belonging to `domain` or its parent anchor!
+        // Only accept domain controls belonging to `domain` or its parent anchor!
         let mut controls_applied = false;
         for dc in domain_controls {
             let dc_domain = dc.domain;
@@ -1618,7 +1618,7 @@ impl FabricNode {
             self.prune_evicted_obligations(domain).await?;
         }
 
-        // Admit pulled records (P1-4: strictly scoped to `domain`)!
+        // Admit pulled records (strictly scoped to `domain`)!
         let mut pending: Vec<SignedRecordV1> = missing_records
             .into_iter()
             .filter(|rec| rec.context.domain == domain)
@@ -1659,12 +1659,12 @@ impl FabricNode {
             }
         }
 
-        // P1-8: Validate responder's `shared_objects` is a valid subset of `local_aoi` BEFORE
+        // Validate responder's `shared_objects` is a valid subset of `local_aoi` BEFORE
         // using it for blob backfill, convergence cache, or DurableAckV1 discharge!
         let shared_subset_valid = shared_objects.is_subset_of(&local_aoi);
 
-        // P1-6: Pull ALL missing live Blob chunks referenced in `shared_objects` (or `local_aoi`),
-        // not just from newly received `missing_records`, so Gossip/Drop blob gaps always converge (INV-18)!
+        // Pull ALL missing live Blob chunks referenced in `shared_objects` (or `local_aoi`),
+        // not just from newly received `missing_records`, so Gossip/Drop blob gaps always converge!
         let blob_scope = if shared_subset_valid {
             shared_objects.as_subset()
         } else {
@@ -1690,7 +1690,7 @@ impl FabricNode {
             && local_shared_root_after == shared_scope_root;
         let verified_ack = durable_ack.and_then(DurableAckV1::into_verified);
 
-        // Check DurableAckV1 honesty (D2 / Assertion #3 / #13 & Persist-Before-Commit!):
+        // Check DurableAckV1 honesty (Persist-Before-Commit!):
         // Ephemeral peers, unconverged roots, out-of-scope objects, or RecordsOnly acks NEVER
         // discharge durable / FullClosureWithBlobs obligations.
         let mut staged_satisfied_ids = Vec::new();
@@ -1777,7 +1777,7 @@ impl FabricNode {
         domain: AccessDomainId,
         chunk_ids: Vec<BlobChunkId>,
     ) -> Result<(), FabricError> {
-        // P1-5: Deduplicate requested IDs, batch requests to stay well under the 8 MiB frame cap,
+        // Deduplicate requested IDs, batch requests to stay well under the 8 MiB frame cap,
         // and verify every returned chunk ID was actually requested!
         let mut remaining: Vec<BlobChunkId> = chunk_ids
             .into_iter()
@@ -1949,7 +1949,7 @@ impl FabricNode {
                 };
                 match gossip {
                     GossipFrameV1::RecordPushFull(rec) => {
-                        // P1-4: Enforce record's declared domain matches the authenticated topic's domain!
+                        // Enforce record's declared domain matches the authenticated topic's domain!
                         if rec.context.domain != domain {
                             return Ok(followups);
                         }
@@ -2148,7 +2148,7 @@ impl FabricNode {
             return Ok(false);
         }
 
-        // Fast path 2 (Assertion #7 & #15): Different AOI, check converged_shared_root cache!
+        // Fast path 2: Different AOI, check converged_shared_root cache!
         let cached = self
             .state
             .lock()
@@ -2282,7 +2282,7 @@ impl FabricNode {
                 if let Ok(mut st) = self.state.lock() {
                     st.obligations.insert(record_id, obl);
                 }
-                // Assertion #15: Immediately invalidate converged_shared_root for local writes in S!
+                // Immediately invalidate converged_shared_root for local writes in S!
                 self.invalidate_shared_cache_for_object(domain, object);
 
                 // Push via Gossip Plane A (low latency) + emit watch event
@@ -2350,7 +2350,7 @@ impl FabricFacade for FabricNode {
 
     fn lock(&self) -> FabricFuture<'_, Result<(), FabricError>> {
         Box::pin(async move {
-            // P1-9: Release all pending runtime leases & clear active gossip topics on lock!
+            // Release all pending runtime leases & clear active gossip topics on lock!
             let (stale_leases, stale_topics) = if let Ok(mut st) = self.state.lock() {
                 let mut leases: Vec<LeaseId> = st
                     .pending_blob_leases
@@ -2946,7 +2946,7 @@ impl FabricFacade for FabricNode {
                 _ => None,
             };
 
-            // P0-3: Determine next PhaseSecret BEFORE signing `DomainControlRecordV1` so the
+            // Determine next PhaseSecret BEFORE signing `DomainControlRecordV1` so the
             // authoritative `phase_secret_commit` is cryptographically bound into the signed control record!
             let pre_rotate = must_rotate_secret || admit_without_history;
             let (next_secret, rotated) = if pre_rotate {
@@ -3173,7 +3173,7 @@ impl FabricFacade for FabricNode {
                 .map(|st| st.known_peers.iter().copied().collect())
                 .unwrap_or_default();
             for member in members {
-                // P2-2: Only disclose phase secrets for phases where `member` actually held an effective role!
+                // Only disclose phase secrets for phases where `member` actually held an effective role!
                 let member_secrets: BTreeMap<DomainControlId, PhaseSecret> = all_phase_secrets
                     .iter()
                     .filter(|&(cid, _)| {
@@ -3345,7 +3345,7 @@ impl FabricFacade for FabricNode {
             let (blob, lease_id) = self.node.commit_blob_write(session).await?;
             let chunk_ids = blob.chunk_ids();
             if chunk_ids.is_empty() {
-                // 0-byte blob has no chunks to protect; release temporary lease immediately (P1-9).
+                // 0-byte blob has no chunks to protect; release temporary lease immediately.
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "best-effort release of empty blob temporary lease"

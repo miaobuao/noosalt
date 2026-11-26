@@ -1,11 +1,11 @@
-//! L4 Pure Deterministic Type Projectors (`core.file@1`, `core.dir@1`, `core.log@1`, LayeredKernel & Stage 2A.5).
+//! L4 Pure Deterministic Type Projectors (`core.file@1`, `core.dir@1`, `core.log@1`).
 //! Strictly isolated: MUST NOT import `crate::vfs` or `crate::runtime_services`.
 //!
-//! Stage 2A.5 Hardening:
-//! - P0-2: Redundant `observed` field removed from `DirOpV1` and `LogPayloadV1`; L4 uses the
+//! Core Projector Invariants:
+//! - Redundant `observed` field removed from `DirOpV1` and `LogPayloadV1`; L4 uses the
 //!   EXACT same `same_scope_parents(record)` rule as L1 `Kernel::accept_record`.
-//! - P1-4.3: `NodeFlags::NO_COMPRESS` maps 1:1 to immutable L1 `ObjectFlags::NO_COMPRESSION`.
-//! - P1-4.5: All three projectors are 100% arrival-order independent:
+//! - `NodeFlags::NO_COMPRESS` maps 1:1 to immutable L1 `ObjectFlags::NO_COMPRESSION`.
+//! - All three projectors are 100% arrival-order independent:
 //!   * `core.file@1`: `(causal_height DESC, RecordId DESC)`.
 //!   * `core.dir@1`: OR-Set / Rename-Wins; concurrent renames pick `(causal_height DESC, RecordId DESC)`
 //!     and expose `active_records` + `has_conflict`.
@@ -443,7 +443,7 @@ pub fn project_file(records: &[OpenedRecord]) -> FileProjection {
 
 // ==================== 2. core.dir@1 Projector (OR-Set / Rename-Wins) ====================
 
-/// P0-2: Redundant `observed` field removed — superseded predecessors are uniquely defined by
+/// Redundant `observed` field removed — superseded predecessors are uniquely defined by
 /// `same_scope_parents(record)` identically in both L1 and L4!
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DirOpV1 {
@@ -576,7 +576,7 @@ pub struct DirEntryView {
     pub kind: NodeKind,
     pub flags: NodeFlags,
     pub active_records: CanonicalSet<RecordId>,
-    /// True when multiple concurrent un-superseded renames exist for this entry (P1-4.5).
+    /// True when multiple concurrent un-superseded renames exist for this entry.
     pub has_conflict: bool,
 }
 
@@ -811,7 +811,7 @@ pub enum LogMutationOp {
     Redact,
 }
 
-/// P0-2: Redundant `observed` field removed — superseded predecessors are uniquely defined by
+/// Redundant `observed` field removed — superseded predecessors are uniquely defined by
 /// `same_scope_parents(record)` identically in both L1 and L4!
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LogPayloadV1 {

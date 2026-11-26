@@ -1,4 +1,4 @@
-//! L4 Runtime Services & General `/srv` Capability Bus (`vfs`, `domains`, `pubsub`, LayeredKernel ).
+//! L4 Runtime Services & General `/srv` Capability Bus (`vfs`, `domains`, `pubsub`).
 //! Zero single-app privileged services (`conversations`, `crdt.loro`, etc.).
 
 pub mod accounts;
