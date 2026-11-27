@@ -1406,6 +1406,7 @@ async function testEncryptedCardColdRecoveryAndDevices(browser, baseUrl) {
     );
 
     await openDevicesInTrustedSettings(pageA);
+    await pageA.getByRole("tab", { name: /^Devices/ }).click();
     const assistBtn = pageA.getByRole("button", {
       name: "Copy Recovery Assist Code",
       exact: true,
@@ -1447,6 +1448,7 @@ async function testEncryptedCardColdRecoveryAndDevices(browser, baseUrl) {
     );
 
     await openDevicesInTrustedSettings(pageB);
+    await pageB.getByRole("tab", { name: /^Devices/ }).click();
     await pageB.getByText("This device", { exact: true }).first().waitFor({ timeout: 20000 });
     await pageB.getByText("Management host", { exact: true }).first().waitFor({ timeout: 20000 });
     console.log("  -> Scenario 6 passed.");

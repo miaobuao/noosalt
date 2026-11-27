@@ -1529,8 +1529,14 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
 
 #[tokio::test]
 async fn dst_adversarial_revocation_policy_and_oracle_soak() {
-    let d1 = run_dst_adversarial_revocation_oracle_scenario(0xAD00_0015_2026).await;
-    let d2 = run_dst_adversarial_revocation_oracle_scenario(0xAD00_0015_2026).await;
+    let d1 = Box::pin(run_dst_adversarial_revocation_oracle_scenario(
+        0xAD00_0015_2026,
+    ))
+    .await;
+    let d2 = Box::pin(run_dst_adversarial_revocation_oracle_scenario(
+        0xAD00_0015_2026,
+    ))
+    .await;
     assert_eq!(
         d1, d2,
         "Adversarial revocation + oracle DST scenario MUST be bit-identical for identical seeds"
