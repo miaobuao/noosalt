@@ -1187,6 +1187,9 @@ class AppLocalizationsEn extends AppLocalizations {
       'Access this app\'s own data across your Spaces (offline only)';
 
   @override
+  String get capMediaMicrophone => 'Record audio using your microphone';
+
+  @override
   String get httpHostApprovalTitle => 'Allow network access?';
 
   @override

@@ -124,6 +124,19 @@ class _CompositorStageWebState extends State<CompositorStage>
   Uint8List? _loaderJsBytes;
   bool _disposed = false;
 
+  int? _audioCapturePid;
+  JSObject? _audioStream;
+  JSObject? _audioCtx;
+  JSObject? _audioSource;
+  JSObject? _audioProcessor;
+  JSObject? _audioMuteGain;
+  Timer? _audioLevelTimer;
+  int _audioStartedAtMs = 0;
+  int _audioInputSampleRate = 48000;
+  double _audioLastLevel = 0.18;
+  final List<Float32List> _audioChunks = <Float32List>[];
+  int _audioTotalSamples = 0;
+
   @override
   void initState() {
     super.initState();
@@ -164,6 +177,7 @@ class _CompositorStageWebState extends State<CompositorStage>
   @override
   void dispose() {
     _disposed = true;
+    _teardownWebAudioCapture();
     widget.onControllerReady?.call(null);
     _nestedFrameSweep?.cancel();
     unawaited(_modalSub?.cancel());
@@ -578,6 +592,13 @@ class _CompositorStageWebState extends State<CompositorStage>
       'referrerpolicy'.toJS,
       'no-referrer'.toJS,
     );
+    // Guest iframes NEVER access raw hardware directly; microphone capture is
+    // strictly mediated by the trusted Host RPC gated on `com.noosalt.media@1:microphone`.
+    iframe.callMethod<JSAny?>(
+      'setAttribute'.toJS,
+      'allow'.toJS,
+      "microphone 'none'".toJS,
+    );
     iframe.callMethod<JSAny?>(
       'setAttribute'.toJS,
       'data-surface-id'.toJS,
@@ -681,6 +702,9 @@ class _CompositorStageWebState extends State<CompositorStage>
     required String surfaceId,
     required int pid,
   }) async {
+    if (_audioCapturePid == pid) {
+      _teardownWebAudioCapture();
+    }
     final entry = _surfacesById.remove(surfaceId);
     _surfacesByPid.remove(pid);
     if (entry != null) {
@@ -803,6 +827,307 @@ class _CompositorStageWebState extends State<CompositorStage>
   @override
   void registerInterceptedShortcuts(List<Map<String, Object?>> shortcuts) {
     _registeredShortcuts = shortcuts;
+  }
+
+  void _teardownWebAudioCapture() {
+    _audioLevelTimer?.cancel();
+    _audioLevelTimer = null;
+    final proc = _audioProcessor;
+    _audioProcessor = null;
+    if (proc != null) {
+      try {
+        proc['onaudioprocess'] = null;
+        proc.callMethod<JSAny?>('disconnect'.toJS);
+      } catch (_) {}
+    }
+    final src = _audioSource;
+    _audioSource = null;
+    if (src != null) {
+      try {
+        src.callMethod<JSAny?>('disconnect'.toJS);
+      } catch (_) {}
+    }
+    final gain = _audioMuteGain;
+    _audioMuteGain = null;
+    if (gain != null) {
+      try {
+        gain.callMethod<JSAny?>('disconnect'.toJS);
+      } catch (_) {}
+    }
+    final ctx = _audioCtx;
+    _audioCtx = null;
+    if (ctx != null) {
+      try {
+        ctx.callMethod<JSAny?>('close'.toJS);
+      } catch (_) {}
+    }
+    final stream = _audioStream;
+    _audioStream = null;
+    if (stream != null) {
+      try {
+        final tracks = stream
+            .callMethod<JSArray<JSObject>>('getTracks'.toJS)
+            .toDart;
+        for (final t in tracks) {
+          try {
+            t.callMethod<JSAny?>('stop'.toJS);
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+    _audioCapturePid = null;
+    _audioChunks.clear();
+    _audioTotalSamples = 0;
+  }
+
+  Uint8List _encodePcm16Wav(
+    List<Float32List> chunks,
+    int totalSamples,
+    int inputRate,
+  ) {
+    const targetRate = 16000;
+    final merged = Float32List(totalSamples);
+    var offset = 0;
+    for (final c in chunks) {
+      merged.setRange(offset, offset + c.length, c);
+      offset += c.length;
+    }
+    final ratio = inputRate > 0 ? inputRate / targetRate : 1.0;
+    final outLen = max(1, (merged.length / ratio).round());
+    final down = Float32List(outLen);
+    if (ratio > 1.0) {
+      for (var i = 0; i < outLen; i++) {
+        final start = (i * ratio).floor();
+        final end = min(merged.length, max(start + 1, ((i + 1) * ratio).floor()));
+        var sum = 0.0;
+        for (var j = start; j < end; j++) {
+          sum += merged[j];
+        }
+        down[i] = sum / (end - start);
+      }
+    } else {
+      for (var i = 0; i < outLen; i++) {
+        final pos = i * ratio;
+        final lo = pos.floor();
+        final hi = min(merged.length - 1, lo + 1);
+        final frac = pos - lo;
+        down[i] = merged[lo] * (1.0 - frac) + merged[hi] * frac;
+      }
+    }
+
+    final dataBytes = down.length * 2;
+    final buf = ByteData(44 + dataBytes);
+    void writeAscii(int off, String s) {
+      for (var i = 0; i < s.length; i++) {
+        buf.setUint8(off + i, s.codeUnitAt(i));
+      }
+    }
+
+    writeAscii(0, 'RIFF');
+    buf.setUint32(4, 36 + dataBytes, Endian.little);
+    writeAscii(8, 'WAVE');
+    writeAscii(12, 'fmt ');
+    buf.setUint32(16, 16, Endian.little);
+    buf.setUint16(20, 1, Endian.little); // PCM
+    buf.setUint16(22, 1, Endian.little); // Mono
+    buf.setUint32(24, targetRate, Endian.little);
+    buf.setUint32(28, targetRate * 2, Endian.little);
+    buf.setUint16(32, 2, Endian.little);
+    buf.setUint16(34, 16, Endian.little);
+    writeAscii(36, 'data');
+    buf.setUint32(40, dataBytes, Endian.little);
+
+    var pos = 44;
+    for (var i = 0; i < down.length; i++) {
+      final s = down[i].clamp(-1.0, 1.0);
+      final i16 = s < 0 ? (s * 0x8000).round() : (s * 0x7fff).round();
+      buf.setInt16(pos, i16, Endian.little);
+      pos += 2;
+    }
+    return buf.buffer.asUint8List();
+  }
+
+  String _formatVoiceFileName() {
+    final now = DateTime.now();
+    String p2(int n) => n.toString().padLeft(2, '0');
+    return 'voice-${now.year}${p2(now.month)}${p2(now.day)}-'
+        '${p2(now.hour)}${p2(now.minute)}${p2(now.second)}.wav';
+  }
+
+  @override
+  Future<Map<String, Object?>> startAudioCapture({required int pid}) async {
+    _teardownWebAudioCapture();
+    final nav = globalContext['navigator'] as JSObject?;
+    final mediaDevices = nav?['mediaDevices'] as JSObject?;
+    if (mediaDevices == null) {
+      throw const CompositorRpcError(
+        'Unavailable',
+        'Microphone capture is unavailable in this browser context',
+      );
+    }
+    final audioCtxCtor =
+        (globalContext['AudioContext'] ?? globalContext['webkitAudioContext'])
+            as JSFunction?;
+    if (audioCtxCtor == null) {
+      throw const CompositorRpcError(
+        'Unavailable',
+        'Web Audio API is unavailable in this browser',
+      );
+    }
+
+    final constraints = <String, Object?>{
+      'audio': <String, Object?>{
+        'channelCount': 1,
+        'echoCancellation': true,
+        'noiseSuppression': true,
+        'autoGainControl': true,
+      },
+    }.jsify();
+
+    final streamPromise = mediaDevices.callMethod<JSPromise<JSObject>>(
+      'getUserMedia'.toJS,
+      constraints,
+    );
+    final JSObject stream;
+    try {
+      stream = await streamPromise.toDart;
+    } catch (err) {
+      throw CompositorRpcError(
+        'PermissionDenied',
+        'Microphone permission denied or unavailable: $err',
+      );
+    }
+
+    if (_disposed || !_surfacesByPid.containsKey(pid)) {
+      _audioStream = stream;
+      _teardownWebAudioCapture();
+      throw const CompositorRpcError('Cancelled', 'surface closed');
+    }
+
+    final audioCtx = audioCtxCtor.callAsConstructor<JSObject>();
+    final stateStr = (audioCtx['state'] as JSString?)?.toDart ?? '';
+    if (stateStr == 'suspended') {
+      try {
+        await (audioCtx.callMethod<JSPromise<JSAny?>>('resume'.toJS)).toDart;
+      } catch (_) {}
+    }
+
+    final source = audioCtx.callMethod<JSObject>(
+      'createMediaStreamSource'.toJS,
+      stream,
+    );
+    final processor = audioCtx.callMethod<JSObject>(
+      'createScriptProcessor'.toJS,
+      4096.toJS,
+      1.toJS,
+      1.toJS,
+    );
+    final muteGain = audioCtx.callMethod<JSObject>('createGain'.toJS);
+    final gainParam = muteGain['gain'] as JSObject;
+    gainParam['value'] = 0.toJS;
+
+    _audioCapturePid = pid;
+    _audioStream = stream;
+    _audioCtx = audioCtx;
+    _audioSource = source;
+    _audioProcessor = processor;
+    _audioMuteGain = muteGain;
+    _audioChunks.clear();
+    _audioTotalSamples = 0;
+    _audioInputSampleRate =
+        ((audioCtx['sampleRate'] as JSNumber?)?.toDartDouble ?? 48000).round();
+    _audioStartedAtMs = DateTime.now().millisecondsSinceEpoch;
+    _audioLastLevel = 0.18;
+
+    processor['onaudioprocess'] = ((JSObject ev) {
+      if (_audioCapturePid != pid) return;
+      final inputBuf = ev['inputBuffer'] as JSObject?;
+      if (inputBuf == null) return;
+      final channelJs = inputBuf.callMethod<JSFloat32Array>(
+        'getChannelData'.toJS,
+        0.toJS,
+      );
+      final channel = channelJs.toDart;
+      if (channel.isEmpty) return;
+      final copy = Float32List.fromList(channel);
+      _audioChunks.add(copy);
+      _audioTotalSamples += copy.length;
+      var sumSq = 0.0;
+      for (var i = 0; i < copy.length; i++) {
+        final v = copy[i];
+        sumSq += v * v;
+      }
+      final rms = sqrt(sumSq / copy.length);
+      final norm = min(1.0, rms * 5.2);
+      _audioLastLevel = (0.16 + pow(norm, 0.72).toDouble() * 0.84).clamp(
+        0.16,
+        1.0,
+      );
+    }).toJS;
+
+    source.callMethod<JSAny?>('connect'.toJS, processor);
+    processor.callMethod<JSAny?>('connect'.toJS, muteGain);
+    muteGain.callMethod<JSAny?>('connect'.toJS, audioCtx['destination']);
+
+    _audioLevelTimer = Timer.periodic(const Duration(milliseconds: 100), (_) {
+      if (_disposed || _audioCapturePid != pid) return;
+      final elapsedMs =
+          DateTime.now().millisecondsSinceEpoch - _audioStartedAtMs;
+      pushProcessEvent(pid, 'media-capture-level', <String, Object?>{
+        'elapsedMs': elapsedMs,
+        'level': _audioLastLevel,
+      });
+    });
+
+    return const <String, Object?>{'sampleRate': 16000};
+  }
+
+  @override
+  Future<Map<String, Object?>?> stopAudioCapture({required int pid}) async {
+    if (_audioCapturePid != pid) {
+      return null;
+    }
+    final chunks = List<Float32List>.from(_audioChunks);
+    final totalSamples = _audioTotalSamples;
+    final inputRate = _audioInputSampleRate;
+    final elapsedMs = DateTime.now().millisecondsSinceEpoch - _audioStartedAtMs;
+    _teardownWebAudioCapture();
+
+    if (totalSamples == 0) {
+      // Fallback: produce a minimal silent WAV matching elapsed duration if
+      // the audio processor has not yet flushed a buffer.
+      final fallbackSamples = max(1600, ((elapsedMs / 1000.0) * 16000).round());
+      final wavBytes = _encodePcm16Wav(
+        <Float32List>[Float32List(fallbackSamples)],
+        fallbackSamples,
+        16000,
+      );
+      return <String, Object?>{
+        'name': _formatVoiceFileName(),
+        'mime': 'audio/wav',
+        'sampleRate': 16000,
+        'durationMs': max(100, elapsedMs),
+        'bytes': base64Encode(wavBytes),
+      };
+    }
+
+    final wavBytes = _encodePcm16Wav(chunks, totalSamples, inputRate);
+    final downsampledFrames = max(0, (wavBytes.length - 44) ~/ 2);
+    final durationMs = max(100, ((downsampledFrames / 16000.0) * 1000).round());
+    return <String, Object?>{
+      'name': _formatVoiceFileName(),
+      'mime': 'audio/wav',
+      'sampleRate': 16000,
+      'durationMs': durationMs,
+      'bytes': base64Encode(wavBytes),
+    };
+  }
+
+  @override
+  Future<void> cancelAudioCapture({required int pid}) async {
+    if (_audioCapturePid == pid) {
+      _teardownWebAudioCapture();
+    }
   }
 
   @override

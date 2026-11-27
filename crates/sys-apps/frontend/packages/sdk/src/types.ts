@@ -419,6 +419,19 @@ export interface HostPreferencesPatch {
   locale?: HostLocalePref;
 }
 
+export interface CapturedAudioResult {
+  name: string;
+  mime: string;
+  sampleRate: number;
+  durationMs: number;
+  bytes: Uint8Array;
+}
+
+export interface MediaCaptureLevelEvent {
+  elapsedMs: number;
+  level: number;
+}
+
 export interface WmLaunchOptions extends CallOptions {
   appId: string;
   domainHex?: string | null;
@@ -1326,6 +1339,12 @@ export interface NoosaltApi {
       onChunk: (chunk: Uint8Array) => void,
       opts?: CallOptions,
     ) => Promise<HttpStreamMeta>;
+  };
+  media: {
+    startAudioCapture: (opts?: CallOptions) => Promise<{ sampleRate: number }>;
+    stopAudioCapture: (opts?: CallOptions) => Promise<CapturedAudioResult | null>;
+    cancelAudioCapture: (opts?: CallOptions) => Promise<void>;
+    onAudioCaptureLevel: (fn: (ev: MediaCaptureLevelEvent) => void) => () => void;
   };
   members: {
     list: (opts?: CallOptions & { spaceHex?: string }) => Promise<MemberInfo[]>;

@@ -571,6 +571,7 @@ export function checkSchemaVersion(manifests, rustFiles) {
       'com.noosalt.spaces@1:mount_files',
       'com.noosalt.spaces@1:mount_apps',
       'com.noosalt.spaces@1:mount_own_data',
+      'com.noosalt.media@1:microphone',
     ]);
     const capLists = [];
     if (Array.isArray(noosalt.capabilities)) capLists.push(noosalt.capabilities);

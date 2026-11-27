@@ -60,6 +60,180 @@ String buildNativeStageHtml({
   let activeSurfaceId = null;
   let ws = null;
   let reconnectDelay = 100;
+  let audioCapture = null; // { pid, stream, audioCtx, source, processor, muteGain, chunks, totalSamples, inputSampleRate, startedAtMs, timer }
+
+  function encodePcm16WavBase64(chunks, totalSamples, inputRate) {
+    const targetRate = 16000;
+    const merged = new Float32Array(totalSamples);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.length;
+    }
+    const ratio = inputRate > 0 ? inputRate / targetRate : 1;
+    const outLen = Math.max(1, Math.round(merged.length / ratio));
+    const down = new Float32Array(outLen);
+    if (ratio > 1) {
+      for (let i = 0; i < outLen; i++) {
+        const start = Math.floor(i * ratio);
+        const end = Math.min(merged.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+        let sum = 0;
+        for (let j = start; j < end; j++) sum += merged[j] || 0;
+        down[i] = sum / (end - start);
+      }
+    } else {
+      for (let i = 0; i < outLen; i++) {
+        const pos = i * ratio;
+        const lo = Math.floor(pos);
+        const hi = Math.min(merged.length - 1, lo + 1);
+        const frac = pos - lo;
+        down[i] = (merged[lo] || 0) * (1 - frac) + (merged[hi] || 0) * frac;
+      }
+    }
+    const dataBytes = down.length * 2;
+    const buf = new ArrayBuffer(44 + dataBytes);
+    const v = new DataView(buf);
+    const wsStr = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+    wsStr(0, 'RIFF');
+    v.setUint32(4, 36 + dataBytes, true);
+    wsStr(8, 'WAVE');
+    wsStr(12, 'fmt ');
+    v.setUint32(16, 16, true);
+    v.setUint16(20, 1, true);
+    v.setUint16(22, 1, true);
+    v.setUint32(24, targetRate, true);
+    v.setUint32(28, targetRate * 2, true);
+    v.setUint16(32, 2, true);
+    v.setUint16(34, 16, true);
+    wsStr(36, 'data');
+    v.setUint32(40, dataBytes, true);
+    let pos = 44;
+    for (let i = 0; i < down.length; i++) {
+      const s = Math.max(-1, Math.min(1, down[i] || 0));
+      v.setInt16(pos, s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff), true);
+      pos += 2;
+    }
+    const u8 = new Uint8Array(buf);
+    let bin = '';
+    const step = 0x8000;
+    for (let i = 0; i < u8.length; i += step) {
+      bin += String.fromCharCode.apply(null, u8.subarray(i, i + step));
+    }
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const name = 'voice-' + now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + '-' + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds()) + '.wav';
+    return {
+      name: name,
+      mime: 'audio/wav',
+      sampleRate: targetRate,
+      durationMs: Math.max(100, Math.round((down.length / targetRate) * 1000)),
+      bytesBase64: btoa(bin)
+    };
+  }
+
+  function teardownAudioCapture() {
+    const cap = audioCapture;
+    audioCapture = null;
+    if (!cap) return null;
+    try { if (cap.timer) clearInterval(cap.timer); } catch (_) {}
+    try { if (cap.processor) { cap.processor.onaudioprocess = null; cap.processor.disconnect(); } } catch (_) {}
+    try { if (cap.source) cap.source.disconnect(); } catch (_) {}
+    try { if (cap.muteGain) cap.muteGain.disconnect(); } catch (_) {}
+    try { if (cap.audioCtx) cap.audioCtx.close(); } catch (_) {}
+    try { if (cap.stream) cap.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+    return cap;
+  }
+
+  async function handleStartAudioCapture(msg) {
+    const reqId = String(msg.reqId || '');
+    const pid = Number(msg.pid || 0);
+    teardownAudioCapture();
+    try {
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        throw new Error('Microphone capture is unavailable');
+      }
+      const AudioCtxCtor = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtxCtor) throw new Error('Web Audio API is unavailable');
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+      const audioCtx = new AudioCtxCtor();
+      if (audioCtx.state === 'suspended') {
+        try { await audioCtx.resume(); } catch (_) {}
+      }
+      const source = audioCtx.createMediaStreamSource(stream);
+      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      const muteGain = audioCtx.createGain();
+      muteGain.gain.value = 0;
+      const cap = {
+        pid: pid,
+        stream: stream,
+        audioCtx: audioCtx,
+        source: source,
+        processor: processor,
+        muteGain: muteGain,
+        chunks: [],
+        totalSamples: 0,
+        inputSampleRate: audioCtx.sampleRate || 48000,
+        startedAtMs: Date.now(),
+        lastLevel: 0.18,
+        timer: null
+      };
+      processor.onaudioprocess = function(ev) {
+        if (audioCapture !== cap) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        if (!input || input.length === 0) return;
+        const copy = new Float32Array(input.length);
+        copy.set(input);
+        cap.chunks.push(copy);
+        cap.totalSamples += copy.length;
+        let sumSq = 0;
+        for (let i = 0; i < copy.length; i++) sumSq += copy[i] * copy[i];
+        const rms = Math.sqrt(sumSq / copy.length);
+        cap.lastLevel = Math.max(0.16, Math.min(1, 0.16 + Math.pow(Math.min(1, rms * 5.2), 0.72) * 0.84));
+      };
+      source.connect(processor);
+      processor.connect(muteGain);
+      muteGain.connect(audioCtx.destination);
+      cap.timer = setInterval(function() {
+        if (audioCapture !== cap) return;
+        send({
+          type: 'media_capture_level',
+          pid: cap.pid,
+          elapsedMs: Date.now() - cap.startedAtMs,
+          level: cap.lastLevel
+        });
+      }, 100);
+      audioCapture = cap;
+      send({ type: 'media_capture_reply', reqId: reqId, ok: true, result: { sampleRate: 16000 } });
+    } catch (err) {
+      teardownAudioCapture();
+      send({ type: 'media_capture_reply', reqId: reqId, ok: false, error: String(err && err.message ? err.message : err) });
+    }
+  }
+
+  function handleStopAudioCapture(msg) {
+    const reqId = String(msg.reqId || '');
+    const pid = Number(msg.pid || 0);
+    if (!audioCapture || (pid > 0 && audioCapture.pid !== pid)) {
+      send({ type: 'media_capture_reply', reqId: reqId, ok: true, result: null });
+      return;
+    }
+    const cap = teardownAudioCapture();
+    if (!cap || cap.totalSamples === 0) {
+      send({ type: 'media_capture_reply', reqId: reqId, ok: true, result: null });
+      return;
+    }
+    const result = encodePcm16WavBase64(cap.chunks, cap.totalSamples, cap.inputSampleRate);
+    send({ type: 'media_capture_reply', reqId: reqId, ok: true, result: result });
+  }
+
+  function handleCancelAudioCapture(msg) {
+    const pid = Number(msg.pid || 0);
+    if (audioCapture && (pid <= 0 || audioCapture.pid === pid)) {
+      teardownAudioCapture();
+    }
+  }
 
   function send(msg) {
     if (ws && ws.readyState === 1) {
@@ -107,6 +281,7 @@ String buildNativeStageHtml({
     // Set sandbox & src BEFORE DOM append, and attach load listener in same turn.
     iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
     iframe.setAttribute('referrerpolicy', 'no-referrer');
+    iframe.setAttribute('allow', "microphone 'none'");
     iframe.style.position = 'fixed';
     iframe.style.border = '0';
     iframe.style.margin = '0';
@@ -303,6 +478,15 @@ String buildNativeStageHtml({
           break;
         case 'focus_surface':
           focusSurface(String(msg.target || ''));
+          break;
+        case 'start_audio_capture':
+          handleStartAudioCapture(msg);
+          break;
+        case 'stop_audio_capture':
+          handleStopAudioCapture(msg);
+          break;
+        case 'cancel_audio_capture':
+          handleCancelAudioCapture(msg);
           break;
       }
     };

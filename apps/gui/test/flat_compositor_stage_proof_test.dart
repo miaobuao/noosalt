@@ -81,6 +81,17 @@ class _FakeStageBackend implements CompositorStageBackend {
   void registerInterceptedShortcuts(List<Map<String, Object?>> shortcuts) {
     this.shortcuts = shortcuts;
   }
+
+  @override
+  Future<Map<String, Object?>> startAudioCapture({required int pid}) async =>
+      const <String, Object?>{'sampleRate': 16000};
+
+  @override
+  Future<Map<String, Object?>?> stopAudioCapture({required int pid}) async =>
+      null;
+
+  @override
+  Future<void> cancelAudioCapture({required int pid}) async {}
 }
 
 class _FakeHostGateway implements TrustedHostGateway {

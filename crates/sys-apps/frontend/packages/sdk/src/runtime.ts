@@ -2,6 +2,7 @@ import type {
   AppEnv,
   BeginSaveAsOptions,
   CallOptions,
+  CapturedAudioResult,
   CompositorEvent,
   CompositorFrameAck,
   CompositorFrameCommit,
@@ -18,6 +19,7 @@ import type {
   LaunchedProcess,
   LaunchedProcessBase,
   ListInstalledOptions,
+  MediaCaptureLevelEvent,
   NoosaltApi,
   NoosaltErrorCode,
   NoosaltServiceConnection,
@@ -525,6 +527,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   const beforeSuspendListeners = new Set<() => void | Promise<void>>();
   const suspendCancelledListeners = new Set<() => void>();
   const navBackListeners = new Set<() => void>();
+  const mediaCaptureLevelListeners = new Set<(ev: MediaCaptureLevelEvent) => void>();
   let nextStreamSeq = 1;
   const activeHttpStreams = new Map<
     string,
@@ -734,6 +737,15 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           // Isolate listener errors.
         }
       }
+      return true;
+    }
+    if (msg.event === "media-capture-level") {
+      const elapsedMs = Number(msg.elapsedMs ?? 0);
+      const level = Number(msg.level ?? 0);
+      notifySet(mediaCaptureLevelListeners, {
+        elapsedMs: Number.isFinite(elapsedMs) ? Math.max(0, elapsedMs) : 0,
+        level: Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0,
+      });
       return true;
     }
     if (msg.event === "http-stream") {
@@ -2060,6 +2072,42 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     http: {
       fetch: fetchHttp,
       stream: streamHttp,
+    },
+    media: {
+      startAudioCapture: async (opts) => {
+        const res = await call<Record<string, unknown>>(
+          "media.startAudioCapture",
+          {},
+          undefined,
+          opts,
+        );
+        return {
+          sampleRate: Number(res?.sampleRate ?? 16000) || 16000,
+        };
+      },
+      stopAudioCapture: async (opts): Promise<CapturedAudioResult | null> => {
+        const res = await call<Record<string, unknown> | null>(
+          "media.stopAudioCapture",
+          {},
+          undefined,
+          opts,
+        );
+        if (!res || typeof res !== "object") return null;
+        return {
+          name: String(res.name ?? "voice.wav"),
+          mime: String(res.mime ?? "audio/wav"),
+          sampleRate: Number(res.sampleRate ?? 16000) || 16000,
+          durationMs: Math.max(0, Number(res.durationMs ?? 0) || 0),
+          bytes: toUint8Array(res.bytes),
+        };
+      },
+      cancelAudioCapture: (opts) =>
+        call<void>("media.cancelAudioCapture", {}, undefined, opts),
+      onAudioCaptureLevel: (fn) => {
+        if (typeof fn !== "function") return () => {};
+        mediaCaptureLevelListeners.add(fn);
+        return () => mediaCaptureLevelListeners.delete(fn);
+      },
     },
     members: {
       list: (opts) => {

@@ -32,6 +32,12 @@ abstract interface class CompositorStageBackend {
   void updateDesignTokens(Map<String, String> tokens, {required bool isDark});
 
   void registerInterceptedShortcuts(List<Map<String, Object?>> shortcuts);
+
+  Future<Map<String, Object?>> startAudioCapture({required int pid});
+
+  Future<Map<String, Object?>?> stopAudioCapture({required int pid});
+
+  Future<void> cancelAudioCapture({required int pid});
 }
 
 /// Pure compositor error carrying an explicit SDK error code (e.g. `StaleFocusGrant`).
@@ -712,6 +718,19 @@ class CompositorController {
         }
         return null;
 
+      case 'media.startAudioCapture':
+        _ensureProcessCapability(callerPid, 'com.noosalt.media@1:microphone');
+        return backend.startAudioCapture(pid: callerPid);
+
+      case 'media.stopAudioCapture':
+        _ensureProcessCapability(callerPid, 'com.noosalt.media@1:microphone');
+        return backend.stopAudioCapture(pid: callerPid);
+
+      case 'media.cancelAudioCapture':
+        _ensureProcessCapability(callerPid, 'com.noosalt.media@1:microphone');
+        await backend.cancelAudioCapture(pid: callerPid);
+        return null;
+
       case 'host.openSecurityAction':
         final action = params['action']?.toString() ?? '';
         if (action.isEmpty) {
@@ -745,6 +764,16 @@ class CompositorController {
       throw const CompositorRpcError(
         'PermissionDenied',
         'capability restricted to active session workbench',
+      );
+    }
+  }
+
+  void _ensureProcessCapability(int callerPid, String capability) {
+    final proc = _processesByPid[callerPid];
+    if (proc == null || !proc.capabilities.contains(capability)) {
+      throw CompositorRpcError(
+        'PermissionDenied',
+        'capability $capability is required',
       );
     }
   }
