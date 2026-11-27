@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  DROP_PLACEHOLDER_SURFACE_ID,
   collectLeaves,
   compactPopBack,
   closeSurface,
@@ -12,10 +13,17 @@ import {
   moveSurfaceToDropZone,
   openInActiveLeaf,
   planOpen,
+  previewMoveSurfaceToDropZone,
   projectDesktopLayout,
   resetLayoutCountersForTests,
 } from "../src/layout/bspTree.ts";
 import { resolveInstanceTitle } from "../src/layout/instanceTitle.ts";
+import {
+  buildPersistedSession,
+  collectReferencedSurfaceIds,
+  parsePersistedSession,
+  remapPersistedSession,
+} from "../src/storage/workbenchSession.ts";
 import {
   computeActiveChain,
   resetNavCounterForTests,
@@ -261,13 +269,143 @@ test("Global Pinned Pane pins/unpins arbitrary windows without polluting Space B
   assert.equal(clampPinnedPaneWidth(500, 768), 384);
 });
 
+test("previewMoveSurfaceToDropZone displaces existing panes with dashed placeholder across split and tab zones", () => {
+  resetAll();
+  const rect = { x: 0, y: 0, width: 1200, height: 860 };
+  let st = createEmptySpaceState("global");
+  st = openInActiveLeaf(st, "s-files");
+  st = openInActiveLeaf(st, "s-agent");
+  const leaf = collectLeaves(st.root)[0];
+  assert.ok(leaf);
+
+  // Dragging s-agent to top band displaces s-files below and puts placeholder on top
+  const previewTop = previewMoveSurfaceToDropZone(st, "s-agent", leaf.id, "top", rect);
+  assert.ok(previewTop);
+  assert.equal(previewTop.root?.kind, "split");
+  assert.equal(previewTop.root?.axis, "vertical");
+  assert.equal(previewTop.root?.first.kind, "leaf");
+  assert.equal(previewTop.root?.first.activeTab, DROP_PLACEHOLDER_SURFACE_ID);
+  assert.equal(previewTop.root?.second.kind, "leaf");
+  assert.deepEqual(previewTop.root?.second.tabs, ["s-files"]);
+
+  // Dragging s-agent to right band displaces s-files left and puts placeholder on right
+  const previewRight = previewMoveSurfaceToDropZone(st, "s-agent", leaf.id, "right", rect);
+  assert.ok(previewRight);
+  assert.equal(previewRight.root?.kind, "split");
+  assert.equal(previewRight.root?.axis, "horizontal");
+  assert.equal(previewRight.root?.second.kind, "leaf");
+  assert.equal(previewRight.root?.second.activeTab, DROP_PLACEHOLDER_SURFACE_ID);
+
+  // Sole tab in its own leaf cannot displace itself onto itself
+  let single = createEmptySpaceState("global");
+  single = openInActiveLeaf(single, "s-only");
+  const soleLeaf = collectLeaves(single.root)[0];
+  assert.equal(
+    previewMoveSurfaceToDropZone(single, "s-only", soleLeaf.id, "left", rect),
+    null,
+  );
+});
+
+test("workbenchSession persists and remaps split tree, tab order, pinned pane, and active window across cold reload", () => {
+  resetAll();
+  const rect = { x: 0, y: 0, width: 1200, height: 860 };
+  let ws = createEmptySpaceState("global");
+  ws = openInActiveLeaf(ws, "old-files");
+  const l1 = collectLeaves(ws.root)[0];
+  ws = planOpen(ws, l1.id, "old-chat", rect, false);
+  ws = openInActiveLeaf(ws, "old-members");
+  const pinned = pinSurfaceToPane(createEmptyPinnedPane(), "old-agent");
+
+  const instances = new Map([
+    [
+      "old-files",
+      {
+        instanceId: "i1",
+        surfaceId: "old-files",
+        appId: "sys.files",
+        domainKind: "home",
+        domainId: "home",
+        role: "window",
+        name: "Files",
+        lifecycle: { state: "Running", pid: 1 },
+      },
+    ],
+    [
+      "old-chat",
+      {
+        instanceId: "i2",
+        surfaceId: "old-chat",
+        appId: "sys.chat",
+        domainKind: "home",
+        domainId: "home",
+        role: "window",
+        name: "Chat",
+        lifecycle: { state: "Running", pid: 2 },
+      },
+    ],
+    [
+      "old-members",
+      {
+        instanceId: "i3",
+        surfaceId: "old-members",
+        appId: "sys.members",
+        domainKind: "space",
+        domainId: "abcd1234",
+        role: "window",
+        name: "Members",
+        lifecycle: { state: "Running", pid: 3 },
+      },
+    ],
+    [
+      "old-agent",
+      {
+        instanceId: "i4",
+        surfaceId: "old-agent",
+        appId: "sys.agent",
+        domainKind: "home",
+        domainId: "home",
+        role: "window",
+        name: "Agent",
+        lifecycle: { state: "Running", pid: 4 },
+      },
+    ],
+  ]);
+
+  const saved = buildPersistedSession(ws, pinned, instances, "old-chat");
+  const parsed = parsePersistedSession(JSON.parse(JSON.stringify(saved)), 1280);
+  assert.ok(parsed);
+  assert.equal(parsed.schemaVersion, 1);
+  assert.deepEqual(
+    collectReferencedSurfaceIds(parsed.workspace, parsed.pinnedPane),
+    ["old-files", "old-chat", "old-members", "old-agent"],
+  );
+
+  // Simulate cold restore where old-members failed to restore (e.g. removed space)
+  const remap = new Map([
+    ["old-files", "new-files"],
+    ["old-chat", "new-chat"],
+    ["old-agent", "new-agent"],
+  ]);
+  const restored = remapPersistedSession(parsed, remap, false);
+  assertLeafInvariants(restored.workspace);
+  assert.equal(restored.workspace.root?.kind, "split");
+  assert.equal(restored.workspace.root?.axis, "horizontal");
+  assert.deepEqual(
+    collectLeaves(restored.workspace.root).map((l) => l.tabs),
+    [["new-files"], ["new-chat"]],
+  );
+  assert.deepEqual(restored.pinnedPane.tabs, ["new-agent"]);
+  assert.equal(restored.pinnedPane.open, true);
+  assert.equal(restored.activeSurfaceId, "new-chat");
+});
+
 test("resolveInstanceTitle prioritizes live windowTitle, then activeTarget, then localized app name", () => {
   const base = {
     instanceId: "inst-1",
     surfaceId: "surf-1",
     domainId: "home",
     domainKind: "home",
-    appId: "com.noosalt.markdown",
+    appId: "sys.markdown",
     unitId: "main",
     name: { en: "Markdown", zh: "Markdown" },
     launchType: "specified",

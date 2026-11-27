@@ -335,6 +335,10 @@ pub trait FabricFacade: Send + Sync {
         spec: DomainGenesisSpec,
     ) -> FabricFuture<'_, Result<AccessDomainId, FabricError>>;
     fn list_domains(&self) -> FabricFuture<'_, Result<Vec<AccessDomainId>, FabricError>>;
+    fn forget_domain_tree(
+        &self,
+        root_domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<(), FabricError>>;
     fn domain_info(
         &self,
         domain: AccessDomainId,

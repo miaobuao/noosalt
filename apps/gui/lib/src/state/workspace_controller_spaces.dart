@@ -68,9 +68,29 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
       return;
     }
     await _runSessionBusy(session, () async {
-      final created = await gateway.createSpace(nodeId: id, name: name.trim());
-      session.selectedSpace = created;
+      await gateway.createSpace(nodeId: id, name: name.trim());
       await _refreshSession(session);
+      session.spaceEventSeq++;
+    });
+  }
+
+  Future<void> removeSpace(String spaceHex) async {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
+      return;
+    }
+    final normalized = spaceHex.trim().toLowerCase();
+    if (normalized.isEmpty) {
+      return;
+    }
+    await _runSessionBusy(session, () async {
+      await gateway.removeSpace(nodeId: id, spaceHex: normalized);
+      if (session.selectedSpace?.spaceHex.toLowerCase() == normalized) {
+        session.selectedSpace = null;
+      }
+      await _refreshSession(session);
+      session.spaceEventSeq++;
     });
   }
 
