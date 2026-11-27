@@ -48,6 +48,10 @@ class _CompositorStageIoState extends State<CompositorStage>
   late CompositorController _controller;
   StageOriginServer? _stageServer;
   final Map<int, LocalOriginServer> _processServers = <int, LocalOriginServer>{};
+  final Map<String, Completer<Map<String, Object?>?>> _pendingAudioReplies =
+      <String, Completer<Map<String, Object?>?>>{};
+  int _audioReqSeq = 0;
+  int? _activeAudioPid;
   Uint8List? _sdkJsBytes;
   Uint8List? _uiKitCssBytes;
 
@@ -210,6 +214,38 @@ class _CompositorStageIoState extends State<CompositorStage>
             ),
           );
         }
+      case 'media_capture_level':
+        final pid = (msg['pid'] as num?)?.toInt() ?? 0;
+        if (pid > 0) {
+          pushProcessEvent(pid, 'media-capture-level', <String, Object?>{
+            'elapsedMs': (msg['elapsedMs'] as num?)?.toInt() ?? 0,
+            'level': (msg['level'] as num?)?.toDouble() ?? 0.18,
+          });
+        }
+      case 'media_capture_reply':
+        final reqId = msg['reqId']?.toString() ?? '';
+        final completer = _pendingAudioReplies.remove(reqId);
+        if (completer != null && !completer.isCompleted) {
+          if (msg['ok'] == true) {
+            final rawResult = msg['result'];
+            if (rawResult is Map) {
+              final map = Map<String, Object?>.from(rawResult);
+              if (map.containsKey('bytesBase64') && !map.containsKey('bytes')) {
+                map['bytes'] = map.remove('bytesBase64');
+              }
+              completer.complete(map);
+            } else {
+              completer.complete(null);
+            }
+          } else {
+            completer.completeError(
+              CompositorRpcError(
+                'PermissionDenied',
+                msg['error']?.toString() ?? 'audio capture failed',
+              ),
+            );
+          }
+        }
     }
   }
 
@@ -307,6 +343,9 @@ class _CompositorStageIoState extends State<CompositorStage>
     required String surfaceId,
     required int pid,
   }) async {
+    if (_activeAudioPid == pid) {
+      await cancelAudioCapture(pid: pid);
+    }
     _stageServer?.sendControl(<String, Object?>{
       'type': 'unmount_surface',
       'surfaceId': surfaceId,
@@ -369,6 +408,57 @@ class _CompositorStageIoState extends State<CompositorStage>
   void registerInterceptedShortcuts(List<Map<String, Object?>> shortcuts) {
     if (!_driverActive) return;
     unawaited(_driver.setInterceptedKeys(viewId: _viewId, keys: shortcuts));
+  }
+
+  Future<Map<String, Object?>?> _sendAudioStageRequest(
+    String type,
+    int pid,
+  ) async {
+    final stage = _stageServer;
+    if (_disposed || stage == null) {
+      throw const CompositorRpcError('Unavailable', 'stage unavailable');
+    }
+    final reqId = 'aud_${++_audioReqSeq}';
+    final completer = Completer<Map<String, Object?>?>();
+    _pendingAudioReplies[reqId] = completer;
+    stage.sendControl(<String, Object?>{
+      'type': type,
+      'reqId': reqId,
+      'pid': pid,
+    });
+    return completer.future.timeout(
+      const Duration(seconds: 15),
+      onTimeout: () {
+        _pendingAudioReplies.remove(reqId);
+        throw const CompositorRpcError('Timeout', 'audio capture timed out');
+      },
+    );
+  }
+
+  @override
+  Future<Map<String, Object?>> startAudioCapture({required int pid}) async {
+    _activeAudioPid = pid;
+    final res = await _sendAudioStageRequest('start_audio_capture', pid);
+    return res ?? const <String, Object?>{'sampleRate': 16000};
+  }
+
+  @override
+  Future<Map<String, Object?>?> stopAudioCapture({required int pid}) async {
+    if (_activeAudioPid == pid) {
+      _activeAudioPid = null;
+    }
+    return _sendAudioStageRequest('stop_audio_capture', pid);
+  }
+
+  @override
+  Future<void> cancelAudioCapture({required int pid}) async {
+    if (_activeAudioPid == pid) {
+      _activeAudioPid = null;
+    }
+    _stageServer?.sendControl(<String, Object?>{
+      'type': 'cancel_audio_capture',
+      'pid': pid,
+    });
   }
 
   @override

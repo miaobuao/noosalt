@@ -526,6 +526,7 @@
   "capHostSettingsWrite": "修改客户端主题与显示语言",
   "capHostSecurityAction": "唤起空间、设备与账号的受信任宿主弹窗",
   "capSpacesMountOwnData": "跨空间访问该应用自身的加密数据（禁止联网）",
+  "capMediaMicrophone": "使用麦克风录制语音",
   "httpHostApprovalTitle": "允许访问网络地址？",
   "httpHostApprovalSubtitle": "{app} 请求连接至 {endpoint}。",
   "@httpHostApprovalSubtitle": {

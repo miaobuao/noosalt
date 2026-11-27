@@ -60,6 +60,7 @@ String localizeAppCapability(AppLocalizations l10n, String capability) {
     'com.noosalt.host.settings@1:write' => l10n.capHostSettingsWrite,
     'com.noosalt.host.security@1:invoke' => l10n.capHostSecurityAction,
     'com.noosalt.spaces@1:mount_own_data' => l10n.capSpacesMountOwnData,
+    'com.noosalt.media@1:microphone' => l10n.capMediaMicrophone,
     _ => capability,
   };
 }

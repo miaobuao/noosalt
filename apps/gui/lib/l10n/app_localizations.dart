@@ -2228,6 +2228,12 @@ abstract class AppLocalizations {
   /// **'Access this app\'s own data across your Spaces (offline only)'**
   String get capSpacesMountOwnData;
 
+  /// No description provided for @capMediaMicrophone.
+  ///
+  /// In en, this message translates to:
+  /// **'Record audio using your microphone'**
+  String get capMediaMicrophone;
+
   /// No description provided for @httpHostApprovalTitle.
   ///
   /// In en, this message translates to:

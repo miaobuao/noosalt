@@ -47,6 +47,7 @@ pub const CAP_SERVICE_BACKGROUND: &str = "com.noosalt.service@1:background";
 pub const CAP_MEMBERS_READ: &str = "com.noosalt.members@1:read";
 pub const CAP_MEMBERS_MANAGE: &str = "com.noosalt.members@1:manage";
 pub const CAP_NET_HTTP: &str = "com.noosalt.net@1:http";
+pub const CAP_MEDIA_MICROPHONE: &str = "com.noosalt.media@1:microphone";
 pub const CAP_ACTIONS_INVOKE: &str = "com.noosalt.actions@1:invoke";
 pub const CAP_HOST_SETTINGS_READ: &str = "com.noosalt.host.settings@1:read";
 pub const CAP_HOST_SETTINGS_WRITE: &str = "com.noosalt.host.settings@1:write";
@@ -161,6 +162,7 @@ pub fn capability_tier(id: &str) -> Option<CapabilityTier> {
         CAP_DOMAINS_READ | CAP_DOMAINS_MANAGE | CAP_PUBSUB_WATCH | CAP_PUBSUB_EPHEMERAL
         | CAP_MEMBERS_READ | CAP_PKG_READ => Some(CapabilityTier::Tier1),
         CAP_NET_HTTP
+        | CAP_MEDIA_MICROPHONE
         | CAP_SHELL_EXEC
         | CAP_MEMBERS_MANAGE
         | CAP_PKG_MANAGE
@@ -223,6 +225,7 @@ fn is_ui_or_control_plane_capability(id: &str) -> bool {
             | CAP_INTENT_OPEN
             | CAP_INTENT_PICK_FILES
             | CAP_INTENT_SAVE_AS
+            | CAP_MEDIA_MICROPHONE
             | CAP_HOST_SETTINGS_READ
             | CAP_HOST_SETTINGS_WRITE
             | CAP_HOST_SECURITY_ACTION

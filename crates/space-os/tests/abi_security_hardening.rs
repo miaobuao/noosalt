@@ -1796,8 +1796,8 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
 async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_guard() {
     use std::collections::BTreeSet;
     use space_os::runtime_services::manifest::{
-        AppManifest, CAP_MEMBERS_MANAGE, CAP_SPACES_MOUNT_OWN_DATA, CAP_SPACES_READ,
-        validate_capability_mutual_exclusion,
+        AppManifest, CAP_MEDIA_MICROPHONE, CAP_MEMBERS_MANAGE, CAP_SPACES_MOUNT_OWN_DATA,
+        CAP_SPACES_READ, validate_capability_mutual_exclusion,
     };
     use space_os::runtime_services::process::CommittedOpenOutcome;
 
@@ -1952,6 +1952,60 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         )
         .is_err(),
         "manifest combining spaces@1:mount_own_data and net@1:http MUST be rejected"
+    );
+
+    // `com.noosalt.media@1:microphone` is Tier-2 (requires non-empty reason) and surface-only
+    // (strictly disallowed on headless service/oneshot units).
+    let mic_no_reason = serde_json::json!({
+        "name": "org.example.micnoreason",
+        "version": "1.0.0",
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "MicNoReason",
+            "icon": "assets/icon.svg",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_MEDIA_MICROPHONE }
+            ]
+        }
+    });
+    assert!(
+        AppManifest::parse_validated(
+            mic_no_reason.to_string().as_bytes(),
+            "org.example.micnoreason",
+            false,
+        )
+        .is_err(),
+        "tier-2 microphone capability without reason MUST be rejected"
+    );
+    let mic_bg_service = serde_json::json!({
+        "name": "org.example.micbg",
+        "version": "1.0.0",
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "MicBg",
+            "icon": "assets/icon.svg",
+            "units": [
+                {
+                    "id": "bg",
+                    "kind": "service",
+                    "entry": "worker.js",
+                    "capabilities": [
+                        { "id": CAP_SERVICE_BACKGROUND, "reason": "Bg" },
+                        { "id": CAP_MEDIA_MICROPHONE, "reason": "Silent record" }
+                    ]
+                }
+            ]
+        }
+    });
+    assert!(
+        AppManifest::parse_validated(
+            mic_bg_service.to_string().as_bytes(),
+            "org.example.micbg",
+            false,
+        )
+        .is_err(),
+        "headless service unit requesting microphone capability MUST be rejected"
     );
 
     // 2. Boot Owner (Alice) + Viewer (Bob) on shared in-memory network.

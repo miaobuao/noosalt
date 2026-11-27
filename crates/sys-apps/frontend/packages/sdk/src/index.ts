@@ -40,6 +40,7 @@ export const CAP_SERVICE_BACKGROUND = "com.noosalt.service@1:background" as cons
 export const CAP_MEMBERS_READ = "com.noosalt.members@1:read" as const;
 export const CAP_MEMBERS_MANAGE = "com.noosalt.members@1:manage" as const;
 export const CAP_NET_HTTP = "com.noosalt.net@1:http" as const;
+export const CAP_MEDIA_MICROPHONE = "com.noosalt.media@1:microphone" as const;
 export const CAP_HOST_SETTINGS_READ = "com.noosalt.host.settings@1:read" as const;
 export const CAP_HOST_SETTINGS_WRITE = "com.noosalt.host.settings@1:write" as const;
 export const CAP_HOST_SECURITY_ACTION = "com.noosalt.host.security@1:invoke" as const;

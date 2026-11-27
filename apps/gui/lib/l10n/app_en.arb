@@ -526,6 +526,7 @@
   "capHostSettingsWrite": "Update client theme and display language",
   "capHostSecurityAction": "Open trusted host dialogs for spaces, devices, and accounts",
   "capSpacesMountOwnData": "Access this app's own data across your Spaces (offline only)",
+  "capMediaMicrophone": "Record audio using your microphone",
   "httpHostApprovalTitle": "Allow network access?",
   "httpHostApprovalSubtitle": "{app} wants to connect to {endpoint}.",
   "@httpHostApprovalSubtitle": {
