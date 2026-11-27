@@ -8,7 +8,10 @@ use peer_fabric::{
 use protocol_core::{
     ReconcileIndex, ReconcileMessageV1, RecordId, WireValue, reconcile_step,
 };
-use replica_kernel::{ContentHash, KeyShardInclusionProofV1, KeyShardV1};
+use replica_kernel::{
+    ContentHash, DeviceId, DeviceRef, HpkeBox, KeyShardEntryV1, KeyShardInclusionProofV1,
+    KeyShardProofLevelV1, KeyShardV1, RangeNodeDigest, UserId,
+};
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
@@ -81,12 +84,72 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // 2. Adversarial KeyShard / Merkle proof verification zero-panic check on arbitrary wire inputs.
-    if let (Ok(shard), Ok(proof)) = (
-        KeyShardV1::from_canonical_bytes(data),
-        KeyShardInclusionProofV1::from_canonical_bytes(data),
+    // 2a. Adversarial KeyShard / Merkle proof verification from TWO independent slices
+    //     (a single slice can never simultaneously decode as 5-element KeyShardV1 and 2-element Proof).
+    if let (Ok(shard_bytes), Ok(proof_bytes), Ok(root_bytes)) = (
+        u.arbitrary::<Vec<u8>>(),
+        u.arbitrary::<Vec<u8>>(),
+        u.arbitrary::<[u8; 32]>(),
+    ) && let (Ok(shard), Ok(proof)) = (
+        KeyShardV1::from_canonical_bytes(&shard_bytes),
+        KeyShardInclusionProofV1::from_canonical_bytes(&proof_bytes),
     ) {
-        let _ = proof.verify_shard(ContentHash::from_bytes([0u8; 32]), &shard);
+        let _ = proof.verify_shard(ContentHash::from_bytes(root_bytes), &shard);
+    }
+
+    // 2b. Structure-aware KeyShard + InclusionProof verification: reaches deep Merkle verification logic.
+    if let Ok(entry_count) = u.int_in_range(1..=4usize) {
+        let mut recipients: Vec<DeviceRef> = Vec::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            if let (Ok(ub), Ok(db)) = (u.arbitrary::<u8>(), u.arbitrary::<u8>()) {
+                recipients.push(DeviceRef {
+                    user: UserId::from_bytes([ub; 32]),
+                    device: DeviceId::from_bytes([db; 32]),
+                });
+            }
+        }
+        recipients.sort();
+        recipients.dedup();
+        if let (Some(first), Some(last)) = (recipients.first(), recipients.last())
+            && let Ok(hpke_box) = HpkeBox::from_parts([0xAA; 32], vec![0xBB; 48])
+        {
+            let entries: Vec<KeyShardEntryV1> = recipients
+                .iter()
+                .map(|&recipient| KeyShardEntryV1 {
+                    recipient,
+                    envelope: hpke_box.clone(),
+                })
+                .collect();
+            let shard_idx = u.int_in_range(0..=16u32).unwrap_or(0);
+            if let Ok(shard) = KeyShardV1::new(shard_idx, first.user, last.user, entries) {
+                let mut levels = Vec::new();
+                let depth = u.int_in_range(0..=3usize).unwrap_or(0);
+                for _ in 0..depth {
+                    let sib_n = u.int_in_range(0..=3usize).unwrap_or(0);
+                    let mut sibs = Vec::with_capacity(sib_n);
+                    for _ in 0..sib_n {
+                        if let (Ok(lo), Ok(hi), Ok(hb)) =
+                            (u.arbitrary::<u8>(), u.arbitrary::<u8>(), u.arbitrary::<u8>())
+                        {
+                            let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                            sibs.push(RangeNodeDigest {
+                                first_user: UserId::from_bytes([a; 32]),
+                                last_user: UserId::from_bytes([b; 32]),
+                                hash: ContentHash::from_bytes([hb; 32]),
+                            });
+                        }
+                    }
+                    let pos = u.int_in_range(0..=4u8).unwrap_or(0);
+                    if let Ok(lvl) = KeyShardProofLevelV1::new(pos, sibs) {
+                        levels.push(lvl);
+                    }
+                }
+                if let Ok(proof) = KeyShardInclusionProofV1::new(levels) {
+                    let root_tag = u.arbitrary::<u8>().unwrap_or(0);
+                    let _ = proof.verify_shard(ContentHash::from_bytes([root_tag; 32]), &shard);
+                }
+            }
+        }
     }
 
     // 3. Structure-aware AOI ObjectScope lattice algebra invariants.
@@ -112,7 +175,7 @@ fuzz_target!(|data: &[u8]| {
         assert!(ab.is_subset_of(&b));
     }
 
-    // 2. Drop TTL clamping & elastic quota invariants under arbitrary 64-bit inputs.
+    // 4. Drop TTL clamping & elastic quota invariants under arbitrary 64-bit inputs.
     if let Ok(raw_ms) = u.arbitrary::<u64>() {
         if let Some(ttl) = DropTtlMs::clamped(raw_ms) {
             assert!(ttl.get() >= 1 && ttl.get() <= peer_fabric::MAX_DROP_TTL_MS);

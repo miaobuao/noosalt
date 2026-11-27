@@ -3,21 +3,27 @@
 //! inside standard `cargo nextest` so CI always exercises every wire decoder).
 
 use node_substrate::{
-    AccessDomainId, BlobChunkId, BlobRef, ChunkDescriptor, ChunkEncoding, ChunkFingerprint,
-    ChunkKey, ChunkLogicalLen, CipherObjectV1, ColdRecordMeta, DeviceId, DeviceRef,
-    DomainControlId, HpkeKeyPair, InvitationWireReq, InvitationWireResp, KernelCheckpointV1,
-    KeyDistributionPayloadV1, KeyShardEntryV1, KeyShardInclusionProofV1, KeyShardProofLevelV1,
-    KeyShardV1, LocalWorkEntry, ManifestBranchNodeV1, ManifestBranchRef, ObjectCheckpointV1,
-    ObjectNonce, PairingWireReq, PairingWireResp, PhaseSecret, RangeFingerprint, RangeNodeDigest,
-    ReconcileBound, ReconcileMessageV1, ReconcileRangePayload, ReconcileRangeV1, RecordId,
-    RecoveryWireReq, RecoveryWireResp, RefScope, UserId, derive_phase_secret_commit,
-    seal_manifest_branch, seal_sharded_key_distribution,
+    AccessDomainId, BlobChunkId, BlobRef, CeremonySecret, ChunkDescriptor, ChunkEncoding,
+    ChunkFingerprint, ChunkKey, ChunkLogicalLen, CipherObjectV1, ColdRecordMeta, DeviceId,
+    DeviceRef, DomainBootstrapBundle, DomainControlId, DomainGenesisV1, DomainTopology, EndpointId,
+    GrantAudience, GrantableRole, HandshakeAuth, HandshakeHello, HistorySealV1, HpkeKeyPair,
+    InvitationBundleV1, InvitationEntrypoint, InvitationId, InvitationWireReq, InvitationWireResp,
+    JoinGrantSpec, KernelCheckpointV1, KeyDistributionPayloadV1, KeyShardEntryV1,
+    KeyShardInclusionProofV1, KeyShardProofLevelV1, KeyShardV1, LocalWorkEntry,
+    ManifestBranchNodeV1, ManifestBranchRef, ObjectCheckpointV1, ObjectGenesisV1, ObjectNonce,
+    PairingBundleV1, PairingCeremonyId, PairingOfferV1, PairingWireReq, PairingWireResp,
+    PhaseSecret, RangeFingerprint, RangeNodeDigest, ReconcileBound, ReconcileMessageV1,
+    ReconcileRangePayload, ReconcileRangeV1, RecordId, RecoveryAssistBundleV1, RecoveryCard,
+    RecoveryWireReq, RecoveryWireResp, RefScope, SpaceId, UserId, WriteGrantSpec,
+    derive_phase_secret_commit, seal_manifest_branch, seal_sharded_key_distribution,
 };
 use peer_fabric::{
-    AckCoverageKind, AckScope, DomainControlRecordV1, DomainInvitationV1, DropBucketWatermark,
-    DropCursorState, DropEnvelopeV1, DropStreamFrame, DropSubscribeCursor, DropTtlMs,
-    DropUserEnvelopeV1, DurableAckV1, EphemeralClass, GossipFrameV1, ObjectScope, PeerCaps,
-    PeerLinkReq, PeerLinkResp, SignedRecordV1, StorageClass, UserControlRecordV1, WireValue,
+    AckCoverageKind, AckScope, CustodianCoverage, DeviceIdentity, DomainControlRecordV1,
+    DomainInvitationV1, DropBucketWatermark, DropCursorState, DropEnvelopeV1, DropPendingEntry,
+    DropStoredMeta, DropStreamFrame, DropSubscribeCursor, DropTtlMs, DropUserEnvelopeV1,
+    DurableAckV1, EphemeralClass, GossipFrameV1, ObjectScope, OfflineDeliveryObligation,
+    OfflineDeliveryState, PeerCaps, PeerLinkReq, PeerLinkResp, SignedRecordV1, StorageClass,
+    SyncObligationEntry, UserControlRecordV1, UserDropPayloadV1, VerifiedDurableAck, WireValue,
 };
 
 struct SplitMix64(u64);
@@ -93,6 +99,26 @@ fn check_all_wire_decoders(data: &[u8]) {
     assert_canonical_bijection::<DropStreamFrame>(data);
     assert_canonical_bijection::<DropEnvelopeV1>(data);
     assert_canonical_bijection::<DropUserEnvelopeV1>(data);
+    assert_canonical_bijection::<UserDropPayloadV1>(data);
+    assert_canonical_bijection::<VerifiedDurableAck>(data);
+    assert_canonical_bijection::<DropStoredMeta>(data);
+    assert_canonical_bijection::<DropPendingEntry>(data);
+    assert_canonical_bijection::<CustodianCoverage>(data);
+    assert_canonical_bijection::<OfflineDeliveryState>(data);
+    assert_canonical_bijection::<OfflineDeliveryObligation>(data);
+    assert_canonical_bijection::<SyncObligationEntry>(data);
+    assert_canonical_bijection::<DomainGenesisV1>(data);
+    assert_canonical_bijection::<DomainTopology>(data);
+    assert_canonical_bijection::<HistorySealV1>(data);
+    assert_canonical_bijection::<WriteGrantSpec>(data);
+    assert_canonical_bijection::<ObjectGenesisV1>(data);
+    assert_canonical_bijection::<HandshakeHello>(data);
+    assert_canonical_bijection::<HandshakeAuth>(data);
+    assert_canonical_bijection::<JoinGrantSpec>(data);
+    assert_canonical_bijection::<PairingBundleV1>(data);
+    assert_canonical_bijection::<InvitationBundleV1>(data);
+    assert_canonical_bijection::<RecoveryAssistBundleV1>(data);
+    assert_canonical_bijection::<DomainBootstrapBundle>(data);
     assert_canonical_bijection::<ReconcileBound>(data);
     assert_canonical_bijection::<RangeFingerprint>(data);
     assert_canonical_bijection::<ReconcileRangePayload>(data);
@@ -112,6 +138,10 @@ fn check_all_wire_decoders(data: &[u8]) {
     assert_canonical_bijection::<ColdRecordMeta>(data);
     assert_canonical_bijection::<ObjectCheckpointV1>(data);
     assert_canonical_bijection::<KernelCheckpointV1>(data);
+
+    if let Ok(card) = RecoveryCard::import(data) {
+        assert_eq!(card.expose_bytes().as_bytes(), data);
+    }
 }
 
 #[test]
@@ -333,4 +363,57 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
         offer_ids: vec![id_2, id_3],
     };
     mutate_and_check_canonical(&resp_reconcile, &mut rng);
+
+    // 4. Ceremony bundles & HPKE UserDropPayloadV1 structure-aware mutation checks.
+    let issuer_dev = DeviceIdentity::from_seed(recipients[0].0.user, [0x49; 32]);
+    let pairing_bundle = PairingBundleV1 {
+        offer: PairingOfferV1::sign(
+            PairingCeremonyId::from_bytes([0x41; 32]),
+            CeremonySecret::from_bytes([0x43; 32]),
+            &issuer_dev,
+            EndpointId::from_bytes([0x42; 32]),
+        ),
+        addrs: vec!["127.0.0.1:4433".to_owned()],
+    };
+    mutate_and_check_canonical(&pairing_bundle, &mut rng);
+
+    let invitation = DomainInvitationV1::sign(
+        JoinGrantSpec {
+            grant_id: InvitationId::from_bytes([0x44; 32]),
+            issuer: issuer_dev.device_ref(),
+            role: GrantableRole::Editor,
+            include_history: true,
+            audience: GrantAudience::Targeted(recipients[1].0.user),
+            expires_at_unix_secs: Some(1_760_000_000),
+        },
+        dom,
+        Some(SpaceId::from_domain(dom)),
+        CeremonySecret::from_bytes([0x45; 32]),
+        &issuer_dev,
+        EndpointId::from_bytes([0x46; 32]),
+    )
+    .expect("sign domain invitation");
+    let inv_bundle = InvitationBundleV1 {
+        invitation,
+        entrypoints: vec![InvitationEntrypoint {
+            endpoint: EndpointId::from_bytes([0x46; 32]),
+            addrs: vec!["https://relay.example.com".to_owned()],
+        }],
+        hint_space_name: Some("Team Space".to_owned()),
+    };
+    mutate_and_check_canonical(&inv_bundle, &mut rng);
+
+    let recovery_assist = RecoveryAssistBundleV1 {
+        endpoint: EndpointId::from_bytes([0x47; 32]),
+        addrs: vec!["127.0.0.1:4434".to_owned()],
+        assist_secret: CeremonySecret::from_bytes([0x48; 32]),
+    };
+    mutate_and_check_canonical(&recovery_assist, &mut rng);
+
+    let drop_payload = UserDropPayloadV1::GovernanceProposal {
+        domain: dom,
+        proposal_id: id_1,
+        payload: b"governance-proposal-body".to_vec(),
+    };
+    mutate_and_check_canonical(&drop_payload, &mut rng);
 }

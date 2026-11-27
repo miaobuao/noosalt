@@ -1509,4 +1509,76 @@ mod tests {
         assert!(normalize_account_label(Some("Bad\nLabel".to_owned())).is_err());
         assert!(normalize_account_label(Some("Zero\x00Byte".to_owned())).is_err());
     }
+
+    #[test]
+    fn account_registry_wire_malleability_and_mutation_fuzz() {
+        let mut seed: u64 = 0xACC0_0771_2026_1127;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let check_bijection = |slice: &[u8]| {
+            if let Ok(reg) = AccountRegistryV1::from_canonical_bytes(slice) {
+                assert_eq!(reg.to_canonical_bytes().as_slice(), slice);
+                assert!(
+                    reg.accounts
+                        .iter()
+                        .any(|a| a.account_id == reg.active_account_id)
+                );
+            }
+            if let Ok(rec) = AccountRegistryRecord::from_canonical_bytes(slice) {
+                assert_eq!(rec.to_canonical_bytes().as_slice(), slice);
+            }
+            if let Ok(prefs) = ClientPreferences::from_canonical_bytes(slice) {
+                assert_eq!(prefs.to_canonical_bytes().as_slice(), slice);
+            }
+        };
+
+        let mut buf = [0u8; 96];
+        for iter in 0..2_000usize {
+            let len = usize::try_from(next_u64() % 97).expect("len");
+            for chunk in buf[..len].chunks_mut(8) {
+                let b = next_u64().to_le_bytes();
+                for (d, s) in chunk.iter_mut().zip(b.iter()) {
+                    *d = *s;
+                }
+            }
+            if iter % 2 == 0 && len >= 2 {
+                buf[0] = 0x84;
+                buf[1] = 0x01;
+            }
+            check_bijection(&buf[..len]);
+        }
+
+        // Mutate a valid encoded AccountRegistryV1 across truncations and bit flips.
+        let valid = AccountRegistryV1 {
+            active_account_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            accounts: vec![AccountRegistryRecord {
+                account_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                label: Some("Primary".to_owned()),
+                subject: Some(DeviceRef {
+                    user: UserId::from_bytes([0x11; 32]),
+                    device: DeviceId::from_bytes([0x22; 32]),
+                }),
+                created_at_ms: 1_750_000_000_000,
+            }],
+            preferences: ClientPreferences::default(),
+        };
+        let encoded = valid.to_canonical_bytes();
+        check_bijection(&encoded);
+        for trunc in 0..encoded.len() {
+            assert!(AccountRegistryV1::from_canonical_bytes(&encoded[..trunc]).is_err());
+        }
+        for i in 0..encoded.len() {
+            for bit in [0x01u8, 0x80u8] {
+                let mut mutated = encoded.clone();
+                mutated[i] ^= bit;
+                check_bijection(&mutated);
+            }
+        }
+    }
 }

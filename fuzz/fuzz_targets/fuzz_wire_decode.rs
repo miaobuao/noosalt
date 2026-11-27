@@ -2,8 +2,11 @@
 
 use libfuzzer_sys::fuzz_target;
 use peer_fabric::{
-    DropEnvelopeV1, DropStreamFrame, DropUserEnvelopeV1, DurableAckV1, GossipFrameV1, PeerLinkReq,
-    PeerLinkResp,
+    AckCoverageKind, AckScope, CustodianCoverage, DropBucketWatermark, DropCursorState,
+    DropEnvelopeV1, DropPendingEntry, DropStoredMeta, DropStreamFrame, DropSubscribeCursor,
+    DropTtlMs, DropUserEnvelopeV1, DurableAckV1, EphemeralClass, GossipFrameV1, ObjectScope,
+    OfflineDeliveryObligation, OfflineDeliveryState, PeerCaps, PeerLinkReq, PeerLinkResp,
+    StorageClass, SyncObligationEntry, UserDropPayloadV1, VerifiedDurableAck,
 };
 use protocol_core::{
     BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1, ChunkLogicalLen,
@@ -11,13 +14,18 @@ use protocol_core::{
     WireValue, compress_blob_chunk, decompress_blob_chunk_exact, split_fastcdc,
 };
 use replica_kernel::{
-    BlobRef, CipherObjectV1, ColdRecordMeta, DomainControlRecordV1, DomainInvitationV1,
-    EncryptedRecoveryCard, InvitationWireReq, InvitationWireResp, KernelCheckpointV1,
-    KeyDistributionPayloadV1, KeyShardEntryV1, KeyShardInclusionProofV1, KeyShardProofLevelV1,
-    KeyShardV1, LocalWorkEntry, ManifestBranchNodeV1, ManifestBranchRef, ObjectCheckpointV1,
-    PairingWireReq, PairingWireResp, RangeNodeDigest, RecoveryWireReq, RecoveryWireResp, RefScope,
-    SignedRecordV1, UserControlRecordV1,
+    BlobRef, CipherObjectV1, ColdRecordMeta, DomainBootstrapBundle, DomainControlRecordV1,
+    DomainGenesisV1, DomainInvitationV1, DomainTopology, EncryptedRecoveryCard, HandshakeAuth,
+    HandshakeHello, HistorySealV1, InvitationBundleV1, InvitationWireReq, InvitationWireResp,
+    JoinGrantSpec, KernelCheckpointV1, KeyDistributionPayloadV1, KeyShardEntryV1,
+    KeyShardInclusionProofV1, KeyShardProofLevelV1, KeyShardV1, LocalWorkEntry,
+    ManifestBranchNodeV1, ManifestBranchRef, ObjectCheckpointV1, ObjectGenesisV1, PairingBundleV1,
+    PairingWireReq, PairingWireResp, RangeNodeDigest, RecoveryAssistBundleV1, RecoveryCard,
+    RecoveryWireReq, RecoveryWireResp, RefScope, SignedRecordV1, UserControlRecordV1,
+    WriteGrantSpec,
 };
+use space_os::runtime_services::model::ClientPreferences;
+use space_os::{DirOpV1, LogPayloadV1, NodeFlags, NodeKind};
 
 fn check_canonical<T: WireValue>(data: &[u8]) {
     if let Ok(val) = T::from_canonical_bytes(data) {
@@ -34,24 +42,30 @@ fn check_canonical<T: WireValue>(data: &[u8]) {
 }
 
 fuzz_target!(|data: &[u8]| {
+    // Core protocol and replica kernel wire types
     check_canonical::<CipherObjectV1>(data);
     check_canonical::<SignedRecordV1>(data);
     check_canonical::<DomainControlRecordV1>(data);
     check_canonical::<UserControlRecordV1>(data);
+    check_canonical::<DomainGenesisV1>(data);
+    check_canonical::<DomainTopology>(data);
+    check_canonical::<HistorySealV1>(data);
+    check_canonical::<WriteGrantSpec>(data);
+    check_canonical::<ObjectGenesisV1>(data);
+    check_canonical::<HandshakeHello>(data);
+    check_canonical::<HandshakeAuth>(data);
+    check_canonical::<JoinGrantSpec>(data);
     check_canonical::<DomainInvitationV1>(data);
+    check_canonical::<PairingBundleV1>(data);
+    check_canonical::<InvitationBundleV1>(data);
+    check_canonical::<RecoveryAssistBundleV1>(data);
+    check_canonical::<DomainBootstrapBundle>(data);
     check_canonical::<PairingWireReq>(data);
     check_canonical::<PairingWireResp>(data);
     check_canonical::<InvitationWireReq>(data);
     check_canonical::<InvitationWireResp>(data);
     check_canonical::<RecoveryWireReq>(data);
     check_canonical::<RecoveryWireResp>(data);
-    check_canonical::<GossipFrameV1>(data);
-    check_canonical::<DurableAckV1>(data);
-    check_canonical::<PeerLinkReq>(data);
-    check_canonical::<PeerLinkResp>(data);
-    check_canonical::<DropStreamFrame>(data);
-    check_canonical::<DropEnvelopeV1>(data);
-    check_canonical::<DropUserEnvelopeV1>(data);
     check_canonical::<ReconcileBound>(data);
     check_canonical::<RangeFingerprint>(data);
     check_canonical::<ReconcileRangePayload>(data);
@@ -72,7 +86,45 @@ fuzz_target!(|data: &[u8]| {
     check_canonical::<ObjectCheckpointV1>(data);
     check_canonical::<KernelCheckpointV1>(data);
 
-    // Encrypted recovery card binary/armor parsing must never panic and must roundtrip canonically.
+    // Peer fabric wire & durable state types
+    check_canonical::<StorageClass>(data);
+    check_canonical::<PeerCaps>(data);
+    check_canonical::<ObjectScope>(data);
+    check_canonical::<DropTtlMs>(data);
+    check_canonical::<EphemeralClass>(data);
+    check_canonical::<AckCoverageKind>(data);
+    check_canonical::<AckScope>(data);
+    check_canonical::<DropCursorState>(data);
+    check_canonical::<DropSubscribeCursor>(data);
+    check_canonical::<DropBucketWatermark>(data);
+    check_canonical::<GossipFrameV1>(data);
+    check_canonical::<DurableAckV1>(data);
+    check_canonical::<VerifiedDurableAck>(data);
+    check_canonical::<PeerLinkReq>(data);
+    check_canonical::<PeerLinkResp>(data);
+    check_canonical::<DropStreamFrame>(data);
+    check_canonical::<DropEnvelopeV1>(data);
+    check_canonical::<DropUserEnvelopeV1>(data);
+    check_canonical::<UserDropPayloadV1>(data);
+    check_canonical::<DropStoredMeta>(data);
+    check_canonical::<DropPendingEntry>(data);
+    check_canonical::<CustodianCoverage>(data);
+    check_canonical::<OfflineDeliveryState>(data);
+    check_canonical::<OfflineDeliveryObligation>(data);
+    check_canonical::<SyncObligationEntry>(data);
+
+    // Space OS projector & client preference wire types
+    check_canonical::<NodeKind>(data);
+    check_canonical::<NodeFlags>(data);
+    check_canonical::<DirOpV1>(data);
+    check_canonical::<LogPayloadV1>(data);
+    check_canonical::<ClientPreferences>(data);
+
+    // Plaintext and encrypted recovery card parsing must never panic and must roundtrip canonically.
+    if let Ok(card) = RecoveryCard::import(data) {
+        let re = card.expose_bytes();
+        assert_eq!(re.as_bytes(), data);
+    }
     if let Ok(card) = EncryptedRecoveryCard::from_bytes_or_armor(data) {
         let re = card.to_bytes();
         assert!(EncryptedRecoveryCard::from_bytes(&re).ok() == Some(card));
