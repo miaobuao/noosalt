@@ -219,13 +219,16 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
           </Show>
 
           <Show when={s().currentRuntimeMode() !== "approval-required"}>
-            <span
-              class={`inline-flex h-[21px] items-center justify-center gap-1 rounded-full border px-2 text-[10.5px] leading-none font-semibold ${
+            <button
+              type="button"
+              class={`inline-flex h-[21px] cursor-pointer items-center justify-center gap-1 rounded-full border px-2 font-[inherit] text-[10.5px] leading-none font-semibold transition ${
                 s().currentRuntimeMode() === "auto"
-                  ? "border-ns-primary/35 bg-ns-primary/12 text-ns-primary"
-                  : "border-ag-rim-strong bg-ns-ink/[0.06] text-ns-muted"
+                  ? "border-ns-primary/35 bg-ns-primary/12 text-ns-primary hover:bg-ns-primary/18"
+                  : "border-ag-rim-strong bg-ns-ink/[0.06] text-ns-muted hover:bg-ns-ink/10 hover:text-ns-ink"
               }`}
+              data-testid="agent-runtime-mode-pill"
               title={`${runtimeLabel()} — ${t().runtimeModeTooltip}`}
+              onClick={s().cycleActiveRuntimeMode}
             >
               <Show
                 when={s().currentRuntimeMode() === "read-only"}
@@ -234,7 +237,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
                 <LockIcon size={10} />
               </Show>
               <span class="ag-cap-center">{runtimeLabel()}</span>
-            </span>
+            </button>
           </Show>
         </div>
 

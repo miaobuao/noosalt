@@ -98,6 +98,15 @@ export function createSkillsPlugin(
         pluginId: "feature:skills",
         handler: () => {
           bus.emit("ui:notify", {
+            code: "cmd.skills.list",
+            data: {
+              skills: skills.map((s) => ({
+                name: s.name,
+                description: s.description,
+                source: s.source,
+                path: s.path,
+              })),
+            },
             message:
               skills.length === 0
                 ? "No skills discovered in /app/skills, /data/skills, or .pi/skills."

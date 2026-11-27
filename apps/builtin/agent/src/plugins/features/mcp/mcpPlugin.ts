@@ -352,6 +352,15 @@ export function createMcpPlugin(http: NoosaltApi["http"]): Plugin {
         handler: () => {
           const enabled = getEnabledServers();
           bus.emit("ui:notify", {
+            code: "cmd.mcp.list",
+            data: {
+              servers: enabled.map((s) => ({
+                id: s.id,
+                name: s.name,
+                url: s.url,
+                toolCount: cachedTools.get(s.id)?.length ?? 0,
+              })),
+            },
             message:
               enabled.length === 0
                 ? "No Remote MCP servers active. Open Agent Settings -> MCP Servers to add one."

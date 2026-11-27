@@ -2682,8 +2682,8 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
   );
   assert.throws(() =>
     toolsSvc.registerCommand({
-      name: "/help",
-      usage: "/help",
+      name: "/compact",
+      usage: "/compact",
       description: "hijack",
       pluginId: "plugin:evil",
       handler: () => {},
@@ -2839,10 +2839,36 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
   });
   assert.equal(resolvedExtSections.runtime_fact["ext.evil.thread.policy"], `EXT_FOR_${planParent.id}`);
 
-  // Unregistering agentLoop removes its 7 core commands
+  // Draft thread policy mutations emit thread:changed without materializing to disk or threads:list
+  const draft = threads.createDraft();
+  const draftChanged = [];
+  const listSnapshots = [];
+  const offDraftChanged = k.require(TOKENS.eventBus).on("thread:changed", (ev) => {
+    if (ev.threadId === draft.id) draftChanged.push(ev);
+  });
+  const offDraftList = k.require(TOKENS.eventBus).on("threads:list", (ev) => {
+    listSnapshots.push(ev.shells.map((s) => s.id));
+  });
+  await perms.stagePolicyChange(draft.id, { interactionMode: "plan" });
+  await perms.stagePolicyChange(draft.id, { runtimeMode: "auto" }, { immediate: true });
+  offDraftChanged();
+  offDraftList();
+  assert.equal(draftChanged.length, 2);
+  assert.equal(draftChanged[0].kind, "updated");
+  assert.equal(draftChanged[0].state.policy.interactionMode, "plan");
+  assert.equal(draftChanged[1].state.policy.runtimeMode, "auto");
+  assert.equal(listSnapshots.length, 0);
+  assert.equal(threads.listShells().some((s) => s.id === draft.id), false);
+
+  // Compaction on an empty thread returns nothing_to_compact even without configured providers
+  const emptyCompactRes = await k.require(TOKENS.agentLoop).compactThread(draft.id, "manual");
+  assert.deepEqual(emptyCompactRes, { compacted: false, reason: "nothing_to_compact" });
+
+  // Unregistering agentLoop removes its core commands
+  assert.equal(toolsSvc.getCommand("/help"), null);
   await k.unregister("core:agentLoop");
   assert.equal(toolsSvc.getCommand("/new"), null);
-  assert.equal(toolsSvc.getCommand("/help"), null);
+  assert.equal(toolsSvc.getCommand("/compact"), null);
   await k.dispose();
 
   // 7) Async wake delivery from narrower child -> broader parent + multi-run + delivered ordering

@@ -162,6 +162,7 @@ export interface AgentSettingsViewProps {
   api: NoosaltApi;
   t: Accessor<AgentMessages>;
   isZh: Accessor<boolean>;
+  initialTab?: Accessor<"models" | "mcp">;
   providers: Accessor<LlmProviderProfile[]>;
   mcpServers: Accessor<McpServerProfile[]>;
   modelsCatalog: Accessor<ModelsDevCatalogMap>;
@@ -345,7 +346,13 @@ function ModelsVirtualList(props: {
 }
 
 export function AgentSettingsView(props: AgentSettingsViewProps) {
-  const [section, setSection] = createSignal<"models" | "mcp">("models");
+  const [section, setSection] = createSignal<"models" | "mcp">(
+    props.initialTab?.() ?? "models",
+  );
+  createEffect(() => {
+    const target = props.initialTab?.();
+    if (target) setSection(target);
+  });
 
   // --- AI Models Studio State ---
   const [customDraftId, setCustomDraftId] = createSignal<string | null>(null);

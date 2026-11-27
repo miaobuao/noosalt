@@ -206,11 +206,24 @@ export const permissionPlugin: Plugin = {
         if (isActiveRun && opts?.immediate !== true) {
           const prevIntent = pendingPolicyIntents.get(threadId) ?? {};
           const mergedIntent = { ...prevIntent, ...patch };
-          pendingPolicyIntents.set(threadId, mergedIntent);
           const previewPolicy: ThreadPolicy = {
             ...current.policy,
             ...mergedIntent,
           };
+          const differsFromCurrent =
+            previewPolicy.runtimeMode !== current.policy.runtimeMode ||
+            previewPolicy.interactionMode !== current.policy.interactionMode ||
+            previewPolicy.maxDelegationDepth !== current.policy.maxDelegationDepth;
+          if (!differsFromCurrent) {
+            pendingPolicyIntents.delete(threadId);
+            bus.emit("policy:changed", {
+              threadId,
+              policy: current.policy,
+              staged: false,
+            });
+            return current.policy;
+          }
+          pendingPolicyIntents.set(threadId, mergedIntent);
           bus.emit("policy:changed", {
             threadId,
             policy: previewPolicy,

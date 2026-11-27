@@ -1,4 +1,4 @@
-import { For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -64,7 +64,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
             !s().isAtBottom() &&
             (s().currentTimeline().length > 0 || s().streamingMsg() !== null) &&
             !s().modelMenuOpen() &&
-            s().slashSuggestions().length === 0 &&
+            s().slashPopup().mode === "closed" &&
             !(s().atQuery() !== null && s().filteredAtFiles().length > 0)
           }
         >
@@ -93,7 +93,19 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
           mainPendingApproval={s().pendingApproval()}
           queuedPrompts={s().queuedPrompts()}
           queueHeld={s().queueHeld()}
+          commandCard={s().commandCard()}
+          composerNotice={s().composerNotice()}
+          errorBanner={s().errorBanner()}
           t={t}
+          onDismissCommandCard={() => s().setCommandCard(null)}
+          onSelectSkillFromCard={(skillName) =>
+            s().prefillComposer(`/skill:${skillName} `)
+          }
+          onOpenMcpSettings={() => s().openSettings("mcp")}
+          onDismissNotice={s().dismissComposerNotice}
+          onPauseNotice={s().pauseComposerNotice}
+          onResumeNotice={s().resumeComposerNotice}
+          onDismissError={() => s().setErrorBanner(null)}
           onOpenSubagentThread={(tid) => void s().openThreadInContext(tid)}
           onCancelSubagent={s().cancelSubagent}
           onCancelAllSubagents={s().cancelAllSubagents}
@@ -111,39 +123,160 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
         />
 
         <div class="pointer-events-auto relative w-full">
-          <Show when={s().slashSuggestions().length > 0}>
+          <Show when={s().slashPopup().mode !== "closed"}>
             <div
-              class="ag-fade-up pointer-events-auto absolute inset-x-0 bottom-[calc(100%+8px)] z-30 max-h-[190px] overflow-y-auto rounded-[13px] border border-[var(--ag-composer-glass-border)] bg-[var(--ag-popover-glass-bg)] p-[5px] shadow-[var(--ag-composer-glass-highlight),var(--ag-shadow-lg)] backdrop-blur-[14px] backdrop-saturate-130"
+              class="ag-fade-up pointer-events-auto absolute inset-x-0 bottom-[calc(100%+8px)] z-30 max-h-[260px] overflow-y-auto rounded-[13px] border border-[var(--ag-composer-glass-border)] bg-[var(--ag-popover-glass-bg)] p-[5px] shadow-[var(--ag-composer-glass-highlight),var(--ag-shadow-lg)] backdrop-blur-[14px] backdrop-saturate-130"
               data-testid="agent-slash-popup"
             >
-              <For each={s().slashSuggestions()}>
-                {(cmd, idx) => (
-                  <button
-                    type="button"
-                    class={`flex w-full cursor-pointer items-baseline justify-between gap-2.5 rounded-[7px] border-none px-[9px] py-1.5 text-left transition ${
-                      idx() === s().slashSelectedIdx()
-                        ? "bg-ns-secondary-container text-ns-on-secondary-container"
-                        : "bg-transparent text-ns-ink hover:bg-ns-secondary-container hover:text-ns-on-secondary-container"
-                    }`}
-                    onMouseDown={(ev) => {
-                      ev.preventDefault();
-                      s().applySlashSuggestion(cmd);
-                    }}
-                  >
-                    <span class="font-mono text-[12px] font-bold whitespace-nowrap">
-                      {cmd.usage}
-                    </span>
-                    <span class="truncate text-[11.5px] text-ns-muted">
-                      {cmd.desc}
-                    </span>
-                  </button>
-                )}
-              </For>
+              <Switch>
+                <Match
+                  when={(() => {
+                    const p = s().slashPopup();
+                    return p.mode === "commands" ? p : null;
+                  })()}
+                >
+                  {(popup) => (
+                    <For each={popup().items}>
+                      {(cmd, idx) => {
+                        const isSelected = () => idx() === s().slashSelectedIdx();
+                        return (
+                          <button
+                            type="button"
+                            class={`flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[8px] border-none px-[9px] py-[6px] text-left transition ${
+                              isSelected()
+                                ? "bg-ns-secondary-container text-ns-on-secondary-container"
+                                : "bg-transparent text-ns-ink hover:bg-ns-ink/[0.06]"
+                            }`}
+                            ref={(el) => {
+                              createEffect(() => {
+                                if (isSelected()) {
+                                  el.scrollIntoView({ block: "nearest" });
+                                }
+                              });
+                            }}
+                            onMouseDown={(ev) => {
+                              ev.preventDefault();
+                              s().applySlashSuggestion(cmd);
+                            }}
+                          >
+                            <span class="inline-flex min-w-0 shrink-0 items-center gap-1.5">
+                              <span class="font-mono text-[12px] font-semibold whitespace-nowrap">
+                                {cmd.name}
+                              </span>
+                              <Show when={cmd.badge}>
+                                {(badge) => (
+                                  <span
+                                    class={`inline-flex h-[17px] items-center rounded-full px-1.5 text-[10px] leading-none font-semibold ${
+                                      cmd.badgeActive
+                                        ? "bg-ns-primary/16 text-ns-primary"
+                                        : "bg-ns-ink/[0.07] text-ns-muted"
+                                    }`}
+                                  >
+                                    {badge()}
+                                  </span>
+                                )}
+                              </Show>
+                            </span>
+                            <span class="min-w-0 truncate text-[11.5px] text-ns-muted">
+                              {cmd.desc}
+                            </span>
+                          </button>
+                        );
+                      }}
+                    </For>
+                  )}
+                </Match>
+
+                <Match
+                  when={(() => {
+                    const p = s().slashPopup();
+                    return p.mode === "args" ? p : null;
+                  })()}
+                >
+                  {(popup) => (
+                    <div class="flex flex-col gap-0.5">
+                      <div class="px-2 py-1 font-mono text-[10.5px] font-semibold tracking-[0.02em] text-ns-muted">
+                        {popup().command}
+                      </div>
+                      <For each={popup().items}>
+                        {(opt, idx) => {
+                          const isSelected = () => idx() === s().slashSelectedIdx();
+                          return (
+                            <button
+                              type="button"
+                              class={`flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[8px] border-none px-[9px] py-[6px] text-left transition ${
+                                isSelected()
+                                  ? "bg-ns-secondary-container text-ns-on-secondary-container"
+                                  : "bg-transparent text-ns-ink hover:bg-ns-ink/[0.06]"
+                              }`}
+                              data-testid={`agent-slash-arg-${opt.value}`}
+                              ref={(el) => {
+                                createEffect(() => {
+                                  if (isSelected()) {
+                                    el.scrollIntoView({ block: "nearest" });
+                                  }
+                                });
+                              }}
+                              onMouseDown={(ev) => {
+                                ev.preventDefault();
+                                s().applySlashArgOption(opt);
+                              }}
+                            >
+                              <span class="inline-flex shrink-0 items-center gap-2">
+                                <span class="font-mono text-[12px] font-semibold">
+                                  {opt.value}
+                                </span>
+                                <Show
+                                  when={
+                                    opt.label.toLowerCase() !==
+                                    opt.value.toLowerCase()
+                                  }
+                                >
+                                  <span class="text-[11.5px] font-medium text-ns-muted">
+                                    {opt.label}
+                                  </span>
+                                </Show>
+                              </span>
+                              <span class="inline-flex min-w-0 items-center gap-1.5">
+                                <span class="truncate text-[11.5px] text-ns-muted">
+                                  {opt.desc}
+                                </span>
+                                <Show when={opt.active}>
+                                  <CheckIcon
+                                    size={12}
+                                    class="shrink-0 text-ns-primary"
+                                  />
+                                </Show>
+                              </span>
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  )}
+                </Match>
+
+                <Match
+                  when={(() => {
+                    const p = s().slashPopup();
+                    return p.mode === "hint" ? p : null;
+                  })()}
+                >
+                  {(popup) => (
+                    <div class="flex items-center gap-2 px-2.5 py-1.5 text-[11.5px] text-ns-muted">
+                      <span class="shrink-0 rounded-md bg-ns-primary/12 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-ns-primary">
+                        {popup().command}
+                      </span>
+                      <span class="truncate">{popup().hint}</span>
+                    </div>
+                  )}
+                </Match>
+              </Switch>
             </div>
           </Show>
 
           <Show
-            when={s().atQuery() !== null && s().slashSuggestions().length === 0}
+            when={s().atQuery() !== null && s().slashPopup().mode === "closed"}
           >
             <div
               class="ag-fade-up pointer-events-auto absolute inset-x-0 bottom-[calc(100%+8px)] z-30 max-h-[190px] overflow-y-auto rounded-[13px] border border-[var(--ag-composer-glass-border)] bg-[var(--ag-popover-glass-bg)] p-[5px] shadow-[var(--ag-composer-glass-highlight),var(--ag-shadow-lg)] backdrop-blur-[14px] backdrop-saturate-130"
@@ -158,29 +291,41 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                 }
               >
                 <For each={s().filteredAtFiles()}>
-                  {(filePath, idx) => (
-                    <button
-                      type="button"
-                      class={`w-full cursor-pointer rounded-[7px] border-none px-2 py-1.5 text-left font-mono text-[12px] transition ${
-                        idx() === s().atSelectedIdx()
-                          ? "bg-ns-secondary-container text-ns-on-secondary-container"
-                          : "bg-transparent text-ns-ink hover:bg-ns-secondary-container hover:text-ns-on-secondary-container"
-                      }`}
-                      onMouseDown={(ev) => {
-                        ev.preventDefault();
-                        s().insertAtCompletion(filePath);
-                      }}
-                    >
-                      {filePath}
-                    </button>
-                  )}
+                  {(filePath, idx) => {
+                    const isSelected = () => idx() === s().atSelectedIdx();
+                    return (
+                      <button
+                        type="button"
+                        class={`w-full cursor-pointer rounded-[7px] border-none px-2 py-1.5 text-left font-mono text-[12px] transition ${
+                          isSelected()
+                            ? "bg-ns-secondary-container text-ns-on-secondary-container"
+                            : "bg-transparent text-ns-ink hover:bg-ns-secondary-container hover:text-ns-on-secondary-container"
+                        }`}
+                        ref={(el) => {
+                          createEffect(() => {
+                            if (isSelected()) {
+                              el.scrollIntoView({ block: "nearest" });
+                            }
+                          });
+                        }}
+                        onMouseDown={(ev) => {
+                          ev.preventDefault();
+                          s().insertAtCompletion(filePath);
+                        }}
+                      >
+                        {filePath}
+                      </button>
+                    );
+                  }}
                 </For>
               </Show>
             </div>
           </Show>
 
           <div
-            class={`composer-box pointer-events-auto relative flex flex-col gap-2 rounded-[18px] border px-3.5 pt-3 pb-2.5 transition-[background-color,border-color,box-shadow] focus-within:border-ns-primary/65 focus-within:ring-2 focus-within:ring-ns-primary/14${
+            class={`composer-box pointer-events-auto relative flex flex-col gap-2 rounded-[18px] border px-3.5 pt-3 pb-2.5 transition-[background-color,border-color,box-shadow]${
+              s().currentInteractionMode() === "plan" ? " is-plan" : ""
+            }${
               s().isComposerDragOver()
                 ? " is-dragover border-dashed !border-ns-primary !bg-ns-primary/10"
                 : ""
@@ -344,20 +489,36 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
 
                 <button
                   type="button"
-                  class={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 font-mono text-[11.5px] font-medium transition hover:opacity-100 ${
+                  class={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 font-mono text-[11.5px] transition ${
                     s().currentInteractionMode() === "plan"
-                      ? "border-ns-primary/45 bg-ns-primary/12 text-ns-primary opacity-100"
-                      : "border-transparent bg-transparent text-ns-muted opacity-88 hover:bg-ns-ink/6 hover:text-ns-ink"
+                      ? "border-ns-primary/55 bg-ns-primary/15 font-semibold text-ns-primary shadow-[inset_0_1px_0_rgba(255,255,255,0.12)] hover:bg-ns-primary/20"
+                      : "border-transparent bg-transparent font-medium text-ns-muted hover:bg-ns-ink/6 hover:text-ns-ink"
                   }`}
                   data-testid="agent-plan-toggle"
+                  aria-pressed={s().currentInteractionMode() === "plan"}
+                  title={
+                    s().currentInteractionMode() === "plan"
+                      ? t().planToggleActiveTooltip
+                      : t().planToggleInactiveTooltip
+                  }
+                  onMouseDown={(ev) => ev.preventDefault()}
                   onClick={s().togglePlanMode}
                 >
                   <FileTextIcon size={12} />
                   <span class="leading-[1.2]">
                     {s().stagedInteractionMode() === "plan"
                       ? t().planModeStaged
-                      : t().planModeLabel}
+                      : s().stagedInteractionMode() === "default" &&
+                          s().currentThread().policy.interactionMode === "plan"
+                        ? t().planModeExitStaged
+                        : t().planModeLabel}
                   </span>
+                  <Show when={s().currentInteractionMode() === "plan"}>
+                    <span
+                      class="h-1.5 w-1.5 shrink-0 rounded-full bg-ns-primary"
+                      aria-hidden="true"
+                    />
+                  </Show>
                 </button>
 
                 <Show when={s().activePiModel()?.reasoning}>
@@ -370,6 +531,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                     }`}
                     data-testid="agent-thinking-btn"
                     title={t().thinkingLevelTooltip}
+                    onMouseDown={(ev) => ev.preventDefault()}
                     onClick={s().cycleThinkingLevel}
                   >
                     <BrainIcon size={12} />
@@ -379,7 +541,12 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                   </button>
                 </Show>
 
-                <Show when={s().contextUsage().tokens > 0}>
+                <Show
+                  when={
+                    s().currentThread().messageCount > 0 &&
+                    s().contextUsage().tokens > 0
+                  }
+                >
                   <button
                     type="button"
                     class={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2 font-mono text-[11.5px] font-medium transition disabled:cursor-default disabled:opacity-50 ${
@@ -480,7 +647,8 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                   aria-label={s().isCurrentThreadLive() ? t().steer : t().send}
                   disabled={
                     !s().composerText().trim() ||
-                    s().enabledProviders().length === 0 ||
+                    (s().enabledProviders().length === 0 &&
+                      !s().composerText().trim().startsWith("/")) ||
                     s().isCompacting()
                   }
                   onClick={() => void s().submitPrompt(undefined, "steer")}

@@ -849,6 +849,12 @@ export function createUserExtensionsPlugin(
           const skillList = (await skills?.refresh()) ?? [];
           const errCount = list.filter((i) => i.status === "error").length;
           bus.emit("ui:notify", {
+            code: "cmd.reload.done",
+            data: {
+              extensions: list.length,
+              failed: errCount,
+              skills: skillList.length,
+            },
             message: `Reloaded ${list.length} extension(s)${errCount > 0 ? ` (${errCount} failed)` : ""} and ${skillList.length} skill(s).`,
             level: errCount > 0 ? "warn" : "info",
           });

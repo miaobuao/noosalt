@@ -138,8 +138,8 @@ export function createCodemodePlugin(
 
       const offCmd = tools.registerCommand({
         name: "/codemode",
-        usage: "/codemode [on|off|toggle]",
-        description: "Toggle sandboxed JS batching tool (codemode) on or off",
+        usage: "/codemode [on|off]",
+        description: "Toggle sandboxed JS batching tool on or off",
         pluginId: "feature:codemode",
         handler: (args) => {
           const clean = args.trim().toLowerCase();
@@ -147,6 +147,8 @@ export function createCodemodePlugin(
           else if (clean === "off") setMode("off");
           else toggleMode();
           bus.emit("ui:notify", {
+            code: "cmd.codemode.changed",
+            data: { mode },
             message: `Codemode ${mode === "on" ? "enabled" : "disabled"}.`,
             level: "info",
           });

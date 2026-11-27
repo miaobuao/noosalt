@@ -54,7 +54,7 @@ import { generateUuid } from "../../utils/id.ts";
 const MAX_AUTO_RETRIES = 3;
 const RETRY_BASE_DELAY_MS = 1500;
 const RETRY_MAX_DELAY_MS = 15_000;
-const THINKING_CYCLE: AgentThinkingLevel[] = ["off", "low", "medium", "high"];
+const THINKING_CYCLE: AgentThinkingLevel[] = ["off", "minimal", "low", "medium", "high"];
 
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -515,6 +515,9 @@ export const agentLoopPlugin: Plugin = {
       customInstructions,
     ) => {
       const state = await threads.get(threadId);
+      if (state.messageCount === 0 || state.wireEvents.length === 0) {
+        return { compacted: false, reason: "nothing_to_compact" };
+      }
       const liveEntry = running.get(threadId);
       const resolved = config.resolveTargetModel({
         providerId: liveEntry?.provider.id ?? state.providerId ?? undefined,
@@ -1363,6 +1366,12 @@ export const agentLoopPlugin: Plugin = {
         handler: async (args, { threadId }) => {
           const res = await compactThread(threadId, "manual", args);
           bus.emit("ui:notify", {
+            code: res.compacted
+              ? "cmd.compact.done"
+              : res.reason === "nothing_to_compact"
+                ? "cmd.compact.nothing"
+                : "cmd.compact.failed",
+            data: res.compacted ? {} : { reason: res.reason },
             message: res.compacted
               ? "Context compacted into a clean summary checkpoint."
               : res.reason || "Nothing to compact yet.",
@@ -1376,12 +1385,17 @@ export const agentLoopPlugin: Plugin = {
         description: "Abort the currently running turn (preserves held queue)",
         pluginId: "core:agentLoop",
         handler: async (_args, { threadId }) => {
-          await abortRun(threadId, "Stopped by user command");
+          const aborted = await abortRun(threadId, "Stopped by user command");
+          bus.emit("ui:notify", {
+            code: aborted ? "cmd.stop.aborted" : "cmd.stop.idle",
+            message: aborted ? "Stopped the active run." : "No active run to stop.",
+            level: "info",
+          });
         },
       }),
       tools.registerCommand({
         name: "/think",
-        usage: "/think [off|low|medium|high]",
+        usage: "/think [off|minimal|low|medium|high]",
         description: "Cycle or set model reasoning effort",
         pluginId: "core:agentLoop",
         handler: async (args, { threadId }) => {
@@ -1393,7 +1407,12 @@ export const agentLoopPlugin: Plugin = {
             : THINKING_CYCLE[(THINKING_CYCLE.indexOf(cur) + 1) % THINKING_CYCLE.length]!;
           await threads.patchMeta(threadId, { thinkingLevel: next });
           config.setThinkingLevel(next);
-          bus.emit("ui:notify", { message: `Thinking level set to "${next}".`, level: "info" });
+          bus.emit("ui:notify", {
+            code: "cmd.think.changed",
+            data: { level: next },
+            message: `Thinking level set to "${next}".`,
+            level: "info",
+          });
         },
       }),
       tools.registerCommand({
@@ -1416,6 +1435,8 @@ export const agentLoopPlugin: Plugin = {
                     : "auto";
           await permissions.stagePolicyChange(threadId, { runtimeMode: next }, { immediate: true });
           bus.emit("ui:notify", {
+            code: "cmd.auto.changed",
+            data: { mode: next },
             message:
               next === "read-only"
                 ? "Read-only mode active for this thread."
@@ -1424,16 +1445,6 @@ export const agentLoopPlugin: Plugin = {
                   : "Manual confirmation enabled before edits & shell commands.",
             level: "info",
           });
-        },
-      }),
-      tools.registerCommand({
-        name: "/help",
-        usage: "/help",
-        description: "Show available commands",
-        pluginId: "core:agentLoop",
-        handler: () => {
-          const cmds = tools.listCommands().map((c) => c.usage).join(", ");
-          bus.emit("ui:notify", { message: `Commands: ${cmds}`, level: "info" });
         },
       }),
     ];
