@@ -64,7 +64,68 @@ export interface SlashCommandItem {
   name: string;
   usage: string;
   desc: string;
+  badge?: string;
+  badgeActive?: boolean;
+  kind: "command" | "skill";
 }
+
+export interface SlashArgOption {
+  command: string;
+  value: string;
+  label: string;
+  desc: string;
+  active: boolean;
+}
+
+export type SlashPopupState =
+  | { mode: "closed" }
+  | { mode: "commands"; items: SlashCommandItem[] }
+  | { mode: "args"; command: string; items: SlashArgOption[] }
+  | { mode: "hint"; command: string; hint: string };
+
+export interface ComposerNoticeState {
+  id: number;
+  level: "info" | "warn";
+  message: string;
+}
+
+export type CommandInspectorCard =
+  | {
+      kind: "skills";
+      skills: Array<{
+        name: string;
+        description: string;
+        source: "builtin" | "home" | "workspace";
+        path: string;
+      }>;
+    }
+  | {
+      kind: "mcp";
+      servers: Array<{
+        id: string;
+        name: string;
+        url: string;
+        toolCount: number;
+      }>;
+    }
+  | {
+      kind: "speed";
+      turns: number;
+      last?: { tokPerSec: number; ttftMs: number; outputTokens: number };
+      avgTokPerSec?: number;
+      avgTtftMs?: number;
+      totalOutputTokens?: number;
+    }
+  | {
+      kind: "plan_status";
+      mode: InteractionMode;
+      staged: boolean;
+      activePlan: {
+        title: string;
+        status: "proposed" | "approved";
+        path: string;
+      } | null;
+    };
 
 export interface FeedApiHandle {
   scrollToBottom: (force?: boolean, opts?: { smooth?: boolean }) => void;
@@ -173,9 +234,11 @@ export function useAgentState() {
   const [statusMap, setStatusMap] = createSignal<Record<string, string>>({});
   const [speedVersion, setSpeedVersion] = createSignal(0);
   const [errorBanner, setErrorBanner] = createSignal<string | null>(null);
-  const [infoNotice, setInfoNotice] = createSignal<string | null>(null);
+  const [composerNotice, setComposerNotice] = createSignal<ComposerNoticeState | null>(null);
+  const [commandCard, setCommandCard] = createSignal<CommandInspectorCard | null>(null);
 
   const [settingsOpen, setSettingsOpen] = createSignal(false);
+  const [settingsInitialTab, setSettingsInitialTab] = createSignal<"models" | "mcp">("models");
   const [activePopover, setActivePopover] = createSignal<ActivePopover>("none");
   const makePopoverSetter =
     (kind: Exclude<ActivePopover, "none">) =>
@@ -259,8 +322,65 @@ export function useAgentState() {
 
   let userSelectedStorage = false;
   let copiedMsgTimer: ReturnType<typeof setTimeout> | null = null;
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  let noticeSeq = 0;
   let undoSeq = 0;
   let searchSeq = 0;
+
+  const clearNoticeTimer = () => {
+    if (noticeTimer) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+  };
+
+  const dismissComposerNotice = () => {
+    clearNoticeTimer();
+    setComposerNotice(null);
+  };
+
+  const showComposerNotice = (
+    message: string,
+    level: "info" | "warn" = "info",
+    durationMs = 3600,
+  ) => {
+    clearNoticeTimer();
+    const id = ++noticeSeq;
+    setComposerNotice({ id, level, message });
+    if (durationMs > 0) {
+      noticeTimer = setTimeout(() => {
+        setComposerNotice((cur) => (cur?.id === id ? null : cur));
+        noticeTimer = null;
+      }, durationMs);
+    }
+  };
+
+  const pauseComposerNotice = () => {
+    clearNoticeTimer();
+  };
+
+  const resumeComposerNotice = () => {
+    const cur = composerNotice();
+    if (!cur) return;
+    clearNoticeTimer();
+    const id = cur.id;
+    noticeTimer = setTimeout(() => {
+      setComposerNotice((c) => (c?.id === id ? null : c));
+      noticeTimer = null;
+    }, 2200);
+  };
+
+  const setInfoNotice = (msg: string | null) => {
+    if (msg === null) dismissComposerNotice();
+    else showComposerNotice(msg, "info");
+  };
+
+  const openSettings = (tab: "models" | "mcp" = "models") => {
+    closeAllPopovers();
+    setCommandCard(null);
+    setSettingsInitialTab(tab);
+    setSettingsOpen(true);
+  };
 
   let shellEl: HTMLDivElement | undefined;
   let composerHandle: RichComposerHandle | undefined;
@@ -463,36 +583,308 @@ export function useAgentState() {
       .map(([key, text]) => ({ key, text })),
   );
 
+  const thinkingLevelLabel = (level: AgentThinkingLevel): string => {
+    switch (level) {
+      case "minimal":
+        return t().thinkingMinimal;
+      case "low":
+        return t().thinkingLow;
+      case "medium":
+        return t().thinkingMedium;
+      case "high":
+        return t().thinkingHigh;
+      default:
+        return t().thinkingOff;
+    }
+  };
+
+  const SLASH_COMMAND_PRIORITY: Record<string, number> = {
+    "/plan": 1,
+    "/new": 2,
+    "/compact": 3,
+    "/think": 4,
+    "/auto": 5,
+    "/stop": 6,
+    "/skills": 7,
+    "/mcp": 8,
+    "/speed": 9,
+    "/reload": 10,
+    "/codemode": 11,
+  };
+
   const slashCommands = createMemo<SlashCommandItem[]>(() => {
     commandsVersion();
     const k = kernel();
+    const msg = t();
     const localizedDesc: Record<string, string> = {
-      "/compact": t().slashCompactDesc,
-      "/new": t().slashNewDesc,
-      "/think": t().slashThinkDesc,
-      "/auto": t().slashAutoDesc,
-      "/codemode": t().slashCodemodeDesc,
-      "/skills": t().slashSkillsDesc,
-      "/reload": t().slashReloadDesc,
-      "/help": t().slashHelpDesc,
-      "/speed": t().slashSpeedDesc,
-      "/mcp": t().slashMcpDesc,
+      "/plan": msg.slashPlanDesc,
+      "/stop": msg.slashStopDesc,
+      "/compact": msg.slashCompactDesc,
+      "/new": msg.slashNewDesc,
+      "/think": msg.slashThinkDesc,
+      "/auto": msg.slashAutoDesc,
+      "/codemode": msg.slashCodemodeDesc,
+      "/skills": msg.slashSkillsDesc,
+      "/reload": msg.slashReloadDesc,
+      "/speed": msg.slashSpeedDesc,
+      "/mcp": msg.slashMcpDesc,
     };
+    const isPlan = currentInteractionMode() === "plan";
+    const rtMode = currentRuntimeMode();
+    const rtBadge =
+      rtMode === "read-only"
+        ? msg.runtimeModeReadOnly
+        : rtMode === "auto"
+          ? msg.runtimeModeAuto
+          : msg.runtimeModeApproval;
+    const thinkLvl = thinkingLevel();
+    const cmOn = codemodeMode() === "on";
+
     const raw = k ? k.require(TOKENS.tools).listCommands() : [];
     return raw
       .filter((c) => c.name !== "/clear")
-      .map((c) => ({
-        name: c.name,
-        usage: c.usage,
-        desc: localizedDesc[c.name] ?? c.description,
-      }));
+      .map((c): SlashCommandItem => {
+        const isSkill = c.name.startsWith("/skill:");
+        let badge: string | undefined;
+        let badgeActive = false;
+        if (c.name === "/plan") {
+          badge = isPlan ? msg.planStatusOn : msg.planStatusOff;
+          badgeActive = isPlan;
+        } else if (c.name === "/auto") {
+          badge = rtBadge;
+          badgeActive = rtMode !== "approval-required";
+        } else if (c.name === "/think") {
+          badge = thinkingLevelLabel(thinkLvl);
+          badgeActive = thinkLvl !== "off";
+        } else if (c.name === "/codemode") {
+          badge = cmOn ? msg.planStatusOn : msg.planStatusOff;
+          badgeActive = cmOn;
+        } else if (isSkill) {
+          badge = msg.skillLabel;
+        }
+        return {
+          name: c.name,
+          usage: c.usage,
+          desc: localizedDesc[c.name] ?? c.description,
+          badge,
+          badgeActive,
+          kind: isSkill ? "skill" : "command",
+        };
+      })
+      .sort((a, b) => {
+        if (a.kind !== b.kind) return a.kind === "command" ? -1 : 1;
+        const pa = SLASH_COMMAND_PRIORITY[a.name] ?? 100;
+        const pb = SLASH_COMMAND_PRIORITY[b.name] ?? 100;
+        if (pa !== pb) return pa - pb;
+        return a.name.localeCompare(b.name);
+      });
+  });
+
+  const slashPopup = createMemo<SlashPopupState>(() => {
+    const val = composerText();
+    if (!val.startsWith("/") || val.includes("\n")) return { mode: "closed" };
+    const spaceIdx = val.indexOf(" ");
+    if (spaceIdx < 0) {
+      const needle = val.toLowerCase();
+      const needleBare = needle.slice(1);
+      const list = slashCommands();
+      const matched = !needleBare
+        ? list
+        : list
+            .filter(
+              (c) =>
+                c.name.toLowerCase().includes(needleBare) ||
+                c.desc.toLowerCase().includes(needleBare),
+            )
+            .sort((a, b) => {
+              const aPref = a.name.toLowerCase().startsWith(needle) ? 0 : 1;
+              const bPref = b.name.toLowerCase().startsWith(needle) ? 0 : 1;
+              return aPref - bPref;
+            });
+      return matched.length > 0
+        ? { mode: "commands", items: matched }
+        : { mode: "closed" };
+    }
+
+    const cmdName = val.slice(0, spaceIdx).toLowerCase();
+    const argRaw = val.slice(spaceIdx + 1);
+    const argTrim = argRaw.trim().toLowerCase();
+    const msg = t();
+
+    if (cmdName === "/auto") {
+      const cur = currentRuntimeMode();
+      const all: SlashArgOption[] = [
+        {
+          command: "/auto",
+          value: "ask",
+          label: msg.runtimeModeApproval,
+          desc: msg.slashOptAutoAsk,
+          active: cur === "approval-required",
+        },
+        {
+          command: "/auto",
+          value: "auto",
+          label: msg.runtimeModeAuto,
+          desc: msg.slashOptAutoOn,
+          active: cur === "auto",
+        },
+        {
+          command: "/auto",
+          value: "read-only",
+          label: msg.runtimeModeReadOnly,
+          desc: msg.slashOptAutoReadOnly,
+          active: cur === "read-only",
+        },
+      ];
+      const filtered = argTrim
+        ? all.filter(
+            (o) =>
+              o.value.includes(argTrim) ||
+              o.label.toLowerCase().includes(argTrim),
+          )
+        : all;
+      return filtered.length > 0
+        ? { mode: "args", command: cmdName, items: filtered }
+        : { mode: "closed" };
+    }
+
+    if (cmdName === "/think") {
+      const cur = thinkingLevel();
+      const all: SlashArgOption[] = [
+        {
+          command: "/think",
+          value: "off",
+          label: msg.thinkingOff,
+          desc: msg.slashOptThinkOff,
+          active: cur === "off",
+        },
+        {
+          command: "/think",
+          value: "minimal",
+          label: msg.thinkingMinimal,
+          desc: msg.slashOptThinkMinimal,
+          active: cur === "minimal",
+        },
+        {
+          command: "/think",
+          value: "low",
+          label: msg.thinkingLow,
+          desc: msg.slashOptThinkLow,
+          active: cur === "low",
+        },
+        {
+          command: "/think",
+          value: "medium",
+          label: msg.thinkingMedium,
+          desc: msg.slashOptThinkMedium,
+          active: cur === "medium",
+        },
+        {
+          command: "/think",
+          value: "high",
+          label: msg.thinkingHigh,
+          desc: msg.slashOptThinkHigh,
+          active: cur === "high",
+        },
+      ];
+      const filtered = argTrim
+        ? all.filter(
+            (o) =>
+              o.value.includes(argTrim) ||
+              o.label.toLowerCase().includes(argTrim),
+          )
+        : all;
+      return filtered.length > 0
+        ? { mode: "args", command: cmdName, items: filtered }
+        : { mode: "closed" };
+    }
+
+    if (cmdName === "/plan") {
+      const cur = currentInteractionMode();
+      const all: SlashArgOption[] = [
+        {
+          command: "/plan",
+          value: "on",
+          label: msg.planStatusOn,
+          desc: msg.slashOptPlanOn,
+          active: cur === "plan",
+        },
+        {
+          command: "/plan",
+          value: "off",
+          label: msg.planStatusOff,
+          desc: msg.slashOptPlanOff,
+          active: cur === "default",
+        },
+        {
+          command: "/plan",
+          value: "status",
+          label: "status",
+          desc: msg.slashOptPlanStatus,
+          active: false,
+        },
+      ];
+      const filtered = argTrim
+        ? all.filter(
+            (o) =>
+              o.value.includes(argTrim) ||
+              o.label.toLowerCase().includes(argTrim),
+          )
+        : all;
+      return filtered.length > 0
+        ? { mode: "args", command: cmdName, items: filtered }
+        : { mode: "closed" };
+    }
+
+    if (cmdName === "/codemode") {
+      const cur = codemodeMode();
+      const all: SlashArgOption[] = [
+        {
+          command: "/codemode",
+          value: "on",
+          label: msg.planStatusOn,
+          desc: msg.slashOptCodemodeOn,
+          active: cur === "on",
+        },
+        {
+          command: "/codemode",
+          value: "off",
+          label: msg.planStatusOff,
+          desc: msg.slashOptCodemodeOff,
+          active: cur === "off",
+        },
+      ];
+      const filtered = argTrim
+        ? all.filter(
+            (o) =>
+              o.value.includes(argTrim) ||
+              o.label.toLowerCase().includes(argTrim),
+          )
+        : all;
+      return filtered.length > 0
+        ? { mode: "args", command: cmdName, items: filtered }
+        : { mode: "closed" };
+    }
+
+    if (cmdName === "/compact" && !argTrim) {
+      return { mode: "hint", command: cmdName, hint: msg.slashArgHintCompact };
+    }
+
+    if (cmdName.startsWith("/skill:") && !argTrim) {
+      const skillName = cmdName.slice("/skill:".length);
+      return {
+        mode: "hint",
+        command: cmdName,
+        hint: msg.slashArgHintSkill(skillName),
+      };
+    }
+
+    return { mode: "closed" };
   });
 
   const slashSuggestions = createMemo<SlashCommandItem[]>(() => {
-    const val = composerText();
-    if (!val.startsWith("/") || val.includes("\n") || val.includes(" ")) return [];
-    const needle = val.toLowerCase();
-    return slashCommands().filter((c) => c.name.startsWith(needle));
+    const popup = slashPopup();
+    return popup.mode === "commands" ? popup.items : [];
   });
 
   const filteredAtFiles = createMemo(() => {
@@ -632,6 +1024,7 @@ export function useAgentState() {
     setLiveView(k ? k.require(TOKENS.liveStream).getThreadView(next.id) : emptyLiveView(next.id));
     setErrorBanner(null);
     setInfoNotice(null);
+    setCommandCard(null);
     closeAllPopovers();
     feedApi?.remeasureVisible();
     feedApi?.scrollToBottom(true);
@@ -703,6 +1096,7 @@ export function useAgentState() {
       setLiveView(k.require(TOKENS.liveStream).getThreadView(threadId));
       setErrorBanner(null);
       setInfoNotice(null);
+      setCommandCard(null);
       if (options?.targetEntryUuid) {
         requestAnimationFrame(() => {
           feedApi?.remeasureVisible();
@@ -1001,21 +1395,6 @@ export function useAgentState() {
     applyThinkingLevelAndRecord(THINKING_CYCLE[(idx + 1) % THINKING_CYCLE.length]!);
   };
 
-  const thinkingLevelLabel = (level: AgentThinkingLevel): string => {
-    switch (level) {
-      case "minimal":
-        return t().thinkingMinimal;
-      case "low":
-        return t().thinkingLow;
-      case "medium":
-        return t().thinkingMedium;
-      case "high":
-        return t().thinkingHigh;
-      default:
-        return t().thinkingOff;
-    }
-  };
-
   const abortActiveWork = () => {
     const k = kernel();
     if (!k) return;
@@ -1098,6 +1477,7 @@ export function useAgentState() {
 
     setErrorBanner(null);
     setInfoNotice(null);
+    setCommandCard(null);
     setAtQuery(null);
     closeAllPopovers();
     if (overrideText === undefined) {
@@ -1156,27 +1536,51 @@ export function useAgentState() {
   const applySlashSuggestion = (cmd: SlashCommandItem) => {
     const immediate = new Set([
       "/new",
+      "/stop",
       "/plan",
-      "/auto",
-      "/help",
-      "/skills",
       "/reload",
-      "/speed",
+      "/skills",
       "/mcp",
+      "/speed",
     ]);
     if (immediate.has(cmd.name)) {
       if (composerHandle) composerHandle.clear();
       else setComposerText("");
       void submitPrompt(cmd.name);
+      composerHandle?.focus();
       return;
     }
     const next = `${cmd.name} `;
+    setSlashSelectedIdx(0);
     if (composerHandle) {
       composerHandle.setPlainText(next);
       composerHandle.focus();
     } else {
       setComposerText(next);
     }
+  };
+
+  const applySlashArgOption = (opt: SlashArgOption) => {
+    if (composerHandle) composerHandle.clear();
+    else setComposerText("");
+    setSlashSelectedIdx(0);
+    void submitPrompt(`${opt.command} ${opt.value}`);
+    composerHandle?.focus();
+  };
+
+  const prefillComposer = (text: string) => {
+    setCommandCard(null);
+    setSlashSelectedIdx(0);
+    if (composerHandle) {
+      composerHandle.setPlainText(text);
+      composerHandle.focus();
+    } else {
+      setComposerText(text);
+    }
+  };
+
+  const focusComposer = () => {
+    composerHandle?.focus();
   };
 
   const handleComposerInput = (val: string, beforeCaret?: string) => {
@@ -1199,20 +1603,20 @@ export function useAgentState() {
   };
 
   const handleComposerPreKeyDown = (ev: KeyboardEvent): boolean => {
-    const slashes = slashSuggestions();
-    if (slashes.length > 0) {
+    const popup = slashPopup();
+    if (popup.mode === "commands" && popup.items.length > 0) {
       if (ev.key === "ArrowDown") {
         ev.preventDefault();
-        setSlashSelectedIdx((i) => (i + 1) % slashes.length);
+        setSlashSelectedIdx((i) => (i + 1) % popup.items.length);
         return true;
       }
       if (ev.key === "ArrowUp") {
         ev.preventDefault();
-        setSlashSelectedIdx((i) => (i - 1 + slashes.length) % slashes.length);
+        setSlashSelectedIdx((i) => (i - 1 + popup.items.length) % popup.items.length);
         return true;
       }
       if (ev.key === "Enter" || ev.key === "Tab") {
-        const chosen = slashes[slashSelectedIdx()] ?? slashes[0];
+        const chosen = popup.items[slashSelectedIdx()] ?? popup.items[0];
         if (chosen) {
           ev.preventDefault();
           applySlashSuggestion(chosen);
@@ -1220,10 +1624,41 @@ export function useAgentState() {
         }
       }
       if (ev.key === "Escape") {
+        ev.preventDefault();
         if (composerHandle) composerHandle.clear();
         else setComposerText("");
         return true;
       }
+    } else if (popup.mode === "args" && popup.items.length > 0) {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        setSlashSelectedIdx((i) => (i + 1) % popup.items.length);
+        return true;
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        setSlashSelectedIdx((i) => (i - 1 + popup.items.length) % popup.items.length);
+        return true;
+      }
+      if (ev.key === "Enter" || ev.key === "Tab") {
+        const chosen = popup.items[slashSelectedIdx()] ?? popup.items[0];
+        if (chosen) {
+          ev.preventDefault();
+          applySlashArgOption(chosen);
+          return true;
+        }
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        if (composerHandle) composerHandle.clear();
+        else setComposerText("");
+        return true;
+      }
+    } else if (popup.mode === "hint" && ev.key === "Escape") {
+      ev.preventDefault();
+      if (composerHandle) composerHandle.clear();
+      else setComposerText("");
+      return true;
     }
 
     const matches = filteredAtFiles();
@@ -1542,9 +1977,145 @@ export function useAgentState() {
             return next;
           });
         }),
-        bus.on("ui:notify", ({ message, level }) => {
+        bus.on("ui:notify", ({ message, level, code, data }) => {
+          const msg = t();
+          const payload = data ?? {};
+          if (code === "cmd.skills.list") {
+            const list = Array.isArray(payload.skills)
+              ? (payload.skills as Array<{
+                  name: string;
+                  description: string;
+                  source: "builtin" | "home" | "workspace";
+                  path: string;
+                }>)
+              : [];
+            dismissComposerNotice();
+            setErrorBanner(null);
+            setCommandCard({ kind: "skills", skills: list });
+            return;
+          }
+          if (code === "cmd.mcp.list") {
+            const list = Array.isArray(payload.servers)
+              ? (payload.servers as Array<{
+                  id: string;
+                  name: string;
+                  url: string;
+                  toolCount: number;
+                }>)
+              : [];
+            dismissComposerNotice();
+            setErrorBanner(null);
+            setCommandCard({ kind: "mcp", servers: list });
+            return;
+          }
+          if (code === "cmd.speed.summary") {
+            const turns = typeof payload.turns === "number" ? payload.turns : 0;
+            dismissComposerNotice();
+            setErrorBanner(null);
+            setCommandCard({
+              kind: "speed",
+              turns,
+              last: payload.last as
+                | { tokPerSec: number; ttftMs: number; outputTokens: number }
+                | undefined,
+              avgTokPerSec:
+                typeof payload.avgTokPerSec === "number" ? payload.avgTokPerSec : undefined,
+              avgTtftMs:
+                typeof payload.avgTtftMs === "number" ? payload.avgTtftMs : undefined,
+              totalOutputTokens:
+                typeof payload.totalOutputTokens === "number"
+                  ? payload.totalOutputTokens
+                  : undefined,
+            });
+            return;
+          }
+          if (code === "cmd.plan.status") {
+            dismissComposerNotice();
+            setErrorBanner(null);
+            setCommandCard({
+              kind: "plan_status",
+              mode: payload.mode === "plan" ? "plan" : "default",
+              staged: Boolean(payload.staged),
+              activePlan: (payload.activePlan as
+                | { title: string; status: "proposed" | "approved"; path: string }
+                | null) ?? null,
+            });
+            return;
+          }
+
+          if (code === "cmd.plan.toggled") {
+            const isPlan = payload.mode === "plan";
+            const isStaged = Boolean(payload.staged);
+            showComposerNotice(
+              isPlan
+                ? isStaged
+                  ? msg.cmdPlanStagedOn
+                  : msg.cmdPlanEnabled
+                : isStaged
+                  ? msg.cmdPlanStagedOff
+                  : msg.cmdPlanDisabled,
+              "info",
+            );
+            return;
+          }
+          if (code === "cmd.auto.changed") {
+            const m = payload.mode;
+            showComposerNotice(
+              m === "read-only"
+                ? msg.cmdAutoReadOnly
+                : m === "auto"
+                  ? msg.cmdAutoOn
+                  : msg.cmdAutoAsk,
+              "info",
+            );
+            return;
+          }
+          if (code === "cmd.think.changed") {
+            const lvl = (payload.level as AgentThinkingLevel) ?? "off";
+            showComposerNotice(msg.cmdThinkChanged(thinkingLevelLabel(lvl)), "info");
+            return;
+          }
+          if (code === "cmd.codemode.changed") {
+            showComposerNotice(msg.cmdCodemodeChanged(payload.mode === "on"), "info");
+            return;
+          }
+          if (code === "cmd.compact.done") {
+            showComposerNotice(msg.cmdCompactDone, "info");
+            return;
+          }
+          if (code === "cmd.compact.nothing") {
+            showComposerNotice(msg.nothingToCompact, "warn");
+            return;
+          }
+          if (code === "cmd.compact.failed") {
+            setErrorBanner(
+              typeof payload.reason === "string" && payload.reason
+                ? payload.reason
+                : message,
+            );
+            return;
+          }
+          if (code === "cmd.stop.aborted") {
+            showComposerNotice(msg.cmdStopAborted, "info");
+            return;
+          }
+          if (code === "cmd.stop.idle") {
+            showComposerNotice(msg.cmdStopIdle, "info");
+            return;
+          }
+          if (code === "cmd.reload.done") {
+            const ext = typeof payload.extensions === "number" ? payload.extensions : 0;
+            const failed = typeof payload.failed === "number" ? payload.failed : 0;
+            const sk = typeof payload.skills === "number" ? payload.skills : 0;
+            showComposerNotice(
+              msg.cmdReloadDone(ext, failed, sk),
+              failed > 0 ? "warn" : "info",
+            );
+            return;
+          }
+
           if (level === "error") setErrorBanner(message);
-          else setInfoNotice(message);
+          else showComposerNotice(message, level === "warn" ? "warn" : "info");
         }),
         bus.on("agent:message_end", () => {
           setSpeedVersion((v) => v + 1);
@@ -1660,6 +2231,9 @@ export function useAgentState() {
           }
           ev.preventDefault();
           setSettingsOpen(false);
+        } else if (commandCard()) {
+          ev.preventDefault();
+          setCommandCard(null);
         } else if (sideThreadId()) {
           ev.preventDefault();
           closeSideThread();
@@ -1677,6 +2251,7 @@ export function useAgentState() {
       clearInterval(tickId);
       document.removeEventListener("keydown", onGlobalKeyDown, true);
       if (copiedMsgTimer) clearTimeout(copiedMsgTimer);
+      clearNoticeTimer();
       const pendingUndo = undoToast();
       if (pendingUndo) {
         clearTimeout(pendingUndo.timer);
@@ -2002,9 +2577,13 @@ export function useAgentState() {
         return copy;
       });
     },
+    slashPopup,
     slashSuggestions,
     slashSelectedIdx,
     applySlashSuggestion,
+    applySlashArgOption,
+    prefillComposer,
+    focusComposer,
     atQuery,
     filteredAtFiles,
     atSelectedIdx,
@@ -2035,6 +2614,8 @@ export function useAgentState() {
     toggleSidebar,
     settingsOpen,
     setSettingsOpen,
+    settingsInitialTab,
+    openSettings,
     activePopover,
     setActivePopover,
     sessionsMenuOpen,
@@ -2053,7 +2634,12 @@ export function useAgentState() {
     setThreadFilterArchived,
     errorBanner,
     setErrorBanner,
-    infoNotice,
+    composerNotice,
+    dismissComposerNotice,
+    pauseComposerNotice,
+    resumeComposerNotice,
+    commandCard,
+    setCommandCard,
     setInfoNotice,
   };
 }

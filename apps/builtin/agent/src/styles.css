@@ -399,8 +399,16 @@ ol.md-list {
     box-shadow: var(--ag-composer-box-shadow);
   }
 
+  .composer-box.is-plan {
+    border-color: color-mix(in srgb, var(--ns-primary) 52%, transparent);
+  }
+
   .composer-box:focus-within {
     background: var(--ag-composer-glass-bg-focus);
+    border-color: color-mix(in srgb, var(--ns-primary) 62%, transparent);
+    box-shadow:
+      var(--ag-composer-box-shadow),
+      0 0 0 3px color-mix(in srgb, var(--ns-primary) 15%, transparent);
   }
 }
 

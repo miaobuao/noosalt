@@ -1728,6 +1728,12 @@ export function createThreadStorePlugin(
                 nextState = reduceThreadEvent(nextState, ev);
               }
               drafts.set(threadId, { events: nextEvents, state: nextState });
+              bus.emit("thread:changed", {
+                threadId,
+                kind: "updated",
+                shell: extractThreadShell(nextState),
+                state: nextState,
+              });
               return { events: materialized, state: nextState };
             }
 

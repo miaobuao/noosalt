@@ -60,7 +60,12 @@ export type AppEvents = {
   "session:compact": { threadId: string; summary: string; tokensBefore: number };
   "ext:channel": { channel: string; data: unknown };
   "ui:status": { threadId?: string; key: string; text: string | null };
-  "ui:notify": { level: "info" | "warn" | "error"; message: string };
+  "ui:notify": {
+    level: "info" | "warn" | "error";
+    message: string;
+    code?: string;
+    data?: Record<string, unknown>;
+  };
   "codemode:mode_changed": { mode: "on" | "off" };
 };
 

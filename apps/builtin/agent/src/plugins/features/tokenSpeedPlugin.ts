@@ -205,6 +205,8 @@ export function createTokenSpeedPlugin(now: () => number = () => Date.now()): Pl
           const hist = trackerFor(threadId).history;
           if (hist.length === 0) {
             bus.emit("ui:notify", {
+              code: "cmd.speed.summary",
+              data: { turns: 0 },
               message: "No completed responses measured yet in this session.",
               level: "info",
             });
@@ -216,6 +218,18 @@ export function createTokenSpeedPlugin(now: () => number = () => Date.now()): Pl
           const avgTtft = hist.reduce((s, item) => s + item.ttftMs, 0) / hist.length;
           const totalOut = hist.reduce((s, item) => s + item.outputTokens, 0);
           bus.emit("ui:notify", {
+            code: "cmd.speed.summary",
+            data: {
+              turns: hist.length,
+              last: {
+                tokPerSec: last.tokPerSec,
+                ttftMs: last.ttftMs,
+                outputTokens: last.outputTokens,
+              },
+              avgTokPerSec: Number(avgRate.toFixed(1)),
+              avgTtftMs: Math.round(avgTtft),
+              totalOutputTokens: totalOut,
+            },
             message: `Last: ${formatSpeedMetrics(last)} · Session avg: ${avgRate.toFixed(1)} tok/s, TTFT ${formatDurationCompact(avgTtft)} (${totalOut} output tok across ${hist.length} ${hist.length === 1 ? "turn" : "turns"})`,
             level: "info",
           });

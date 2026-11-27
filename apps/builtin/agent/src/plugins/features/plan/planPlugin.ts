@@ -301,6 +301,9 @@ export function createPlanPlugin(
         handler: async (args, { threadId }) => {
           const arg = args.trim().toLowerCase();
           const thread = await threads.get(threadId);
+          const pendingIntent = permissions.getPendingPolicyIntent(threadId);
+          const effectiveMode: InteractionMode =
+            pendingIntent?.interactionMode ?? thread.policy.interactionMode;
           let nextMode: InteractionMode;
           if (arg === "on" || arg === "plan") {
             nextMode = "plan";
@@ -309,21 +312,40 @@ export function createPlanPlugin(
           } else if (arg === "status") {
             bus.emit("ui:notify", {
               level: "info",
-              message: `Interaction mode: ${thread.policy.interactionMode}${thread.activePlan ? ` · Active plan: ${thread.activePlan.title} (${thread.activePlan.status})` : ""}`,
+              code: "cmd.plan.status",
+              data: {
+                mode: effectiveMode,
+                staged: Boolean(pendingIntent?.interactionMode),
+                activePlan: thread.activePlan
+                  ? {
+                      title: thread.activePlan.title,
+                      status: thread.activePlan.status,
+                      path: thread.activePlan.path,
+                    }
+                  : null,
+              },
+              message: `Interaction mode: ${effectiveMode}${thread.activePlan ? ` · Active plan: ${thread.activePlan.title} (${thread.activePlan.status})` : ""}`,
             });
             return;
           } else {
-            nextMode = thread.policy.interactionMode === "plan" ? "default" : "plan";
+            nextMode = effectiveMode === "plan" ? "default" : "plan";
           }
           await permissions.stagePolicyChange(threadId, {
             interactionMode: nextMode,
           });
+          const isStaged = Boolean(permissions.getPendingPolicyIntent(threadId)?.interactionMode);
           bus.emit("ui:notify", {
             level: "info",
+            code: "cmd.plan.toggled",
+            data: { mode: nextMode, staged: isStaged },
             message:
               nextMode === "plan"
-                ? "Plan mode enabled (read-only exploration + propose_plan)."
-                : "Switched back to default execution mode.",
+                ? isStaged
+                  ? "Plan mode staged for the next turn."
+                  : "Plan mode enabled (read-only exploration before editing)."
+                : isStaged
+                  ? "Exiting Plan mode on the next turn."
+                  : "Switched back to default execution mode.",
           });
         },
       });

@@ -28,6 +28,7 @@ export function App() {
             api={s.api}
             t={t}
             isZh={s.isZhLocale}
+            initialTab={s.settingsInitialTab}
             providers={s.providers}
             mcpServers={s.mcpServers}
             modelsCatalog={s.modelsCatalog}
@@ -90,39 +91,6 @@ export function App() {
 
           <div class="relative flex min-h-0 min-w-0 flex-1 flex-col">
             <AgentToolbar state={s} />
-
-            <Show when={s.infoNotice()}>
-              <div
-                class="flex shrink-0 items-center justify-between gap-2 border-b border-ns-success/25 bg-ns-success/14 px-3.5 py-[7px] text-[12px] font-medium text-ns-success"
-                data-testid="agent-info-notice"
-              >
-                <span>{s.infoNotice()}</span>
-                <button
-                  type="button"
-                  class="cursor-pointer border-none bg-transparent px-1 text-[16px] text-inherit"
-                  onClick={() => s.setInfoNotice(null)}
-                >
-                  ×
-                </button>
-              </div>
-            </Show>
-
-            <Show when={s.errorBanner()}>
-              <div
-                class="flex shrink-0 items-center justify-between gap-2 bg-ns-error-container px-3.5 py-[7px] text-[12px] font-medium text-ns-on-error-container"
-                data-testid="agent-error-banner"
-              >
-                <span>{s.errorBanner()}</span>
-                <button
-                  type="button"
-                  class="cursor-pointer border-none bg-transparent px-1 text-[16px] text-inherit"
-                  onClick={() => s.setErrorBanner(null)}
-                >
-                  ×
-                </button>
-              </div>
-            </Show>
-
             <ChatFeed state={s} />
             <ComposerPanel state={s} />
           </div>
@@ -168,6 +136,7 @@ export function App() {
         }
         runningThreadIds={s.runningThreadIds}
         canCompact={() =>
+          s.currentThread().messageCount > 0 &&
           s.contextUsage().tokens > 0 &&
           !s.isCurrentThreadLive() &&
           !s.isCompacting()

@@ -1,11 +1,18 @@
 import { createSignal, For, Show } from "solid-js";
 import {
+  AlertTriangleIcon,
   ArrowDownIcon,
   ArrowUpIcon,
+  CheckCircleIcon,
   EditIcon,
   ExternalLinkIcon,
+  FileTextIcon,
   LayersIcon,
+  PlugIcon,
+  SlidersIcon,
+  SparklesIcon,
   XIcon,
+  ZapIcon,
 } from "@noosalt/ui";
 import type { AgentMessages } from "../locales";
 import type {
@@ -17,6 +24,11 @@ import type {
   RuntimeRequestResolution,
   UserInputRequestRecord,
 } from "../domain/types";
+import { formatDurationCompact } from "../plugins/features/tokenSpeedPlugin";
+import type {
+  CommandInspectorCard,
+  ComposerNoticeState,
+} from "../state/useAgentState";
 import { ApprovalCard } from "./ToolCard";
 import { AskUserPanel, ProposedPlanCard } from "./RuntimeRequestPanels";
 
@@ -33,7 +45,17 @@ export function ComposerBannerStack(props: {
   mainPendingApproval: ApprovalRequestRecord | null;
   queuedPrompts: QueuedInputItem[];
   queueHeld: boolean;
+  commandCard: CommandInspectorCard | null;
+  composerNotice: ComposerNoticeState | null;
+  errorBanner: string | null;
   t: () => AgentMessages;
+  onDismissCommandCard: () => void;
+  onSelectSkillFromCard: (skillName: string) => void;
+  onOpenMcpSettings: () => void;
+  onDismissNotice: () => void;
+  onPauseNotice: () => void;
+  onResumeNotice: () => void;
+  onDismissError: () => void;
   onOpenSubagentThread: (threadId: string) => void;
   onCancelSubagent: (taskId: string) => void;
   onCancelAllSubagents: () => void;
@@ -70,9 +92,18 @@ export function ComposerBannerStack(props: {
 
   const mainToolName = () => props.mainPendingApproval?.payload.toolName ?? "";
 
+  const skillSourceLabel = (src: "builtin" | "home" | "workspace") => {
+    if (src === "home") return props.t().skillSourceHome;
+    if (src === "workspace") return props.t().skillSourceWorkspace;
+    return props.t().skillSourceBuiltin;
+  };
+
   const hasAnyBanner = () =>
     Boolean(props.pendingUserInputRequest) ||
     Boolean(props.pendingPlanApprovalRequest) ||
+    Boolean(props.commandCard) ||
+    Boolean(props.composerNotice) ||
+    Boolean(props.errorBanner) ||
     props.extensionStatuses.length > 0 ||
     props.runningSubagents.length > 0 ||
     props.pendingChildApprovals.length > 0 ||
@@ -390,6 +421,300 @@ export function ComposerBannerStack(props: {
               )}
             </For>
           </div>
+        </Show>
+
+        <Show when={props.commandCard} keyed>
+          {(c) => (
+            <div
+              class="ag-fade-up flex flex-col overflow-hidden rounded-[13px] border border-[var(--ag-composer-glass-border)] bg-[var(--ag-popover-glass-bg)] shadow-[var(--ag-composer-glass-highlight),var(--ag-shadow-md)] backdrop-blur-[14px] backdrop-saturate-130"
+              data-testid="agent-command-card"
+            >
+              {(() => {
+                const closeBtn = (
+                  <button
+                    type="button"
+                    class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-ns-muted transition hover:bg-ns-ink/8 hover:text-ns-ink"
+                    aria-label={props.t().dismissLabel}
+                    title={props.t().dismissLabel}
+                    onClick={props.onDismissCommandCard}
+                  >
+                    <XIcon size={12} />
+                  </button>
+                );
+
+                if (c.kind === "skills") {
+                  return (
+                    <>
+                      <div class="flex items-center justify-between gap-2 border-b border-ag-rim/70 px-3 py-2">
+                        <div class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-ns-ink">
+                          <SparklesIcon size={13} class="text-ns-primary" />
+                          <span>{props.t().cardSkillsTitle}</span>
+                          <span class="rounded-full bg-ns-ink/[0.07] px-1.5 py-px font-mono text-[10.5px] font-medium text-ns-muted">
+                            {c.skills.length}
+                          </span>
+                        </div>
+                        {closeBtn}
+                      </div>
+                      <Show
+                        when={c.skills.length > 0}
+                        fallback={
+                          <div class="px-3 py-3 text-[12px] text-ns-muted">
+                            {props.t().cardSkillsEmpty}
+                          </div>
+                        }
+                      >
+                        <div class="flex max-h-[210px] flex-col gap-0.5 overflow-y-auto p-1.5">
+                          <For each={c.skills}>
+                            {(skill) => (
+                              <button
+                                type="button"
+                                class="group flex w-full cursor-pointer items-start justify-between gap-2.5 rounded-lg border-none bg-transparent px-2.5 py-1.5 text-left transition hover:bg-ns-ink/[0.06]"
+                                onClick={() => props.onSelectSkillFromCard(skill.name)}
+                              >
+                                <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+                                  <div class="flex items-center gap-1.5">
+                                    <span class="font-mono text-[12px] font-semibold text-ns-ink group-hover:text-ns-primary">
+                                      /skill:{skill.name}
+                                    </span>
+                                    <span class="rounded-full bg-ns-ink/[0.07] px-1.5 py-px text-[10px] font-medium text-ns-muted">
+                                      {skillSourceLabel(skill.source)}
+                                    </span>
+                                  </div>
+                                  <Show when={skill.description}>
+                                    <span class="line-clamp-2 text-[11.5px] leading-[1.4] text-ns-muted">
+                                      {skill.description}
+                                    </span>
+                                  </Show>
+                                </div>
+                                <span class="shrink-0 pt-0.5 text-[11px] font-medium text-ns-primary opacity-0 transition group-hover:opacity-100">
+                                  {props.t().cardSkillsClickHint}
+                                </span>
+                              </button>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+                    </>
+                  );
+                }
+
+                if (c.kind === "mcp") {
+                  return (
+                    <>
+                      <div class="flex items-center justify-between gap-2 border-b border-ag-rim/70 px-3 py-2">
+                        <div class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-ns-ink">
+                          <PlugIcon size={13} class="text-ns-primary" />
+                          <span>{props.t().cardMcpTitle}</span>
+                          <span class="rounded-full bg-ns-ink/[0.07] px-1.5 py-px font-mono text-[10.5px] font-medium text-ns-muted">
+                            {c.servers.length}
+                          </span>
+                        </div>
+                        <div class="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            class="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-ag-rim-strong bg-ag-card px-2 font-[inherit] text-[11px] font-semibold text-ns-ink transition hover:border-ns-primary/45 hover:text-ns-primary"
+                            data-testid="agent-mcp-card-manage-btn"
+                            onClick={props.onOpenMcpSettings}
+                          >
+                            <SlidersIcon size={11} />
+                            <span>{props.t().cardMcpManageAction}</span>
+                          </button>
+                          {closeBtn}
+                        </div>
+                      </div>
+                      <Show
+                        when={c.servers.length > 0}
+                        fallback={
+                          <div class="px-3 py-3 text-[12px] text-ns-muted">
+                            {props.t().cardMcpEmpty}
+                          </div>
+                        }
+                      >
+                        <div class="flex max-h-[190px] flex-col gap-1 overflow-y-auto p-2">
+                          <For each={c.servers}>
+                            {(srv) => (
+                              <div class="flex items-center justify-between gap-2 rounded-lg border border-ag-rim/70 bg-ag-well/70 px-2.5 py-1.5">
+                                <div class="flex min-w-0 flex-1 flex-col">
+                                  <span class="truncate text-[12px] font-semibold text-ns-ink">
+                                    {srv.name}
+                                  </span>
+                                  <span class="truncate font-mono text-[11px] text-ns-muted">
+                                    {srv.url}
+                                  </span>
+                                </div>
+                                <span class="shrink-0 rounded-full bg-ns-primary/12 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-ns-primary">
+                                  {props.t().cardMcpToolsCount(srv.toolCount)}
+                                </span>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+                    </>
+                  );
+                }
+
+                if (c.kind === "speed") {
+                  return (
+                    <>
+                      <div class="flex items-center justify-between gap-2 border-b border-ag-rim/70 px-3 py-2">
+                        <div class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-ns-ink">
+                          <ZapIcon size={13} class="text-ns-primary" />
+                          <span>{props.t().cardSpeedTitle}</span>
+                        </div>
+                        {closeBtn}
+                      </div>
+                      <Show
+                        when={c.turns > 0 && c.last}
+                        fallback={
+                          <div class="px-3 py-3 text-[12px] text-ns-muted">
+                            {props.t().cardSpeedEmpty}
+                          </div>
+                        }
+                      >
+                        <div class="flex flex-col gap-2 p-2.5">
+                          <div class="grid grid-cols-2 gap-2">
+                            <div class="rounded-lg border border-ag-rim/70 bg-ag-well/70 px-2.5 py-1.5">
+                              <div class="text-[10.5px] font-medium text-ns-muted">
+                                {props.t().cardSpeedLastTurn}
+                              </div>
+                              <div class="mt-0.5 font-mono text-[12.5px] font-semibold text-ns-ink">
+                                {c.last!.tokPerSec} tok/s
+                              </div>
+                              <div class="font-mono text-[11px] text-ns-muted">
+                                TTFT {formatDurationCompact(c.last!.ttftMs)}
+                              </div>
+                            </div>
+                            <div class="rounded-lg border border-ag-rim/70 bg-ag-well/70 px-2.5 py-1.5">
+                              <div class="text-[10.5px] font-medium text-ns-muted">
+                                {props.t().cardSpeedSessionAvg}
+                              </div>
+                              <div class="mt-0.5 font-mono text-[12.5px] font-semibold text-ns-ink">
+                                {c.avgTokPerSec ?? c.last!.tokPerSec} tok/s
+                              </div>
+                              <div class="font-mono text-[11px] text-ns-muted">
+                                TTFT {formatDurationCompact(c.avgTtftMs ?? c.last!.ttftMs)}
+                              </div>
+                            </div>
+                          </div>
+                          <div class="px-0.5 text-[11px] text-ns-muted">
+                            {props.t().cardSpeedTurnsSummary(
+                              c.turns,
+                              c.totalOutputTokens ?? c.last!.outputTokens,
+                            )}
+                          </div>
+                        </div>
+                      </Show>
+                    </>
+                  );
+                }
+
+                return (
+                  <>
+                    <div class="flex items-center justify-between gap-2 border-b border-ag-rim/70 px-3 py-2">
+                      <div class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-ns-ink">
+                        <FileTextIcon size={13} class="text-ns-primary" />
+                        <span>{props.t().cardPlanStatusTitle}</span>
+                        <span
+                          class={`rounded-full px-2 py-px text-[10.5px] font-semibold ${
+                            c.mode === "plan"
+                              ? "bg-ns-primary/14 text-ns-primary"
+                              : "bg-ns-ink/[0.07] text-ns-muted"
+                          }`}
+                        >
+                          {c.mode === "plan"
+                            ? props.t().planStatusOn
+                            : props.t().planStatusOff}
+                        </span>
+                      </div>
+                      {closeBtn}
+                    </div>
+                    <div class="px-3 py-2.5 text-[12px] text-ns-muted">
+                      <Show
+                        when={c.activePlan}
+                        fallback={<span>{props.t().cardPlanNone}</span>}
+                      >
+                        {(plan) => (
+                          <div class="flex items-center justify-between gap-2">
+                            <span class="truncate font-medium text-ns-ink">
+                              {plan().title}
+                            </span>
+                            <span class="shrink-0 rounded-full border border-ag-rim bg-ag-well px-2 py-0.5 text-[10.5px] font-semibold text-ns-muted">
+                              {plan().status === "approved"
+                                ? props.t().planApprovedBadge
+                                : props.t().planProposedBadge}
+                            </span>
+                          </div>
+                        )}
+                      </Show>
+                    </div>
+                  </>
+                );
+              })()}
+            </div>
+          )}
+        </Show>
+
+        <Show when={props.composerNotice}>
+          {(notice) => (
+            <div
+              class={`ag-fade-up flex w-full items-center justify-between gap-2 rounded-[11px] border px-3 py-1.5 text-[12px] shadow-[var(--ag-shadow-xs)] backdrop-blur-md ${
+                notice().level === "warn"
+                  ? "border-amber-500/38 bg-amber-500/12 text-amber-800 dark:text-amber-300"
+                  : "border-ag-rim-strong bg-[var(--ag-popover-glass-bg)] text-ns-ink"
+              }`}
+              data-testid="agent-info-notice"
+              onMouseEnter={props.onPauseNotice}
+              onMouseLeave={props.onResumeNotice}
+            >
+              <div class="inline-flex min-w-0 items-center gap-2">
+                <Show
+                  when={notice().level === "warn"}
+                  fallback={
+                    <CheckCircleIcon
+                      size={13}
+                      class="shrink-0 text-ns-primary"
+                    />
+                  }
+                >
+                  <AlertTriangleIcon size={13} class="shrink-0" />
+                </Show>
+                <span class="min-w-0 break-words leading-[1.4]">
+                  {notice().message}
+                </span>
+              </div>
+              <button
+                type="button"
+                class="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-current opacity-65 transition hover:bg-ns-ink/8 hover:opacity-100"
+                aria-label={props.t().dismissLabel}
+                onClick={props.onDismissNotice}
+              >
+                <XIcon size={12} />
+              </button>
+            </div>
+          )}
+        </Show>
+
+        <Show when={props.errorBanner}>
+          {(err) => (
+            <div
+              class="ag-fade-up flex w-full items-center justify-between gap-2 rounded-[11px] border border-ns-error/35 bg-ns-error-container/95 px-3 py-2 text-[12px] font-medium text-ns-on-error-container shadow-[var(--ag-shadow-xs)] backdrop-blur-md"
+              data-testid="agent-error-banner"
+            >
+              <div class="inline-flex min-w-0 items-center gap-2">
+                <AlertTriangleIcon size={13} class="shrink-0" />
+                <span class="min-w-0 break-words leading-[1.4]">{err()}</span>
+              </div>
+              <button
+                type="button"
+                class="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-current opacity-70 transition hover:bg-black/10 hover:opacity-100"
+                aria-label={props.t().dismissLabel}
+                onClick={props.onDismissError}
+              >
+                <XIcon size={12} />
+              </button>
+            </div>
+          )}
         </Show>
       </div>
     </Show>

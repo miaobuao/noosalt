@@ -101,31 +101,50 @@ export function ChatFeed(props: { state: AgentStateContext }) {
             )}
           </Show>
 
-          <div class="mt-2 flex flex-wrap justify-center gap-3 text-[11px] text-ns-muted">
-            <span class="inline-flex items-center gap-[5px]">
+          <div class="mt-2 flex flex-wrap justify-center gap-1.5 text-[11px] text-ns-muted">
+            <button
+              type="button"
+              class="inline-flex cursor-pointer items-center gap-[5px] rounded-md border border-transparent bg-transparent px-1.5 py-0.5 font-[inherit] text-inherit transition hover:border-ag-rim hover:bg-ag-card hover:text-ns-ink"
+              onClick={() => {
+                s().closeAllPopovers();
+                s().setPaletteOpen(true);
+              }}
+            >
               <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[10px]">
                 ⌘K
               </kbd>{" "}
               {t().shortcutsSearch}
-            </span>
-            <span class="inline-flex items-center gap-[5px]">
+            </button>
+            <button
+              type="button"
+              class="inline-flex cursor-pointer items-center gap-[5px] rounded-md border border-transparent bg-transparent px-1.5 py-0.5 font-[inherit] text-inherit transition hover:border-ag-rim hover:bg-ag-card hover:text-ns-ink"
+              onClick={s().toggleSidebar}
+            >
               <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[10px]">
                 ⌘B
               </kbd>{" "}
               {t().shortcutsThreads}
-            </span>
-            <span class="inline-flex items-center gap-[5px]">
+            </button>
+            <button
+              type="button"
+              class="inline-flex cursor-pointer items-center gap-[5px] rounded-md border border-transparent bg-transparent px-1.5 py-0.5 font-[inherit] text-inherit transition hover:border-ag-rim hover:bg-ag-card hover:text-ns-ink"
+              onClick={() => s().prefillComposer("@")}
+            >
               <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[10px]">
                 @
               </kbd>{" "}
               {t().shortcutsFiles}
-            </span>
-            <span class="inline-flex items-center gap-[5px]">
+            </button>
+            <button
+              type="button"
+              class="inline-flex cursor-pointer items-center gap-[5px] rounded-md border border-transparent bg-transparent px-1.5 py-0.5 font-[inherit] text-inherit transition hover:border-ag-rim hover:bg-ag-card hover:text-ns-ink"
+              onClick={() => s().prefillComposer("/")}
+            >
               <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[10px]">
                 /
               </kbd>{" "}
               {t().shortcutsCommands}
-            </span>
+            </button>
           </div>
         </div>
       }
