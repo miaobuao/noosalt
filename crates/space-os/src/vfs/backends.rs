@@ -2,6 +2,8 @@
 //! and L4 `crate::projectors` (`SpaceVfsBackend`, `SpaceResourceBackend`, `MultiSpaceBackend`).
 //! Strictly isolated: MUST NOT import `crate::runtime_services`.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -20,10 +22,11 @@ use space_vfs::{
 };
 
 use crate::projectors::{
-    DirEntryName, DirEntryView, DirOpV1, FileContentView, LogEventContent, LogEventView,
-    LogMutationOp, LogPayloadV1, NodeFlags, NodeKind, TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG,
-    extract_base_write_policy, extract_object_genesis, extract_record_file_content,
-    file_content_len, project_dir, project_file, project_file_history, project_log,
+    DirEntryName, DirEntryView, DirOpV1, DirProjection, FileContentView, FileProjection,
+    LogEventContent, LogEventView, LogMutationOp, LogPayloadV1, LogProjection, NodeFlags, NodeKind,
+    TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG, extract_base_write_policy,
+    extract_object_genesis, extract_record_file_content, file_content_len, project_dir,
+    project_file, project_file_history, project_log, record_content_len,
 };
 
 pub fn map_fabric_err(err: FabricError) -> VfsError {
@@ -87,9 +90,9 @@ fn parse_hex_32(raw: &str) -> Result<[u8; 32], VfsError> {
         .map_err(|_| VfsError::InvalidInput("expected 32-byte hex".into()))
 }
 
-fn map_log_event(ev: LogEventView) -> VfsLogEvent {
-    let content = match ev.content {
-        LogEventContent::Active { body, .. } => VfsLogEventContent::Active(body),
+fn map_log_event(ev: &LogEventView) -> VfsLogEvent {
+    let content = match &ev.content {
+        LogEventContent::Active { body, .. } => VfsLogEventContent::Active(body.clone()),
         LogEventContent::Redacted => VfsLogEventContent::Redacted,
     };
     VfsLogEvent {
@@ -107,6 +110,28 @@ fn map_log_event(ev: LogEventView) -> VfsLogEvent {
             .collect(),
         content,
     }
+}
+
+const MAX_CACHED_PROJECTIONS: usize = 256;
+
+struct CachedProjection<T> {
+    tips: Vec<RecordId>,
+    proj: Arc<T>,
+    write_policy: Option<VfsWritePolicy>,
+    creator_user_hex: Option<String>,
+}
+
+struct CachedAuthorTip {
+    tips: Vec<RecordId>,
+    parent_id: RecordId,
+}
+
+#[derive(Default)]
+struct ProjectionCache {
+    dirs: BTreeMap<(AccessDomainId, ObjectId), CachedProjection<DirProjection>>,
+    files: BTreeMap<(AccessDomainId, ObjectId), CachedProjection<FileProjection>>,
+    logs: BTreeMap<(AccessDomainId, ObjectId), CachedProjection<LogProjection>>,
+    author_tips: BTreeMap<(AccessDomainId, ObjectId, UserId), CachedAuthorTip>,
 }
 
 #[derive(Clone, Debug)]
@@ -155,7 +180,8 @@ pub struct SpaceVfsBackend {
     fabric: Arc<dyn FabricFacade>,
     domain: AccessDomainId,
     explicit_root: Option<ObjectId>,
-    nonce_counter: Mutex<u64>,
+    nonce_counter: AtomicU64,
+    cache: Mutex<ProjectionCache>,
 }
 
 impl SpaceVfsBackend {
@@ -164,7 +190,8 @@ impl SpaceVfsBackend {
             fabric,
             domain,
             explicit_root: Some(root_dir),
-            nonce_counter: Mutex::new(1),
+            nonce_counter: AtomicU64::new(1),
+            cache: Mutex::new(ProjectionCache::default()),
         }
     }
 
@@ -173,7 +200,8 @@ impl SpaceVfsBackend {
             fabric,
             domain,
             explicit_root: None,
-            nonce_counter: Mutex::new(1),
+            nonce_counter: AtomicU64::new(1),
+            cache: Mutex::new(ProjectionCache::default()),
         }
     }
 
@@ -192,20 +220,180 @@ impl SpaceVfsBackend {
     fn next_nonce(&self, salt: &[u8]) -> [u8; 32] {
         let mut rand_buf = [0u8; 16];
         self.fabric.fill_random(&mut rand_buf);
-        let seq = self
-            .nonce_counter
-            .lock()
-            .map(|mut c| {
-                let v = *c;
-                *c = c.saturating_add(1);
-                v
-            })
-            .unwrap_or(1);
+        let seq = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
         let mut enc = peer_fabric::Encoder::default();
         enc.unsigned(seq);
         enc.bytes(&rand_buf);
         enc.bytes(salt);
         *peer_fabric::derive_content_hash(&enc.into_bytes()).as_bytes()
+    }
+
+    async fn fetch_exact_tips(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> Result<Option<Vec<RecordId>>, VfsError> {
+        let page = self
+            .fabric
+            .read_tips(TipsQuery {
+                domain,
+                object,
+                cursor: None,
+                limit: TipsPageLimit::DEFAULT,
+            })
+            .await
+            .map_err(map_fabric_err)?;
+        if page.next_cursor().is_some() || page.items().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(page.items().iter().map(|s| s.record_id).collect()))
+    }
+
+    async fn load_dir_cached(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> Result<(Arc<DirProjection>, Option<VfsWritePolicy>, Option<String>), VfsError> {
+        let exact_tips = self.fetch_exact_tips(domain, object).await?;
+        if let Some(ref tips) = exact_tips
+            && let Ok(guard) = self.cache.lock()
+            && let Some(cached) = guard.dirs.get(&(domain, object))
+            && cached.tips == *tips
+        {
+            return Ok((
+                Arc::clone(&cached.proj),
+                cached.write_policy,
+                cached.creator_user_hex.clone(),
+            ));
+        }
+        let recs = self
+            .fabric
+            .list_object_records(domain, object)
+            .await
+            .map_err(map_fabric_err)?;
+        let genesis = extract_object_genesis(&recs);
+        let write_policy = genesis
+            .as_ref()
+            .map(|g| base_policy_to_vfs(extract_base_write_policy(g.write_policy)));
+        let creator_user_hex = genesis
+            .as_ref()
+            .map(|g| hex::encode(g.creator_user.as_bytes()));
+        let proj = Arc::new(project_dir(domain, object, &recs));
+        if let Some(tips) = exact_tips
+            && let Ok(mut guard) = self.cache.lock()
+        {
+            if guard.dirs.len() >= MAX_CACHED_PROJECTIONS {
+                guard.dirs.clear();
+            }
+            guard.dirs.insert(
+                (domain, object),
+                CachedProjection {
+                    tips,
+                    proj: Arc::clone(&proj),
+                    write_policy,
+                    creator_user_hex: creator_user_hex.clone(),
+                },
+            );
+        }
+        Ok((proj, write_policy, creator_user_hex))
+    }
+
+    async fn load_file_cached(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> Result<(Arc<FileProjection>, Option<VfsWritePolicy>, Option<String>), VfsError> {
+        let exact_tips = self.fetch_exact_tips(domain, object).await?;
+        if let Some(ref tips) = exact_tips
+            && let Ok(guard) = self.cache.lock()
+            && let Some(cached) = guard.files.get(&(domain, object))
+            && cached.tips == *tips
+        {
+            return Ok((
+                Arc::clone(&cached.proj),
+                cached.write_policy,
+                cached.creator_user_hex.clone(),
+            ));
+        }
+        let recs = self
+            .fabric
+            .list_object_records(domain, object)
+            .await
+            .map_err(map_fabric_err)?;
+        let genesis = extract_object_genesis(&recs);
+        let write_policy = genesis
+            .as_ref()
+            .map(|g| base_policy_to_vfs(extract_base_write_policy(g.write_policy)));
+        let creator_user_hex = genesis
+            .as_ref()
+            .map(|g| hex::encode(g.creator_user.as_bytes()));
+        let proj = Arc::new(project_file(&recs));
+        if let Some(tips) = exact_tips
+            && let Ok(mut guard) = self.cache.lock()
+        {
+            if guard.files.len() >= MAX_CACHED_PROJECTIONS {
+                guard.files.clear();
+            }
+            guard.files.insert(
+                (domain, object),
+                CachedProjection {
+                    tips,
+                    proj: Arc::clone(&proj),
+                    write_policy,
+                    creator_user_hex: creator_user_hex.clone(),
+                },
+            );
+        }
+        Ok((proj, write_policy, creator_user_hex))
+    }
+
+    async fn load_log_cached(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> Result<(Arc<LogProjection>, Option<VfsWritePolicy>, Option<String>), VfsError> {
+        let exact_tips = self.fetch_exact_tips(domain, object).await?;
+        if let Some(ref tips) = exact_tips
+            && let Ok(guard) = self.cache.lock()
+            && let Some(cached) = guard.logs.get(&(domain, object))
+            && cached.tips == *tips
+        {
+            return Ok((
+                Arc::clone(&cached.proj),
+                cached.write_policy,
+                cached.creator_user_hex.clone(),
+            ));
+        }
+        let recs = self
+            .fabric
+            .list_object_records(domain, object)
+            .await
+            .map_err(map_fabric_err)?;
+        let genesis = extract_object_genesis(&recs);
+        let write_policy = genesis
+            .as_ref()
+            .map(|g| base_policy_to_vfs(extract_base_write_policy(g.write_policy)));
+        let creator_user_hex = genesis
+            .as_ref()
+            .map(|g| hex::encode(g.creator_user.as_bytes()));
+        let proj = Arc::new(project_log(domain, object, &recs));
+        if let Some(tips) = exact_tips
+            && let Ok(mut guard) = self.cache.lock()
+        {
+            if guard.logs.len() >= MAX_CACHED_PROJECTIONS {
+                guard.logs.clear();
+            }
+            guard.logs.insert(
+                (domain, object),
+                CachedProjection {
+                    tips,
+                    proj: Arc::clone(&proj),
+                    write_policy,
+                    creator_user_hex: creator_user_hex.clone(),
+                },
+            );
+        }
+        Ok((proj, write_policy, creator_user_hex))
     }
 
     async fn resolve_root_dir(&self) -> Result<ObjectId, VfsError> {
@@ -237,14 +425,11 @@ impl SpaceVfsBackend {
 
     pub async fn space_name(&self) -> Result<Option<String>, VfsError> {
         let root_dir = self.resolve_root_dir().await?;
-        let recs = self
-            .fabric
-            .list_object_records(self.domain, root_dir)
-            .await
-            .map_err(map_fabric_err)?;
-        Ok(project_dir(self.domain, root_dir, &recs)
+        let (proj, _, _) = self.load_dir_cached(self.domain, root_dir).await?;
+        Ok(proj
             .space_name
-            .map(crate::projectors::SpaceName::into_string))
+            .as_ref()
+            .map(|name| name.as_str().to_owned()))
     }
 
     async fn walk(
@@ -267,22 +452,18 @@ impl SpaceVfsBackend {
             if cur_kind != NodeKind::Dir {
                 return Err(VfsError::NotADirectory);
             }
-            let recs = self
-                .fabric
-                .list_object_records(cur_domain, cur_obj)
-                .await
-                .map_err(map_fabric_err)?;
-            let proj = project_dir(cur_domain, cur_obj, &recs);
-            let matches: Vec<DirEntryView> =
-                proj.entries.into_iter().filter(|e| e.name == seg).collect();
-            if matches.is_empty() {
-                return Err(VfsError::NotFound);
+            let (proj, _, _) = self.load_dir_cached(cur_domain, cur_obj).await?;
+            let mut matched: Option<&DirEntryView> = None;
+            for entry in &proj.entries {
+                if entry.name == seg {
+                    if matched.is_some() {
+                        return Err(VfsError::Conflict);
+                    }
+                    matched = Some(entry);
+                }
             }
-            if matches.len() > 1 {
-                return Err(VfsError::Conflict);
-            }
-            let entry = matches[0].clone();
-            // A4: Never silently hop into a foreign AccessDomain without explicit PID domain mount authorization!
+            let entry = matched.ok_or(VfsError::NotFound)?.clone();
+            // Never silently hop into a foreign AccessDomain without explicit PID domain mount authorization!
             if entry.target_domain != self.domain {
                 return Err(VfsError::PermissionDenied);
             }
@@ -332,28 +513,22 @@ impl SpaceVfsBackend {
         object: ObjectId,
         kind: NodeKind,
     ) -> Result<(u64, Option<String>, Option<VfsWritePolicy>, Option<String>), VfsError> {
-        let recs = self
-            .fabric
-            .list_object_records(domain, object)
-            .await
-            .map_err(map_fabric_err)?;
-        let genesis = extract_object_genesis(&recs);
-        let write_policy = genesis
-            .as_ref()
-            .map(|g| base_policy_to_vfs(extract_base_write_policy(g.write_policy)));
-        let creator_user_hex = genesis
-            .as_ref()
-            .map(|g| hex::encode(g.creator_user.as_bytes()));
         match kind {
-            NodeKind::Dir => Ok((0, None, write_policy, creator_user_hex)),
+            NodeKind::Dir => {
+                let (_, write_policy, creator_user_hex) =
+                    self.load_dir_cached(domain, object).await?;
+                Ok((0, None, write_policy, creator_user_hex))
+            }
             NodeKind::File => {
-                let proj = project_file(&recs);
+                let (proj, write_policy, creator_user_hex) =
+                    self.load_file_cached(domain, object).await?;
                 let size = file_content_len(proj.content());
                 let version_hex = proj.current_record().map(|r| hex::encode(r.as_bytes()));
                 Ok((size, version_hex, write_policy, creator_user_hex))
             }
             NodeKind::AppendLog => {
-                let proj = project_log(domain, object, &recs);
+                let (proj, write_policy, creator_user_hex) =
+                    self.load_log_cached(domain, object).await?;
                 let version_hex = proj
                     .events
                     .last()
@@ -969,15 +1144,11 @@ impl VfsBackend for SpaceVfsBackend {
             if node.kind != NodeKind::Dir {
                 return Err(VfsError::NotADirectory);
             }
-            let recs = self
-                .fabric
-                .list_object_records(node.domain, node.object)
-                .await
-                .map_err(map_fabric_err)?;
-            let proj = project_dir(node.domain, node.object, &recs);
+            let (proj, _, _) = self.load_dir_cached(node.domain, node.object).await?;
+            let domain_readonly = self.is_domain_readonly(self.domain).await;
             let mut out = Vec::with_capacity(proj.entries.len());
-            for entry in proj.entries {
-                // A4: Do not dereference or query metadata of cross-domain entries!
+            for entry in &proj.entries {
+                // Do not dereference or query metadata of cross-domain entries!
                 let (size, version_hex, write_policy, creator_user_hex, readonly) =
                     if entry.target_domain != self.domain {
                         (0, None, None, None, true)
@@ -986,8 +1157,7 @@ impl VfsBackend for SpaceVfsBackend {
                             .object_meta(entry.target_domain, entry.target_object, entry.kind)
                             .await
                             .unwrap_or((0, None, None, None));
-                        let ro = self.is_domain_readonly(entry.target_domain).await;
-                        (sz, vh, wp, cr, ro)
+                        (sz, vh, wp, cr, domain_readonly)
                     };
                 let name = VfsSegment::parse(entry.name.as_str())?;
                 out.push(VfsDirEntry {
@@ -1015,13 +1185,8 @@ impl VfsBackend for SpaceVfsBackend {
             if node.kind != NodeKind::File {
                 return Err(VfsError::Unsupported);
             }
-            let recs = self
-                .fabric
-                .list_object_records(node.domain, node.object)
-                .await
-                .map_err(map_fabric_err)?;
-            let proj = project_file(&recs);
-            self.read_file_content(proj.into_content()).await
+            let (proj, _, _) = self.load_file_cached(node.domain, node.object).await?;
+            self.read_file_content(proj.content().clone()).await
         })
     }
 
@@ -1039,13 +1204,8 @@ impl VfsBackend for SpaceVfsBackend {
             if node.kind != NodeKind::File {
                 return Err(VfsError::Unsupported);
             }
-            let recs = self
-                .fabric
-                .list_object_records(node.domain, node.object)
-                .await
-                .map_err(map_fabric_err)?;
-            let proj = project_file(&recs);
-            self.read_file_content_range(proj.into_content(), offset, len)
+            let (proj, _, _) = self.load_file_cached(node.domain, node.object).await?;
+            self.read_file_content_range(proj.content().clone(), offset, len)
                 .await
         })
     }
@@ -1287,7 +1447,7 @@ impl VfsBackend for SpaceVfsBackend {
                 let size = recs
                     .iter()
                     .find(|r| r.record_id == tip)
-                    .map(|r| file_content_len(&extract_record_file_content(r)))
+                    .map(record_content_len)
                     .unwrap_or(0);
                 out.push(VfsFileTip {
                     version_hex: hex::encode(tip.as_bytes()),
@@ -1410,18 +1570,32 @@ impl VfsBackend for SpaceVfsBackend {
                 return Err(VfsError::Unsupported);
             }
             let user = self.fabric.local_user().await.map_err(map_fabric_err)?;
-            let recs = self
-                .fabric
-                .list_object_records(node.domain, node.object)
-                .await
-                .map_err(map_fabric_err)?;
-            let parent_id = recs
-                .iter()
-                .rev()
-                .find(|r| r.signed.context.author.user == user)
-                .or_else(|| recs.first())
-                .map(|r| r.record_id)
-                .ok_or(VfsError::MissingObject)?;
+            let exact_tips = self.fetch_exact_tips(node.domain, node.object).await?;
+            let cached_parent = exact_tips.as_ref().and_then(|tips| {
+                self.cache.lock().ok().and_then(|guard| {
+                    guard
+                        .author_tips
+                        .get(&(node.domain, node.object, user))
+                        .filter(|c| c.tips == *tips)
+                        .map(|c| c.parent_id)
+                })
+            });
+            let parent_id = match cached_parent {
+                Some(pid) => pid,
+                None => {
+                    let recs = self
+                        .fabric
+                        .list_object_records(node.domain, node.object)
+                        .await
+                        .map_err(map_fabric_err)?;
+                    recs.iter()
+                        .rev()
+                        .find(|r| r.signed.context.author.user == user)
+                        .or_else(|| recs.first())
+                        .map(|r| r.record_id)
+                        .ok_or(VfsError::MissingObject)?
+                }
+            };
             let event_subkey = SubkeyClaimV1 {
                 owner_user: user,
                 nonce: self.next_nonce(body),
@@ -1446,6 +1620,24 @@ impl VfsBackend for SpaceVfsBackend {
                 })
                 .await
                 .map_err(map_fabric_err)?;
+            if let Some(mut next_tips) = exact_tips
+                && let Ok(mut guard) = self.cache.lock()
+            {
+                next_tips.retain(|&t| t != parent_id);
+                next_tips.push(rid);
+                next_tips.sort();
+                next_tips.dedup();
+                if guard.author_tips.len() >= MAX_CACHED_PROJECTIONS {
+                    guard.author_tips.clear();
+                }
+                guard.author_tips.insert(
+                    (node.domain, node.object, user),
+                    CachedAuthorTip {
+                        tips: next_tips,
+                        parent_id: rid,
+                    },
+                );
+            }
             let sid = event_subkey.subkey_id(node.domain, node.object);
             let rid_hex = hex::encode(rid.as_bytes());
             Ok(VfsLogEvent {
@@ -1523,30 +1715,50 @@ impl VfsBackend for SpaceVfsBackend {
             if node.kind != NodeKind::AppendLog {
                 return Err(VfsError::Unsupported);
             }
-            let recs = self
-                .fabric
-                .list_object_records(node.domain, node.object)
-                .await
-                .map_err(map_fabric_err)?;
-            let mut events: Vec<VfsLogEvent> = project_log(node.domain, node.object, &recs)
-                .events
-                .into_iter()
-                .map(map_log_event)
-                .collect();
-            if direction == VfsLogReadDirection::Backward {
-                events.reverse();
-            }
+            let (proj, _, _) = self.load_log_cached(node.domain, node.object).await?;
             let lim = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
-            let start = match cursor {
-                Some(c) => events
-                    .iter()
-                    .position(|e| e.subkey_id_hex == c || e.latest_record_hex == c)
-                    .map_or(0, |i| i + 1),
-                None => 0,
+            let cursor_bytes = cursor.and_then(|c| parse_hex_32(c).ok());
+            let events = &proj.events;
+            let matches_cursor = |ev: &LogEventView| -> bool {
+                match (cursor, cursor_bytes) {
+                    (Some(_), Some(raw)) => {
+                        ev.subkey_id.as_bytes() == &raw || ev.latest_record.as_bytes() == &raw
+                    }
+                    _ => false,
+                }
             };
-            let slice: Vec<VfsLogEvent> = events.into_iter().skip(start).take(lim + 1).collect();
-            let has_more = slice.len() > lim;
-            let page_events: Vec<VfsLogEvent> = slice.into_iter().take(lim).collect();
+            let mut page_events: Vec<VfsLogEvent> = Vec::with_capacity(lim.min(events.len()));
+            let has_more = match direction {
+                VfsLogReadDirection::Forward => {
+                    let start = match cursor {
+                        Some(_) => events
+                            .iter()
+                            .position(matches_cursor)
+                            .map_or(0, |i| i.saturating_add(1)),
+                        None => 0,
+                    };
+                    let mut iter = events.iter().skip(start);
+                    for ev in iter.by_ref().take(lim) {
+                        page_events.push(map_log_event(ev));
+                    }
+                    iter.next().is_some()
+                }
+                VfsLogReadDirection::Backward => {
+                    let start = match cursor {
+                        Some(_) => events
+                            .iter()
+                            .rev()
+                            .position(matches_cursor)
+                            .map_or(0, |i| i.saturating_add(1)),
+                        None => 0,
+                    };
+                    let mut iter = events.iter().rev().skip(start);
+                    for ev in iter.by_ref().take(lim) {
+                        page_events.push(map_log_event(ev));
+                    }
+                    iter.next().is_some()
+                }
+            };
             let next_cursor = if has_more {
                 page_events.last().map(|e| e.subkey_id_hex.clone())
             } else {
@@ -1901,7 +2113,7 @@ impl VfsBackend for SpaceResourceBackend {
                 let size = recs
                     .iter()
                     .find(|r| r.record_id == tip)
-                    .map(|r| file_content_len(&extract_record_file_content(r)))
+                    .map(record_content_len)
                     .unwrap_or(0);
                 out.push(VfsFileTip {
                     version_hex: hex::encode(tip.as_bytes()),

@@ -238,11 +238,69 @@ impl PartialEq<String> for SpaceName {
     }
 }
 
-/// Computes arrival-order-independent DAG causal heights over an arbitrary slice of `OpenedRecord`s.
+/// Computes arrival-order-independent DAG causal heights over an arbitrary slice of `OpenedRecord`s
+/// in O((N + E) log N) time via index-based Kahn topological propagation (falling back to bounded
+/// fixpoint only on cyclic or duplicate-ID adversarial slices).
 fn compute_dag_heights(records: &[OpenedRecord]) -> BTreeMap<RecordId, u64> {
+    let n = records.len();
+    if n == 0 {
+        return BTreeMap::new();
+    }
+    let mut id_to_idx: BTreeMap<RecordId, usize> = BTreeMap::new();
+    let mut has_duplicates = false;
+    for (idx, rec) in records.iter().enumerate() {
+        if id_to_idx.insert(rec.record_id, idx).is_some() {
+            has_duplicates = true;
+            break;
+        }
+    }
+    if !has_duplicates {
+        let mut in_degree = vec![0usize; n];
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (idx, rec) in records.iter().enumerate() {
+            for &p in rec.signed.context.parents.iter() {
+                if let Some(&p_idx) = id_to_idx.get(&p)
+                    && p_idx != idx
+                {
+                    in_degree[idx] = in_degree[idx].saturating_add(1);
+                    children[p_idx].push(idx);
+                }
+            }
+        }
+        let mut heights = vec![0u64; n];
+        let mut queue: Vec<usize> = Vec::with_capacity(n);
+        for (idx, &deg) in in_degree.iter().enumerate() {
+            if deg == 0 {
+                queue.push(idx);
+            }
+        }
+        let mut head = 0usize;
+        while head < queue.len() {
+            let u = queue[head];
+            head += 1;
+            let next_h = heights[u].saturating_add(1);
+            for &v in &children[u] {
+                if next_h > heights[v] {
+                    heights[v] = next_h;
+                }
+                in_degree[v] = in_degree[v].saturating_sub(1);
+                if in_degree[v] == 0 {
+                    queue.push(v);
+                }
+            }
+        }
+        if head == n {
+            return records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.record_id, heights[i]))
+                .collect();
+        }
+    }
+
+    // Fallback for cyclic or duplicate-ID adversarial inputs.
     let mut heights: BTreeMap<RecordId, u64> = records.iter().map(|r| (r.record_id, 0)).collect();
-    // Bounded fixpoint handles any permutation of `records` deterministically.
-    for _ in 0..=records.len() {
+    for _ in 0..=n {
         let mut changed = false;
         for rec in records {
             let next_h = rec
@@ -376,6 +434,30 @@ pub fn file_content_len(content: &FileContentView) -> u64 {
         FileContentView::Empty => 0,
         FileContentView::Inline(bytes) => bytes.len() as u64,
         FileContentView::External(blob) => blob.total_logical_length(),
+    }
+}
+
+/// Zero-copy content length of an `OpenedRecord` without cloning inline payload bytes.
+pub fn record_content_len(rec: &OpenedRecord) -> u64 {
+    match rec.plaintext.body() {
+        RecordBodyV1::Genesis {
+            initial_payload: Some(RecordPayloadV1::Inline(bytes)),
+            ..
+        }
+        | RecordBodyV1::Append {
+            payload: RecordPayloadV1::Inline(bytes),
+        } => bytes.len() as u64,
+        RecordBodyV1::Genesis {
+            initial_payload: Some(RecordPayloadV1::External(blob)),
+            ..
+        }
+        | RecordBodyV1::Append {
+            payload: RecordPayloadV1::External(blob),
+        } => blob.total_logical_length(),
+        RecordBodyV1::Genesis {
+            initial_payload: None,
+            ..
+        } => 0,
     }
 }
 

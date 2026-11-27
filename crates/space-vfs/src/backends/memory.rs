@@ -3,8 +3,8 @@ use std::sync::RwLock;
 
 use crate::{
     ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsLogEvent, VfsLogEventContent, VfsLogFlags,
-    VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath, VfsSegment,
-    VfsStat, VfsWritePolicy,
+    VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath, VfsReadChunk,
+    VfsSegment, VfsStat, VfsWritePolicy,
 };
 
 #[derive(Clone, Debug)]
@@ -107,15 +107,15 @@ impl MemoryBackend {
     }
 
     fn get_node<'a>(root: &'a MemDir, path: &VfsPath) -> Result<&'a MemNode, VfsError> {
-        let mut segments = path.segment_values().into_iter();
+        let mut segments = path.segments();
         let Some(first) = segments.next() else {
             return Err(VfsError::IsADirectory);
         };
-        let mut cur = root.children.get(&first).ok_or(VfsError::NotFound)?;
+        let mut cur = root.children.get(first).ok_or(VfsError::NotFound)?;
         for seg in segments {
             match cur {
                 MemNode::Dir(dir) => {
-                    cur = dir.children.get(&seg).ok_or(VfsError::NotFound)?;
+                    cur = dir.children.get(seg).ok_or(VfsError::NotFound)?;
                 }
                 MemNode::File { .. } | MemNode::AppendLog { .. } => {
                     return Err(VfsError::NotFound);
@@ -126,15 +126,15 @@ impl MemoryBackend {
     }
 
     fn get_node_mut<'a>(root: &'a mut MemDir, path: &VfsPath) -> Result<&'a mut MemNode, VfsError> {
-        let mut segments = path.segment_values().into_iter();
+        let mut segments = path.segments();
         let Some(first) = segments.next() else {
             return Err(VfsError::IsADirectory);
         };
-        let mut cur = root.children.get_mut(&first).ok_or(VfsError::NotFound)?;
+        let mut cur = root.children.get_mut(first).ok_or(VfsError::NotFound)?;
         for seg in segments {
             match cur {
                 MemNode::Dir(dir) => {
-                    cur = dir.children.get_mut(&seg).ok_or(VfsError::NotFound)?;
+                    cur = dir.children.get_mut(seg).ok_or(VfsError::NotFound)?;
                 }
                 MemNode::File { .. } | MemNode::AppendLog { .. } => {
                     return Err(VfsError::NotFound);
@@ -158,13 +158,11 @@ impl MemoryBackend {
         root: &'a mut MemDir,
         path: &VfsPath,
     ) -> Result<(&'a mut MemDir, VfsSegment), VfsError> {
-        let mut segments = path.segment_values();
-        let Some(leaf) = segments.pop() else {
-            return Err(VfsError::InvalidPath);
-        };
+        let leaf = path.file_segment().ok_or(VfsError::InvalidPath)?;
+        let parent_path = path.parent().ok_or(VfsError::InvalidPath)?;
         let mut cur = root;
-        for seg in segments {
-            match cur.children.get_mut(&seg) {
+        for seg in parent_path.segments() {
+            match cur.children.get_mut(seg) {
                 Some(MemNode::Dir(sub)) => cur = sub,
                 Some(MemNode::File { .. } | MemNode::AppendLog { .. }) => {
                     return Err(VfsError::NotADirectory);
@@ -310,6 +308,41 @@ impl VfsBackend for MemoryBackend {
                 MemNode::Dir(_) => Err(VfsError::IsADirectory),
                 MemNode::AppendLog { .. } => Err(VfsError::Unsupported),
                 MemNode::File { bytes, .. } => Ok(bytes.clone()),
+            }
+        })
+    }
+
+    fn read_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        Box::pin(async move {
+            let root = self
+                .root
+                .read()
+                .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            match Self::get_node(&root, path)? {
+                MemNode::Dir(_) => Err(VfsError::IsADirectory),
+                MemNode::AppendLog { .. } => Err(VfsError::Unsupported),
+                MemNode::File { bytes, .. } => {
+                    let total_size = bytes.len() as u64;
+                    let start = usize::try_from(offset)
+                        .unwrap_or(bytes.len())
+                        .min(bytes.len());
+                    let end = if len == 0 {
+                        bytes.len()
+                    } else {
+                        start
+                            .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
+                            .min(bytes.len())
+                    };
+                    VfsReadChunk::new(bytes[start..end].to_vec(), total_size, end >= bytes.len())
+                }
             }
         })
     }
@@ -534,20 +567,38 @@ impl VfsBackend for MemoryBackend {
                 return Err(VfsError::Unsupported);
             };
             let lim = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
-            let mut ordered: Vec<VfsLogEvent> = events.clone();
-            if direction == VfsLogReadDirection::Backward {
-                ordered.reverse();
-            }
-            let start = match cursor {
-                Some(c) => ordered
-                    .iter()
-                    .position(|e| e.subkey_id_hex == c || e.latest_record_hex == c)
-                    .map_or(0, |idx| idx + 1),
-                None => 0,
+            let mut page_events: Vec<VfsLogEvent> = Vec::with_capacity(lim.min(events.len()));
+            let has_more = match direction {
+                VfsLogReadDirection::Forward => {
+                    let start = match cursor {
+                        Some(c) => events
+                            .iter()
+                            .position(|e| e.subkey_id_hex == c || e.latest_record_hex == c)
+                            .map_or(0, |idx| idx.saturating_add(1)),
+                        None => 0,
+                    };
+                    let mut iter = events.iter().skip(start);
+                    for ev in iter.by_ref().take(lim) {
+                        page_events.push(ev.clone());
+                    }
+                    iter.next().is_some()
+                }
+                VfsLogReadDirection::Backward => {
+                    let start = match cursor {
+                        Some(c) => events
+                            .iter()
+                            .rev()
+                            .position(|e| e.subkey_id_hex == c || e.latest_record_hex == c)
+                            .map_or(0, |idx| idx.saturating_add(1)),
+                        None => 0,
+                    };
+                    let mut iter = events.iter().rev().skip(start);
+                    for ev in iter.by_ref().take(lim) {
+                        page_events.push(ev.clone());
+                    }
+                    iter.next().is_some()
+                }
             };
-            let slice: Vec<VfsLogEvent> = ordered.into_iter().skip(start).take(lim + 1).collect();
-            let has_more = slice.len() > lim;
-            let page_events: Vec<VfsLogEvent> = slice.into_iter().take(lim).collect();
             let next_cursor = if has_more {
                 page_events.last().map(|e| e.subkey_id_hex.clone())
             } else {

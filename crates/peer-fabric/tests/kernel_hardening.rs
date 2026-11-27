@@ -219,8 +219,7 @@ async fn blob_index_key_works_with_include_history_false_and_non_rotation_ops() 
 }
 
 #[tokio::test]
-async fn retire_device_preserves_historical_domain_control_replay_and_rejects_unknown_retire()
-{
+async fn retire_device_preserves_historical_domain_control_replay_and_rejects_unknown_retire() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(4002, 1_700_000_000_000));
 

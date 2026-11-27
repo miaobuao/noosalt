@@ -24,7 +24,7 @@ use replica_kernel::{
     KernelError, LeaseId, LocalWorkEntry, LocalWorkReason, ObjectId, ObjectLease, ObjectNonce,
     PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret, RecordId, RecordPlaintextV1,
     RefScope, RetentionPin, Role, SchemaVersion, SealedChunk, SignedRecordV1, UserControlRecordV1,
-    UserId, VerifiedPeerLink, WireValue, derive_content_hash, read_blob_range, seal_chunk,
+    UserId, VerifiedPeerLink, WireValue, derive_content_hash, open_chunk, seal_chunk,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
@@ -964,13 +964,9 @@ impl LocalNode {
         store.commit_batch(boot_ops).await?;
         store.flush_durable().await?;
 
-        // 4. Reconstruct physical chunk accounting
-        let mut chunk_physical_sizes = BTreeMap::new();
-        for cid in store.list_blob_chunk_ids().await? {
-            if let Some(raw) = store.get_blob_chunk(cid).await? {
-                chunk_physical_sizes.insert(cid, raw.len() as u64);
-            }
-        }
+        // 4. Reconstruct physical chunk accounting (metadata-only scan, zero payload reads)
+        let chunk_physical_sizes: BTreeMap<BlobChunkId, u64> =
+            store.list_blob_chunk_sizes().await?.into_iter().collect();
 
         let lifecycle = match local_device {
             Some(dev) => NodeLifecycle::Unlocked(Box::new(UnlockedNodeState {
@@ -1130,12 +1126,12 @@ impl LocalNode {
         }
 
         // 4. Reconstruct physical chunk accounting & preserve configured quota ceiling.
-        let mut chunk_physical_sizes = BTreeMap::new();
-        for cid in self.store.list_blob_chunk_ids().await? {
-            if let Some(raw) = self.store.get_blob_chunk(cid).await? {
-                chunk_physical_sizes.insert(cid, raw.len() as u64);
-            }
-        }
+        let chunk_physical_sizes: BTreeMap<BlobChunkId, u64> = self
+            .store
+            .list_blob_chunk_sizes()
+            .await?
+            .into_iter()
+            .collect();
         let mut rebuilt_quota = ChunkQuotaLedger::from_existing(chunk_physical_sizes);
         rebuilt_quota.set_quota(prev_quota_limit);
 
@@ -1615,20 +1611,20 @@ impl LocalNode {
     ) -> Result<UserControlRecordV1, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        let (device, mut staged, commit_seq, next_user_seq) = {
+        let (record, commit_seq) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            let dev = guard.unlocked()?.local_device.clone();
+            let dev = &guard.unlocked()?.local_device;
             let next_u_seq = guard
                 .kernel
                 .user(dev.user_id())
                 .map_or(0, |st| st.records().len() as u64);
-            (dev, guard.kernel.clone(), guard.next_commit_seq, next_u_seq)
+            let record = UserControlRecordV1::sign_by_device(dev, next_u_seq, op);
+            guard.kernel.validate_user_control(&record)?;
+            (record, guard.next_commit_seq)
         };
-        let record = UserControlRecordV1::sign_by_device(&device, next_user_seq, op);
-        staged.apply_user_control(record.clone())?;
 
         let value = Bytes::from(KernelLogEntryV1::UserControl(record.clone()).encode_bytes());
         self.persist_batch_durable(vec![KvWriteOp::Put {
@@ -1642,7 +1638,7 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.kernel = staged;
+        guard.kernel.apply_user_control(record.clone())?;
         guard.next_commit_seq = commit_seq.saturating_add(1);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(record)
@@ -1703,11 +1699,13 @@ impl LocalNode {
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         let _ = guard.unlocked()?;
+        let start = (domain, DomainControlId::from_bytes([0u8; 32]));
+        let end = (domain, DomainControlId::from_bytes([0xFF; 32]));
         Ok(guard
             .kernel
             .phase_secrets()
-            .iter()
-            .filter_map(|(&(d, cid), sec)| (d == domain).then_some((cid, sec.clone())))
+            .range(start..=end)
+            .map(|(&(_, cid), sec)| (cid, sec.clone()))
             .collect())
     }
 
@@ -1874,16 +1872,16 @@ impl LocalNode {
     pub async fn apply_user_control(&self, record: UserControlRecordV1) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        let (mut staged, seq) = {
+        let seq = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            (guard.kernel.clone(), guard.next_commit_seq)
+            guard.kernel.validate_user_control(&record)?;
+            guard.next_commit_seq
         };
-        staged.apply_user_control(record.clone())?;
 
-        let value = Bytes::from(KernelLogEntryV1::UserControl(record).encode_bytes());
+        let value = Bytes::from(KernelLogEntryV1::UserControl(record.clone()).encode_bytes());
         self.persist_batch_durable(vec![KvWriteOp::Put {
             ns: NS_KERNEL_LOG,
             key: seq.to_be_bytes().to_vec(),
@@ -1895,7 +1893,7 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.kernel = staged;
+        guard.kernel.apply_user_control(record)?;
         guard.next_commit_seq = seq.saturating_add(1);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(())
@@ -1916,16 +1914,16 @@ impl LocalNode {
     ) -> Result<DomainControlId, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        let (mut staged, seq) = {
+        let seq = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            (guard.kernel.clone(), guard.next_commit_seq)
+            let _ = guard.kernel.validate_domain_control(&record)?;
+            guard.next_commit_seq
         };
-        let cid = staged.apply_domain_control(record.clone())?;
 
-        let value = Bytes::from(KernelLogEntryV1::DomainControl(record).encode_bytes());
+        let value = Bytes::from(KernelLogEntryV1::DomainControl(record.clone()).encode_bytes());
         let mut kv_ops: Vec<KvWriteOp> =
             fabric_ops.into_iter().map(FabricKvOp::into_kv_op).collect();
         kv_ops.push(KvWriteOp::Put {
@@ -1939,7 +1937,7 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.kernel = staged;
+        let cid = guard.kernel.apply_domain_control(record)?;
         guard.next_commit_seq = seq.saturating_add(1);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(cid)
@@ -1993,20 +1991,15 @@ impl LocalNode {
     ) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        let (mut staged, seq, master_key, store_id) = {
+        let (seq, master_key, store_id) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
             let mk = guard.unlocked()?.master_key.clone();
-            (
-                guard.kernel.clone(),
-                guard.next_commit_seq,
-                mk,
-                guard.store_id,
-            )
+            let _ = guard.kernel.validate_phase_secret(domain, phase, &secret)?;
+            (guard.next_commit_seq, mk, guard.store_id)
         };
-        staged.register_phase_secret(domain, phase, secret.clone())?;
 
         let mut nonce = [0u8; 24];
         self.env.fill_random(&mut nonce);
@@ -2032,12 +2025,12 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.kernel = staged;
+        guard.kernel.register_phase_secret(domain, phase, secret)?;
         guard.next_commit_seq = seq.saturating_add(1);
         Ok(())
     }
 
-    /// Single ACID Persist-Before-Commit transaction combining `L1::Kernel::accept_record`,
+    /// Single ACID Persist-Before-Commit transaction combining `Kernel::accept_record`,
     /// same-scope ref index update, and caller's restricted `FabricKvOp`s.
     pub async fn admit_record_with_fabric_ops(
         &self,
@@ -2055,9 +2048,10 @@ impl LocalNode {
         .await
     }
 
-    /// Generalized single ACID Persist-Before-Commit admission allowing L3 to bind outcome-dependent
-    /// `FabricKvOp`s (e.g. atomic cursor advance + durable pending-dependency staging) to any
-    /// `AcceptOutcome` inside the exact same `commit_batch` + `flush_durable` transaction.
+    /// Generalized single ACID Persist-Before-Commit admission allowing callers to bind
+    /// outcome-dependent `FabricKvOp`s (e.g. atomic cursor advance + durable pending-dependency
+    /// staging) to any `AcceptOutcome` inside the exact same `commit_batch` + `flush_durable`
+    /// transaction, with zero full-`Kernel` cloning.
     pub async fn admit_record_with_outcome_ops(
         &self,
         record: SignedRecordV1,
@@ -2066,43 +2060,37 @@ impl LocalNode {
     ) -> Result<AcceptOutcome, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        let (mut staged, seq) = {
+        let (prepared, seq) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
             let _ = guard.unlocked()?;
-            (guard.kernel.clone(), guard.next_commit_seq)
+            let prepared = guard.kernel.prepare_accept_record(record, origin);
+            (prepared, guard.next_commit_seq)
         };
 
-        let outcome = staged.accept_record(record.clone(), origin);
-        let mut kv_ops: Vec<KvWriteOp> = ops_for_outcome(&outcome)
+        let preview = prepared.preview_outcome();
+        let mut kv_ops: Vec<KvWriteOp> = ops_for_outcome(&preview)
             .into_iter()
             .map(FabricKvOp::into_kv_op)
             .collect();
         let mut advance_seq = false;
 
-        match &outcome {
-            AcceptOutcome::Admitted { .. } => {
-                kv_ops.push(KvWriteOp::Put {
-                    ns: NS_KERNEL_LOG,
-                    key: seq.to_be_bytes().to_vec(),
-                    value: Bytes::from(KernelLogEntryV1::AdmittedRecord(record).encode_bytes()),
-                });
-                advance_seq = true;
-            }
-            AcceptOutcome::RoutedToLocalWork(entry) => {
-                kv_ops.push(KvWriteOp::Put {
-                    ns: NS_KERNEL_LOG,
-                    key: seq.to_be_bytes().to_vec(),
-                    value: Bytes::from(
-                        KernelLogEntryV1::LocalWork((**entry).clone()).encode_bytes(),
-                    ),
-                });
-                advance_seq = true;
-            }
-            AcceptOutcome::PendingDependency { .. }
-            | AcceptOutcome::DeterministicallyRejected(_) => {}
+        if let Some(rec) = prepared.record_for_wal() {
+            kv_ops.push(KvWriteOp::Put {
+                ns: NS_KERNEL_LOG,
+                key: seq.to_be_bytes().to_vec(),
+                value: Bytes::from(KernelLogEntryV1::AdmittedRecord(rec.clone()).encode_bytes()),
+            });
+            advance_seq = true;
+        } else if let Some(entry) = prepared.local_work_entry() {
+            kv_ops.push(KvWriteOp::Put {
+                ns: NS_KERNEL_LOG,
+                key: seq.to_be_bytes().to_vec(),
+                value: Bytes::from(KernelLogEntryV1::LocalWork(entry.clone()).encode_bytes()),
+            });
+            advance_seq = true;
         }
 
         if !kv_ops.is_empty() {
@@ -2113,7 +2101,7 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.kernel = staged;
+        let outcome = guard.kernel.commit_prepared_accept(prepared);
         if advance_seq {
             guard.next_commit_seq = seq.saturating_add(1);
             guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
@@ -2144,25 +2132,27 @@ impl LocalNode {
             }
         }
 
-        let (mut staged, boot_epoch) = {
+        let now_mono = self.env.monotonic_ms();
+        let (boot_epoch, merged_pin) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
             let _ = guard.unlocked()?;
             guard.quota.check_current_quota()?;
-            (guard.kernel.clone(), guard.boot_epoch)
+            let incoming = RetentionPin {
+                pin_id: req.pin_id,
+                protected_chunks: req.protected_chunks,
+                remaining_ttl_ms: req.ttl_ms.get(),
+                checkpoint_boot_epoch: guard.boot_epoch,
+                checkpoint_mono_ms: now_mono,
+            };
+            let merged =
+                guard
+                    .kernel
+                    .preview_upsert_retention_pin(incoming, guard.boot_epoch, now_mono);
+            (guard.boot_epoch, merged)
         };
-
-        let now_mono = self.env.monotonic_ms();
-        let incoming = RetentionPin {
-            pin_id: req.pin_id,
-            protected_chunks: req.protected_chunks,
-            remaining_ttl_ms: req.ttl_ms.get(),
-            checkpoint_boot_epoch: boot_epoch,
-            checkpoint_mono_ms: now_mono,
-        };
-        let (merged_pin, generation) = staged.upsert_retention_pin(incoming, boot_epoch, now_mono);
         let encoded = Bytes::from(encode_retention_pin(&merged_pin));
 
         let mut kv_ops: Vec<KvWriteOp> =
@@ -2178,13 +2168,15 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.kernel = staged;
+        let (committed_pin, generation) = guard
+            .kernel
+            .upsert_retention_pin(merged_pin, boot_epoch, now_mono);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
 
         Ok(RetentionPinReceipt {
             pin_id: req.pin_id,
             generation,
-            remaining_ttl_ms: merged_pin.remaining_ttl_ms,
+            remaining_ttl_ms: committed_pin.remaining_ttl_ms,
         })
     }
 
@@ -2196,14 +2188,6 @@ impl LocalNode {
     ) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        let mut staged = {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            guard.kernel.clone()
-        };
-        staged.release_retention_pin(pin_id);
 
         let mut kv_ops: Vec<KvWriteOp> =
             fabric_ops.into_iter().map(FabricKvOp::into_kv_op).collect();
@@ -2217,7 +2201,7 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.kernel = staged;
+        let _ = guard.kernel.release_retention_pin(pin_id);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(())
     }
@@ -2233,30 +2217,32 @@ impl LocalNode {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
         let now_mono = self.env.monotonic_ms();
-        let (mut staged, boot_epoch) = {
+        let expired_ids: Vec<RecordId> = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            (guard.kernel.clone(), guard.boot_epoch)
+            let boot_epoch = guard.boot_epoch;
+            pin_ids
+                .iter()
+                .copied()
+                .filter(|pin_id| {
+                    guard
+                        .kernel
+                        .retention_pins()
+                        .get(pin_id)
+                        .is_some_and(|p| !p.is_active(boot_epoch, now_mono))
+                })
+                .collect()
         };
 
         let mut kv_ops: Vec<KvWriteOp> =
             fabric_ops.into_iter().map(FabricKvOp::into_kv_op).collect();
-        let mut released_count: usize = 0;
-        for &pin_id in pin_ids {
-            let is_expired = staged
-                .retention_pins()
-                .get(&pin_id)
-                .is_some_and(|p| !p.is_active(boot_epoch, now_mono));
-            if is_expired {
-                staged.release_retention_pin(pin_id);
-                kv_ops.push(KvWriteOp::Delete {
-                    ns: NS_RETENTION_PIN,
-                    key: pin_id.as_bytes().to_vec(),
-                });
-                released_count = released_count.saturating_add(1);
-            }
+        for &pin_id in &expired_ids {
+            kv_ops.push(KvWriteOp::Delete {
+                ns: NS_RETENTION_PIN,
+                key: pin_id.as_bytes().to_vec(),
+            });
         }
 
         if !kv_ops.is_empty() {
@@ -2267,7 +2253,12 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.kernel = staged;
+        let mut released_count: usize = 0;
+        for pin_id in expired_ids {
+            if guard.kernel.release_retention_pin(pin_id) {
+                released_count = released_count.saturating_add(1);
+            }
+        }
         if released_count > 0 {
             guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         }
@@ -2279,22 +2270,28 @@ impl LocalNode {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
         let now_mono = self.env.monotonic_ms();
-        let (mut staged, boot_epoch) = {
+        let (boot_epoch, kv_ops) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            (guard.kernel.clone(), guard.boot_epoch)
+            let boot_epoch = guard.boot_epoch;
+            let ops: Vec<KvWriteOp> = guard
+                .kernel
+                .retention_pins()
+                .values()
+                .map(|pin| {
+                    let mut preview = pin.clone();
+                    preview.reanchor(boot_epoch, now_mono);
+                    KvWriteOp::Put {
+                        ns: NS_RETENTION_PIN,
+                        key: preview.pin_id.as_bytes().to_vec(),
+                        value: Bytes::from(encode_retention_pin(&preview)),
+                    }
+                })
+                .collect();
+            (boot_epoch, ops)
         };
-        let reanchored = staged.reanchor_all_retention_pins(boot_epoch, now_mono);
-        let kv_ops: Vec<KvWriteOp> = reanchored
-            .iter()
-            .map(|pin| KvWriteOp::Put {
-                ns: NS_RETENTION_PIN,
-                key: pin.pin_id.as_bytes().to_vec(),
-                value: Bytes::from(encode_retention_pin(pin)),
-            })
-            .collect();
         if !kv_ops.is_empty() {
             self.persist_batch_durable(kv_ops).await?;
         }
@@ -2302,7 +2299,9 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.kernel = staged;
+        let _ = guard
+            .kernel
+            .reanchor_all_retention_pins(boot_epoch, now_mono);
         Ok(())
     }
 
@@ -2322,7 +2321,8 @@ impl LocalNode {
         let chunk_id = BlobChunkId::from_bytes(*derive_content_hash(&bytes).as_bytes());
         let added_physical = bytes.len() as u64;
 
-        let (mut staged, boot_epoch, is_new_chunk) = {
+        let now_mono = self.env.monotonic_ms();
+        let (boot_epoch, is_new_chunk, merged_pin) = {
             let guard = self
                 .inner
                 .lock()
@@ -2334,20 +2334,22 @@ impl LocalNode {
             } else {
                 guard.quota.check_current_quota()?;
             }
-            (guard.kernel.clone(), guard.boot_epoch, is_new)
+            let mut protected_chunks = BTreeSet::new();
+            protected_chunks.insert(chunk_id);
+            let incoming = RetentionPin {
+                pin_id,
+                protected_chunks,
+                remaining_ttl_ms: ttl_ms.get(),
+                checkpoint_boot_epoch: guard.boot_epoch,
+                checkpoint_mono_ms: now_mono,
+            };
+            let merged =
+                guard
+                    .kernel
+                    .preview_upsert_retention_pin(incoming, guard.boot_epoch, now_mono);
+            (guard.boot_epoch, is_new, merged)
         };
 
-        let now_mono = self.env.monotonic_ms();
-        let mut protected_chunks = BTreeSet::new();
-        protected_chunks.insert(chunk_id);
-        let incoming = RetentionPin {
-            pin_id,
-            protected_chunks,
-            remaining_ttl_ms: ttl_ms.get(),
-            checkpoint_boot_epoch: boot_epoch,
-            checkpoint_mono_ms: now_mono,
-        };
-        let (merged_pin, generation) = staged.upsert_retention_pin(incoming, boot_epoch, now_mono);
         let encoded_pin = Bytes::from(encode_retention_pin(&merged_pin));
 
         let mut kv_ops: Vec<KvWriteOp> =
@@ -2370,7 +2372,9 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        guard.kernel = staged;
+        let (committed_pin, generation) = guard
+            .kernel
+            .upsert_retention_pin(merged_pin, boot_epoch, now_mono);
         if is_new_chunk {
             guard.quota.record_chunk(chunk_id, added_physical);
         }
@@ -2381,7 +2385,7 @@ impl LocalNode {
             RetentionPinReceipt {
                 pin_id,
                 generation,
-                remaining_ttl_ms: merged_pin.remaining_ttl_ms,
+                remaining_ttl_ms: committed_pin.remaining_ttl_ms,
             },
         ))
     }
@@ -2674,24 +2678,17 @@ impl LocalNode {
             return Ok(());
         }
 
-        // Persist newly sealed chunks to `RawStorePort` immediately to free RAM.
-        let mut written_ids: Vec<BlobChunkId> = Vec::new();
-        for (desc, raw) in &batch_new_writes {
-            if let Err(err) = self
-                .store
-                .put_blob_chunk(desc.chunk_id(), raw.clone())
-                .await
-            {
-                if !written_ids.is_empty() {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort cleanup of partially staged chunks after put_blob_chunk failure"
-                    )]
-                    let _ = self.store.delete_blob_chunks(&written_ids).await;
-                }
-                return Err(err.into());
-            }
-            written_ids.push(desc.chunk_id());
+        // Persist newly sealed chunks in a single batched transaction to minimize WAL fsyncs.
+        let written_ids: Vec<BlobChunkId> = batch_new_writes
+            .iter()
+            .map(|(desc, _)| desc.chunk_id())
+            .collect();
+        if !batch_new_writes.is_empty() {
+            let chunk_batch: Vec<(BlobChunkId, Bytes)> = batch_new_writes
+                .iter()
+                .map(|(desc, raw)| (desc.chunk_id(), raw.clone()))
+                .collect();
+            self.store.put_blob_chunks(chunk_batch).await?;
         }
 
         let commit_err: Option<NodeError> = {
@@ -2857,26 +2854,15 @@ impl LocalNode {
 
         let blob_ref = BlobRef::new(active.domain, active.chunks)?;
 
-        // Persist final tail chunks + durability barrier covering all chunks FIRST.
+        // Persist final tail chunks in a single batched transaction + durability barrier FIRST.
         // On flush_durable error, latch IndeterminateCommit instead of continuing on stale memory.
         self.check_commit_healthy()?;
-        let mut written_tail_ids: Vec<BlobChunkId> = Vec::new();
-        for (desc, raw) in &final_new_writes {
-            if let Err(err) = self
-                .store
-                .put_blob_chunk(desc.chunk_id(), raw.clone())
-                .await
-            {
-                if !written_tail_ids.is_empty() {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort rollback of unreferenced tail chunks on put_blob_chunk error"
-                    )]
-                    let _ = self.store.delete_blob_chunks(&written_tail_ids).await;
-                }
-                return Err(err.into());
-            }
-            written_tail_ids.push(desc.chunk_id());
+        if !final_new_writes.is_empty() {
+            let chunk_batch: Vec<(BlobChunkId, Bytes)> = final_new_writes
+                .iter()
+                .map(|(desc, raw)| (desc.chunk_id(), raw.clone()))
+                .collect();
+            self.store.put_blob_chunks(chunk_batch).await?;
         }
         self.flush_durable_guarded().await?;
 
@@ -2919,9 +2905,9 @@ impl LocalNode {
         Ok((blob_ref, committed_lease))
     }
 
-    /// Reads an arbitrary logical byte range `[offset, offset + len)` by fetching, verifying, and
-    /// decrypting ONLY the FastCDC chunks intersecting the requested range, deriving each chunk's
-    /// exact `DomainIndexKey` from its recorded `chunk.index_phase()`.
+    /// Reads an arbitrary logical byte range `[offset, offset + len)` by streaming, verifying, and
+    /// decrypting ONLY the FastCDC chunks intersecting the requested range without buffering all
+    /// ciphertexts in RAM.
     pub async fn read_blob_range(
         &self,
         blob: &BlobRef,
@@ -2941,10 +2927,12 @@ impl LocalNode {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let mut fetched = BTreeMap::new();
+
+        // Collect intersecting chunk indices & required phases in a single O(C) pass.
         let mut needed_phases = BTreeSet::new();
+        let mut plan: Vec<(usize, usize, usize)> = Vec::new();
         let mut cursor: u64 = 0;
-        for chunk in blob.chunks() {
+        for (idx, chunk) in blob.chunks().iter().enumerate() {
             let chunk_start = cursor;
             let chunk_end = chunk_start
                 .checked_add(chunk.logical_length())
@@ -2958,15 +2946,14 @@ impl LocalNode {
             let overlap_end = chunk_end.min(end);
             if overlap_start < overlap_end {
                 needed_phases.insert(chunk.index_phase());
-                if !fetched.contains_key(&chunk.chunk_id())
-                    && let Some(bytes) = self.store.get_blob_chunk(chunk.chunk_id()).await?
-                {
-                    let obj =
-                        CipherObjectV1::from_canonical_bytes(&bytes).map_err(KernelError::from)?;
-                    fetched.insert(chunk.chunk_id(), obj);
-                }
+                let rel_start = usize::try_from(overlap_start - chunk_start)
+                    .map_err(|_| KernelError::InvalidBlobRange)?;
+                let rel_end = usize::try_from(overlap_end - chunk_start)
+                    .map_err(|_| KernelError::InvalidBlobRange)?;
+                plan.push((idx, rel_start, rel_end));
             }
         }
+
         let index_keys: BTreeMap<DomainControlId, DomainIndexKey> = {
             let guard = self
                 .inner
@@ -2984,13 +2971,27 @@ impl LocalNode {
             }
             map
         };
-        Ok(read_blob_range(
-            blob,
-            offset,
-            len,
-            |phase| index_keys.get(&phase).cloned(),
-            |id| fetched.get(&id).cloned(),
-        )?)
+
+        let out_cap = usize::try_from(len).map_err(|_| KernelError::InvalidBlobRange)?;
+        let mut out = Vec::with_capacity(out_cap);
+        for (idx, rel_start, rel_end) in plan {
+            let chunk = &blob.chunks()[idx];
+            let index = index_keys
+                .get(&chunk.index_phase())
+                .ok_or(KernelError::MissingPhaseSecret)?;
+            let bytes = self
+                .store
+                .get_blob_chunk(chunk.chunk_id())
+                .await?
+                .ok_or(KernelError::MissingBlobChunk)?;
+            let obj = CipherObjectV1::from_canonical_bytes(&bytes).map_err(KernelError::from)?;
+            let plain = open_chunk(index, chunk, &obj)?;
+            let slice = plain
+                .get(rel_start..rel_end)
+                .ok_or(KernelError::InvalidBlobRange)?;
+            out.extend_from_slice(slice);
+        }
+        Ok(out)
     }
 
     pub async fn get_raw_blob_chunk(&self, id: BlobChunkId) -> Result<Option<Bytes>, NodeError> {
@@ -2998,21 +2999,23 @@ impl LocalNode {
     }
 
     pub async fn put_raw_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> Result<(), NodeError> {
-        let _gate = self.write_sweep_gate.lock().await;
-        self.check_commit_healthy()?;
+        // Verify content-addressed CipherObject outside `write_sweep_gate` to avoid stalling writers.
         let obj = CipherObjectV1::from_canonical_bytes(&bytes).map_err(KernelError::from)?;
         if obj.id() != id {
             return Err(KernelError::Core(replica_kernel::CoreError::AeadDecryptFailed).into());
         }
         let added_physical = bytes.len() as u64;
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if !guard.quota.contains(&id) {
-                guard.quota.check_additional_bytes(added_physical)?;
+            if guard.quota.contains(&id) {
+                return Ok(());
             }
+            guard.quota.check_additional_bytes(added_physical)?;
         }
         self.store.put_blob_chunk(id, bytes).await?;
         self.flush_durable_guarded().await?;
@@ -3162,13 +3165,13 @@ impl LocalNode {
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         let _ = guard.unlocked()?;
+        let start = (domain, ObjectId::from_bytes([0u8; 32]));
+        let end = (domain, ObjectId::from_bytes([0xFF; 32]));
         let mut recs = Vec::new();
-        for (&(d, _), obj) in guard.kernel.objects() {
-            if d == domain {
-                for (&rid, (rec, _, _)) in obj.admitted_records() {
-                    let h = obj.causal_height(rid).unwrap_or(0);
-                    recs.push((h, rid, rec.clone()));
-                }
+        for (_, obj) in guard.kernel.objects().range(start..=end) {
+            for (&rid, (rec, _, _)) in obj.admitted_records() {
+                let h = obj.causal_height(rid).unwrap_or(0);
+                recs.push((h, rid, rec.clone()));
             }
         }
         recs.sort_by_key(|(h, rid, _)| (*h, *rid));
@@ -3187,12 +3190,7 @@ impl LocalNode {
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         let _ = guard.unlocked()?;
-        for (&(d, _), obj) in guard.kernel.objects() {
-            if d == domain && obj.live_blob_chunks().contains(&chunk) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(guard.kernel.domain_owns_blob_chunk(domain, chunk))
     }
 
     /// Returns `UserControlRecordV1` chains strictly scoped to members of `domain` (plus the
@@ -3237,19 +3235,20 @@ impl LocalNode {
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         let _ = guard.unlocked()?;
-        let mut out = BTreeSet::new();
-        for (&(d, obj_id), obj) in guard.kernel.objects() {
-            if d != domain {
-                continue;
-            }
-            if scope_objects.is_some_and(|set| !set.contains(&obj_id)) {
-                continue;
-            }
-            for cid in obj.live_blob_chunks() {
-                out.insert(cid);
+        match scope_objects {
+            None => Ok(guard.kernel.domain_live_blob_chunks(domain)),
+            Some(set) => {
+                let mut out = BTreeSet::new();
+                for &obj_id in set.iter() {
+                    if let Some(obj) = guard.kernel.object(domain, obj_id) {
+                        for cid in obj.live_blob_chunks() {
+                            out.insert(cid);
+                        }
+                    }
+                }
+                Ok(out)
             }
         }
-        Ok(out)
     }
 
     pub fn domain_record_ids(
@@ -3261,12 +3260,12 @@ impl LocalNode {
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         let _ = guard.unlocked()?;
+        let start = (domain, ObjectId::from_bytes([0u8; 32]));
+        let end = (domain, ObjectId::from_bytes([0xFF; 32]));
         let mut ids = BTreeSet::new();
-        for (&(d, _), obj) in guard.kernel.objects() {
-            if d == domain {
-                for &rid in obj.admitted_records().keys() {
-                    ids.insert(rid);
-                }
+        for (_, obj) in guard.kernel.objects().range(start..=end) {
+            for &rid in obj.admitted_records().keys() {
+                ids.insert(rid);
             }
         }
         Ok(ids)
@@ -3282,13 +3281,15 @@ impl LocalNode {
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         let _ = guard.unlocked()?;
-        for (&(d, _), obj) in guard.kernel.objects() {
-            if d == domain
-                && let Some((signed, pt, scope)) = obj.admitted_record(record_id)
-            {
-                let h = obj.causal_height(record_id).unwrap_or(0);
-                return Ok(Some((signed.clone(), pt.clone(), *scope, h)));
-            }
+        let Some(obj_id) = guard.kernel.object_id_for_record(domain, record_id) else {
+            return Ok(None);
+        };
+        let Some(obj) = guard.kernel.object(domain, obj_id) else {
+            return Ok(None);
+        };
+        if let Some((signed, pt, scope)) = obj.admitted_record(record_id) {
+            let h = obj.causal_height(record_id).unwrap_or(0);
+            return Ok(Some((signed.clone(), pt.clone(), *scope, h)));
         }
         Ok(None)
     }
@@ -3339,14 +3340,13 @@ impl LocalNode {
                 guard.snapshot_rev,
             ));
         };
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(limit.min(obj.tips().len()));
         let mut has_more = false;
-        for &rid in obj.tips() {
-            if let Some(cur) = query.cursor
-                && rid <= cur
-            {
-                continue;
-            }
+        let tip_range = match query.cursor {
+            Some(cur) => (std::ops::Bound::Excluded(cur), std::ops::Bound::Unbounded),
+            None => (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
+        };
+        for &rid in obj.tips().range(tip_range) {
             if items.len() == limit {
                 has_more = true;
                 break;

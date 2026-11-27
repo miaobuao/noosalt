@@ -179,8 +179,11 @@ impl Default for BlobCompressionPolicy {
 
 #[cfg(not(kani))]
 fn compress_zstd_single_frame(input: &[u8], level: i32) -> Result<Vec<u8>, CoreError> {
-    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), level)
+    let mut out = Vec::new();
+    out.try_reserve(input.len().min(256 * 1024))
         .map_err(|_| CoreError::CompressionFailed)?;
+    let mut encoder =
+        zstd::stream::write::Encoder::new(out, level).map_err(|_| CoreError::CompressionFailed)?;
     encoder
         .include_checksum(false)
         .map_err(|_| CoreError::CompressionFailed)?;
@@ -264,51 +267,78 @@ pub fn decompress_blob_chunk_exact(
             }
             Ok(Zeroizing::new(encoded.to_vec()))
         }
-        BlobCompressionV1::Zstd => {
-            if encoded.is_empty() {
-                return Err(CoreError::DecompressionFailed);
-            }
-            let mut decoder = zstd::stream::read::Decoder::with_buffer(encoded)
-                .map_err(|_| CoreError::DecompressionFailed)?
-                .single_frame();
-            decoder
-                .window_log_max(BLOB_ZSTD_MAX_WINDOW_LOG)
-                .map_err(|_| CoreError::DecompressionFailed)?;
+        BlobCompressionV1::Zstd => decompress_zstd_exact(encoded, logical_length),
+    }
+}
 
-            let limit_plus_one = logical_length.as_u64() + 1;
-            let mut out = Zeroizing::new(Vec::new());
-            let mut buf = Zeroizing::new([0u8; 8192]);
-            {
-                let mut limited = (&mut decoder).take(limit_plus_one);
-                loop {
-                    match limited.read(&mut *buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let next = out.len().saturating_add(n);
-                            if next > expected_len {
-                                return Err(CoreError::DecompressedLengthMismatch);
-                            }
-                            out.try_reserve(n)
-                                .map_err(|_| CoreError::DecompressionFailed)?;
-                            out.extend_from_slice(&buf[..n]);
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => return Err(CoreError::DecompressionFailed),
-                    }
-                }
-            }
-            decoder
-                .finish_frame()
-                .map_err(|_| CoreError::DecompressionFailed)?;
-            if !decoder.into_inner().is_empty() {
-                return Err(CoreError::TrailingCompressedBytes);
-            }
-            if out.len() != expected_len {
+/// Zero-copy-capable owned variant of `decompress_blob_chunk_exact`: moves `encoded` directly
+/// without copying when `codec == BlobCompressionV1::None`.
+#[cfg(not(kani))]
+pub fn decompress_blob_chunk_exact_owned(
+    codec: BlobCompressionV1,
+    encoded: Zeroizing<Vec<u8>>,
+    logical_length: ChunkLogicalLen,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    let expected_len = logical_length.as_usize();
+    match codec {
+        BlobCompressionV1::None => {
+            if encoded.len() != expected_len {
                 return Err(CoreError::DecompressedLengthMismatch);
             }
-            Ok(out)
+            Ok(encoded)
+        }
+        BlobCompressionV1::Zstd => decompress_zstd_exact(&encoded, logical_length),
+    }
+}
+
+#[cfg(not(kani))]
+fn decompress_zstd_exact(
+    encoded: &[u8],
+    logical_length: ChunkLogicalLen,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    let expected_len = logical_length.as_usize();
+    if encoded.is_empty() {
+        return Err(CoreError::DecompressionFailed);
+    }
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(encoded)
+        .map_err(|_| CoreError::DecompressionFailed)?
+        .single_frame();
+    decoder
+        .window_log_max(BLOB_ZSTD_MAX_WINDOW_LOG)
+        .map_err(|_| CoreError::DecompressionFailed)?;
+
+    let limit_plus_one = logical_length.as_u64() + 1;
+    let mut out = Zeroizing::new(Vec::new());
+    out.try_reserve_exact(expected_len)
+        .map_err(|_| CoreError::DecompressionFailed)?;
+    let mut buf = Zeroizing::new(vec![0u8; expected_len.clamp(1, 64 * 1024)]);
+    {
+        let mut limited = (&mut decoder).take(limit_plus_one);
+        loop {
+            match limited.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let next = out.len().saturating_add(n);
+                    if next > expected_len {
+                        return Err(CoreError::DecompressedLengthMismatch);
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(CoreError::DecompressionFailed),
+            }
         }
     }
+    decoder
+        .finish_frame()
+        .map_err(|_| CoreError::DecompressionFailed)?;
+    if !decoder.into_inner().is_empty() {
+        return Err(CoreError::TrailingCompressedBytes);
+    }
+    if out.len() != expected_len {
+        return Err(CoreError::DecompressedLengthMismatch);
+    }
+    Ok(out)
 }
 
 #[cfg(kani)]
@@ -324,6 +354,24 @@ pub fn decompress_blob_chunk_exact(
                 return Err(CoreError::DecompressedLengthMismatch);
             }
             Ok(Zeroizing::new(encoded.to_vec()))
+        }
+        BlobCompressionV1::Zstd => Err(CoreError::DecompressionFailed),
+    }
+}
+
+#[cfg(kani)]
+pub fn decompress_blob_chunk_exact_owned(
+    codec: BlobCompressionV1,
+    encoded: Zeroizing<Vec<u8>>,
+    logical_length: ChunkLogicalLen,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    let expected_len = logical_length.as_usize();
+    match codec {
+        BlobCompressionV1::None => {
+            if encoded.len() != expected_len {
+                return Err(CoreError::DecompressedLengthMismatch);
+            }
+            Ok(encoded)
         }
         BlobCompressionV1::Zstd => Err(CoreError::DecompressionFailed),
     }

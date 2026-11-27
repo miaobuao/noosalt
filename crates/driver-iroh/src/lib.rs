@@ -377,11 +377,16 @@ impl IrohNetDriver {
             let DriverState::Running(running) = &mut *guard else {
                 return Err(HalError::Closed);
             };
-            // Opportunistically sweep closed outbound connections to prevent unbounded growth.
-            running
-                .outbound_conns
-                .retain(|_, c| c.close_reason().is_none());
-            running.outbound_conns.get(&(peer, alpn.clone())).cloned()
+            // Check only the target entry on the hot lookup path (O(log C) instead of O(C) retain).
+            let key = (peer, alpn.clone());
+            match running.outbound_conns.get(&key) {
+                Some(conn) if conn.close_reason().is_none() => Some(conn.clone()),
+                Some(_) => {
+                    running.outbound_conns.remove(&key);
+                    None
+                }
+                None => None,
+            }
         };
         if let Some(conn) = cached {
             return Ok(conn);
@@ -404,6 +409,11 @@ impl IrohNetDriver {
                 conn.close(VarInt::from_u32(0), b"driver-closed");
                 return Err(HalError::Closed);
             };
+            if running.outbound_conns.len() >= 64 {
+                running
+                    .outbound_conns
+                    .retain(|_, c| c.close_reason().is_none());
+            }
             running
                 .outbound_conns
                 .insert((peer, alpn.clone()), conn.clone())

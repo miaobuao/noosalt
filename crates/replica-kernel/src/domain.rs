@@ -11,8 +11,8 @@ use std::sync::Arc;
 use protocol_core::{
     AccessDomainId, BoundedCanonicalSet, ContentHash, DecodeError, Decoder, DeviceRef,
     DomainControlId, Ed25519Signature, Encoder, GroupId, InvitationId, ObjectId, RecordId,
-    SchemaVersion, UserId, WireValue, WriteGrantId, derive_content_hash, domain_separated_hash,
-    verify_ed25519,
+    SchemaVersion, UserId, WireValue, WriteGrantId, derive_content_hash_wire,
+    domain_separated_hash, verify_ed25519,
 };
 
 use crate::ceremony::{JoinGrantSpec, JoinGrantState};
@@ -88,7 +88,12 @@ impl SealChunkCoord {
 
 /// Computes the deterministic commitment root over ordered `SealHistoryChunk` slices.
 pub fn derive_history_seal_root(chunks: &[Vec<RecordId>]) -> ContentHash {
-    let mut enc = Encoder::default();
+    let total_rids: usize = chunks.iter().map(Vec::len).sum();
+    let est_bytes = total_rids
+        .saturating_mul(34)
+        .saturating_add(chunks.len().saturating_mul(9))
+        .saturating_add(9);
+    let mut enc = Encoder::with_capacity(est_bytes);
     enc.array(chunks.len() as u64);
     for chunk in chunks {
         enc.array(chunk.len() as u64);
@@ -917,8 +922,7 @@ impl DomainControlRecordV1 {
     }
 
     pub fn control_id(&self) -> DomainControlId {
-        let bytes = self.to_canonical_bytes();
-        let content = derive_content_hash(&bytes);
+        let content = derive_content_hash_wire(self);
         DomainControlId::from_bytes(*content.as_bytes())
     }
 
@@ -1012,19 +1016,34 @@ impl WireValue for DomainControlRecordV1 {
     }
 }
 
-/// Snapshot attached to each single entry in the non-empty domain control log.
+pub(crate) type SealEvent = (Vec<DomainControlId>, Arc<BTreeSet<RecordId>>);
+pub(crate) type ControlApplyOutcome = (DomainControlId, Option<SealEvent>);
+
+/// Compact per-control metadata attached to each entry in the non-empty domain control log.
+/// Historical membership/group/grant snapshots are stored as per-key delta logs on `DomainState`,
+/// eliminating `O(C * M)` snapshot cloning while preserving exact `O(log M + log k)` point lookups.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ControlEntry {
     id: DomainControlId,
     record: DomainControlRecordV1,
-    members: BTreeMap<UserId, Role>,
-    write_grants: BTreeMap<WriteGrantId, WriteGrantSpec>,
-    groups: BTreeMap<GroupId, BTreeSet<UserId>>,
     parent_anchor: Option<DomainControlId>,
     owner_epoch: u64,
     designated_successor: Option<DeviceRef>,
     /// True iff this entry is a terminal `DomainControlOp::FreezeEpoch` certified freeze base.
     is_freeze_base: bool,
+}
+
+fn history_value_at_seq<T: Copy>(hist: &[(usize, T)], seq: usize) -> Option<T> {
+    let pos = hist.partition_point(|&(s, _)| s <= seq);
+    pos.checked_sub(1)
+        .and_then(|i| hist.get(i).map(|&(_, v)| v))
+}
+
+fn history_ref_at_seq<T>(hist: &[(usize, Option<T>)], seq: usize) -> Option<&T> {
+    let pos = hist.partition_point(|&(s, _)| s <= seq);
+    pos.checked_sub(1)
+        .and_then(|i| hist.get(i))
+        .and_then(|(_, v)| v.as_ref())
 }
 
 /// Topology-specific mutable domain state: makes root-only and child-only invariants disjoint.
@@ -1058,8 +1077,18 @@ pub struct DomainState {
     join_grants: BTreeMap<InvitationId, JoinGrantState>,
     label: Option<String>,
     app_tag: Option<String>,
+    /// Per-user monotonic membership change log `(seq, Option<Role>)`.
+    member_history: BTreeMap<UserId, Vec<(usize, Option<Role>)>>,
+    /// Users removed at each control `seq` for `O(revocations)` barrier & anchor-advance checks.
+    revocations_by_seq: BTreeMap<usize, Vec<UserId>>,
+    /// Per-write-grant monotonic change log `(seq, Option<WriteGrantSpec>)`.
+    write_grant_history: BTreeMap<WriteGrantId, Vec<(usize, Option<WriteGrantSpec>)>>,
+    /// Per-`(group, user)` monotonic membership change log `(seq, present)`.
+    group_member_history: BTreeMap<(GroupId, UserId), Vec<(usize, bool)>>,
     /// Explicit `HistorySeal` record sets: `sealed_phase -> allowed historical RecordIds`.
     sealed_phases: BTreeMap<DomainControlId, Arc<BTreeSet<RecordId>>>,
+    /// Lowest control `seq` not yet covered by `sealed_phases` (makes sealing `O(1)` amortized).
+    first_unsealed_seq: usize,
     /// Staged verifiable `SealHistoryChunk` shards keyed by `seal_root` until consumed (D3).
     pending_seal_chunks: BTreeMap<ContentHash, (SealChunkCount, BTreeMap<u32, Vec<RecordId>>)>,
     /// Non-empty append-only control log (`genesis_entry` at seq 0, `transitions[i]` at seq i+1).
@@ -1224,19 +1253,34 @@ impl DomainState {
         std::iter::once(self.genesis_entry.id).chain(self.transitions.iter().map(|e| e.id))
     }
 
-    pub fn members_at(&self, cid: DomainControlId) -> Option<&BTreeMap<UserId, Role>> {
-        self.entry_by_id(cid).map(|e| &e.members)
+    pub fn member_role_at(&self, cid: DomainControlId, user: UserId) -> Option<Role> {
+        let &seq = self.index_by_id.get(&cid)?;
+        let hist = self.member_history.get(&user)?;
+        history_value_at_seq(hist, seq).flatten()
     }
 
-    pub fn write_grants_at(
+    pub fn write_grant_at(
         &self,
         cid: DomainControlId,
-    ) -> Option<&BTreeMap<WriteGrantId, WriteGrantSpec>> {
-        self.entry_by_id(cid).map(|e| &e.write_grants)
+        grant_id: WriteGrantId,
+    ) -> Option<&WriteGrantSpec> {
+        let &seq = self.index_by_id.get(&cid)?;
+        let hist = self.write_grant_history.get(&grant_id)?;
+        history_ref_at_seq(hist, seq)
     }
 
-    pub fn groups_at(&self, cid: DomainControlId) -> Option<&BTreeMap<GroupId, BTreeSet<UserId>>> {
-        self.entry_by_id(cid).map(|e| &e.groups)
+    pub fn is_user_in_group_at(&self, cid: DomainControlId, group: GroupId, user: UserId) -> bool {
+        let Some(&seq) = self.index_by_id.get(&cid) else {
+            return self.groups.get(&group).is_some_and(|m| m.contains(&user));
+        };
+        let Some(hist) = self.group_member_history.get(&(group, user)) else {
+            return false;
+        };
+        history_value_at_seq(hist, seq).unwrap_or(false)
+    }
+
+    pub fn all_historical_members(&self) -> impl Iterator<Item = UserId> + '_ {
+        self.member_history.keys().copied()
     }
 
     pub fn parent_anchor_at(&self, cid: DomainControlId) -> Option<Option<DomainControlId>> {
@@ -1248,11 +1292,7 @@ impl DomainState {
     }
 
     pub fn was_user_ever_member(&self, user: UserId) -> bool {
-        self.genesis_entry.members.contains_key(&user)
-            || self
-                .transitions
-                .iter()
-                .any(|e| e.members.contains_key(&user))
+        self.member_history.contains_key(&user)
     }
 
     pub fn from_genesis(
@@ -1323,10 +1363,13 @@ impl DomainState {
                 {
                     return Err(KernelError::ParentDomainInvalid);
                 }
-                let Some(parent_members) = parent_state.members_at(parent_control_anchor) else {
+                if !parent_state.has_control(parent_control_anchor) {
                     return Err(KernelError::MissingParentControlAnchor);
-                };
-                if !parent_members.contains_key(&spec.founder) {
+                }
+                if parent_state
+                    .member_role_at(parent_control_anchor, spec.founder)
+                    .is_none()
+                {
                     return Err(KernelError::Unauthorized);
                 }
                 DomainTopologyState::ManagedChild {
@@ -1348,14 +1391,19 @@ impl DomainState {
         members.insert(spec.founder, Role::Owner);
         for (&u, &r) in initial_members {
             if let (Some(parent_state), Some(anchor)) = (parent, spec.parent_control_anchor()) {
-                let Some(pm) = parent_state.members_at(anchor) else {
+                if !parent_state.has_control(anchor) {
                     return Err(KernelError::MissingParentControlAnchor);
-                };
-                if !pm.contains_key(&u) {
+                }
+                if parent_state.member_role_at(anchor, u).is_none() {
                     return Err(KernelError::Unauthorized);
                 }
             }
             members.insert(u, r.as_role());
+        }
+
+        let mut member_history = BTreeMap::new();
+        for (&u, &role) in &members {
+            member_history.insert(u, vec![(0usize, Some(role))]);
         }
 
         let founder = spec.founder;
@@ -1363,9 +1411,6 @@ impl DomainState {
         let genesis_entry = ControlEntry {
             id: cid,
             record,
-            members: members.clone(),
-            write_grants: BTreeMap::new(),
-            groups: BTreeMap::new(),
             parent_anchor: genesis.parent_control_anchor(),
             owner_epoch: 0,
             designated_successor: None,
@@ -1385,7 +1430,12 @@ impl DomainState {
             join_grants: BTreeMap::new(),
             label: None,
             app_tag: None,
+            member_history,
+            revocations_by_seq: BTreeMap::new(),
+            write_grant_history: BTreeMap::new(),
+            group_member_history: BTreeMap::new(),
             sealed_phases: BTreeMap::new(),
+            first_unsealed_seq: 0,
             pending_seal_chunks: BTreeMap::new(),
             genesis_entry,
             transitions: Vec::new(),
@@ -1409,18 +1459,26 @@ impl DomainState {
         if new_idx < old_idx {
             return Err(KernelError::InvalidControlChain);
         }
-        for idx in (old_idx + 1)..=new_idx {
-            let Some(entry) = self.entry_at(idx) else {
-                return Err(KernelError::InvalidControlChain);
-            };
-            if !entry.members.contains_key(&user) {
+        let Some(hist) = self.member_history.get(&user) else {
+            return Ok(false);
+        };
+        if old_idx == new_idx {
+            return Ok(history_value_at_seq(hist, new_idx).flatten().is_some());
+        }
+        let start_idx = old_idx + 1;
+        if history_value_at_seq(hist, start_idx).flatten().is_none() {
+            return Ok(false);
+        }
+        let pos = hist.partition_point(|&(s, _)| s <= start_idx);
+        for &(s, role) in &hist[pos..] {
+            if s > new_idx {
+                break;
+            }
+            if role.is_none() {
                 return Ok(false);
             }
         }
-        let Some(end_entry) = self.entry_at(new_idx) else {
-            return Err(KernelError::MissingParentControlAnchor);
-        };
-        Ok(end_entry.members.contains_key(&user))
+        Ok(true)
     }
 
     /// Refreshes deterministic `Frozen` state if epoch was sealed via `FreezeEpoch` or if the
@@ -1468,22 +1526,37 @@ impl DomainState {
         let Some(parent_state) = parent else {
             return false;
         };
-        let latest = parent_state.head();
-        for &member in self.members.keys() {
-            match parent_state.is_continuously_member_in_interval(
-                member,
-                *locked_parent_anchor,
-                latest,
-            ) {
-                Ok(true) => {}
-                Ok(false) | Err(_) => return true,
+        let Some(&old_idx) = parent_state.index_by_id.get(locked_parent_anchor) else {
+            return true;
+        };
+        let new_idx = parent_state.control_count().saturating_sub(1);
+        if new_idx < old_idx {
+            return true;
+        }
+        if old_idx == new_idx {
+            return false;
+        }
+        for (_, revoked_users) in parent_state
+            .revocations_by_seq
+            .range((old_idx + 1)..=new_idx)
+        {
+            if revoked_users.iter().any(|u| self.members.contains_key(u)) {
+                return true;
             }
         }
         false
     }
 
     pub fn effective_role(&self, user: UserId, parent: Option<&DomainState>) -> Option<Role> {
-        self.effective_role_at_phase(user, self.head(), parent)
+        let local_role = *self.members.get(&user)?;
+        match (parent, self.locked_parent_anchor()) {
+            (Some(parent_state), Some(anchor)) => {
+                let parent_role = parent_state.member_role_at(anchor, user)?;
+                Some(local_role.intersect(parent_role))
+            }
+            (None, None) => Some(local_role),
+            _ => None,
+        }
     }
 
     /// Evaluates `EffectiveAuth(child) = LocalAuth(child) ∩ EffectiveAuth(parent)` strictly
@@ -1494,11 +1567,12 @@ impl DomainState {
         phase: DomainControlId,
         parent: Option<&DomainState>,
     ) -> Option<Role> {
-        let entry = self.entry_by_id(phase)?;
-        let local_role = *entry.members.get(&user)?;
+        let &seq = self.index_by_id.get(&phase)?;
+        let entry = self.entry_at(seq)?;
+        let local_role = history_value_at_seq(self.member_history.get(&user)?, seq).flatten()?;
         match (parent, entry.parent_anchor) {
             (Some(parent_state), Some(anchor)) => {
-                let parent_role = *parent_state.members_at(anchor)?.get(&user)?;
+                let parent_role = parent_state.member_role_at(anchor, user)?;
                 Some(local_role.intersect(parent_role))
             }
             (None, None) => Some(local_role),
@@ -1547,13 +1621,24 @@ impl DomainState {
         }
     }
 
-    fn seal_all_prior_unsealed_phases(&mut self, seal_set: Arc<BTreeSet<RecordId>>) {
-        let prior_ids: Vec<DomainControlId> = self.control_ids().collect();
-        for old_cid in prior_ids {
-            self.sealed_phases
-                .entry(old_cid)
-                .or_insert_with(|| Arc::clone(&seal_set));
+    fn seal_all_prior_unsealed_phases(
+        &mut self,
+        seal_set: Arc<BTreeSet<RecordId>>,
+    ) -> Vec<DomainControlId> {
+        let total = self.control_count();
+        let mut newly_sealed = Vec::with_capacity(total.saturating_sub(self.first_unsealed_seq));
+        for seq in self.first_unsealed_seq..total {
+            if let Some(entry) = self.entry_at(seq) {
+                let cid = entry.id;
+                if let std::collections::btree_map::Entry::Vacant(e) = self.sealed_phases.entry(cid)
+                {
+                    e.insert(Arc::clone(&seal_set));
+                    newly_sealed.push(cid);
+                }
+            }
         }
+        self.first_unsealed_seq = total;
+        newly_sealed
     }
 
     pub fn apply_control(
@@ -1562,6 +1647,16 @@ impl DomainState {
         users: &BTreeMap<UserId, UserControlState>,
         parent: Option<&DomainState>,
     ) -> Result<DomainControlId, KernelError> {
+        let (cid, _) = self.apply_control_inner(record, users, parent, false)?;
+        Ok(cid)
+    }
+
+    pub(crate) fn apply_control_with_seal_info(
+        &mut self,
+        record: DomainControlRecordV1,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+    ) -> Result<ControlApplyOutcome, KernelError> {
         self.apply_control_inner(record, users, parent, false)
     }
 
@@ -1571,14 +1666,18 @@ impl DomainState {
         users: &BTreeMap<UserId, UserControlState>,
         parent: Option<&DomainState>,
         replay_prefix: bool,
-    ) -> Result<DomainControlId, KernelError> {
-        record.verify_signature()?;
+    ) -> Result<ControlApplyOutcome, KernelError> {
         let cid = record.control_id();
-        self.apply_control_verified(record, cid, users, parent, replay_prefix)
+        if self.index_by_id.contains_key(&cid) {
+            return Ok((cid, None));
+        }
+        record.verify_signature()?;
+        self.apply_control_verified_with_seal(record, cid, users, parent, replay_prefix)
     }
 
     /// Pure state-machine transition core invoked directly after Ed25519 signature verification
-    /// and `control_id()` hashing. Shared directly with Kani symbolic verification.
+    /// and `control_id()` hashing. Shared directly with Kani symbolic verification and unit tests.
+    #[cfg(any(test, kani))]
     pub(crate) fn apply_control_verified(
         &mut self,
         record: DomainControlRecordV1,
@@ -1587,8 +1686,21 @@ impl DomainState {
         parent: Option<&DomainState>,
         replay_prefix: bool,
     ) -> Result<DomainControlId, KernelError> {
+        let (cid, _) =
+            self.apply_control_verified_with_seal(record, cid, users, parent, replay_prefix)?;
+        Ok(cid)
+    }
+
+    fn apply_control_verified_with_seal(
+        &mut self,
+        record: DomainControlRecordV1,
+        cid: DomainControlId,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+        replay_prefix: bool,
+    ) -> Result<ControlApplyOutcome, KernelError> {
         if self.index_by_id.contains_key(&cid) {
-            return Ok(cid);
+            return Ok((cid, None));
         }
         if record.domain != self.genesis.domain {
             return Err(KernelError::InvalidControlChain);
@@ -1643,11 +1755,7 @@ impl DomainState {
             return Err(KernelError::Unauthorized);
         }
 
-        // For managed child domains, enforce monotonic parent_control_anchor & continuous interval
-        // membership over `(old_anchor, new_anchor]`. Pre-revocation historical control records
-        // anchored prior to parent owner revocation still replay identically regardless of arrival
-        // order, while keeping `frozen = true` after `evaluate_parent_freeze(parent)` below!
-        let mut next_members = self.members.clone();
+        // Validate parent anchor & identify stripped users WITHOUT cloning `self.members`.
         let mut next_anchor = self.locked_parent_anchor();
         let mut seal_old = false;
         let mut set_epoch_sealed = false;
@@ -1675,18 +1783,23 @@ impl DomainState {
                 return Err(KernelError::DomainFrozen);
             }
             if new_anchor != old_anchor {
-                let mut stripped = false;
-                let existing: Vec<UserId> = next_members.keys().copied().collect();
-                for u in existing {
-                    if !parent_state
-                        .is_continuously_member_in_interval(u, old_anchor, new_anchor)?
-                    {
-                        next_members.remove(&u);
-                        removed_users.insert(u);
-                        stripped = true;
+                let Some(&old_idx) = parent_state.index_by_id.get(&old_anchor) else {
+                    return Err(KernelError::MissingParentControlAnchor);
+                };
+                let Some(&new_idx) = parent_state.index_by_id.get(&new_anchor) else {
+                    return Err(KernelError::MissingParentControlAnchor);
+                };
+                for (_, rev_list) in parent_state
+                    .revocations_by_seq
+                    .range((old_idx + 1)..=new_idx)
+                {
+                    for &u in rev_list {
+                        if self.members.contains_key(&u) {
+                            removed_users.insert(u);
+                        }
                     }
                 }
-                if stripped {
+                if !removed_users.is_empty() {
                     seal_old = true;
                 }
                 next_anchor = Some(new_anchor);
@@ -1695,11 +1808,24 @@ impl DomainState {
             return Err(KernelError::ParentDomainInvalid);
         }
 
+        // Helper closure: effective membership after anchor stripping, before op delta.
+        let member_role_after_strip = |user: &UserId| -> Option<Role> {
+            if removed_users.contains(user) {
+                None
+            } else {
+                self.members.get(user).copied()
+            }
+        };
+
         let mut next_designated = self.designated_successor();
-        let mut next_groups = self.groups.clone();
-        let mut next_write_grants = self.write_grants.clone();
-        let mut next_join_grants = self.join_grants.clone();
-        let mut next_domain_roots = self.domain_roots.clone();
+        let mut member_upsert: Option<(UserId, Role)> = None;
+        let mut group_change: Option<(GroupId, UserId, bool)> = None;
+        let mut write_grant_insert: Option<WriteGrantSpec> = None;
+        let mut write_grant_remove: Option<WriteGrantId> = None;
+        let mut join_grant_insert: Option<JoinGrantSpec> = None;
+        let mut join_grant_revoke: Option<InvitationId> = None;
+        let mut join_grant_admit: Option<(InvitationId, UserId)> = None;
+        let mut domain_root_insert: Option<ObjectId> = None;
         let mut next_label = self.label.clone();
         let mut next_app_tag = self.app_tag.clone();
         let mut new_child_takeover_grant: Option<(
@@ -1719,10 +1845,10 @@ impl DomainState {
                     return Err(KernelError::Unauthorized);
                 }
                 if let (Some(parent_state), Some(anchor)) = (parent, next_anchor) {
-                    let Some(pm) = parent_state.members_at(anchor) else {
+                    if !parent_state.has_control(anchor) {
                         return Err(KernelError::MissingParentControlAnchor);
-                    };
-                    if !pm.contains_key(user) {
+                    }
+                    if parent_state.member_role_at(anchor, *user).is_none() {
                         return Err(KernelError::Unauthorized);
                     }
                 }
@@ -1731,13 +1857,13 @@ impl DomainState {
                 if self.members.get(user).is_some_and(|old| *old > role_val) {
                     seal_old = true;
                 }
-                next_members.insert(*user, role_val);
+                removed_users.remove(user);
+                member_upsert = Some((*user, role_val));
             }
             DomainControlOp::RemoveMember { user } => {
                 if *user == self.current_owner {
                     return Err(KernelError::Unauthorized);
                 }
-                next_members.remove(user);
                 removed_users.insert(*user);
                 if next_designated.is_some_and(|d| d.user == *user) {
                     next_designated = None;
@@ -1755,19 +1881,18 @@ impl DomainState {
                 user,
                 present,
             } => {
-                let set = next_groups.entry(*group).or_default();
-                if *present {
-                    set.insert(*user);
-                } else if set.remove(user) {
+                if !*present && self.groups.get(group).is_some_and(|set| set.contains(user)) {
                     seal_old = true;
                 }
+                group_change = Some((*group, *user, *present));
             }
             DomainControlOp::IssueWriteGrant { grant } => {
-                next_write_grants.insert(grant.grant_id, grant.clone());
+                write_grant_insert = Some(grant.clone());
             }
             DomainControlOp::RevokeWriteGrant { grant_id } => {
-                if next_write_grants.remove(grant_id).is_some() {
+                if self.write_grants.contains_key(grant_id) {
                     seal_old = true;
+                    write_grant_remove = Some(*grant_id);
                 }
             }
             DomainControlOp::SetDesignatedSuccessor { successor } => {
@@ -1775,7 +1900,9 @@ impl DomainState {
                     return Err(KernelError::ParentDomainInvalid);
                 }
                 if let Some(dev) = successor {
-                    if dev.user == self.current_owner || !next_members.contains_key(&dev.user) {
+                    if dev.user == self.current_owner
+                        || member_role_after_strip(&dev.user).is_none()
+                    {
                         return Err(KernelError::TakeoverUnauthorized);
                     }
                     let succ_user = users.get(&dev.user).ok_or(KernelError::UnknownUser)?;
@@ -1804,7 +1931,7 @@ impl DomainState {
                 if child_takeover_grants.contains_key(&(*child_domain, *target_owner_epoch)) {
                     return Err(KernelError::TakeoverAlreadyAuthorized);
                 }
-                if !next_members.contains_key(&successor.user) {
+                if member_role_after_strip(&successor.user).is_none() {
                     return Err(KernelError::TakeoverUnauthorized);
                 }
                 let succ_user = users.get(&successor.user).ok_or(KernelError::UnknownUser)?;
@@ -1821,7 +1948,7 @@ impl DomainState {
                 ));
             }
             DomainControlOp::SetDomainRoot { root_object } => {
-                next_domain_roots.insert(*root_object);
+                domain_root_insert = Some(*root_object);
             }
             DomainControlOp::IssueJoinGrant { grant } => {
                 // Verify issuer binding; Owner grants are unrepresentable via GrantableRole;
@@ -1831,17 +1958,18 @@ impl DomainState {
                 {
                     return Err(KernelError::Unauthorized);
                 }
-                next_join_grants.insert(grant.grant_id, JoinGrantState::new(grant.clone()));
+                join_grant_insert = Some(grant.clone());
             }
             DomainControlOp::RevokeJoinGrant { grant_id } => {
-                let state = next_join_grants
-                    .get_mut(grant_id)
-                    .ok_or(KernelError::UnknownObject)?;
-                state.revoke();
+                if !self.join_grants.contains_key(grant_id) {
+                    return Err(KernelError::UnknownObject);
+                }
+                join_grant_revoke = Some(*grant_id);
             }
             DomainControlOp::AdmitByGrant { grant_id, user } => {
-                let state = next_join_grants
-                    .get_mut(grant_id)
+                let state = self
+                    .join_grants
+                    .get(grant_id)
                     .ok_or(KernelError::Unauthorized)?;
                 state.check_can_admit(*user)?;
                 if *user == self.current_owner {
@@ -1849,23 +1977,24 @@ impl DomainState {
                 }
                 let grant_role = state.spec().role_as_role();
                 // Never allow AdmitByGrant to demote an existing higher-privileged member!
-                if next_members.get(user).is_some_and(|cur| *cur > grant_role) {
+                if member_role_after_strip(user).is_some_and(|cur| cur > grant_role) {
                     return Err(KernelError::Unauthorized);
                 }
                 // Managed child domains require invitee to be a member of parent at `next_anchor`.
                 if let (Some(parent_state), Some(anchor)) = (parent, next_anchor) {
-                    let Some(pm) = parent_state.members_at(anchor) else {
+                    if !parent_state.has_control(anchor) {
                         return Err(KernelError::MissingParentControlAnchor);
-                    };
-                    if !pm.contains_key(user) {
+                    }
+                    if parent_state.member_role_at(anchor, *user).is_none() {
                         return Err(KernelError::Unauthorized);
                     }
                 }
                 if !state.spec().include_history {
                     seal_old = true;
                 }
-                state.record_admission(*user)?;
-                next_members.insert(*user, grant_role);
+                join_grant_admit = Some((*grant_id, *user));
+                removed_users.remove(user);
+                member_upsert = Some((*user, grant_role));
             }
             DomainControlOp::SetDomainMeta { label, app_tag } => {
                 if let Some(tag) = app_tag
@@ -1904,7 +2033,9 @@ impl DomainState {
                     return Err(KernelError::ParentDomainInvalid);
                 }
                 if let Some(dev) = designated_successor {
-                    if dev.user == self.current_owner || !next_members.contains_key(&dev.user) {
+                    if dev.user == self.current_owner
+                        || member_role_after_strip(&dev.user).is_none()
+                    {
                         return Err(KernelError::TakeoverUnauthorized);
                     }
                     let succ_user = users.get(&dev.user).ok_or(KernelError::UnknownUser)?;
@@ -1918,18 +2049,6 @@ impl DomainState {
             }
         }
 
-        if !removed_users.is_empty() {
-            next_write_grants.retain(|_, g| !removed_users.contains(&g.grantee));
-            for members in next_groups.values_mut() {
-                members.retain(|u| !removed_users.contains(u));
-            }
-        }
-        if let Some(dev) = next_designated
-            && !next_members.contains_key(&dev.user)
-        {
-            next_designated = None;
-        }
-
         // Validate HistorySeal BEFORE committing any mutated state to `self` (atomic transition).
         let resolved_seal = if seal_old || record.history_seal.is_some() {
             Some(Arc::new(
@@ -1939,7 +2058,9 @@ impl DomainState {
             None
         };
 
-        // Commit state atomically.
+        // ---- All validations succeeded; commit O(1) deltas atomically ----
+        let next_idx = self.control_count();
+
         if let Some((key, grant)) = new_child_takeover_grant
             && let DomainTopologyState::Root {
                 child_takeover_grants,
@@ -1954,15 +2075,126 @@ impl DomainState {
                 .or_insert_with(|| (coord.total(), BTreeMap::new()));
             entry.1.insert(coord.index(), chunk_records);
         }
-        if let Some(resolved) = resolved_seal {
-            self.seal_all_prior_unsealed_phases(resolved);
-        }
+        let seal_event = if let Some(resolved) = resolved_seal {
+            let newly_sealed = self.seal_all_prior_unsealed_phases(Arc::clone(&resolved));
+            if newly_sealed.is_empty() {
+                None
+            } else {
+                Some((newly_sealed, resolved))
+            }
+        } else {
+            None
+        };
 
-        self.members = next_members;
-        self.groups = next_groups;
-        self.write_grants = next_write_grants;
-        self.join_grants = next_join_grants;
-        self.domain_roots = next_domain_roots;
+        // Apply member removals
+        if !removed_users.is_empty() {
+            let mut revoked_vec = Vec::with_capacity(removed_users.len());
+            for &u in &removed_users {
+                if self.members.remove(&u).is_some() {
+                    self.member_history
+                        .entry(u)
+                        .or_default()
+                        .push((next_idx, None));
+                    revoked_vec.push(u);
+                }
+            }
+            if !revoked_vec.is_empty() {
+                self.revocations_by_seq.insert(next_idx, revoked_vec);
+            }
+        }
+        // Apply single member role upsert
+        if let Some((u, role_val)) = member_upsert {
+            let prev = self.members.insert(u, role_val);
+            if prev != Some(role_val) {
+                self.member_history
+                    .entry(u)
+                    .or_default()
+                    .push((next_idx, Some(role_val)));
+            }
+        }
+        // Apply group delta
+        if let Some((group, user, present)) = group_change {
+            let set = self.groups.entry(group).or_default();
+            let changed = if present {
+                set.insert(user)
+            } else {
+                set.remove(&user)
+            };
+            if changed {
+                self.group_member_history
+                    .entry((group, user))
+                    .or_default()
+                    .push((next_idx, present));
+            }
+        }
+        // Apply write grant delta
+        if let Some(grant) = write_grant_insert {
+            let gid = grant.grant_id;
+            self.write_grant_history
+                .entry(gid)
+                .or_default()
+                .push((next_idx, Some(grant.clone())));
+            self.write_grants.insert(gid, grant);
+        }
+        if let Some(gid) = write_grant_remove
+            && self.write_grants.remove(&gid).is_some()
+        {
+            self.write_grant_history
+                .entry(gid)
+                .or_default()
+                .push((next_idx, None));
+        }
+        // Strip write grants and groups for removed users
+        if !removed_users.is_empty() {
+            let mut dropped_grants = Vec::new();
+            self.write_grants.retain(|&gid, g| {
+                if removed_users.contains(&g.grantee) {
+                    dropped_grants.push(gid);
+                    false
+                } else {
+                    true
+                }
+            });
+            for gid in dropped_grants {
+                self.write_grant_history
+                    .entry(gid)
+                    .or_default()
+                    .push((next_idx, None));
+            }
+            for (&group, members) in &mut self.groups {
+                for &u in &removed_users {
+                    if members.remove(&u) {
+                        self.group_member_history
+                            .entry((group, u))
+                            .or_default()
+                            .push((next_idx, false));
+                    }
+                }
+            }
+        }
+        // Apply join grant delta
+        if let Some(grant) = join_grant_insert {
+            self.join_grants
+                .insert(grant.grant_id, JoinGrantState::new(grant));
+        }
+        if let Some(gid) = join_grant_revoke
+            && let Some(state) = self.join_grants.get_mut(&gid)
+        {
+            state.revoke();
+        }
+        if let Some((gid, user)) = join_grant_admit
+            && let Some(state) = self.join_grants.get_mut(&gid)
+        {
+            state.record_admission(user)?;
+        }
+        if let Some(root_obj) = domain_root_insert {
+            self.domain_roots.insert(root_obj);
+        }
+        if let Some(dev) = next_designated
+            && !self.members.contains_key(&dev.user)
+        {
+            next_designated = None;
+        }
         self.label = next_label;
         self.app_tag = next_app_tag;
         if let DomainTopologyState::ManagedChild {
@@ -1983,13 +2215,9 @@ impl DomainState {
             }
         }
 
-        let next_idx = self.control_count();
         let entry = ControlEntry {
             id: cid,
             record,
-            members: self.members.clone(),
-            write_grants: self.write_grants.clone(),
-            groups: self.groups.clone(),
             parent_anchor: self.locked_parent_anchor(),
             owner_epoch: self.owner_epoch(),
             designated_successor: self.designated_successor(),
@@ -1998,7 +2226,7 @@ impl DomainState {
         self.index_by_id.insert(cid, next_idx);
         self.transitions.push(entry);
         let _ = self.evaluate_parent_freeze(parent);
-        Ok(cid)
+        Ok((cid, seal_event))
     }
 
     fn apply_claim_takeover(
@@ -2007,7 +2235,7 @@ impl DomainState {
         cid: DomainControlId,
         proof: TakeoverProof,
         parent: Option<&DomainState>,
-    ) -> Result<DomainControlId, KernelError> {
+    ) -> Result<ControlApplyOutcome, KernelError> {
         let DomainTopologyState::ManagedChild {
             owner_epoch: cur_epoch,
             epoch_sealed_for_takeover,
@@ -2044,13 +2272,10 @@ impl DomainState {
         let Some(base_anchor) = base_entry.parent_anchor else {
             return Err(KernelError::ParentDomainInvalid);
         };
-        let base_members = base_entry.members.clone();
-        let Some(base_owner) = base_members
-            .iter()
-            .find_map(|(&u, &r)| (r == Role::Owner).then_some(u))
-        else {
+        let base_owner = self.current_owner;
+        if self.members.get(&base_owner) != Some(&Role::Owner) {
             return Err(KernelError::InvalidControlChain);
-        };
+        }
 
         // Anti-hijack check 1: Old Owner MUST have lost continuous parent membership over (base_anchor, new_anchor].
         let old_owner_still_ok =
@@ -2061,7 +2286,7 @@ impl DomainState {
 
         // Anti-hijack check 2: Claiming successor MUST ALREADY be an existing child member at `base_cid`
         // AND continuously a member of parent over `(base_anchor, new_anchor]`.
-        if !base_members.contains_key(&record.author.user) {
+        if !self.members.contains_key(&record.author.user) {
             return Err(KernelError::TakeoverUnauthorized);
         }
         let successor_parent_ok = parent_state.is_continuously_member_in_interval(
@@ -2101,11 +2326,18 @@ impl DomainState {
         let seal_set = Arc::new(self.resolve_history_seal(record.history_seal.as_ref())?);
 
         // S2: Seal ALL prior unsealed phases `<= base_cid` with the verified HistorySeal set.
-        self.seal_all_prior_unsealed_phases(seal_set);
+        let newly_sealed = self.seal_all_prior_unsealed_phases(Arc::clone(&seal_set));
+        let seal_event = if newly_sealed.is_empty() {
+            None
+        } else {
+            Some((newly_sealed, seal_set))
+        };
 
+        let next_idx = self.control_count();
         // Compute surviving members: strip old owner and anyone not continuously in parent over (base_anchor, new_anchor].
         let mut next_members = BTreeMap::new();
-        for (u, role) in base_members {
+        let mut revoked_vec = Vec::new();
+        for (&u, &role) in &self.members {
             if parent_state.is_continuously_member_in_interval(u, base_anchor, new_anchor)? {
                 let mapped = if u == record.author.user {
                     Role::Owner
@@ -2114,16 +2346,63 @@ impl DomainState {
                 } else {
                     role
                 };
+                if mapped != role {
+                    self.member_history
+                        .entry(u)
+                        .or_default()
+                        .push((next_idx, Some(mapped)));
+                }
                 next_members.insert(u, mapped);
+            } else {
+                self.member_history
+                    .entry(u)
+                    .or_default()
+                    .push((next_idx, None));
+                revoked_vec.push(u);
             }
         }
-        next_members.insert(record.author.user, Role::Owner);
+        if !revoked_vec.is_empty() {
+            self.revocations_by_seq.insert(next_idx, revoked_vec);
+        }
+        if next_members.insert(record.author.user, Role::Owner) != Some(Role::Owner) {
+            self.member_history
+                .entry(record.author.user)
+                .or_default()
+                .push((next_idx, Some(Role::Owner)));
+        }
 
         // Strip write_grants and group memberships for old owner & any removed child members.
-        self.write_grants
-            .retain(|_, g| next_members.contains_key(&g.grantee));
-        for group_members in self.groups.values_mut() {
-            group_members.retain(|u| next_members.contains_key(u));
+        let mut dropped_grants = Vec::new();
+        self.write_grants.retain(|&gid, g| {
+            if next_members.contains_key(&g.grantee) {
+                true
+            } else {
+                dropped_grants.push(gid);
+                false
+            }
+        });
+        for gid in dropped_grants {
+            self.write_grant_history
+                .entry(gid)
+                .or_default()
+                .push((next_idx, None));
+        }
+        for (&group, group_members) in &mut self.groups {
+            let mut dropped_users = Vec::new();
+            group_members.retain(|u| {
+                if next_members.contains_key(u) {
+                    true
+                } else {
+                    dropped_users.push(*u);
+                    false
+                }
+            });
+            for u in dropped_users {
+                self.group_member_history
+                    .entry((group, u))
+                    .or_default()
+                    .push((next_idx, false));
+            }
         }
 
         self.current_owner = record.author.user;
@@ -2144,13 +2423,9 @@ impl DomainState {
             *locked_parent_anchor = new_anchor;
         }
 
-        let next_idx = self.control_count();
         let entry = ControlEntry {
             id: cid,
             record,
-            members: self.members.clone(),
-            write_grants: self.write_grants.clone(),
-            groups: self.groups.clone(),
             parent_anchor: Some(new_anchor),
             owner_epoch: self.owner_epoch(),
             designated_successor: None,
@@ -2158,7 +2433,7 @@ impl DomainState {
         };
         self.index_by_id.insert(cid, next_idx);
         self.transitions.push(entry);
-        Ok(cid)
+        Ok((cid, seal_event))
     }
 }
 

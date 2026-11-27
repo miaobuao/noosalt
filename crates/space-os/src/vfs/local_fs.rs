@@ -2,11 +2,14 @@
 //! local AEAD-sealed KV (`KvNamespace::Fabric(8)`). Strictly isolated from `runtime_services`.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::Arc;
 
 use peer_fabric::{AccessDomainId, FabricFacade, SpaceId, UserId};
 use serde::{Deserialize, Serialize};
-use space_vfs::{ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat};
+use space_vfs::{
+    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk, VfsStat,
+};
 use tokio::sync::Mutex;
 
 use crate::vfs::SchemaVersionV1;
@@ -271,11 +274,25 @@ impl LocalFsBackend {
         }
         let _guard = self.write_guard.lock().await;
         let mut index = self.load_index().await?;
-        let keys_to_remove: Vec<(VfsPath, LocalEntryMeta)> = index
+        let prefix_str = path.as_str();
+        let mut keys_to_remove: Vec<(VfsPath, LocalEntryMeta)> = Vec::new();
+        for (kp, &meta) in index
             .entries
-            .iter()
-            .filter_map(|(kp, meta)| kp.strip_prefix(path).map(|_| (kp.clone(), *meta)))
-            .collect();
+            .range((Bound::Included(path.clone()), Bound::Unbounded))
+        {
+            let s = kp.as_str();
+            if !s.starts_with(prefix_str) {
+                break;
+            }
+            if let Some(&next_b) = s.as_bytes().get(prefix_str.len())
+                && next_b > b'/'
+            {
+                break;
+            }
+            if kp.strip_prefix(path).is_some() {
+                keys_to_remove.push((kp.clone(), meta));
+            }
+        }
         if keys_to_remove.is_empty() {
             return Ok(());
         }
@@ -338,7 +355,26 @@ impl VfsBackend for LocalFsBackend {
                 }
             }
             let mut out = Vec::new();
-            for (child_path, &meta) in &index.entries {
+            let prefix_str = path.as_str();
+            let iter = if path.is_root() {
+                index.entries.range(..)
+            } else {
+                index
+                    .entries
+                    .range((Bound::Excluded(path.clone()), Bound::Unbounded))
+            };
+            for (child_path, &meta) in iter {
+                if !path.is_root() {
+                    let s = child_path.as_str();
+                    if !s.starts_with(prefix_str) {
+                        break;
+                    }
+                    if let Some(&next_b) = s.as_bytes().get(prefix_str.len())
+                        && next_b > b'/'
+                    {
+                        break;
+                    }
+                }
                 if let Some(rel) = child_path.strip_prefix(path)
                     && !rel.is_root()
                     && rel.segments().count() == 1
@@ -357,7 +393,6 @@ impl VfsBackend for LocalFsBackend {
                     });
                 }
             }
-            out.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(out)
         })
     }
@@ -382,6 +417,29 @@ impl VfsBackend for LocalFsBackend {
         })
     }
 
+    fn read_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        Box::pin(async move {
+            let bytes = self.read(path).await?;
+            let total_size = bytes.len() as u64;
+            let start = usize::try_from(offset)
+                .unwrap_or(bytes.len())
+                .min(bytes.len());
+            let end = if len == 0 {
+                bytes.len()
+            } else {
+                start
+                    .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
+                    .min(bytes.len())
+            };
+            VfsReadChunk::new(bytes[start..end].to_vec(), total_size, end >= bytes.len())
+        })
+    }
+
     fn write<'a>(
         &'a self,
         path: &'a VfsPath,
@@ -402,7 +460,11 @@ impl VfsBackend for LocalFsBackend {
                     None => return Err(VfsError::NotFound),
                 }
             }
-            if let Some(existing) = index.entries.get(path)
+            let next_meta = LocalEntryMeta::File {
+                size: data.len() as u64,
+            };
+            let prev_meta = index.entries.get(path).copied();
+            if let Some(existing) = prev_meta
                 && existing.is_dir()
             {
                 return Err(VfsError::IsADirectory);
@@ -412,12 +474,10 @@ impl VfsBackend for LocalFsBackend {
                 .local_kv_put(&key, data)
                 .await
                 .map_err(|e| VfsError::Backend(e.to_string()))?;
-            index.entries.insert(
-                path.clone(),
-                LocalEntryMeta::File {
-                    size: data.len() as u64,
-                },
-            );
+            if prev_meta == Some(next_meta) {
+                return Ok(());
+            }
+            index.entries.insert(path.clone(), next_meta);
             self.save_index(&index).await
         })
     }
