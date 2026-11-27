@@ -5,6 +5,7 @@ import {
   PKG_CHAT,
   PKG_FILES,
   PKG_MARKDOWN,
+  PKG_MEDIA_VIEWER,
   PKG_MEMBERS,
   PKG_SETTINGS,
   PKG_TERMINAL,
@@ -16,6 +17,7 @@ import {
   FileTextIcon,
   FolderIcon,
   Grid2x2PlusIcon,
+  ImageIcon,
   MessageSquareIcon,
   SlidersIcon,
   SparklesIcon,
@@ -41,6 +43,7 @@ const BUILTIN_ACCENTS: Record<string, string> = {
   [PKG_TERMINAL]: "#1B2230",
   [PKG_MARKDOWN]: "#4338CA",
   [PKG_TEXT_EDITOR]: "#EA580C",
+  [PKG_MEDIA_VIEWER]: "#E11D48",
   [PKG_AGENT]: "#7C3AED",
   [PKG_SETTINGS]: "#334155",
 };
@@ -88,6 +91,9 @@ function BuiltinFallbackGlyph(props: { appId: string; size: number }) {
   }
   if (props.appId === PKG_TEXT_EDITOR) {
     return <FileTextIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
+  }
+  if (props.appId === PKG_MEDIA_VIEWER) {
+    return <ImageIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
   }
   if (props.appId === PKG_WORKBENCH) {
     return <AppWindowIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;

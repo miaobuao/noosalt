@@ -31,7 +31,6 @@ export interface ContextMenuProps {
   onDismiss: () => void;
   onOpenDir: (fullPath: string) => void;
   onOpenFile: (fullPath: string, forceChooser: boolean) => void;
-  onQuickLook: (item: VfsDirEntry, fullPath: string) => void;
   onResolveConflict: (item: VfsDirEntry, fullPath: string) => void;
   onTogglePinFolder: (fullPath: string, name: string) => void;
   onCopy: (item: VfsDirEntry, fullPath: string) => void;
@@ -103,11 +102,6 @@ export function ContextMenu(props: ContextMenuProps) {
           kind: "action",
           label: props.dict.open,
           onSelect: () => props.onOpenFile(fullPath, false),
-        },
-        {
-          kind: "action",
-          label: props.dict.quickLook,
-          onSelect: () => props.onQuickLook(item, fullPath),
         },
         {
           kind: "action",

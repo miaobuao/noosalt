@@ -733,6 +733,7 @@ fn main() {
         "apps/com.noosalt.chat/package.json",
         "apps/com.noosalt.markdown/package.json",
         "apps/com.noosalt.text-editor/package.json",
+        "apps/com.noosalt.media-viewer/package.json",
         "apps/com.noosalt.members/package.json",
         "apps/com.noosalt.app-store/package.json",
         "apps/com.noosalt.terminal/package.json",

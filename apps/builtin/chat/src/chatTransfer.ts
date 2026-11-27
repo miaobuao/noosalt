@@ -6,6 +6,14 @@ import {
   type PickedFilePayload,
 } from "@noosalt/sdk";
 import {
+  getImageMimeType,
+  isImageFileName,
+  isMotionPhotoBytes,
+  parseImageDimensionsFromBytes,
+  sanitizeImageMeta,
+  type ImageMeta,
+} from "@noosalt/media-viewer";
+import {
   parseWavMeta,
   sanitizeAudioMeta,
   type ConversationAudioMeta,
@@ -56,7 +64,10 @@ export async function streamUploadAttachment(
   conversationRootPath: string,
   clientMessageId: string,
   attachment: PickedFilePayload,
-  opts?: CallOptions & { audioMeta?: ConversationAudioMeta },
+  opts?: CallOptions & {
+    audioMeta?: ConversationAudioMeta;
+    imageMeta?: ImageMeta;
+  },
 ): Promise<ConversationAttachmentRef> {
   throwIfAborted(opts?.signal);
   const root = conversationRootPath.replace(/\/+$/, "");
@@ -77,6 +88,20 @@ export async function streamUploadAttachment(
       return parsed
         ? { durationMs: parsed.durationMs, peaks: parsed.peaks }
         : undefined;
+    })();
+  const resolvedImageMeta =
+    sanitizeImageMeta(opts?.imageMeta) ??
+    (() => {
+      if (!isImageFileName(attachment.name)) return undefined;
+      const parsed = parseImageDimensionsFromBytes(attachment.bytes);
+      if (!parsed) return undefined;
+      const mime = getImageMimeType(attachment.name) ?? undefined;
+      const motionPhoto = isMotionPhotoBytes(attachment.bytes);
+      return sanitizeImageMeta({
+        ...parsed,
+        mime,
+        ...(motionPhoto ? { motionPhoto: true } : {}),
+      });
     })();
   const session = await vfs.beginWrite(destPath, {
     totalSize,
@@ -104,6 +129,7 @@ export async function streamUploadAttachment(
       path: destPath,
       size: totalSize,
       ...(resolvedAudioMeta ? { audioMeta: resolvedAudioMeta } : {}),
+      ...(resolvedImageMeta ? { imageMeta: resolvedImageMeta } : {}),
     };
   } catch (err) {
     if (!committed) {
@@ -247,7 +273,7 @@ export async function streamReadAttachmentBytes(
         if (offset + chunk.data.byteLength > maxBytes) {
           throw new NoosaltError(
             "InvalidInput",
-            "audio attachment exceeds inline playback size limit",
+            "attachment exceeds inline preview size limit",
           );
         }
         chunks.push(new Uint8Array(chunk.data));

@@ -140,6 +140,9 @@ importers:
       '@noosalt/board':
         specifier: workspace:*
         version: link:../../../packages/board
+      '@noosalt/media-viewer':
+        specifier: workspace:*
+        version: link:../../../packages/media-viewer
       '@noosalt/sdk':
         specifier: workspace:*
         version: link:../../../packages/sdk
@@ -155,6 +158,9 @@ importers:
 
   apps/builtin/files:
     dependencies:
+      '@noosalt/media-viewer':
+        specifier: workspace:*
+        version: link:../../../packages/media-viewer
       '@noosalt/sdk':
         specifier: workspace:*
         version: link:../../../packages/sdk
@@ -203,6 +209,24 @@ importers:
       '@noosalt/editor-core':
         specifier: workspace:*
         version: link:../../../packages/editor-core
+      '@noosalt/sdk':
+        specifier: workspace:*
+        version: link:../../../packages/sdk
+      '@noosalt/sdk-solid':
+        specifier: workspace:*
+        version: link:../../../packages/sdk-solid
+      '@noosalt/ui':
+        specifier: workspace:*
+        version: link:../../../packages/ui
+      solid-js:
+        specifier: 1.9.20
+        version: 1.9.20
+
+  apps/builtin/media-viewer:
+    dependencies:
+      '@noosalt/media-viewer':
+        specifier: workspace:*
+        version: link:../../../packages/media-viewer
       '@noosalt/sdk':
         specifier: workspace:*
         version: link:../../../packages/sdk
@@ -392,6 +416,18 @@ importers:
       '@noosalt/sdk':
         specifier: workspace:*
         version: link:../sdk
+      solid-js:
+        specifier: 1.9.20
+        version: 1.9.20
+
+  packages/media-viewer:
+    dependencies:
+      '@noosalt/ui':
+        specifier: workspace:*
+        version: link:../ui
+      photoswipe:
+        specifier: 5.4.4
+        version: 5.4.4
       solid-js:
         specifier: 1.9.20
         version: 1.9.20
@@ -1922,6 +1958,10 @@ packages:
   path-key@3.1.1:
     resolution: {integrity: sha512-ojmeN0qd+y0jszEtoY48r0Peq5dwMEkIlCOu6Q5f41lfkswXuKtYrhgoTpLnyIcHm24Uhqx+5Tqm2InSwLhE6Q==}
     engines: {node: '>=8'}
+
+  photoswipe@5.4.4:
+    resolution: {integrity: sha512-WNFHoKrkZNnvFFhbHL93WDkW3ifwVOXSW3w1UuZZelSmgXpIGiZSNlZJq37rR8YejqME2rHs9EhH9ZvlvFH2NA==}
+    engines: {node: '>= 0.12.0'}
 
   picocolors@1.1.1:
     resolution: {integrity: sha512-xceH2snhtb5M9liqDsmEw56le376mTZkEX/jEb/RxNFyegNul7eNslCXP9FDj/Lcu0X8KEyMceP2ntpaHrDEVA==}
@@ -3856,6 +3896,8 @@ snapshots:
   partial-json@0.1.7: {}
 
   path-key@3.1.1: {}
+
+  photoswipe@5.4.4: {}
 
   picocolors@1.1.1: {}
 

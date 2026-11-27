@@ -4,8 +4,6 @@ import {
   AlertTriangleIcon,
   EditIcon,
   ExternalLinkIcon,
-  EyeIcon,
-  FileTypeIcon,
   LockIcon,
   NsIconButton,
   TrashIcon,
@@ -13,6 +11,7 @@ import {
   cn,
 } from "@noosalt/ui";
 import type { FilesDict } from "../locales";
+import { FileThumbnail } from "./FileThumbnail";
 
 export interface FileRowProps {
   item: VfsDirEntry;
@@ -24,10 +23,8 @@ export interface FileRowProps {
   isDropTarget?: boolean;
   dict: FilesDict;
   onSelect: (fullPath: string) => void;
-  onHover: (fullPath: string | null) => void;
   onOpenDir: (fullPath: string) => void;
   onOpenFile: (fullPath: string, forceChooser: boolean) => void;
-  onQuickLook: (item: VfsDirEntry, fullPath: string) => void;
   onResolveConflict?: (item: VfsDirEntry, fullPath: string) => void;
   onRename: (fullPath: string, name: string) => void;
   onDelete: (fullPath: string, name: string, isDir: boolean) => void;
@@ -65,8 +62,6 @@ export function FileRow(props: FileRowProps) {
             : "hover:bg-ns-surface-low",
       )}
       onContextMenu={(e) => props.onContextMenu(e, props.item, props.fullPath)}
-      onMouseEnter={() => props.onHover(props.fullPath)}
-      onMouseLeave={() => props.onHover(null)}
       onDragOver={(e) => {
         if (!isDir() || !props.canWrite) return;
         props.onFolderDragOver?.(e, props.fullPath, props.item.name);
@@ -92,11 +87,14 @@ export function FileRow(props: FileRowProps) {
           else props.onOpenFile(props.fullPath, false);
         }}
       >
-        <FileTypeIcon
+        <FileThumbnail
           name={props.item.name}
+          fullPath={props.fullPath}
           isDir={isDir()}
           isAppPkg={props.isAppPkg}
-          size={32}
+          sizeBytes={props.item.size}
+          versionKey={props.item.entryHex ?? props.item.resourceHex}
+          variant="row"
         />
         <span class="ns-truncate">{props.item.name}</span>
       </button>
@@ -156,18 +154,6 @@ export function FileRow(props: FileRowProps) {
       <Show when={!isDir() || props.canWrite}>
         <div class="entry-actions pointer-events-none flex max-w-0 shrink-0 items-center gap-0.5 overflow-hidden opacity-0 transition-all duration-140 group-focus-within:pointer-events-auto group-focus-within:max-w-[140px] group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:max-w-[140px] group-hover:opacity-100">
           <Show when={!isDir()}>
-            <NsIconButton
-              size="sm"
-              class="!h-[30px] !w-[30px]"
-              title={props.dict.quickLook}
-              aria-label={props.dict.quickLook}
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onQuickLook(props.item, props.fullPath);
-              }}
-            >
-              <EyeIcon size={14} strokeWidth={2} />
-            </NsIconButton>
             <NsIconButton
               size="sm"
               class="!h-[30px] !w-[30px]"

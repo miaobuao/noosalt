@@ -18,6 +18,7 @@ pub const PKG_WORKBENCH: &str = "com.noosalt.workbench";
 pub const PKG_FILES: &str = "com.noosalt.files";
 pub const PKG_MARKDOWN: &str = "com.noosalt.markdown";
 pub const PKG_TEXT_EDITOR: &str = "com.noosalt.text-editor";
+pub const PKG_MEDIA_VIEWER: &str = "com.noosalt.media-viewer";
 pub const PKG_MEMBERS: &str = "com.noosalt.members";
 pub const PKG_APP_STORE: &str = "com.noosalt.app-store";
 pub const PKG_TERMINAL: &str = "com.noosalt.terminal";
