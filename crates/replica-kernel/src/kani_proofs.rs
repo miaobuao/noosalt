@@ -1027,3 +1027,173 @@ fn manifest_branch_bounds_header_binding_and_summary_conservation() {
         }
     }
 }
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during Kani verification"
+)]
+fn symbolic_domain_separated_hash(_purpose: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    if let Some(first) = parts.first()
+        && let Some(&b) = first.first()
+    {
+        out[0] = b;
+    }
+    out
+}
+
+/// Proves 16-ary range-authenticated Merkle node disjointness, proof-level fanout/position
+/// bounds, and `KeyShardV1` strict ascending `(UserId, DeviceId)` boundary enforcement.
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(protocol_core::domain_separated_hash, symbolic_domain_separated_hash)]
+fn key_shard_range_disjointness_and_proof_bounds() {
+    use crate::key_distribution::{
+        KEY_SHARD_MERKLE_FANOUT, KeyShardEntryV1, KeyShardProofLevelV1, KeyShardV1, MAX_KEY_SHARDS,
+        RangeNodeDigest, combine_range_merkle_children,
+    };
+    use protocol_core::{ContentHash, DeviceId, DeviceRef, HpkeBox, UserId};
+
+    let a1 = UserId::from_bytes([kani::any::<u8>(); 32]);
+    let a2 = UserId::from_bytes([kani::any::<u8>(); 32]);
+    let b1 = UserId::from_bytes([kani::any::<u8>(); 32]);
+    let b2 = UserId::from_bytes([kani::any::<u8>(); 32]);
+    let c1 = RangeNodeDigest {
+        first_user: a1,
+        last_user: a2,
+        hash: ContentHash::from_bytes([1; 32]),
+    };
+    let c2 = RangeNodeDigest {
+        first_user: b1,
+        last_user: b2,
+        hash: ContentHash::from_bytes([2; 32]),
+    };
+    let combined = combine_range_merkle_children(1, &[c1, c2]);
+    let expected_ok = a1 <= a2 && b1 <= b2 && a2 < b1;
+    assert_eq!(combined.is_ok(), expected_ok);
+    if let Ok(parent) = combined {
+        assert_eq!(parent.first_user, a1);
+        assert_eq!(parent.last_user, b2);
+    }
+
+    // Proof level position & sibling range bounds:
+    let pos: u8 = kani::any();
+    let lvl = KeyShardProofLevelV1::new(pos, vec![c1]);
+    assert_eq!(
+        lvl.is_ok(),
+        a1 <= a2 && usize::from(pos) <= 1 && 2 <= KEY_SHARD_MERKLE_FANOUT
+    );
+
+    // KeyShardV1 strict range & canonical ascending DeviceRef enforcement:
+    let shard_idx: u32 = kani::any();
+    let d1 = DeviceId::from_bytes([kani::any::<u8>(); 32]);
+    let d2 = DeviceId::from_bytes([kani::any::<u8>(); 32]);
+    let Ok(hpke_box) = HpkeBox::from_parts([0xAA; 32], vec![0xBB; 48]) else {
+        return;
+    };
+    let r1 = DeviceRef {
+        user: a1,
+        device: d1,
+    };
+    let r2 = DeviceRef {
+        user: b1,
+        device: d2,
+    };
+    let shard = KeyShardV1::new(
+        shard_idx,
+        a1,
+        b1,
+        vec![
+            KeyShardEntryV1 {
+                recipient: r1,
+                envelope: hpke_box.clone(),
+            },
+            KeyShardEntryV1 {
+                recipient: r2,
+                envelope: hpke_box,
+            },
+        ],
+    );
+    let shard_expected_ok = shard_idx < MAX_KEY_SHARDS && a1 <= b1 && r1 < r2;
+    assert_eq!(shard.is_ok(), shard_expected_ok);
+}
+
+/// Inductive step proof for `next_user_boundary_shard_end` (the production core of
+/// `partition_recipients_into_shards`): over ALL symbolic multi-device user distributions,
+/// symbolic `target_recipients in 1..=4`, and ANY valid user-boundary `start`, proves:
+/// 1. strict forward progress (`start < end <= len`);
+/// 2. zero `UserId` splitting (`end == len || sorted[end - 1].user < sorted[end].user`);
+/// 3. every multi-user shard strictly satisfies `end - start <= target_recipients`.
+#[kani::proof]
+#[kani::unwind(7)]
+fn key_shard_user_boundary_non_splitting() {
+    use crate::key_distribution::next_user_boundary_shard_end;
+    use protocol_core::{DeviceId, DeviceRef, HpkePublicKey, UserId};
+
+    let target: usize = kani::any();
+    kani::assume((1..=4).contains(&target));
+
+    let pk = HpkePublicKey::from_bytes([0x42; 32]);
+    // Symbolic non-decreasing 5-element user sequence (with strictly ascending DeviceId within each user).
+    let u0: u8 = kani::any();
+    let u1: u8 = kani::any();
+    let u2: u8 = kani::any();
+    let u3: u8 = kani::any();
+    let u4: u8 = kani::any();
+    kani::assume(u0 <= u1 && u1 <= u2 && u2 <= u3 && u3 <= u4);
+
+    let sorted = [
+        (
+            DeviceRef {
+                user: UserId::from_bytes([u0; 32]),
+                device: DeviceId::from_bytes([0; 32]),
+            },
+            pk,
+        ),
+        (
+            DeviceRef {
+                user: UserId::from_bytes([u1; 32]),
+                device: DeviceId::from_bytes([1; 32]),
+            },
+            pk,
+        ),
+        (
+            DeviceRef {
+                user: UserId::from_bytes([u2; 32]),
+                device: DeviceId::from_bytes([2; 32]),
+            },
+            pk,
+        ),
+        (
+            DeviceRef {
+                user: UserId::from_bytes([u3; 32]),
+                device: DeviceId::from_bytes([3; 32]),
+            },
+            pk,
+        ),
+        (
+            DeviceRef {
+                user: UserId::from_bytes([u4; 32]),
+                device: DeviceId::from_bytes([4; 32]),
+            },
+            pk,
+        ),
+    ];
+
+    let start: usize = kani::any();
+    kani::assume(start < sorted.len());
+    // Inductive precondition: `start` begins on a complete UserId boundary.
+    kani::assume(start == 0 || sorted[start - 1].0.user < sorted[start].0.user);
+
+    let Ok(end) = next_user_boundary_shard_end(&sorted, start, target) else {
+        panic!("valid sorted recipients must produce a shard boundary");
+    };
+    // 1. Strict forward progress & bounds safety.
+    assert!(end > start && end <= sorted.len());
+    // 2. Inductive postcondition: `end` also lands on a complete UserId boundary (ZERO user splitting!).
+    assert!(end == sorted.len() || sorted[end - 1].0.user < sorted[end].0.user);
+    // 3. Any multi-user shard MUST stay <= target.
+    if sorted[start].0.user != sorted[end - 1].0.user {
+        assert!(end - start <= target);
+    }
+}

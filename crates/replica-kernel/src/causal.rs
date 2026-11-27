@@ -4373,6 +4373,7 @@ mod tests {
                                 },
                                 history_seal: None,
                                 phase_secret_commit: None,
+                                key_distribution: None,
                                 signature: dummy_sig,
                             };
                             let dom_state = DomainState::from_genesis_verified(

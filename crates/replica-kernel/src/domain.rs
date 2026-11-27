@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use protocol_core::{
     AccessDomainId, BoundedCanonicalSet, ContentHash, DecodeError, Decoder, DeviceRef,
-    DomainControlId, Ed25519Signature, Encoder, GroupId, InvitationId, ObjectId, RecordId,
+    DomainControlId, Ed25519Signature, Encoder, GroupId, HpkeBox, InvitationId, ObjectId, RecordId,
     SchemaVersion, UserId, WireValue, WriteGrantId, derive_content_hash_wire,
     domain_separated_hash, verify_ed25519,
 };
@@ -18,6 +18,7 @@ use protocol_core::{
 use crate::ceremony::{JoinGrantSpec, JoinGrantState};
 use crate::error::KernelError;
 use crate::identity::{DeviceIdentity, UserControlState};
+use crate::key_distribution::KeyDistributionPayloadV1;
 
 const PURPOSE_DOMAIN_CONTROL: &[u8] = b"noosalt/domain-control/v1";
 const PURPOSE_HISTORY_SEAL_ROOT: &[u8] = b"noosalt/history-seal-root/v1";
@@ -536,6 +537,14 @@ pub enum DomainControlOp {
     FreezeEpoch {
         designated_successor: Option<DeviceRef>,
     },
+    /// Non-blocking O(1) incremental device admission: grants a newly authorized active device
+    /// of an existing member access to `target_phase` via a single HPKE envelope without rotating
+    /// or invalidating the Space's existing sharded key distribution tree.
+    GrantPhaseAccess {
+        target_phase: DomainControlId,
+        recipient: DeviceRef,
+        envelope: HpkeBox,
+    },
 }
 
 impl WireValue for DomainControlOp {
@@ -670,6 +679,17 @@ impl WireValue for DomainControlOp {
                 encoder.unsigned(17);
                 encoder.option(designated_successor.as_ref());
             }
+            Self::GrantPhaseAccess {
+                target_phase,
+                recipient,
+                envelope,
+            } => {
+                encoder.array(4);
+                encoder.unsigned(18);
+                target_phase.encode(encoder);
+                recipient.encode(encoder);
+                envelope.encode(encoder);
+            }
         }
     }
 
@@ -776,6 +796,19 @@ impl WireValue for DomainControlOp {
             (17, 2) => Ok(Self::FreezeEpoch {
                 designated_successor: decoder.option()?,
             }),
+            (18, 4) => {
+                let target_phase = DomainControlId::decode(decoder)?;
+                let recipient = DeviceRef::decode(decoder)?;
+                let envelope = HpkeBox::decode(decoder)?;
+                if envelope.ciphertext().len() > 128 {
+                    return Err(DecodeError::LimitExceeded);
+                }
+                Ok(Self::GrantPhaseAccess {
+                    target_phase,
+                    recipient,
+                    envelope,
+                })
+            }
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -791,6 +824,7 @@ pub struct DomainControlRecordV1 {
     pub op: DomainControlOp,
     pub history_seal: Option<HistorySealV1>,
     pub phase_secret_commit: Option<ContentHash>,
+    pub key_distribution: Option<Box<KeyDistributionPayloadV1>>,
     pub author: DeviceRef,
     pub signature: Ed25519Signature,
 }
@@ -809,10 +843,11 @@ impl DomainControlRecordV1 {
         op: &DomainControlOp,
         history_seal: Option<&HistorySealV1>,
         phase_secret_commit: Option<&ContentHash>,
+        key_distribution: Option<&KeyDistributionPayloadV1>,
         author: DeviceRef,
     ) -> Vec<u8> {
         let mut enc = Encoder::default();
-        enc.array(10);
+        enc.array(11);
         SchemaVersion.encode(&mut enc);
         domain.encode(&mut enc);
         enc.option(prev.as_ref());
@@ -822,6 +857,7 @@ impl DomainControlRecordV1 {
         op.encode(&mut enc);
         enc.option(history_seal);
         enc.option(phase_secret_commit);
+        enc.option(key_distribution);
         author.encode(&mut enc);
         enc.into_bytes()
     }
@@ -839,13 +875,14 @@ impl DomainControlRecordV1 {
         op: DomainControlOp,
         signer: &DeviceIdentity,
     ) -> Self {
-        Self::sign_with_seal_and_commit(
+        Self::sign_with_seal_commit_and_key_dist(
             domain,
             prev,
             seq,
             owner_epoch,
             parent_control_anchor,
             op,
+            None,
             None,
             None,
             signer,
@@ -866,7 +903,7 @@ impl DomainControlRecordV1 {
         history_seal: Option<HistorySealV1>,
         signer: &DeviceIdentity,
     ) -> Self {
-        Self::sign_with_seal_and_commit(
+        Self::sign_with_seal_commit_and_key_dist(
             domain,
             prev,
             seq,
@@ -874,6 +911,7 @@ impl DomainControlRecordV1 {
             parent_control_anchor,
             op,
             history_seal,
+            None,
             None,
             signer,
         )
@@ -894,6 +932,36 @@ impl DomainControlRecordV1 {
         phase_secret_commit: Option<ContentHash>,
         signer: &DeviceIdentity,
     ) -> Self {
+        Self::sign_with_seal_commit_and_key_dist(
+            domain,
+            prev,
+            seq,
+            owner_epoch,
+            parent_control_anchor,
+            op,
+            history_seal,
+            phase_secret_commit,
+            None,
+            signer,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "domain control record signing binds full canonical header, seal, phase commit, and sharded key distribution"
+    )]
+    pub fn sign_with_seal_commit_and_key_dist(
+        domain: AccessDomainId,
+        prev: Option<DomainControlId>,
+        seq: u64,
+        owner_epoch: u64,
+        parent_control_anchor: Option<DomainControlId>,
+        op: DomainControlOp,
+        history_seal: Option<HistorySealV1>,
+        phase_secret_commit: Option<ContentHash>,
+        key_distribution: Option<KeyDistributionPayloadV1>,
+        signer: &DeviceIdentity,
+    ) -> Self {
         let author = signer.device_ref();
         let bytes = Self::signable_bytes(
             domain,
@@ -904,6 +972,7 @@ impl DomainControlRecordV1 {
             &op,
             history_seal.as_ref(),
             phase_secret_commit.as_ref(),
+            key_distribution.as_ref(),
             author,
         );
         let signature = signer.sign(PURPOSE_DOMAIN_CONTROL, &bytes);
@@ -916,6 +985,7 @@ impl DomainControlRecordV1 {
             op,
             history_seal,
             phase_secret_commit,
+            key_distribution: key_distribution.map(Box::new),
             author,
             signature,
         }
@@ -936,6 +1006,7 @@ impl DomainControlRecordV1 {
             &self.op,
             self.history_seal.as_ref(),
             self.phase_secret_commit.as_ref(),
+            self.key_distribution.as_deref(),
             self.author,
         );
         verify_ed25519(
@@ -948,6 +1019,9 @@ impl DomainControlRecordV1 {
     }
 
     fn validate_local_structure(&self) -> Result<(), DecodeError> {
+        if self.key_distribution.is_some() && self.phase_secret_commit.is_none() {
+            return Err(DecodeError::InvalidValue);
+        }
         match &self.op {
             DomainControlOp::Genesis { spec, .. } => {
                 if self.prev.is_some()
@@ -982,7 +1056,7 @@ impl DomainControlRecordV1 {
 
 impl WireValue for DomainControlRecordV1 {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(11);
+        encoder.array(12);
         SchemaVersion.encode(encoder);
         self.domain.encode(encoder);
         encoder.option(self.prev.as_ref());
@@ -992,12 +1066,13 @@ impl WireValue for DomainControlRecordV1 {
         self.op.encode(encoder);
         encoder.option(self.history_seal.as_ref());
         encoder.option(self.phase_secret_commit.as_ref());
+        encoder.option(self.key_distribution.as_deref());
         self.author.encode(encoder);
         self.signature.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(11)?;
+        decoder.array(12)?;
         SchemaVersion::decode(decoder)?;
         let record = Self {
             domain: AccessDomainId::decode(decoder)?,
@@ -1008,6 +1083,7 @@ impl WireValue for DomainControlRecordV1 {
             op: DomainControlOp::decode(decoder)?,
             history_seal: decoder.option()?,
             phase_secret_commit: decoder.option()?,
+            key_distribution: decoder.option::<KeyDistributionPayloadV1>()?.map(Box::new),
             author: DeviceRef::decode(decoder)?,
             signature: Ed25519Signature::decode(decoder)?,
         };
@@ -1750,6 +1826,7 @@ impl DomainState {
                 DomainControlOp::IssueJoinGrant { .. }
                     | DomainControlOp::RevokeJoinGrant { .. }
                     | DomainControlOp::AdmitByGrant { .. }
+                    | DomainControlOp::GrantPhaseAccess { .. }
             );
         if !is_owner && !is_root_manager_grant_op {
             return Err(KernelError::Unauthorized);
@@ -2046,6 +2123,47 @@ impl DomainState {
                 next_designated = *designated_successor;
                 seal_old = true;
                 set_epoch_sealed = true;
+            }
+            DomainControlOp::GrantPhaseAccess {
+                target_phase,
+                recipient,
+                ..
+            } => {
+                // Non-blocking O(1) incremental device admission:
+                // 1. target_phase MUST exist in this domain's control chain;
+                // 2. recipient.user MUST be an active member both now and at `target_phase`;
+                // 3. when `recipient.user` is locally materialized, `recipient.device` MUST have
+                //    been authorized in their UserControl chain (preserving lazy-bootstrap and
+                //    historical chain replayability after future device retirements).
+                if !self.index_by_id.contains_key(target_phase) {
+                    return Err(KernelError::InvalidControlChain);
+                }
+                if member_role_after_strip(&recipient.user).is_none()
+                    || self
+                        .effective_role_at_phase(recipient.user, *target_phase, parent)
+                        .is_none()
+                {
+                    return Err(KernelError::Unauthorized);
+                }
+                if let Some(target_user) = users.get(&recipient.user)
+                    && !target_user.was_device_ever_authorized(recipient.device)
+                {
+                    return Err(KernelError::DeviceRetired);
+                }
+            }
+        }
+
+        // Verify any locally materialized recipient in an inline sharded key distribution was
+        // legitimately authorized (without blocking lazy bootstrap or future historical replay).
+        if let Some(KeyDistributionPayloadV1::Inline { shard, .. }) =
+            record.key_distribution.as_deref()
+        {
+            for entry in shard.entries() {
+                if let Some(u) = users.get(&entry.recipient.user)
+                    && !u.was_device_ever_authorized(entry.recipient.device)
+                {
+                    return Err(KernelError::DeviceRetired);
+                }
             }
         }
 
@@ -2493,6 +2611,7 @@ mod tests {
             op,
             history_seal: None,
             phase_secret_commit: None,
+            key_distribution: None,
             signature: Ed25519Signature::from_bytes([0u8; 64]),
         }
     }

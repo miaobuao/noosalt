@@ -1,0 +1,991 @@
+//! Pure synchronous Content-Addressed Sharded HPKE Key Distribution Tree (10,000+ member Spaces).
+//!
+//! Design invariants:
+//! - Deterministic sharding along complete `UserId` boundaries (`KEY_SHARD_TARGET_RECIPIENTS = 64`):
+//!   a single user's devices are NEVER split across two shards, so locating any member's shard is
+//!   an exact $O(\log S)$ range lookup over `[first_user, last_user]`.
+//! - Acyclic dual-root 16-ary range-authenticated BLAKE3 Merkle tree:
+//!   1. `plan_root`: commits to the deterministic `(domain, seq, owner_epoch, phase_secret_commit,
+//!      shard_ranges, recipient_sets)` plan BEFORE any HPKE encryption and is bound in every HPKE AAD.
+//!   2. `shards_root`: 16-ary range-authenticated BLAKE3 Merkle root over sealed `KeyShardV1` leaves,
+//!      signed inside `DomainControlRecordV1` via `KeyDistributionPayloadV1::External`.
+//! - Small domains (`<= 64` recipients) use `KeyDistributionPayloadV1::Inline` (zero extra hops);
+//!   large domains (`> 64` recipients) keep `DomainControlRecordV1` O(1) (~80 bytes) while each
+//!   member fetches only its own ~6 KiB shard + ~1.2 KiB Merkle inclusion proof.
+//! - Zero async, zero IO, zero `HashMap`/`HashSet`.
+
+use std::num::NonZeroU32;
+
+use protocol_core::{
+    AccessDomainId, ContentHash, DecodeError, Decoder, DeviceRef, DomainControlId, Encoder,
+    HpkeBox, HpkePublicKey, PhaseSecret, SchemaVersion, UserId, WireValue,
+    derive_content_hash_wire, domain_separated_hash, hpke_seal,
+};
+use zeroize::Zeroizing;
+
+use crate::error::KernelError;
+use crate::identity::DeviceIdentity;
+
+/// Soft recipient-device target per shard along complete `UserId` boundaries.
+pub const KEY_SHARD_TARGET_RECIPIENTS: usize = 64;
+
+/// Maximum recipient devices carried inline in `KeyDistributionPayloadV1::Inline`.
+pub const KEY_DIST_INLINE_MAX_RECIPIENTS: usize = KEY_SHARD_TARGET_RECIPIENTS;
+
+/// Maximum recipient devices accepted inside a single decoded `KeyShardV1` (allows a single user
+/// with >64 devices in their own dedicated shard while preventing unbounded DoS allocations).
+pub const MAX_RECIPIENTS_PER_KEY_SHARD: usize = 1_024;
+
+/// Branching factor of the range-authenticated BLAKE3 Merkle tree over key shards.
+pub const KEY_SHARD_MERKLE_FANOUT: usize = 16;
+
+/// Maximum Merkle tree depth (`16^4 = 65,536` shards -> ~4.2M recipient devices).
+pub const MAX_KEY_SHARD_MERKLE_DEPTH: usize = 4;
+
+/// Maximum total shards permitted in one sharded key distribution tree (`16^4`).
+pub const MAX_KEY_SHARDS: u32 = 65_536;
+
+const PURPOSE_KEY_DIST_PLAN_LEAF: &[u8] = b"noosalt/key-dist-plan-leaf/v1";
+const PURPOSE_KEY_DIST_PLAN_ROOT: &[u8] = b"noosalt/key-dist-plan-root/v1";
+const PURPOSE_KEY_DIST_HPKE_INFO: &[u8] = b"noosalt/key-dist-hpke-info/v1";
+const PURPOSE_KEY_DIST_HPKE_AAD: &[u8] = b"noosalt/key-dist-hpke-aad/v1";
+const PURPOSE_KEY_SHARD_LEAF: &[u8] = b"noosalt/key-shard-leaf/v1";
+const PURPOSE_KEY_SHARD_NODE: &[u8] = b"noosalt/key-shard-node/v1";
+const PURPOSE_GRANT_PHASE_INFO: &[u8] = b"noosalt/grant-phase-access-info/v1";
+const PURPOSE_GRANT_PHASE_AAD: &[u8] = b"noosalt/grant-phase-access-aad/v1";
+
+/// One sealed HPKE envelope targeting a specific `DeviceRef` inside a `KeyShardV1`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyShardEntryV1 {
+    pub recipient: DeviceRef,
+    pub envelope: HpkeBox,
+}
+
+impl WireValue for KeyShardEntryV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        self.recipient.encode(encoder);
+        self.envelope.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let recipient = DeviceRef::decode(decoder)?;
+        let envelope = HpkeBox::decode(decoder)?;
+        // Sealed 32-byte PhaseSecret + 16-byte AEAD tag = 48 bytes (cap tightly against DoS).
+        if envelope.ciphertext().len() > 128 {
+            return Err(DecodeError::LimitExceeded);
+        }
+        Ok(Self {
+            recipient,
+            envelope,
+        })
+    }
+}
+
+/// Content-addressed key distribution shard covering a contiguous, complete `UserId` range
+/// `[first_user, last_user]` with strictly sorted, deduplicated `(UserId, DeviceId)` entries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyShardV1 {
+    shard_index: u32,
+    first_user: UserId,
+    last_user: UserId,
+    entries: Vec<KeyShardEntryV1>,
+}
+
+impl KeyShardV1 {
+    pub fn new(
+        shard_index: u32,
+        first_user: UserId,
+        last_user: UserId,
+        entries: Vec<KeyShardEntryV1>,
+    ) -> Result<Self, DecodeError> {
+        if shard_index >= MAX_KEY_SHARDS
+            || entries.is_empty()
+            || entries.len() > MAX_RECIPIENTS_PER_KEY_SHARD
+            || first_user > last_user
+        {
+            return Err(DecodeError::InvalidValue);
+        }
+        let mut prev: Option<DeviceRef> = None;
+        for entry in &entries {
+            if entry.recipient.user < first_user || entry.recipient.user > last_user {
+                return Err(DecodeError::InvalidValue);
+            }
+            if let Some(p) = prev
+                && entry.recipient <= p
+            {
+                return Err(DecodeError::NonCanonical);
+            }
+            prev = Some(entry.recipient);
+        }
+        let Some(first) = entries.first() else {
+            return Err(DecodeError::InvalidValue);
+        };
+        let Some(last) = entries.last() else {
+            return Err(DecodeError::InvalidValue);
+        };
+        if first.recipient.user != first_user || last.recipient.user != last_user {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self {
+            shard_index,
+            first_user,
+            last_user,
+            entries,
+        })
+    }
+
+    pub const fn shard_index(&self) -> u32 {
+        self.shard_index
+    }
+
+    pub const fn first_user(&self) -> UserId {
+        self.first_user
+    }
+
+    pub const fn last_user(&self) -> UserId {
+        self.last_user
+    }
+
+    pub fn entries(&self) -> &[KeyShardEntryV1] {
+        &self.entries
+    }
+
+    pub fn contains_user(&self, user: UserId) -> bool {
+        self.first_user <= user && user <= self.last_user
+    }
+
+    /// Binary search for a specific recipient device's sealed `HpkeBox` in $O(\log |shard|)$.
+    pub fn find_entry(&self, recipient: DeviceRef) -> Option<&KeyShardEntryV1> {
+        self.entries
+            .binary_search_by_key(&recipient, |e| e.recipient)
+            .ok()
+            .and_then(|idx| self.entries.get(idx))
+    }
+
+    /// Computes the range-authenticated Merkle leaf digest for this shard.
+    pub fn merkle_leaf_digest(&self) -> RangeNodeDigest {
+        let content_hash = derive_content_hash_wire(self);
+        let idx_bytes = self.shard_index.to_be_bytes();
+        let digest = domain_separated_hash(
+            PURPOSE_KEY_SHARD_LEAF,
+            &[
+                &idx_bytes,
+                self.first_user.as_bytes(),
+                self.last_user.as_bytes(),
+                content_hash.as_bytes(),
+            ],
+        );
+        RangeNodeDigest {
+            first_user: self.first_user,
+            last_user: self.last_user,
+            hash: ContentHash::from_bytes(digest),
+        }
+    }
+}
+
+impl WireValue for KeyShardV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(5);
+        SchemaVersion.encode(encoder);
+        encoder.unsigned(u64::from(self.shard_index));
+        self.first_user.encode(encoder);
+        self.last_user.encode(encoder);
+        encoder.array(self.entries.len() as u64);
+        for entry in &self.entries {
+            entry.encode(encoder);
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(5)?;
+        SchemaVersion::decode(decoder)?;
+        let shard_index =
+            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        let first_user = UserId::decode(decoder)?;
+        let last_user = UserId::decode(decoder)?;
+        let count = decoder.bounded_array_len_max(MAX_RECIPIENTS_PER_KEY_SHARD)?;
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            entries.push(KeyShardEntryV1::decode(decoder)?);
+        }
+        Self::new(shard_index, first_user, last_user, entries)
+    }
+}
+
+/// Range-authenticated Merkle node summary binding `[first_user, last_user]` to `hash`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RangeNodeDigest {
+    pub first_user: UserId,
+    pub last_user: UserId,
+    pub hash: ContentHash,
+}
+
+impl RangeNodeDigest {
+    pub fn validate(&self) -> Result<(), DecodeError> {
+        if self.first_user > self.last_user {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(())
+    }
+}
+
+impl WireValue for RangeNodeDigest {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        self.first_user.encode(encoder);
+        self.last_user.encode(encoder);
+        self.hash.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        let first_user = UserId::decode(decoder)?;
+        let last_user = UserId::decode(decoder)?;
+        let hash = ContentHash::decode(decoder)?;
+        let node = Self {
+            first_user,
+            last_user,
+            hash,
+        };
+        node.validate()?;
+        Ok(node)
+    }
+}
+
+/// Computes the parent `RangeNodeDigest` of `1..=KEY_SHARD_MERKLE_FANOUT` strictly disjoint,
+/// ascending child ranges (`children[i].last_user < children[i+1].first_user`).
+pub fn combine_range_merkle_children(
+    height: u8,
+    children: &[RangeNodeDigest],
+) -> Result<RangeNodeDigest, DecodeError> {
+    if children.is_empty() || children.len() > KEY_SHARD_MERKLE_FANOUT {
+        return Err(DecodeError::InvalidValue);
+    }
+    let mut prev_last: Option<UserId> = None;
+    for child in children {
+        child.validate()?;
+        if let Some(pl) = prev_last
+            && child.first_user <= pl
+        {
+            return Err(DecodeError::InvalidValue);
+        }
+        prev_last = Some(child.last_user);
+    }
+    let mut enc = Encoder::with_capacity(children.len().saturating_mul(104).saturating_add(16));
+    enc.unsigned(u64::from(height));
+    enc.unsigned(children.len() as u64);
+    for child in children {
+        child.encode(&mut enc);
+    }
+    let hash = ContentHash::from_bytes(domain_separated_hash(
+        PURPOSE_KEY_SHARD_NODE,
+        &[enc.as_bytes()],
+    ));
+    Ok(RangeNodeDigest {
+        first_user: children[0].first_user,
+        last_user: children[children.len() - 1].last_user,
+        hash,
+    })
+}
+
+/// One level of a 16-ary range-authenticated Merkle inclusion proof:
+/// `position` is the child's slot (`0..=siblings.len()`), and `siblings` holds the other
+/// children of the parent node in canonical left-to-right order (excluding the child itself).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyShardProofLevelV1 {
+    pub position: u8,
+    pub siblings: Vec<RangeNodeDigest>,
+}
+
+impl KeyShardProofLevelV1 {
+    pub fn new(position: u8, siblings: Vec<RangeNodeDigest>) -> Result<Self, DecodeError> {
+        let total = siblings.len().saturating_add(1);
+        if total > KEY_SHARD_MERKLE_FANOUT || usize::from(position) >= total {
+            return Err(DecodeError::InvalidValue);
+        }
+        for s in &siblings {
+            s.validate()?;
+        }
+        Ok(Self { position, siblings })
+    }
+}
+
+impl WireValue for KeyShardProofLevelV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        encoder.unsigned(u64::from(self.position));
+        encoder.array(self.siblings.len() as u64);
+        for s in &self.siblings {
+            s.encode(encoder);
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let position = u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        let count = decoder.bounded_array_len_max(KEY_SHARD_MERKLE_FANOUT - 1)?;
+        let mut siblings = Vec::new();
+        for _ in 0..count {
+            siblings.push(RangeNodeDigest::decode(decoder)?);
+        }
+        Self::new(position, siblings)
+    }
+}
+
+/// $O(\log_{16} S)$ range-authenticated Merkle inclusion proof authenticating a `KeyShardV1`
+/// against the signed `shards_root` in `DomainControlRecordV1`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyShardInclusionProofV1 {
+    levels: Vec<KeyShardProofLevelV1>,
+}
+
+impl KeyShardInclusionProofV1 {
+    pub fn new(levels: Vec<KeyShardProofLevelV1>) -> Result<Self, DecodeError> {
+        if levels.len() > MAX_KEY_SHARD_MERKLE_DEPTH {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self { levels })
+    }
+
+    pub fn levels(&self) -> &[KeyShardProofLevelV1] {
+        &self.levels
+    }
+
+    /// Reconstructs the 16-ary range-authenticated Merkle root from `leaf`, rejecting any
+    /// overlapping/non-monotonic user ranges or root mismatch.
+    pub fn verify_leaf_digest(
+        &self,
+        expected_root: ContentHash,
+        leaf: RangeNodeDigest,
+    ) -> Result<(), KernelError> {
+        leaf.validate()?;
+        let mut current = leaf;
+        for (depth_idx, lvl) in self.levels.iter().enumerate() {
+            let height = u8::try_from(depth_idx + 1).map_err(|_| DecodeError::InvalidValue)?;
+            let pos = usize::from(lvl.position);
+            if pos > lvl.siblings.len() {
+                return Err(KernelError::InvalidControlChain);
+            }
+            let mut children = Vec::with_capacity(lvl.siblings.len().saturating_add(1));
+            children.extend_from_slice(&lvl.siblings[..pos]);
+            children.push(current);
+            children.extend_from_slice(&lvl.siblings[pos..]);
+            current = combine_range_merkle_children(height, &children)
+                .map_err(|_| KernelError::InvalidControlChain)?;
+        }
+        if current.hash != expected_root {
+            return Err(KernelError::ContentRootMismatch);
+        }
+        Ok(())
+    }
+
+    pub fn verify_shard(
+        &self,
+        expected_root: ContentHash,
+        shard: &KeyShardV1,
+    ) -> Result<(), KernelError> {
+        self.verify_leaf_digest(expected_root, shard.merkle_leaf_digest())
+    }
+}
+
+impl WireValue for KeyShardInclusionProofV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        SchemaVersion.encode(encoder);
+        encoder.array(self.levels.len() as u64);
+        for lvl in &self.levels {
+            lvl.encode(encoder);
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        SchemaVersion::decode(decoder)?;
+        let count = decoder.bounded_array_len_max(MAX_KEY_SHARD_MERKLE_DEPTH)?;
+        let mut levels = Vec::new();
+        for _ in 0..count {
+            levels.push(KeyShardProofLevelV1::decode(decoder)?);
+        }
+        Self::new(levels)
+    }
+}
+
+/// Signed key distribution commitment carried inside `DomainControlRecordV1`.
+/// - `Inline`: small domains (`<= 64` recipients) carry the single shard inline.
+/// - `External`: large domains (`> 64` recipients) carry an O(1) dual-root Merkle commitment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KeyDistributionPayloadV1 {
+    Inline {
+        plan_root: ContentHash,
+        shard: KeyShardV1,
+    },
+    External {
+        plan_root: ContentHash,
+        shards_root: ContentHash,
+        shard_count: NonZeroU32,
+        recipient_count: NonZeroU32,
+    },
+}
+
+impl KeyDistributionPayloadV1 {
+    pub const fn plan_root(&self) -> ContentHash {
+        match self {
+            Self::Inline { plan_root, .. } | Self::External { plan_root, .. } => *plan_root,
+        }
+    }
+
+    pub fn shards_root(&self) -> ContentHash {
+        match self {
+            Self::Inline { shard, .. } => shard.merkle_leaf_digest().hash,
+            Self::External { shards_root, .. } => *shards_root,
+        }
+    }
+
+    pub fn shard_count(&self) -> u32 {
+        match self {
+            Self::Inline { .. } => 1,
+            Self::External { shard_count, .. } => shard_count.get(),
+        }
+    }
+
+    pub fn recipient_count(&self) -> u32 {
+        match self {
+            Self::Inline { shard, .. } => u32::try_from(shard.entries().len()).unwrap_or(u32::MAX),
+            Self::External {
+                recipient_count, ..
+            } => recipient_count.get(),
+        }
+    }
+}
+
+impl WireValue for KeyDistributionPayloadV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::Inline { plan_root, shard } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(0);
+                plan_root.encode(encoder);
+                shard.encode(encoder);
+            }
+            Self::External {
+                plan_root,
+                shards_root,
+                shard_count,
+                recipient_count,
+            } => {
+                encoder.array(6);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(1);
+                plan_root.encode(encoder);
+                shards_root.encode(encoder);
+                encoder.unsigned(u64::from(shard_count.get()));
+                encoder.unsigned(u64::from(recipient_count.get()));
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(6)?;
+        SchemaVersion::decode(decoder)?;
+        let tag = decoder.unsigned()?;
+        match (tag, len) {
+            (0, 4) => {
+                let plan_root = ContentHash::decode(decoder)?;
+                let shard = KeyShardV1::decode(decoder)?;
+                if shard.shard_index() != 0
+                    || shard.entries().len() > KEY_DIST_INLINE_MAX_RECIPIENTS
+                {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::Inline { plan_root, shard })
+            }
+            (1, 6) => {
+                let plan_root = ContentHash::decode(decoder)?;
+                let shards_root = ContentHash::decode(decoder)?;
+                let sc = u32::try_from(decoder.unsigned()?)
+                    .ok()
+                    .and_then(NonZeroU32::new)
+                    .ok_or(DecodeError::InvalidValue)?;
+                if sc.get() > MAX_KEY_SHARDS {
+                    return Err(DecodeError::LimitExceeded);
+                }
+                let rc = u32::try_from(decoder.unsigned()?)
+                    .ok()
+                    .and_then(NonZeroU32::new)
+                    .ok_or(DecodeError::InvalidValue)?;
+                Ok(Self::External {
+                    plan_root,
+                    shards_root,
+                    shard_count: sc,
+                    recipient_count: rc,
+                })
+            }
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// Deterministic user-boundary shard partitioner:
+/// groups recipients strictly by `UserId` (sorted ascending) and packs complete user groups into
+/// shards of soft target `KEY_SHARD_TARGET_RECIPIENTS` (64). A single user's devices are NEVER
+/// split across shards.
+pub fn partition_recipients_into_shards(
+    recipients: &[(DeviceRef, HpkePublicKey)],
+) -> Result<Vec<Vec<(DeviceRef, HpkePublicKey)>>, KernelError> {
+    partition_recipients_with_target(recipients, KEY_SHARD_TARGET_RECIPIENTS)
+}
+
+/// Core user-boundary shard partitioner parameterized by soft target `target_recipients`
+/// (`1..=MAX_RECIPIENTS_PER_KEY_SHARD`). Sorts and deduplicates recipients canonically by
+/// `(UserId, DeviceId)` (last key wins on duplicate `DeviceRef`) without per-user map allocations.
+pub fn partition_recipients_with_target(
+    recipients: &[(DeviceRef, HpkePublicKey)],
+    target_recipients: usize,
+) -> Result<Vec<Vec<(DeviceRef, HpkePublicKey)>>, KernelError> {
+    if recipients.is_empty()
+        || target_recipients == 0
+        || target_recipients > MAX_RECIPIENTS_PER_KEY_SHARD
+    {
+        return Err(KernelError::InvalidControlChain);
+    }
+    let mut sorted = recipients.to_vec();
+    sorted.sort_by_key(|(d, _)| *d);
+    // Keep the last entry for any duplicate `DeviceRef` (matching BTreeMap::insert semantics).
+    let mut write = 0usize;
+    for read in 0..sorted.len() {
+        if write > 0 && sorted[write - 1].0 == sorted[read].0 {
+            sorted[write - 1] = sorted[read];
+        } else {
+            sorted[write] = sorted[read];
+            write += 1;
+        }
+    }
+    sorted.truncate(write);
+    partition_sorted_recipients_with_target(&sorted, target_recipients)
+}
+
+/// Pure, allocation-free user-boundary shard splitter: given a strictly ascending, deduplicated
+/// `sorted` recipient slice and `start < sorted.len()`, returns the exclusive `end` index of the
+/// next shard (`start < end <= sorted.len()`) that packs complete `UserId` groups up to soft
+/// target `target_recipients` without EVER splitting a `UserId` across shards.
+pub fn next_user_boundary_shard_end(
+    sorted: &[(DeviceRef, HpkePublicKey)],
+    start: usize,
+    target_recipients: usize,
+) -> Result<usize, KernelError> {
+    if start >= sorted.len()
+        || target_recipients == 0
+        || target_recipients > MAX_RECIPIENTS_PER_KEY_SHARD
+    {
+        return Err(KernelError::InvalidControlChain);
+    }
+    let mut end = start;
+    while end < sorted.len() {
+        let user = sorted[end].0.user;
+        let mut group_end = end + 1;
+        while group_end < sorted.len() && sorted[group_end].0.user == user {
+            group_end += 1;
+        }
+        let group_len = group_end - end;
+        if group_len > MAX_RECIPIENTS_PER_KEY_SHARD {
+            return Err(KernelError::QuotaExceeded);
+        }
+        let next_len = group_end - start;
+        if end > start && next_len > target_recipients {
+            break;
+        }
+        end = group_end;
+    }
+    Ok(end)
+}
+
+/// Linear-pass user-boundary shard partitioner over a strictly ascending, deduplicated
+/// `sorted` recipient slice. Guarantees NO `UserId` is ever split across two shards.
+pub fn partition_sorted_recipients_with_target(
+    sorted: &[(DeviceRef, HpkePublicKey)],
+    target_recipients: usize,
+) -> Result<Vec<Vec<(DeviceRef, HpkePublicKey)>>, KernelError> {
+    if sorted.is_empty()
+        || target_recipients == 0
+        || target_recipients > MAX_RECIPIENTS_PER_KEY_SHARD
+    {
+        return Err(KernelError::InvalidControlChain);
+    }
+    let mut prev: Option<DeviceRef> = None;
+    for (dev_ref, _) in sorted {
+        if let Some(p) = prev
+            && *dev_ref <= p
+        {
+            return Err(KernelError::InvalidControlChain);
+        }
+        prev = Some(*dev_ref);
+    }
+
+    let mut shards: Vec<Vec<(DeviceRef, HpkePublicKey)>> = Vec::new();
+    let mut start = 0usize;
+    while start < sorted.len() {
+        let end = next_user_boundary_shard_end(sorted, start, target_recipients)?;
+        shards.push(sorted[start..end].to_vec());
+        start = end;
+    }
+    if shards.len() > (MAX_KEY_SHARDS as usize) {
+        return Err(KernelError::QuotaExceeded);
+    }
+    Ok(shards)
+}
+
+/// Computes the deterministic acyclic `plan_root` BEFORE any HPKE sealing.
+pub fn compute_key_distribution_plan_root(
+    domain: AccessDomainId,
+    control_seq: u64,
+    owner_epoch: u64,
+    phase_secret_commit: ContentHash,
+    planned_shards: &[Vec<(DeviceRef, HpkePublicKey)>],
+) -> Result<ContentHash, KernelError> {
+    if planned_shards.is_empty() {
+        return Err(KernelError::InvalidControlChain);
+    }
+    let mut root_enc =
+        Encoder::with_capacity(planned_shards.len().saturating_mul(36).saturating_add(96));
+    domain.encode(&mut root_enc);
+    root_enc.unsigned(control_seq);
+    root_enc.unsigned(owner_epoch);
+    phase_secret_commit.encode(&mut root_enc);
+    root_enc.unsigned(planned_shards.len() as u64);
+
+    for (idx, shard) in planned_shards.iter().enumerate() {
+        let Some(first) = shard.first() else {
+            return Err(KernelError::InvalidControlChain);
+        };
+        let Some(last) = shard.last() else {
+            return Err(KernelError::InvalidControlChain);
+        };
+        let mut leaf_enc =
+            Encoder::with_capacity(shard.len().saturating_mul(68).saturating_add(72));
+        leaf_enc.unsigned(idx as u64);
+        first.0.user.encode(&mut leaf_enc);
+        last.0.user.encode(&mut leaf_enc);
+        leaf_enc.unsigned(shard.len() as u64);
+        for (dev_ref, _) in shard {
+            dev_ref.encode(&mut leaf_enc);
+        }
+        let leaf_hash = domain_separated_hash(PURPOSE_KEY_DIST_PLAN_LEAF, &[leaf_enc.as_bytes()]);
+        root_enc.bytes(&leaf_hash);
+    }
+    Ok(ContentHash::from_bytes(domain_separated_hash(
+        PURPOSE_KEY_DIST_PLAN_ROOT,
+        &[root_enc.as_bytes()],
+    )))
+}
+
+/// Computes the canonical HPKE AAD binding an envelope to `(domain, seq, epoch, commit, plan_root, shard_index, recipient)`.
+pub fn derive_key_distribution_aad(
+    domain: AccessDomainId,
+    control_seq: u64,
+    owner_epoch: u64,
+    phase_secret_commit: ContentHash,
+    plan_root: ContentHash,
+    shard_index: u32,
+    recipient: DeviceRef,
+) -> [u8; 32] {
+    let seq_b = control_seq.to_be_bytes();
+    let epoch_b = owner_epoch.to_be_bytes();
+    let idx_b = shard_index.to_be_bytes();
+    domain_separated_hash(
+        PURPOSE_KEY_DIST_HPKE_AAD,
+        &[
+            domain.as_bytes(),
+            &seq_b,
+            &epoch_b,
+            phase_secret_commit.as_bytes(),
+            plan_root.as_bytes(),
+            &idx_b,
+            recipient.user.as_bytes(),
+            recipient.device.as_bytes(),
+        ],
+    )
+}
+
+/// Builds a 16-ary range-authenticated Merkle tree over `shards`, returning `(shards_root, proofs)`.
+pub fn build_key_shard_merkle_tree(
+    shards: &[KeyShardV1],
+) -> Result<(ContentHash, Vec<KeyShardInclusionProofV1>), KernelError> {
+    if shards.is_empty() || shards.len() > (MAX_KEY_SHARDS as usize) {
+        return Err(KernelError::InvalidControlChain);
+    }
+    let mut levels: Vec<Vec<RangeNodeDigest>> = Vec::new();
+    let leaves: Vec<RangeNodeDigest> = shards.iter().map(KeyShardV1::merkle_leaf_digest).collect();
+    // Validate strict ascending disjoint ranges across all leaves.
+    for pair in leaves.windows(2) {
+        if pair[0].last_user >= pair[1].first_user {
+            return Err(KernelError::InvalidControlChain);
+        }
+    }
+    levels.push(leaves);
+
+    while levels.last().is_some_and(|lvl| lvl.len() > 1) {
+        let height = u8::try_from(levels.len()).map_err(|_| KernelError::InvalidControlChain)?;
+        if usize::from(height) > MAX_KEY_SHARD_MERKLE_DEPTH {
+            return Err(KernelError::QuotaExceeded);
+        }
+        let prev = &levels[levels.len() - 1];
+        let mut next = Vec::with_capacity(prev.len().div_ceil(KEY_SHARD_MERKLE_FANOUT));
+        for group in prev.chunks(KEY_SHARD_MERKLE_FANOUT) {
+            next.push(
+                combine_range_merkle_children(height, group)
+                    .map_err(|_| KernelError::InvalidControlChain)?,
+            );
+        }
+        levels.push(next);
+    }
+
+    let root = levels
+        .last()
+        .and_then(|top| top.first())
+        .ok_or(KernelError::InvalidControlChain)?
+        .hash;
+
+    let mut proofs = Vec::with_capacity(shards.len());
+    for leaf_idx in 0..shards.len() {
+        let mut cur_idx = leaf_idx;
+        let mut proof_levels = Vec::with_capacity(levels.len().saturating_sub(1));
+        for level in levels.iter().take(levels.len().saturating_sub(1)) {
+            let group_start = (cur_idx / KEY_SHARD_MERKLE_FANOUT) * KEY_SHARD_MERKLE_FANOUT;
+            let group_end = group_start
+                .saturating_add(KEY_SHARD_MERKLE_FANOUT)
+                .min(level.len());
+            let pos = cur_idx - group_start;
+            let mut siblings = Vec::with_capacity((group_end - group_start).saturating_sub(1));
+            for (offset, digest) in level[group_start..group_end].iter().enumerate() {
+                if offset != pos {
+                    siblings.push(*digest);
+                }
+            }
+            let pos_u8 = u8::try_from(pos).map_err(|_| KernelError::InvalidControlChain)?;
+            proof_levels.push(
+                KeyShardProofLevelV1::new(pos_u8, siblings)
+                    .map_err(|_| KernelError::InvalidControlChain)?,
+            );
+            cur_idx /= KEY_SHARD_MERKLE_FANOUT;
+        }
+        proofs.push(
+            KeyShardInclusionProofV1::new(proof_levels)
+                .map_err(|_| KernelError::InvalidControlChain)?,
+        );
+    }
+
+    Ok((root, proofs))
+}
+
+/// Complete output of sealing a `PhaseSecret` for all active recipients of a domain phase.
+#[derive(Clone, Debug)]
+pub struct SealedKeyDistribution {
+    pub payload: KeyDistributionPayloadV1,
+    /// Non-empty for `External` trees (and contains the single shard + empty proof for `Inline`).
+    pub shards: Vec<(KeyShardV1, KeyShardInclusionProofV1)>,
+}
+
+/// Seals `phase_secret` for all `recipients` into either `KeyDistributionPayloadV1::Inline`
+/// (`<= 64` recipients) or a content-addressed 16-ary sharded HPKE Merkle tree (`> 64` recipients).
+pub fn seal_sharded_key_distribution<R>(
+    domain: AccessDomainId,
+    control_seq: u64,
+    owner_epoch: u64,
+    phase_secret: &PhaseSecret,
+    phase_secret_commit: ContentHash,
+    recipients: &[(DeviceRef, HpkePublicKey)],
+    mut next_ephemeral_seed: R,
+) -> Result<SealedKeyDistribution, KernelError>
+where
+    R: FnMut() -> [u8; 32],
+{
+    let planned = partition_recipients_into_shards(recipients)?;
+    let plan_root = compute_key_distribution_plan_root(
+        domain,
+        control_seq,
+        owner_epoch,
+        phase_secret_commit,
+        &planned,
+    )?;
+
+    let mut total_recipients: u32 = 0;
+    let mut sealed_shards = Vec::with_capacity(planned.len());
+    for (idx, shard_plan) in planned.iter().enumerate() {
+        let shard_idx = u32::try_from(idx).map_err(|_| KernelError::QuotaExceeded)?;
+        let Some(first) = shard_plan.first() else {
+            return Err(KernelError::InvalidControlChain);
+        };
+        let Some(last) = shard_plan.last() else {
+            return Err(KernelError::InvalidControlChain);
+        };
+        let mut entries = Vec::with_capacity(shard_plan.len());
+        for &(recipient, pk) in shard_plan {
+            let aad = derive_key_distribution_aad(
+                domain,
+                control_seq,
+                owner_epoch,
+                phase_secret_commit,
+                plan_root,
+                shard_idx,
+                recipient,
+            );
+            let eph_seed = Zeroizing::new(next_ephemeral_seed());
+            let envelope = hpke_seal(
+                &pk,
+                PURPOSE_KEY_DIST_HPKE_INFO,
+                &aad,
+                phase_secret.expose_secret(),
+                *eph_seed,
+            )?;
+            entries.push(KeyShardEntryV1 {
+                recipient,
+                envelope,
+            });
+            total_recipients = total_recipients
+                .checked_add(1)
+                .ok_or(KernelError::QuotaExceeded)?;
+        }
+        let shard = KeyShardV1::new(shard_idx, first.0.user, last.0.user, entries)
+            .map_err(|_| KernelError::InvalidControlChain)?;
+        sealed_shards.push(shard);
+    }
+
+    let (shards_root, proofs) = build_key_shard_merkle_tree(&sealed_shards)?;
+    let payload = if sealed_shards.len() == 1
+        && sealed_shards[0].entries().len() <= KEY_DIST_INLINE_MAX_RECIPIENTS
+    {
+        KeyDistributionPayloadV1::Inline {
+            plan_root,
+            shard: sealed_shards[0].clone(),
+        }
+    } else {
+        let shard_count = u32::try_from(sealed_shards.len())
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or(KernelError::QuotaExceeded)?;
+        let recipient_count =
+            NonZeroU32::new(total_recipients).ok_or(KernelError::InvalidControlChain)?;
+        KeyDistributionPayloadV1::External {
+            plan_root,
+            shards_root,
+            shard_count,
+            recipient_count,
+        }
+    };
+
+    let shards_with_proofs = sealed_shards.into_iter().zip(proofs).collect();
+    Ok(SealedKeyDistribution {
+        payload,
+        shards: shards_with_proofs,
+    })
+}
+
+/// Verifies `proof` against `expected_shards_root`, locates `device`'s HPKE envelope inside `shard`,
+/// decrypts with `plan_root`-bound AAD, and verifies `derive_phase_secret_commit == phase_secret_commit`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verification requires exact authenticated control header + proof + device secret"
+)]
+pub fn open_key_distribution_shard(
+    device: &DeviceIdentity,
+    domain: AccessDomainId,
+    control_seq: u64,
+    owner_epoch: u64,
+    phase_secret_commit: ContentHash,
+    plan_root: ContentHash,
+    expected_shards_root: ContentHash,
+    shard: &KeyShardV1,
+    proof: &KeyShardInclusionProofV1,
+) -> Result<PhaseSecret, KernelError> {
+    proof.verify_shard(expected_shards_root, shard)?;
+    let recipient = device.device_ref();
+    let entry = shard
+        .find_entry(recipient)
+        .ok_or(KernelError::Unauthorized)?;
+    let aad = derive_key_distribution_aad(
+        domain,
+        control_seq,
+        owner_epoch,
+        phase_secret_commit,
+        plan_root,
+        shard.shard_index(),
+        recipient,
+    );
+    let plain = device
+        .hpke_key()
+        .open(&entry.envelope, PURPOSE_KEY_DIST_HPKE_INFO, &aad)?;
+    let raw: [u8; 32] = plain
+        .as_slice()
+        .try_into()
+        .map_err(|_| KernelError::Core(protocol_core::CoreError::AeadDecryptFailed))?;
+    let secret = PhaseSecret::from_bytes(raw);
+    if protocol_core::derive_phase_secret_commit(domain, &secret) != phase_secret_commit {
+        return Err(KernelError::ContentRootMismatch);
+    }
+    Ok(secret)
+}
+
+/// Computes canonical HPKE AAD for non-blocking incremental device admission (`GrantPhaseAccess`).
+pub fn derive_grant_phase_access_aad(
+    domain: AccessDomainId,
+    target_phase: DomainControlId,
+    recipient: DeviceRef,
+) -> [u8; 32] {
+    domain_separated_hash(
+        PURPOSE_GRANT_PHASE_AAD,
+        &[
+            domain.as_bytes(),
+            target_phase.as_bytes(),
+            recipient.user.as_bytes(),
+            recipient.device.as_bytes(),
+        ],
+    )
+}
+
+/// Seals `phase_secret` for a newly added active device of an existing member (`GrantPhaseAccess`)
+/// without rotating or invalidating the Space's existing sharded key distribution tree.
+pub fn seal_grant_phase_access_envelope(
+    domain: AccessDomainId,
+    target_phase: DomainControlId,
+    recipient: DeviceRef,
+    recipient_hpke: &HpkePublicKey,
+    phase_secret: &PhaseSecret,
+    ephemeral_seed: [u8; 32],
+) -> Result<HpkeBox, KernelError> {
+    let aad = derive_grant_phase_access_aad(domain, target_phase, recipient);
+    Ok(hpke_seal(
+        recipient_hpke,
+        PURPOSE_GRANT_PHASE_INFO,
+        &aad,
+        phase_secret.expose_secret(),
+        ephemeral_seed,
+    )?)
+}
+
+/// Opens a `GrantPhaseAccess` HPKE envelope for `device` and verifies `expected_commit` if present.
+pub fn open_grant_phase_access_envelope(
+    device: &DeviceIdentity,
+    domain: AccessDomainId,
+    target_phase: DomainControlId,
+    envelope: &HpkeBox,
+    expected_commit: Option<ContentHash>,
+) -> Result<PhaseSecret, KernelError> {
+    let aad = derive_grant_phase_access_aad(domain, target_phase, device.device_ref());
+    let plain = device
+        .hpke_key()
+        .open(envelope, PURPOSE_GRANT_PHASE_INFO, &aad)?;
+    let raw: [u8; 32] = plain
+        .as_slice()
+        .try_into()
+        .map_err(|_| KernelError::Core(protocol_core::CoreError::AeadDecryptFailed))?;
+    let secret = PhaseSecret::from_bytes(raw);
+    if let Some(commit) = expected_commit
+        && protocol_core::derive_phase_secret_commit(domain, &secret) != commit
+    {
+        return Err(KernelError::ContentRootMismatch);
+    }
+    Ok(secret)
+}

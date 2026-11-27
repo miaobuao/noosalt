@@ -21,6 +21,7 @@ pub mod error;
 pub mod identity;
 #[cfg(kani)]
 mod kani_proofs;
+pub mod key_distribution;
 pub mod recovery;
 
 pub use blob::{
@@ -63,6 +64,16 @@ pub use identity::{
     DeviceIdentity, DeviceStatus, HandshakeAuth, HandshakeHello, MAX_HANDSHAKE_META_BYTES,
     PeerHandshakeInitiator, PeerHandshakeResponder, UserControlOp, UserControlRecordV1,
     UserControlSigner, UserControlState, UserIdentity, VerifiedPeerLink,
+};
+pub use key_distribution::{
+    KEY_DIST_INLINE_MAX_RECIPIENTS, KEY_SHARD_MERKLE_FANOUT, KEY_SHARD_TARGET_RECIPIENTS,
+    KeyDistributionPayloadV1, KeyShardEntryV1, KeyShardInclusionProofV1, KeyShardProofLevelV1,
+    KeyShardV1, MAX_KEY_SHARD_MERKLE_DEPTH, MAX_KEY_SHARDS, MAX_RECIPIENTS_PER_KEY_SHARD,
+    RangeNodeDigest, SealedKeyDistribution, build_key_shard_merkle_tree,
+    combine_range_merkle_children, compute_key_distribution_plan_root,
+    derive_grant_phase_access_aad, derive_key_distribution_aad, open_grant_phase_access_envelope,
+    open_key_distribution_shard, partition_recipients_into_shards,
+    seal_grant_phase_access_envelope, seal_sharded_key_distribution,
 };
 pub use recovery::{
     Argon2idParams, CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE, ENCRYPTED_CARD_ARMOR_PREFIX,

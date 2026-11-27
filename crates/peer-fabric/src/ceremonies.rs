@@ -801,7 +801,12 @@ impl FabricNode {
             }
             single
         };
-        let member_user_controls = self.node.domain_member_user_controls(domain)?;
+        // Send ONLY essential bootstrap UserControl chains required to cryptographically verify
+        // `domain_controls` (founder + owner + control authors + claimer), avoiding 10k-member
+        // invitation frame blowup; passive co-members load lazily via paginated SyncControls.
+        let member_user_controls = self
+            .node
+            .domain_essential_bootstrap_user_controls(domain, &[req.claimer_device.user])?;
         Ok(InvitationWireResp::Admitted {
             member_user_controls,
             domain_controls,
