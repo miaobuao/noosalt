@@ -1389,6 +1389,9 @@ impl DomainState {
         users: &BTreeMap<UserId, UserControlState>,
         parent: Option<&DomainState>,
     ) -> Result<Self, KernelError> {
+        record
+            .validate_local_structure()
+            .map_err(|_| KernelError::InvalidControlChain)?;
         if record.prev.is_some()
             || record.seq != 0
             || record.owner_epoch != 0
@@ -1778,6 +1781,9 @@ impl DomainState {
         if self.index_by_id.contains_key(&cid) {
             return Ok((cid, None));
         }
+        record
+            .validate_local_structure()
+            .map_err(|_| KernelError::InvalidControlChain)?;
         if record.domain != self.genesis.domain {
             return Err(KernelError::InvalidControlChain);
         }

@@ -1213,6 +1213,32 @@ impl FabricNode {
         Ok(false)
     }
 
+    /// Returns `true` iff `head` carries a `KeyDistributionPayloadV1` that THIS responder can
+    /// actually serve without falling back to single-peer `phase_secret_envelopes`:
+    /// - `Inline`: always self-contained in the control record;
+    /// - `External`: ONLY when this responder locally stores the shards in `NS_KEY_SHARDS`
+    ///   (e.g. Owner/mirror), so non-owner peers can still relay the phase secret to another
+    ///   authorized member when the Owner is offline!
+    async fn responder_can_serve_head_key_dist(
+        &self,
+        domain: AccessDomainId,
+        dom_opt: Option<&node_substrate::DomainState>,
+    ) -> Result<bool, FabricError> {
+        let Some(last_dc) = dom_opt.and_then(|d| d.control_records().last()) else {
+            return Ok(false);
+        };
+        let Some(kdist) = last_dc.key_distribution.as_deref() else {
+            return Ok(false);
+        };
+        match kdist {
+            KeyDistributionPayloadV1::Inline { .. } => Ok(true),
+            KeyDistributionPayloadV1::External { .. } => Ok(self
+                .node
+                .has_key_shards_for_phase(domain, last_dc.control_id())
+                .await?),
+        }
+    }
+
     async fn open_and_register_phase_secrets(
         &self,
         domain: AccessDomainId,
@@ -1306,6 +1332,16 @@ impl FabricNode {
         req: PeerLinkReq,
         cached_reconcile: &mut Option<(AccessDomainId, ObjectScope, ReconcileIndex)>,
     ) -> Result<PeerLinkResp, FabricError> {
+        // Unified pre-dispatch domain membership gate for ALL post-control-sync RPCs
+        // (`Reconcile`, `PushRecords`, `FetchRecords`, `FinalizeSync`, `FetchChunks`, `FetchKeyShard`).
+        if let Some(target_domain) = req.member_gated_domain()
+            && self
+                .node
+                .effective_role(target_domain, peer.user)?
+                .is_none()
+        {
+            return Ok(PeerLinkResp::Unauthorized);
+        }
         match req {
             PeerLinkReq::SyncControls {
                 domain,
@@ -1323,30 +1359,24 @@ impl FabricNode {
                 // domain member or offering valid domain controls for `domain`) chains for users
                 // referenced by `domain` or the offered `domain` controls.
                 let peer_is_member_before = self.node.effective_role(domain, peer.user)?.is_some();
+                let parent_domain = self
+                    .node
+                    .domain_state(domain)?
+                    .and_then(|d| d.genesis().parent_domain());
                 let mut allowed_uc_users: BTreeSet<UserId> = BTreeSet::new();
                 allowed_uc_users.insert(peer.user);
                 if peer_is_member_before {
-                    if let Some(dom) = self.node.domain_state(domain)? {
-                        allowed_uc_users.insert(dom.genesis().founder);
-                        allowed_uc_users.insert(dom.current_owner());
-                        for &u in dom.members().keys() {
-                            allowed_uc_users.insert(u);
-                        }
-                        for rec in dom.control_records() {
-                            allowed_uc_users.insert(rec.author.user);
-                        }
-                    }
-                    for dc in &offered_domain_controls {
-                        if dc.domain == domain {
-                            allowed_uc_users.insert(dc.author.user);
+                    let collect_dc_users =
+                        |dc: &DomainControlRecordV1, out: &mut BTreeSet<UserId>| {
+                            out.insert(dc.author.user);
                             match &dc.op {
                                 DomainControlOp::SetMemberRole { user, .. }
                                 | DomainControlOp::AdmitByGrant { user, .. }
                                 | DomainControlOp::RemoveMember { user } => {
-                                    allowed_uc_users.insert(*user);
+                                    out.insert(*user);
                                 }
                                 DomainControlOp::AuthorizeChildTakeover { successor, .. } => {
-                                    allowed_uc_users.insert(successor.user);
+                                    out.insert(successor.user);
                                 }
                                 DomainControlOp::SetDesignatedSuccessor {
                                     successor: Some(dev),
@@ -1354,13 +1384,36 @@ impl FabricNode {
                                 | DomainControlOp::FreezeEpoch {
                                     designated_successor: Some(dev),
                                 } => {
-                                    allowed_uc_users.insert(dev.user);
+                                    out.insert(dev.user);
                                 }
                                 DomainControlOp::GrantPhaseAccess { recipient, .. } => {
-                                    allowed_uc_users.insert(recipient.user);
+                                    out.insert(recipient.user);
                                 }
                                 _ => {}
                             }
+                        };
+                    if let Some(dom) = self.node.domain_state(domain)? {
+                        allowed_uc_users.insert(dom.genesis().founder);
+                        allowed_uc_users.insert(dom.current_owner());
+                        for &u in dom.members().keys() {
+                            allowed_uc_users.insert(u);
+                        }
+                        for rec in dom.control_records() {
+                            collect_dc_users(rec, &mut allowed_uc_users);
+                        }
+                    }
+                    if let Some(pid) = parent_domain
+                        && let Some(pdom) = self.node.domain_state(pid)?
+                    {
+                        allowed_uc_users.insert(pdom.genesis().founder);
+                        allowed_uc_users.insert(pdom.current_owner());
+                        for rec in pdom.control_records() {
+                            collect_dc_users(rec, &mut allowed_uc_users);
+                        }
+                    }
+                    for dc in &offered_domain_controls {
+                        if dc.domain == domain || Some(dc.domain) == parent_domain {
+                            collect_dc_users(dc, &mut allowed_uc_users);
                         }
                     }
                 }
@@ -1375,10 +1428,6 @@ impl FabricNode {
                     let _ = self.node.apply_user_control(uc).await;
                 }
                 // Only accept domain controls belonging to `domain` or its parent anchor!
-                let parent_domain = self
-                    .node
-                    .domain_state(domain)?
-                    .and_then(|d| d.genesis().parent_domain());
                 let local_dev_opt = self.node.local_device().ok();
                 let mut controls_applied = false;
                 let mut secrets_updated = false;
@@ -1554,11 +1603,10 @@ impl FabricNode {
                 let has_more_user_controls = u_end < all_user_controls.len();
                 let user_controls = all_user_controls[u_off..u_end].to_vec();
 
-                let head_has_key_dist = dom_opt
-                    .as_ref()
-                    .and_then(|d| d.control_records().last())
-                    .is_some_and(|r| r.key_distribution.is_some());
-                let phase_secret_envelopes = if domain_control_offset == 0 && !head_has_key_dist {
+                let can_serve_key_dist = self
+                    .responder_can_serve_head_key_dist(domain, dom_opt.as_ref())
+                    .await?;
+                let phase_secret_envelopes = if domain_control_offset == 0 && !can_serve_key_dist {
                     if let Some(head) = remote_control_head {
                         self.seal_authorized_phase_secrets(domain, peer, [head])?
                     } else {
@@ -1586,9 +1634,6 @@ impl FabricNode {
                 aoi: remote_aoi,
                 message,
             } => {
-                if self.node.effective_role(domain, peer.user)?.is_none() {
-                    return Ok(PeerLinkResp::Unauthorized);
-                }
                 let local_aoi = self
                     .state
                     .lock()
@@ -1624,9 +1669,6 @@ impl FabricNode {
                 })
             }
             PeerLinkReq::PushRecords { domain, records } => {
-                if self.node.effective_role(domain, peer.user)?.is_none() {
-                    return Ok(PeerLinkResp::Unauthorized);
-                }
                 let (admitted, _) = self.admit_synced_records_topo(domain, records).await?;
                 Ok(PeerLinkResp::PushRecordsAck { admitted })
             }
@@ -1635,9 +1677,6 @@ impl FabricNode {
                 aoi: remote_aoi,
                 record_ids,
             } => {
-                if self.node.effective_role(domain, peer.user)?.is_none() {
-                    return Ok(PeerLinkResp::Unauthorized);
-                }
                 let local_aoi = self
                     .state
                     .lock()
@@ -1679,9 +1718,6 @@ impl FabricNode {
                 domain,
                 aoi: remote_aoi,
             } => {
-                if self.node.effective_role(domain, peer.user)?.is_none() {
-                    return Ok(PeerLinkResp::Unauthorized);
-                }
                 let (local_aoi_version, local_aoi) = self
                     .state
                     .lock()
@@ -1694,7 +1730,7 @@ impl FabricNode {
                 let (_, peer_aoi_digest) = self.compute_scoped_root(domain, &local_aoi).await?;
 
                 // Collect LIVE blob closure (including Merkle B-tree branches) in shared_s and
-                // register per-(peer, domain) L2 RetentionPin BEFORE signing FullClosureWithBlobs!
+                // register per-(peer, domain) RetentionPin BEFORE signing FullClosureWithBlobs!
                 let (all_blobs_present, shared_chunks) = self
                     .collect_blobs_for_domain(domain, shared_s.as_subset())
                     .await?;
@@ -1770,11 +1806,10 @@ impl FabricNode {
 
                 let dom_state = self.node.domain_state(domain)?;
                 let remote_control_head = dom_state.as_ref().map(|d| d.head());
-                let head_has_key_dist = dom_state
-                    .as_ref()
-                    .and_then(|d| d.control_records().last())
-                    .is_some_and(|r| r.key_distribution.is_some());
-                let phase_secret_envelopes = if !head_has_key_dist {
+                let can_serve_key_dist = self
+                    .responder_can_serve_head_key_dist(domain, dom_state.as_ref())
+                    .await?;
+                let phase_secret_envelopes = if !can_serve_key_dist {
                     if let Some(head) = remote_control_head {
                         self.seal_authorized_phase_secrets(domain, peer, [head])?
                     } else {
@@ -1798,9 +1833,6 @@ impl FabricNode {
                 )))
             }
             PeerLinkReq::FetchChunks { domain, chunk_ids } => {
-                if self.node.effective_role(domain, peer.user)?.is_none() {
-                    return Ok(PeerLinkResp::Unauthorized);
-                }
                 // Deduplicate chunk_ids and cap packed response size strictly under the 8 MiB stream frame limit!
                 let mut chunks = Vec::new();
                 let mut seen = BTreeSet::new();
@@ -1837,9 +1869,9 @@ impl FabricNode {
                 phase,
                 user,
             } => {
-                // Strictly enforce BOTH active domain membership AND self-only user scope
-                // (a peer may ONLY fetch the shard covering its own UserId — zero cross-user enumeration!).
-                if peer.user != user || self.node.effective_role(domain, peer.user)?.is_none() {
+                // Active membership is already enforced by `req.member_gated_domain()`; enforce
+                // strict self-only scope so no member can enumerate or fetch another user's shard.
+                if peer.user != user {
                     return Ok(PeerLinkResp::Unauthorized);
                 }
                 match self
@@ -2051,17 +2083,12 @@ impl FabricNode {
         }
         let all_local_user_controls = self.node.domain_member_user_controls(domain)?;
 
-        // If local controls exceed one page, push all leading pages with `push_only: true` first.
-        let mut d_push_off = 0usize;
+        // If local controls exceed one page, push ALL leading UserControl pages FIRST (so the
+        // responder has every author UCR before seeing any dependent DomainControl!), then leading
+        // DomainControl pages, aborting immediately on `Unauthorized`!
         let mut u_push_off = 0usize;
-        while all_local_domain_controls.len().saturating_sub(d_push_off)
-            > MAX_SYNC_CONTROL_PAGE_ITEMS
-            || all_local_user_controls.len().saturating_sub(u_push_off)
-                > MAX_SYNC_CONTROL_PAGE_ITEMS
+        while all_local_user_controls.len().saturating_sub(u_push_off) > MAX_SYNC_CONTROL_PAGE_ITEMS
         {
-            let d_end = d_push_off
-                .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
-                .min(all_local_domain_controls.len());
             let u_end = u_push_off
                 .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
                 .min(all_local_user_controls.len());
@@ -2073,20 +2100,63 @@ impl FabricNode {
                 domain_control_offset: 0,
                 user_control_offset: 0,
                 push_only: true,
-                offered_domain_controls: all_local_domain_controls[d_push_off..d_end].to_vec(),
+                offered_domain_controls: Vec::new(),
                 offered_user_controls: all_local_user_controls[u_push_off..u_end].to_vec(),
             };
-            let _ = self.stream_rpc(stream.as_ref(), &push_req).await?;
-            d_push_off = d_end;
+            let push_resp = self.stream_rpc(stream.as_ref(), &push_req).await?;
+            if !matches!(push_resp, PeerLinkResp::SyncControls(_)) {
+                stream.close().await;
+                return Err(FabricError::Unauthorized);
+            }
             u_push_off = u_end;
         }
+        let mut d_push_off = 0usize;
+        while all_local_domain_controls.len().saturating_sub(d_push_off)
+            > MAX_SYNC_CONTROL_PAGE_ITEMS
+        {
+            let d_end = d_push_off
+                .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
+                .min(all_local_domain_controls.len());
+            let (offered_uc, next_u_off) = if u_push_off < all_local_user_controls.len() {
+                (
+                    all_local_user_controls[u_push_off..].to_vec(),
+                    all_local_user_controls.len(),
+                )
+            } else {
+                (Vec::new(), u_push_off)
+            };
+            let push_req = PeerLinkReq::SyncControls {
+                domain,
+                aoi: local_aoi.clone(),
+                known_domain_head,
+                known_parent_head,
+                domain_control_offset: 0,
+                user_control_offset: 0,
+                push_only: true,
+                offered_domain_controls: all_local_domain_controls[d_push_off..d_end].to_vec(),
+                offered_user_controls: offered_uc,
+            };
+            let push_resp = self.stream_rpc(stream.as_ref(), &push_req).await?;
+            if !matches!(push_resp, PeerLinkResp::SyncControls(_)) {
+                stream.close().await;
+                return Err(FabricError::Unauthorized);
+            }
+            d_push_off = d_end;
+            u_push_off = next_u_off;
+        }
 
+        // Pull ALL paginated UserControls and DomainControls first, applying UCRs as pages arrive
+        // and staging DCs until ALL UCR pages have completed so >256-member domains never drop
+        // page-0 DCs whose author UCR lives on page 1+!
         let mut d_pull_off = 0u64;
         let mut u_pull_off = 0u64;
         let mut first_pull = true;
         let mut controls_applied = false;
         let mut secrets_updated = false;
         let mut negotiated_shared_objects = local_aoi.clone();
+        let mut staged_domain_controls: Vec<DomainControlRecordV1> = Vec::new();
+        let mut staged_phase_envelopes: Vec<(DomainControlId, node_substrate::HpkeBox)> =
+            Vec::new();
         for _page in 0..MAX_CONTROL_SYNC_PAGES {
             let (offered_dc, offered_uc) = if first_pull {
                 first_pull = false;
@@ -2135,177 +2205,8 @@ impl FabricNode {
                 )]
                 let _ = self.node.apply_user_control(uc).await;
             }
-            let mut external_key_fetches: Vec<(
-                DomainControlId,
-                u64,
-                u64,
-                ContentHash,
-                ContentHash,
-                ContentHash,
-            )> = Vec::new();
-            let local_dev_opt = self.node.local_device().ok();
-            for dc in domain_controls {
-                let dc_domain = dc.domain;
-                if dc_domain != domain && Some(dc_domain) != expected_parent_domain {
-                    continue;
-                }
-                let dc_seq = dc.seq;
-                let dc_epoch = dc.owner_epoch;
-                let dc_commit = dc.phase_secret_commit;
-                let dc_key_dist = dc.key_distribution.clone();
-                let dc_grant_op = match &dc.op {
-                    DomainControlOp::GrantPhaseAccess {
-                        target_phase,
-                        recipient,
-                        envelope,
-                    } => Some((*target_phase, *recipient, envelope.clone())),
-                    _ => None,
-                };
-                if let Ok(head) = self.node.apply_domain_control(dc).await {
-                    controls_applied = true;
-                    if expected_parent_domain.is_none() && dc_domain == domain {
-                        expected_parent_domain = self
-                            .node
-                            .domain_state(domain)?
-                            .and_then(|d| d.genesis().parent_domain());
-                    }
-                    // Open non-blocking GrantPhaseAccess or Inline sharded HPKE envelopes locally,
-                    // or queue on-demand O(1) FetchKeyShard for External sharded Merkle trees.
-                    if dc_domain == domain
-                        && let Some(ref local_dev) = local_dev_opt
-                    {
-                        if let Some((target_phase, recipient, envelope)) = dc_grant_op
-                            && recipient == local_dev.device_ref()
-                            && self
-                                .node
-                                .domain_phase_secret(domain, target_phase)?
-                                .is_none()
-                        {
-                            let expected_commit = self
-                                .node
-                                .domain_control_records(domain)?
-                                .into_iter()
-                                .find(|r| r.control_id() == target_phase)
-                                .and_then(|r| r.phase_secret_commit);
-                            if let Ok(sec) = open_grant_phase_access_envelope(
-                                local_dev,
-                                domain,
-                                target_phase,
-                                &envelope,
-                                expected_commit,
-                            ) && self
-                                .register_phase_secret_with_commit_propagation(
-                                    domain,
-                                    target_phase,
-                                    sec,
-                                )
-                                .await?
-                            {
-                                secrets_updated = true;
-                            }
-                        }
-                        if let (Some(commit), Some(kdist)) = (dc_commit, dc_key_dist)
-                            && self.node.domain_phase_secret(domain, head)?.is_none()
-                        {
-                            match *kdist {
-                                KeyDistributionPayloadV1::Inline { plan_root, shard } => {
-                                    let empty_proof = KeyShardInclusionProofV1::new(Vec::new())
-                                        .map_err(KernelError::from)?;
-                                    let expected_root = shard.merkle_leaf_digest().hash;
-                                    if let Ok(sec) = open_key_distribution_shard(
-                                        local_dev,
-                                        domain,
-                                        dc_seq,
-                                        dc_epoch,
-                                        commit,
-                                        plan_root,
-                                        expected_root,
-                                        &shard,
-                                        &empty_proof,
-                                    ) && self
-                                        .register_phase_secret_with_commit_propagation(
-                                            domain, head, sec,
-                                        )
-                                        .await?
-                                    {
-                                        secrets_updated = true;
-                                    }
-                                }
-                                KeyDistributionPayloadV1::External {
-                                    plan_root,
-                                    shards_root,
-                                    ..
-                                } => {
-                                    external_key_fetches.push((
-                                        head,
-                                        dc_seq,
-                                        dc_epoch,
-                                        commit,
-                                        plan_root,
-                                        shards_root,
-                                    ));
-                                }
-                            }
-                        }
-                        if let Some(commit) = dc_commit
-                            && self
-                                .propagate_known_phase_secret_for_commit(domain, head, commit)
-                                .await?
-                        {
-                            secrets_updated = true;
-                        }
-                    }
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "watch channel may have no subscribers"
-                    )]
-                    let _ = self.events_tx.send(FabricEvent::DomainControlUpdated {
-                        domain: dc_domain,
-                        head,
-                    });
-                }
-            }
-            // Fetch ONLY our own 64-recipient shard (+ 16-ary Merkle inclusion proof) for any
-            // External key distribution whose phase secret is not yet registered locally!
-            if let Some(ref local_dev) = local_dev_opt {
-                for (phase_id, dc_seq, dc_epoch, commit, plan_root, shards_root) in
-                    external_key_fetches
-                {
-                    if self.node.domain_phase_secret(domain, phase_id)?.is_some() {
-                        continue;
-                    }
-                    let shard_req = PeerLinkReq::FetchKeyShard {
-                        domain,
-                        phase: phase_id,
-                        user: local_dev.user_id(),
-                    };
-                    if let Ok(PeerLinkResp::KeyShard { shard, proof }) =
-                        self.stream_rpc(stream.as_ref(), &shard_req).await
-                        && let Ok(sec) = open_key_distribution_shard(
-                            local_dev,
-                            domain,
-                            dc_seq,
-                            dc_epoch,
-                            commit,
-                            plan_root,
-                            shards_root,
-                            &shard,
-                            &proof,
-                        )
-                        && self
-                            .register_phase_secret_with_commit_propagation(domain, phase_id, sec)
-                            .await?
-                    {
-                        secrets_updated = true;
-                    }
-                }
-            }
-            if self
-                .open_and_register_phase_secrets(domain, phase_secret_envelopes)
-                .await?
-            {
-                secrets_updated = true;
-            }
+            staged_domain_controls.extend(domain_controls);
+            staged_phase_envelopes.extend(phase_secret_envelopes);
 
             d_pull_off = d_pull_off.saturating_add(pulled_d);
             u_pull_off = u_pull_off.saturating_add(pulled_u);
@@ -2324,6 +2225,178 @@ impl FabricNode {
                     "control sync exceeded maximum page budget".into(),
                 ));
             }
+        }
+
+        // Apply all staged DomainControls now that EVERY UserControl page has been ingested.
+        let mut external_key_fetches: Vec<(
+            DomainControlId,
+            u64,
+            u64,
+            ContentHash,
+            ContentHash,
+            ContentHash,
+        )> = Vec::new();
+        let local_dev_opt = self.node.local_device().ok();
+        for dc in staged_domain_controls {
+            let dc_domain = dc.domain;
+            if dc_domain != domain && Some(dc_domain) != expected_parent_domain {
+                continue;
+            }
+            let dc_seq = dc.seq;
+            let dc_epoch = dc.owner_epoch;
+            let dc_commit = dc.phase_secret_commit;
+            let dc_key_dist = dc.key_distribution.clone();
+            let dc_grant_op = match &dc.op {
+                DomainControlOp::GrantPhaseAccess {
+                    target_phase,
+                    recipient,
+                    envelope,
+                } => Some((*target_phase, *recipient, envelope.clone())),
+                _ => None,
+            };
+            if let Ok(head) = self.node.apply_domain_control(dc).await {
+                controls_applied = true;
+                if expected_parent_domain.is_none() && dc_domain == domain {
+                    expected_parent_domain = self
+                        .node
+                        .domain_state(domain)?
+                        .and_then(|d| d.genesis().parent_domain());
+                }
+                // Open non-blocking GrantPhaseAccess or Inline sharded HPKE envelopes locally,
+                // or queue on-demand O(1) FetchKeyShard for External sharded Merkle trees.
+                if dc_domain == domain
+                    && let Some(ref local_dev) = local_dev_opt
+                {
+                    if let Some((target_phase, recipient, envelope)) = dc_grant_op
+                        && recipient == local_dev.device_ref()
+                        && self
+                            .node
+                            .domain_phase_secret(domain, target_phase)?
+                            .is_none()
+                    {
+                        let expected_commit = self
+                            .node
+                            .domain_control_records(domain)?
+                            .into_iter()
+                            .find(|r| r.control_id() == target_phase)
+                            .and_then(|r| r.phase_secret_commit);
+                        if let Ok(sec) = open_grant_phase_access_envelope(
+                            local_dev,
+                            domain,
+                            target_phase,
+                            &envelope,
+                            expected_commit,
+                        ) && self
+                            .register_phase_secret_with_commit_propagation(
+                                domain,
+                                target_phase,
+                                sec,
+                            )
+                            .await?
+                        {
+                            secrets_updated = true;
+                        }
+                    }
+                    if let (Some(commit), Some(kdist)) = (dc_commit, dc_key_dist)
+                        && self.node.domain_phase_secret(domain, head)?.is_none()
+                    {
+                        match *kdist {
+                            KeyDistributionPayloadV1::Inline { plan_root, shard } => {
+                                let empty_proof = KeyShardInclusionProofV1::new(Vec::new())
+                                    .map_err(KernelError::from)?;
+                                let expected_root = shard.merkle_leaf_digest().hash;
+                                if let Ok(sec) = open_key_distribution_shard(
+                                    local_dev,
+                                    domain,
+                                    dc_seq,
+                                    dc_epoch,
+                                    commit,
+                                    plan_root,
+                                    expected_root,
+                                    &shard,
+                                    &empty_proof,
+                                ) && self
+                                    .register_phase_secret_with_commit_propagation(
+                                        domain, head, sec,
+                                    )
+                                    .await?
+                                {
+                                    secrets_updated = true;
+                                }
+                            }
+                            KeyDistributionPayloadV1::External {
+                                plan_root,
+                                shards_root,
+                                ..
+                            } => {
+                                external_key_fetches.push((
+                                    head,
+                                    dc_seq,
+                                    dc_epoch,
+                                    commit,
+                                    plan_root,
+                                    shards_root,
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(commit) = dc_commit
+                        && self
+                            .propagate_known_phase_secret_for_commit(domain, head, commit)
+                            .await?
+                    {
+                        secrets_updated = true;
+                    }
+                }
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "watch channel may have no subscribers"
+                )]
+                let _ = self.events_tx.send(FabricEvent::DomainControlUpdated {
+                    domain: dc_domain,
+                    head,
+                });
+            }
+        }
+        // Fetch ONLY our own 64-recipient shard (+ 16-ary Merkle inclusion proof) for any
+        // External key distribution whose phase secret is not yet registered locally!
+        if let Some(ref local_dev) = local_dev_opt {
+            for (phase_id, dc_seq, dc_epoch, commit, plan_root, shards_root) in external_key_fetches
+            {
+                if self.node.domain_phase_secret(domain, phase_id)?.is_some() {
+                    continue;
+                }
+                let shard_req = PeerLinkReq::FetchKeyShard {
+                    domain,
+                    phase: phase_id,
+                    user: local_dev.user_id(),
+                };
+                if let Ok(PeerLinkResp::KeyShard { shard, proof }) =
+                    self.stream_rpc(stream.as_ref(), &shard_req).await
+                    && let Ok(sec) = open_key_distribution_shard(
+                        local_dev,
+                        domain,
+                        dc_seq,
+                        dc_epoch,
+                        commit,
+                        plan_root,
+                        shards_root,
+                        &shard,
+                        &proof,
+                    )
+                    && self
+                        .register_phase_secret_with_commit_propagation(domain, phase_id, sec)
+                        .await?
+                {
+                    secrets_updated = true;
+                }
+            }
+        }
+        if self
+            .open_and_register_phase_secrets(domain, staged_phase_envelopes)
+            .await?
+        {
+            secrets_updated = true;
         }
         // Catch-up scan over ALL local domain control records whose phase secret is still missing
         // (handles Owner-initiated pushes where responder applied `dc` earlier and `known_domain_head`
@@ -2597,9 +2670,6 @@ impl FabricNode {
                     .admit_synced_records_topo(domain, batch_to_admit)
                     .await?;
                 deferred_pending = still_pending;
-            }
-            if received_ids.is_empty() {
-                break;
             }
         }
         if !deferred_pending.is_empty() {

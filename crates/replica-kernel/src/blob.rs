@@ -34,6 +34,17 @@ pub const MAX_INLINE_BLOB_CHUNKS: usize = MANIFEST_BRANCH_FANOUT;
 /// Maximum Merkle B-tree height (`1` = Leaf branch, `2..=4` = Internal branches).
 pub const MAX_MANIFEST_DEPTH: u8 = 4;
 
+/// Maximum logical bytes readable in a single `read_blob_range` call (64 MiB).
+pub const MAX_READ_BLOB_RANGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum intersecting data chunks visited in a single `read_blob_range` call
+/// (blocks crafted sub-64 MiB Merkle DAG amplification attacks).
+pub const MAX_READ_BLOB_PLAN_CHUNKS: usize = 16_384;
+
+/// Maximum `ManifestBranch` nodes traversed in a single `read_blob_range` call
+/// (blocks crafted DAG branch-fanout amplification attacks).
+pub const MAX_READ_BLOB_BRANCH_VISITS: usize = 4_096;
+
 /// Per-chunk 32-byte Data Encryption Key (DEK): zeroized on drop, redacted in `Debug`,
 /// and constant-time equality compared via `SymmetricKey`.
 #[derive(Clone, Eq, PartialEq)]
@@ -1233,6 +1244,38 @@ pub fn open_manifest_branch(
     Ok(node)
 }
 
+/// Computes overlapping `(child_start, child_index)` spans of an `Internal` manifest branch for
+/// requested logical range `[offset, end)` and returns them in **reverse** order so pushing onto
+/// a LIFO traversal stack visits matching subtrees strictly left-to-right.
+/// Rejects any 64-bit cursor overflow fail-closed with `KernelError::InvalidBlobRange`.
+pub fn plan_internal_branch_children_reverse(
+    node_start: u64,
+    offset: u64,
+    end: u64,
+    children: &[ManifestBranchRef],
+) -> Result<Vec<(u64, usize)>, KernelError> {
+    let mut child_spans: Vec<(u64, usize)> = Vec::with_capacity(children.len());
+    let mut cursor = node_start;
+    for (idx, child) in children.iter().enumerate() {
+        let c_start = cursor;
+        let c_end = c_start
+            .checked_add(child.subtree_logical_length())
+            .ok_or(KernelError::InvalidBlobRange)?;
+        cursor = c_end;
+        if c_start < end && c_end > offset {
+            child_spans.push((c_start, idx));
+        }
+    }
+    let mut left = 0usize;
+    let mut right = child_spans.len();
+    while left + 1 < right {
+        right -= 1;
+        child_spans.swap(left, right);
+        left += 1;
+    }
+    Ok(child_spans)
+}
+
 /// Reads an arbitrary logical byte range `[offset, offset + len)` by traversing ONLY
 /// intersecting Merkle B-tree manifest branches (when `Tree`) and decrypting/decompressing
 /// ONLY intersecting FastCDC data chunks.
@@ -1251,18 +1294,19 @@ where
     let end = offset
         .checked_add(len)
         .ok_or(KernelError::InvalidBlobRange)?;
-    if end > blob.total_logical_length() {
+    if end > blob.total_logical_length() || len > MAX_READ_BLOB_RANGE_BYTES {
         return Err(KernelError::InvalidBlobRange);
     }
     if len == 0 {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    if let Ok(cap) = usize::try_from(len.min(64 * 1024 * 1024)) {
+    if let Ok(cap) = usize::try_from(len) {
         out.try_reserve(cap)
-            .map_err(|_| KernelError::InvalidBlobRange)?;
+            .map_err(|_| KernelError::QuotaExceeded)?;
     }
     let mut cached_index: Option<(DomainControlId, DomainIndexKey)> = None;
+    let mut visited_chunks: usize = 0;
 
     let mut read_leaf_slice =
         |leaf_start: u64, chunks: &[ChunkDescriptor], fetch: &mut F| -> Result<(), KernelError> {
@@ -1280,6 +1324,10 @@ where
                 if let Some((sel_start, sel_end)) =
                     compute_chunk_overlap(chunk_start, chunk.logical_len(), offset, end)?
                 {
+                    visited_chunks = visited_chunks.saturating_add(1);
+                    if visited_chunks > MAX_READ_BLOB_PLAN_CHUNKS {
+                        return Err(KernelError::QuotaExceeded);
+                    }
                     let phase = chunk.index_phase();
                     let index = match &cached_index {
                         Some((p, idx)) if *p == phase => idx,
@@ -1309,14 +1357,19 @@ where
             read_leaf_slice(0, chunks, &mut fetch_chunk)?;
         }
         BlobManifestV1::Tree(root) => {
-            // Iterative depth-first traversal (bounded by MAX_MANIFEST_DEPTH = 4).
+            // Iterative depth-first traversal (bounded by MAX_MANIFEST_DEPTH = 4 and MAX_READ_BLOB_BRANCH_VISITS).
             let mut stack: Vec<(u64, ManifestBranchRef)> = vec![(0, (**root).clone())];
+            let mut branch_visits: usize = 0;
             while let Some((node_start, branch_ref)) = stack.pop() {
                 let node_end = node_start
                     .checked_add(branch_ref.subtree_logical_length())
                     .ok_or(KernelError::InvalidBlobRange)?;
                 if node_start >= end || node_end <= offset {
                     continue;
+                }
+                branch_visits = branch_visits.saturating_add(1);
+                if branch_visits > MAX_READ_BLOB_BRANCH_VISITS {
+                    return Err(KernelError::QuotaExceeded);
                 }
                 let obj =
                     fetch_chunk(branch_ref.chunk_id()).ok_or(KernelError::MissingBlobChunk)?;
@@ -1326,21 +1379,11 @@ where
                         read_leaf_slice(node_start, &chunks, &mut fetch_chunk)?;
                     }
                     ManifestBranchNodeV1::Internal(children) => {
-                        let mut child_spans: Vec<(u64, ManifestBranchRef)> = Vec::new();
-                        let mut cursor = node_start;
-                        for child in children {
-                            let c_start = cursor;
-                            let c_end = c_start
-                                .checked_add(child.subtree_logical_length())
-                                .ok_or(KernelError::InvalidBlobRange)?;
-                            cursor = c_end;
-                            if c_start < end && c_end > offset {
-                                child_spans.push((c_start, child));
-                            }
-                        }
-                        // Push in reverse so the stack pops strictly left-to-right.
-                        for span in child_spans.into_iter().rev() {
-                            stack.push(span);
+                        let rev_spans = plan_internal_branch_children_reverse(
+                            node_start, offset, end, &children,
+                        )?;
+                        for (c_start, idx) in rev_spans {
+                            stack.push((c_start, children[idx].clone()));
                         }
                     }
                 }

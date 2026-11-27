@@ -27,19 +27,21 @@ pub mod recovery;
 pub use blob::{
     BlobManifestV1, BlobRef, ChunkDescriptor, ChunkEncoding, ChunkKey, CipherHeaderV1, CipherKind,
     CipherObjectV1, MANIFEST_BRANCH_FANOUT, MAX_BLOB_CHUNKS, MAX_ENCODED_CHUNK_BYTES,
-    MAX_INLINE_BLOB_CHUNKS, MAX_MANIFEST_DEPTH, ManifestBranchNodeV1, ManifestBranchRef,
+    MAX_INLINE_BLOB_CHUNKS, MAX_MANIFEST_DEPTH, MAX_READ_BLOB_BRANCH_VISITS,
+    MAX_READ_BLOB_PLAN_CHUNKS, MAX_READ_BLOB_RANGE_BYTES, ManifestBranchNodeV1, ManifestBranchRef,
     SealedChunk, open_chunk, open_manifest_branch, read_blob_range, seal_chunk,
     seal_manifest_branch, verify_manifest_branch_header_binding,
 };
 pub use causal::{
     AcceptOutcome, AdmissionOrigin, BaseWritePolicy, BatchPrepareOutcome, ColdLookupRequest,
-    DagPolicy, GcMarkState, GcStepOutcome, InlinePayload, Kernel, LeaseId, LocalWorkEntry,
-    LocalWorkReason, LogParentCap, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS,
-    MAX_RETAINED_REFS_PER_RECORD, MergeableParentCap, ObjectFlags, ObjectGenesisV1, ObjectLease,
-    ObjectState, PreparedBatchAccept, PreparedRecordAccept, RecordAdmissionState, RecordBodyV1,
-    RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RefScope, RetentionPin, RetentionRef,
-    SignedRecordV1, SubkeyClaimV1, WritePolicy, validate_external_payload_retention,
-    validate_genesis_retention_refs, validate_no_compression_flag,
+    ColdSealRecordMeta, DagPolicy, GcMarkState, GcStepOutcome, InlinePayload, Kernel, LeaseId,
+    LocalWorkEntry, LocalWorkReason, LogParentCap, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS,
+    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, MergeableParentCap, ObjectFlags,
+    ObjectGenesisV1, ObjectLease, ObjectState, PreparedBatchAccept, PreparedRecordAccept,
+    RecordAdmissionState, RecordBodyV1, RecordContextV1, RecordPayloadV1, RecordPlaintextV1,
+    RefScope, RetentionPin, RetentionRef, SignedRecordV1, SubkeyClaimV1, WritePolicy,
+    validate_external_payload_retention, validate_genesis_retention_refs,
+    validate_no_compression_flag,
 };
 pub use ceremony::{
     CeremonySecret, DomainBootstrapBundle, DomainInvitationV1, GrantAudience, INVITATION_ALPN,

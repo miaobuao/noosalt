@@ -872,6 +872,22 @@ pub enum PeerLinkReq {
     },
 }
 
+impl PeerLinkReq {
+    /// Exhaustive compile-time classification of which `PeerLinkReq` variants require active
+    /// membership in a target domain BEFORE any handler logic executes.
+    pub const fn member_gated_domain(&self) -> Option<AccessDomainId> {
+        match self {
+            Self::Reconcile { domain, .. }
+            | Self::PushRecords { domain, .. }
+            | Self::FetchRecords { domain, .. }
+            | Self::FinalizeSync { domain, .. }
+            | Self::FetchChunks { domain, .. }
+            | Self::FetchKeyShard { domain, .. } => Some(*domain),
+            Self::SyncControls { .. } | Self::DropPut { .. } | Self::DropSubscribe { .. } => None,
+        }
+    }
+}
+
 impl WireValue for PeerLinkReq {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
