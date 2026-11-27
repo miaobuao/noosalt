@@ -16,6 +16,16 @@ import type {
 import { createNoosaltBoardAdapter } from "@noosalt/board/adapters/noosalt";
 import { BoardPreviewCard } from "@noosalt/board/solid";
 import {
+  extensionForImageMime,
+  isImageFileName,
+  probeImageDimensions,
+} from "@noosalt/media-viewer";
+import {
+  AttachmentPreviewModal,
+  type AttachmentPreviewLabels,
+  type PreviewAttachmentItem,
+} from "./AttachmentPreviewModal";
+import {
   SRV_DOMAINS,
   SRV_PUBSUB,
   noosalt,
@@ -38,7 +48,6 @@ import {
   findExistingUnblockedDm,
   findLatestPeerMessage,
   findOwnReactionEvent,
-  formatByteSize,
   formatMessageTime,
   generateBoardId,
   generateClientMessageId,
@@ -80,6 +89,11 @@ import {
   streamUploadAttachment,
 } from "./chatTransfer";
 import { AudioCard, type AudioCardLabels } from "./AudioCard";
+import {
+  FileAttachmentCard,
+  type FileAttachmentCardLabels,
+} from "./FileAttachmentCard";
+import { ImageCard, type ImageCardLabels } from "./ImageCard";
 import {
   formatAudioDuration,
   isAudioFileName,
@@ -191,6 +205,10 @@ export function App() {
   const [boardRefreshById, setBoardRefreshById] = createSignal<
     Record<string, number>
   >({});
+  const [previewState, setPreviewState] = createSignal<{
+    target: PreviewAttachmentItem;
+    useConversationGallery: boolean;
+  } | null>(null);
 
   let domainsConn: DomainsServiceConnection | null = null;
   let pubsubConn: PubsubServiceConnection | null = null;
@@ -284,6 +302,92 @@ export function App() {
       loadError: d.audioLoadError,
       sliderLabel: d.audioSeekSlider,
     };
+  });
+  const imageLabels = createMemo<ImageCardLabels>(() => {
+    const d = dict();
+    return {
+      openPreview: d.imageOpenPreview,
+      save: d.downloadAttachment,
+      remove: d.removeAttachment,
+      retry: d.retry,
+      loading: d.imageLoading,
+      loadError: d.imageLoadError,
+      tooLarge: d.imageTooLarge,
+      longBadge: d.imageLongBadge,
+      wideBadge: d.imageWideBadge,
+      liveBadge: d.imageLiveBadge,
+    };
+  });
+  const fileCardLabels = createMemo<FileAttachmentCardLabels>(() => {
+    const d = dict();
+    return {
+      preview: d.filePreviewAction,
+      save: d.downloadAttachment,
+      remove: d.removeAttachment,
+    };
+  });
+  const previewLabels = createMemo<AttachmentPreviewLabels>(() => {
+    const d = dict();
+    return {
+      close: d.previewClose,
+      zoomIn: d.previewZoomIn,
+      zoomOut: d.previewZoomOut,
+      fitView: d.previewFitView,
+      actualSize: d.previewActualSize,
+      rotate: d.previewRotate,
+      download: d.downloadAttachment,
+      prev: d.previewPrev,
+      next: d.previewNext,
+      loading: d.imageLoading,
+      loadFailed: d.imageLoadError,
+      livePlay: d.previewLivePlay,
+      liveMute: d.previewLiveMute,
+      liveUnmute: d.previewLiveUnmute,
+      loadingPreview: d.previewLoading,
+      previewTooLarge: d.previewTooLarge,
+      previewUnavailable: d.previewUnavailable,
+    };
+  });
+
+  function formatMessageSenderMeta(msg: ConversationMessage): string {
+    const isSelf =
+      Boolean(selfHex()) &&
+      msg.authorUserHex.trim().toLowerCase() === selfHex();
+    const who = isSelf ? dict().you : shortHex(msg.authorUserHex);
+    const time = formatMessageTime(msg.sentAtMs);
+    return time ? `${who} · ${time}` : who;
+  }
+
+  const activeConversationImageGallery = createMemo<PreviewAttachmentItem[]>(() => {
+    const conv = activeConv();
+    if (!conv) return [];
+    const items: PreviewAttachmentItem[] = [];
+    for (const msg of activeMessages()) {
+      if (msg.content.kind !== "text") continue;
+      const senderLabel = formatMessageSenderMeta(msg);
+      const caption = msg.content.body.trim() || undefined;
+      for (const att of msg.content.attachments) {
+        if (!isImageFileName(att.name)) continue;
+        const attPath = att.path;
+        const convRoot = conv.rootPath;
+        items.push({
+          id: attPath,
+          name: att.name,
+          sizeBytes: att.size,
+          width: att.imageMeta?.width,
+          height: att.imageMeta?.height,
+          senderLabel,
+          caption,
+          loadBytes: (signal, maxBytes) =>
+            streamReadAttachmentBytes(
+              noosalt.vfs,
+              { path: attPath, conversationRootPath: convRoot, maxBytes },
+              { signal },
+            ),
+        });
+      }
+    }
+    return items;
   });
   const boardLabels = createMemo<BoardLabels>(() => {
     const d = dict();
@@ -927,6 +1031,99 @@ export function App() {
     }
   }
 
+  function openAttachmentPreview(
+    conv: ConversationSummary,
+    msg: ConversationMessage,
+    att: ConversationAttachmentRef,
+    loadedHint?: { originalUrl?: string; width?: number; height?: number },
+  ) {
+    const attPath = att.path;
+    const convRoot = conv.rootPath;
+    setPreviewState({
+      target: {
+        id: attPath,
+        name: att.name,
+        sizeBytes: att.size,
+        width: loadedHint?.width ?? att.imageMeta?.width,
+        height: loadedHint?.height ?? att.imageMeta?.height,
+        senderLabel: formatMessageSenderMeta(msg),
+        caption:
+          msg.content.kind === "text" && msg.content.body.trim().length > 0
+            ? msg.content.body.trim()
+            : undefined,
+        src: loadedHint?.originalUrl,
+        loadBytes: (signal, maxBytes) =>
+          streamReadAttachmentBytes(
+            noosalt.vfs,
+            { path: attPath, conversationRootPath: convRoot, maxBytes },
+            { signal },
+          ),
+      },
+      useConversationGallery: isImageFileName(att.name),
+    });
+  }
+
+  function openPendingDraftPreview(
+    att: PickedFilePayload,
+    loadedHint?: { originalUrl?: string; width?: number; height?: number },
+  ) {
+    setPreviewState({
+      target: {
+        id: `draft:${att.name}:${att.bytes.byteLength}`,
+        name: att.name,
+        sizeBytes: att.bytes.byteLength,
+        width: loadedHint?.width,
+        height: loadedHint?.height,
+        src: loadedHint?.originalUrl,
+        inlineBytes: att.bytes,
+      },
+      useConversationGallery: false,
+    });
+  }
+
+  function handleComposerPaste(e: ClipboardEvent) {
+    const conv = activeConv();
+    if (!conv || !canSendInActive() || sending()) return;
+    const items = e.clipboardData?.items;
+    if (!items || items.length === 0) return;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item || item.kind !== "file" || !item.type.startsWith("image/")) {
+        continue;
+      }
+      const file = item.getAsFile();
+      if (!file) continue;
+      e.preventDefault();
+      const mime = file.type || "image/png";
+      const ext = extensionForImageMime(mime);
+      const rawName = (file.name || "").trim();
+      const fileName =
+        rawName && rawName.toLowerCase() !== "image.png"
+          ? rawName
+          : `pasted-image-${Date.now()}${ext}`;
+      file
+        .arrayBuffer()
+        .then((buf) => {
+          if (disposed) return;
+          const bytes = new Uint8Array(buf);
+          setConversationDraft(
+            conv.conversationId,
+            (prev) => ({
+              ...prev,
+              attachment: {
+                kind: "ready",
+                file: { name: fileName, bytes },
+              },
+            }),
+            true,
+          );
+          setErrorMsg(null);
+        })
+        .catch(() => {});
+      return;
+    }
+  }
+
   async function pickAttachment() {
     const conv = activeConv();
     if (!conv) return;
@@ -1114,12 +1311,17 @@ export function App() {
     try {
       let attachmentRefs: ConversationAttachmentRef[] | undefined;
       if (attachment) {
+        const imageMeta = isImageFileName(attachment.name)
+          ? await probeImageDimensions(attachment.bytes, attachment.name).catch(
+              () => undefined,
+            )
+          : undefined;
         const uploaded = await streamUploadAttachment(
           noosalt.vfs,
           conv.rootPath,
           clientMessageId,
           attachment,
-          { signal: lifecycleAbort.signal },
+          { signal: lifecycleAbort.signal, ...(imageMeta ? { imageMeta } : {}) },
         );
         attachmentRefs = [uploaded];
       }
@@ -2032,7 +2234,16 @@ export function App() {
                                         isAudioFileName(a.name),
                                       )
                                     ? " has-audio"
-                                    : ""
+                                    : msg.content.attachments.length > 0 &&
+                                        msg.content.attachments.every((a) =>
+                                          isImageFileName(a.name),
+                                        )
+                                      ? msg.content.body.length === 0
+                                        ? " has-image media-only"
+                                        : " has-image"
+                                      : msg.content.attachments.length > 0
+                                        ? " has-file"
+                                        : ""
                               }`}
                             >
                               <Show
@@ -2073,26 +2284,64 @@ export function App() {
                                             <Show
                                               when={isAudioFileName(att.name)}
                                               fallback={
-                                                <button
-                                                  type="button"
-                                                  class="att-chip"
-                                                  title={dict().downloadAttachment}
-                                                  onClick={() => {
-                                                    saveAttachment(
-                                                      att.path,
-                                                      att.name,
-                                                      att.size,
-                                                    ).catch(() => {});
-                                                  }}
+                                                <Show
+                                                  when={isImageFileName(att.name)}
+                                                  fallback={
+                                                    <FileAttachmentCard
+                                                      fileName={att.name}
+                                                      sizeBytes={att.size}
+                                                      onPreview={() => {
+                                                        openAttachmentPreview(
+                                                          conv(),
+                                                          msg,
+                                                          att,
+                                                        );
+                                                      }}
+                                                      onSave={() => {
+                                                        saveAttachment(
+                                                          att.path,
+                                                          att.name,
+                                                          att.size,
+                                                        ).catch(() => {});
+                                                      }}
+                                                      labels={fileCardLabels()}
+                                                    />
+                                                  }
                                                 >
-                                                  <span class="att-name">
-                                                    {att.name}
-                                                  </span>
-                                                  <span class="att-size">
-                                                    {formatByteSize(att.size)} ·{" "}
-                                                    {dict().downloadAttachment}
-                                                  </span>
-                                                </button>
+                                                  <ImageCard
+                                                    cacheKey={att.path}
+                                                    fileName={att.name}
+                                                    sizeBytes={att.size}
+                                                    initialMeta={att.imageMeta}
+                                                    loadBytes={(signal) =>
+                                                      streamReadAttachmentBytes(
+                                                        noosalt.vfs,
+                                                        {
+                                                          path: att.path,
+                                                          conversationRootPath:
+                                                            conv().rootPath,
+                                                        },
+                                                        { signal },
+                                                      )
+                                                    }
+                                                    onOpen={(hint) => {
+                                                      openAttachmentPreview(
+                                                        conv(),
+                                                        msg,
+                                                        att,
+                                                        hint,
+                                                      );
+                                                    }}
+                                                    onSave={() => {
+                                                      saveAttachment(
+                                                        att.path,
+                                                        att.name,
+                                                        att.size,
+                                                      ).catch(() => {});
+                                                    }}
+                                                    labels={imageLabels()}
+                                                  />
+                                                </Show>
                                               }
                                             >
                                               <AudioCard
@@ -2340,18 +2589,36 @@ export function App() {
                     <Show
                       when={isAudioFileName(att().name)}
                       fallback={
-                        <div class="pending-att-bar">
-                          <span class="ns-pill ns-pill-primary">
-                            {att().name} · {formatByteSize(att().bytes.byteLength)}
-                          </span>
-                          <button
-                            type="button"
-                            class="ns-btn ns-btn-text"
-                            onClick={clearActivePendingAttachment}
-                          >
-                            {dict().removeAttachment}
-                          </button>
-                        </div>
+                        <Show
+                          when={isImageFileName(att().name)}
+                          fallback={
+                            <div class="pending-att-bar">
+                              <FileAttachmentCard
+                                fileName={att().name}
+                                sizeBytes={att().bytes.byteLength}
+                                previewMode={true}
+                                onPreview={() => openPendingDraftPreview(att())}
+                                onDiscard={clearActivePendingAttachment}
+                                labels={fileCardLabels()}
+                              />
+                            </div>
+                          }
+                        >
+                          <div class="pending-att-bar">
+                            <ImageCard
+                              cacheKey={`draft:${att().name}:${att().bytes.byteLength}`}
+                              fileName={att().name}
+                              sizeBytes={att().bytes.byteLength}
+                              inlineBytes={att().bytes}
+                              previewMode={true}
+                              onOpen={(hint) =>
+                                openPendingDraftPreview(att(), hint)
+                              }
+                              onDiscard={clearActivePendingAttachment}
+                              labels={imageLabels()}
+                            />
+                          </div>
+                        </Show>
                       }
                     >
                       <div class="voice-preview-tray" data-testid="voice-preview-tray">
@@ -2523,6 +2790,7 @@ export function App() {
                         disabled={!canSendInActive() || sending()}
                         value={composerText()}
                         onInput={(e) => handleComposerInput(e.currentTarget.value)}
+                        onPaste={handleComposerPaste}
                         onKeyDown={(e) => {
                           if (e.key === "Enter" && !e.shiftKey) {
                             e.preventDefault();
@@ -2870,6 +3138,26 @@ export function App() {
           );
         }}
       </Show>
+
+      <AttachmentPreviewModal
+        target={previewState()?.target ?? null}
+        galleryItems={
+          previewState()?.useConversationGallery
+            ? activeConversationImageGallery()
+            : undefined
+        }
+        onClose={() => setPreviewState(null)}
+        onDownload={(item) => {
+          if (item.inlineBytes) {
+            noosalt.sys
+              .saveAs(item.name, { bytes: item.inlineBytes })
+              .catch(() => {});
+            return;
+          }
+          saveAttachment(item.id, item.name, item.sizeBytes).catch(() => {});
+        }}
+        labels={previewLabels()}
+      />
 
       <Show when={activeBoardModal()}>
         {(active) => (

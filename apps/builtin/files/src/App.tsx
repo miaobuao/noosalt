@@ -47,7 +47,6 @@ import {
   PlacesSidebar,
   type SpaceVolumeEntry,
 } from "./components/PlacesSidebar";
-import { QuickLookModal, type QuickLookTarget } from "./components/QuickLookModal";
 import { UploadProgressCard } from "./components/UploadProgressCard";
 import { getFilesDict } from "./locales";
 import {
@@ -248,8 +247,6 @@ export function App() {
 
   const [filterText, setFilterText] = createSignal("");
   const [selectedPath, setSelectedPath] = createSignal<string | null>(null);
-  const [hoveredPath, setHoveredPath] = createSignal<string | null>(null);
-  const [quickLook, setQuickLook] = createSignal<QuickLookTarget | null>(null);
   const [contextMenu, setContextMenu] = createSignal<ContextMenuTarget | null>(null);
   const [cwdPolicy, setCwdPolicy] = createSignal<VfsWritePolicy>("domain_editors");
   const [newFolderPolicy, setNewFolderPolicy] =
@@ -559,7 +556,6 @@ export function App() {
     setCwd(targetPath);
     setFilterText("");
     setSelectedPath(null);
-    setHoveredPath(null);
     setContextMenu(null);
     await refreshDir();
   }
@@ -1127,23 +1123,6 @@ export function App() {
       resizeObs.observe(entriesScrollEl);
     }
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== " ") return;
-      if (modal() || quickLook() || contextMenu() || fileConflict()) return;
-      const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
-      if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
-      const targetPath = selectedPath() || hoveredPath();
-      if (!targetPath) return;
-      const targetItem = entries().find(
-        (it) => joinPath(cwd(), it.name) === targetPath && it.kind !== "Directory",
-      );
-      if (targetItem) {
-        e.preventDefault();
-        setQuickLook({ item: targetItem, fullPath: targetPath });
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-
     const onWindowDragOver = (e: DragEvent) => {
       if (!hasFileDrag(e.dataTransfer)) return;
       if (e.defaultPrevented) return;
@@ -1184,7 +1163,6 @@ export function App() {
     onCleanup(() => {
       mqPlaces.removeEventListener("change", onPlacesMqChange);
       resizeObs?.disconnect();
-      document.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("dragover", onWindowDragOver);
       window.removeEventListener("drop", onWindowDrop);
       window.removeEventListener("dragend", resetDragState);
@@ -1577,7 +1555,6 @@ export function App() {
                                       isDropTarget={dropTargetFolder()?.path === fullPath()}
                                       dict={dict()}
                                       onSelect={setSelectedPath}
-                                      onHover={setHoveredPath}
                                       onOpenDir={(p) => {
                                         navigateToDir(p).catch((err) => {
                                           void showError(err);
@@ -1585,9 +1562,6 @@ export function App() {
                                       }}
                                       onOpenFile={(p, force) => {
                                         void openWithSystem(p, force);
-                                      }}
-                                      onQuickLook={(it, p) => {
-                                        setQuickLook({ item: it, fullPath: p });
                                       }}
                                       onResolveConflict={(it, p) => {
                                         setFileConflict({ fullPath: p, name: it.name });
@@ -1648,7 +1622,6 @@ export function App() {
                                       isDropTarget={dropTargetFolder()?.path === fullPath()}
                                       dict={dict()}
                                       onSelect={setSelectedPath}
-                                      onHover={setHoveredPath}
                                       onOpenDir={(p) => {
                                         navigateToDir(p).catch((err) => {
                                           void showError(err);
@@ -1656,9 +1629,6 @@ export function App() {
                                       }}
                                       onOpenFile={(p, force) => {
                                         void openWithSystem(p, force);
-                                      }}
-                                      onQuickLook={(it, p) => {
-                                        setQuickLook({ item: it, fullPath: p });
                                       }}
                                       onResolveConflict={(it, p) => {
                                         setFileConflict({ fullPath: p, name: it.name });
@@ -1729,9 +1699,6 @@ export function App() {
         onOpenFile={(p, force) => {
           void openWithSystem(p, force);
         }}
-        onQuickLook={(it, p) => {
-          setQuickLook({ item: it, fullPath: p });
-        }}
         onResolveConflict={(it, p) => {
           setFileConflict({ fullPath: p, name: it.name });
         }}
@@ -1761,15 +1728,6 @@ export function App() {
         }}
         onImport={() => {
           void importViaHost();
-        }}
-      />
-
-      <QuickLookModal
-        target={quickLook()}
-        dict={dict()}
-        onClose={() => setQuickLook(null)}
-        onOpenFile={(p, force) => {
-          void openWithSystem(p, force);
         }}
       />
 

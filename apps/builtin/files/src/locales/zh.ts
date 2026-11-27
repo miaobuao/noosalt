@@ -19,7 +19,6 @@ export const filesZh: FilesDict = {
   importFile: "导入文件",
   open: "打开",
   openFolder: "打开文件夹",
-  quickLook: "快速预览",
   openWith: "打开方式…",
   moreActions: "更多操作",
   copyItem: "复制",
@@ -110,9 +109,6 @@ export const filesZh: FilesDict = {
   noMatches: "没有匹配的文件或文件夹",
   folderLabel: "文件夹",
   appPackageLabel: "空间应用",
-  loadingPreview: "正在加载预览…",
-  previewTooLarge: "文件过大，暂不支持快速预览。",
-  previewUnavailable: "此文件类型暂不支持行内预览。",
   itemsCount: (n: number) => `${n} 项`,
   bytesExact: (sz: number) => `${sz} B`,
   formatSize: (sz: number) => {

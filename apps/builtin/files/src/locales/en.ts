@@ -17,7 +17,6 @@ export const filesEn = {
   importFile: "Import",
   open: "Open",
   openFolder: "Open Folder",
-  quickLook: "Quick Look",
   openWith: "Open with…",
   moreActions: "More actions",
   copyItem: "Copy",
@@ -109,9 +108,6 @@ export const filesEn = {
   noMatches: "No matching items",
   folderLabel: "Folder",
   appPackageLabel: "Space App",
-  loadingPreview: "Loading preview…",
-  previewTooLarge: "File is too large for inline Quick Look preview.",
-  previewUnavailable: "No inline preview available for this file type.",
   itemsCount: (n: number) => (n === 1 ? "1 item" : `${n} items`),
   bytesExact: (sz: number) => `${sz} B`,
   formatSize: (sz: number) => {

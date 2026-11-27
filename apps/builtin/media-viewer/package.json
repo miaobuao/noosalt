@@ -1,0 +1,77 @@
+{
+  "name": "com.noosalt.media-viewer",
+  "version": "0.1.0",
+  "description": "Least-privilege image and video viewer with gesture zoom, rotation, flip, and studio backdrops",
+  "private": true,
+  "type": "module",
+  "noosalt": {
+    "schemaVersion": 1,
+    "displayName": {
+      "en": "Media Viewer",
+      "zh": "媒体查看器"
+    },
+    "description": {
+      "en": "Least-privilege image and video viewer with gesture zoom, rotation, flip, and studio backdrops",
+      "zh": "最小权限图片与视频查看器，支持手势缩放、长图阅读、旋转翻转与多底色切换"
+    },
+    "icon": "assets/icon.svg",
+    "scope": "home",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "entry": "index.html",
+        "uiKit": true,
+        "launchType": "specified",
+        "capabilities": [
+          {
+            "id": "com.noosalt.intent@1:save_as"
+          }
+        ],
+        "triggers": [
+          {
+            "kind": "intent",
+            "id": "media-view",
+            "actions": [
+              "view",
+              "edit"
+            ],
+            "mimeTypes": [
+              "image/*",
+              "video/*"
+            ],
+            "extensions": [
+              ".png",
+              ".jpg",
+              ".jpeg",
+              ".jfif",
+              ".gif",
+              ".webp",
+              ".avif",
+              ".bmp",
+              ".ico",
+              ".svg",
+              ".mp4",
+              ".m4v",
+              ".webm",
+              ".mov",
+              ".ogv",
+              ".mkv",
+              ".avi"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "dependencies": {
+    "@noosalt/media-viewer": "workspace:*",
+    "@noosalt/sdk": "workspace:*",
+    "@noosalt/sdk-solid": "workspace:*",
+    "@noosalt/ui": "workspace:*",
+    "solid-js": "1.9.20"
+  },
+  "scripts": {
+    "build": "vite build"
+  }
+}

@@ -2,6 +2,7 @@ import {
   sanitizeBoardBackground,
   type BoardBackground,
 } from "@noosalt/board";
+import { sanitizeImageMeta } from "@noosalt/media-viewer";
 import type {
   CallOptions,
   DomainsServiceConnection,
@@ -191,11 +192,13 @@ function sanitizeWireContent(
           )
           .map((a) => {
             const audioMeta = sanitizeAudioMeta(a.audioMeta);
+            const imageMeta = sanitizeImageMeta(a.imageMeta);
             return {
               name: a.name,
               path: a.path,
               size: Number(a.size) || 0,
               ...(audioMeta ? { audioMeta } : {}),
+              ...(imageMeta ? { imageMeta } : {}),
             };
           })
       : [];
@@ -631,11 +634,13 @@ export async function appendConversationMessage(
       .filter((a) => isSafeConversationAttachmentPath(a.path, conv.rootPath))
       .map((a) => {
         const audioMeta = sanitizeAudioMeta(a.audioMeta);
+        const imageMeta = sanitizeImageMeta(a.imageMeta);
         return {
           name: a.name,
           path: a.path,
           size: Number(a.size) || 0,
           ...(audioMeta ? { audioMeta } : {}),
+          ...(imageMeta ? { imageMeta } : {}),
         };
       });
     wireContent = {

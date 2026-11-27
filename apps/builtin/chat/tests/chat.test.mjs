@@ -1400,3 +1400,89 @@ test("streamUploadAttachment populates WAV audioMeta and streamReadAttachmentByt
     (err) => err.code === "PermissionDenied",
   );
 });
+
+test("streamUploadAttachment extracts imageMeta from PNG bytes and chatStore persists/sanitizes imageMeta", async () => {
+  const pngBytes = new Uint8Array(24);
+  pngBytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  pngBytes.set([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52], 8);
+  const dv = new DataView(pngBytes.buffer);
+  dv.setUint32(16, 600, false);
+  dv.setUint32(20, 4800, false);
+
+  const files = new Map();
+  const sessions = new Map();
+  let seq = 1;
+  const uploadVfs = {
+    async mkdir() {},
+    async beginWrite(path) {
+      const id = `w_${seq++}`;
+      sessions.set(id, { path, chunks: [], total: 0 });
+      return { sessionId: id, maxChunkBytes: 1024, chunkBytesHint: 1024 };
+    },
+    async writeChunk(sessionId, _off, data) {
+      const s = sessions.get(sessionId);
+      s.chunks.push(new Uint8Array(data));
+      s.total += data.byteLength;
+      return { sessionId, receivedBytes: s.total };
+    },
+    async commitWrite(sessionId) {
+      const s = sessions.get(sessionId);
+      const out = new Uint8Array(s.total);
+      let pos = 0;
+      for (const c of s.chunks) {
+        out.set(c, pos);
+        pos += c.byteLength;
+      }
+      files.set(s.path, out);
+      return "v1";
+    },
+    async abortWrite() {},
+  };
+
+  const uploaded = await streamUploadAttachment(
+    uploadVfs,
+    "/data/channels/general",
+    "m_img_tall",
+    { name: "long-shot.png", bytes: pngBytes },
+  );
+  assert.deepEqual(uploaded.imageMeta, {
+    width: 600,
+    height: 4800,
+    mime: "image/png",
+  });
+
+  const alice = "aa".repeat(32);
+  const vfs = createMemoryChatVfs(alice);
+  const conv = {
+    conversationId: "channel:general",
+    kind: "SpaceChannel",
+    parentSpaceHex: "11".repeat(32),
+    rootPath: "/data/channels/general",
+    title: "#general",
+    participantUserHexes: [alice],
+    createdAtMs: 100,
+  };
+  await vfs.mkdir(conv.rootPath);
+  await appendConversationMessage(vfs, conv, {
+    clientMessageId: "m_img_tall",
+    body: "Long screenshot",
+    attachments: [
+      uploaded,
+      {
+        name: "bad.png",
+        path: `${conv.rootPath}/attachments/m_img_tall_bad.png`,
+        size: 10,
+        imageMeta: { width: -5, height: 0 },
+      },
+    ],
+  });
+  const loaded = await listConversationMessages(vfs, conv, 20, alice);
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].content.kind, "text");
+  assert.deepEqual(loaded[0].content.attachments[0].imageMeta, {
+    width: 600,
+    height: 4800,
+    mime: "image/png",
+  });
+  assert.equal(loaded[0].content.attachments[1].imageMeta, undefined);
+});

@@ -4,13 +4,12 @@ import {
   AlertTriangleIcon,
   EllipsisIcon,
   ExternalLinkIcon,
-  EyeIcon,
-  FileTypeIcon,
   LockIcon,
   UserIcon,
   cn,
 } from "@noosalt/ui";
 import type { FilesDict } from "../locales";
+import { FileThumbnail } from "./FileThumbnail";
 
 export interface FileTileProps {
   item: VfsDirEntry;
@@ -22,10 +21,8 @@ export interface FileTileProps {
   isDropTarget?: boolean;
   dict: FilesDict;
   onSelect: (fullPath: string) => void;
-  onHover: (fullPath: string | null) => void;
   onOpenDir: (fullPath: string) => void;
   onOpenFile: (fullPath: string, forceChooser: boolean) => void;
-  onQuickLook: (item: VfsDirEntry, fullPath: string) => void;
   onResolveConflict?: (item: VfsDirEntry, fullPath: string) => void;
   onContextMenu: (
     e: MouseEvent,
@@ -73,8 +70,6 @@ export function FileTile(props: FileTileProps) {
             : "border-transparent bg-transparent hover:border-ns-border hover:bg-ns-surface-low",
       )}
       onContextMenu={(e) => props.onContextMenu(e, props.item, props.fullPath)}
-      onMouseEnter={() => props.onHover(props.fullPath)}
-      onMouseLeave={() => props.onHover(null)}
       onDragOver={(e) => {
         if (!isDir() || !props.canWrite) return;
         props.onFolderDragOver?.(e, props.fullPath, props.item.name);
@@ -131,18 +126,6 @@ export function FileTile(props: FileTileProps) {
           <button
             type="button"
             class={TILE_ACTION_CLASS}
-            title={props.dict.quickLook}
-            aria-label={props.dict.quickLook}
-            onClick={(e) => {
-              e.stopPropagation();
-              props.onQuickLook(props.item, props.fullPath);
-            }}
-          >
-            <EyeIcon size={14} strokeWidth={2} />
-          </button>
-          <button
-            type="button"
-            class={TILE_ACTION_CLASS}
             data-open-with={props.item.name}
             title={props.dict.openWith}
             aria-label={props.dict.openWith}
@@ -178,11 +161,14 @@ export function FileTile(props: FileTileProps) {
           else props.onOpenFile(props.fullPath, false);
         }}
       >
-        <FileTypeIcon
+        <FileThumbnail
           name={props.item.name}
+          fullPath={props.fullPath}
           isDir={isDir()}
           isAppPkg={props.isAppPkg}
-          size={52}
+          sizeBytes={props.item.size}
+          versionKey={props.item.entryHex ?? props.item.resourceHex}
+          variant="tile"
         />
         <span class="line-clamp-2 max-w-full text-[13px] leading-[1.3] font-medium break-words">
           {props.item.name}

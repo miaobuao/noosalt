@@ -78,6 +78,7 @@
   },
   "dependencies": {
     "@noosalt/board": "workspace:*",
+    "@noosalt/media-viewer": "workspace:*",
     "@noosalt/sdk": "workspace:*",
     "@noosalt/sdk-solid": "workspace:*",
     "@noosalt/ui": "workspace:*",
