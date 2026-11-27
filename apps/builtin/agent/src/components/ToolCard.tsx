@@ -363,11 +363,11 @@ export function DiffView(props: { diff: string; edgeToEdge?: boolean }) {
         {(hunk, idx) => (
           <>
             <div
-              class={`flex items-center justify-between gap-2 border-b border-ag-rim bg-ns-primary/[0.05] px-3 py-1 text-[10.5px] font-medium text-ns-muted select-none dark:bg-ns-primary/[0.11]${
+              class={`flex items-center justify-between gap-2 border-b border-ag-rim bg-ui-primary/[0.05] px-3 py-1 text-[10.5px] font-medium text-ui-muted select-none dark:bg-ui-primary/[0.11]${
                 idx() > 0 ? " border-t border-ag-rim" : ""
               }`}
             >
-              <span class="truncate font-mono text-[10.5px] text-ns-muted">
+              <span class="truncate font-mono text-[10.5px] text-ui-muted">
                 {`@@ -${hunk.oldStart},${hunk.oldCount} +${hunk.newStart},${hunk.newCount} @@`}
               </span>
               <span class="inline-flex shrink-0 items-center gap-1.5 font-mono text-[10px] font-semibold">
@@ -401,7 +401,7 @@ export function DiffView(props: { diff: string; edgeToEdge?: boolean }) {
                           ? "bg-emerald-500/[0.12] text-emerald-700 dark:bg-emerald-500/[0.18] dark:text-emerald-400"
                           : row.kind === "del"
                             ? "bg-rose-500/[0.12] text-rose-700 dark:bg-rose-500/[0.18] dark:text-rose-400"
-                            : "bg-ag-well/65 text-ns-muted/55 dark:bg-white/[0.02]"
+                            : "bg-ag-well/65 text-ui-muted/55 dark:bg-white/[0.02]"
                       }`}
                     >
                       {row.oldLine ?? ""}
@@ -412,7 +412,7 @@ export function DiffView(props: { diff: string; edgeToEdge?: boolean }) {
                           ? "bg-emerald-500/[0.12] text-emerald-700 dark:bg-emerald-500/[0.18] dark:text-emerald-400"
                           : row.kind === "del"
                             ? "bg-rose-500/[0.12] text-rose-700 dark:bg-rose-500/[0.18] dark:text-rose-400"
-                            : "bg-ag-well/65 text-ns-muted/55 dark:bg-white/[0.02]"
+                            : "bg-ag-well/65 text-ui-muted/55 dark:bg-white/[0.02]"
                       }`}
                     >
                       {row.newLine ?? ""}
@@ -423,12 +423,12 @@ export function DiffView(props: { diff: string; edgeToEdge?: boolean }) {
                           ? "text-emerald-600 dark:text-emerald-400"
                           : row.kind === "del"
                             ? "text-rose-600 dark:text-rose-400"
-                            : "text-ns-muted/45"
+                            : "text-ui-muted/45"
                       }`}
                     >
                       {row.marker}
                     </span>
-                    <span class="flex-1 py-px pr-3 text-ns-ink">
+                    <span class="flex-1 py-px pr-3 text-ui-ink">
                       <Show
                         when={row.segments && row.segments.length > 0}
                         fallback={row.text || " "}
@@ -464,7 +464,7 @@ export function DiffView(props: { diff: string; edgeToEdge?: boolean }) {
 }
 
 const OPEN_THREAD_BTN_CLS =
-  "inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ns-primary/30 bg-ns-primary/9 px-[7px] font-[inherit] text-[10.5px] font-semibold text-ns-primary transition hover:border-ns-primary/50 hover:bg-ns-primary/16";
+  "inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ui-primary/30 bg-ui-primary/9 px-[7px] font-[inherit] text-[10.5px] font-semibold text-ui-primary transition hover:border-ui-primary/50 hover:bg-ui-primary/16";
 
 export function ApprovalCard(props: {
   request: ApprovalRequestRecord;
@@ -526,7 +526,7 @@ export function ApprovalCard(props: {
 
   return (
     <div
-      class={`flex flex-col overflow-hidden rounded-[13px] border border-ns-primary/42 bg-ag-floating shadow-[inset_0_1px_0_color-mix(in_srgb,var(--ns-primary)_26%,rgba(255,255,255,0.45)),var(--ag-shadow-md),0_0_0_1px_color-mix(in_srgb,var(--ns-primary)_10%,transparent)]${
+      class={`flex flex-col overflow-hidden rounded-[13px] border border-ui-primary/42 bg-ag-floating shadow-[inset_0_1px_0_color-mix(in_srgb,var(--ui-primary)_26%,rgba(255,255,255,0.45)),var(--ag-shadow-md),0_0_0_1px_color-mix(in_srgb,var(--ui-primary)_10%,transparent)]${
         isNotResumable() ? " opacity-85" : ""
       }`}
       data-testid={props.childContext ? "child-approval-card" : "tool-approval-card"}
@@ -537,7 +537,7 @@ export function ApprovalCard(props: {
           <Show when={props.childContext}>
             {(ctx) => (
               <div class="flex min-w-0 items-center gap-1.5">
-                <span class="shrink-0 rounded-[5px] bg-ns-surface-high px-[5px] py-px font-mono text-[10px] font-semibold text-ns-muted">
+                <span class="shrink-0 rounded-[5px] bg-ui-surface-high px-[5px] py-px font-mono text-[10px] font-semibold text-ui-muted">
                   {props.t().subagentApprovalTitle} · {ctx().threadTitle}
                 </span>
                 <button
@@ -553,10 +553,10 @@ export function ApprovalCard(props: {
           </Show>
           <Show when={props.queueMeta && props.queueMeta.total > 1 ? props.queueMeta : null}>
             {(qm) => (
-              <div class="inline-flex items-center gap-1 text-[11px] text-ns-muted">
+              <div class="inline-flex items-center gap-1 text-[11px] text-ui-muted">
                 <button
                   type="button"
-                  class="inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-transparent bg-transparent text-ns-muted transition hover:bg-ns-surface-low hover:text-ns-ink"
+                  class="inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-transparent bg-transparent text-ui-muted transition hover:bg-ui-surface-low hover:text-ui-ink"
                   onClick={qm().onPrev}
                   aria-label="Previous pending approval"
                 >
@@ -567,7 +567,7 @@ export function ApprovalCard(props: {
                 </span>
                 <button
                   type="button"
-                  class="inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-transparent bg-transparent text-ns-muted transition hover:bg-ns-surface-low hover:text-ns-ink"
+                  class="inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-transparent bg-transparent text-ui-muted transition hover:bg-ui-surface-low hover:text-ui-ink"
                   onClick={qm().onNext}
                   aria-label="Next pending approval"
                 >
@@ -583,8 +583,8 @@ export function ApprovalCard(props: {
         <span
           class={`inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-lg ${
             payload().toolName === "bash"
-              ? "bg-ns-error/13 text-ns-error"
-              : "bg-ns-primary/14 text-ns-primary"
+              ? "bg-ui-error/13 text-ui-error"
+              : "bg-ui-primary/14 text-ui-primary"
           }`}
           aria-hidden="true"
         >
@@ -593,17 +593,17 @@ export function ApprovalCard(props: {
 
         <div class="flex min-w-0 flex-1 flex-col gap-px">
           <div class="flex min-w-0 items-center gap-1.5">
-            <span class="shrink-0 font-mono text-[11px] leading-[1.2] font-bold tracking-[0.03em] text-ns-primary uppercase">
+            <span class="shrink-0 font-mono text-[11px] leading-[1.2] font-bold tracking-[0.03em] text-ui-primary uppercase">
               {payload().toolName}
             </span>
             <Show when={isNested()}>
-              <span class="shrink-0 rounded-[5px] bg-ns-surface-high px-[5px] py-px font-mono text-[10px] font-semibold text-ns-muted">
+              <span class="shrink-0 rounded-[5px] bg-ui-surface-high px-[5px] py-px font-mono text-[10px] font-semibold text-ui-muted">
                 codemode
               </span>
             </Show>
             <Show when={pathParts().file}>
               <span
-                class="truncate font-mono text-[12.5px] font-bold text-ns-ink"
+                class="truncate font-mono text-[12.5px] font-bold text-ui-ink"
                 title={targetPath()}
               >
                 {pathParts().file}
@@ -612,7 +612,7 @@ export function ApprovalCard(props: {
           </div>
           <Show when={pathParts().dir}>
             <div
-              class="truncate font-mono text-[10.5px] text-ns-muted"
+              class="truncate font-mono text-[10.5px] text-ui-muted"
               title={targetPath()}
             >
               {pathParts().dir}
@@ -622,12 +622,12 @@ export function ApprovalCard(props: {
 
         <Show when={diffStats()}>
           {(s) => (
-            <span class="inline-flex shrink-0 items-center gap-[5px] rounded-full bg-ns-surface-high px-2 py-0.5 font-mono text-[11px] leading-[1.2] font-bold">
+            <span class="inline-flex shrink-0 items-center gap-[5px] rounded-full bg-ui-surface-high px-2 py-0.5 font-mono text-[11px] leading-[1.2] font-bold">
               <Show when={s().added > 0}>
-                <span class="text-ns-success">+{s().added}</span>
+                <span class="text-ui-success">+{s().added}</span>
               </Show>
               <Show when={s().removed > 0}>
-                <span class="text-ns-error">−{s().removed}</span>
+                <span class="text-ui-error">−{s().removed}</span>
               </Show>
             </span>
           )}
@@ -652,11 +652,11 @@ export function ApprovalCard(props: {
       </Show>
 
       <Show when={payload().toolName === "bash" && targetCommand()}>
-        <div class="flex items-start gap-2 overflow-x-auto border-t border-ns-border/75 bg-ns-surface px-3 py-[9px] font-mono text-[12px] leading-normal">
-          <span class="shrink-0 font-bold text-ns-primary select-none" aria-hidden="true">
+        <div class="flex items-start gap-2 overflow-x-auto border-t border-ui-border/75 bg-ui-surface px-3 py-[9px] font-mono text-[12px] leading-normal">
+          <span class="shrink-0 font-bold text-ui-primary select-none" aria-hidden="true">
             $
           </span>
-          <pre class="m-0 break-words whitespace-pre-wrap text-ns-ink">
+          <pre class="m-0 break-words whitespace-pre-wrap text-ui-ink">
             <code>{targetCommand()}</code>
           </pre>
         </div>
@@ -664,8 +664,8 @@ export function ApprovalCard(props: {
 
       <Show when={fallbackArgsText()}>
         {(raw) => (
-          <div class="flex items-start gap-2 overflow-x-auto border-t border-ns-border/75 bg-ns-surface px-3 py-[9px] font-mono text-[12px] leading-normal">
-            <pre class="m-0 break-words whitespace-pre-wrap text-ns-ink">
+          <div class="flex items-start gap-2 overflow-x-auto border-t border-ui-border/75 bg-ui-surface px-3 py-[9px] font-mono text-[12px] leading-normal">
+            <pre class="m-0 break-words whitespace-pre-wrap text-ui-ink">
               <code>{raw()}</code>
             </pre>
           </div>
@@ -676,10 +676,10 @@ export function ApprovalCard(props: {
         <Show
           when={!declineOpen()}
           fallback={
-            <div class="flex items-center gap-1.5 border-t border-ns-border/80 bg-ns-surface-low/90 px-2.5 py-2">
+            <div class="flex items-center gap-1.5 border-t border-ui-border/80 bg-ui-surface-low/90 px-2.5 py-2">
               <input
                 type="text"
-                class="h-[33px] min-w-0 flex-1 rounded-[9px] border border-ag-rim-strong bg-ag-card px-2.5 font-[inherit] text-[12px] text-ns-ink shadow-[var(--ag-shadow-inset)] outline-none transition focus:border-ns-primary focus:bg-ag-floating"
+                class="h-[33px] min-w-0 flex-1 rounded-[9px] border border-ag-rim-strong bg-ag-card px-2.5 font-[inherit] text-[12px] text-ui-ink shadow-[var(--ag-shadow-inset)] outline-none transition focus:border-ui-primary focus:bg-ag-floating"
                 data-testid="decline-feedback-input"
                 value={feedback()}
                 placeholder={props.t().declineFeedbackPlaceholder}
@@ -693,7 +693,7 @@ export function ApprovalCard(props: {
               />
               <button
                 type="button"
-                class="inline-flex h-7 cursor-pointer items-center justify-center gap-[5px] rounded-lg border border-transparent bg-transparent px-2 font-[inherit] text-[12px] leading-[1.2] font-semibold whitespace-nowrap text-ns-muted transition hover:bg-ns-error/12 hover:text-ns-error active:scale-98"
+                class="inline-flex h-7 cursor-pointer items-center justify-center gap-[5px] rounded-lg border border-transparent bg-transparent px-2 font-[inherit] text-[12px] leading-[1.2] font-semibold whitespace-nowrap text-ui-muted transition hover:bg-ui-error/12 hover:text-ui-error active:scale-98"
                 data-testid="confirm-decline-tool-btn"
                 onClick={submitDecline}
               >
@@ -701,7 +701,7 @@ export function ApprovalCard(props: {
               </button>
               <button
                 type="button"
-                class="inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-transparent bg-transparent text-ns-muted transition hover:bg-ns-surface-low hover:text-ns-ink"
+                class="inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-transparent bg-transparent text-ui-muted transition hover:bg-ui-surface-low hover:text-ui-ink"
                 onClick={() => setDeclineOpen(false)}
               >
                 <XIcon size={12} />
@@ -709,10 +709,10 @@ export function ApprovalCard(props: {
             </div>
           }
         >
-          <div class="flex items-center justify-between gap-2 border-t border-ns-border/80 bg-ns-surface-low/90 px-2.5 py-2">
+          <div class="flex items-center justify-between gap-2 border-t border-ui-border/80 bg-ui-surface-low/90 px-2.5 py-2">
             <button
               type="button"
-              class="inline-flex h-7 cursor-pointer items-center justify-center gap-[5px] rounded-lg border border-transparent bg-transparent px-2 font-[inherit] text-[12px] leading-[1.2] font-semibold whitespace-nowrap text-ns-muted transition hover:bg-ns-error/12 hover:text-ns-error active:scale-98"
+              class="inline-flex h-7 cursor-pointer items-center justify-center gap-[5px] rounded-lg border border-transparent bg-transparent px-2 font-[inherit] text-[12px] leading-[1.2] font-semibold whitespace-nowrap text-ui-muted transition hover:bg-ui-error/12 hover:text-ui-error active:scale-98"
               data-testid="deny-tool-btn"
               onClick={() => setDeclineOpen(true)}
             >
@@ -723,7 +723,7 @@ export function ApprovalCard(props: {
             <div class="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
-                class="inline-flex h-7 cursor-pointer items-center justify-center gap-[5px] rounded-lg border border-ns-border/95 bg-ns-surface px-2.5 font-[inherit] text-[12px] leading-[1.2] font-semibold whitespace-nowrap text-ns-ink transition hover:border-ns-outline-variant hover:bg-ns-surface-high active:scale-98"
+                class="inline-flex h-7 cursor-pointer items-center justify-center gap-[5px] rounded-lg border border-ui-border/95 bg-ui-surface px-2.5 font-[inherit] text-[12px] leading-[1.2] font-semibold whitespace-nowrap text-ui-ink transition hover:border-ui-outline-variant hover:bg-ui-surface-high active:scale-98"
                 data-testid="approve-session-btn"
                 title={props.t().autoApproveTooltip}
                 onClick={() => void props.onResolve?.({ decision: "approve_session" })}
@@ -732,7 +732,7 @@ export function ApprovalCard(props: {
               </button>
               <button
                 type="button"
-                class="inline-flex h-7 cursor-pointer items-center justify-center gap-[5px] rounded-lg border border-transparent bg-ns-primary px-3 font-[inherit] text-[12px] leading-[1.2] font-semibold whitespace-nowrap text-ns-on-primary transition hover:brightness-106 active:scale-98"
+                class="inline-flex h-7 cursor-pointer items-center justify-center gap-[5px] rounded-lg border border-transparent bg-ui-primary px-3 font-[inherit] text-[12px] leading-[1.2] font-semibold whitespace-nowrap text-ui-on-primary transition hover:brightness-106 active:scale-98"
                 data-testid="approve-once-btn"
                 onClick={() => void props.onResolve?.({ decision: "approve_once" })}
               >
@@ -982,13 +982,13 @@ export function ToolCallCard(props: {
   const toneBadgeCls = () => {
     switch (statusTone()) {
       case "warn":
-        return "bg-ns-primary-container text-ns-on-primary-container";
+        return "bg-ui-primary-container text-ui-on-primary-container";
       case "info":
-        return "bg-ns-secondary-container text-ns-on-secondary-container";
+        return "bg-ui-secondary-container text-ui-on-secondary-container";
       case "err":
-        return "bg-ns-error-container text-ns-on-error-container";
+        return "bg-ui-error-container text-ui-on-error-container";
       default:
-        return "bg-ns-success/15 text-ns-success";
+        return "bg-ui-success/15 text-ui-success";
     }
   };
 
@@ -1013,18 +1013,18 @@ export function ToolCallCard(props: {
           class={`group overflow-hidden border transition ${
             shouldShowBody()
               ? "my-1.5 -mx-1 rounded-xl border-ag-rim-strong bg-ag-card shadow-[var(--ag-top-light),var(--ag-shadow-sm)]"
-              : "mx-[-6px] rounded-[7px] border-transparent bg-transparent hover:border-ag-rim hover:bg-ns-ink/[0.035]"
+              : "mx-[-6px] rounded-[7px] border-transparent bg-transparent hover:border-ag-rim hover:bg-ui-ink/[0.035]"
           }${
             statusTone() === "warn"
-              ? " !border-ns-primary shadow-[0_0_0_1px_color-mix(in_srgb,var(--ns-primary)_26%,transparent)]"
+              ? " !border-ui-primary shadow-[0_0_0_1px_color-mix(in_srgb,var(--ui-primary)_26%,transparent)]"
               : statusTone() === "err"
-                ? " !border-ns-error/50 !bg-ns-error/5"
+                ? " !border-ui-error/50 !bg-ui-error/5"
                 : ""
           }`}
           data-testid={`tool-card-${props.toolCall.name}`}
         >
           <div
-            class={`flex w-full items-center gap-1 text-[12px] leading-[1.2] text-ns-muted ${
+            class={`flex w-full items-center gap-1 text-[12px] leading-[1.2] text-ui-muted ${
               shouldShowBody()
                 ? "min-h-[30px] bg-ag-well/75 px-1.5 py-1 dark:bg-white/[0.03]"
                 : "min-h-[26px] py-0.5 pr-1.5 pl-0"
@@ -1032,17 +1032,17 @@ export function ToolCallCard(props: {
           >
             <NsCollapsibleTrigger class="min-h-6 flex-1 items-center gap-1.5 px-1.5 py-0.5 leading-[1.2] text-inherit max-[440px]:gap-[5px] max-[440px]:px-[5px] @max-[440px]/pane:gap-[5px] @max-[440px]/pane:px-[5px]">
               <span
-                class="inline-flex shrink-0 items-center justify-center text-ns-muted opacity-78"
+                class="inline-flex shrink-0 items-center justify-center text-ui-muted opacity-78"
                 aria-hidden="true"
               >
                 {renderToolIcon(props.toolCall.name, 13)}
               </span>
-              <span class="shrink-0 font-sans leading-[1.2] font-semibold text-ns-ink/85">
+              <span class="shrink-0 font-sans leading-[1.2] font-semibold text-ui-ink/85">
                 {props.toolCall.name}
               </span>
               <Show when={summary()}>
                 <span
-                  class="min-w-0 flex-1 truncate font-mono text-[11.5px] leading-[1.3] text-ns-muted/90"
+                  class="min-w-0 flex-1 truncate font-mono text-[11.5px] leading-[1.3] text-ui-muted/90"
                   title={rawSummary()}
                 >
                   {summary()}
@@ -1065,12 +1065,12 @@ export function ToolCallCard(props: {
                 )}
               </Show>
               <Show when={extraTelemetry()}>
-                <span class="shrink-0 font-mono text-[11px] leading-[1.2] text-ns-muted opacity-72 max-[440px]:hidden @max-[440px]/pane:hidden">
+                <span class="shrink-0 font-mono text-[11px] leading-[1.2] text-ui-muted opacity-72 max-[440px]:hidden @max-[440px]/pane:hidden">
                   {extraTelemetry()}
                 </span>
               </Show>
               <Show when={isTruncated()}>
-                <span class="shrink-0 rounded-full bg-ns-primary/10 px-[5px] py-px font-mono text-[11px] leading-[1.2] text-ns-primary max-[440px]:hidden @max-[440px]/pane:hidden">
+                <span class="shrink-0 rounded-full bg-ui-primary/10 px-[5px] py-px font-mono text-[11px] leading-[1.2] text-ui-primary max-[440px]:hidden @max-[440px]/pane:hidden">
                   {props.t().truncatedTag}
                 </span>
               </Show>
@@ -1094,7 +1094,7 @@ export function ToolCallCard(props: {
                   </Show>
                 </span>
               </Show>
-              <span class="-ml-1 inline-flex w-0 shrink-0 items-center overflow-hidden text-ns-muted opacity-0 transition group-hover:ml-0 group-hover:w-3 group-hover:opacity-65 group-data-[expanded]:ml-0 group-data-[expanded]:w-3 group-data-[expanded]:opacity-65">
+              <span class="-ml-1 inline-flex w-0 shrink-0 items-center overflow-hidden text-ui-muted opacity-0 transition group-hover:ml-0 group-hover:w-3 group-hover:opacity-65 group-data-[expanded]:ml-0 group-data-[expanded]:w-3 group-data-[expanded]:opacity-65">
                 {shouldShowBody() ? (
                   <ChevronDownIcon size={12} />
                 ) : (
@@ -1106,7 +1106,7 @@ export function ToolCallCard(props: {
             <Show when={canCancelDelegate()}>
               <button
                 type="button"
-                class="inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ns-error/30 bg-ns-error/9 px-[7px] font-[inherit] text-[10.5px] font-semibold text-ns-error hover:bg-ns-error/16"
+                class="inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ui-error/30 bg-ui-error/9 px-[7px] font-[inherit] text-[10.5px] font-semibold text-ui-error hover:bg-ui-error/16"
                 title={props.t().stopSubagent}
                 onClick={() => {
                   const tid = delegateTaskId();
@@ -1155,7 +1155,7 @@ export function ToolCallCard(props: {
                       }
                     >
                       <div class="flex flex-col gap-1">
-                        <div class="mb-1 text-[11px] font-bold text-ns-muted">
+                        <div class="mb-1 text-[11px] font-bold text-ui-muted">
                           {props.t().delegatedTaskLabel}
                         </div>
                         <pre class={preCls}>
@@ -1179,7 +1179,7 @@ export function ToolCallCard(props: {
                     }
                   >
                     <div class="flex flex-col gap-1">
-                      <div class="mb-1 text-[11px] font-bold text-ns-muted">
+                      <div class="mb-1 text-[11px] font-bold text-ui-muted">
                         {props.t().commandLabel}
                       </div>
                       <pre class={preCls}>
@@ -1195,7 +1195,7 @@ export function ToolCallCard(props: {
                     }
                   >
                     <div class="flex flex-col gap-1">
-                      <div class="mb-1 text-[11px] font-bold text-ns-muted">
+                      <div class="mb-1 text-[11px] font-bold text-ui-muted">
                         {props.t().scriptLabel}
                       </div>
                       <pre class={preCls}>
@@ -1205,27 +1205,27 @@ export function ToolCallCard(props: {
                   </Show>
 
                   <Show when={nestedCalls().length > 0}>
-                    <div class="flex flex-col gap-[3px] rounded-lg border border-ns-border/75 bg-ns-surface px-2 py-[5px]">
+                    <div class="flex flex-col gap-[3px] rounded-lg border border-ui-border/75 bg-ui-surface px-2 py-[5px]">
                       <For each={nestedCalls()}>
                         {(call) => (
                           <div class="flex min-w-0 items-center gap-[7px] font-mono text-[11px] leading-[1.45]">
                             <span
                               class={`h-1.5 w-1.5 shrink-0 rounded-full ${
                                 call.status === "ok"
-                                  ? "bg-ns-success"
+                                  ? "bg-ui-success"
                                   : call.status === "running"
-                                    ? "bg-ns-primary"
-                                    : "bg-ns-error"
+                                    ? "bg-ui-primary"
+                                    : "bg-ui-error"
                               }`}
                             />
-                            <span class="shrink-0 font-bold text-ns-ink">
+                            <span class="shrink-0 font-bold text-ui-ink">
                               {call.name}
                             </span>
-                            <span class="min-w-0 flex-1 truncate text-ns-muted">
+                            <span class="min-w-0 flex-1 truncate text-ui-muted">
                               {call.args}
                             </span>
                             <Show when={call.status !== "running" && typeof call.durationMs === "number"}>
-                              <span class="shrink-0 text-[10.5px] text-ns-muted">
+                              <span class="shrink-0 text-[10.5px] text-ui-muted">
                                 {call.status !== "running" ? `${call.durationMs}ms` : ""}
                               </span>
                             </Show>
@@ -1275,7 +1275,7 @@ export function ToolCallCard(props: {
                       </Show>
                     }
                   >
-                    <div class="flex items-center gap-1.5 border-t border-ag-rim bg-ag-well/60 px-3 py-1.5 font-mono text-[11px] text-ns-muted dark:bg-white/[0.02]">
+                    <div class="flex items-center gap-1.5 border-t border-ag-rim bg-ag-well/60 px-3 py-1.5 font-mono text-[11px] text-ui-muted dark:bg-white/[0.02]">
                       <span class="inline-flex shrink-0 text-emerald-600 dark:text-emerald-400">
                         <CheckIcon size={12} />
                       </span>

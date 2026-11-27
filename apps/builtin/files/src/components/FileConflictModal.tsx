@@ -143,7 +143,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
       <Show when={props.target}>
         {(t) => (
           <Dialog.Portal>
-            <Dialog.Overlay class="fixed inset-0 z-999 bg-ns-scrim" />
+            <Dialog.Overlay class="fixed inset-0 z-999 bg-ui-scrim" />
             <div
               class="fixed inset-0 z-1000 flex items-center justify-center p-4"
               onClick={(e) => {
@@ -152,18 +152,18 @@ export function FileConflictModal(props: FileConflictModalProps) {
             >
               <Dialog.Content
                 data-testid="file-conflict-modal"
-                class="flex max-h-[min(640px,92vh)] w-[min(760px,100%)] flex-col overflow-hidden rounded-ns-xl border border-ns-border bg-ns-surface text-ns-ink shadow-[0_20px_56px_rgba(15,23,42,0.28)] outline-none"
+                class="flex max-h-[min(640px,92vh)] w-[min(760px,100%)] flex-col overflow-hidden rounded-ui-xl border border-ui-border bg-ui-surface text-ui-ink shadow-[0_20px_56px_rgba(15,23,42,0.28)] outline-none"
               >
-                <header class="flex shrink-0 items-center justify-between gap-3 border-b border-ns-border bg-ns-surface-low px-4 py-3">
+                <header class="flex shrink-0 items-center justify-between gap-3 border-b border-ui-border bg-ui-surface-low px-4 py-3">
                   <div class="flex min-w-0 items-center gap-2.5">
                     <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-400">
                       <AlertTriangleIcon size={17} />
                     </span>
                     <div class="min-w-0">
-                      <Dialog.Title class="ns-truncate m-0 text-[14.5px] font-semibold text-ns-ink">
+                      <Dialog.Title class="ns-truncate m-0 text-[14.5px] font-semibold text-ui-ink">
                         {props.dict.conflictModalTitle(t().name)}
                       </Dialog.Title>
-                      <div class="text-[12px] text-ns-muted">
+                      <div class="text-[12px] text-ui-muted">
                         {hasConflict()
                           ? props.dict.conflictModalSubtitle(tips().length)
                           : props.dict.conflictResolved}
@@ -183,7 +183,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
 
                 <Show when={error()}>
                   {(msg) => (
-                    <div class="border-b border-ns-error/30 bg-ns-error-container/40 px-4 py-2 text-[12.5px] text-ns-error">
+                    <div class="border-b border-ui-error/30 bg-ui-error-container/40 px-4 py-2 text-[12.5px] text-ui-error">
                       {msg()}
                     </div>
                   )}
@@ -193,7 +193,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
                   <Show
                     when={!loading()}
                     fallback={
-                      <div class="flex flex-1 items-center justify-center p-8 text-[13px] text-ns-muted">
+                      <div class="flex flex-1 items-center justify-center p-8 text-[13px] text-ui-muted">
                         {props.dict.conflictLoading}
                       </div>
                     }
@@ -201,13 +201,13 @@ export function FileConflictModal(props: FileConflictModalProps) {
                     <Show
                       when={hasConflict()}
                       fallback={
-                        <div class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-[13px] text-ns-muted">
+                        <div class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-[13px] text-ui-muted">
                           <CheckCircleIcon size={24} class="text-emerald-600 dark:text-emerald-400" />
                           <div>{props.dict.conflictResolved}</div>
                         </div>
                       }
                     >
-                      <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-ns-border px-4 py-2">
+                      <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-ui-border px-4 py-2">
                         <div class="flex flex-wrap items-center gap-1.5">
                           <For each={tips()}>
                             {(tip, idx) => (
@@ -216,10 +216,10 @@ export function FileConflictModal(props: FileConflictModalProps) {
                                 class={cn(
                                   "rounded-lg border px-2.5 py-1 text-[12px] font-medium transition-colors",
                                   leftIdx() === idx()
-                                    ? "border-ns-primary bg-ns-primary-container text-ns-on-primary-container"
+                                    ? "border-ui-primary bg-ui-primary-container text-ui-on-primary-container"
                                     : rightIdx() === idx()
-                                      ? "border-ns-primary/50 bg-ns-secondary-container text-ns-on-secondary-container"
-                                      : "border-ns-border bg-ns-surface-low text-ns-muted hover:text-ns-ink",
+                                      ? "border-ui-primary/50 bg-ui-secondary-container text-ui-on-secondary-container"
+                                      : "border-ui-border bg-ui-surface-low text-ui-muted hover:text-ui-ink",
                                 )}
                                 onClick={(e) => {
                                   if (e.shiftKey || idx() === rightIdx()) {
@@ -239,14 +239,14 @@ export function FileConflictModal(props: FileConflictModalProps) {
                         </div>
 
                         <Show when={bothTextual()}>
-                          <div class="inline-flex rounded-lg border border-ns-border bg-ns-surface-low p-0.5 text-[12px]">
+                          <div class="inline-flex rounded-lg border border-ui-border bg-ui-surface-low p-0.5 text-[12px]">
                             <button
                               type="button"
                               class={cn(
                                 "rounded-md px-2.5 py-1 font-medium transition-colors",
                                 tab() === "diff"
-                                  ? "bg-ns-surface text-ns-ink shadow-xs"
-                                  : "text-ns-muted hover:text-ns-ink",
+                                  ? "bg-ui-surface text-ui-ink shadow-xs"
+                                  : "text-ui-muted hover:text-ui-ink",
                               )}
                               onClick={() => setTab("diff")}
                             >
@@ -257,8 +257,8 @@ export function FileConflictModal(props: FileConflictModalProps) {
                               class={cn(
                                 "rounded-md px-2.5 py-1 font-medium transition-colors",
                                 tab() === "merge"
-                                  ? "bg-ns-surface text-ns-ink shadow-xs"
-                                  : "text-ns-muted hover:text-ns-ink",
+                                  ? "bg-ui-surface text-ui-ink shadow-xs"
+                                  : "text-ui-muted hover:text-ui-ink",
                               )}
                               onClick={() => setTab("merge")}
                             >
@@ -275,16 +275,16 @@ export function FileConflictModal(props: FileConflictModalProps) {
                             <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                               <For each={tips()}>
                                 {(tip, idx) => (
-                                  <div class="rounded-xl border border-ns-border bg-ns-surface-low p-3.5">
+                                  <div class="rounded-xl border border-ui-border bg-ui-surface-low p-3.5">
                                     <div class="text-[13px] font-semibold">
                                       {props.dict.conflictVersionLabel(idx(), tip.versionHex.slice(0, 8))}
                                     </div>
-                                    <div class="mt-1 text-[12px] text-ns-muted">
+                                    <div class="mt-1 text-[12px] text-ui-muted">
                                       {props.dict.conflictBinaryPreview(props.dict.formatSize(tip.size))}
                                     </div>
                                     <Show when={tip.authorUserHex}>
                                       {(author) => (
-                                        <div class="mt-1.5 font-mono text-[11px] text-ns-muted">
+                                        <div class="mt-1.5 font-mono text-[11px] text-ui-muted">
                                           {author().slice(0, 12)}…
                                         </div>
                                       )}
@@ -300,7 +300,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
                             fallback={
                               <textarea
                                 data-testid="conflict-merge-editor"
-                                class="h-full min-h-[240px] w-full resize-none rounded-xl border border-ns-border bg-ns-surface-low p-3 font-mono text-[12.5px] leading-relaxed text-ns-ink outline-none focus:border-ns-primary"
+                                class="h-full min-h-[240px] w-full resize-none rounded-xl border border-ui-border bg-ui-surface-low p-3 font-mono text-[12.5px] leading-relaxed text-ui-ink outline-none focus:border-ui-primary"
                                 value={mergedText()}
                                 onInput={(e) => {
                                   setMergeDirty(true);
@@ -309,7 +309,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
                               />
                             }
                           >
-                            <div class="overflow-hidden rounded-xl border border-ns-border bg-ns-surface-low font-mono text-[12px] leading-[1.6]">
+                            <div class="overflow-hidden rounded-xl border border-ui-border bg-ui-surface-low font-mono text-[12px] leading-[1.6]">
                               <For each={diffRows()}>
                                 {(row) => (
                                   <div
@@ -319,7 +319,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
                                         "bg-red-500/12 text-red-700 dark:text-red-300",
                                       row.kind === "added" &&
                                         "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
-                                      row.kind === "same" && "text-ns-ink/85",
+                                      row.kind === "same" && "text-ui-ink/85",
                                     )}
                                   >
                                     <span class="mr-2 inline-block w-3 select-none opacity-65">
@@ -338,7 +338,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
                 </div>
 
                 <Show when={props.canWrite && hasConflict()}>
-                  <footer class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-ns-border bg-ns-surface-low px-4 py-3">
+                  <footer class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-ui-border bg-ui-surface-low px-4 py-3">
                     <div class="flex flex-wrap items-center gap-2">
                       <NsButton
                         variant="outlined"

@@ -402,12 +402,20 @@ async function getWorkbenchAndFilesFrames(page, spaceName, { timeout = 25000 } =
   return { workbenchIframeEl, workbenchFrame, filesIframeEl, filesFrame };
 }
 
-async function createSpaceAndSaveFile(page, spaceName, fileName, content) {
-  const { workbenchFrame } = await getWorkbenchFrame(page);
-  await openAppDrawer(workbenchFrame);
-  await workbenchFrame.locator('[data-testid="host-action-create-space"]').click();
+async function createSpaceViaFiles(page, spaceName) {
+  const { filesFrame } = await getWorkbenchAndFilesFrames(page, null);
+  const places = filesFrame.locator('[data-testid="files-places-sidebar"]');
+  if ((await places.count()) === 0) {
+    await filesFrame.locator('[data-testid="toggle-places-btn"]').click();
+    await places.waitFor({ state: "visible", timeout: 15000 });
+  }
+  await filesFrame.locator('[data-testid="places-create-space-btn"]').click();
   await fillFlutterTextBox(page, spaceName);
   await page.getByRole("button", { name: "Create", exact: true }).click();
+}
+
+async function createSpaceAndSaveFile(page, spaceName, fileName, content) {
+  await createSpaceViaFiles(page, spaceName);
 
   const { filesFrame } = await getWorkbenchAndFilesFrames(page, spaceName);
   await filesFrame.locator("#newFileBtn").click();
@@ -765,11 +773,8 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await bootApp(page, `${baseUrl}/?profile=pw-desktop`);
     await createIdentity(page);
 
-    const { workbenchIframeEl, workbenchFrame } = await getWorkbenchFrame(page);
-    await openAppDrawer(workbenchFrame);
-    await workbenchFrame.locator('[data-testid="host-action-create-space"]').click();
-    await fillFlutterTextBox(page, "Desktop Space");
-    await page.getByRole("button", { name: "Create", exact: true }).click();
+    const { workbenchIframeEl } = await getWorkbenchFrame(page);
+    await createSpaceViaFiles(page, "Desktop Space");
 
     // 1. Flat Stage & Workbench invariants: ZERO nested iframes, strict allow-scripts only.
     const { filesIframeEl, filesFrame } = await getWorkbenchAndFilesFrames(page, "Desktop Space");
@@ -796,12 +801,12 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
 
     const wbPrimary = await workbenchFrame
       .locator(":root")
-      .evaluate((el) => getComputedStyle(el).getPropertyValue("--ns-primary").trim());
+      .evaluate((el) => getComputedStyle(el).getPropertyValue("--ui-primary").trim());
     const filesSurface = await filesFrame
       .locator(":root")
-      .evaluate((el) => getComputedStyle(el).getPropertyValue("--ns-surface").trim());
-    assert(wbPrimary.length > 0, "Expected --ns-primary injected on Workbench");
-    assert(filesSurface.length > 0, "Expected --ns-surface injected on Files App");
+      .evaluate((el) => getComputedStyle(el).getPropertyValue("--ui-surface").trim());
+    assert(wbPrimary.length > 0, "Expected --ui-primary injected on Workbench");
+    assert(filesSurface.length > 0, "Expected --ui-surface injected on Files App");
 
     // Verify lazy loading of non-booted system apps.
     for (const lazyApp of [

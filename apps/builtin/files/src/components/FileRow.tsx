@@ -54,12 +54,12 @@ export function FileRow(props: FileRowProps) {
   return (
     <div
       class={cn(
-        "entry-row group flex min-h-[44px] cursor-pointer items-center gap-2 rounded-ns-sm px-2.5 py-1.5 transition-colors duration-140",
+        "entry-row group flex min-h-[44px] cursor-pointer items-center gap-2 rounded-ui-sm px-2.5 py-1.5 transition-colors duration-140",
         props.isDropTarget
-          ? "bg-ns-primary-container/62 shadow-[inset_0_0_0_1.5px_var(--ns-primary)]"
+          ? "bg-ui-primary-container/62 shadow-[inset_0_0_0_1.5px_var(--ui-primary)]"
           : props.selected
-            ? "bg-ns-secondary-container/56"
-            : "hover:bg-ns-surface-low",
+            ? "bg-ui-secondary-container/56"
+            : "hover:bg-ui-surface-low",
       )}
       onContextMenu={(e) => props.onContextMenu(e, props.item, props.fullPath)}
       onDragOver={(e) => {
@@ -119,10 +119,10 @@ export function FileRow(props: FileRowProps) {
         {(label) => (
           <span
             class={cn(
-              "inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border border-ns-border bg-ns-surface-low",
+              "inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border border-ui-border bg-ui-surface-low",
               props.item.writePolicy === "managers_only"
-                ? "text-ns-primary"
-                : "text-ns-muted",
+                ? "text-ui-primary"
+                : "text-ui-muted",
             )}
             title={label()}
             aria-label={label()}
@@ -139,14 +139,14 @@ export function FileRow(props: FileRowProps) {
 
       <Show when={!isDir() && typeof props.item.size === "number"}>
         <span
-          class="shrink-0 text-[12px] whitespace-nowrap text-ns-muted"
+          class="shrink-0 text-[12px] whitespace-nowrap text-ui-muted"
           title={props.dict.bytesExact(props.item.size)}
         >
           {props.dict.formatSize(props.item.size)}
         </span>
       </Show>
       <Show when={isDir()}>
-        <span class="shrink-0 text-[12px] whitespace-nowrap text-ns-muted">
+        <span class="shrink-0 text-[12px] whitespace-nowrap text-ui-muted">
           {props.isAppPkg ? props.dict.appPackageLabel : props.dict.folderLabel}
         </span>
       </Show>
@@ -156,7 +156,6 @@ export function FileRow(props: FileRowProps) {
           <Show when={!isDir()}>
             <NsIconButton
               size="sm"
-              class="!h-[30px] !w-[30px]"
               data-open-with={props.item.name}
               title={props.dict.openWith}
               aria-label={props.dict.openWith}
@@ -171,7 +170,6 @@ export function FileRow(props: FileRowProps) {
           <Show when={props.canWrite}>
             <NsIconButton
               size="sm"
-              class="!h-[30px] !w-[30px]"
               title={props.dict.rename}
               aria-label={props.dict.rename}
               onClick={(e) => {
@@ -184,7 +182,6 @@ export function FileRow(props: FileRowProps) {
             <NsIconButton
               size="sm"
               variant="danger"
-              class="!h-[30px] !w-[30px]"
               title={props.dict.delete}
               aria-label={props.dict.delete}
               onClick={(e) => {

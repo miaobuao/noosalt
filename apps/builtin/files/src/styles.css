@@ -5,8 +5,8 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    background: var(--ns-surface);
-    color: var(--ns-ink);
+    background: var(--ui-surface);
+    color: var(--ui-ink);
   }
   #app {
     flex: 1;
@@ -37,18 +37,18 @@
 }
 
 .files-fade-in {
-  animation: ns-fade-in var(--ns-duration-fast) var(--ns-ease-emphasized);
+  animation: ns-fade-in var(--ui-duration-fast) var(--ui-ease-emphasized);
 }
 
 .files-indeterminate {
-  animation: ns-indeterminate 1.2s var(--ns-ease-emphasized) infinite;
+  animation: ns-indeterminate 1.2s var(--ui-ease-emphasized) infinite;
 }
 
-:root[data-ns-pointer="coarse"] .tile-corner-actions {
+:root[data-pointer="coarse"] .tile-corner-actions {
   opacity: 1;
 }
 
-:root[data-ns-pointer="coarse"] .entry-actions {
+:root[data-pointer="coarse"] .entry-actions {
   max-width: 140px;
   opacity: 1;
   pointer-events: auto;

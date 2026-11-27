@@ -423,7 +423,7 @@ export function App() {
         <div class="mv-file-info">
           <Show
             when={target()}
-            fallback={<ImageIcon size={20} class="text-ns-muted" />}
+            fallback={<ImageIcon size={20} class="text-ui-muted" />}
           >
             {(t) => <FileTypeIcon name={t().name} isDir={false} size={24} />}
           </Show>

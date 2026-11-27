@@ -5,8 +5,8 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    background: var(--ns-surface);
-    color: var(--ns-ink);
+    background: var(--ui-surface);
+    color: var(--ui-ink);
   }
   #app {
     flex: 1;

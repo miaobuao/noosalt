@@ -39,9 +39,9 @@ export interface InviteCardProps {
 const CHIP_BASE =
   "inline-flex cursor-pointer items-center rounded-full border px-[11px] py-[5px] text-[12.5px] transition disabled:cursor-not-allowed disabled:opacity-50";
 const CHIP_ACTIVE =
-  "border-ns-primary bg-ns-primary-container font-semibold text-ns-primary";
+  "border-ui-primary bg-ui-primary-container font-semibold text-ui-primary";
 const CHIP_IDLE =
-  "border-ns-border bg-ns-surface-low font-medium text-ns-ink hover:bg-ns-surface-container";
+  "border-ui-border bg-ui-surface-low font-medium text-ui-ink hover:bg-ui-surface-container";
 
 export function InviteCard(props: InviteCardProps) {
   const canSubmit = () =>
@@ -54,7 +54,7 @@ export function InviteCard(props: InviteCardProps) {
       class={props.visible ? "ns-card flex flex-col gap-3" : "hidden"}
       id="inviteCard"
     >
-      <div class="text-[14px] font-bold text-ns-ink" id="inviteTitle">
+      <div class="text-[14px] font-bold text-ui-ink" id="inviteTitle">
         {props.dict.inviteTitle}
       </div>
       <div class="flex flex-wrap items-center justify-between gap-2.5">
@@ -78,7 +78,7 @@ export function InviteCard(props: InviteCardProps) {
       </div>
 
       <div class="flex flex-col gap-2">
-        <span class="text-[11.5px] font-semibold text-ns-muted">
+        <span class="text-[11.5px] font-semibold text-ui-muted">
           {props.dict.audienceLabel}
         </span>
         <div class="flex flex-wrap items-center gap-1.5" role="radiogroup">
@@ -141,7 +141,7 @@ export function InviteCard(props: InviteCardProps) {
           <Match when={props.audience.kind === "open" ? props.audience : null}>
             {(openDraft) => (
               <>
-                <span class="text-[11.5px] font-semibold text-ns-muted">
+                <span class="text-[11.5px] font-semibold text-ui-muted">
                   {props.dict.maxUsesLabel}
                 </span>
                 <div class="flex flex-wrap items-center gap-1.5">
@@ -240,7 +240,7 @@ export function InviteCard(props: InviteCardProps) {
       </div>
 
       <div class="flex flex-col gap-2">
-        <span class="text-[11.5px] font-semibold text-ns-muted">
+        <span class="text-[11.5px] font-semibold text-ui-muted">
           {props.dict.expiryLabel}
         </span>
         <div class="flex flex-wrap items-center gap-1.5">
@@ -351,7 +351,7 @@ export function InviteCard(props: InviteCardProps) {
         <div
           class={
             props.lastInviteShortId
-              ? "ns-banner rounded-ns-md border border-ns-border"
+              ? "ns-banner rounded-ui-md border border-ui-border"
               : "hidden"
           }
           id="inviteStatus"

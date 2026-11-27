@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import {
   resolveLocalizedText,
   type HostSecurityAction,
@@ -174,27 +174,29 @@ export function AppDock(props: AppDockProps) {
     ev.preventDefault();
     (ev.currentTarget as HTMLElement | null)?.focus({ preventScroll: true });
     const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect();
-    setMenuY(Math.max(12, Math.min(window.innerHeight - 210, Math.round(rect.top))));
-    setMenuTarget(target);
-    props.onMenuOpenChange?.(true);
+    batch(() => {
+      setMenuY(Math.max(12, Math.min(window.innerHeight - 210, Math.round(rect.top))));
+      props.onMenuOpenChange?.(true);
+      setMenuTarget(target);
+    });
   }
 
   return (
     <aside
       data-testid="workbench-dock"
-      class="wb-rail flex h-full w-12 shrink-0 flex-col items-center border-r py-2 max-[960px]:w-11"
+      class="wb-rail flex h-full w-[3.375rem] shrink-0 flex-col items-center border-r py-2.5 max-[960px]:w-11"
     >
       {/* Top: App Drawer + Quick Switcher */}
-      <div class="flex flex-col items-center gap-1 pb-2">
+      <div class="flex flex-col items-center gap-1.5 pb-2">
         <button
           type="button"
           data-testid="dock-launcher-btn"
           aria-pressed={props.drawerOpen}
           class={cn(
-            "flex h-9 w-9 items-center justify-center rounded-[11px] transition-colors",
+            "flex h-[2.375rem] w-[2.375rem] items-center justify-center rounded-[0.625rem] transition-colors",
             props.drawerOpen
-              ? "bg-[var(--ns-primary-container)] text-[var(--ns-on-primary-container)] shadow-[var(--ns-shadow-xs)]"
-              : "text-[var(--ns-ink)] hover:bg-[var(--ns-surface-high)]",
+              ? "bg-[var(--ui-primary-container)] text-[var(--ui-on-primary-container)] shadow-[var(--ui-shadow-xs)]"
+              : "text-[var(--ui-ink)] hover:bg-[var(--ui-surface-high)]",
           )}
           title={props.dict.appDrawer}
           aria-label={props.dict.appDrawer}
@@ -206,21 +208,21 @@ export function AppDock(props: AppDockProps) {
         <button
           type="button"
           data-testid="open-quick-switcher"
-          class="flex h-8 w-9 items-center justify-center rounded-[10px] text-[var(--ns-muted)] transition-colors hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]"
+          class="flex h-[2.375rem] w-[2.375rem] items-center justify-center rounded-[0.625rem] text-[var(--ui-muted)] transition-colors hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
           title={`${props.dict.quickSwitcher} (⌘K)`}
           aria-label={props.dict.quickSwitcher}
           onClick={props.onOpenQuickSwitcher}
         >
-          <SearchIcon size={16} />
+          <SearchIcon size={17} />
         </button>
       </div>
 
-      <div class="mb-2 h-px w-6 shrink-0 bg-[var(--ns-border)]" />
+      <div class="mb-1 h-px w-6 shrink-0 bg-[var(--ui-border)]" />
 
       {/* Middle: Pinned Apps + Running Non-Pinned Apps */}
       <nav
         aria-label={props.dict.apps}
-        class="flex min-h-0 flex-1 flex-col items-center gap-1.5 overflow-y-auto px-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        class="flex min-h-0 flex-1 flex-col items-center gap-1.5 overflow-y-auto px-1 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         <For each={visiblePins()}>
           {(pin, idx) => {
@@ -241,7 +243,7 @@ export function AppDock(props: AppDockProps) {
                 <span
                   aria-hidden="true"
                   class={cn(
-                    "absolute -left-1 w-[3px] rounded-r-full bg-[var(--ns-primary)] transition-all duration-150",
+                    "absolute -left-1 w-[3px] rounded-r-full bg-[var(--ui-primary)] transition-all duration-150",
                     isActive()
                       ? "h-5 opacity-100"
                       : isRunning()
@@ -254,10 +256,10 @@ export function AppDock(props: AppDockProps) {
                   data-testid={testId()}
                   data-active={isActive() ? "true" : "false"}
                   class={cn(
-                    "relative flex h-9 w-9 items-center justify-center rounded-[12px] transition-all duration-150 hover:scale-[1.06] active:scale-[0.95]",
+                    "relative flex h-[2.375rem] w-[2.375rem] items-center justify-center rounded-[0.625rem] transition-all duration-150 hover:scale-[1.06] active:scale-[0.95]",
                     isActive()
-                      ? "bg-[var(--ns-primary-container)]/55 ring-1 ring-[var(--ns-primary)]/35"
-                      : "hover:bg-[var(--ns-surface-high)]/70",
+                      ? "bg-[var(--ui-primary-container)]/55 ring-1 ring-[var(--ui-primary)]/35"
+                      : "hover:bg-[var(--ui-surface-high)]/70",
                   )}
                   title={labelForPin(pin)}
                   aria-label={labelForPin(pin)}
@@ -280,7 +282,7 @@ export function AppDock(props: AppDockProps) {
                     {(sp) => (
                       <span
                         aria-hidden="true"
-                        class="absolute -right-0.5 -bottom-0.5 flex h-[14px] min-w-[14px] items-center justify-center rounded-[4px] border border-[var(--ns-bg)] bg-[var(--ns-primary-container)] px-0.5 text-[8.5px] font-bold leading-none text-[var(--ns-on-primary-container)]"
+                        class="absolute -right-0.5 -bottom-0.5 flex h-[14px] min-w-[14px] items-center justify-center rounded-[4px] border border-[var(--ui-bg)] bg-[var(--ui-primary-container)] px-0.5 text-[8.5px] font-bold leading-none text-[var(--ui-on-primary-container)]"
                       >
                         {spaceMonogram(sp().name)}
                       </span>
@@ -293,7 +295,7 @@ export function AppDock(props: AppDockProps) {
         </For>
 
         <Show when={runningNonPinned().length > 0}>
-          <div class="my-1 h-px w-5 shrink-0 bg-[var(--ns-border)]" />
+          <div class="my-1 h-px w-5 shrink-0 bg-[var(--ui-border)]" />
           <For each={runningNonPinned()}>
             {(inst) => {
               const isActive = () => props.activeSurfaceId === inst.surfaceId;
@@ -313,7 +315,7 @@ export function AppDock(props: AppDockProps) {
                   <span
                     aria-hidden="true"
                     class={cn(
-                      "absolute -left-1 w-[3px] rounded-r-full bg-[var(--ns-primary)] transition-all duration-150",
+                      "absolute -left-1 w-[3px] rounded-r-full bg-[var(--ui-primary)] transition-all duration-150",
                       isActive() ? "h-5 opacity-100" : "h-1.5 opacity-65",
                     )}
                   />
@@ -322,10 +324,10 @@ export function AppDock(props: AppDockProps) {
                     data-testid={`dock-running-${inst.appId}`}
                     data-active={isActive() ? "true" : "false"}
                     class={cn(
-                      "relative flex h-9 w-9 items-center justify-center rounded-[12px] transition-all duration-150 hover:scale-[1.06] active:scale-[0.95]",
+                      "relative flex h-[2.375rem] w-[2.375rem] items-center justify-center rounded-[0.625rem] transition-all duration-150 hover:scale-[1.06] active:scale-[0.95]",
                       isActive()
-                        ? "bg-[var(--ns-primary-container)]/55 ring-1 ring-[var(--ns-primary)]/35"
-                        : "hover:bg-[var(--ns-surface-high)]/70",
+                        ? "bg-[var(--ui-primary-container)]/55 ring-1 ring-[var(--ui-primary)]/35"
+                        : "hover:bg-[var(--ui-surface-high)]/70",
                     )}
                     title={label()}
                     aria-label={label()}
@@ -343,7 +345,7 @@ export function AppDock(props: AppDockProps) {
                       {(sp) => (
                         <span
                           aria-hidden="true"
-                          class="absolute -right-0.5 -bottom-0.5 flex h-[14px] min-w-[14px] items-center justify-center rounded-[4px] border border-[var(--ns-bg)] bg-[var(--ns-surface-highest)] px-0.5 text-[8.5px] font-bold leading-none text-[var(--ns-ink)]"
+                          class="absolute -right-0.5 -bottom-0.5 flex h-[14px] min-w-[14px] items-center justify-center rounded-[4px] border border-[var(--ui-bg)] bg-[var(--ui-surface-highest)] px-0.5 text-[8.5px] font-bold leading-none text-[var(--ui-ink)]"
                         >
                           {spaceMonogram(sp().name)}
                         </span>
@@ -358,16 +360,16 @@ export function AppDock(props: AppDockProps) {
       </nav>
 
       {/* Bottom: Pinned Pane toggle + Trusted Account Switcher */}
-      <div class="mt-2 flex flex-col items-center gap-1 border-t border-[var(--ns-border)] pt-2">
+      <div class="mt-2 flex flex-col items-center gap-1.5 border-t border-[var(--ui-border)] pt-2">
         <Show when={props.pinnedPaneCount > 0}>
           <button
             type="button"
             data-testid="toggle-pinned-pane"
             class={cn(
-              "relative flex h-8 w-8 items-center justify-center rounded-[10px] transition-colors",
+              "relative flex h-[2.375rem] w-[2.375rem] items-center justify-center rounded-[0.625rem] transition-colors",
               props.pinnedPaneOpen
-                ? "bg-[var(--ns-primary-container)] text-[var(--ns-on-primary-container)]"
-                : "text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]",
+                ? "bg-[var(--ui-primary-container)] text-[var(--ui-on-primary-container)]"
+                : "text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]",
             )}
             title={
               props.pinnedPaneOpen ? props.dict.collapsePinnedPane : props.dict.showPinnedPane
@@ -377,11 +379,11 @@ export function AppDock(props: AppDockProps) {
             }
             onClick={props.onTogglePinnedPane}
           >
-            <Show when={props.pinnedPaneOpen} fallback={<PanelRightOpenIcon size={16} />}>
-              <PanelRightCloseIcon size={16} />
+            <Show when={props.pinnedPaneOpen} fallback={<PanelRightOpenIcon size={17} />}>
+              <PanelRightCloseIcon size={17} />
             </Show>
             <Show when={!props.pinnedPaneOpen && props.pinnedPaneCount > 0}>
-              <span class="absolute -top-0.5 -right-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-[var(--ns-primary)] px-1 text-[9px] font-bold text-[var(--ns-on-primary)]">
+              <span class="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--ui-primary)] px-1 text-[0.625rem] font-bold text-[var(--ui-on-primary)]">
                 {props.pinnedPaneCount}
               </span>
             </Show>
@@ -391,12 +393,12 @@ export function AppDock(props: AppDockProps) {
         <button
           type="button"
           data-testid="host-action-accounts"
-          class="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--ns-surface-high)] text-[var(--ns-ink)] transition-colors hover:bg-[var(--ns-surface-highest)]"
+          class="flex h-[2.375rem] w-[2.375rem] items-center justify-center rounded-full bg-[var(--ui-surface-high)] text-[var(--ui-ink)] transition-colors hover:bg-[var(--ui-surface-highest)]"
           title={props.dict.accounts}
           aria-label={props.dict.accounts}
           onClick={() => props.onHostAction("accounts")}
         >
-          <UserIcon size={16} />
+          <UserIcon size={17} />
         </button>
       </div>
 
@@ -415,10 +417,10 @@ export function AppDock(props: AppDockProps) {
             <div
               role="menu"
               data-testid="dock-context-menu"
-              style={{ top: `${menuY()}px`, left: "54px" }}
-              class="fixed z-50 w-48 rounded-xl border border-[var(--ns-border)] bg-[var(--ns-surface)] p-1.5 text-[12.5px] text-[var(--ns-ink)] shadow-lg"
+              style={{ top: `${menuY()}px`, left: "3.75rem" }}
+              class="fixed z-50 w-48 rounded-xl border border-[var(--ui-border)] bg-[var(--ui-surface-floating)] p-1.5 text-[0.8125rem] text-[var(--ui-ink)] shadow-[var(--ui-shadow-md)]"
             >
-              <div class="truncate px-2 py-1 text-[11px] font-semibold text-[var(--ns-muted)]">
+              <div class="truncate px-2 py-1 text-[11px] font-semibold text-[var(--ui-muted)]">
                 {labelForPin(target().pin)}
               </div>
 
@@ -431,7 +433,7 @@ export function AppDock(props: AppDockProps) {
                         <button
                           type="button"
                           role="menuitem"
-                          class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ns-surface-high)]"
+                          class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ui-surface-high)]"
                           onClick={() => {
                             props.onMoveDockPin(t.pin, -1);
                             closeMenu();
@@ -444,7 +446,7 @@ export function AppDock(props: AppDockProps) {
                         <button
                           type="button"
                           role="menuitem"
-                          class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ns-surface-high)]"
+                          class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ui-surface-high)]"
                           onClick={() => {
                             props.onMoveDockPin(t.pin, 1);
                             closeMenu();
@@ -456,35 +458,35 @@ export function AppDock(props: AppDockProps) {
                       <button
                         type="button"
                         role="menuitem"
-                        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ns-surface-high)]"
+                        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ui-surface-high)]"
                         onClick={() => {
                           props.onUnpinFromDock(t.pin);
                           closeMenu();
                         }}
                       >
-                        <PinOffIcon size={13} class="text-[var(--ns-muted)]" />
+                        <PinOffIcon size={13} class="text-[var(--ui-muted)]" />
                         <span>{props.dict.unpinFromDock}</span>
                       </button>
                       <Show when={t.inst}>
                         {(inst) => (
                           <>
-                            <div class="my-1 h-px bg-[var(--ns-border)]" />
+                            <div class="my-1 h-px bg-[var(--ui-border)]" />
                             <button
                               type="button"
                               role="menuitem"
-                              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ns-surface-high)]"
+                              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ui-surface-high)]"
                               onClick={() => {
                                 props.onPinSurfaceToPane(inst().surfaceId);
                                 closeMenu();
                               }}
                             >
-                              <PinIcon size={13} class="text-[var(--ns-muted)]" />
+                              <PinIcon size={13} class="text-[var(--ui-muted)]" />
                               <span>{props.dict.pinWindow}</span>
                             </button>
                             <button
                               type="button"
                               role="menuitem"
-                              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[var(--ns-muted)] transition-colors hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]"
+                              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[var(--ui-muted)] transition-colors hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
                               onClick={() => {
                                 props.onCloseSurface(inst().surfaceId);
                                 closeMenu();
@@ -509,31 +511,31 @@ export function AppDock(props: AppDockProps) {
                       <button
                         type="button"
                         role="menuitem"
-                        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ns-surface-high)]"
+                        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ui-surface-high)]"
                         onClick={() => {
                           props.onPinToDock(t.pin);
                           closeMenu();
                         }}
                       >
-                        <PinIcon size={13} class="text-[var(--ns-muted)]" />
+                        <PinIcon size={13} class="text-[var(--ui-muted)]" />
                         <span>{props.dict.pinToDock}</span>
                       </button>
                       <button
                         type="button"
                         role="menuitem"
-                        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ns-surface-high)]"
+                        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--ui-surface-high)]"
                         onClick={() => {
                           props.onPinSurfaceToPane(t.inst.surfaceId);
                           closeMenu();
                         }}
                       >
-                        <PanelRightOpenIcon size={13} class="text-[var(--ns-muted)]" />
+                        <PanelRightOpenIcon size={13} class="text-[var(--ui-muted)]" />
                         <span>{props.dict.pinWindow}</span>
                       </button>
                       <button
                         type="button"
                         role="menuitem"
-                        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[var(--ns-muted)] transition-colors hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]"
+                        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[var(--ui-muted)] transition-colors hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
                         onClick={() => {
                           props.onCloseSurface(t.inst.surfaceId);
                           closeMenu();

@@ -35,7 +35,7 @@ export interface FileTileProps {
 }
 
 const TILE_ACTION_CLASS =
-  "inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-ns-pill border border-ns-border bg-ns-surface/92 p-0 text-ns-muted transition duration-140 hover:bg-ns-surface-high hover:text-ns-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ns-primary";
+  "inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-ui-pill border border-ui-border bg-ui-surface/92 p-0 text-ui-muted transition duration-140 hover:bg-ui-surface-high hover:text-ui-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-primary";
 
 export function FileTile(props: FileTileProps) {
   const isDir = () => props.item.kind === "Directory";
@@ -62,12 +62,12 @@ export function FileTile(props: FileTileProps) {
   return (
     <div
       class={cn(
-        "entry-tile group relative flex flex-col items-center rounded-ns-md border px-2 pt-3.5 pb-2.5 transition duration-140",
+        "entry-tile group relative flex flex-col items-center rounded-ui-md border px-2 pt-3.5 pb-2.5 transition duration-140",
         props.isDropTarget
-          ? "border-ns-primary bg-ns-primary-container/62 shadow-[0_0_0_2px_color-mix(in_srgb,var(--ns-primary)_26%,transparent)]"
+          ? "border-ui-primary bg-ui-primary-container/62 shadow-[0_0_0_2px_color-mix(in_srgb,var(--ui-primary)_26%,transparent)]"
           : props.selected
-            ? "border-ns-primary/38 bg-ns-secondary-container/56"
-            : "border-transparent bg-transparent hover:border-ns-border hover:bg-ns-surface-low",
+            ? "border-ui-primary/38 bg-ui-secondary-container/56"
+            : "border-transparent bg-transparent hover:border-ui-border hover:bg-ui-surface-low",
       )}
       onContextMenu={(e) => props.onContextMenu(e, props.item, props.fullPath)}
       onDragOver={(e) => {
@@ -104,10 +104,10 @@ export function FileTile(props: FileTileProps) {
         {(label) => (
           <span
             class={cn(
-              "absolute top-1.5 left-1.5 inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border border-ns-border bg-ns-surface-low",
+              "absolute top-1.5 left-1.5 inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border border-ui-border bg-ui-surface-low",
               props.item.writePolicy === "managers_only"
-                ? "text-ns-primary"
-                : "text-ns-muted",
+                ? "text-ui-primary"
+                : "text-ui-muted",
             )}
             title={label()}
             aria-label={label()}
@@ -177,7 +177,7 @@ export function FileTile(props: FileTileProps) {
 
       <Show when={sublabel()}>
         <span
-          class="mt-0.5 text-[11px] whitespace-nowrap text-ns-muted"
+          class="mt-0.5 text-[11px] whitespace-nowrap text-ui-muted"
           title={
             typeof props.item.size === "number"
               ? props.dict.bytesExact(props.item.size)

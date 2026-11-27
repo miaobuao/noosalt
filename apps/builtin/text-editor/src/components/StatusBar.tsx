@@ -37,7 +37,7 @@ export interface StatusBarProps {
 }
 
 const STATUS_BTN_BASE =
-  "inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-[7px] text-[11.5px] font-medium whitespace-nowrap transition duration-140 hover:not-disabled:bg-ns-surface-high hover:not-disabled:text-ns-ink disabled:cursor-default disabled:opacity-65";
+  "inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-[7px] text-[11.5px] font-medium whitespace-nowrap transition duration-140 hover:not-disabled:bg-ui-surface-high hover:not-disabled:text-ui-ink disabled:cursor-default disabled:opacity-65";
 
 export function StatusBar(props: StatusBarProps) {
   const indentText = () =>
@@ -54,13 +54,13 @@ export function StatusBar(props: StatusBarProps) {
 
   return (
     <footer
-      class="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-ns-border bg-ns-surface-low px-2.5 text-[11.5px] text-ns-muted select-none max-[560px]:h-6 max-[560px]:px-1.5 max-[560px]:text-[11px]"
+      class="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-ui-border bg-ui-surface-low px-2.5 text-[11.5px] text-ui-muted select-none max-[560px]:h-6 max-[560px]:px-1.5 max-[560px]:text-[11px]"
       aria-label="Editor status"
     >
       <div class="flex min-w-0 items-center gap-1">
         <button
           type="button"
-          class={cn(STATUS_BTN_BASE, "font-mono text-ns-muted tabular-nums")}
+          class={cn(STATUS_BTN_BASE, "font-mono text-ui-muted tabular-nums")}
           title={props.dict.gotoTitle}
           onClick={() => props.onOpenGoto()}
         >
@@ -85,7 +85,7 @@ export function StatusBar(props: StatusBarProps) {
 
         <Show when={props.largeFileMode}>
           <span
-            class="rounded-ns-pill bg-ns-error-container px-[7px] py-px text-[10.5px] font-semibold whitespace-nowrap text-ns-on-error-container"
+            class="rounded-ui-pill bg-ui-error-container px-[7px] py-px text-[10.5px] font-semibold whitespace-nowrap text-ui-on-error-container"
             title={props.dict.largeFileTooltip}
           >
             {props.dict.largeFileMode}
@@ -100,14 +100,14 @@ export function StatusBar(props: StatusBarProps) {
             value={props.languageId}
             onChange={(lang) => props.onLanguageChange(lang)}
             options={langOptions()}
-            triggerClass="h-[22px] min-h-0 gap-1 rounded-[6px] border-0 bg-transparent px-1.5 py-0 text-[11.5px] font-semibold text-ns-muted hover:border-transparent hover:bg-ns-surface-high hover:text-ns-ink"
+            triggerClass="h-[22px] min-h-0 gap-1 rounded-[6px] border-0 bg-transparent px-1.5 py-0 text-[11.5px] font-semibold text-ui-muted hover:border-transparent hover:bg-ui-surface-high hover:text-ui-ink"
             contentClass="min-w-[min(140px,calc(100vw-16px))]"
           />
         </div>
 
         <button
           type="button"
-          class={cn(STATUS_BTN_BASE, "text-ns-muted max-[680px]:hidden")}
+          class={cn(STATUS_BTN_BASE, "text-ui-muted max-[680px]:hidden")}
           title={props.dict.indentLabel}
           onClick={() => props.onCycleIndent()}
         >
@@ -118,7 +118,7 @@ export function StatusBar(props: StatusBarProps) {
           type="button"
           class={cn(
             STATUS_BTN_BASE,
-            "font-mono text-ns-muted tabular-nums max-[480px]:hidden",
+            "font-mono text-ui-muted tabular-nums max-[480px]:hidden",
           )}
           title={props.dict.eolLabel}
           disabled={props.readOnly}
@@ -136,7 +136,7 @@ export function StatusBar(props: StatusBarProps) {
           class={cn(
             STATUS_BTN_BASE,
             "max-[480px]:hidden",
-            props.wordWrap ? "font-semibold text-ns-primary" : "text-ns-muted",
+            props.wordWrap ? "font-semibold text-ui-primary" : "text-ui-muted",
           )}
           title={
             props.wordWrap ? props.dict.wrapOnTitle : props.dict.wrapOffTitle

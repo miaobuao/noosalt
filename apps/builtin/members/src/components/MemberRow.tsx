@@ -26,11 +26,11 @@ export function MemberRow(props: MemberRowProps) {
 
   return (
     <div
-      class="box-border flex h-16 flex-nowrap items-center justify-between gap-3 rounded-ns-md border border-ns-border bg-ns-surface-low px-3.5 py-3"
+      class="box-border flex h-16 flex-nowrap items-center justify-between gap-3 rounded-ui-md border border-ui-border bg-ui-surface-low px-3.5 py-3"
       data-member-id={props.member.userHex}
     >
       <div
-        class="ns-mono ns-truncate min-w-0 flex-1 text-[12.5px] font-semibold break-all text-ns-ink"
+        class="ns-mono ns-truncate min-w-0 flex-1 text-[12.5px] font-semibold break-all text-ui-ink"
         title={props.member.userHex}
       >
         {formatHexGroups(props.member.userHex)}

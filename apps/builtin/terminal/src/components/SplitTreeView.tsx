@@ -48,7 +48,7 @@ export interface SplitTreeViewProps {
 }
 
 const paneMicroBtnClass =
-  "inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[5px] border-0 bg-transparent text-ns-muted transition-colors duration-100 hover:bg-ns-surface-high hover:text-ns-ink";
+  "inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[5px] border-0 bg-transparent text-ui-muted transition-colors duration-100 hover:bg-ui-surface-high hover:text-ui-ink";
 
 interface PaneLeafViewProps {
   paneId: string;
@@ -99,9 +99,9 @@ function PaneLeafView(props: PaneLeafViewProps) {
 
   const statusDotClass = createMemo(() => {
     const st = sessionStatus();
-    if (!st || st.kind === "connecting") return "bg-ns-primary animate-pulse";
-    if (st.kind === "exited" || st.kind === "error") return "bg-ns-error";
-    return isActive() ? "bg-ns-success" : "bg-ns-outline";
+    if (!st || st.kind === "connecting") return "bg-ui-primary animate-pulse";
+    if (st.kind === "exited" || st.kind === "error") return "bg-ui-error";
+    return isActive() ? "bg-ui-success" : "bg-ui-outline";
   });
 
   return (
@@ -110,18 +110,18 @@ function PaneLeafView(props: PaneLeafViewProps) {
       data-active={isActive() ? "true" : "false"}
       onPointerDown={() => props.onFocusPane(props.paneId)}
       class={cn(
-        "relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-ns-surface transition-opacity duration-120",
+        "relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-ui-surface transition-opacity duration-120",
         props.paneCount > 1 &&
-          (isActive() ? "ring-1 ring-inset ring-ns-primary/45" : "opacity-95"),
+          (isActive() ? "ring-1 ring-inset ring-ui-primary/45" : "opacity-95"),
       )}
     >
       <Show when={showHeader()}>
         <div
           class={cn(
-            "flex h-[26px] shrink-0 items-center justify-between gap-2 border-b border-ns-border px-2.5 select-none transition-colors duration-100",
+            "flex h-[26px] shrink-0 items-center justify-between gap-2 border-b border-ui-border px-2.5 select-none transition-colors duration-100",
             isActive()
-              ? "bg-ns-primary-container/25 text-ns-ink"
-              : "bg-ns-surface-low/80 text-ns-muted",
+              ? "bg-ui-primary-container/25 text-ui-ink"
+              : "bg-ui-surface-low/80 text-ui-muted",
           )}
         >
           <div class="flex min-w-0 items-center gap-1.5">
@@ -132,12 +132,12 @@ function PaneLeafView(props: PaneLeafViewProps) {
               {props.session?.title() || props.dict.paneLabel(props.paneNumber)}
             </span>
             <Show when={props.isZoomed}>
-              <span class="rounded bg-ns-primary-container px-1.5 py-px text-[10px] font-bold text-ns-on-primary-container">
+              <span class="rounded bg-ui-primary-container px-1.5 py-px text-[10px] font-bold text-ui-on-primary-container">
                 {props.dict.zoomedBadge}
               </span>
             </Show>
             <Show when={isStopped()}>
-              <span class="ns-truncate text-[11px] text-ns-error">
+              <span class="ns-truncate text-[11px] text-ui-error">
                 ·{" "}
                 {dictExitLabel(sessionStatus(), props.dict)}
               </span>
@@ -211,7 +211,7 @@ function PaneLeafView(props: PaneLeafViewProps) {
                 type="button"
                 class={cn(
                   paneMicroBtnClass,
-                  "hover:bg-ns-error/12 hover:text-ns-error",
+                  "hover:bg-ui-error/12 hover:text-ui-error",
                 )}
                 title={props.dict.closePane}
                 aria-label={props.dict.closePane}
@@ -229,7 +229,7 @@ function PaneLeafView(props: PaneLeafViewProps) {
 
       <Show when={bannerError()}>
         {(msg) => (
-          <div class="border-b border-ns-border bg-ns-error-container/35 px-3 py-1.5 text-[12px] text-ns-error">
+          <div class="border-b border-ui-border bg-ui-error-container/35 px-3 py-1.5 text-[12px] text-ui-error">
             {msg()}
           </div>
         )}
@@ -354,9 +354,9 @@ function SplitBranchView(props: SplitBranchViewProps) {
               : "h-px w-full",
             dragging()
               ? props.split.direction === "horizontal"
-                ? "w-[2px] bg-ns-primary"
-                : "h-[2px] bg-ns-primary"
-              : "bg-ns-border group-hover:bg-ns-primary",
+                ? "w-[2px] bg-ui-primary"
+                : "h-[2px] bg-ui-primary"
+              : "bg-ui-border group-hover:bg-ui-primary",
           )}
         />
       </div>

@@ -56,18 +56,18 @@ export function Breadcrumbs(props: BreadcrumbsProps) {
         {(c, idx) => (
           <>
             {idx() > 0 && (
-              <span class="shrink-0 text-[12px] text-ns-muted opacity-60">›</span>
+              <span class="shrink-0 text-[12px] text-ui-muted opacity-60">›</span>
             )}
             <button
               type="button"
               class={cn(
-                "shrink-0 rounded-ns-xs border-0 bg-transparent px-1.5 py-[5px] font-[inherit] text-[14px] whitespace-nowrap",
+                "shrink-0 rounded-ui-xs border-0 bg-transparent px-1.5 py-[5px] font-[inherit] text-[14px] whitespace-nowrap",
                 c.current
-                  ? "cursor-default font-semibold text-ns-ink"
-                  : "cursor-pointer font-medium text-ns-muted hover:bg-ns-surface-container hover:text-ns-ink",
+                  ? "cursor-default font-semibold text-ui-ink"
+                  : "cursor-pointer font-medium text-ui-muted hover:bg-ui-surface-container hover:text-ui-ink",
                 !c.current &&
                   props.dropTargetPath === c.path &&
-                  "bg-ns-primary-container text-ns-on-primary-container shadow-[inset_0_0_0_1.5px_var(--ns-primary)]",
+                  "bg-ui-primary-container text-ui-on-primary-container shadow-[inset_0_0_0_1.5px_var(--ui-primary)]",
               )}
               onClick={() => {
                 if (!c.current) props.onNavigate(c.path);

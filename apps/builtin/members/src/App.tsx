@@ -388,79 +388,87 @@ export function App() {
   });
 
   return (
-    <>
-      <div class="ns-bar">
-        <span
-          class="min-w-0 truncate text-[15px] font-bold text-ns-ink"
-          id="membersTitle"
-        >
-          {activeSpace()?.name || dict().title}
-        </span>
-        <span class="ns-pill" id="memberCountPill">
-          {String(members().length)}
-        </span>
-        <span class="min-w-2 flex-1" />
-        <input
-          type="search"
-          class="ns-input min-h-8 w-[clamp(108px,32vw,190px)] min-w-0 px-3 py-1 text-[12.5px]"
-          id="searchInput"
-          placeholder={dict().searchPlaceholder}
-          value={searchQuery()}
-          onInput={(e) => setSearchQuery(e.currentTarget.value)}
-        />
-        <NsIconButton
-          id="refreshBtn"
-          size="sm"
-          title={dict().refresh}
-          aria-label={dict().refresh}
-          onClick={() => {
-            refreshMembers().catch(() => {});
-          }}
-        >
-          <RefreshCwIcon size={16} strokeWidth={2} />
-        </NsIconButton>
-      </div>
-
-      <Show when={collaborativeSpaces().length > 1}>
-        <div
-          data-testid="members-space-tabs"
-          class="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-ns-border bg-ns-surface-low px-4 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+    <div class="members-shell">
+      <Show when={collaborativeSpaces().length > 0}>
+        <nav
+          class="members-space-rail"
+          data-testid="members-space-rail"
+          aria-label="Spaces"
         >
           <For each={collaborativeSpaces()}>
             {(sp) => {
               const selected = () =>
                 activeSpace()?.spaceHex.toLowerCase() === sp.spaceHex.toLowerCase();
+              const monogram = () =>
+                (sp.name.trim().slice(0, 1) || "S").toUpperCase();
               return (
                 <button
                   type="button"
                   data-testid={`members-space-${sp.spaceHex.slice(0, 8)}`}
                   data-space-name={sp.name}
-                  class={
-                    selected()
-                      ? "inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-ns-primary-container px-3 py-1 text-[12px] font-semibold text-ns-on-primary-container"
-                      : "inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-ns-surface px-3 py-1 text-[12px] font-medium text-ns-muted hover:bg-ns-surface-high hover:text-ns-ink"
-                  }
+                  class={`members-space-pill${selected() ? " active" : ""}`}
+                  title={`${sp.name} · ${dict().roles[sp.role] || sp.role}`}
+                  aria-label={sp.name}
+                  aria-pressed={selected()}
                   onClick={() => {
                     setSelectedSpaceHex(sp.spaceHex);
                     setLastInviteShortId(null);
                     refreshMembers(sp.spaceHex).catch(() => {});
                   }}
                 >
-                  <span class="max-w-[160px] truncate">{sp.name}</span>
-                  <span class="text-[10.5px] opacity-75">
-                    {dict().roles[sp.role] || sp.role}
-                  </span>
+                  <span>{monogram()}</span>
                 </button>
               );
             }}
           </For>
-        </div>
+        </nav>
       </Show>
 
-      <div
-        class="flex min-h-0 flex-1 flex-col gap-[18px] overflow-y-auto px-5 py-[18px] max-[600px]:p-3.5"
-        ref={scrollBodyEl}
-      >
+      <main class="members-main">
+        <div class="ns-bar">
+          <span
+            class="min-w-0 truncate text-[15px] font-bold text-ui-ink"
+            id="membersTitle"
+          >
+            {activeSpace()?.name || dict().title}
+          </span>
+          <Show when={activeSpace()}>
+            {(sp) => (
+              <span class="ns-pill shrink-0">
+                {dict().roles[sp().role] || sp().role}
+              </span>
+            )}
+          </Show>
+          <span class="ns-pill" id="memberCountPill">
+            {String(members().length)}
+          </span>
+          <span class="min-w-2 flex-1" />
+          <input
+            type="search"
+            class="ns-input min-h-8 w-[clamp(108px,32vw,190px)] min-w-0 px-3 py-1 text-[12.5px]"
+            id="searchInput"
+            placeholder={dict().searchPlaceholder}
+            value={searchQuery()}
+            onInput={(e) => setSearchQuery(e.currentTarget.value)}
+          />
+          <NsIconButton
+            id="refreshBtn"
+            size="sm"
+            title={dict().refresh}
+            aria-label={dict().refresh}
+            onClick={() => {
+              refreshMembers().catch(() => {});
+            }}
+          >
+            <RefreshCwIcon size={16} strokeWidth={2} />
+          </NsIconButton>
+        </div>
+
+        <div
+          class="flex min-h-0 flex-1 flex-col overflow-y-auto px-5 py-[18px] max-[600px]:p-3.5"
+          ref={scrollBodyEl}
+        >
+        <div class="mx-auto flex w-full max-w-[55rem] flex-col gap-[18px]">
         <Show
           when={activeSpace() !== null}
           fallback={<EmptyState title={dict().noCollaborativeSpaces} />}
@@ -468,7 +476,7 @@ export function App() {
         <div
           class={
             errorMsg()
-              ? "ns-banner warn rounded-ns-md border border-ns-border"
+              ? "ns-banner warn rounded-ui-md border border-ui-border"
               : "hidden"
           }
           id="errorBanner"
@@ -496,7 +504,7 @@ export function App() {
         <Show when={canManage()}>
           <section class="flex flex-col gap-2.5">
             <div
-              class="text-[12px] font-bold tracking-[0.03em] text-ns-muted uppercase"
+              class="text-[12px] font-bold tracking-[0.03em] text-ui-muted uppercase"
               id="grantsTitle"
             >
               {dict().grantsTitle}
@@ -509,7 +517,7 @@ export function App() {
                 <For each={grants()}>
                   {(g) => (
                     <div
-                      class="flex items-center justify-between gap-3 rounded-ns-md border border-ns-border bg-ns-surface-low px-3.5 py-3 max-[600px]:flex-wrap"
+                      class="flex items-center justify-between gap-3 rounded-ui-md border border-ui-border bg-ui-surface-low px-3.5 py-3 max-[600px]:flex-wrap"
                       data-grant-id={g.grantIdHex}
                     >
                       <div class="flex min-w-0 flex-1 flex-col gap-1">
@@ -524,7 +532,7 @@ export function App() {
                             {grantStatusLabel(g)}
                           </span>
                         </div>
-                        <div class="flex flex-wrap gap-2.5 text-[12px] text-ns-muted">
+                        <div class="flex flex-wrap gap-2.5 text-[12px] text-ui-muted">
                           <span>
                             {g.audience.kind === "open"
                               ? dict().audienceOpen
@@ -571,7 +579,7 @@ export function App() {
 
         <section class="flex flex-col gap-2.5">
           <div
-            class="text-[12px] font-bold tracking-[0.03em] text-ns-muted uppercase"
+            class="text-[12px] font-bold tracking-[0.03em] text-ui-muted uppercase"
             id="listTitle"
           >
             {dict().listTitle}
@@ -626,7 +634,9 @@ export function App() {
           </div>
         </section>
         </Show>
-      </div>
-    </>
+        </div>
+        </div>
+      </main>
+    </div>
   );
 }

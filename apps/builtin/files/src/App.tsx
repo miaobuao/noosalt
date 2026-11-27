@@ -25,9 +25,9 @@ import {
   PromptModal,
   SearchIcon,
   UploadIcon,
-  UsersIcon,
   XIcon,
   cn,
+  matchFuzzyFields,
 } from "@noosalt/ui";
 import { Breadcrumbs } from "./components/Breadcrumbs";
 import { ConflictModal } from "./components/ConflictModal";
@@ -257,8 +257,10 @@ export function App() {
   let entriesScrollEl: HTMLDivElement | undefined;
 
   const gridColumnCount = createMemo(() => {
-    const inner = Math.max(122, gridContainerWidth() - 28);
-    return Math.max(1, Math.floor((inner + 10) / (122 + 10)));
+    const cappedWidth = Math.min(gridContainerWidth(), 1440);
+    const inner = Math.max(122, cappedWidth - 32);
+    const tileMin = cappedWidth >= 1024 ? 148 : 122;
+    return Math.max(1, Math.min(9, Math.floor((inner + 10) / (tileMin + 10))));
   });
 
   const isPersonalVolume = createMemo(() => {
@@ -287,16 +289,30 @@ export function App() {
   });
 
   const sortedEntries = createMemo(() => {
-    const q = filterText().trim().toLowerCase();
-    return entries()
-      .filter((e) => !q || e.name.toLowerCase().includes(q))
-      .slice()
-      .sort((a, b) => {
-        const ad = a.kind === "Directory" ? 0 : 1;
-        const bd = b.kind === "Directory" ? 0 : 1;
-        if (ad !== bd) return ad - bd;
-        return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
-      });
+    const q = filterText().trim();
+    if (!q) {
+      return entries()
+        .slice()
+        .sort((a, b) => {
+          const ad = a.kind === "Directory" ? 0 : 1;
+          const bd = b.kind === "Directory" ? 0 : 1;
+          if (ad !== bd) return ad - bd;
+          return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+        });
+    }
+    const scored: Array<{ entry: VfsDirEntry; score: number }> = [];
+    for (const entry of entries()) {
+      const m = matchFuzzyFields(q, [{ text: entry.name, weight: 20 }]);
+      if (m) scored.push({ entry, score: m.score });
+    }
+    scored.sort((a, b) => {
+      const ad = a.entry.kind === "Directory" ? 0 : 1;
+      const bd = b.entry.kind === "Directory" ? 0 : 1;
+      if (ad !== bd) return ad - bd;
+      if (b.score !== a.score) return b.score - a.score;
+      return a.entry.name.toLowerCase().localeCompare(b.entry.name.toLowerCase());
+    });
+    return scored.map((s) => s.entry);
   });
 
   const gridRowCount = createMemo(() => {
@@ -1155,7 +1171,7 @@ export function App() {
       void refreshVolumesAndPlaces().then(() => refreshDir());
     });
     const offHost = noosalt.onHostUpdate((nextMeta) => {
-      if (Array.isArray(nextMeta.mounts) && nextMeta.mounts.length > 0) {
+      if (mounts().length === 0 && Array.isArray(nextMeta.mounts) && nextMeta.mounts.length > 0) {
         setMounts(nextMeta.mounts);
       }
     });
@@ -1204,10 +1220,10 @@ export function App() {
 
   return (
     <>
-      <div class="relative flex min-h-0 flex-1 overflow-hidden bg-ns-surface">
+      <div class="relative flex min-h-0 flex-1 overflow-hidden bg-ui-surface">
         <Show when={placesOpen()}>
           <div
-            class="fixed inset-0 z-20 hidden bg-ns-scrim max-[480px]:block"
+            class="fixed inset-0 z-20 hidden bg-ui-scrim max-[480px]:block"
             onClick={() => setPlacesOpen(false)}
           />
         </Show>
@@ -1234,6 +1250,11 @@ export function App() {
           onJoinSpace={() => {
             void noosalt.host.openSecurityAction("join_space").catch(() => {});
           }}
+          onRemoveSpace={(vol) => {
+            void noosalt.host
+              .openSecurityAction("remove_space", { spaceHex: vol.spaceHex })
+              .catch(() => {});
+          }}
           onCloseMobile={() => {
             if (window.matchMedia("(max-width: 480px)").matches) {
               setPlacesOpen(false);
@@ -1242,7 +1263,7 @@ export function App() {
         />
 
         <section
-          class="@container relative flex min-h-0 min-w-0 flex-1 flex-col bg-ns-surface"
+          class="@container relative flex min-h-0 min-w-0 flex-1 flex-col bg-ui-surface"
           id="dirPane"
           onDragEnter={(e) => {
             if (!canWrite() || !hasFileDrag(e.dataTransfer)) return;
@@ -1298,31 +1319,27 @@ export function App() {
                 onCrumbDragLeave={handleTargetDragLeave}
                 onCrumbDrop={handleDropOnTarget}
               />
-              <Show when={activeVolume()}>
+              <Show
+                when={(() => {
+                  const vol = activeVolume();
+                  return vol && (vol.isPersonal || !vol.writable) ? vol : null;
+                })()}
+              >
                 {(vol) => (
                   <span
                     data-testid="active-volume-trust-pill"
                     class={cn(
                       "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium whitespace-nowrap",
                       vol().isPersonal
-                        ? "bg-ns-primary-container/70 text-ns-on-primary-container"
-                        : !vol().writable
-                          ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                          : "bg-ns-surface-high text-ns-muted",
+                        ? "bg-ui-primary-container/70 text-ui-on-primary-container"
+                        : "bg-amber-500/15 text-amber-700 dark:text-amber-300",
                     )}
                   >
-                    <Show
-                      when={vol().isPersonal || !vol().writable}
-                      fallback={<UsersIcon size={10} />}
-                    >
-                      <LockIcon size={10} />
-                    </Show>
+                    <LockIcon size={10} />
                     <span>
                       {vol().isPersonal
                         ? dict().personalBadge
-                        : !vol().writable
-                          ? dict().readOnlyBadge
-                          : dict().membersCount(vol().memberCount)}
+                        : dict().readOnlyBadge}
                     </span>
                   </span>
                 )}
@@ -1332,7 +1349,7 @@ export function App() {
             <div class="flex shrink-0 items-center gap-2 @max-[600px]:w-full @max-[600px]:gap-1.5">
               <Show when={canWrite() ? clipboard() : null}>
                 {(clip) => (
-                  <div class="inline-flex shrink-0 items-center gap-1 rounded-[10px] border border-ns-primary/40 bg-ns-primary-container/50 px-2 py-1 text-[12px] text-ns-on-primary-container">
+                  <div class="inline-flex shrink-0 items-center gap-1 rounded-[10px] border border-ui-primary/40 bg-ui-primary-container/50 px-2 py-1 text-[12px] text-ui-on-primary-container">
                     <button
                       type="button"
                       data-testid="paste-clipboard-btn"
@@ -1364,12 +1381,12 @@ export function App() {
                 <SearchIcon
                   size={14}
                   strokeWidth={2}
-                  class="pointer-events-none absolute left-2.5 text-ns-muted opacity-75"
+                  class="pointer-events-none absolute left-2.5 text-ui-muted opacity-75"
                 />
                 <input
                   type="search"
                   id="fileSearchInput"
-                  class="h-8 w-[156px] rounded-[10px] border border-ns-border bg-ns-surface-low pr-3 pl-8 font-[inherit] text-[12.5px] text-ns-ink transition-[width,border-color] duration-140 outline-none placeholder:text-ns-muted focus:w-[200px] focus:border-ns-primary focus:bg-ns-surface @max-[600px]:w-full @max-[600px]:focus:w-full"
+                  class="h-8 w-[156px] rounded-[10px] border border-ui-border bg-ui-surface-low pr-3 pl-8 font-[inherit] text-[12.5px] text-ui-ink transition-[width,border-color] duration-140 outline-none placeholder:text-ui-muted focus:w-[200px] focus:border-ui-primary focus:bg-ui-surface @max-[600px]:w-full @max-[600px]:focus:w-full"
                   value={filterText()}
                   placeholder={dict().searchPlaceholder}
                   onInput={(e) => setFilterText(e.currentTarget.value)}
@@ -1377,7 +1394,7 @@ export function App() {
               </div>
 
               <div
-                class="inline-flex shrink-0 items-center gap-0.5 rounded-[10px] border border-ns-border bg-ns-surface-low p-0.5"
+                class="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-ui-control border border-ui-border bg-ui-surface-low p-0.5"
                 role="group"
                 aria-label={dict().viewGrid}
               >
@@ -1385,33 +1402,33 @@ export function App() {
                   type="button"
                   id="viewGridBtn"
                   class={cn(
-                    "inline-flex h-[26px] w-7 cursor-pointer items-center justify-center rounded-[7px] border-0 p-0 transition",
+                    "inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[calc(var(--ui-control-radius)-2px)] border-0 p-0 transition",
                     viewMode() === "grid"
-                      ? "bg-ns-surface text-ns-ink shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
-                      : "bg-transparent text-ns-muted hover:text-ns-ink",
+                      ? "bg-ui-surface-elevated text-ui-ink shadow-[var(--ui-shadow-xs)]"
+                      : "bg-transparent text-ui-muted hover:text-ui-ink",
                   )}
                   title={dict().viewGrid}
                   aria-label={dict().viewGrid}
                   aria-pressed={viewMode() === "grid"}
                   onClick={() => selectViewMode("grid")}
                 >
-                  <LayoutGridIcon size={14} strokeWidth={2} />
+                  <LayoutGridIcon size={15} strokeWidth={2} />
                 </button>
                 <button
                   type="button"
                   id="viewListBtn"
                   class={cn(
-                    "inline-flex h-[26px] w-7 cursor-pointer items-center justify-center rounded-[7px] border-0 p-0 transition",
+                    "inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[calc(var(--ui-control-radius)-2px)] border-0 p-0 transition",
                     viewMode() === "list"
-                      ? "bg-ns-surface text-ns-ink shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
-                      : "bg-transparent text-ns-muted hover:text-ns-ink",
+                      ? "bg-ui-surface-elevated text-ui-ink shadow-[var(--ui-shadow-xs)]"
+                      : "bg-transparent text-ui-muted hover:text-ui-ink",
                   )}
                   title={dict().viewList}
                   aria-label={dict().viewList}
                   aria-pressed={viewMode() === "list"}
                   onClick={() => selectViewMode("list")}
                 >
-                  <ListIcon size={14} strokeWidth={2} />
+                  <ListIcon size={15} strokeWidth={2} />
                 </button>
               </div>
 
@@ -1512,7 +1529,10 @@ export function App() {
                 }
               >
                 <div
-                  class="w-full shrink-0"
+                  class={cn(
+                    "mx-auto w-full shrink-0",
+                    viewMode() === "grid" ? "max-w-[90rem]" : "max-w-[80rem]",
+                  )}
                   style={{
                     height: `${entriesVirtualizer.getTotalSize()}px`,
                     position: "relative",
@@ -1674,10 +1694,10 @@ export function App() {
             }}
           />
 
-          <footer class="flex h-7 shrink-0 items-center justify-between border-t border-ns-border/60 bg-transparent px-3.5 text-[11.5px] text-ns-muted max-[540px]:hidden">
+          <footer class="flex h-7 shrink-0 items-center justify-between border-t border-ui-border/60 bg-transparent px-3.5 text-[11.5px] text-ui-muted max-[540px]:hidden">
             <span>{dict().itemsCount(sortedEntries().length)}</span>
             <Show when={transferStatus()}>
-              {(msg) => <span class="font-medium text-ns-primary">{msg()}</span>}
+              {(msg) => <span class="font-medium text-ui-primary">{msg()}</span>}
             </Show>
           </footer>
         </section>
@@ -1754,7 +1774,7 @@ export function App() {
               <Show when={showFolderPolicy()}>
                 <div class="mt-2.5 flex flex-col gap-1.5">
                   <label
-                    class="text-[12px] font-medium text-ns-muted"
+                    class="text-[12px] font-medium text-ui-muted"
                     for="folderWritePolicySelect"
                   >
                     {dict().folderAccessLabel}
@@ -1765,7 +1785,7 @@ export function App() {
                     onChange={setNewFolderPolicy}
                     options={folderPolicyOptions()}
                     class="w-full"
-                    triggerClass="bg-ns-surface-low px-3.5 py-2 text-[13.5px]"
+                    triggerClass="bg-ui-surface-low px-3.5 py-2 text-[13.5px]"
                   />
                 </div>
               </Show>

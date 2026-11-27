@@ -58,10 +58,10 @@ export function DefaultsList(props: DefaultsListProps) {
   const renderGroup = (title: () => string, items: () => BindingEntry[]) => (
     <Show when={items().length > 0}>
       <section class="flex flex-col gap-2.5">
-        <div class="px-1 text-[12px] font-bold tracking-[0.04em] text-ns-muted uppercase">
+        <div class="px-1 text-[12px] font-bold tracking-[0.04em] text-ui-muted uppercase">
           {title()}
         </div>
-        <div class="divide-y divide-ns-border overflow-hidden rounded-[16px] border border-ns-border bg-ns-surface-low">
+        <div class="divide-y divide-ui-border overflow-hidden rounded-[16px] border border-ui-border bg-ui-surface-low">
           <For each={items()}>
             {(b) => {
               const targetPkg = () =>
@@ -85,14 +85,14 @@ export function DefaultsList(props: DefaultsListProps) {
                     />
                     <div class="flex min-w-0 flex-col gap-0.5">
                       <div class="flex items-center gap-2">
-                        <strong class="ns-mono text-[13.5px] text-ns-ink">
+                        <strong class="ns-mono text-[13.5px] text-ui-ink">
                           {b.key}
                         </strong>
-                        <span class="rounded-full bg-ns-surface-container px-2 py-0.5 text-[10.5px] font-semibold text-ns-muted">
+                        <span class="rounded-full bg-ui-surface-container px-2 py-0.5 text-[10.5px] font-semibold text-ui-muted">
                           {matchKindLabel(props.dict, b.matchKind)}
                         </span>
                       </div>
-                      <div class="ns-truncate text-[12px] text-ns-muted">
+                      <div class="ns-truncate text-[12px] text-ui-muted">
                         {[
                           b.targetUnitId
                             ? `${appDisplay()} · ${b.targetUnitId}`
@@ -118,7 +118,7 @@ export function DefaultsList(props: DefaultsListProps) {
                   <Show
                     when={!isPrivilegedContractBinding(b.matchKind, b.key)}
                     fallback={
-                      <span class="inline-flex h-[28px] shrink-0 items-center rounded-full bg-ns-surface-container px-3 text-[11.5px] font-medium text-ns-muted">
+                      <span class="inline-flex h-[28px] shrink-0 items-center rounded-full bg-ui-surface-container px-3 text-[11.5px] font-medium text-ui-muted">
                         {props.dict.hostManagedBinding}
                       </span>
                     }

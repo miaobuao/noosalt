@@ -76,22 +76,22 @@ export function ProposedPlanCard(props: {
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="inline-flex min-w-0 items-center gap-[7px]">
           <FileTextIcon size={14} />
-          <span class="font-semibold text-ns-ink">{props.payload.title}</span>
+          <span class="font-semibold text-ui-ink">{props.payload.title}</span>
           <span
             class={`inline-flex h-5 items-center rounded-full border px-[7px] text-[10.5px] font-semibold ${
               isApproved()
                 ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
-                : "border-ag-rim bg-ag-well text-ns-muted"
+                : "border-ag-rim bg-ag-well text-ui-muted"
             }`}
           >
             {statusLabel()}
           </span>
         </div>
         <div class="inline-flex items-center gap-2">
-          <code class="rounded-[5px] bg-ag-well px-1.5 py-0.5 font-mono text-[11px] text-ns-muted">
+          <code class="rounded-[5px] bg-ag-well px-1.5 py-0.5 font-mono text-[11px] text-ui-muted">
             {props.payload.path}
           </code>
-          <NsCollapsibleTrigger class="h-[26px] w-auto justify-center rounded-[7px] border border-ag-rim-strong bg-ag-floating px-[9px] font-[inherit] text-[11px] leading-[1.2] font-semibold text-ns-ink shadow-[var(--ag-top-light),var(--ag-shadow-xs)] hover:bg-ag-card">
+          <NsCollapsibleTrigger class="h-[26px] w-auto justify-center rounded-[7px] border border-ag-rim-strong bg-ag-floating px-[9px] font-[inherit] text-[11px] leading-[1.2] font-semibold text-ui-ink shadow-[var(--ag-top-light),var(--ag-shadow-xs)] hover:bg-ag-card">
             {expanded() ? props.t().collapseLabel : props.t().expandLabel}
           </NsCollapsibleTrigger>
         </div>
@@ -116,7 +116,7 @@ export function ProposedPlanCard(props: {
               <>
                 <button
                   type="button"
-                  class="inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-ns-primary/70 bg-ns-primary px-[11px] font-[inherit] text-[12px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+                  class="inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-ui-primary/70 bg-ui-primary px-[11px] font-[inherit] text-[12px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
                   data-testid="approve-plan-btn"
                   disabled={submitting()}
                   onClick={() => void submitDecision("approve_plan")}
@@ -126,7 +126,7 @@ export function ProposedPlanCard(props: {
                 </button>
                 <button
                   type="button"
-                  class="inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-ag-rim-strong bg-ag-card px-2.5 font-[inherit] text-[12px] font-medium text-ns-ink hover:not-disabled:bg-ag-well"
+                  class="inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-ag-rim-strong bg-ag-card px-2.5 font-[inherit] text-[12px] font-medium text-ui-ink hover:not-disabled:bg-ag-well"
                   data-testid="revise-plan-btn"
                   disabled={submitting()}
                   onClick={() => setReviseOpen(true)}
@@ -140,7 +140,7 @@ export function ProposedPlanCard(props: {
             <div class="flex flex-1 items-center gap-1.5">
               <input
                 type="text"
-                class="h-[33px] min-w-0 flex-1 rounded-[9px] border border-ag-rim-strong bg-ag-card px-2.5 font-[inherit] text-[12px] text-ns-ink shadow-[var(--ag-shadow-inset)] outline-none transition focus:border-ns-primary focus:bg-ag-floating"
+                class="h-[33px] min-w-0 flex-1 rounded-[9px] border border-ag-rim-strong bg-ag-card px-2.5 font-[inherit] text-[12px] text-ui-ink shadow-[var(--ag-shadow-inset)] outline-none transition focus:border-ui-primary focus:bg-ag-floating"
                 data-testid="plan-revise-input"
                 value={feedback()}
                 placeholder={props.t().revisePlanPlaceholder}
@@ -154,7 +154,7 @@ export function ProposedPlanCard(props: {
               />
               <button
                 type="button"
-                class="inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-ns-primary/70 bg-ns-primary px-[11px] font-[inherit] text-[12px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+                class="inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-ui-primary/70 bg-ui-primary px-[11px] font-[inherit] text-[12px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
                 data-testid="submit-plan-revise-btn"
                 disabled={submitting()}
                 onClick={() => void submitDecision("revise_plan")}
@@ -164,7 +164,7 @@ export function ProposedPlanCard(props: {
               </button>
               <button
                 type="button"
-                class="inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-transparent bg-transparent text-ns-muted transition hover:bg-ns-surface-low hover:text-ns-ink"
+                class="inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-transparent bg-transparent text-ui-muted transition hover:bg-ui-surface-low hover:text-ui-ink"
                 onClick={() => setReviseOpen(false)}
               >
                 <XIcon size={12} />
@@ -248,11 +248,11 @@ export function AskUserPanel(props: {
 
   return (
     <div
-      class="flex flex-col gap-2.5 rounded-xl border border-ns-primary/35 bg-ag-card px-3.5 py-3 shadow-[var(--ag-shadow-sm)]"
+      class="flex flex-col gap-2.5 rounded-xl border border-ui-primary/35 bg-ag-card px-3.5 py-3 shadow-[var(--ag-shadow-sm)]"
       data-testid="ask-user-panel"
     >
       <div class="flex items-center justify-between gap-2">
-        <div class="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-ns-ink">
+        <div class="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-ui-ink">
           <SparklesIcon size={14} />
           <span>{props.t().askUserPanelTitle}</span>
         </div>
@@ -264,8 +264,8 @@ export function AskUserPanel(props: {
                   type="button"
                   class={`h-[22px] cursor-pointer rounded-md border px-2 font-[inherit] text-[11px] font-semibold ${
                     idx() === activeIdx()
-                      ? "border-ns-primary/50 bg-ns-primary/14 text-ns-primary"
-                      : "border-ag-rim bg-ag-well text-ns-muted"
+                      ? "border-ui-primary/50 bg-ui-primary/14 text-ui-primary"
+                      : "border-ag-rim bg-ag-well text-ui-muted"
                   }`}
                   onClick={() => setActiveIdx(idx())}
                 >
@@ -280,7 +280,7 @@ export function AskUserPanel(props: {
       <Show when={currentQuestion()}>
         {(q) => (
           <div class="flex flex-col gap-2">
-            <div class="text-[13px] leading-[1.45] font-medium text-ns-ink">
+            <div class="text-[13px] leading-[1.45] font-medium text-ui-ink">
               {q().question}
             </div>
             <div class="flex flex-col gap-1.5">
@@ -291,21 +291,21 @@ export function AskUserPanel(props: {
                   return (
                     <button
                       type="button"
-                      class={`flex w-full cursor-pointer items-center gap-[9px] rounded-lg border px-2.5 py-2 text-left font-[inherit] text-ns-ink transition ${
+                      class={`flex w-full cursor-pointer items-center gap-[9px] rounded-lg border px-2.5 py-2 text-left font-[inherit] text-ui-ink transition ${
                         isSelected()
-                          ? "border-ns-primary bg-ns-primary/11"
+                          ? "border-ui-primary bg-ui-primary/11"
                           : "border-ag-rim bg-ag-well hover:border-ag-rim-strong"
                       }`}
                       data-testid={`ask-user-opt-${q().id}-${optIdx()}`}
                       onClick={() => toggleOption(q().id, opt.label, q().multiSelect)}
                     >
-                      <span class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-ag-rim-strong bg-ag-card font-mono text-[11px] font-semibold text-ns-muted">
+                      <span class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-ag-rim-strong bg-ag-card font-mono text-[11px] font-semibold text-ui-muted">
                         {optIdx() + 1}
                       </span>
                       <div class="flex min-w-0 flex-1 flex-col gap-0.5">
                         <span class="text-[12.5px] font-medium">{opt.label}</span>
                         <Show when={opt.description}>
-                          <span class="text-[11.5px] text-ns-muted">
+                          <span class="text-[11.5px] text-ui-muted">
                             {opt.description}
                           </span>
                         </Show>
@@ -321,7 +321,7 @@ export function AskUserPanel(props: {
             <Show when={q().allowCustom !== false}>
               <input
                 type="text"
-                class="mt-0.5 h-[33px] w-full rounded-[9px] border border-ag-rim-strong bg-ag-card px-2.5 font-[inherit] text-[12px] text-ns-ink shadow-[var(--ag-shadow-inset)] outline-none transition focus:border-ns-primary focus:bg-ag-floating"
+                class="mt-0.5 h-[33px] w-full rounded-[9px] border border-ag-rim-strong bg-ag-card px-2.5 font-[inherit] text-[12px] text-ui-ink shadow-[var(--ag-shadow-inset)] outline-none transition focus:border-ui-primary focus:bg-ag-floating"
                 data-testid={`ask-user-custom-${q().id}`}
                 value={customTextMap()[q().id] ?? ""}
                 placeholder={props.t().askUserCustomPlaceholder}
@@ -338,7 +338,7 @@ export function AskUserPanel(props: {
       <div class="flex items-center justify-end gap-2">
         <button
           type="button"
-          class="inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-ag-rim-strong bg-ag-card px-2.5 font-[inherit] text-[12px] font-medium text-ns-ink hover:not-disabled:bg-ag-well"
+          class="inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-ag-rim-strong bg-ag-card px-2.5 font-[inherit] text-[12px] font-medium text-ui-ink hover:not-disabled:bg-ag-well"
           disabled={submitting()}
           onClick={() => void props.onResolve({ decision: "cancel" })}
         >
@@ -346,7 +346,7 @@ export function AskUserPanel(props: {
         </button>
         <button
           type="button"
-          class="inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-ns-primary/70 bg-ns-primary px-[11px] font-[inherit] text-[12px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+          class="inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-ui-primary/70 bg-ui-primary px-[11px] font-[inherit] text-[12px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
           data-testid="ask-user-submit-btn"
           disabled={submitting()}
           onClick={() => void submit()}
@@ -364,7 +364,7 @@ export function SystemNoticeChip(props: {
 }) {
   return (
     <div
-      class="mx-auto my-1 inline-flex items-center gap-1.5 rounded-full border border-ag-rim bg-ag-well px-2.5 py-1 text-[11px] leading-[1.35] text-ns-muted"
+      class="mx-auto my-1 inline-flex items-center gap-1.5 rounded-full border border-ag-rim bg-ag-well px-2.5 py-1 text-[11px] leading-[1.35] text-ui-muted"
       data-testid={`system-notice-${props.item.code}`}
     >
       <LayersIcon size={12} />

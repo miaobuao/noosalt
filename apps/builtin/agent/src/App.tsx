@@ -16,7 +16,7 @@ export function App() {
 
   return (
     <div
-      class="relative flex h-full flex-col bg-ag-chat text-ns-ink"
+      class="relative flex h-full flex-col bg-ag-chat text-ui-ink"
       data-testid="agent-root"
       data-layout-tier={s.layoutTier()}
       ref={s.setShellEl}
@@ -47,7 +47,7 @@ export function App() {
         <div class="relative flex min-h-0 flex-1 overflow-hidden">
           <Show when={s.effectiveSidebarOpen()}>
             <aside
-              class="z-[25] flex min-h-0 w-[clamp(184px,26vw,248px)] max-w-[calc(100vw-40px)] shrink-0 flex-col border-r border-ag-rim bg-ag-canvas"
+              class="z-[25] flex min-h-0 w-[clamp(12.5rem,19vw,18rem)] max-w-[calc(100vw-40px)] shrink-0 flex-col border-r border-ag-rim bg-ag-canvas"
               data-testid="agent-thread-sidebar"
             >
               <ThreadList
@@ -89,7 +89,7 @@ export function App() {
             </aside>
           </Show>
 
-          <div class="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          <div class="@container relative flex min-h-0 min-w-0 flex-1 flex-col">
             <AgentToolbar state={s} />
             <ChatFeed state={s} />
             <ComposerPanel state={s} />
@@ -160,7 +160,7 @@ export function App() {
       <Show when={!s.effectiveSidebarOpen() ? s.undoToast() : null}>
         {(toast) => (
           <div
-            class="fixed bottom-[22px] left-1/2 z-[65] inline-flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2.5 rounded-full border border-ag-rim-strong bg-ag-floating py-[7px] pr-2.5 pl-3.5 text-[12px] text-ns-ink shadow-[var(--ag-shadow-lg)]"
+            class="fixed bottom-[22px] left-1/2 z-[65] inline-flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2.5 rounded-full border border-ag-rim-strong bg-ag-floating py-[7px] pr-2.5 pl-3.5 text-[12px] text-ui-ink shadow-[var(--ag-shadow-lg)]"
             data-testid="thread-undo-toast"
           >
             <span>
@@ -170,7 +170,7 @@ export function App() {
             </span>
             <button
               type="button"
-              class="inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ns-primary/35 bg-ns-primary/12 px-2 font-[inherit] text-[11px] font-semibold text-ns-primary transition hover:bg-ns-primary/18"
+              class="inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ui-primary/35 bg-ui-primary/12 px-2 font-[inherit] text-[11px] font-semibold text-ui-primary transition hover:bg-ui-primary/18"
               data-testid="thread-undo-btn"
               onClick={() => void s.triggerUndo()}
             >

@@ -600,7 +600,7 @@ export function CodeEditor(props: CodeEditorProps) {
       id="editor"
       class={
         props.visible
-          ? "relative flex min-h-0 flex-1 flex-col overflow-hidden bg-ns-surface"
+          ? "relative flex min-h-0 flex-1 flex-col overflow-hidden bg-ui-surface"
           : "hidden"
       }
     >
@@ -610,7 +610,7 @@ export function CodeEditor(props: CodeEditorProps) {
           id="editorZoomHud"
           role="status"
           aria-live="polite"
-          class="pointer-events-none absolute top-2.5 left-1/2 z-20 -translate-x-1/2 rounded-full border border-ns-border bg-ns-surface/94 px-2.5 py-0.5 font-mono text-[12px] font-semibold text-ns-ink shadow-[0_4px_14px_rgba(15,23,42,0.12)] backdrop-blur-md tabular-nums"
+          class="pointer-events-none absolute top-2.5 left-1/2 z-20 -translate-x-1/2 rounded-full border border-ui-border bg-ui-surface/94 px-2.5 py-0.5 font-mono text-[12px] font-semibold text-ui-ink shadow-[0_4px_14px_rgba(15,23,42,0.12)] backdrop-blur-md tabular-nums"
         >
           {zoomHudSize()}px
         </div>
