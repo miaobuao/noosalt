@@ -407,16 +407,10 @@ pub async fn pkg_update_if_not_expanded(
     source_path: String,
     installed_at_ms: u64,
 ) -> Result<PackageUpdateOutcomeDto, ClientErrorDto> {
-    host::pkg_update_if_not_expanded(
-        node_id,
-        pid,
-        source_space_hex,
-        source_path,
-        installed_at_ms,
-    )
-    .await
-    .map(Into::into)
-    .map_err(Into::into)
+    host::pkg_update_if_not_expanded(node_id, pid, source_space_hex, source_path, installed_at_ms)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
 }
 
 pub async fn pkg_uninstall(

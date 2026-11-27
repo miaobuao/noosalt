@@ -600,7 +600,10 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
             .await
             .expect("expanding update returns outcome");
     assert!(
-        matches!(v3_out.outcome, UpdateIfNotExpandedOutcome::ReapprovalRequired(_)),
+        matches!(
+            v3_out.outcome,
+            UpdateIfNotExpandedOutcome::ReapprovalRequired(_)
+        ),
         "widened HTTP hosts MUST require explicit re-approval"
     );
     let installed_after = h.pm.list_installed_packages(team).await.expect("list");
@@ -1215,7 +1218,6 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     let _ = (h.endpoint, &h.local, &h.fabric);
 }
 
-
 #[tokio::test]
 async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
     use peer_fabric::{
@@ -1347,7 +1349,6 @@ async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
 
     let _ = (h.endpoint, &h.local, &h.fabric);
 }
-
 
 #[tokio::test]
 async fn privileged_contract_binding_lock_and_source_hash_verification() {
@@ -1578,7 +1579,6 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
     let _ = (h.endpoint, &h.local, &h.fabric);
 }
 
-
 #[tokio::test]
 async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compress() {
     use space_os::runtime_services::manifest::AppManifest;
@@ -1788,18 +1788,17 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
     let _ = (h.endpoint, &h.local, &h.fabric);
 }
 
-
 /// Cross-space volume isolation, mutual exclusion, read-only viewer enforcement, cross-space
 /// `sys.open` single-handle confinement, `mount_apps` partition isolation, and kernel-authoritative
 /// personal-space invite blocking.
 #[tokio::test]
 async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_guard() {
-    use std::collections::BTreeSet;
     use space_os::runtime_services::manifest::{
         AppManifest, CAP_MEDIA_MICROPHONE, CAP_MEMBERS_MANAGE, CAP_SPACES_MOUNT_OWN_DATA,
         CAP_SPACES_READ, validate_capability_mutual_exclusion,
     };
     use space_os::runtime_services::process::CommittedOpenOutcome;
+    use std::collections::BTreeSet;
 
     // 1. Static manifest parser & runtime mutual-exclusion guard MUST reject combining
     //    `spaces@1:mount_files` with `net@1:http` or `spaces@1:mount_apps`.
@@ -1893,12 +1892,10 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "multi-unit package splitting spaces@1:mount_files and net@1:http MUST be rejected"
     );
 
-    let runtime_exfil: BTreeSet<String> = [
-        CAP_SPACES_MOUNT_FILES.to_owned(),
-        CAP_NET_HTTP.to_owned(),
-    ]
-    .into_iter()
-    .collect();
+    let runtime_exfil: BTreeSet<String> =
+        [CAP_SPACES_MOUNT_FILES.to_owned(), CAP_NET_HTTP.to_owned()]
+            .into_iter()
+            .collect();
     assert!(validate_capability_mutual_exclusion(&runtime_exfil).is_err());
 
     let runtime_dual: BTreeSet<String> = [
@@ -2042,12 +2039,18 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     // Seed files & apps in team_rw and bob_ro_space, and replicate bob_ro_space to Alice.
     let team_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), team_rw);
     team_backend
-        .write(&VfsPath::parse("/files/notes.md").expect("p"), b"# Team Note")
+        .write(
+            &VfsPath::parse("/files/notes.md").expect("p"),
+            b"# Team Note",
+        )
         .await
         .expect("write team note");
     let bob_ro_backend = SpaceVfsBackend::for_space(Arc::clone(&bob.facade), bob_ro_space);
     bob_ro_backend
-        .write(&VfsPath::parse("/files/readme.md").expect("p"), b"# ReadOnly")
+        .write(
+            &VfsPath::parse("/files/readme.md").expect("p"),
+            b"# ReadOnly",
+        )
         .await
         .expect("write bob readme");
 
@@ -2235,7 +2238,10 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     for (app_id, caps) in [
         (
             files_app_id,
-            vec![CAP_SPACES_MOUNT_FILES.to_owned(), CAP_INTENT_OPEN.to_owned()],
+            vec![
+                CAP_SPACES_MOUNT_FILES.to_owned(),
+                CAP_INTENT_OPEN.to_owned(),
+            ],
         ),
         (store_app_id, vec![CAP_SPACES_MOUNT_APPS.to_owned()]),
         (editor_app_id, vec![]),
@@ -2653,5 +2659,12 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         team_rw
     );
 
-    let _ = (alice.endpoint, &alice.local, &alice.fabric, bob.endpoint, &bob.local, &bob.fabric);
+    let _ = (
+        alice.endpoint,
+        &alice.local,
+        &alice.fabric,
+        bob.endpoint,
+        &bob.local,
+        &bob.fabric,
+    );
 }

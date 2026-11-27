@@ -2,9 +2,7 @@ use peer_fabric::SpaceId;
 use serde::{Deserialize, Serialize};
 use space_vfs::{VfsBackend, VfsError, VfsPath};
 
-use super::manifest::{
-    CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WORKBENCH, validate_package_id,
-};
+use super::manifest::{CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WORKBENCH, validate_package_id};
 use crate::vfs::{LocalFsBackend, SchemaVersionV1};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -224,7 +222,8 @@ pub async fn list_bindings(
     local_fs: &LocalFsBackend,
     space: SpaceId,
 ) -> Result<Vec<BindingEntry>, VfsError> {
-    let space_doc = read_local_doc(local_fs, &BindingScopeTarget::Space(space).local_path()?).await?;
+    let space_doc =
+        read_local_doc(local_fs, &BindingScopeTarget::Space(space).local_path()?).await?;
     let global_doc = read_local_doc(local_fs, &BindingScopeTarget::Global.local_path()?).await?;
     let mut out = Vec::new();
     for a in space_doc.bindings {

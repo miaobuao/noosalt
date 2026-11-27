@@ -325,9 +325,9 @@ fn is_valid_bcp47_key(tag: &str) -> bool {
     if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
         return false;
     }
-    parts[1..]
-        .iter()
-        .all(|sub| !sub.is_empty() && sub.len() <= 8 && sub.bytes().all(|b| b.is_ascii_alphanumeric()))
+    parts[1..].iter().all(|sub| {
+        !sub.is_empty() && sub.len() <= 8 && sub.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
 }
 
 fn validate_localized_text(val: &JsonValue, field: &str, manifest_path: &Path) {
@@ -556,7 +556,9 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
                                 match m_obj.get("reason") {
                                     Some(r) => validate_localized_text(
                                         r,
-                                        &format!("noosalt.units[{idx}].storage.{key}[{midx}].reason"),
+                                        &format!(
+                                            "noosalt.units[{idx}].storage.{key}[{midx}].reason"
+                                        ),
                                         &manifest_path,
                                     ),
                                     None => panic!(

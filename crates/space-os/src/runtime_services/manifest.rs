@@ -141,10 +141,7 @@ pub fn validate_and_normalize_localized_text(
                 "{field_name}.{key} must be 1..={MAX_LOCALIZED_TEXT_LEN} non-empty characters"
             )));
         }
-        if val
-            .bytes()
-            .any(|b| (b < 0x20 && b != b'\n') || b == 0x7f)
-        {
+        if val.bytes().any(|b| (b < 0x20 && b != b'\n') || b == 0x7f) {
             return Err(VfsError::InvalidInput(format!(
                 "{field_name}.{key} contains disallowed control characters"
             )));
@@ -169,10 +166,7 @@ pub fn resolve_localized_text<'a>(map: &'a LocalizedText, locale: &str) -> &'a s
             if let Some(val) = map.get(&candidate) {
                 return val.as_str();
             }
-            if let Some((_, val)) = map
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&candidate))
-            {
+            if let Some((_, val)) = map.iter().find(|(k, _)| k.eq_ignore_ascii_case(&candidate)) {
                 return val.as_str();
             }
             match candidate.rsplit_once('-') {
@@ -2231,12 +2225,9 @@ mod localized_text_tests {
             }
         }"#
         .as_bytes();
-        let parsed = AppManifest::parse_validated(
-            valid_without_noosalt_desc,
-            "com.example.demo",
-            false,
-        )
-        .expect("valid manifest");
+        let parsed =
+            AppManifest::parse_validated(valid_without_noosalt_desc, "com.example.demo", false)
+                .expect("valid manifest");
         assert_eq!(parsed.description, None);
         assert_eq!(parsed.name.get("zh-CN").map(String::as_str), Some("示例"));
         assert_eq!(resolve_localized_text(&parsed.name, "zh-CN"), "示例");
