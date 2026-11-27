@@ -1,6 +1,6 @@
 packages:
   - "packages/*"
-  - "apps/*"
+  - "apps/builtin/com.noosalt.*"
 minimumReleaseAgeExclude:
   - solid-js@1.9.20
   - "@tanstack/solid-virtual@3.13.55"

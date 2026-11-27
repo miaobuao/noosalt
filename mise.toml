@@ -24,22 +24,20 @@ run = "node apps/gui/tool/generate_icons.mjs"
 [tasks.build-sys-apps]
 description = "Typecheck and build embedded system applications with SolidJS and Vite 8 (Rolldown)"
 sources = [
-  "crates/sys-apps/frontend/package.json",
-  "crates/sys-apps/frontend/pnpm-lock.yaml",
-  "crates/sys-apps/frontend/pnpm-workspace.yaml",
-  "crates/sys-apps/frontend/tsconfig*.json",
-  "crates/sys-apps/frontend/apps/**/*",
-  "crates/sys-apps/frontend/packages/**/*",
-  "crates/sys-apps/frontend/scripts/**/*",
-  "crates/sys-apps/frontend/skills/**/*",
+  "package.json",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
+  "tsconfig*.json",
+  "apps/builtin/**/*",
+  "packages/**/*",
 ]
 outputs = [
   "crates/sys-apps/dist/**/*",
 ]
 run = [
-  "pnpm --dir crates/sys-apps/frontend install --frozen-lockfile --trust-lockfile",
-  "pnpm --dir crates/sys-apps/frontend run typecheck",
-  "pnpm --dir crates/sys-apps/frontend run build",
+  "pnpm install --frozen-lockfile --trust-lockfile",
+  "pnpm run typecheck",
+  "pnpm run build",
 ]
 
 [tasks.test]
@@ -65,11 +63,11 @@ description = "Run deterministic multi-node chaos simulation engine"
 run = "cargo nextest run -p node-bootstrap --locked --test multi_node_dst_chaos --profile soak"
 
 [tasks.check-frontend]
-description = "Lint, typecheck and test embedded sys-apps micro frontends and SDK"
+description = "Lint, typecheck and test workspace packages and built-in apps"
 run = [
-  "pnpm --dir crates/sys-apps/frontend run lint",
-  "pnpm --dir crates/sys-apps/frontend run typecheck",
-  "pnpm --dir crates/sys-apps/frontend run test",
+  "pnpm run lint",
+  "pnpm run typecheck",
+  "pnpm run test",
 ]
 
 [tasks.check-ui]

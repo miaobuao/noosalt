@@ -3,7 +3,7 @@ language: TypeScript
 severity: error
 message: Apps must communicate strictly through @noosalt/sdk, never direct fetch/WebSocket/XMLHttpRequest.
 files:
-  - crates/sys-apps/frontend/apps/**
+  - apps/builtin/com.noosalt.*/**
 rule:
   any:
     - pattern: fetch($$$)
@@ -15,7 +15,7 @@ language: Tsx
 severity: error
 message: Apps must communicate strictly through @noosalt/sdk, never direct fetch/WebSocket/XMLHttpRequest.
 files:
-  - crates/sys-apps/frontend/apps/**
+  - apps/builtin/com.noosalt.*/**
 rule:
   any:
     - pattern: fetch($$$)

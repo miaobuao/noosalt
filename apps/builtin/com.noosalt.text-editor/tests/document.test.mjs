@@ -5,11 +5,11 @@ import {
   encodeDocumentText,
   formatByteSize,
   parseGotoInput,
-} from "../../../packages/editor-core/src/document.ts";
+} from "../../../../packages/editor-core/src/document.ts";
 import {
   detectLanguageId,
   resolveLanguageAlias,
-} from "../../../packages/editor-core/src/languageRegistry.ts";
+} from "../../../../packages/editor-core/src/languageRegistry.ts";
 
 test("decodeDocumentBytes handles UTF-8 LF, CRLF, BOM, and round-trip encoding", () => {
   const lfBytes = new TextEncoder().encode("alpha\nbeta\n");

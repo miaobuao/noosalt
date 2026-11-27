@@ -3,8 +3,8 @@ language: TypeScript
 severity: error
 message: Disallow dynamic code evaluation (eval / new Function) in sys-apps frontend.
 files:
-  - crates/sys-apps/frontend/apps/**
-  - crates/sys-apps/frontend/packages/**
+  - apps/builtin/com.noosalt.*/**
+  - packages/**
 rule:
   any:
     - pattern: eval($$$)
@@ -15,8 +15,8 @@ language: Tsx
 severity: error
 message: Disallow dynamic code evaluation (eval / new Function) in sys-apps frontend.
 files:
-  - crates/sys-apps/frontend/apps/**
-  - crates/sys-apps/frontend/packages/**
+  - apps/builtin/com.noosalt.*/**
+  - packages/**
 rule:
   any:
     - pattern: eval($$$)

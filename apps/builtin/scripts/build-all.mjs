@@ -6,8 +6,9 @@ import tailwindcss from "@tailwindcss/vite";
 import solidPlugin from "vite-plugin-solid";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const frontendRoot = path.resolve(__dirname, "..");
-const distRoot = path.resolve(frontendRoot, "..", "dist");
+const builtinRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(builtinRoot, "..", "..");
+const distRoot = path.join(repoRoot, "crates", "sys-apps", "dist");
 
 const SYSTEM_APPS = [
   "com.noosalt.workbench",
@@ -47,7 +48,7 @@ async function buildSdk() {
       sourcemap: false,
       minify: true,
       lib: {
-        entry: path.join(frontendRoot, "packages/sdk/src/runtime.ts"),
+        entry: path.join(repoRoot, "packages/sdk/src/runtime.ts"),
         name: "NoosaltSdk",
         formats: ["iife"],
         fileName: () => "noosalt.js",
@@ -64,7 +65,7 @@ async function buildSdk() {
       sourcemap: false,
       minify: true,
       lib: {
-        entry: path.join(frontendRoot, "packages/sdk/src/loader.ts"),
+        entry: path.join(repoRoot, "packages/sdk/src/loader.ts"),
         name: "NoosaltBundleLoader",
         formats: ["iife"],
         fileName: () => "loader.js",
@@ -73,13 +74,13 @@ async function buildSdk() {
   });
 
   fs.copyFileSync(
-    path.join(frontendRoot, "packages/sdk/src/ui.css"),
+    path.join(repoRoot, "packages/sdk/src/ui.css"),
     path.join(sdkOutDir, "ui.css"),
   );
 }
 
 async function buildApp(appId) {
-  const appRoot = path.join(frontendRoot, "apps", appId);
+  const appRoot = path.join(builtinRoot, appId);
   const appOutDir = path.join(distRoot, "apps", appId);
   fs.mkdirSync(appOutDir, { recursive: true });
 
@@ -92,19 +93,19 @@ async function buildApp(appId) {
     resolve: {
       alias: {
         "@noosalt/editor-core": path.join(
-          frontendRoot,
+          repoRoot,
           "packages/editor-core/src/index.ts",
         ),
-        "@noosalt/sdk": path.join(frontendRoot, "packages/sdk/src/index.ts"),
+        "@noosalt/sdk": path.join(repoRoot, "packages/sdk/src/index.ts"),
         "@noosalt/sdk-solid": path.join(
-          frontendRoot,
+          repoRoot,
           "packages/sdk-solid/src/index.ts",
         ),
         "@noosalt/ui/tailwind.css": path.join(
-          frontendRoot,
+          repoRoot,
           "packages/ui/src/tailwind.css",
         ),
-        "@noosalt/ui": path.join(frontendRoot, "packages/ui/src/index.ts"),
+        "@noosalt/ui": path.join(repoRoot, "packages/ui/src/index.ts"),
       },
     },
     build: {
@@ -177,7 +178,7 @@ async function buildApp(appId) {
 }
 
 function copySkills() {
-  const skillsSrcDir = path.join(frontendRoot, "skills");
+  const skillsSrcDir = path.join(builtinRoot, "skills");
   if (!fs.existsSync(skillsSrcDir)) return;
   const skillsOutDir = path.join(distRoot, "skills");
   fs.mkdirSync(skillsOutDir, { recursive: true });

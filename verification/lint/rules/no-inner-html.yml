@@ -3,8 +3,8 @@ language: TypeScript
 severity: error
 message: Avoid direct innerHTML assignment in TypeScript; use DOM APIs like replaceChildren() or textContent.
 files:
-  - crates/sys-apps/frontend/apps/**
-  - crates/sys-apps/frontend/packages/**
+  - apps/builtin/com.noosalt.*/**
+  - packages/**
 rule:
   pattern: $EL.innerHTML = $VAL
 ---
@@ -13,8 +13,8 @@ language: Tsx
 severity: error
 message: Avoid innerHTML / dangerouslySetInnerHTML in SolidJS/TSX; use structured JSX or textContent.
 files:
-  - crates/sys-apps/frontend/apps/**
-  - crates/sys-apps/frontend/packages/**
+  - apps/builtin/com.noosalt.*/**
+  - packages/**
 rule:
   any:
     - pattern: $EL.innerHTML = $VAL

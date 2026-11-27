@@ -580,15 +580,18 @@ fn collect_recursive(
 fn main() {
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let frontend_dir = manifest_dir.join("frontend");
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
     for rel in ["package.json", "tsconfig.json", "tsconfig.base.json"] {
-        let cfg = frontend_dir.join(rel);
+        let cfg = repo_root.join(rel);
         if cfg.is_file() {
             println!("cargo:rerun-if-changed={}", cfg.display());
         }
     }
-    for sub in ["apps", "packages", "scripts", "skills"] {
-        emit_rerun_recursive(&frontend_dir.join(sub));
+    for sub in ["packages", "apps/builtin"] {
+        emit_rerun_recursive(&repo_root.join(sub));
     }
 
     let dist_dir = manifest_dir.join("dist");
