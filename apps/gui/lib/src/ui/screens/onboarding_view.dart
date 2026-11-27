@@ -351,6 +351,7 @@ class _OnboardingViewState extends State<OnboardingView>
     final pairing = ctrl.enrolleePairing;
     final isRejected = pairing?.phase == EnrolleePairingPhaseDto.rejected;
     final uiScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.6);
+    final isCompactWidth = MediaQuery.sizeOf(context).width < 460;
 
     return Scaffold(
       backgroundColor: cs.surfaceContainer,
@@ -510,7 +511,10 @@ class _OnboardingViewState extends State<OnboardingView>
                               elevation: 1,
                               shadowColor: cs.shadow.withValues(alpha: 0.12),
                               child: Padding(
-                                padding: const EdgeInsets.all(28),
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: isCompactWidth ? 20 : 28,
+                                  vertical: 28,
+                                ),
                                 child: Column(
                                   mainAxisSize: MainAxisSize.min,
                                   crossAxisAlignment:
@@ -669,48 +673,54 @@ class _OnboardingViewState extends State<OnboardingView>
                                           labelColor: cs.onSecondaryContainer,
                                           unselectedLabelColor:
                                               cs.onSurfaceVariant,
-                                          labelStyle: const TextStyle(
-                                            fontSize: 14,
+                                          labelStyle: TextStyle(
+                                            fontSize: isCompactWidth ? 13 : 14,
                                             fontWeight: FontWeight.w600,
                                           ),
                                           unselectedLabelStyle:
-                                              const TextStyle(
-                                            fontSize: 14,
+                                              TextStyle(
+                                            fontSize: isCompactWidth ? 13 : 14,
                                             fontWeight: FontWeight.w500,
                                           ),
                                           labelPadding:
                                               const EdgeInsets.symmetric(
-                                            horizontal: 6,
+                                            horizontal: 4,
                                           ),
                                           tabs: [
                                             Tab(
                                               key: const ValueKey(
                                                 'tab_create_identity',
                                               ),
-                                              child: Text(
-                                                l10n.createIdentity,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
+                                              child: FittedBox(
+                                                fit: BoxFit.scaleDown,
+                                                child: Text(
+                                                  l10n.createIdentity,
+                                                  maxLines: 1,
+                                                ),
                                               ),
                                             ),
                                             Tab(
                                               key: const ValueKey(
                                                 'tab_pair_device',
                                               ),
-                                              child: Text(
-                                                l10n.pairDevice,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
+                                              child: FittedBox(
+                                                fit: BoxFit.scaleDown,
+                                                child: Text(
+                                                  l10n.pairDevice,
+                                                  maxLines: 1,
+                                                ),
                                               ),
                                             ),
                                             Tab(
                                               key: const ValueKey(
                                                 'tab_recover_identity',
                                               ),
-                                              child: Text(
-                                                l10n.recoverIdentity,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
+                                              child: FittedBox(
+                                                fit: BoxFit.scaleDown,
+                                                child: Text(
+                                                  l10n.recoverIdentity,
+                                                  maxLines: 1,
+                                                ),
                                               ),
                                             ),
                                           ],

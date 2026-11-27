@@ -9,7 +9,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        AndroidKeystoreHelper.ensureInitialized()
+        AndroidKeystoreHelper.ensureInitialized(applicationContext)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {

@@ -14,8 +14,6 @@ use driver_iroh::{IrohDriverConfig, IrohNetDriver};
 use driver_keyhost as kh;
 #[cfg(not(target_arch = "wasm32"))]
 pub use driver_keyhost::NativeKeyMode;
-#[cfg(target_os = "android")]
-pub use driver_keyhost::init_android_keyhost;
 use driver_storage as st;
 use n0_future::{
     task::{AbortOnDropHandle, spawn},
@@ -43,6 +41,8 @@ use std::{
     time::Duration,
 };
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(target_os = "android")]
+pub use {driver_iroh::install_android_jni_context, driver_keyhost::init_android_keyhost};
 
 pub type BootstrapError = ClientError;
 /// Transport binding for bootstrap: prevents pairing a `RawNetPort` with an unrelated `IrohNetDriver`.

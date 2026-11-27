@@ -596,6 +596,16 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       (doc.head || root).appendChild(styleEl);
     }
     styleEl.textContent = css;
+    const tokensLink = doc.getElementById("noosalt-tokens-link") as
+      | (Element & { parentNode?: { removeChild?: (node: unknown) => void } })
+      | null;
+    if (tokensLink) {
+      if (typeof tokensLink.remove === "function") {
+        tokensLink.remove();
+      } else {
+        tokensLink.parentNode?.removeChild?.(tokensLink);
+      }
+    }
   }
 
   function currentEnvCopy(): AppEnv {

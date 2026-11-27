@@ -144,10 +144,19 @@ android {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Compress native libraries (including libgui_bridge.so) inside distributed APKs.
+            useLegacyPackaging = true
         }
     }
 }
@@ -165,7 +174,7 @@ androidComponents {
             prefixArgs.addAll(listOf("-P", resolvedMinSdk.toString()))
             val suffixArgs = mutableListOf("build", "-p", "gui-bridge", "--locked")
             if (isRelease) {
-                suffixArgs.add("--release")
+                suffixArgs.addAll(listOf("--profile", "android-release"))
             }
             commandPrefix.set(wrapWithMise(*prefixArgs.toTypedArray()))
             commandSuffix.set(suffixArgs)

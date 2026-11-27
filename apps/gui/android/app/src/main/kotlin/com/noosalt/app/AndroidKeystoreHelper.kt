@@ -1,5 +1,6 @@
 package com.noosalt.app
 
+import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -24,10 +25,10 @@ object AndroidKeystoreHelper {
     private var initialized = false
 
     @JvmStatic
-    external fun nativeInit(): Boolean
+    external fun nativeInit(appContext: Context): Boolean
 
     @JvmStatic
-    fun ensureInitialized() {
+    fun ensureInitialized(context: Context) {
         if (initialized) {
             return
         }
@@ -36,7 +37,8 @@ object AndroidKeystoreHelper {
                 return
             }
             System.loadLibrary("gui_bridge")
-            check(nativeInit()) { "Failed to initialize Rust AndroidKeystoreHelper JNI bridge" }
+            val appContext = context.applicationContext
+            check(nativeInit(appContext)) { "Failed to initialize Rust Android runtime JNI bridge" }
             initialized = true
         }
     }

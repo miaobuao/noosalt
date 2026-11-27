@@ -124,6 +124,15 @@ WASM_BINDGEN_USE_BROWSER = "1"
 description = "Run real multi-tab, cross-tab IDB blocked, SIGKILL crash recovery, and dual-browser Relay E2E checks in Playwright"
 run = "node verification/web-browser/check.mjs"
 
+[tasks.build-android]
+description = "Build size-optimized per-ABI Android release APKs (arm64-v8a, armeabi-v7a, x86_64)"
+depends = ["build-sys-apps"]
+run = "bash -lc 'SDK=\"${ANDROID_HOME:-$(grep -m1 \"^sdk.dir=\" apps/gui/android/local.properties 2>/dev/null | cut -d= -f2-)}\"; export ANDROID_HOME=\"$SDK\" ANDROID_SDK_ROOT=\"$SDK\"; cd apps/gui && flutter build apk --release --split-per-abi'"
+
+[tasks.check-android-smoke]
+description = "Boot headless Android emulator, install release APK via ADB, verify cold start, interaction, resume, and zero crash/panic logcat"
+run = "node verification/android-smoke/check.mjs"
+
 [tasks.frb-gen]
 description = "Regenerate Flutter Rust Bridge bindings for crates/gui-bridge and apps/gui"
 run = "flutter_rust_bridge_codegen generate --no-deps-check --config-file crates/gui-bridge/flutter_rust_bridge.yaml"

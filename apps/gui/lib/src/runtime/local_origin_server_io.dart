@@ -12,6 +12,7 @@ import 'host_http_proxy_stub.dart';
 
 const String noosaltFrameMime = 'application/x-noosalt-frame';
 const String _capNetHttp = 'com.noosalt.net@1:http';
+const String _bootEntryPrefix = '/_noosalt_boot_';
 
 typedef LocalOriginRpcHandler = Future<Object?> Function(
   BigInt pid,
@@ -119,14 +120,15 @@ String _injectMinimalOriginHead(
   required String sdkBootSecret,
   required bool includeUiKit,
 }) {
-  final bootstrap = StringBuffer()
-    ..write('<script src="/s/$sdkBootSecret/noosalt.js"></script>');
+  final bootstrap = StringBuffer();
   if (includeUiKit) {
     bootstrap.write('<link rel="stylesheet" href="/_noosalt/ui.css">');
   }
-  bootstrap.write(
-    '<link id="noosalt-tokens-link" rel="stylesheet" href="/_noosalt/tokens.css">',
-  );
+  bootstrap
+    ..write(
+      '<link id="noosalt-tokens-link" rel="stylesheet" href="/_noosalt/tokens.css">',
+    )
+    ..write('<script src="/s/$sdkBootSecret/noosalt.js"></script>');
   final tags = bootstrap.toString();
 
   final len = rawHtml.length;
@@ -422,7 +424,10 @@ class LocalOriginServer {
 
   String get origin => 'http://localhost:$port';
 
-  String get launchUrl => 'http://localhost:$port/s/$bootSecret/index.html';
+  // Root-level single-use boot route so relative asset links in entry HTML
+  // (e.g. `./assets/style.css`) resolve to `/assets/...` during HTML preload
+  // scanning before `noosalt.js` runs `history.replaceState(..., "/")`.
+  String get launchUrl => 'http://localhost:$port$_bootEntryPrefix$bootSecret';
 
   String get cspHeaderValue => _cspHeaderValue;
 
@@ -591,8 +596,13 @@ class LocalOriginServer {
         return;
       }
 
+      if (path.startsWith(_bootEntryPrefix)) {
+        await _handleBootDocument(req, path);
+        return;
+      }
+
       if (path.startsWith('/s/')) {
-        await _handleBootEntry(req, path);
+        await _handleBootSdk(req, path);
         return;
       }
 
@@ -608,7 +618,7 @@ class LocalOriginServer {
     }
   }
 
-  Future<void> _handleBootEntry(HttpRequest req, String path) async {
+  Future<void> _handleBootDocument(HttpRequest req, String path) async {
     if (req.method != 'GET') {
       await _sendStatus(
         req.response,
@@ -617,26 +627,9 @@ class LocalOriginServer {
       );
       return;
     }
-    final segments = path.split('/').where((s) => s.isNotEmpty).toList();
-    if (segments.length < 2 || segments[0] != 's') {
-      await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden');
-      return;
-    }
-    final providedSecret = segments[1];
-    if (segments.length == 3 && segments[2] == 'noosalt.js') {
-      if (_bootPhase != _BootPhase.awaitingSdk ||
-          !_constantTimeEquals(providedSecret, sdkBootSecret)) {
-        await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden');
-        return;
-      }
-      _bootPhase = _BootPhase.ready;
-      await _handleSdkBootstrap(req);
-      return;
-    }
-    final validSuffix =
-        segments.length == 2 ||
-        (segments.length == 3 && segments[2] == 'index.html');
-    if (!validSuffix ||
+    final providedSecret = path.substring(_bootEntryPrefix.length);
+    if (providedSecret.isEmpty ||
+        providedSecret.contains('/') ||
         _bootPhase != _BootPhase.awaitingEntry ||
         !_constantTimeEquals(providedSecret, bootSecret)) {
       await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden');
@@ -656,6 +649,28 @@ class LocalOriginServer {
     );
     req.response.add(utf8.encode(html));
     await req.response.close();
+  }
+
+  Future<void> _handleBootSdk(HttpRequest req, String path) async {
+    if (req.method != 'GET') {
+      await _sendStatus(
+        req.response,
+        HttpStatus.methodNotAllowed,
+        'method not allowed',
+      );
+      return;
+    }
+    final segments = path.split('/').where((s) => s.isNotEmpty).toList();
+    if (segments.length != 3 ||
+        segments[0] != 's' ||
+        segments[2] != 'noosalt.js' ||
+        _bootPhase != _BootPhase.awaitingSdk ||
+        !_constantTimeEquals(segments[1], sdkBootSecret)) {
+      await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden');
+      return;
+    }
+    _bootPhase = _BootPhase.ready;
+    await _handleSdkBootstrap(req);
   }
 
   Future<void> _handleSdkBootstrap(HttpRequest req) async {
@@ -681,7 +696,10 @@ class LocalOriginServer {
   }
 
   Future<void> _handleStaticAsset(HttpRequest req, String path) async {
-    if (path.contains('..') || path.contains('\x00') || path.startsWith('/_noosalt/')) {
+    if (path.contains('..') ||
+        path.contains('\x00') ||
+        path.startsWith('/_noosalt/') ||
+        path.startsWith(_bootEntryPrefix)) {
       await _sendStatus(req.response, HttpStatus.notFound, 'not found');
       return;
     }
