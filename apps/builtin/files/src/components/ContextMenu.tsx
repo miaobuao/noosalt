@@ -1,5 +1,6 @@
 import { For, createMemo } from "solid-js";
 import type { VfsDirEntry } from "@noosalt/sdk";
+import { resolveMediaSpec } from "@noosalt/media-viewer";
 import {
   NsDropdownMenu,
   NsDropdownMenuContent,
@@ -31,6 +32,7 @@ export interface ContextMenuProps {
   onDismiss: () => void;
   onOpenDir: (fullPath: string) => void;
   onOpenFile: (fullPath: string, forceChooser: boolean) => void;
+  onSetWallpaper: (fullPath: string) => void;
   onResolveConflict: (item: VfsDirEntry, fullPath: string) => void;
   onTogglePinFolder: (fullPath: string, name: string) => void;
   onCopy: (item: VfsDirEntry, fullPath: string) => void;
@@ -109,6 +111,14 @@ export function ContextMenu(props: ContextMenuProps) {
           onSelect: () => props.onOpenFile(fullPath, true),
         },
       );
+      const mediaSpec = resolveMediaSpec(item.name);
+      if (mediaSpec.kind === "image" || mediaSpec.kind === "video") {
+        list.push({
+          kind: "action",
+          label: props.dict.setAsWallpaper,
+          onSelect: () => props.onSetWallpaper(fullPath),
+        });
+      }
     }
 
     list.push(

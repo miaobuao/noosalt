@@ -42,6 +42,7 @@ pub const CAP_BINDINGS_MANAGE: &str = "com.noosalt.bindings@1";
 pub const CAP_INTENT_OPEN: &str = "com.noosalt.intent@1:open";
 pub const CAP_INTENT_SAVE_AS: &str = "com.noosalt.intent@1:save_as";
 pub const CAP_INTENT_PICK_FILES: &str = "com.noosalt.intent@1:pick_files";
+pub const CAP_INTENT_SET_WALLPAPER: &str = "com.noosalt.intent@1:set_wallpaper";
 pub const CAP_SHELL_EXEC: &str = "com.noosalt.shell@1";
 pub const CAP_SERVICE_BACKGROUND: &str = "com.noosalt.service@1:background";
 pub const CAP_MEMBERS_READ: &str = "com.noosalt.members@1:read";
@@ -278,7 +279,9 @@ pub enum CapabilityTier {
 
 pub fn capability_tier(id: &str) -> Option<CapabilityTier> {
     match id {
-        CAP_INTENT_OPEN | CAP_INTENT_PICK_FILES | CAP_INTENT_SAVE_AS => Some(CapabilityTier::Tier0),
+        CAP_INTENT_OPEN | CAP_INTENT_PICK_FILES | CAP_INTENT_SAVE_AS | CAP_INTENT_SET_WALLPAPER => {
+            Some(CapabilityTier::Tier0)
+        }
         CAP_DOMAINS_READ | CAP_DOMAINS_MANAGE | CAP_PUBSUB_WATCH | CAP_PUBSUB_EPHEMERAL
         | CAP_MEMBERS_READ | CAP_PKG_READ => Some(CapabilityTier::Tier1),
         CAP_NET_HTTP
@@ -345,6 +348,7 @@ fn is_ui_or_control_plane_capability(id: &str) -> bool {
             | CAP_INTENT_OPEN
             | CAP_INTENT_PICK_FILES
             | CAP_INTENT_SAVE_AS
+            | CAP_INTENT_SET_WALLPAPER
             | CAP_MEDIA_MICROPHONE
             | CAP_HOST_SETTINGS_READ
             | CAP_HOST_SETTINGS_WRITE

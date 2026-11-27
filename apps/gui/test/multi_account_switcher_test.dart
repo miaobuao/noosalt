@@ -129,6 +129,12 @@ class _MultiAccountFakeGateway implements ClientGateway {
     locale: ClientLocaleDto.system,
     uiScaleMode: ClientUiScaleModeDto.auto,
     uiScalePct: 100,
+    dockOpacityPct: 84,
+    dockBlurPx: 20,
+    windowOpacityPct: 100,
+    windowBlurPx: 20,
+    wallpaperFit: WallpaperFitDto.cover,
+    wallpaperDimPct: 0,
   );
   final List<ClientPreferencesDto> preferenceUpdates = [];
   final Map<String, String> pairingBundleUserMap;
@@ -994,6 +1000,12 @@ void main() {
           locale: ClientLocaleDto.zhCn,
           uiScaleMode: ClientUiScaleModeDto.auto,
           uiScalePct: 100,
+          dockOpacityPct: 84,
+          dockBlurPx: 20,
+          windowOpacityPct: 100,
+          windowBlurPx: 20,
+          wallpaperFit: WallpaperFitDto.cover,
+          wallpaperDimPct: 0,
         ),
       );
       expect(controller.themeMode, ThemeMode.dark);

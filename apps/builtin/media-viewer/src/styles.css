@@ -26,7 +26,7 @@
   display: flex;
   flex-direction: column;
   container: mv-shell / inline-size;
-  background: var(--ui-surface);
+  background: transparent;
 }
 
 .mv-bar {
@@ -576,6 +576,7 @@
 
   .mv-file-meta,
   .mv-save-label,
+  .mv-wallpaper-label,
   .mv-export-live-btn {
     display: none;
   }

@@ -176,6 +176,12 @@ class _RecordingClientGateway implements ClientGateway {
       locale: ClientLocaleDto.system,
       uiScaleMode: ClientUiScaleModeDto.auto,
       uiScalePct: 100,
+      dockOpacityPct: 84,
+      dockBlurPx: 20,
+      windowOpacityPct: 100,
+      windowBlurPx: 20,
+      wallpaperFit: WallpaperFitDto.cover,
+      wallpaperDimPct: 0,
     ),
   );
 
@@ -451,8 +457,20 @@ class _RecordingClientGateway implements ClientGateway {
     required BigInt pid,
     String? spaceHex,
   }) async => const [
-    MemberDto(userHex: _ownerHex, role: MemberRoleDto.owner),
-    MemberDto(userHex: _editorHex, role: MemberRoleDto.editor),
+    MemberDto(
+      userHex: _ownerHex,
+      role: MemberRoleDto.owner,
+      displayName: 'Alice Owner',
+      profileName: 'Alice Owner',
+      hasSpaceOverride: false,
+    ),
+    MemberDto(
+      userHex: _editorHex,
+      role: MemberRoleDto.editor,
+      displayName: 'Bob Editor',
+      profileName: 'Bob Editor',
+      hasSpaceOverride: false,
+    ),
   ];
 
   @override

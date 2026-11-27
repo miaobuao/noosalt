@@ -101,6 +101,12 @@ class _FakeClientGateway implements ClientGateway {
       locale: ClientLocaleDto.system,
       uiScaleMode: ClientUiScaleModeDto.auto,
       uiScalePct: 100,
+      dockOpacityPct: 84,
+      dockBlurPx: 20,
+      windowOpacityPct: 100,
+      windowBlurPx: 20,
+      wallpaperFit: WallpaperFitDto.cover,
+      wallpaperDimPct: 0,
     ),
   );
 

@@ -22,7 +22,9 @@ use super::error::{ClientError, ClientErrorCode};
 use super::host;
 use super::model::{
     AccountIdentityInfo, AccountNodeState, AccountSessionInfo, AccountsWorkspace, ClientLocale,
-    ClientPreferences, ClientThemeMode, ClientUiScaleMode, MAX_UI_SCALE_PCT, MIN_UI_SCALE_PCT,
+    ClientPreferences, ClientThemeMode, ClientUiScaleMode, MAX_DOCK_BLUR_PX, MAX_DOCK_OPACITY_PCT,
+    MAX_UI_SCALE_PCT, MAX_WALLPAPER_DIM_PCT, MAX_WINDOW_BLUR_PX, MAX_WINDOW_OPACITY_PCT,
+    MIN_DOCK_OPACITY_PCT, MIN_UI_SCALE_PCT, MIN_WINDOW_OPACITY_PCT, WallpaperFit,
 };
 
 const ACCOUNT_ID_BYTES: usize = 16;
@@ -137,17 +139,43 @@ impl WireValue for ClientUiScaleMode {
     }
 }
 
+impl WireValue for WallpaperFit {
+    fn encode(&self, encoder: &mut Encoder) {
+        let code = match self {
+            Self::Cover => 0_u64,
+            Self::Contain => 1_u64,
+            Self::Center => 2_u64,
+        };
+        encoder.unsigned(code);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decoder.unsigned()? {
+            0 => Ok(Self::Cover),
+            1 => Ok(Self::Contain),
+            2 => Ok(Self::Center),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
 impl WireValue for ClientPreferences {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(4);
+        encoder.array(10);
         self.theme_mode.encode(encoder);
         self.locale.encode(encoder);
         self.ui_scale_mode.encode(encoder);
         encoder.unsigned(u64::from(self.ui_scale_pct));
+        encoder.unsigned(u64::from(self.dock_opacity_pct));
+        encoder.unsigned(u64::from(self.dock_blur_px));
+        encoder.unsigned(u64::from(self.window_opacity_pct));
+        encoder.unsigned(u64::from(self.window_blur_px));
+        self.wallpaper_fit.encode(encoder);
+        encoder.unsigned(u64::from(self.wallpaper_dim_pct));
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(4)?;
+        decoder.array(10)?;
         let theme_mode = ClientThemeMode::decode(decoder)?;
         let locale = ClientLocale::decode(decoder)?;
         let ui_scale_mode = ClientUiScaleMode::decode(decoder)?;
@@ -156,11 +184,43 @@ impl WireValue for ClientPreferences {
         if !(MIN_UI_SCALE_PCT..=MAX_UI_SCALE_PCT).contains(&ui_scale_pct) {
             return Err(DecodeError::InvalidValue);
         }
+        let dock_opacity_pct =
+            u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        if !(MIN_DOCK_OPACITY_PCT..=MAX_DOCK_OPACITY_PCT).contains(&dock_opacity_pct) {
+            return Err(DecodeError::InvalidValue);
+        }
+        let dock_blur_px =
+            u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        if dock_blur_px > MAX_DOCK_BLUR_PX {
+            return Err(DecodeError::InvalidValue);
+        }
+        let window_opacity_pct =
+            u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        if !(MIN_WINDOW_OPACITY_PCT..=MAX_WINDOW_OPACITY_PCT).contains(&window_opacity_pct) {
+            return Err(DecodeError::InvalidValue);
+        }
+        let window_blur_px =
+            u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        if window_blur_px > MAX_WINDOW_BLUR_PX {
+            return Err(DecodeError::InvalidValue);
+        }
+        let wallpaper_fit = WallpaperFit::decode(decoder)?;
+        let wallpaper_dim_pct =
+            u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        if wallpaper_dim_pct > MAX_WALLPAPER_DIM_PCT {
+            return Err(DecodeError::InvalidValue);
+        }
         Ok(Self {
             theme_mode,
             locale,
             ui_scale_mode,
             ui_scale_pct,
+            dock_opacity_pct,
+            dock_blur_px,
+            window_opacity_pct,
+            window_blur_px,
+            wallpaper_fit,
+            wallpaper_dim_pct,
         })
     }
 }
@@ -1216,6 +1276,32 @@ pub async fn update_client_preferences(
             "ui_scale_pct must be between {MIN_UI_SCALE_PCT} and {MAX_UI_SCALE_PCT}"
         )));
     }
+    if !(MIN_DOCK_OPACITY_PCT..=MAX_DOCK_OPACITY_PCT).contains(&preferences.dock_opacity_pct) {
+        return Err(ClientError::invalid_input(format!(
+            "dock_opacity_pct must be between {MIN_DOCK_OPACITY_PCT} and {MAX_DOCK_OPACITY_PCT}"
+        )));
+    }
+    if preferences.dock_blur_px > MAX_DOCK_BLUR_PX {
+        return Err(ClientError::invalid_input(format!(
+            "dock_blur_px must be between 0 and {MAX_DOCK_BLUR_PX}"
+        )));
+    }
+    if !(MIN_WINDOW_OPACITY_PCT..=MAX_WINDOW_OPACITY_PCT).contains(&preferences.window_opacity_pct)
+    {
+        return Err(ClientError::invalid_input(format!(
+            "window_opacity_pct must be between {MIN_WINDOW_OPACITY_PCT} and {MAX_WINDOW_OPACITY_PCT}"
+        )));
+    }
+    if preferences.window_blur_px > MAX_WINDOW_BLUR_PX {
+        return Err(ClientError::invalid_input(format!(
+            "window_blur_px must be between 0 and {MAX_WINDOW_BLUR_PX}"
+        )));
+    }
+    if preferences.wallpaper_dim_pct > MAX_WALLPAPER_DIM_PCT {
+        return Err(ClientError::invalid_input(format!(
+            "wallpaper_dim_pct must be between 0 and {MAX_WALLPAPER_DIM_PCT}"
+        )));
+    }
     host::run_on_runtime(async move {
         let root = resolve_root(&root_dir)?;
         let root_key = root.key.clone();
@@ -1382,6 +1468,12 @@ mod tests {
                 locale: ClientLocale::ZhCn,
                 ui_scale_mode: ClientUiScaleMode::Manual,
                 ui_scale_pct: 125,
+                dock_opacity_pct: 72,
+                dock_blur_px: 24,
+                window_opacity_pct: 85,
+                window_blur_px: 18,
+                wallpaper_fit: WallpaperFit::Contain,
+                wallpaper_dim_pct: 15,
             },
         };
         let bytes = reg.to_canonical_bytes();

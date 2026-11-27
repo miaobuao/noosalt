@@ -47,6 +47,7 @@ String localizeAppCapability(AppLocalizations l10n, String capability) {
     'com.noosalt.intent@1:open' => l10n.capSysOpen,
     'com.noosalt.intent@1:save_as' => l10n.capSysSaveAs,
     'com.noosalt.intent@1:pick_files' => l10n.capHostPickFiles,
+    'com.noosalt.intent@1:set_wallpaper' => l10n.capSysSetWallpaper,
     'com.noosalt.bindings@1' => l10n.capBindingsManage,
     'com.noosalt.shell@1' => l10n.capShellExec,
     'com.noosalt.service@1:background' => l10n.capServiceBackground,

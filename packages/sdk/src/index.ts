@@ -2,10 +2,12 @@ import type { NoosaltApi, NoosaltErrorCode } from "./types.ts";
 
 export type * from "./types.ts";
 export * from "./localizedText.ts";
+export * from "./memberDisplay.ts";
 export * from "./pathUtil.ts";
 export * from "./transferables.ts";
 export * from "./prefs.ts";
 export * from "./crdtBundle.ts";
+export * from "./wallpaper.ts";
 
 export const PKG_WORKBENCH = "com.noosalt.workbench" as const;
 export const PKG_FILES = "com.noosalt.files" as const;
@@ -37,6 +39,7 @@ export const CAP_BINDINGS_MANAGE = "com.noosalt.bindings@1" as const;
 export const CAP_INTENT_OPEN = "com.noosalt.intent@1:open" as const;
 export const CAP_INTENT_SAVE_AS = "com.noosalt.intent@1:save_as" as const;
 export const CAP_INTENT_PICK_FILES = "com.noosalt.intent@1:pick_files" as const;
+export const CAP_INTENT_SET_WALLPAPER = "com.noosalt.intent@1:set_wallpaper" as const;
 export const CAP_SHELL_EXEC = "com.noosalt.shell@1" as const;
 export const CAP_SERVICE_BACKGROUND = "com.noosalt.service@1:background" as const;
 export const CAP_MEMBERS_READ = "com.noosalt.members@1:read" as const;

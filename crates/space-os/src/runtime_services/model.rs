@@ -136,6 +136,7 @@ pub struct NodeInit {
     pub user_hex: String,
     pub device_hex: String,
     pub endpoint_hex: String,
+    pub display_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -165,6 +166,17 @@ pub struct SpaceInfo {
 pub struct MemberInfo {
     pub user_hex: String,
     pub role: MemberRole,
+    pub display_name: Option<String>,
+    pub profile_name: Option<String>,
+    pub local_alias: Option<String>,
+    pub has_space_override: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelfProfileInfo {
+    pub default_display_name: Option<String>,
+    pub space_display_name: Option<String>,
+    pub has_space_override: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -858,11 +870,59 @@ pub const MIN_UI_SCALE_PCT: u16 = 75;
 pub const MAX_UI_SCALE_PCT: u16 = 160;
 pub const DEFAULT_UI_SCALE_PCT: u16 = 100;
 
+pub const MIN_DOCK_OPACITY_PCT: u8 = 0;
+pub const MAX_DOCK_OPACITY_PCT: u8 = 100;
+pub const DEFAULT_DOCK_OPACITY_PCT: u8 = 84;
+
+pub const MAX_DOCK_BLUR_PX: u8 = 40;
+pub const DEFAULT_DOCK_BLUR_PX: u8 = 20;
+
+pub const MIN_WINDOW_OPACITY_PCT: u8 = 20;
+pub const MAX_WINDOW_OPACITY_PCT: u8 = 100;
+pub const DEFAULT_WINDOW_OPACITY_PCT: u8 = 100;
+
+pub const MAX_WINDOW_BLUR_PX: u8 = 40;
+pub const DEFAULT_WINDOW_BLUR_PX: u8 = 20;
+
+pub const MAX_WALLPAPER_DIM_PCT: u8 = 60;
+pub const DEFAULT_WALLPAPER_DIM_PCT: u8 = 0;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ClientUiScaleMode {
     #[default]
     Auto,
     Manual,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WallpaperFit {
+    #[default]
+    Cover,
+    Contain,
+    Center,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WallpaperMediaKind {
+    Image,
+    Video,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WallpaperSourceInfo {
+    pub file_name: String,
+    pub mime: String,
+    pub kind: WallpaperMediaKind,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WallpaperInfo {
+    pub revision: u64,
+    pub file_name: String,
+    pub mime: String,
+    pub kind: WallpaperMediaKind,
+    pub size_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -871,6 +931,12 @@ pub struct ClientPreferences {
     pub locale: ClientLocale,
     pub ui_scale_mode: ClientUiScaleMode,
     pub ui_scale_pct: u16,
+    pub dock_opacity_pct: u8,
+    pub dock_blur_px: u8,
+    pub window_opacity_pct: u8,
+    pub window_blur_px: u8,
+    pub wallpaper_fit: WallpaperFit,
+    pub wallpaper_dim_pct: u8,
 }
 
 impl Default for ClientPreferences {
@@ -880,6 +946,12 @@ impl Default for ClientPreferences {
             locale: ClientLocale::default(),
             ui_scale_mode: ClientUiScaleMode::Auto,
             ui_scale_pct: DEFAULT_UI_SCALE_PCT,
+            dock_opacity_pct: DEFAULT_DOCK_OPACITY_PCT,
+            dock_blur_px: DEFAULT_DOCK_BLUR_PX,
+            window_opacity_pct: DEFAULT_WINDOW_OPACITY_PCT,
+            window_blur_px: DEFAULT_WINDOW_BLUR_PX,
+            wallpaper_fit: WallpaperFit::default(),
+            wallpaper_dim_pct: DEFAULT_WALLPAPER_DIM_PCT,
         }
     }
 }

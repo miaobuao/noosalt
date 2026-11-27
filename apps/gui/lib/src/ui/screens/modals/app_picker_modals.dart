@@ -154,45 +154,15 @@ class _OpenWithChooserDialogState extends State<_OpenWithChooserDialog> {
                   ],
                 ),
                 const SizedBox(height: 12),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        widget.resolution.fileName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 15,
-                          color: cs.onSurface,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Tooltip(
-                      message: widget.resolution.mime,
-                      child: Chip(
-                        visualDensity: VisualDensity.compact,
-                        label: Text(
-                          () {
-                            final ext = widget.resolution.extension_
-                                .replaceFirst(RegExp(r'^\.'), '')
-                                .trim();
-                            if (ext.isNotEmpty) return ext.toUpperCase();
-                            final slash = widget.resolution.mime.lastIndexOf('/');
-                            final sub = slash == -1
-                                ? widget.resolution.mime
-                                : widget.resolution.mime.substring(slash + 1);
-                            return sub.toUpperCase();
-                          }(),
-                          style: const TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
+                Text(
+                  widget.resolution.fileName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 15,
+                    color: cs.onSurface,
+                  ),
                 ),
                 const SizedBox(height: 12),
                 Container(
@@ -642,4 +612,64 @@ class _SaveAsDialogState extends State<_SaveAsDialog> {
       ),
     );
   }
+}
+
+String _formatWallpaperBytes(BigInt bytes) {
+  final n = bytes.toInt();
+  if (n < 1024) return '$n B';
+  if (n < 1024 * 1024) return '${(n / 1024).toStringAsFixed(1)} KB';
+  if (n < 1024 * 1024 * 1024) {
+    return '${(n / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+  return '${(n / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+}
+
+Future<bool> showSetWallpaperConfirmModal(
+  BuildContext context, {
+  required String appName,
+  required WallpaperSourceInfoDto source,
+}) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) {
+      final cs = Theme.of(ctx).colorScheme;
+      final l10n = AppLocalizations.of(ctx)!;
+      final isVideo = source.kind == WallpaperMediaKindDto.video;
+      final kindLabel = isVideo
+          ? l10n.setWallpaperKindVideo
+          : l10n.setWallpaperKindImage;
+      final sizeLabel = _formatWallpaperBytes(source.sizeBytes);
+      return AlertDialog(
+        key: const ValueKey('set_wallpaper_confirm_dialog'),
+        icon: Icon(
+          isVideo ? Icons.movie_outlined : Icons.wallpaper_rounded,
+          color: cs.primary,
+          size: 28,
+        ),
+        title: Text(l10n.setWallpaperConfirmTitle),
+        content: Text(
+          l10n.setWallpaperConfirmBody(
+            appName,
+            source.fileName,
+            kindLabel,
+            sizeLabel,
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('set_wallpaper_cancel_btn'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(l10n.cancel),
+          ),
+          FilledButton(
+            key: const ValueKey('set_wallpaper_confirm_btn'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(l10n.setWallpaperConfirmAction),
+          ),
+        ],
+      );
+    },
+  );
+  return confirmed == true;
 }

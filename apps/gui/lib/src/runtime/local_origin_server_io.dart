@@ -12,6 +12,9 @@ import 'host_http_proxy_stub.dart';
 
 const String noosaltFrameMime = 'application/x-noosalt-frame';
 const String _capNetHttp = 'com.noosalt.net@1:http';
+const String _capCompositor = 'com.noosalt.compositor@1';
+const String _capHostSettingsRead = 'com.noosalt.host.settings@1:read';
+const int _wallpaperHttpChunkBytes = 1024 * 1024;
 const String _bootEntryPrefix = '/_noosalt_boot_';
 
 typedef LocalOriginRpcHandler = Future<Object?> Function(
@@ -601,6 +604,11 @@ class LocalOriginServer {
         return;
       }
 
+      if (path.startsWith('/_noosalt/wallpaper/')) {
+        await _handleWallpaperMedia(req);
+        return;
+      }
+
       if (path.startsWith('/s/')) {
         await _handleBootSdk(req, path);
         return;
@@ -744,6 +752,127 @@ class LocalOriginServer {
     req.response.statusCode = HttpStatus.ok;
     req.response.headers.set(HttpHeaders.contentTypeHeader, mime);
     req.response.add(file.bytes);
+    await req.response.close();
+  }
+
+  Future<void> _handleWallpaperMedia(HttpRequest req) async {
+    final secFetchDest =
+        (req.headers.value('sec-fetch-dest') ?? '').trim().toLowerCase();
+    if (secFetchDest == 'document' ||
+        secFetchDest == 'iframe' ||
+        secFetchDest == 'frame' ||
+        secFetchDest == 'object' ||
+        secFetchDest == 'embed') {
+      await _sendStatus(
+        req.response,
+        HttpStatus.forbidden,
+        'navigation to wallpaper asset is forbidden',
+      );
+      return;
+    }
+    if (!process.capabilities.contains(_capCompositor) &&
+        !process.capabilities.contains(_capHostSettingsRead)) {
+      await _sendStatus(req.response, HttpStatus.forbidden, 'permission denied');
+      return;
+    }
+    final rawMeta = await _onRpc(pid, 'host.getWallpaper', const <String, dynamic>{});
+    if (rawMeta is! Map || rawMeta['wallpaper'] is! Map) {
+      await _sendStatus(req.response, HttpStatus.notFound, 'no wallpaper');
+      return;
+    }
+    final wp = rawMeta['wallpaper'] as Map;
+    final totalSize = (wp['sizeBytes'] as num?)?.toInt() ?? 0;
+    final mime = wp['mime']?.toString() ?? 'application/octet-stream';
+    if (totalSize <= 0) {
+      await _sendStatus(req.response, HttpStatus.notFound, 'empty wallpaper');
+      return;
+    }
+
+    var start = 0;
+    var end = totalSize - 1;
+    var isPartial = false;
+    final rangeHeader = req.headers.value(HttpHeaders.rangeHeader)?.trim();
+    if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
+      final spec = rangeHeader.substring(6).split(',').first.trim();
+      final parts = spec.split('-');
+      if (parts.length == 2) {
+        final rawStart = parts[0].trim();
+        final rawEnd = parts[1].trim();
+        if (rawStart.isEmpty && rawEnd.isNotEmpty) {
+          final suffix = int.tryParse(rawEnd);
+          if (suffix != null && suffix > 0) {
+            start = (totalSize - suffix).clamp(0, totalSize - 1);
+            end = totalSize - 1;
+            isPartial = true;
+          }
+        } else if (rawStart.isNotEmpty) {
+          final parsedStart = int.tryParse(rawStart);
+          final parsedEnd = rawEnd.isEmpty ? totalSize - 1 : int.tryParse(rawEnd);
+          if (parsedStart == null ||
+              parsedEnd == null ||
+              parsedStart < 0 ||
+              parsedStart >= totalSize ||
+              parsedEnd < parsedStart) {
+            _applySecurityHeaders(req.response);
+            req.response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+            req.response.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes */$totalSize',
+            );
+            await req.response.close();
+            return;
+          }
+          start = parsedStart;
+          end = parsedEnd.clamp(parsedStart, totalSize - 1);
+          isPartial = true;
+        }
+      }
+    }
+
+    final contentLen = end - start + 1;
+    _applySecurityHeaders(req.response);
+    if (mime.toLowerCase().startsWith('image/svg+xml')) {
+      req.response.headers.set(
+        'Content-Security-Policy',
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      );
+    }
+    req.response.statusCode = isPartial ? HttpStatus.partialContent : HttpStatus.ok;
+    req.response.headers.set(HttpHeaders.contentTypeHeader, mime);
+    req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+    req.response.headers.set(HttpHeaders.contentLengthHeader, contentLen.toString());
+    if (isPartial) {
+      req.response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes $start-$end/$totalSize',
+      );
+    }
+    if (req.method == 'HEAD') {
+      await req.response.close();
+      return;
+    }
+
+    var cursor = start;
+    while (cursor <= end && !_closed) {
+      final remaining = end - cursor + 1;
+      final want = remaining < _wallpaperHttpChunkBytes
+          ? remaining
+          : _wallpaperHttpChunkBytes;
+      final chunkRes = await _onRpc(
+        pid,
+        'host.readWallpaperRange',
+        <String, dynamic>{'offset': cursor, 'len': want},
+      );
+      if (chunkRes is! Map) break;
+      final rawBytes = chunkRes['data'];
+      final bytes = rawBytes is Uint8List
+          ? rawBytes
+          : (rawBytes is List<int> ? Uint8List.fromList(rawBytes) : Uint8List(0));
+      if (bytes.isEmpty) break;
+      req.response.add(bytes);
+      cursor += bytes.length;
+      if (chunkRes['eof'] == true) break;
+    }
     await req.response.close();
   }
 

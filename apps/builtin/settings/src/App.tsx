@@ -1,11 +1,22 @@
-import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import {
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onMount,
+} from "solid-js";
 import {
   getNoosalt,
+  resolveWallpaperMedia,
   type HostPreferencesPatch,
   type HostSecurityAction,
   type HostSettingsState,
   type HostThemeMode,
   type HostUiScaleMode,
+  type HostWallpaperFit,
+  type ResolvedWallpaperMedia,
   type SpaceStatusSummary,
 } from "@noosalt/sdk";
 import { useLocale } from "@noosalt/sdk-solid";
@@ -14,11 +25,14 @@ import {
   CopyIcon,
   EjectIcon,
   HardDriveIcon,
+  ImageIcon,
   LockIcon,
   NsButton,
   NsSwitch,
   PlusIcon,
   ShieldPlusIcon,
+  TrashIcon,
+  UploadIcon,
   UserIcon,
   UsersIcon,
   cn,
@@ -43,6 +57,47 @@ function monogram(label: string | null, fallbackHex: string | null): string {
   return "N";
 }
 
+type GlassNumericKey =
+  | "dockOpacityPct"
+  | "dockBlurPx"
+  | "windowOpacityPct"
+  | "windowBlurPx"
+  | "wallpaperDimPct";
+
+const GLASS_BOUNDS: Record<GlassNumericKey, { min: number; max: number }> = {
+  dockOpacityPct: { min: 0, max: 100 },
+  dockBlurPx: { min: 0, max: 40 },
+  windowOpacityPct: { min: 20, max: 100 },
+  windowBlurPx: { min: 0, max: 40 },
+  wallpaperDimPct: { min: 0, max: 60 },
+};
+
+const GLASS_DEFAULTS = {
+  dockOpacityPct: 84,
+  dockBlurPx: 20,
+  windowOpacityPct: 100,
+  windowBlurPx: 20,
+} as const;
+
+function hardenPreviewVideo(el: HTMLVideoElement): void {
+  el.muted = true;
+  el.defaultMuted = true;
+  el.loop = true;
+  el.controls = false;
+  el.playsInline = true;
+  el.setAttribute("playsinline", "");
+  el.setAttribute("webkit-playsinline", "");
+  el.setAttribute("controlslist", "nodownload noplaybackrate noremoteplayback");
+  if ("disablePictureInPicture" in el) {
+    (el as HTMLVideoElement & { disablePictureInPicture: boolean }).disablePictureInPicture =
+      true;
+  }
+  if ("disableRemotePlayback" in el) {
+    (el as HTMLVideoElement & { disableRemotePlayback: boolean }).disableRemotePlayback = true;
+  }
+  void el.play().catch(() => {});
+}
+
 export function App() {
   const api = getNoosalt();
   const locale = useLocale();
@@ -53,9 +108,20 @@ export function App() {
   const [spaces, setSpaces] = createSignal<SpaceStatusSummary[]>([]);
   const [copiedKey, setCopiedKey] = createSignal<string | null>(null);
   const [scaleDraftPct, setScaleDraftPct] = createSignal<number | null>(null);
+  const [glassDraft, setGlassDraft] = createSignal<Partial<Record<GlassNumericKey, number>>>(
+    {},
+  );
+  const [wallpaperMedia, setWallpaperMedia] = createSignal<ResolvedWallpaperMedia | null>(
+    null,
+  );
+  const [wallpaperBusy, setWallpaperBusy] = createSignal(false);
+  const [wallpaperError, setWallpaperError] = createSignal<string | null>(null);
   let copyResetTimer: number | null = null;
   let scaleCommitTimer: number | null = null;
+  const glassCommitTimers: Partial<Record<GlassNumericKey, number>> = {};
   let refreshSeq = 0;
+  let wallpaperLoadSeq = 0;
+  let wallpaperLoadAbort: AbortController | null = null;
 
   async function refreshState(refreshDevices = false): Promise<void> {
     const seq = ++refreshSeq;
@@ -87,11 +153,99 @@ export function App() {
                 res.uiScaleMode === "manual"
                   ? res.uiScalePct / 100
                   : prev.effectiveUiScale,
+              dockOpacityPct: res.dockOpacityPct,
+              dockBlurPx: res.dockBlurPx,
+              windowOpacityPct: res.windowOpacityPct,
+              windowBlurPx: res.windowBlurPx,
+              wallpaperFit: res.wallpaperFit,
+              wallpaperDimPct: res.wallpaperDimPct,
             }
           : prev,
       );
     } catch {
       // Ignore transient write failures.
+    }
+  }
+
+  function scheduleGlassCommit(
+    key: GlassNumericKey,
+    value: number,
+    immediate = false,
+  ): void {
+    const { min, max } = GLASS_BOUNDS[key];
+    const clamped = Math.max(min, Math.min(max, Math.round(value)));
+    setGlassDraft((prev) => ({ ...prev, [key]: clamped }));
+    const existing = glassCommitTimers[key];
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      delete glassCommitTimers[key];
+    }
+    const commit = () => {
+      delete glassCommitTimers[key];
+      void updatePrefs({ [key]: clamped } as HostPreferencesPatch).finally(() => {
+        setGlassDraft((prev) => {
+          if (prev[key] !== clamped) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      });
+    };
+    if (immediate) {
+      commit();
+    } else {
+      glassCommitTimers[key] = window.setTimeout(commit, 70);
+    }
+  }
+
+  function resetGlassDefaults(): void {
+    for (const key of Object.keys(glassCommitTimers) as GlassNumericKey[]) {
+      const t = glassCommitTimers[key];
+      if (t !== undefined) window.clearTimeout(t);
+      delete glassCommitTimers[key];
+    }
+    setGlassDraft({});
+    void updatePrefs({ ...GLASS_DEFAULTS });
+  }
+
+  async function pickWallpaperFile(): Promise<void> {
+    if (wallpaperBusy()) return;
+    setWallpaperError(null);
+    setWallpaperBusy(true);
+    try {
+      const picked = await api.sys.pickFiles();
+      if (!Array.isArray(picked) || picked.length === 0) return;
+      const first = picked[0];
+      if (!first || !first.name || !(first.bytes instanceof Uint8Array)) return;
+      const updated = await api.host.setWallpaperBytes(first.name, first.bytes);
+      setState((prev) => (prev ? { ...prev, wallpaper: updated.wallpaper } : prev));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        msg.toLowerCase().includes("unsupported") ||
+        msg.toLowerCase().includes("media") ||
+        msg.toLowerCase().includes("invalid")
+      ) {
+        setWallpaperError(dict().wallpaperErrorUnsupported);
+      } else {
+        setWallpaperError(dict().wallpaperErrorGeneric);
+      }
+    } finally {
+      setWallpaperBusy(false);
+    }
+  }
+
+  async function removeWallpaper(): Promise<void> {
+    if (wallpaperBusy()) return;
+    setWallpaperError(null);
+    setWallpaperBusy(true);
+    try {
+      await api.host.clearWallpaper();
+      setState((prev) => (prev ? { ...prev, wallpaper: null } : prev));
+    } catch {
+      setWallpaperError(dict().wallpaperErrorGeneric);
+    } finally {
+      setWallpaperBusy(false);
     }
   }
 
@@ -143,6 +297,33 @@ export function App() {
     }
   }
 
+  createEffect(() => {
+    const rev = state()?.wallpaper?.revision ?? null;
+    wallpaperLoadAbort?.abort();
+    if (!rev) {
+      setWallpaperMedia((prev) => {
+        prev?.revoke();
+        return null;
+      });
+      return;
+    }
+    const seq = ++wallpaperLoadSeq;
+    const ac = new AbortController();
+    wallpaperLoadAbort = ac;
+    void resolveWallpaperMedia(api, { signal: ac.signal })
+      .then((resolved) => {
+        if (seq !== wallpaperLoadSeq || ac.signal.aborted) {
+          resolved?.revoke();
+          return;
+        }
+        setWallpaperMedia((prev) => {
+          if (prev && prev.url !== resolved?.url) prev.revoke();
+          return resolved;
+        });
+      })
+      .catch(() => {});
+  });
+
   onMount(() => {
     const offHost = api.onHostUpdate((meta) => {
       const env = meta.env;
@@ -158,6 +339,22 @@ export function App() {
             typeof env.viewportWidth === "number" ? env.viewportWidth : prev.viewportWidth,
           viewportHeight:
             typeof env.viewportHeight === "number" ? env.viewportHeight : prev.viewportHeight,
+          dockOpacityPct:
+            typeof env.dockOpacityPct === "number" ? env.dockOpacityPct : prev.dockOpacityPct,
+          dockBlurPx: typeof env.dockBlurPx === "number" ? env.dockBlurPx : prev.dockBlurPx,
+          windowOpacityPct:
+            typeof env.windowOpacityPct === "number"
+              ? env.windowOpacityPct
+              : prev.windowOpacityPct,
+          windowBlurPx:
+            typeof env.windowBlurPx === "number" ? env.windowBlurPx : prev.windowBlurPx,
+          wallpaperFit:
+            (env.wallpaperFit as HostWallpaperFit | undefined) ?? prev.wallpaperFit,
+          wallpaperDimPct:
+            typeof env.wallpaperDimPct === "number"
+              ? env.wallpaperDimPct
+              : prev.wallpaperDimPct,
+          wallpaper: env.wallpaper !== undefined ? env.wallpaper : prev.wallpaper,
         };
       });
       void refreshState(false);
@@ -180,6 +377,12 @@ export function App() {
       window.removeEventListener("focus", onFocus);
       if (copyResetTimer !== null) window.clearTimeout(copyResetTimer);
       if (scaleCommitTimer !== null) window.clearTimeout(scaleCommitTimer);
+      for (const key of Object.keys(glassCommitTimers) as GlassNumericKey[]) {
+        const t = glassCommitTimers[key];
+        if (t !== undefined) window.clearTimeout(t);
+      }
+      wallpaperLoadAbort?.abort();
+      wallpaperMedia()?.revoke();
     });
 
     void api.ready().then(() => refreshState(true));
@@ -244,11 +447,10 @@ export function App() {
   return (
     <div
       data-testid="settings-app-root"
-      class="flex h-full w-full justify-center overflow-hidden bg-ui-surface-container/65 text-ui-ink"
+      class="flex h-full w-full flex-row overflow-hidden bg-ui-surface text-ui-ink max-[640px]:flex-col"
     >
-      <div class="flex h-full w-full max-w-[66rem] flex-row overflow-hidden bg-ui-surface min-[1100px]:border-x min-[1100px]:border-ui-border/60 max-[640px]:flex-col">
       {/* Navigation Rail (left sidebar on desktop, scrollable pill strip on narrow/mobile) */}
-      <aside class="flex w-[clamp(11.5rem,22vw,14.5rem)] shrink-0 flex-col border-r border-ui-border bg-ui-surface-low/80 p-3 max-[640px]:w-full max-[640px]:border-r-0 max-[640px]:border-b max-[640px]:px-3 max-[640px]:py-2">
+      <aside class="flex w-[clamp(12rem,20vw,15rem)] shrink-0 flex-col border-r border-ui-border bg-ui-surface-low/65 p-3 max-[640px]:w-full max-[640px]:border-r-0 max-[640px]:border-b max-[640px]:px-3 max-[640px]:py-2">
         <nav
           aria-label={dict().title}
           class="flex flex-col gap-1 max-[640px]:flex-row max-[640px]:overflow-x-auto max-[640px]:pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
@@ -306,8 +508,8 @@ export function App() {
       </aside>
 
       {/* Main Content */}
-      <main class="min-h-0 min-w-0 flex-1 overflow-y-auto px-7 py-6 max-[640px]:px-4 max-[640px]:py-4">
-        <div class="mx-auto max-w-[39rem] space-y-6">
+      <main class="min-h-0 min-w-0 flex-1 overflow-y-auto px-8 py-6 max-[640px]:px-4 max-[640px]:py-4">
+        <div class="mx-auto w-full max-w-[46rem] space-y-6">
           <Show
             when={state()}
             fallback={
@@ -406,6 +608,433 @@ export function App() {
                         })}
                       </div>
                     </div>
+
+                    {/* Wallpaper & Frosted Glass Controls */}
+                    {(() => {
+                      const dockOpacity = () =>
+                        glassDraft().dockOpacityPct ?? s().dockOpacityPct ?? 84;
+                      const dockBlur = () =>
+                        glassDraft().dockBlurPx ?? s().dockBlurPx ?? 20;
+                      const winOpacity = () =>
+                        glassDraft().windowOpacityPct ?? s().windowOpacityPct ?? 100;
+                      const winBlur = () =>
+                        glassDraft().windowBlurPx ?? s().windowBlurPx ?? 20;
+                      const dimPct = () =>
+                        glassDraft().wallpaperDimPct ?? s().wallpaperDimPct ?? 0;
+                      const fit = () => s().wallpaperFit ?? "cover";
+                      const fitClass = () =>
+                        fit() === "contain"
+                          ? "object-contain"
+                          : fit() === "center"
+                            ? "object-none object-center"
+                            : "object-cover";
+                      const isGlassModified = () =>
+                        dockOpacity() !== GLASS_DEFAULTS.dockOpacityPct ||
+                        dockBlur() !== GLASS_DEFAULTS.dockBlurPx ||
+                        winOpacity() !== GLASS_DEFAULTS.windowOpacityPct ||
+                        winBlur() !== GLASS_DEFAULTS.windowBlurPx;
+
+                      return (
+                        <>
+                          <div data-testid="wallpaper-settings-card" class="space-y-2.5">
+                            <h2 class="text-[0.75rem] font-semibold tracking-wide text-ui-muted uppercase">
+                              {dict().wallpaperSectionLabel}
+                            </h2>
+
+                            <div class="overflow-hidden rounded-2xl border border-ui-border bg-ui-surface-low/50">
+                              {/* Live Wallpaper + Mini Dock/Window Glass Preview */}
+                              <div class="p-3.5 pb-3">
+                                <div
+                                  data-testid="wallpaper-preview-stage"
+                                  class="relative aspect-[16/9] max-h-[210px] w-full overflow-hidden rounded-xl border border-ui-border/70 bg-ui-surface-container"
+                                >
+                                  <Show
+                                    when={wallpaperMedia()}
+                                    fallback={
+                                      <div class="flex h-full w-full flex-col items-center justify-center gap-1.5 bg-gradient-to-br from-ui-surface-high/70 via-ui-surface-container to-ui-primary-container/35 px-4 text-center">
+                                        <ImageIcon size={24} class="text-ui-muted/80" />
+                                        <div class="text-[0.8125rem] font-medium text-ui-ink">
+                                          {dict().wallpaperNoneTitle}
+                                        </div>
+                                        <div class="max-w-[20rem] text-[0.7188rem] text-ui-muted">
+                                          {dict().wallpaperNoneHint}
+                                        </div>
+                                      </div>
+                                    }
+                                  >
+                                    {(media) => (
+                                      <>
+                                        <Show
+                                          when={media().info.kind === "video"}
+                                          fallback={
+                                            <img
+                                              src={media().url}
+                                              alt=""
+                                              draggable={false}
+                                              class={cn(
+                                                "pointer-events-none h-full w-full select-none",
+                                                fitClass(),
+                                              )}
+                                            />
+                                          }
+                                        >
+                                          <video
+                                            ref={hardenPreviewVideo}
+                                            src={media().url}
+                                            autoplay
+                                            muted
+                                            loop
+                                            playsinline
+                                            controls={false}
+                                            class={cn(
+                                              "pointer-events-none h-full w-full select-none",
+                                              fitClass(),
+                                            )}
+                                            onContextMenu={(e) => e.preventDefault()}
+                                          />
+                                        </Show>
+                                        <div
+                                          class="pointer-events-none absolute inset-0"
+                                          style={{
+                                            background: `rgba(0, 0, 0, ${dimPct() / 100})`,
+                                          }}
+                                        />
+                                        {/* Miniature frosted Dock & Window preview reflecting the 4 sliders */}
+                                        <div class="pointer-events-none absolute inset-2.5 flex gap-2">
+                                          <div
+                                            class="flex w-7 shrink-0 flex-col items-center gap-1.5 rounded-lg border border-ui-border/70 py-2"
+                                            style={{
+                                              background: `color-mix(in srgb, var(--ui-surface-low-solid) ${dockOpacity()}%, transparent)`,
+                                              "backdrop-filter": `blur(${Math.round(dockBlur() * 0.5)}px) saturate(1.25)`,
+                                              "-webkit-backdrop-filter": `blur(${Math.round(dockBlur() * 0.5)}px) saturate(1.25)`,
+                                            }}
+                                          >
+                                            <div class="h-2.5 w-2.5 rounded-md bg-ui-primary/80" />
+                                            <div class="h-2.5 w-2.5 rounded-md bg-ui-ink/20" />
+                                            <div class="h-2.5 w-2.5 rounded-md bg-ui-ink/20" />
+                                          </div>
+                                          <div
+                                            class="flex flex-1 flex-col rounded-lg border border-ui-border/70 p-2.5 shadow-sm"
+                                            style={{
+                                              background: `color-mix(in srgb, var(--ui-surface-solid) ${winOpacity()}%, transparent)`,
+                                              "backdrop-filter": `blur(${Math.round(winBlur() * 0.5)}px) saturate(1.25)`,
+                                              "-webkit-backdrop-filter": `blur(${Math.round(winBlur() * 0.5)}px) saturate(1.25)`,
+                                            }}
+                                          >
+                                            <div class="mb-2 flex items-center gap-1">
+                                              <span class="h-1.5 w-1.5 rounded-full bg-ui-ink/30" />
+                                              <span class="h-1.5 w-10 rounded-full bg-ui-ink/25" />
+                                            </div>
+                                            <div class="h-2 w-2/3 rounded bg-ui-ink/15" />
+                                            <div class="mt-1.5 h-2 w-1/2 rounded bg-ui-ink/10" />
+                                          </div>
+                                        </div>
+                                      </>
+                                    )}
+                                  </Show>
+                                </div>
+
+                                <div class="mt-3 flex flex-wrap items-center gap-2">
+                                  <NsButton
+                                    size="sm"
+                                    variant="primary"
+                                    data-testid="wallpaper-choose-btn"
+                                    disabled={wallpaperBusy()}
+                                    onClick={() => void pickWallpaperFile()}
+                                  >
+                                    <UploadIcon size={14} />
+                                    <span>
+                                      {wallpaperBusy()
+                                        ? dict().wallpaperUpdating
+                                        : dict().wallpaperChooseAction}
+                                    </span>
+                                  </NsButton>
+                                  <Show when={s().wallpaper}>
+                                    <NsButton
+                                      size="sm"
+                                      variant="outlined"
+                                      data-testid="wallpaper-clear-btn"
+                                      disabled={wallpaperBusy()}
+                                      onClick={() => void removeWallpaper()}
+                                    >
+                                      <TrashIcon size={14} />
+                                      <span>{dict().wallpaperClearAction}</span>
+                                    </NsButton>
+                                  </Show>
+                                </div>
+
+                                <Show when={wallpaperError()}>
+                                  {(err) => (
+                                    <div
+                                      data-testid="wallpaper-error-banner"
+                                      class="mt-2.5 rounded-lg bg-ui-error-container px-3 py-2 text-[0.75rem] font-medium text-ui-on-error-container"
+                                    >
+                                      {err()}
+                                    </div>
+                                  )}
+                                </Show>
+                              </div>
+
+                              <Show when={s().wallpaper}>
+                                <div class="divide-y divide-ui-border/60 border-t border-ui-border/60">
+                                  {/* Fit mode */}
+                                  <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                                    <span class="text-[0.8125rem] font-medium text-ui-ink">
+                                      {dict().wallpaperFitLabel}
+                                    </span>
+                                    <div class="inline-flex items-center gap-1 rounded-ui-control border border-ui-border bg-ui-surface-container/70 p-0.5">
+                                      {(
+                                        [
+                                          { id: "cover" as const, label: dict().wallpaperFitCover },
+                                          {
+                                            id: "contain" as const,
+                                            label: dict().wallpaperFitContain,
+                                          },
+                                          {
+                                            id: "center" as const,
+                                            label: dict().wallpaperFitCenter,
+                                          },
+                                        ] as const
+                                      ).map((opt) => (
+                                        <button
+                                          type="button"
+                                          data-testid={`wallpaper-fit-${opt.id}`}
+                                          aria-pressed={fit() === opt.id}
+                                          class={cn(
+                                            "cursor-pointer rounded-[calc(var(--ui-control-radius)-2px)] px-2.5 py-1 text-[0.75rem] font-medium transition-colors",
+                                            fit() === opt.id
+                                              ? "bg-ui-primary text-ui-on-primary"
+                                              : "text-ui-muted hover:text-ui-ink",
+                                          )}
+                                          onClick={() =>
+                                            void updatePrefs({ wallpaperFit: opt.id })
+                                          }
+                                        >
+                                          {opt.label}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+
+                                  {/* Wallpaper dim */}
+                                  <div class="space-y-2 px-4 py-3">
+                                    <div class="flex items-center justify-between gap-3">
+                                      <div class="min-w-0 flex-1">
+                                        <div class="text-[0.8125rem] font-medium text-ui-ink">
+                                          {dict().wallpaperDimLabel}
+                                        </div>
+                                        <div class="text-[0.7188rem] text-ui-muted">
+                                          {dict().wallpaperDimHint}
+                                        </div>
+                                      </div>
+                                      <span class="shrink-0 font-mono text-[0.8125rem] font-semibold text-ui-ink">
+                                        {dimPct()}%
+                                      </span>
+                                    </div>
+                                    <input
+                                      type="range"
+                                      data-testid="wallpaper-dim-range"
+                                      aria-label={dict().wallpaperDimLabel}
+                                      min={0}
+                                      max={60}
+                                      step={2}
+                                      value={dimPct()}
+                                      class="h-1.5 w-full cursor-pointer accent-ui-primary"
+                                      onInput={(e) => {
+                                        const next = Number(e.currentTarget.value);
+                                        if (Number.isFinite(next)) {
+                                          scheduleGlassCommit("wallpaperDimPct", next, false);
+                                        }
+                                      }}
+                                      onChange={(e) => {
+                                        const next = Number(e.currentTarget.value);
+                                        if (Number.isFinite(next)) {
+                                          scheduleGlassCommit("wallpaperDimPct", next, true);
+                                        }
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                              </Show>
+                            </div>
+                          </div>
+
+                          {/* 4 Independent KDE-style Translucency & Blur Sliders */}
+                          <div data-testid="glass-settings-card" class="space-y-2.5">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                              <h2 class="text-[0.75rem] font-semibold tracking-wide text-ui-muted uppercase">
+                                {dict().glassSectionLabel}
+                              </h2>
+                              <Show when={isGlassModified()}>
+                                <NsButton
+                                  size="xs"
+                                  variant="outlined"
+                                  data-testid="glass-reset-btn"
+                                  onClick={resetGlassDefaults}
+                                >
+                                  {dict().glassResetAction}
+                                </NsButton>
+                              </Show>
+                            </div>
+
+                            <div class="divide-y divide-ui-border/60 overflow-hidden rounded-2xl border border-ui-border bg-ui-surface-low/50">
+                              {/* 1. Dock Opacity */}
+                              <div class="space-y-2 px-4 py-3">
+                                <div class="flex items-center justify-between gap-3">
+                                  <span class="text-[0.8125rem] font-medium text-ui-ink">
+                                    {dict().dockOpacityLabel}
+                                  </span>
+                                  <span
+                                    data-testid="dock-opacity-readout"
+                                    class="font-mono text-[0.8125rem] font-semibold text-ui-ink"
+                                  >
+                                    {dockOpacity()}%
+                                  </span>
+                                </div>
+                                <input
+                                  type="range"
+                                  data-testid="dock-opacity-range"
+                                  aria-label={dict().dockOpacityLabel}
+                                  min={0}
+                                  max={100}
+                                  step={2}
+                                  value={dockOpacity()}
+                                  class="h-1.5 w-full cursor-pointer accent-ui-primary"
+                                  onInput={(e) => {
+                                    const next = Number(e.currentTarget.value);
+                                    if (Number.isFinite(next)) {
+                                      scheduleGlassCommit("dockOpacityPct", next, false);
+                                    }
+                                  }}
+                                  onChange={(e) => {
+                                    const next = Number(e.currentTarget.value);
+                                    if (Number.isFinite(next)) {
+                                      scheduleGlassCommit("dockOpacityPct", next, true);
+                                    }
+                                  }}
+                                />
+                              </div>
+
+                              {/* 2. Dock Blur */}
+                              <div class="space-y-2 px-4 py-3">
+                                <div class="flex items-center justify-between gap-3">
+                                  <span class="text-[0.8125rem] font-medium text-ui-ink">
+                                    {dict().dockBlurLabel}
+                                  </span>
+                                  <span
+                                    data-testid="dock-blur-readout"
+                                    class="font-mono text-[0.8125rem] font-semibold text-ui-ink"
+                                  >
+                                    {dockBlur()} px
+                                  </span>
+                                </div>
+                                <input
+                                  type="range"
+                                  data-testid="dock-blur-range"
+                                  aria-label={dict().dockBlurLabel}
+                                  min={0}
+                                  max={40}
+                                  step={1}
+                                  value={dockBlur()}
+                                  class="h-1.5 w-full cursor-pointer accent-ui-primary"
+                                  onInput={(e) => {
+                                    const next = Number(e.currentTarget.value);
+                                    if (Number.isFinite(next)) {
+                                      scheduleGlassCommit("dockBlurPx", next, false);
+                                    }
+                                  }}
+                                  onChange={(e) => {
+                                    const next = Number(e.currentTarget.value);
+                                    if (Number.isFinite(next)) {
+                                      scheduleGlassCommit("dockBlurPx", next, true);
+                                    }
+                                  }}
+                                />
+                              </div>
+
+                              {/* 3. Window Opacity */}
+                              <div class="space-y-2 px-4 py-3">
+                                <div class="flex items-center justify-between gap-3">
+                                  <div class="min-w-0 flex-1">
+                                    <div class="text-[0.8125rem] font-medium text-ui-ink">
+                                      {dict().windowOpacityLabel}
+                                    </div>
+                                    <div class="text-[0.7188rem] text-ui-muted">
+                                      {dict().windowOpacityHint}
+                                    </div>
+                                  </div>
+                                  <span
+                                    data-testid="window-opacity-readout"
+                                    class="shrink-0 font-mono text-[0.8125rem] font-semibold text-ui-ink"
+                                  >
+                                    {winOpacity()}%
+                                  </span>
+                                </div>
+                                <input
+                                  type="range"
+                                  data-testid="window-opacity-range"
+                                  aria-label={dict().windowOpacityLabel}
+                                  min={20}
+                                  max={100}
+                                  step={2}
+                                  value={winOpacity()}
+                                  class="h-1.5 w-full cursor-pointer accent-ui-primary"
+                                  onInput={(e) => {
+                                    const next = Number(e.currentTarget.value);
+                                    if (Number.isFinite(next)) {
+                                      scheduleGlassCommit("windowOpacityPct", next, false);
+                                    }
+                                  }}
+                                  onChange={(e) => {
+                                    const next = Number(e.currentTarget.value);
+                                    if (Number.isFinite(next)) {
+                                      scheduleGlassCommit("windowOpacityPct", next, true);
+                                    }
+                                  }}
+                                />
+                              </div>
+
+                              {/* 4. Window Blur */}
+                              <div class="space-y-2 px-4 py-3">
+                                <div class="flex items-center justify-between gap-3">
+                                  <span class="text-[0.8125rem] font-medium text-ui-ink">
+                                    {dict().windowBlurLabel}
+                                  </span>
+                                  <span
+                                    data-testid="window-blur-readout"
+                                    class="font-mono text-[0.8125rem] font-semibold text-ui-ink"
+                                  >
+                                    {winBlur()} px
+                                  </span>
+                                </div>
+                                <input
+                                  type="range"
+                                  data-testid="window-blur-range"
+                                  aria-label={dict().windowBlurLabel}
+                                  min={0}
+                                  max={40}
+                                  step={1}
+                                  value={winBlur()}
+                                  class="h-1.5 w-full cursor-pointer accent-ui-primary"
+                                  onInput={(e) => {
+                                    const next = Number(e.currentTarget.value);
+                                    if (Number.isFinite(next)) {
+                                      scheduleGlassCommit("windowBlurPx", next, false);
+                                    }
+                                  }}
+                                  onChange={(e) => {
+                                    const next = Number(e.currentTarget.value);
+                                    if (Number.isFinite(next)) {
+                                      scheduleGlassCommit("windowBlurPx", next, true);
+                                    }
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        </>
+                      );
+                    })()}
 
                     {/* Display Scale: Adaptive switch + Manual Range Slider */}
                     {(() => {
@@ -915,7 +1544,6 @@ export function App() {
           </Show>
         </div>
       </main>
-      </div>
     </div>
   );
 }

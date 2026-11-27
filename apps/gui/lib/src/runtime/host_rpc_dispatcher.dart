@@ -12,12 +12,14 @@ import '../ui/theme/design_tokens.dart';
 import 'host_http_proxy.dart';
 
 const String capWm = 'com.noosalt.wm@1';
+const String capCompositor = 'com.noosalt.compositor@1';
 const String capPkgRead = 'com.noosalt.pkg@1:read';
 const String capPkgManage = 'com.noosalt.pkg@1:manage';
 const String capBindingsManage = 'com.noosalt.bindings@1';
 const String capIntentOpen = 'com.noosalt.intent@1:open';
 const String capIntentSaveAs = 'com.noosalt.intent@1:save_as';
 const String capIntentPickFiles = 'com.noosalt.intent@1:pick_files';
+const String capIntentSetWallpaper = 'com.noosalt.intent@1:set_wallpaper';
 const String capShellExec = 'com.noosalt.shell@1';
 const String capMembersRead = 'com.noosalt.members@1:read';
 const String capMembersManage = 'com.noosalt.members@1:manage';
@@ -163,6 +165,11 @@ abstract interface class HostUiDelegate {
     required String scheme,
     required String host,
     required int port,
+  });
+
+  Future<bool> showSetWallpaperConfirm({
+    required String appName,
+    required WallpaperSourceInfoDto source,
   });
 
   Future<void> openSecurityAction(String action, {String? spaceHex});
@@ -1690,6 +1697,44 @@ class HostRpcDispatcher {
         );
         return null;
 
+      case 'sys.setWallpaper':
+        if (!targetApp.capabilities.contains(capIntentSetWallpaper) &&
+            !targetApp.capabilities.contains(capHostSettingsWrite)) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'permission denied: $capIntentSetWallpaper required',
+          );
+        }
+        final wpFocusedPid = activeWindowPid;
+        if (pid != desk.pid && wpFocusedPid != null && pid != wpFocusedPid) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'permission denied: background window cannot trigger wallpaper portal',
+          );
+        }
+        final wpPath = _requireNonEmptyString(params, 'path');
+        final wpSource = await controller.sysInspectWallpaperSource(
+          callerPid: pid,
+          path: wpPath,
+          nodeId: nodeId,
+        );
+        final confirmed = await uiDelegate.showSetWallpaperConfirm(
+          appName: _resolveAppLabel(targetApp.name, targetApp.appId),
+          source: wpSource,
+        );
+        if (!confirmed) {
+          return const <String, Object?>{'status': 'cancelled'};
+        }
+        final applied = await controller.sysCommitWallpaperFromVfs(
+          callerPid: pid,
+          path: wpPath,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'status': 'applied',
+          'wallpaper': wallpaperInfoToWireMap(applied),
+        };
+
       case 'sys.requestMount':
         final mp = params['mountPoint']?.toString() ?? '/space/shared';
         final sub = params['spaceSubpath']?.toString() ?? '/';
@@ -2454,9 +2499,98 @@ class HostRpcDispatcher {
               (m) => <String, Object?>{
                 'userHex': m.userHex,
                 'role': _memberRoleWire(m.role),
+                if (m.displayName != null) 'displayName': m.displayName,
+                if (m.profileName != null) 'profileName': m.profileName,
+                if (m.localAlias != null) 'localAlias': m.localAlias,
+                'hasSpaceOverride': m.hasSpaceOverride,
               },
             )
             .toList();
+
+      case 'members.getSelfProfile':
+        if (!(targetApp.capabilities.contains(capMembersRead) ||
+            targetApp.capabilities.contains(capMembersManage))) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'permission denied: $capMembersRead required',
+          );
+        }
+        final rawSelfSpaceHex = params['spaceHex']?.toString().trim();
+        final selfSpaceHex =
+            (rawSelfSpaceHex != null && rawSelfSpaceHex.isNotEmpty)
+            ? rawSelfSpaceHex
+            : null;
+        final profile = await controller.membersGetSelfProfile(
+          pid,
+          spaceHex: selfSpaceHex,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'defaultDisplayName': profile.defaultDisplayName,
+          'spaceDisplayName': profile.spaceDisplayName,
+          'hasSpaceOverride': profile.hasSpaceOverride,
+        };
+
+      case 'members.setSelfProfile':
+        _requireCapability(targetApp, capMembersManage);
+        if (targetApp.scope != DomainKindDto.home) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'only home-scoped apps may modify the default personal profile',
+          );
+        }
+        final nextDefaultName = params['displayName']?.toString();
+        final updatedDefault = await controller.membersSetSelfProfile(
+          pid,
+          displayName: nextDefaultName,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'defaultDisplayName': updatedDefault.defaultDisplayName,
+          'spaceDisplayName': updatedDefault.spaceDisplayName,
+          'hasSpaceOverride': updatedDefault.hasSpaceOverride,
+        };
+
+      case 'members.setSpaceProfile':
+        _requireCapability(targetApp, capMembersManage);
+        final rawSetSpaceHex = params['spaceHex']?.toString().trim();
+        final setSpaceHex =
+            (rawSetSpaceHex != null && rawSetSpaceHex.isNotEmpty)
+            ? rawSetSpaceHex
+            : null;
+        final nextSpaceName = params['displayName']?.toString();
+        final updatedSpace = await controller.membersSetSpaceProfile(
+          pid,
+          spaceHex: setSpaceHex,
+          displayName: nextSpaceName,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'defaultDisplayName': updatedSpace.defaultDisplayName,
+          'spaceDisplayName': updatedSpace.spaceDisplayName,
+          'hasSpaceOverride': updatedSpace.hasSpaceOverride,
+        };
+
+      case 'members.setAlias':
+        _requireCapability(targetApp, capMembersManage);
+        if (targetApp.scope != DomainKindDto.home) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'only home-scoped apps may modify private member aliases',
+          );
+        }
+        final targetUserHex = params['targetUserHex']?.toString().trim() ?? '';
+        if (targetUserHex.isEmpty) {
+          throw ArgumentError('targetUserHex is required');
+        }
+        final nextAlias = params['alias']?.toString();
+        final savedAlias = await controller.membersSetAlias(
+          pid,
+          targetUserHex: targetUserHex,
+          alias: nextAlias,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{'alias': savedAlias};
 
       case 'members.createInvite':
         _requireCapability(targetApp, capMembersManage);
@@ -2614,6 +2748,10 @@ class HostRpcDispatcher {
         final activeAcct = controller.activeAccount;
         final status = controller.status;
         final prefs = controller.preferences;
+        final wallpaper = await controller.hostGetWallpaperInfo(
+          callerPid: pid,
+          nodeId: nodeId,
+        );
         final themeWire = switch (prefs.themeMode) {
           ClientThemeModeDto.system => 'system',
           ClientThemeModeDto.light => 'light',
@@ -2628,6 +2766,11 @@ class HostRpcDispatcher {
           ClientUiScaleModeDto.auto => 'auto',
           ClientUiScaleModeDto.manual => 'manual',
         };
+        final wallpaperFitWire = switch (prefs.wallpaperFit) {
+          WallpaperFitDto.cover => 'cover',
+          WallpaperFitDto.contain => 'contain',
+          WallpaperFitDto.center => 'center',
+        };
         final effectiveUiScale = (_env['uiScale'] as num?)?.toDouble() ??
             (prefs.uiScaleMode == ClientUiScaleModeDto.manual
                 ? prefs.uiScalePct.clamp(kMinUiScalePct, kMaxUiScalePct) / 100.0
@@ -2640,6 +2783,22 @@ class HostRpcDispatcher {
           'uiScaleMode': uiScaleModeWire,
           'uiScalePct': prefs.uiScalePct.clamp(kMinUiScalePct, kMaxUiScalePct),
           'effectiveUiScale': effectiveUiScale,
+          'dockOpacityPct': prefs.dockOpacityPct.clamp(
+            kMinDockOpacityPct,
+            kMaxDockOpacityPct,
+          ),
+          'dockBlurPx': prefs.dockBlurPx.clamp(0, kMaxDockBlurPx),
+          'windowOpacityPct': prefs.windowOpacityPct.clamp(
+            kMinWindowOpacityPct,
+            kMaxWindowOpacityPct,
+          ),
+          'windowBlurPx': prefs.windowBlurPx.clamp(0, kMaxWindowBlurPx),
+          'wallpaperFit': wallpaperFitWire,
+          'wallpaperDimPct': prefs.wallpaperDimPct.clamp(
+            0,
+            kMaxWallpaperDimPct,
+          ),
+          'wallpaper': wallpaperInfoToWireMap(wallpaper),
           'viewportWidth': viewportWidth,
           'viewportHeight': viewportHeight,
           'accountLabel': activeAcct?.label,
@@ -2695,37 +2854,85 @@ class HostRpcDispatcher {
             final other => throw ArgumentError('invalid uiScaleMode: $other'),
           };
         }
-        int? nextUiScalePct;
-        if (params.containsKey('uiScalePct') && params['uiScalePct'] != null) {
-          final rawPct = params['uiScalePct'];
-          final int? parsedPct;
-          if (rawPct is int) {
-            parsedPct = rawPct;
-          } else if (rawPct is num && rawPct.isFinite && rawPct == rawPct.truncateToDouble()) {
-            parsedPct = rawPct.toInt();
-          } else if (rawPct is String) {
-            parsedPct = int.tryParse(rawPct.trim());
+        int? parseBoundedInt(String key, int min, int max) {
+          if (!params.containsKey(key) || params[key] == null) return null;
+          final raw = params[key];
+          final int? parsed;
+          if (raw is int) {
+            parsed = raw;
+          } else if (raw is num && raw.isFinite && raw == raw.truncateToDouble()) {
+            parsed = raw.toInt();
+          } else if (raw is String) {
+            parsed = int.tryParse(raw.trim());
           } else {
-            parsedPct = null;
+            parsed = null;
           }
-          if (parsedPct == null ||
-              parsedPct < kMinUiScalePct ||
-              parsedPct > kMaxUiScalePct) {
-            throw ArgumentError(
-              'uiScalePct must be an integer between $kMinUiScalePct and $kMaxUiScalePct',
-            );
+          if (parsed == null || parsed < min || parsed > max) {
+            throw ArgumentError('$key must be an integer between $min and $max');
           }
-          nextUiScalePct = parsedPct;
+          return parsed;
+        }
+        final nextUiScalePct = parseBoundedInt(
+          'uiScalePct',
+          kMinUiScalePct,
+          kMaxUiScalePct,
+        );
+        final nextDockOpacityPct = parseBoundedInt(
+          'dockOpacityPct',
+          kMinDockOpacityPct,
+          kMaxDockOpacityPct,
+        );
+        final nextDockBlurPx = parseBoundedInt(
+          'dockBlurPx',
+          0,
+          kMaxDockBlurPx,
+        );
+        final nextWindowOpacityPct = parseBoundedInt(
+          'windowOpacityPct',
+          kMinWindowOpacityPct,
+          kMaxWindowOpacityPct,
+        );
+        final nextWindowBlurPx = parseBoundedInt(
+          'windowBlurPx',
+          0,
+          kMaxWindowBlurPx,
+        );
+        final nextWallpaperDimPct = parseBoundedInt(
+          'wallpaperDimPct',
+          0,
+          kMaxWallpaperDimPct,
+        );
+        WallpaperFitDto? nextWallpaperFit;
+        if (params.containsKey('wallpaperFit') &&
+            params['wallpaperFit'] != null) {
+          nextWallpaperFit = switch (params['wallpaperFit'].toString()) {
+            'cover' => WallpaperFitDto.cover,
+            'contain' => WallpaperFitDto.contain,
+            'center' => WallpaperFitDto.center,
+            final other => throw ArgumentError('invalid wallpaperFit: $other'),
+          };
         }
         if (nextTheme != null ||
             nextLocale != null ||
             nextUiScaleMode != null ||
-            nextUiScalePct != null) {
+            nextUiScalePct != null ||
+            nextDockOpacityPct != null ||
+            nextDockBlurPx != null ||
+            nextWindowOpacityPct != null ||
+            nextWindowBlurPx != null ||
+            nextWallpaperFit != null ||
+            nextWallpaperDimPct != null) {
           await controller.updateClientPreferences(
             themeMode: nextTheme,
             locale: nextLocale,
             uiScaleMode: nextUiScaleMode,
             uiScalePct: nextUiScalePct,
+            dockOpacityPct: nextDockOpacityPct,
+            dockBlurPx: nextDockBlurPx,
+            windowOpacityPct: nextWindowOpacityPct,
+            windowBlurPx: nextWindowBlurPx,
+            wallpaperFit: nextWallpaperFit,
+            wallpaperDimPct: nextWallpaperDimPct,
           );
         }
         final updated = controller.preferences;
@@ -2748,7 +2955,93 @@ class HostRpcDispatcher {
             kMinUiScalePct,
             kMaxUiScalePct,
           ),
+          'dockOpacityPct': updated.dockOpacityPct.clamp(
+            kMinDockOpacityPct,
+            kMaxDockOpacityPct,
+          ),
+          'dockBlurPx': updated.dockBlurPx.clamp(0, kMaxDockBlurPx),
+          'windowOpacityPct': updated.windowOpacityPct.clamp(
+            kMinWindowOpacityPct,
+            kMaxWindowOpacityPct,
+          ),
+          'windowBlurPx': updated.windowBlurPx.clamp(0, kMaxWindowBlurPx),
+          'wallpaperFit': switch (updated.wallpaperFit) {
+            WallpaperFitDto.cover => 'cover',
+            WallpaperFitDto.contain => 'contain',
+            WallpaperFitDto.center => 'center',
+          },
+          'wallpaperDimPct': updated.wallpaperDimPct.clamp(
+            0,
+            kMaxWallpaperDimPct,
+          ),
         };
+
+      case 'host.getWallpaper':
+        if (!targetApp.capabilities.contains(capHostSettingsRead) &&
+            !targetApp.capabilities.contains(capCompositor)) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'permission denied: $capHostSettingsRead or $capCompositor required',
+          );
+        }
+        final wpInfo = await controller.hostGetWallpaperInfo(
+          callerPid: pid,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'wallpaper': wallpaperInfoToWireMap(wpInfo),
+          'mediaUrl': (!useWebShell && wpInfo != null)
+              ? '/_noosalt/wallpaper/${wpInfo.revision.toInt()}'
+              : null,
+        };
+
+      case 'host.readWallpaperRange':
+        if (!targetApp.capabilities.contains(capHostSettingsRead) &&
+            !targetApp.capabilities.contains(capCompositor)) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'permission denied: $capHostSettingsRead or $capCompositor required',
+          );
+        }
+        final wpOffset =
+            _parseOptionalNonNegativeBigInt(params['offset'], 'offset') ??
+            BigInt.zero;
+        final wpLen =
+            _parseOptionalNonNegativeBigInt(params['len'], 'len') ??
+            BigInt.from(1024 * 1024);
+        final wpChunk = await controller.hostReadWallpaperRange(
+          callerPid: pid,
+          offset: wpOffset,
+          len: wpLen,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'data': wpChunk.data,
+          'totalSize': wpChunk.totalSize.toInt(),
+          'eof': wpChunk.eof,
+        };
+
+      case 'host.setWallpaperBytes':
+        _requireCapability(targetApp, capHostSettingsWrite);
+        final wpFileName = _requireNonEmptyString(params, 'fileName');
+        final wpBytes = _extractBytesParam(params);
+        final savedWp = await controller.hostSetWallpaperBytes(
+          callerPid: pid,
+          fileName: wpFileName,
+          bytes: wpBytes,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'wallpaper': wallpaperInfoToWireMap(savedWp),
+          'mediaUrl': !useWebShell
+              ? '/_noosalt/wallpaper/${savedWp.revision.toInt()}'
+              : null,
+        };
+
+      case 'host.clearWallpaper':
+        _requireCapability(targetApp, capHostSettingsWrite);
+        await controller.hostClearWallpaper(callerPid: pid, nodeId: nodeId);
+        return null;
 
       case 'host.openSecurityAction':
         _requireCapability(targetApp, capHostSecurityAction);

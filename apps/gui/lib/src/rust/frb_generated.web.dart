@@ -163,6 +163,9 @@ abstract class GuiBridgeLibApiImplPlatform
   VfsWritePolicyDto dco_decode_box_autoadd_vfs_write_policy_dto(dynamic raw);
 
   @protected
+  WallpaperInfoDto dco_decode_box_autoadd_wallpaper_info_dto(dynamic raw);
+
+  @protected
   BundleKindDto dco_decode_bundle_kind_dto(dynamic raw);
 
   @protected
@@ -474,6 +477,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  WallpaperInfoDto? dco_decode_opt_box_autoadd_wallpaper_info_dto(dynamic raw);
+
+  @protected
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
 
   @protected
@@ -534,6 +540,9 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   SaveBindingSpecDto dco_decode_save_binding_spec_dto(dynamic raw);
+
+  @protected
+  SelfProfileDto dco_decode_self_profile_dto(dynamic raw);
 
   @protected
   ServiceCallResponseDto dco_decode_service_call_response_dto(dynamic raw);
@@ -639,6 +648,18 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   VfsWriteSessionDto dco_decode_vfs_write_session_dto(dynamic raw);
+
+  @protected
+  WallpaperFitDto dco_decode_wallpaper_fit_dto(dynamic raw);
+
+  @protected
+  WallpaperInfoDto dco_decode_wallpaper_info_dto(dynamic raw);
+
+  @protected
+  WallpaperMediaKindDto dco_decode_wallpaper_media_kind_dto(dynamic raw);
+
+  @protected
+  WallpaperSourceInfoDto dco_decode_wallpaper_source_info_dto(dynamic raw);
 
   @protected
   WatchBatchDto dco_decode_watch_batch_dto(dynamic raw);
@@ -823,6 +844,11 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   VfsWritePolicyDto sse_decode_box_autoadd_vfs_write_policy_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  WallpaperInfoDto sse_decode_box_autoadd_wallpaper_info_dto(
     SseDeserializer deserializer,
   );
 
@@ -1230,6 +1256,11 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  WallpaperInfoDto? sse_decode_opt_box_autoadd_wallpaper_info_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
@@ -1314,6 +1345,9 @@ abstract class GuiBridgeLibApiImplPlatform
   SaveBindingSpecDto sse_decode_save_binding_spec_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  SelfProfileDto sse_decode_self_profile_dto(SseDeserializer deserializer);
 
   @protected
   ServiceCallResponseDto sse_decode_service_call_response_dto(
@@ -1443,6 +1477,22 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   VfsWriteSessionDto sse_decode_vfs_write_session_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  WallpaperFitDto sse_decode_wallpaper_fit_dto(SseDeserializer deserializer);
+
+  @protected
+  WallpaperInfoDto sse_decode_wallpaper_info_dto(SseDeserializer deserializer);
+
+  @protected
+  WallpaperMediaKindDto sse_decode_wallpaper_media_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  WallpaperSourceInfoDto sse_decode_wallpaper_source_info_dto(
     SseDeserializer deserializer,
   );
 
@@ -1673,6 +1723,12 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_box_autoadd_vfs_write_policy_dto(
     VfsWritePolicyDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_wallpaper_info_dto(
+    WallpaperInfoDto self,
     SseSerializer serializer,
   );
 
@@ -2181,6 +2237,12 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_wallpaper_info_dto(
+    WallpaperInfoDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_list_prim_u_8_strict(
     Uint8List? self,
     SseSerializer serializer,
@@ -2291,6 +2353,12 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_save_binding_spec_dto(
     SaveBindingSpecDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_self_profile_dto(
+    SelfProfileDto self,
     SseSerializer serializer,
   );
 
@@ -2468,6 +2536,30 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_vfs_write_session_dto(
     VfsWriteSessionDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_wallpaper_fit_dto(
+    WallpaperFitDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_wallpaper_info_dto(
+    WallpaperInfoDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_wallpaper_media_kind_dto(
+    WallpaperMediaKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_wallpaper_source_info_dto(
+    WallpaperSourceInfoDto self,
     SseSerializer serializer,
   );
 

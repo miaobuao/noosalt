@@ -58,6 +58,9 @@
               "en": "Display joined Spaces and trust boundaries",
               "zh": "展示已加入的空间及其信任边界"
             }
+          },
+          {
+            "id": "com.noosalt.intent@1:pick_files"
           }
         ]
       }

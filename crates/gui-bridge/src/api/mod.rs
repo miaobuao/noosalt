@@ -41,8 +41,9 @@ pub async fn discard_prepared_recovery_card(preparation_id: String) {
 pub async fn prepare_encrypted_recovery_card(
     password: String,
     hint: Option<String>,
+    display_name: Option<String>,
 ) -> Result<PreparedEncryptedRecoveryCardDto, ClientErrorDto> {
-    host::prepare_encrypted_recovery_card(password, hint)
+    host::prepare_encrypted_recovery_card(password, hint, display_name)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -129,6 +130,12 @@ pub async fn create_space(node_id: u64, name: String) -> Result<SpaceSummaryDto,
     host::create_space(node_id, name)
         .await
         .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn remove_space(node_id: u64, space_hex: String) -> Result<(), ClientErrorDto> {
+    host::remove_space(node_id, space_hex)
+        .await
         .map_err(Into::into)
 }
 
@@ -540,6 +547,68 @@ pub async fn sys_abort_save_as(
 ) -> Result<(), ClientErrorDto> {
     host::sys_abort_save_as(node_id, caller_pid, session_id)
         .await
+        .map_err(Into::into)
+}
+
+pub async fn sys_inspect_wallpaper_source(
+    node_id: u64,
+    caller_pid: u64,
+    path: String,
+) -> Result<WallpaperSourceInfoDto, ClientErrorDto> {
+    host::sys_inspect_wallpaper_source(node_id, caller_pid, path)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn sys_commit_wallpaper_from_vfs(
+    node_id: u64,
+    caller_pid: u64,
+    path: String,
+) -> Result<WallpaperInfoDto, ClientErrorDto> {
+    host::sys_commit_wallpaper_from_vfs(node_id, caller_pid, path)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn host_set_wallpaper_bytes(
+    node_id: u64,
+    caller_pid: u64,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<WallpaperInfoDto, ClientErrorDto> {
+    host::host_set_wallpaper_bytes(node_id, caller_pid, file_name, bytes)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn host_clear_wallpaper(node_id: u64, caller_pid: u64) -> Result<(), ClientErrorDto> {
+    host::host_clear_wallpaper(node_id, caller_pid)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn host_get_wallpaper_info(
+    node_id: u64,
+    caller_pid: u64,
+) -> Result<Option<WallpaperInfoDto>, ClientErrorDto> {
+    host::host_get_wallpaper_info(node_id, caller_pid)
+        .await
+        .map(|opt| opt.map(Into::into))
+        .map_err(Into::into)
+}
+
+pub async fn host_read_wallpaper_range(
+    node_id: u64,
+    caller_pid: u64,
+    offset: u64,
+    len: u64,
+) -> Result<VfsReadChunkDto, ClientErrorDto> {
+    host::host_read_wallpaper_range(node_id, caller_pid, offset, len)
+        .await
+        .map(Into::into)
         .map_err(Into::into)
 }
 
@@ -1014,6 +1083,71 @@ pub async fn members_list(
     host::members_list(node_id, pid, space_hex)
         .await
         .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn get_self_profile(
+    node_id: u64,
+    space_hex: Option<String>,
+) -> Result<SelfProfileDto, ClientErrorDto> {
+    host::get_self_profile(node_id, space_hex)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn set_self_profile(
+    node_id: u64,
+    display_name: Option<String>,
+) -> Result<SelfProfileDto, ClientErrorDto> {
+    host::set_self_profile(node_id, display_name)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn members_get_self_profile(
+    node_id: u64,
+    pid: u64,
+    space_hex: Option<String>,
+) -> Result<SelfProfileDto, ClientErrorDto> {
+    host::members_get_self_profile(node_id, pid, space_hex)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn members_set_self_profile(
+    node_id: u64,
+    pid: u64,
+    display_name: Option<String>,
+) -> Result<SelfProfileDto, ClientErrorDto> {
+    host::members_set_self_profile(node_id, pid, display_name)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn members_set_space_profile(
+    node_id: u64,
+    pid: u64,
+    space_hex: Option<String>,
+    display_name: Option<String>,
+) -> Result<SelfProfileDto, ClientErrorDto> {
+    host::members_set_space_profile(node_id, pid, space_hex, display_name)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn members_set_alias(
+    node_id: u64,
+    pid: u64,
+    target_user_hex: String,
+    alias: Option<String>,
+) -> Result<Option<String>, ClientErrorDto> {
+    host::members_set_alias(node_id, pid, target_user_hex, alias)
+        .await
         .map_err(Into::into)
 }
 

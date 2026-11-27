@@ -6,6 +6,8 @@ export const mediaViewerEn = {
   unsupported: "This file format cannot be viewed here.",
   loadFailed: "Unable to load media file.",
   saveAs: "Save as",
+  setAsWallpaper: "Set as Wallpaper",
+  wallpaperApplied: "Wallpaper updated",
   zoomIn: "Zoom in (+)",
   zoomOut: "Zoom out (-)",
   fitWindow: "Fit to window (0)",

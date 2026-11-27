@@ -40,6 +40,7 @@ export interface DragPreviewTarget {
 export interface WorkspaceCanvasProps {
   dict: WorkbenchDict;
   hasSpaces: boolean;
+  hasWallpaper: boolean;
   workspace: SpaceWorkspaceState;
   previewWorkspace?: SpaceWorkspaceState | null;
   spacesByHex: ReadonlyMap<string, SpaceStatusSummary>;
@@ -709,25 +710,41 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
             <Show
               when={renderedWorkspace().root}
               fallback={
-                <div class="wb-slot-interactive flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center">
-                  <div class="text-sm font-semibold text-[var(--ui-ink)]">
-                    {props.hasSpaces
-                      ? props.dict.emptyWorkspaceTitle
-                      : props.dict.coldStartTitle}
-                  </div>
-                  <Show when={props.hasSpaces}>
-                    <div class="text-xs text-[var(--ui-muted)]">
-                      {props.dict.emptyWorkspaceHint}
+                <div
+                  data-testid="workbench-empty-canvas"
+                  class={cn(
+                    "flex h-full w-full flex-col items-center justify-center p-6 text-center",
+                    props.hasWallpaper
+                      ? "wb-empty-canvas-wallpaper"
+                      : "wb-slot-interactive",
+                  )}
+                >
+                  <div
+                    class={cn(
+                      "flex flex-col items-center justify-center gap-3",
+                      props.hasWallpaper &&
+                        "wb-empty-card-wallpaper rounded-2xl border border-[var(--ui-border)] px-7 py-5 shadow-[var(--ui-shadow-md)]",
+                    )}
+                  >
+                    <div class="text-sm font-semibold text-[var(--ui-ink)]">
+                      {props.hasSpaces
+                        ? props.dict.emptyWorkspaceTitle
+                        : props.dict.coldStartTitle}
                     </div>
-                    <button
-                      type="button"
-                      class="mt-1 inline-flex items-center gap-1.5 rounded-xl bg-[var(--ui-primary-container)] px-3.5 py-2 text-xs font-medium text-[var(--ui-on-primary-container)] transition-colors hover:opacity-90"
-                      onClick={props.onOpenDrawer}
-                    >
-                      <LayoutGridIcon size={14} />
-                      <span>{props.dict.openDrawerAction}</span>
-                    </button>
-                  </Show>
+                    <Show when={props.hasSpaces}>
+                      <div class="text-xs text-[var(--ui-muted)]">
+                        {props.dict.emptyWorkspaceHint}
+                      </div>
+                      <button
+                        type="button"
+                        class="mt-1 inline-flex items-center gap-1.5 rounded-xl bg-[var(--ui-primary-container)] px-3.5 py-2 text-xs font-medium text-[var(--ui-on-primary-container)] transition-colors hover:opacity-90"
+                        onClick={props.onOpenDrawer}
+                      >
+                        <LayoutGridIcon size={14} />
+                        <span>{props.dict.openDrawerAction}</span>
+                      </button>
+                    </Show>
+                  </div>
                 </div>
               }
             >

@@ -1244,6 +1244,18 @@ abstract class AppLocalizations {
   /// **'Set a password to encrypt your recovery card. It is never stored on this device.'**
   String get setRecoveryPasswordBody;
 
+  /// No description provided for @identityDisplayNameLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Display Name (Optional)'**
+  String get identityDisplayNameLabel;
+
+  /// No description provided for @identityDisplayNameHelper.
+  ///
+  /// In en, this message translates to:
+  /// **'Shown to members in Spaces and encrypted inside your recovery card.'**
+  String get identityDisplayNameHelper;
+
   /// No description provided for @recoveryPasswordLabel.
   ///
   /// In en, this message translates to:
@@ -2305,6 +2317,65 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Exchange real-time encrypted presence and edit signals'**
   String get capPubsubEphemeral;
+
+  /// No description provided for @removeSpaceAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove Space'**
+  String get removeSpaceAction;
+
+  /// No description provided for @removeSpaceConfirmTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove Space \"{name}\"?'**
+  String removeSpaceConfirmTitle(String name);
+
+  /// No description provided for @removeSpaceConfirmBody.
+  ///
+  /// In en, this message translates to:
+  /// **'This removes the Space from your list, deletes all local Space data and cache on this device, and disconnects from other members so you will no longer receive updates. It does not affect other members or rotate Space keys. To rejoin later, you will need a new invitation or another signed-in device.'**
+  String get removeSpaceConfirmBody;
+
+  /// No description provided for @capSysSetWallpaper.
+  ///
+  /// In en, this message translates to:
+  /// **'Request setting a media file as your desktop wallpaper'**
+  String get capSysSetWallpaper;
+
+  /// No description provided for @setWallpaperConfirmTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Set as desktop wallpaper?'**
+  String get setWallpaperConfirmTitle;
+
+  /// No description provided for @setWallpaperConfirmBody.
+  ///
+  /// In en, this message translates to:
+  /// **'{app} wants to set \"{fileName}\" ({kind}, {size}) as the desktop wallpaper on this device.'**
+  String setWallpaperConfirmBody(
+    String app,
+    String fileName,
+    String kind,
+    String size,
+  );
+
+  /// No description provided for @setWallpaperKindImage.
+  ///
+  /// In en, this message translates to:
+  /// **'Image'**
+  String get setWallpaperKindImage;
+
+  /// No description provided for @setWallpaperKindVideo.
+  ///
+  /// In en, this message translates to:
+  /// **'Video'**
+  String get setWallpaperKindVideo;
+
+  /// No description provided for @setWallpaperConfirmAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Set wallpaper'**
+  String get setWallpaperConfirmAction;
 }
 
 class _AppLocalizationsDelegate
