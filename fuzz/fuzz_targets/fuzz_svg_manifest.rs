@@ -6,6 +6,7 @@ use space_os::runtime_services::manifest::{
     AppManifest, http_host_matches_pattern, topic_pattern_matches, validate_app_mount_point,
     validate_event_topic, validate_http_host_pattern, validate_package_id, validate_semver,
 };
+use space_os::runtime_services::process::is_loopback_or_private_literal;
 use space_os::runtime_services::space_meta::{
     SpaceManifest, validate_and_encode_icon, validate_safe_svg,
 };
@@ -58,6 +59,7 @@ fuzz_target!(|data: &[u8]| {
                 "empty host must never match"
             );
         }
+        let _ = is_loopback_or_private_literal(text);
         let _ = validate_event_topic(text, false);
         let _ = validate_event_topic(text, true);
         let _ = topic_pattern_matches(text, text);
@@ -106,9 +108,8 @@ fuzz_target!(|data: &[u8]| {
             );
         }
 
-        let space_json = format!(
-            r#"{{"schemaVersion":1,"name":"{pkg_esc}","icon":"{mount_esc}"}}"#
-        );
+        let space_json =
+            format!(r#"{{"schemaVersion":1,"name":"{pkg_esc}","icon":"{mount_esc}"}}"#);
         let _ = SpaceManifest::parse_validated(space_json.as_bytes());
     }
 });
