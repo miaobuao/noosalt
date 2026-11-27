@@ -38,7 +38,7 @@ function HighlightedTitle(props: { text: string; indices?: number[] }) {
     <For each={segments()}>
       {(seg) =>
         seg.matched ? (
-          <mark class="bg-transparent font-extrabold text-ns-primary underline decoration-ns-primary/40 underline-offset-2">
+          <mark class="bg-transparent font-extrabold text-ui-primary underline decoration-ui-primary/40 underline-offset-2">
             {seg.text}
           </mark>
         ) : (
@@ -109,7 +109,7 @@ export function PackageCard(props: PackageCardProps) {
         </NsButton>
         <NsIconButton
           size="sm"
-          class="h-[30px] w-[30px] border border-ns-border bg-ns-surface hover:bg-ns-error-container/50 hover:text-ns-error"
+          class="h-[30px] w-[30px] border border-ui-border bg-ui-surface hover:bg-ui-error-container/50 hover:text-ui-error"
           data-pkg-uninstall={props.pkg.appId}
           title={props.dict.uninstall}
           aria-label={props.dict.uninstall}
@@ -134,7 +134,7 @@ export function PackageCard(props: PackageCardProps) {
       </Show>
 
       <Show when={props.pkg.installStatus === "BuiltIn" && isActiveDesktop()}>
-        <span class="inline-flex h-[28px] items-center rounded-full bg-ns-primary-container px-3 text-[11.5px] font-semibold text-ns-on-primary-container">
+        <span class="inline-flex h-[28px] items-center rounded-full bg-ui-primary-container px-3 text-[11.5px] font-semibold text-ui-on-primary-container">
           {props.dict.activeDesktop}
         </span>
       </Show>
@@ -143,7 +143,7 @@ export function PackageCard(props: PackageCardProps) {
 
   const heroBgStyle = () => ({
     background:
-      "linear-gradient(140deg, color-mix(in srgb, var(--ns-primary) 13%, var(--ns-surface-low)) 0%, var(--ns-surface-low) 64%, color-mix(in srgb, var(--ns-primary) 5%, var(--ns-surface-low)) 100%)",
+      "linear-gradient(140deg, color-mix(in srgb, var(--ui-primary) 13%, var(--ui-surface-low)) 0%, var(--ui-surface-low) 64%, color-mix(in srgb, var(--ui-primary) 5%, var(--ui-surface-low)) 100%)",
   });
 
   return (
@@ -160,7 +160,7 @@ export function PackageCard(props: PackageCardProps) {
               props.onSelect?.(props.pkg);
             }
           }}
-          class="group flex cursor-pointer items-center gap-3.5 rounded-[16px] border border-transparent px-3 py-2.5 transition-colors duration-140 hover:border-ns-border/70 hover:bg-ns-surface-low outline-none focus-visible:border-ns-primary"
+          class="group flex cursor-pointer items-center gap-3.5 rounded-[16px] border border-transparent px-3 py-2.5 transition-colors duration-140 hover:border-ui-border/70 hover:bg-ui-surface-low outline-none focus-visible:border-ui-primary"
           data-pkg-id={props.pkg.appId}
           data-source-space={props.pkg.sourceSpaceHex || undefined}
         >
@@ -174,7 +174,7 @@ export function PackageCard(props: PackageCardProps) {
 
           <div class="flex min-w-0 flex-1 flex-col gap-0.5">
             <div class="flex min-w-0 items-center gap-2">
-              <span class="ns-truncate text-[14.5px] leading-snug font-semibold tracking-[-0.01em] text-ns-ink">
+              <span class="ns-truncate text-[14.5px] leading-snug font-semibold tracking-[-0.01em] text-ui-ink">
                 <HighlightedTitle
                   text={displayName()}
                   indices={props.highlightIndices}
@@ -191,7 +191,7 @@ export function PackageCard(props: PackageCardProps) {
               >
                 <span
                   data-testid="remote-installed-badge"
-                  class="shrink-0 rounded-full bg-ns-primary-container px-2 py-0.5 text-[10.5px] font-semibold text-ns-on-primary-container"
+                  class="shrink-0 rounded-full bg-ui-primary-container px-2 py-0.5 text-[10.5px] font-semibold text-ui-on-primary-container"
                 >
                   {props.dict.installedOnAnotherDevice}
                 </span>
@@ -199,7 +199,7 @@ export function PackageCard(props: PackageCardProps) {
             </div>
 
             <Show when={localizedDescription() || sourceSpaceLabel()}>
-              <div class="ns-truncate text-[12.5px] leading-[1.4] text-ns-muted">
+              <div class="ns-truncate text-[12.5px] leading-[1.4] text-ui-muted">
                 {[sourceSpaceLabel(), localizedDescription()]
                   .filter(Boolean)
                   .join(" · ")}
@@ -222,7 +222,7 @@ export function PackageCard(props: PackageCardProps) {
           }
         }}
         style={heroBgStyle()}
-        class="group flex cursor-pointer flex-col gap-4 overflow-hidden rounded-[20px] border border-ns-border p-5 transition duration-150 hover:-translate-y-0.5 hover:border-ns-outline-variant hover:shadow-[0_12px_30px_rgba(15,23,42,0.08)] dark:hover:shadow-[0_12px_30px_rgba(0,0,0,0.36)] outline-none focus-visible:border-ns-primary"
+        class="group flex cursor-pointer flex-col gap-4 overflow-hidden rounded-[20px] border border-ui-border p-5 transition duration-150 hover:-translate-y-0.5 hover:border-ui-outline-variant hover:shadow-[0_12px_30px_rgba(15,23,42,0.08)] dark:hover:shadow-[0_12px_30px_rgba(0,0,0,0.36)] outline-none focus-visible:border-ui-primary"
         data-pkg-id={props.pkg.appId}
         data-source-space={props.pkg.sourceSpaceHex || undefined}
       >
@@ -240,7 +240,7 @@ export function PackageCard(props: PackageCardProps) {
         <div class="flex min-w-0 flex-col gap-1">
           <div class="flex items-center gap-2">
             <div
-              class="ns-truncate text-[18px] leading-tight font-bold tracking-[-0.02em] text-ns-ink"
+              class="ns-truncate text-[18px] leading-tight font-bold tracking-[-0.02em] text-ui-ink"
               data-pkg-title=""
             >
               {displayName()}
@@ -253,7 +253,7 @@ export function PackageCard(props: PackageCardProps) {
             >
               <span
                 data-testid="remote-installed-badge"
-                class="shrink-0 rounded-full bg-ns-primary-container px-2 py-0.5 text-[10.5px] font-semibold text-ns-on-primary-container"
+                class="shrink-0 rounded-full bg-ui-primary-container px-2 py-0.5 text-[10.5px] font-semibold text-ui-on-primary-container"
               >
                 {props.dict.installedOnAnotherDevice}
               </span>
@@ -261,14 +261,14 @@ export function PackageCard(props: PackageCardProps) {
           </div>
           <Show when={sourceSpaceLabel()}>
             {(label) => (
-              <div class="ns-truncate text-[11.5px] font-medium text-ns-primary">
+              <div class="ns-truncate text-[11.5px] font-medium text-ui-primary">
                 {label()}
               </div>
             )}
           </Show>
           <Show when={localizedDescription()}>
             {(desc) => (
-              <div class="line-clamp-2 text-[13px] leading-[1.48] text-ns-muted">
+              <div class="line-clamp-2 text-[13px] leading-[1.48] text-ui-muted">
                 {desc()}
               </div>
             )}

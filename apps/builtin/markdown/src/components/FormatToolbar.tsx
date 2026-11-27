@@ -10,15 +10,15 @@ export interface FormatToolbarProps {
 }
 
 const FMT_BTN_CLASS =
-  "inline-flex h-[26px] min-w-[28px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent px-[7px] font-sans text-[12px] font-semibold text-ns-muted transition duration-140 hover:bg-ns-surface-high hover:text-ns-ink";
+  "inline-flex h-[26px] min-w-[28px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent px-[7px] font-sans text-[12px] font-semibold text-ui-muted transition duration-140 hover:bg-ui-surface-high hover:text-ui-ink";
 const FMT_MONO_CLASS = cn(FMT_BTN_CLASS, "font-mono text-[11.5px]");
-const FMT_SEP_CLASS = "mx-[5px] h-4 w-px shrink-0 bg-ns-border";
+const FMT_SEP_CLASS = "mx-[5px] h-4 w-px shrink-0 bg-ui-border";
 
 export function FormatToolbar(props: FormatToolbarProps) {
   return (
     <Show when={props.visible}>
       <div
-        class="relative flex h-9 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-ns-border bg-ns-surface-low px-3 pr-5 [mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        class="relative flex h-9 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-ui-border bg-ui-surface-low px-3 pr-5 [mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         role="toolbar"
         aria-label="Markdown formatting"
       >

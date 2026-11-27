@@ -51,7 +51,7 @@ interface TabEntry extends TerminalTab {
 }
 
 const kbdClass =
-  "rounded-[5px] border border-ns-border bg-ns-surface-container px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-ns-ink whitespace-nowrap";
+  "rounded-[5px] border border-ui-border bg-ui-surface-container px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-ui-ink whitespace-nowrap";
 
 export function App() {
   const locale = useLocale();
@@ -454,12 +454,12 @@ export function App() {
 
   return (
     <>
-      <div class="ns-bar h-[46px] min-h-[46px] gap-1.5 bg-ns-surface-low/80 px-2.5">
+      <div class="ns-bar h-[46px] min-h-[46px] gap-1.5 bg-ui-surface-low/80 px-2.5">
         <span
-          class="inline-flex shrink-0 items-center gap-1.5 pr-1 pl-0.5 text-[13px] font-bold text-ns-ink"
+          class="inline-flex shrink-0 items-center gap-1.5 pr-1 pl-0.5 text-[13px] font-bold text-ui-ink"
           id="terminalTitle"
         >
-          <TerminalIcon size={15} class="text-ns-primary" strokeWidth={2.1} />
+          <TerminalIcon size={15} class="text-ui-primary" strokeWidth={2.1} />
           <span class="hidden sm:inline">{dict().title}</span>
         </span>
 
@@ -475,9 +475,9 @@ export function App() {
               const tabSession = () => sessions.get(tab.activePaneId);
               const dotClass = () => {
                 const st = tabSession()?.status();
-                if (!st || st.kind === "connecting") return "bg-ns-primary animate-pulse";
-                if (st.kind === "exited" || st.kind === "error") return "bg-ns-error";
-                return isSelected() ? "bg-ns-success" : "bg-ns-outline";
+                if (!st || st.kind === "connecting") return "bg-ui-primary animate-pulse";
+                if (st.kind === "exited" || st.kind === "error") return "bg-ui-error";
+                return isSelected() ? "bg-ui-success" : "bg-ui-outline";
               };
               return (
                 <div
@@ -495,8 +495,8 @@ export function App() {
                   class={cn(
                     "group inline-flex h-[30px] max-w-[184px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.5 text-[12px] transition-colors duration-100 select-none",
                     isSelected()
-                      ? "border-ns-border bg-ns-surface font-semibold text-ns-ink shadow-2xs"
-                      : "border-transparent bg-transparent font-medium text-ns-muted hover:bg-ns-surface-high/65 hover:text-ns-ink",
+                      ? "border-ui-border bg-ui-surface font-semibold text-ui-ink shadow-2xs"
+                      : "border-transparent bg-transparent font-medium text-ui-muted hover:bg-ui-surface-high/65 hover:text-ui-ink",
                   )}
                 >
                   <span
@@ -506,14 +506,14 @@ export function App() {
                     {tabSession()?.title() || dict().tabLabel(tab.tabNumber)}
                   </span>
                   <Show when={tabPanes() > 1}>
-                    <span class="rounded bg-ns-primary-container px-1 py-px text-[10px] font-bold text-ns-on-primary-container">
+                    <span class="rounded bg-ui-primary-container px-1 py-px text-[10px] font-bold text-ui-on-primary-container">
                       {tabPanes()}
                     </span>
                   </Show>
                   <Show when={tabs().length > 1}>
                     <button
                       type="button"
-                      class="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded border-0 bg-transparent text-ns-muted opacity-70 transition-colors hover:bg-ns-surface-high hover:text-ns-ink hover:opacity-100"
+                      class="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded border-0 bg-transparent text-ui-muted opacity-70 transition-colors hover:bg-ui-surface-high hover:text-ui-ink hover:opacity-100"
                       title={dict().closeTab}
                       aria-label={dict().closeTab}
                       onClick={(e) => {
@@ -543,7 +543,7 @@ export function App() {
         <div class="flex shrink-0 items-center gap-1">
           <Show when={activeSession()?.status().kind === "connecting"}>
             <span
-              class="hidden px-1 text-[12px] text-ns-muted md:inline"
+              class="hidden px-1 text-[12px] text-ui-muted md:inline"
               id="terminalStatus"
             >
               {dict().connecting}
@@ -558,7 +558,7 @@ export function App() {
             {(stopped) => (
               <>
                 <span
-                  class="hidden px-1 text-[12px] text-ns-muted md:inline"
+                  class="hidden px-1 text-[12px] text-ui-muted md:inline"
                   id="terminalStatus"
                 >
                   {(() => {
@@ -596,7 +596,7 @@ export function App() {
               }
               class={
                 activeTab().zoomedPaneId
-                  ? "bg-ns-primary-container text-ns-on-primary-container"
+                  ? "bg-ui-primary-container text-ui-on-primary-container"
                   : undefined
               }
               onClick={() => toggleZoom()}
@@ -642,10 +642,10 @@ export function App() {
               title={`${dict().shortcutsTitle} (Alt+/)`}
               aria-label={dict().shortcutsTitle}
               class={cn(
-                "inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-ns-sm border-0 transition-colors duration-140",
+                "inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-ui-sm border-0 transition-colors duration-140",
                 helpOpen()
-                  ? "bg-ns-secondary-container text-ns-on-secondary-container"
-                  : "bg-transparent text-ns-ink hover:bg-ns-surface-high",
+                  ? "bg-ui-secondary-container text-ui-on-secondary-container"
+                  : "bg-transparent text-ui-ink hover:bg-ui-surface-high",
               )}
             >
               <KeyboardIcon size={15} strokeWidth={1.9} />
@@ -657,13 +657,13 @@ export function App() {
               class="w-[min(316px,calc(100vw-16px))] p-3 text-[12px]"
             >
               <div class="mb-2.5 flex items-center justify-between gap-2">
-                <span class="text-[12.5px] font-bold text-ns-ink">
+                <span class="text-[12.5px] font-bold text-ui-ink">
                   {dict().shortcutsTitle}
                 </span>
                 <Show when={activePaneCount() > 1}>
                   <button
                     type="button"
-                    class="cursor-pointer rounded-md border border-ns-border bg-ns-surface-low px-2 py-0.5 font-[inherit] text-[11px] font-semibold text-ns-ink hover:bg-ns-surface-high"
+                    class="cursor-pointer rounded-md border border-ui-border bg-ui-surface-low px-2 py-0.5 font-[inherit] text-[11px] font-semibold text-ui-ink hover:bg-ui-surface-high"
                     onClick={() => equalizeActiveTabSplits()}
                   >
                     {dict().equalizeSplits}
@@ -671,8 +671,8 @@ export function App() {
                 </Show>
               </div>
 
-              <div class="mb-3 flex items-center justify-between gap-2 rounded-[10px] border border-ns-border bg-ns-surface-low px-2.5 py-2">
-                <span class="text-[12px] font-medium text-ns-ink">
+              <div class="mb-3 flex items-center justify-between gap-2 rounded-[10px] border border-ui-border bg-ui-surface-low px-2.5 py-2">
+                <span class="text-[12px] font-medium text-ui-ink">
                   {dict().fontSizeLabel}
                 </span>
                 <div class="flex items-center gap-1">
@@ -681,11 +681,11 @@ export function App() {
                     id="fontDecBtn"
                     aria-label={dict().fontDecrease}
                     onClick={() => applyFontSize(fontSize() - 1)}
-                    class="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-ns-border bg-ns-surface font-mono text-[13px] font-bold text-ns-ink hover:bg-ns-surface-high"
+                    class="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-ui-border bg-ui-surface font-mono text-[13px] font-bold text-ui-ink hover:bg-ui-surface-high"
                   >
                     −
                   </button>
-                  <span class="min-w-[44px] text-center font-mono text-[11.5px] font-semibold text-ns-ink">
+                  <span class="min-w-[44px] text-center font-mono text-[11.5px] font-semibold text-ui-ink">
                     {fontSize()}px
                   </span>
                   <button
@@ -693,7 +693,7 @@ export function App() {
                     id="fontIncBtn"
                     aria-label={dict().fontIncrease}
                     onClick={() => applyFontSize(fontSize() + 1)}
-                    class="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-ns-border bg-ns-surface font-mono text-[13px] font-bold text-ns-ink hover:bg-ns-surface-high"
+                    class="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-ui-border bg-ui-surface font-mono text-[13px] font-bold text-ui-ink hover:bg-ui-surface-high"
                   >
                     +
                   </button>
@@ -701,7 +701,7 @@ export function App() {
                     type="button"
                     id="fontResetBtn"
                     onClick={() => applyFontSize(DEFAULT_TERMINAL_FONT_SIZE)}
-                    class="ml-0.5 cursor-pointer rounded-md border-0 bg-transparent px-1.5 py-1 font-[inherit] text-[11px] font-semibold text-ns-primary hover:bg-ns-primary-container/50"
+                    class="ml-0.5 cursor-pointer rounded-md border-0 bg-transparent px-1.5 py-1 font-[inherit] text-[11px] font-semibold text-ui-primary hover:bg-ui-primary-container/50"
                   >
                     {dict().fontReset}
                   </button>
@@ -712,7 +712,7 @@ export function App() {
                 <For each={shortcutItems()}>
                   {(item) => (
                     <div class="flex items-center justify-between gap-3">
-                      <span class="ns-truncate text-[11.5px] text-ns-muted">
+                      <span class="ns-truncate text-[11.5px] text-ui-muted">
                         {item.label}
                       </span>
                       <kbd class={kbdClass}>{item.keys}</kbd>
@@ -726,7 +726,7 @@ export function App() {
       </div>
 
       <div
-        class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-ns-surface"
+        class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-ui-surface"
         id="terminalStage"
       >
         <SplitTreeView

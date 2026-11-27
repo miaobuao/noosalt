@@ -503,7 +503,7 @@ export function App() {
   const renderShelfGrid = (
     items: Array<{ pkg: PackageSummary; highlightIndices?: number[] }>,
   ) => (
-    <div class="grid grid-cols-1 gap-x-5 gap-y-1 md:grid-cols-2">
+    <div class="grid grid-cols-1 gap-x-5 gap-y-1 md:grid-cols-2 min-[1040px]:grid-cols-3">
       <For each={items}>
         {(entry) => (
           <PackageCard
@@ -546,8 +546,8 @@ export function App() {
         }
       }}
     >
-      {/* Sticky Apple App Store / Google Play Header */}
-      <div class="ns-bar h-[56px] min-h-[56px] gap-3 bg-ns-surface/92 px-4 backdrop-blur-md sm:px-5 max-[560px]:h-[46px] max-[560px]:min-h-[46px] max-[560px]:gap-2 max-[560px]:px-3">
+      {/* Sticky Store Header aligned to shared --ui-bar-height */}
+      <div class="ns-bar gap-3 bg-ui-surface/92 px-4 backdrop-blur-md sm:px-5 max-[560px]:gap-2 max-[560px]:px-3">
         <div class="flex shrink-0 items-center gap-2.5 max-[560px]:hidden">
           <AppIcon
             appId={PKG_APP_STORE}
@@ -557,7 +557,7 @@ export function App() {
             class="shrink-0"
           />
           <span
-            class="text-[15px] font-bold tracking-[-0.015em] text-ns-ink"
+            class="text-[15px] font-bold tracking-[-0.015em] text-ui-ink"
             id="storeTitle"
           >
             {dict().title}
@@ -566,8 +566,8 @@ export function App() {
 
         {/* Center Fuzzy Search Bar */}
         <div class="flex min-w-0 flex-1 justify-center">
-          <div class="relative flex h-[34px] w-full max-w-[380px] items-center gap-2 rounded-full border border-ns-border bg-ns-surface-low px-3 transition duration-140 focus-within:border-ns-primary focus-within:bg-ns-surface focus-within:ring-2 focus-within:ring-ns-primary/15">
-            <SearchIcon size={14} class="shrink-0 text-ns-muted" />
+          <div class="relative flex h-[34px] w-full max-w-[380px] items-center gap-2 rounded-full border border-ui-border bg-ui-surface-low px-3 transition duration-140 focus-within:border-ui-primary focus-within:bg-ui-surface focus-within:ring-2 focus-within:ring-ui-primary/15">
+            <SearchIcon size={14} class="shrink-0 text-ui-muted" />
             <input
               ref={searchInputEl}
               id="storeSearchInput"
@@ -581,7 +581,7 @@ export function App() {
                 setQuery(e.currentTarget.value);
                 if (activeTab() !== "packages") setActiveTab("packages");
               }}
-              class="min-w-0 flex-1 border-0 bg-transparent font-[inherit] text-[13px] text-ns-ink outline-none placeholder:text-ns-muted"
+              class="min-w-0 flex-1 border-0 bg-transparent font-[inherit] text-[13px] text-ui-ink outline-none placeholder:text-ui-muted"
             />
             <Show when={query().length > 0}>
               <button
@@ -593,7 +593,7 @@ export function App() {
                   setQuery("");
                   searchInputEl?.focus();
                 }}
-                class="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-ns-surface-container text-ns-muted transition-colors hover:bg-ns-surface-highest hover:text-ns-ink"
+                class="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-ui-surface-container text-ui-muted transition-colors hover:bg-ui-surface-highest hover:text-ui-ink"
               >
                 <XIcon size={12} strokeWidth={2.2} />
               </button>
@@ -651,13 +651,13 @@ export function App() {
         id="packagesView"
         class="min-h-0 flex-1 flex-col overflow-y-auto px-5 py-5 sm:px-7 [&:not([hidden])]:flex"
       >
-        <div class="mx-auto flex w-full max-w-[1060px] flex-col gap-6">
+        <div class="mx-auto flex w-full max-w-[77.5rem] flex-col gap-6">
           <Show
             when={!isSearching()}
             fallback={
               <section class="flex flex-col gap-3">
                 <div class="flex items-center justify-between gap-3">
-                  <div class="text-[13px] font-semibold text-ns-muted">
+                  <div class="text-[13px] font-semibold text-ui-muted">
                     {dict().searchResults(searchResults().length, trimmedQuery())}
                   </div>
                   <NsButton
@@ -714,13 +714,13 @@ export function App() {
                         class={cn(
                           "inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border px-3.5 font-[inherit] text-[12.5px] font-semibold transition-colors duration-120",
                           active()
-                            ? "border-transparent bg-ns-secondary-container text-ns-on-secondary-container"
-                            : "border-ns-border bg-ns-surface text-ns-muted hover:bg-ns-surface-low hover:text-ns-ink",
+                            ? "border-transparent bg-ui-secondary-container text-ui-on-secondary-container"
+                            : "border-ui-border bg-ui-surface text-ui-muted hover:bg-ui-surface-low hover:text-ui-ink",
                         )}
                       >
                         <span>{chip.label}</span>
                         <Show when={chip.count !== undefined && chip.count > 0}>
-                          <span class="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-ns-primary px-1 text-[10px] font-bold text-ns-on-primary">
+                          <span class="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-ui-primary px-1 text-[10px] font-bold text-ui-on-primary">
                             {chip.count}
                           </span>
                         </Show>
@@ -777,20 +777,20 @@ export function App() {
             >
               {/* Space Spotlight */}
               <section class="flex flex-col gap-3">
-                <h2 class="m-0 text-[18px] font-bold tracking-[-0.02em] text-ns-ink">
+                <h2 class="m-0 text-[18px] font-bold tracking-[-0.02em] text-ui-ink">
                   {dict().featuredTitle}
                 </h2>
 
                 <Show
                   when={featuredSpacePkgs().length > 0}
                   fallback={
-                    <div class="flex items-center gap-3 rounded-[16px] border border-dashed border-ns-outline-variant bg-ns-surface-low/60 px-4 py-4">
-                      <span class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] bg-ns-primary-container text-ns-primary">
+                    <div class="flex items-center gap-3 rounded-[16px] border border-dashed border-ui-outline-variant bg-ui-surface-low/60 px-4 py-4">
+                      <span class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] bg-ui-primary-container text-ui-primary">
                         <PackageIcon size={18} />
                       </span>
-                      <div class="flex min-w-0 flex-wrap items-center gap-1.5 text-[13px] font-medium text-ns-ink">
+                      <div class="flex min-w-0 flex-wrap items-center gap-1.5 text-[13px] font-medium text-ui-ink">
                         <span>{dict().emptySpaceCtaTitle}</span>
-                        <code class="ns-mono rounded bg-ns-surface-container px-2 py-0.5 text-[12px] text-ns-muted">
+                        <code class="ns-mono rounded bg-ui-surface-container px-2 py-0.5 text-[12px] text-ui-muted">
                           /space/apps
                         </code>
                       </div>
@@ -817,7 +817,7 @@ export function App() {
               {/* More Space Apps when > 2 */}
               <Show when={moreSpacePkgs().length > 0}>
                 <section class="flex flex-col gap-2.5">
-                  <h2 class="m-0 text-[16px] font-bold tracking-[-0.015em] text-ns-ink">
+                  <h2 class="m-0 text-[16px] font-bold tracking-[-0.015em] text-ui-ink">
                     {dict().moreSpaceApps}
                   </h2>
                   {renderShelfGrid(moreSpacePkgs().map((pkg) => ({ pkg })))}
@@ -825,8 +825,8 @@ export function App() {
               </Show>
 
               {/* System Apps Shelf */}
-              <section class="flex flex-col gap-2.5 border-t border-ns-border/80 pt-5">
-                <h2 class="m-0 text-[17px] font-bold tracking-[-0.015em] text-ns-ink">
+              <section class="flex flex-col gap-2.5 border-t border-ui-border/80 pt-5">
+                <h2 class="m-0 text-[17px] font-bold tracking-[-0.015em] text-ui-ink">
                   {dict().systemPackages}
                 </h2>
                 {renderShelfGrid(sysPkgs().map((pkg) => ({ pkg })))}

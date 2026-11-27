@@ -113,9 +113,9 @@ export function ComposerBannerStack(props: {
     props.queuedPrompts.length > 0;
 
   const queueActionBtnCls =
-    "inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] border border-transparent bg-transparent p-0 font-[inherit] text-[11px] text-ns-muted transition hover:border-ag-rim hover:bg-ag-well hover:text-ns-ink";
+    "inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] border border-transparent bg-transparent p-0 font-[inherit] text-[11px] text-ui-muted transition hover:border-ag-rim hover:bg-ag-well hover:text-ui-ink";
   const statusCancelBtnCls =
-    "shrink-0 cursor-pointer rounded-md border border-ag-rim bg-ag-floating px-2 py-0.5 font-[inherit] text-[11px] font-semibold text-ns-muted transition hover:border-ag-rim-strong hover:text-ns-ink";
+    "shrink-0 cursor-pointer rounded-md border border-ag-rim bg-ag-floating px-2 py-0.5 font-[inherit] text-[11px] font-semibold text-ui-muted transition hover:border-ag-rim-strong hover:text-ui-ink";
 
   return (
     <Show when={hasAnyBanner()}>
@@ -151,7 +151,7 @@ export function ComposerBannerStack(props: {
             data-testid="active-subagents-strip"
           >
             <div class="flex items-center justify-between gap-2">
-              <div class="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-ns-ink">
+              <div class="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-ui-ink">
                 <LayersIcon size={12} />
                 <span>
                   {props.t().runningSubagentsCount(props.runningSubagents.length)}
@@ -160,7 +160,7 @@ export function ComposerBannerStack(props: {
               <Show when={props.runningSubagents.length > 1}>
                 <button
                   type="button"
-                  class="shrink-0 cursor-pointer rounded-md border-none bg-transparent px-1.5 py-0.5 font-[inherit] text-[11px] font-semibold text-ns-error hover:bg-ns-error/12"
+                  class="shrink-0 cursor-pointer rounded-md border-none bg-transparent px-1.5 py-0.5 font-[inherit] text-[11px] font-semibold text-ui-error hover:bg-ui-error/12"
                   onClick={props.onCancelAllSubagents}
                 >
                   {props.t().cancelAllSubagents}
@@ -176,14 +176,14 @@ export function ComposerBannerStack(props: {
                   >
                     <button
                       type="button"
-                      class="inline-flex min-w-0 cursor-pointer items-center gap-1.5 border-none bg-transparent p-0 font-[inherit] text-ns-ink hover:text-ns-primary"
+                      class="inline-flex min-w-0 cursor-pointer items-center gap-1.5 border-none bg-transparent p-0 font-[inherit] text-ui-ink hover:text-ui-primary"
                       onClick={() => props.onOpenSubagentThread(sub.childThreadId)}
                     >
-                      <span class="ag-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-ns-primary" />
+                      <span class="ag-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-ui-primary" />
                       <span class="max-w-[160px] truncate font-medium">
                         {sub.title}
                       </span>
-                      <span class="shrink-0 rounded-full bg-ns-primary-container px-1.5 py-px text-[10px] font-semibold text-ns-on-primary-container">
+                      <span class="shrink-0 rounded-full bg-ui-primary-container px-1.5 py-px text-[10px] font-semibold text-ui-on-primary-container">
                         {sub.hasPendingRequest
                           ? props.t().waitingBadge
                           : sub.policy.runtimeMode}
@@ -192,7 +192,7 @@ export function ComposerBannerStack(props: {
                     </button>
                     <button
                       type="button"
-                      class="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border-none bg-transparent text-ns-muted hover:bg-ns-error/14 hover:text-ns-error"
+                      class="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border-none bg-transparent text-ui-muted hover:bg-ui-error/14 hover:text-ui-error"
                       title={props.t().stopSubagent}
                       aria-label={props.t().stopSubagent}
                       onClick={() => props.onCancelSubagent(sub.taskId)}
@@ -210,7 +210,7 @@ export function ComposerBannerStack(props: {
           {(approval) => (
             <div class="w-full">
               <Show when={props.pendingChildApprovals.length > 1}>
-                <div class="mb-1 flex items-center gap-1.5 px-1 text-[11px] font-semibold text-ns-primary">
+                <div class="mb-1 flex items-center gap-1.5 px-1 text-[11px] font-semibold text-ui-primary">
                   <span>{props.t().pendingApprovalJump}:</span>
                   <span>{childToolName()}</span>
                 </div>
@@ -244,7 +244,7 @@ export function ComposerBannerStack(props: {
         </Show>
 
         <Show when={props.hasHiddenMainApproval && props.mainPendingApproval}>
-          <div class="flex w-full items-center justify-between gap-2 rounded-[10px] border border-ns-primary/42 bg-ns-primary/10 px-2.5 py-1.5 font-[inherit] text-[12px] font-semibold text-ns-primary shadow-[var(--ag-shadow-xs)]">
+          <div class="flex w-full items-center justify-between gap-2 rounded-[10px] border border-ui-primary/42 bg-ui-primary/10 px-2.5 py-1.5 font-[inherit] text-[12px] font-semibold text-ui-primary shadow-[var(--ag-shadow-xs)]">
             <span>
               {props.t().pendingApprovalJump}:{" "}
               <strong>{mainToolName()}</strong>
@@ -262,7 +262,7 @@ export function ComposerBannerStack(props: {
         <Show when={props.retryStatus}>
           {(rs) => (
             <div
-              class="flex w-full items-center justify-between gap-2 rounded-[10px] border border-ag-rim bg-ag-card/94 px-2.5 py-1.5 font-[inherit] text-[12px] text-ns-ink shadow-[var(--ag-shadow-xs)]"
+              class="flex w-full items-center justify-between gap-2 rounded-[10px] border border-ag-rim bg-ag-card/94 px-2.5 py-1.5 font-[inherit] text-[12px] text-ui-ink shadow-[var(--ag-shadow-xs)]"
               data-testid="agent-retry-status"
             >
               <span>
@@ -285,7 +285,7 @@ export function ComposerBannerStack(props: {
 
         <Show when={props.isCompacting}>
           <div
-            class="flex w-full items-center justify-between gap-2 rounded-[10px] border border-ag-rim bg-ag-card/94 px-2.5 py-1.5 font-[inherit] text-[12px] text-ns-ink shadow-[var(--ag-shadow-xs)]"
+            class="flex w-full items-center justify-between gap-2 rounded-[10px] border border-ag-rim bg-ag-card/94 px-2.5 py-1.5 font-[inherit] text-[12px] text-ui-ink shadow-[var(--ag-shadow-xs)]"
             data-testid="agent-compacting-status"
           >
             <span>{props.t().compactingStatus}</span>
@@ -304,7 +304,7 @@ export function ComposerBannerStack(props: {
             <For each={props.extensionStatuses}>
               {(st) => (
                 <span
-                  class="inline-flex items-center rounded-full border border-ns-border/80 bg-ns-surface-high px-2 py-0.5 font-mono text-[10.5px] font-semibold text-ns-muted"
+                  class="inline-flex items-center rounded-full border border-ui-border/80 bg-ui-surface-high px-2 py-0.5 font-mono text-[10.5px] font-semibold text-ui-muted"
                   title={st.key}
                 >
                   {st.text}
@@ -327,7 +327,7 @@ export function ComposerBannerStack(props: {
                 <div class="inline-flex items-center gap-1.5">
                   <button
                     type="button"
-                    class="inline-flex h-7 cursor-pointer items-center justify-center gap-[5px] rounded-lg border border-transparent bg-ns-primary px-3 font-[inherit] text-[12px] font-semibold whitespace-nowrap text-ns-on-primary transition hover:brightness-106"
+                    class="inline-flex h-7 cursor-pointer items-center justify-center gap-[5px] rounded-lg border border-transparent bg-ui-primary px-3 font-[inherit] text-[12px] font-semibold whitespace-nowrap text-ui-on-primary transition hover:brightness-106"
                     data-testid="resume-held-queue-btn"
                     onClick={props.onResumeHeldQueue}
                   >
@@ -347,22 +347,22 @@ export function ComposerBannerStack(props: {
             <For each={props.queuedPrompts}>
               {(q, idx) => (
                 <div
-                  class="flex items-center gap-[7px] rounded-[9px] border border-ns-border/85 bg-ns-surface-low px-[9px] py-[5px] text-[12px]"
+                  class="flex items-center gap-[7px] rounded-[9px] border border-ui-border/85 bg-ui-surface-low px-[9px] py-[5px] text-[12px]"
                   data-testid={`queue-item-${q.id}`}
                 >
                   <button
                     type="button"
                     class={`shrink-0 cursor-pointer rounded-full border-none px-[7px] py-0.5 font-[inherit] text-[10.5px] font-bold ${
                       q.kind === "steer"
-                        ? "bg-ns-primary-container text-ns-on-primary-container"
-                        : "bg-ns-secondary-container text-ns-on-secondary-container"
+                        ? "bg-ui-primary-container text-ui-on-primary-container"
+                        : "bg-ui-secondary-container text-ui-on-secondary-container"
                     }`}
                     title={props.t().toggleQueueKind}
                     onClick={() => props.onToggleQueueKind(q.id)}
                   >
                     {q.kind === "steer" ? props.t().steer : props.t().queueFollowUp}
                   </button>
-                  <span class="min-w-0 flex-1 truncate text-ns-ink">
+                  <span class="min-w-0 flex-1 truncate text-ui-ink">
                     {q.text}
                   </span>
                   <div class="ml-auto inline-flex items-center gap-1">
@@ -433,7 +433,7 @@ export function ComposerBannerStack(props: {
                 const closeBtn = (
                   <button
                     type="button"
-                    class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-ns-muted transition hover:bg-ns-ink/8 hover:text-ns-ink"
+                    class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-ui-muted transition hover:bg-ui-ink/8 hover:text-ui-ink"
                     aria-label={props.t().dismissLabel}
                     title={props.t().dismissLabel}
                     onClick={props.onDismissCommandCard}
@@ -446,10 +446,10 @@ export function ComposerBannerStack(props: {
                   return (
                     <>
                       <div class="flex items-center justify-between gap-2 border-b border-ag-rim/70 px-3 py-2">
-                        <div class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-ns-ink">
-                          <SparklesIcon size={13} class="text-ns-primary" />
+                        <div class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-ui-ink">
+                          <SparklesIcon size={13} class="text-ui-primary" />
                           <span>{props.t().cardSkillsTitle}</span>
-                          <span class="rounded-full bg-ns-ink/[0.07] px-1.5 py-px font-mono text-[10.5px] font-medium text-ns-muted">
+                          <span class="rounded-full bg-ui-ink/[0.07] px-1.5 py-px font-mono text-[10.5px] font-medium text-ui-muted">
                             {c.skills.length}
                           </span>
                         </div>
@@ -458,7 +458,7 @@ export function ComposerBannerStack(props: {
                       <Show
                         when={c.skills.length > 0}
                         fallback={
-                          <div class="px-3 py-3 text-[12px] text-ns-muted">
+                          <div class="px-3 py-3 text-[12px] text-ui-muted">
                             {props.t().cardSkillsEmpty}
                           </div>
                         }
@@ -468,25 +468,25 @@ export function ComposerBannerStack(props: {
                             {(skill) => (
                               <button
                                 type="button"
-                                class="group flex w-full cursor-pointer items-start justify-between gap-2.5 rounded-lg border-none bg-transparent px-2.5 py-1.5 text-left transition hover:bg-ns-ink/[0.06]"
+                                class="group flex w-full cursor-pointer items-start justify-between gap-2.5 rounded-lg border-none bg-transparent px-2.5 py-1.5 text-left transition hover:bg-ui-ink/[0.06]"
                                 onClick={() => props.onSelectSkillFromCard(skill.name)}
                               >
                                 <div class="flex min-w-0 flex-1 flex-col gap-0.5">
                                   <div class="flex items-center gap-1.5">
-                                    <span class="font-mono text-[12px] font-semibold text-ns-ink group-hover:text-ns-primary">
+                                    <span class="font-mono text-[12px] font-semibold text-ui-ink group-hover:text-ui-primary">
                                       /skill:{skill.name}
                                     </span>
-                                    <span class="rounded-full bg-ns-ink/[0.07] px-1.5 py-px text-[10px] font-medium text-ns-muted">
+                                    <span class="rounded-full bg-ui-ink/[0.07] px-1.5 py-px text-[10px] font-medium text-ui-muted">
                                       {skillSourceLabel(skill.source)}
                                     </span>
                                   </div>
                                   <Show when={skill.description}>
-                                    <span class="line-clamp-2 text-[11.5px] leading-[1.4] text-ns-muted">
+                                    <span class="line-clamp-2 text-[11.5px] leading-[1.4] text-ui-muted">
                                       {skill.description}
                                     </span>
                                   </Show>
                                 </div>
-                                <span class="shrink-0 pt-0.5 text-[11px] font-medium text-ns-primary opacity-0 transition group-hover:opacity-100">
+                                <span class="shrink-0 pt-0.5 text-[11px] font-medium text-ui-primary opacity-0 transition group-hover:opacity-100">
                                   {props.t().cardSkillsClickHint}
                                 </span>
                               </button>
@@ -502,17 +502,17 @@ export function ComposerBannerStack(props: {
                   return (
                     <>
                       <div class="flex items-center justify-between gap-2 border-b border-ag-rim/70 px-3 py-2">
-                        <div class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-ns-ink">
-                          <PlugIcon size={13} class="text-ns-primary" />
+                        <div class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-ui-ink">
+                          <PlugIcon size={13} class="text-ui-primary" />
                           <span>{props.t().cardMcpTitle}</span>
-                          <span class="rounded-full bg-ns-ink/[0.07] px-1.5 py-px font-mono text-[10.5px] font-medium text-ns-muted">
+                          <span class="rounded-full bg-ui-ink/[0.07] px-1.5 py-px font-mono text-[10.5px] font-medium text-ui-muted">
                             {c.servers.length}
                           </span>
                         </div>
                         <div class="inline-flex items-center gap-1.5">
                           <button
                             type="button"
-                            class="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-ag-rim-strong bg-ag-card px-2 font-[inherit] text-[11px] font-semibold text-ns-ink transition hover:border-ns-primary/45 hover:text-ns-primary"
+                            class="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-ag-rim-strong bg-ag-card px-2 font-[inherit] text-[11px] font-semibold text-ui-ink transition hover:border-ui-primary/45 hover:text-ui-primary"
                             data-testid="agent-mcp-card-manage-btn"
                             onClick={props.onOpenMcpSettings}
                           >
@@ -525,7 +525,7 @@ export function ComposerBannerStack(props: {
                       <Show
                         when={c.servers.length > 0}
                         fallback={
-                          <div class="px-3 py-3 text-[12px] text-ns-muted">
+                          <div class="px-3 py-3 text-[12px] text-ui-muted">
                             {props.t().cardMcpEmpty}
                           </div>
                         }
@@ -535,14 +535,14 @@ export function ComposerBannerStack(props: {
                             {(srv) => (
                               <div class="flex items-center justify-between gap-2 rounded-lg border border-ag-rim/70 bg-ag-well/70 px-2.5 py-1.5">
                                 <div class="flex min-w-0 flex-1 flex-col">
-                                  <span class="truncate text-[12px] font-semibold text-ns-ink">
+                                  <span class="truncate text-[12px] font-semibold text-ui-ink">
                                     {srv.name}
                                   </span>
-                                  <span class="truncate font-mono text-[11px] text-ns-muted">
+                                  <span class="truncate font-mono text-[11px] text-ui-muted">
                                     {srv.url}
                                   </span>
                                 </div>
-                                <span class="shrink-0 rounded-full bg-ns-primary/12 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-ns-primary">
+                                <span class="shrink-0 rounded-full bg-ui-primary/12 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-ui-primary">
                                   {props.t().cardMcpToolsCount(srv.toolCount)}
                                 </span>
                               </div>
@@ -558,8 +558,8 @@ export function ComposerBannerStack(props: {
                   return (
                     <>
                       <div class="flex items-center justify-between gap-2 border-b border-ag-rim/70 px-3 py-2">
-                        <div class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-ns-ink">
-                          <ZapIcon size={13} class="text-ns-primary" />
+                        <div class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-ui-ink">
+                          <ZapIcon size={13} class="text-ui-primary" />
                           <span>{props.t().cardSpeedTitle}</span>
                         </div>
                         {closeBtn}
@@ -567,7 +567,7 @@ export function ComposerBannerStack(props: {
                       <Show
                         when={c.turns > 0 && c.last}
                         fallback={
-                          <div class="px-3 py-3 text-[12px] text-ns-muted">
+                          <div class="px-3 py-3 text-[12px] text-ui-muted">
                             {props.t().cardSpeedEmpty}
                           </div>
                         }
@@ -575,29 +575,29 @@ export function ComposerBannerStack(props: {
                         <div class="flex flex-col gap-2 p-2.5">
                           <div class="grid grid-cols-2 gap-2">
                             <div class="rounded-lg border border-ag-rim/70 bg-ag-well/70 px-2.5 py-1.5">
-                              <div class="text-[10.5px] font-medium text-ns-muted">
+                              <div class="text-[10.5px] font-medium text-ui-muted">
                                 {props.t().cardSpeedLastTurn}
                               </div>
-                              <div class="mt-0.5 font-mono text-[12.5px] font-semibold text-ns-ink">
+                              <div class="mt-0.5 font-mono text-[12.5px] font-semibold text-ui-ink">
                                 {c.last!.tokPerSec} tok/s
                               </div>
-                              <div class="font-mono text-[11px] text-ns-muted">
+                              <div class="font-mono text-[11px] text-ui-muted">
                                 TTFT {formatDurationCompact(c.last!.ttftMs)}
                               </div>
                             </div>
                             <div class="rounded-lg border border-ag-rim/70 bg-ag-well/70 px-2.5 py-1.5">
-                              <div class="text-[10.5px] font-medium text-ns-muted">
+                              <div class="text-[10.5px] font-medium text-ui-muted">
                                 {props.t().cardSpeedSessionAvg}
                               </div>
-                              <div class="mt-0.5 font-mono text-[12.5px] font-semibold text-ns-ink">
+                              <div class="mt-0.5 font-mono text-[12.5px] font-semibold text-ui-ink">
                                 {c.avgTokPerSec ?? c.last!.tokPerSec} tok/s
                               </div>
-                              <div class="font-mono text-[11px] text-ns-muted">
+                              <div class="font-mono text-[11px] text-ui-muted">
                                 TTFT {formatDurationCompact(c.avgTtftMs ?? c.last!.ttftMs)}
                               </div>
                             </div>
                           </div>
-                          <div class="px-0.5 text-[11px] text-ns-muted">
+                          <div class="px-0.5 text-[11px] text-ui-muted">
                             {props.t().cardSpeedTurnsSummary(
                               c.turns,
                               c.totalOutputTokens ?? c.last!.outputTokens,
@@ -612,14 +612,14 @@ export function ComposerBannerStack(props: {
                 return (
                   <>
                     <div class="flex items-center justify-between gap-2 border-b border-ag-rim/70 px-3 py-2">
-                      <div class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-ns-ink">
-                        <FileTextIcon size={13} class="text-ns-primary" />
+                      <div class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-ui-ink">
+                        <FileTextIcon size={13} class="text-ui-primary" />
                         <span>{props.t().cardPlanStatusTitle}</span>
                         <span
                           class={`rounded-full px-2 py-px text-[10.5px] font-semibold ${
                             c.mode === "plan"
-                              ? "bg-ns-primary/14 text-ns-primary"
-                              : "bg-ns-ink/[0.07] text-ns-muted"
+                              ? "bg-ui-primary/14 text-ui-primary"
+                              : "bg-ui-ink/[0.07] text-ui-muted"
                           }`}
                         >
                           {c.mode === "plan"
@@ -629,17 +629,17 @@ export function ComposerBannerStack(props: {
                       </div>
                       {closeBtn}
                     </div>
-                    <div class="px-3 py-2.5 text-[12px] text-ns-muted">
+                    <div class="px-3 py-2.5 text-[12px] text-ui-muted">
                       <Show
                         when={c.activePlan}
                         fallback={<span>{props.t().cardPlanNone}</span>}
                       >
                         {(plan) => (
                           <div class="flex items-center justify-between gap-2">
-                            <span class="truncate font-medium text-ns-ink">
+                            <span class="truncate font-medium text-ui-ink">
                               {plan().title}
                             </span>
-                            <span class="shrink-0 rounded-full border border-ag-rim bg-ag-well px-2 py-0.5 text-[10.5px] font-semibold text-ns-muted">
+                            <span class="shrink-0 rounded-full border border-ag-rim bg-ag-well px-2 py-0.5 text-[10.5px] font-semibold text-ui-muted">
                               {plan().status === "approved"
                                 ? props.t().planApprovedBadge
                                 : props.t().planProposedBadge}
@@ -661,7 +661,7 @@ export function ComposerBannerStack(props: {
               class={`ag-fade-up flex w-full items-center justify-between gap-2 rounded-[11px] border px-3 py-1.5 text-[12px] shadow-[var(--ag-shadow-xs)] backdrop-blur-md ${
                 notice().level === "warn"
                   ? "border-amber-500/38 bg-amber-500/12 text-amber-800 dark:text-amber-300"
-                  : "border-ag-rim-strong bg-[var(--ag-popover-glass-bg)] text-ns-ink"
+                  : "border-ag-rim-strong bg-[var(--ag-popover-glass-bg)] text-ui-ink"
               }`}
               data-testid="agent-info-notice"
               onMouseEnter={props.onPauseNotice}
@@ -673,7 +673,7 @@ export function ComposerBannerStack(props: {
                   fallback={
                     <CheckCircleIcon
                       size={13}
-                      class="shrink-0 text-ns-primary"
+                      class="shrink-0 text-ui-primary"
                     />
                   }
                 >
@@ -685,7 +685,7 @@ export function ComposerBannerStack(props: {
               </div>
               <button
                 type="button"
-                class="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-current opacity-65 transition hover:bg-ns-ink/8 hover:opacity-100"
+                class="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-current opacity-65 transition hover:bg-ui-ink/8 hover:opacity-100"
                 aria-label={props.t().dismissLabel}
                 onClick={props.onDismissNotice}
               >
@@ -698,7 +698,7 @@ export function ComposerBannerStack(props: {
         <Show when={props.errorBanner}>
           {(err) => (
             <div
-              class="ag-fade-up flex w-full items-center justify-between gap-2 rounded-[11px] border border-ns-error/35 bg-ns-error-container/95 px-3 py-2 text-[12px] font-medium text-ns-on-error-container shadow-[var(--ag-shadow-xs)] backdrop-blur-md"
+              class="ag-fade-up flex w-full items-center justify-between gap-2 rounded-[11px] border border-ui-error/35 bg-ui-error-container/95 px-3 py-2 text-[12px] font-medium text-ui-on-error-container shadow-[var(--ag-shadow-xs)] backdrop-blur-md"
               data-testid="agent-error-banner"
             >
               <div class="inline-flex min-w-0 items-center gap-2">

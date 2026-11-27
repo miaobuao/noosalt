@@ -22,15 +22,15 @@ export type SyntheticCardItem = Exclude<
 >;
 
 const ROLE_TAG_CLS =
-  "inline-flex shrink-0 items-center gap-[5px] rounded-[5px] bg-ns-ink/[0.07] px-[5px] py-px text-[10px] font-semibold text-ns-muted";
+  "inline-flex shrink-0 items-center gap-[5px] rounded-[5px] bg-ui-ink/[0.07] px-[5px] py-px text-[10px] font-semibold text-ui-muted";
 const OPEN_THREAD_BTN_CLS =
-  "inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ns-primary/30 bg-ns-primary/9 px-[7px] font-[inherit] text-[10.5px] font-semibold text-ns-primary transition hover:border-ns-primary/50 hover:bg-ns-primary/16";
+  "inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ui-primary/30 bg-ui-primary/9 px-[7px] font-[inherit] text-[10.5px] font-semibold text-ui-primary transition hover:border-ui-primary/50 hover:bg-ui-primary/16";
 const CARD_HEAD_CLS =
   "flex items-center justify-between gap-2 bg-ag-canvas/65 px-2.5 py-[7px]";
 const CARD_BODY_CLS =
   "border-t border-ag-rim px-[11px] pt-2 pb-2.5 text-[12.5px]";
 const TOGGLE_CLS =
-  "min-w-0 flex-1 items-center gap-1.5 text-[12px] font-semibold text-ns-ink";
+  "min-w-0 flex-1 items-center gap-1.5 text-[12px] font-semibold text-ui-ink";
 
 export function SyntheticEnvelopeCard(props: {
   item: SyntheticCardItem;
@@ -51,7 +51,7 @@ export function SyntheticEnvelopeCard(props: {
         data-testid="synthetic-delegated-task-card"
       >
         <div class={CARD_HEAD_CLS}>
-          <div class="flex items-center gap-1.5 text-[12px] font-semibold text-ns-ink">
+          <div class="flex items-center gap-1.5 text-[12px] font-semibold text-ui-ink">
             <LayersIcon size={13} />
             <span class="shrink-0">{props.t().delegatedTaskLabel}</span>
             <span class={ROLE_TAG_CLS}>{env.runtimeMode}</span>
@@ -88,7 +88,7 @@ export function SyntheticEnvelopeCard(props: {
         open={expanded()}
         onOpenChange={setExpanded}
         class={`w-full overflow-hidden rounded-xl border bg-ag-card ${
-          isErr ? "border-ns-error/45" : "border-ag-rim"
+          isErr ? "border-ui-error/45" : "border-ag-rim"
         }`}
         data-testid="synthetic-delegated-completed-card"
       >
@@ -96,12 +96,12 @@ export function SyntheticEnvelopeCard(props: {
           <NsCollapsibleTrigger class={TOGGLE_CLS}>
             <span
               class={`h-[7px] w-[7px] shrink-0 rounded-full ${
-                isErr ? "bg-ns-error" : "bg-ns-success"
+                isErr ? "bg-ui-error" : "bg-ui-success"
               }`}
             />
             <span class="shrink-0">{props.t().subagentCompletedLabel}</span>
             <Show when={env.title}>
-              <span class="truncate font-medium text-ns-muted">{env.title}</span>
+              <span class="truncate font-medium text-ui-muted">{env.title}</span>
             </Show>
             <span class={ROLE_TAG_CLS}>{env.runtimeMode}</span>
             {expanded() ? (
@@ -150,7 +150,7 @@ export function SyntheticEnvelopeCard(props: {
             <Columns2Icon size={12} />
             <span class="shrink-0">{props.t().sideChatSeedLabel}</span>
             <Show when={env.parentTitle}>
-              <span class="truncate font-medium text-ns-muted">
+              <span class="truncate font-medium text-ui-muted">
                 {env.parentTitle}
               </span>
             </Show>
@@ -285,7 +285,7 @@ export function SkillEnvelopePill(props: {
       onOpenChange={setOpen}
       class="flex flex-col gap-[5px]"
     >
-      <NsCollapsibleTrigger class="w-auto self-start rounded-full border border-ns-primary/30 bg-ns-primary/10 px-2 py-0.5 text-[11px] font-semibold text-ns-primary">
+      <NsCollapsibleTrigger class="w-auto self-start rounded-full border border-ui-primary/30 bg-ui-primary/10 px-2 py-0.5 text-[11px] font-semibold text-ui-primary">
         <SparklesIcon size={11} />
         <span>
           {props.t().skillLabel}: {props.name}

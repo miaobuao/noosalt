@@ -171,7 +171,7 @@ export function ContextMenu(props: ContextMenuProps) {
         }}
       />
       <NsDropdownMenuContent
-        class="flex min-w-[min(188px,calc(100vw-16px))] max-w-[calc(100vw-16px)] flex-col gap-0.5 rounded-ns-md border border-ns-border bg-ns-surface-high/94 p-1.5 shadow-[0_12px_32px_rgba(15,23,42,0.22)] backdrop-blur-[16px]"
+        class="flex min-w-[min(188px,calc(100vw-16px))] max-w-[calc(100vw-16px)] flex-col gap-0.5 rounded-ui-md border border-ui-border bg-ui-surface-high/94 p-1.5 shadow-[0_12px_32px_rgba(15,23,42,0.22)] backdrop-blur-[16px]"
         onCloseAutoFocus={(e) => e.preventDefault()}
       >
         <For each={actions()}>
@@ -181,10 +181,10 @@ export function ContextMenu(props: ContextMenuProps) {
             ) : (
               <NsDropdownMenuItem
                 class={cn(
-                  "rounded-ns-xs px-2.5 py-[7px] text-[13px] font-medium",
+                  "rounded-ui-xs px-2.5 py-[7px] text-[13px] font-medium",
                   entry.danger
-                    ? "text-ns-error data-[highlighted]:bg-ns-error-container data-[highlighted]:text-ns-on-error-container"
-                    : "text-ns-ink data-[highlighted]:bg-ns-secondary-container data-[highlighted]:text-ns-on-secondary-container",
+                    ? "text-ui-error data-[highlighted]:bg-ui-error-container data-[highlighted]:text-ui-on-error-container"
+                    : "text-ui-ink data-[highlighted]:bg-ui-secondary-container data-[highlighted]:text-ui-on-secondary-container",
                 )}
                 onSelect={() => {
                   props.onDismiss();

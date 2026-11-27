@@ -41,12 +41,12 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
   };
 
   const iconBtnCls =
-    "inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-transparent bg-transparent text-ns-muted transition hover:bg-ns-surface-low hover:text-ns-ink";
+    "inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-ui-control border border-transparent bg-transparent text-ui-muted transition hover:bg-ui-surface-low hover:text-ui-ink";
 
   return (
     <>
       <header
-        class={`relative z-30 flex h-[38px] shrink-0 items-center justify-between gap-2 border-b border-ag-rim/55 bg-ag-chat/92 px-4 backdrop-blur-md${
+        class={`relative z-30 flex h-[var(--ui-bar-height)] shrink-0 items-center justify-between gap-2 border-b border-ag-rim/55 bg-ag-chat/92 px-4 backdrop-blur-md${
           isSubagent()
             ? ""
             : " after:pointer-events-none after:absolute after:inset-x-0 after:top-full after:h-3.5 after:bg-gradient-to-b after:from-ag-chat after:to-transparent"
@@ -76,7 +76,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
                   when={editingTitle()}
                   fallback={
                     <span
-                      class="inline-block min-w-0 truncate py-[3px] text-[12px] leading-[1.2] font-medium text-ns-muted"
+                      class="inline-block min-w-0 truncate py-[3px] text-[12px] leading-[1.2] font-medium text-ui-muted"
                       data-testid="agent-toolbar-title"
                       title={thread().title || t().untitledSession}
                       onDblClick={() => {
@@ -90,7 +90,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
                 >
                   <input
                     type="text"
-                    class="thread-rename-input h-[22px] max-w-[240px] min-w-0 flex-1 rounded-[5px] border border-ns-primary bg-ag-card px-1.5 font-[inherit] text-[12px] text-ns-ink outline-none"
+                    class="thread-rename-input h-[22px] max-w-[240px] min-w-0 flex-1 rounded-[5px] border border-ui-primary bg-ag-card px-1.5 font-[inherit] text-[12px] text-ui-ink outline-none"
                     value={draftTitle()}
                     ref={(el) =>
                       queueMicrotask(() => {
@@ -135,13 +135,13 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
               >
                 <NsPopoverTrigger
                   type="button"
-                  class="inline-flex h-[26px] max-w-full min-w-0 cursor-pointer items-center gap-[5px] rounded-[7px] border border-transparent bg-transparent px-1.5 font-[inherit] text-[12px] font-medium text-ns-muted transition hover:bg-ns-ink/5 hover:text-ns-ink"
+                  class="inline-flex h-8 max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-ui-control border border-transparent bg-transparent px-2 font-[inherit] text-[0.8125rem] font-medium text-ui-muted transition hover:bg-ui-ink/5 hover:text-ui-ink"
                   data-testid="agent-sessions-btn"
                 >
                   <span class="inline-block min-w-0 truncate py-[3px] leading-[1.2]">
                     {thread().title || t().untitledSession}
                   </span>
-                  <span class="inline-flex shrink-0 items-center text-ns-muted">
+                  <span class="inline-flex shrink-0 items-center text-ui-muted">
                     <ChevronDownIcon size={12} />
                   </span>
                 </NsPopoverTrigger>
@@ -223,8 +223,8 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
               type="button"
               class={`inline-flex h-[21px] cursor-pointer items-center justify-center gap-1 rounded-full border px-2 font-[inherit] text-[10.5px] leading-none font-semibold transition ${
                 s().currentRuntimeMode() === "auto"
-                  ? "border-ns-primary/35 bg-ns-primary/12 text-ns-primary hover:bg-ns-primary/18"
-                  : "border-ag-rim-strong bg-ns-ink/[0.06] text-ns-muted hover:bg-ns-ink/10 hover:text-ns-ink"
+                  ? "border-ui-primary/35 bg-ui-primary/12 text-ui-primary hover:bg-ui-primary/18"
+                  : "border-ag-rim-strong bg-ui-ink/[0.06] text-ui-muted hover:bg-ui-ink/10 hover:text-ui-ink"
               }`}
               data-testid="agent-runtime-mode-pill"
               title={`${runtimeLabel()} — ${t().runtimeModeTooltip}`}
@@ -245,7 +245,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
           <NsTooltip label={t().searchAction}>
             <button
               type="button"
-              class="inline-flex h-6 cursor-pointer items-center gap-[5px] rounded-[7px] border border-ag-rim bg-ag-card/85 px-[7px] font-[inherit] text-[11px] leading-none text-ns-muted transition hover:border-ag-rim-strong hover:bg-ag-floating hover:text-ns-ink"
+              class="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-ui-control border border-ag-rim bg-ag-card/85 px-2.5 font-[inherit] text-[0.75rem] leading-none text-ui-muted transition hover:border-ag-rim-strong hover:bg-ag-floating hover:text-ui-ink"
               data-testid="agent-cmd-palette-btn"
               title={t().searchAction}
               aria-label={t().searchAction}
@@ -255,7 +255,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
               }}
             >
               <SearchIcon size={12} />
-              <kbd class="font-mono text-[10px] leading-none text-ns-muted">⌘K</kbd>
+              <kbd class="font-mono text-[10px] leading-none text-ui-muted">⌘K</kbd>
             </button>
           </NsTooltip>
 
@@ -293,17 +293,17 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
               >
                 <span class="inline-flex items-center gap-2">
                   {s().storageMode() === "home" ? (
-                    <LockIcon size={13} class="text-ns-success" />
+                    <LockIcon size={13} class="text-ui-success" />
                   ) : (
-                    <HardDriveIcon size={13} class="text-ns-muted" />
+                    <HardDriveIcon size={13} class="text-ui-muted" />
                   )}
                   <span>{s().isZhLocale() ? "会话存储" : "Storage"}</span>
                 </span>
                 <span
                   class={`inline-flex h-[18px] items-center justify-center rounded-full px-1.5 font-mono text-[10.5px] leading-none font-semibold ${
                     s().storageMode() === "home"
-                      ? "bg-ns-success/14 text-ns-success"
-                      : "bg-ns-ink/[0.08] text-ns-muted"
+                      ? "bg-ui-success/14 text-ui-success"
+                      : "bg-ui-ink/[0.08] text-ui-muted"
                   }`}
                 >
                   <span class="ag-cap-center">
@@ -329,8 +329,8 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
                 <span
                   class={`inline-flex h-[18px] items-center justify-center rounded-full px-1.5 font-mono text-[10.5px] leading-none font-semibold ${
                     s().currentRuntimeMode() === "auto"
-                      ? "bg-ns-primary/14 text-ns-primary"
-                      : "bg-ns-ink/[0.08] text-ns-muted"
+                      ? "bg-ui-primary/14 text-ui-primary"
+                      : "bg-ui-ink/[0.08] text-ui-muted"
                   }`}
                 >
                   <span class="ag-cap-center">{runtimeLabel()}</span>
@@ -371,7 +371,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
             <div class="flex min-w-0 items-center gap-2">
               <button
                 type="button"
-                class="inline-flex h-6 cursor-pointer items-center gap-[5px] rounded-[7px] border border-ag-rim bg-ag-card px-2 font-[inherit] text-[11.5px] font-medium text-ns-ink transition hover:border-ag-rim-strong hover:bg-ag-floating"
+                class="inline-flex h-6 cursor-pointer items-center gap-[5px] rounded-[7px] border border-ag-rim bg-ag-card px-2 font-[inherit] text-[11.5px] font-medium text-ui-ink transition hover:border-ag-rim-strong hover:bg-ag-floating"
                 data-testid="agent-back-to-parent-btn"
                 onClick={() => void s().openThreadById(parentId())}
               >
@@ -381,14 +381,14 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
               <Show when={s().currentParentSummary()?.title}>
                 {(ptitle) => (
                   <span
-                    class="max-w-[min(220px,45vw)] truncate text-[11.5px] text-ns-muted"
+                    class="max-w-[min(220px,45vw)] truncate text-[11.5px] text-ui-muted"
                     title={ptitle()}
                   >
                     {ptitle()}
                   </span>
                 )}
               </Show>
-              <span class="inline-flex h-[18px] shrink-0 items-center justify-center gap-[5px] rounded-[5px] bg-ns-ink/[0.07] px-1.5 text-[10px] leading-none font-semibold text-ns-muted">
+              <span class="inline-flex h-[18px] shrink-0 items-center justify-center gap-[5px] rounded-[5px] bg-ui-ink/[0.07] px-1.5 text-[10px] leading-none font-semibold text-ui-muted">
                 <span class="ag-cap-center">
                   {s().currentRuntimeMode() === "read-only"
                     ? `${t().subagentBadge} · ${t().runtimeModeReadOnly}`
@@ -397,8 +397,8 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
               </span>
             </div>
             <Show when={s().runningThreadIds().has(thread().id)}>
-              <span class="inline-flex h-[18px] shrink-0 items-center justify-center gap-[5px] rounded-[5px] bg-ns-ink/[0.07] px-1.5 text-[10px] leading-none font-semibold text-ns-muted">
-                <span class="ag-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-ns-primary" />{" "}
+              <span class="inline-flex h-[18px] shrink-0 items-center justify-center gap-[5px] rounded-[5px] bg-ui-ink/[0.07] px-1.5 text-[10px] leading-none font-semibold text-ui-muted">
+                <span class="ag-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-ui-primary" />{" "}
                 <span class="ag-cap-center">{t().threadRunning}</span>
               </span>
             </Show>

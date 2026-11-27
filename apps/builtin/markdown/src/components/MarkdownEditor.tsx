@@ -131,67 +131,67 @@ function createMarkdownSurfaceTheme(
     "&": {
       height: "100%",
       width: "100%",
-      backgroundColor: "var(--ns-surface)",
-      color: "var(--ns-ink)",
+      backgroundColor: "var(--ui-surface)",
+      color: "var(--ui-ink)",
       fontSize: `${isSource ? Math.max(12, fontSize - 1) : fontSize}px`,
-      fontFamily: isSource ? "var(--ns-font-mono)" : "var(--ns-font-sans)",
+      fontFamily: isSource ? "var(--ui-font-mono)" : "var(--ui-font-sans)",
     },
     "&.cm-focused": {
       outline: "none",
     },
     ".cm-scroller": {
       overflow: "auto",
-      fontFamily: isSource ? "var(--ns-font-mono)" : "var(--ns-font-sans)",
+      fontFamily: isSource ? "var(--ui-font-mono)" : "var(--ui-font-sans)",
       lineHeight: isSource ? "1.64" : "1.78",
       scrollbarWidth: "thin",
-      scrollbarColor: "var(--ns-outline-variant) transparent",
+      scrollbarColor: "var(--ui-outline-variant) transparent",
     },
     ".cm-content": {
       padding: isSource ? "14px 0 40px 0" : "28px 24px 72px 24px",
       maxWidth: !isSource && readableWidth ? "780px" : "none",
       margin: !isSource && readableWidth ? "0 auto" : "0",
       width: "100%",
-      caretColor: "var(--ns-primary)",
+      caretColor: "var(--ui-primary)",
     },
     ".cm-line": {
       padding: isSource ? "0 20px 0 12px" : "2px 4px",
     },
     ".cm-cursor, .cm-dropCursor": {
-      borderLeftColor: "var(--ns-primary)",
+      borderLeftColor: "var(--ui-primary)",
       borderLeftWidth: "2px",
     },
     ".cm-selectionBackground": {
       backgroundColor:
-        "color-mix(in srgb, var(--ns-primary) 18%, transparent)",
+        "color-mix(in srgb, var(--ui-primary) 18%, transparent)",
     },
     "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground": {
       backgroundColor:
-        "color-mix(in srgb, var(--ns-primary) 26%, transparent)",
+        "color-mix(in srgb, var(--ui-primary) 26%, transparent)",
     },
     ".cm-activeLine": {
       backgroundColor: isSource
-        ? "color-mix(in srgb, var(--ns-ink) 3.5%, transparent)"
+        ? "color-mix(in srgb, var(--ui-ink) 3.5%, transparent)"
         : "transparent",
     },
     ".cm-gutters": {
-      backgroundColor: "var(--ns-surface-low)",
-      color: "var(--ns-muted)",
-      borderRight: "1px solid var(--ns-border)",
+      backgroundColor: "var(--ui-surface-low)",
+      color: "var(--ui-muted)",
+      borderRight: "1px solid var(--ui-border)",
       userSelect: "none",
       paddingLeft: "4px",
     },
     ".cm-lineNumbers .cm-gutterElement": {
       minWidth: "3.1em",
       padding: "0 8px 0 6px",
-      fontFamily: "var(--ns-font-mono)",
+      fontFamily: "var(--ui-font-mono)",
       fontVariantNumeric: "tabular-nums",
       fontSize: "0.86em",
       opacity: "0.78",
     },
     ".cm-activeLineGutter": {
       backgroundColor:
-        "color-mix(in srgb, var(--ns-ink) 5%, transparent)",
-      color: "var(--ns-ink)",
+        "color-mix(in srgb, var(--ui-ink) 5%, transparent)",
+      color: "var(--ui-ink)",
       fontWeight: "600",
     },
     ".cm-searchMatch": {
@@ -204,7 +204,7 @@ function createMarkdownSurfaceTheme(
       outline: "1px solid rgba(217, 119, 6, 0.9)",
     },
     ".cm-placeholder": {
-      color: "var(--ns-muted)",
+      color: "var(--ui-muted)",
       opacity: "0.7",
     },
   });
@@ -638,7 +638,7 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
       id="editor"
       class={
         props.visible
-          ? `mode-${props.mode} relative flex min-h-0 flex-1 flex-col overflow-hidden bg-ns-surface`
+          ? `mode-${props.mode} relative flex min-h-0 flex-1 flex-col overflow-hidden bg-ui-surface`
           : "hidden"
       }
     >
@@ -648,7 +648,7 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
           id="editorZoomHud"
           role="status"
           aria-live="polite"
-          class="pointer-events-none absolute top-2.5 left-1/2 z-20 -translate-x-1/2 rounded-full border border-ns-border bg-ns-surface/94 px-2.5 py-0.5 font-mono text-[12px] font-semibold text-ns-ink shadow-[0_4px_14px_rgba(15,23,42,0.12)] backdrop-blur-md tabular-nums"
+          class="pointer-events-none absolute top-2.5 left-1/2 z-20 -translate-x-1/2 rounded-full border border-ui-border bg-ui-surface/94 px-2.5 py-0.5 font-mono text-[12px] font-semibold text-ui-ink shadow-[0_4px_14px_rgba(15,23,42,0.12)] backdrop-blur-md tabular-nums"
         >
           {zoomHudSize()}px
         </div>

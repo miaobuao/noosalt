@@ -13,6 +13,7 @@ import {
   cn,
 } from "@noosalt/ui";
 import {
+  DEFAULT_PINNED_PANE_WIDTH,
   clampPinnedPaneWidth,
   type GlobalPinnedPaneState,
 } from "../layout/pinnedPane";
@@ -36,8 +37,6 @@ export interface PinnedPaneProps {
   onSlotRef: (surfaceId: SurfaceId, el: HTMLDivElement | undefined) => void;
 }
 
-const TAB_BAR_HEIGHT = 34;
-
 export function PinnedPane(props: PinnedPaneProps) {
   const locale = useLocale();
   const [draggingDivider, setDraggingDivider] = createSignal(false);
@@ -48,8 +47,13 @@ export function PinnedPane(props: PinnedPaneProps) {
     activeCleanupDrag = null;
   });
 
-  const clampedWidth = () =>
-    clampPinnedPaneWidth(props.pane.widthPx, props.viewportWidth);
+  const clampedWidth = () => {
+    const requested =
+      props.pane.widthPx === DEFAULT_PINNED_PANE_WIDTH && props.viewportWidth >= 1800
+        ? Math.round(Math.min(520, Math.max(DEFAULT_PINNED_PANE_WIDTH, props.viewportWidth * 0.24)))
+        : props.pane.widthPx;
+    return clampPinnedPaneWidth(requested, props.viewportWidth);
+  };
 
   const activeSurface = () => props.pane.activeTab;
   const activeInst = () => {
@@ -116,12 +120,11 @@ export function PinnedPane(props: PinnedPaneProps) {
       <aside
         ref={(el) => props.onContainerRef(el)}
         data-testid="global-pinned-pane"
-        class="flex h-full shrink-0 flex-col overflow-hidden border-l border-[var(--ns-border)] bg-transparent"
+        class="flex h-full shrink-0 flex-col overflow-hidden border-l border-[var(--ui-border)] bg-transparent"
         style={{ width: `${clampedWidth()}px` }}
       >
         <div
-          class="wb-chrome flex shrink-0 items-center justify-between gap-1 border-b px-1.5"
-          style={{ height: `${TAB_BAR_HEIGHT}px` }}
+          class="wb-chrome flex h-9 shrink-0 items-center justify-between gap-1 border-b px-1.5"
         >
           <div
             role="tablist"
@@ -144,6 +147,15 @@ export function PinnedPane(props: PinnedPaneProps) {
                     aria-selected={selected()}
                     data-testid={`pinned-tab-${surfaceId}`}
                     onClick={() => props.onSelectTab(surfaceId)}
+                    onMouseDown={(e) => {
+                      if (e.button === 1) e.preventDefault();
+                    }}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        props.onCloseSurface(surfaceId);
+                      }
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
@@ -151,10 +163,10 @@ export function PinnedPane(props: PinnedPaneProps) {
                       }
                     }}
                     class={cn(
-                      "flex h-[26px] max-w-[220px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] px-2 text-xs transition-colors",
+                      "flex h-7 max-w-[14rem] shrink-0 cursor-pointer items-center gap-1.5 rounded-[0.5rem] px-2 text-xs transition-colors",
                       selected()
-                        ? "bg-[var(--ns-surface)] font-medium text-[var(--ns-ink)] shadow-[var(--ns-shadow-xs)]"
-                        : "text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)]/70 hover:text-[var(--ns-ink)]",
+                        ? "bg-[var(--ui-surface)] font-medium text-[var(--ui-ink)] shadow-[var(--ui-shadow-xs)]"
+                        : "text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)]/70 hover:text-[var(--ui-ink)]",
                     )}
                   >
                     <AppIcon
@@ -165,7 +177,7 @@ export function PinnedPane(props: PinnedPaneProps) {
                     <span class="truncate">{labelFor(surfaceId)}</span>
                     <Show when={spaceBadge()}>
                       {(spaceName) => (
-                        <span class="max-w-[76px] shrink-0 truncate rounded-md bg-[var(--ns-surface-high)] px-1.5 py-px text-[10px] font-medium text-[var(--ns-muted)]">
+                        <span class="max-w-[5rem] shrink-0 truncate rounded-md bg-[var(--ui-surface-high)] px-1.5 py-px text-[0.65rem] font-medium text-[var(--ui-muted)]">
                           {spaceName()}
                         </span>
                       )}
@@ -173,7 +185,7 @@ export function PinnedPane(props: PinnedPaneProps) {
                     <button
                       type="button"
                       data-testid={`unpin-tab-${surfaceId}`}
-                      class="flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]"
+                      class="flex h-[1.375rem] w-[1.375rem] shrink-0 items-center justify-center rounded-md text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
                       title={props.dict.unpinWindow}
                       aria-label={props.dict.unpinWindow}
                       onClick={(e) => {
@@ -181,11 +193,11 @@ export function PinnedPane(props: PinnedPaneProps) {
                         props.onUnpinSurface(surfaceId);
                       }}
                     >
-                      <PinOffIcon size={11} />
+                      <PinOffIcon size={12} />
                     </button>
                     <button
                       type="button"
-                      class="flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]"
+                      class="flex h-[1.375rem] w-[1.375rem] shrink-0 items-center justify-center rounded-md text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
                       title={props.dict.close}
                       aria-label={props.dict.close}
                       onClick={(e) => {
@@ -193,7 +205,7 @@ export function PinnedPane(props: PinnedPaneProps) {
                         props.onCloseSurface(surfaceId);
                       }}
                     >
-                      <XIcon size={11} />
+                      <XIcon size={12} />
                     </button>
                   </div>
                 );
@@ -204,12 +216,12 @@ export function PinnedPane(props: PinnedPaneProps) {
           <button
             type="button"
             data-testid="collapse-pinned-pane"
-            class="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ns-muted)] transition-colors hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]"
+            class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ui-muted)] transition-colors hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
             title={props.dict.collapsePinnedPane}
             aria-label={props.dict.collapsePinnedPane}
             onClick={props.onCollapsePane}
           >
-            <PanelRightCloseIcon size={14} />
+            <PanelRightCloseIcon size={15} />
           </button>
         </div>
 
@@ -224,11 +236,11 @@ export function PinnedPane(props: PinnedPaneProps) {
                   ? "wb-slot-transparent"
                   : "wb-slot-interactive flex items-center justify-center",
                 props.activeSurfaceId === sid &&
-                  "ring-1 ring-inset ring-[var(--ns-primary)]/35",
+                  "ring-1 ring-inset ring-[var(--ui-primary)]/35",
               )}
             >
               <Show when={activeInst() && activeInst()!.lifecycle.state !== "Running"}>
-                <span class="rounded-full bg-[var(--ns-surface-high)] px-3 py-1 text-xs text-[var(--ns-muted)]">
+                <span class="rounded-full bg-[var(--ui-surface-high)] px-3 py-1 text-xs text-[var(--ui-muted)]">
                   {activeInst()?.lifecycle.state === "Resuming"
                     ? props.dict.resuming
                     : props.dict.dormant}

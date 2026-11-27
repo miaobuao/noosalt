@@ -8,12 +8,12 @@
   --ag-floating: #ffffff;
   --ag-rim: rgba(15, 23, 42, 0.10);
   --ag-rim-strong: rgba(15, 23, 42, 0.16);
-  --ag-top-light: var(--ns-highlight-top, inset 0 1px 0 rgba(255, 255, 255, 0.92));
-  --ag-shadow-inset: var(--ns-shadow-inset, inset 0 1px 2px rgba(15, 23, 42, 0.06));
-  --ag-shadow-xs: var(--ns-shadow-xs, 0 1px 2px rgba(15, 23, 42, 0.06));
-  --ag-shadow-sm: var(--ns-shadow-sm, 0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 12px -2px rgba(15, 23, 42, 0.07));
-  --ag-shadow-md: var(--ns-shadow-md, 0 2px 6px -1px rgba(15, 23, 42, 0.06), 0 10px 28px -6px rgba(15, 23, 42, 0.12));
-  --ag-shadow-lg: var(--ns-shadow-lg, 0 8px 20px -6px rgba(15, 23, 42, 0.10), 0 24px 60px -12px rgba(15, 23, 42, 0.22));
+  --ag-top-light: var(--ui-highlight-top, inset 0 1px 0 rgba(255, 255, 255, 0.92));
+  --ag-shadow-inset: var(--ui-shadow-inset, inset 0 1px 2px rgba(15, 23, 42, 0.06));
+  --ag-shadow-xs: var(--ui-shadow-xs, 0 1px 2px rgba(15, 23, 42, 0.06));
+  --ag-shadow-sm: var(--ui-shadow-sm, 0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 12px -2px rgba(15, 23, 42, 0.07));
+  --ag-shadow-md: var(--ui-shadow-md, 0 2px 6px -1px rgba(15, 23, 42, 0.06), 0 10px 28px -6px rgba(15, 23, 42, 0.12));
+  --ag-shadow-lg: var(--ui-shadow-lg, 0 8px 20px -6px rgba(15, 23, 42, 0.10), 0 24px 60px -12px rgba(15, 23, 42, 0.22));
   --ag-glass-blur: 20px;
   --ag-glass-saturation: 1.85;
   --ag-composer-glass-bg: rgba(255, 255, 255, 0.62);
@@ -30,7 +30,6 @@
   --ag-tree-line-hover: #aeb7cc;
 }
 
-:root[data-ns-theme="dark"],
 :root[data-theme="dark"] {
   --ag-canvas: #111319;
   --ag-chat-canvas: #14161e;
@@ -60,7 +59,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-ns-theme="light"]):not([data-theme="light"]) {
+  :root:not([data-theme="light"]) {
     --ag-canvas: #111319;
     --ag-chat-canvas: #14161e;
     --ag-well: #0e1017;
@@ -111,8 +110,8 @@
     height: 100%;
     overflow: hidden;
     background: var(--ag-canvas);
-    color: var(--ns-ink);
-    font-family: var(--ns-font-sans);
+    color: var(--ui-ink);
+    font-family: var(--ui-font-sans);
     font-size: 13px;
     line-height: 1.65;
     -webkit-font-smoothing: antialiased;
@@ -125,7 +124,7 @@
 
   * {
     scrollbar-width: thin;
-    scrollbar-color: color-mix(in srgb, var(--ns-muted) 28%, transparent) transparent;
+    scrollbar-color: color-mix(in srgb, var(--ui-muted) 28%, transparent) transparent;
   }
 
   *::-webkit-scrollbar {
@@ -139,7 +138,7 @@
 
   *::-webkit-scrollbar-thumb {
     border-radius: 999px;
-    background: color-mix(in srgb, var(--ns-muted) 26%, transparent);
+    background: color-mix(in srgb, var(--ui-muted) 26%, transparent);
   }
 }
 
@@ -155,8 +154,8 @@
 
 @keyframes agJumpFlash {
   0% {
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--ns-primary) 70%, transparent);
-    background: color-mix(in srgb, var(--ns-primary) 12%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-primary) 70%, transparent);
+    background: color-mix(in srgb, var(--ui-primary) 12%, transparent);
   }
   100% {
     box-shadow: 0 0 0 0 transparent;
@@ -205,13 +204,12 @@
   color: var(--shiki-light);
 }
 
-:root[data-ns-theme="dark"] .shiki-tok,
 :root[data-theme="dark"] .shiki-tok {
   color: var(--shiki-dark);
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-ns-theme="light"]):not([data-theme="light"]) .shiki-tok {
+  :root:not([data-theme="light"]) .shiki-tok {
     color: var(--shiki-dark);
   }
 }
@@ -233,14 +231,14 @@ ol.md-list {
 .md-table td {
   padding: 6px 9px;
   text-align: left;
-  border-bottom: 1px solid color-mix(in srgb, var(--ns-border) 60%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--ui-border) 60%, transparent);
 }
 
 .md-table th {
   font-weight: 600;
   font-size: 11px;
-  color: var(--ns-muted);
-  background: color-mix(in srgb, var(--ns-ink) 3%, transparent);
+  color: var(--ui-muted);
+  background: color-mix(in srgb, var(--ui-ink) 3%, transparent);
   white-space: nowrap;
 }
 
@@ -257,7 +255,7 @@ ol.md-list {
   padding: 0;
   margin: 0;
   background: transparent;
-  color: var(--ns-ink);
+  color: var(--ui-ink);
   font: inherit;
   font-size: 13px;
   line-height: 1.5;
@@ -279,19 +277,19 @@ ol.md-list {
 .composer-rich-input h3 { font-size: 13px; }
 .composer-rich-input strong { font-weight: 650; }
 .composer-rich-input code {
-  font-family: var(--ns-font-mono);
+  font-family: var(--ui-font-mono);
   font-size: 12px;
   padding: 1px 4px;
   border-radius: 4px;
-  background: color-mix(in srgb, var(--ns-ink) 7%, transparent);
+  background: color-mix(in srgb, var(--ui-ink) 7%, transparent);
 }
 .composer-rich-input pre {
   margin: 4px 0;
   padding: 8px 10px;
   border-radius: 8px;
-  background: color-mix(in srgb, var(--ns-ink) 5%, var(--ag-floating));
+  background: color-mix(in srgb, var(--ui-ink) 5%, var(--ag-floating));
   border: 1px solid color-mix(in srgb, var(--ag-rim-strong) 75%, transparent);
-  font-family: var(--ns-font-mono);
+  font-family: var(--ui-font-mono);
   font-size: 12px;
   line-height: 1.45;
   overflow-x: auto;
@@ -300,8 +298,8 @@ ol.md-list {
 .composer-rich-input blockquote {
   margin: 4px 0;
   padding-left: 10px;
-  border-left: 2px solid color-mix(in srgb, var(--ns-primary) 55%, var(--ag-rim-strong));
-  color: var(--ns-muted);
+  border-left: 2px solid color-mix(in srgb, var(--ui-primary) 55%, var(--ag-rim-strong));
+  color: var(--ui-muted);
 }
 .composer-rich-input ul,
 .composer-rich-input ol { margin: 2px 0; padding-left: 18px; }
@@ -314,7 +312,7 @@ ol.md-list {
 .composer-rich-input hr { border: none; border-top: 1px solid var(--ag-rim-strong); margin: 6px 0; }
 .composer-rich-input[data-empty="true"]::before {
   content: attr(data-placeholder);
-  color: var(--ns-muted);
+  color: var(--ui-muted);
   opacity: 0.65;
   pointer-events: none;
   position: absolute;
@@ -332,9 +330,9 @@ ol.md-list {
   padding: 0 6px 0 4px;
   margin: 1px 2px;
   border-radius: 7px;
-  background: color-mix(in srgb, var(--ns-ink) 7%, var(--ag-floating));
+  background: color-mix(in srgb, var(--ui-ink) 7%, var(--ag-floating));
   border: 1px solid color-mix(in srgb, var(--ag-rim-strong) 85%, transparent);
-  color: var(--ns-ink);
+  color: var(--ui-ink);
   font-size: 11.5px;
   font-weight: 500;
   line-height: 1;
@@ -346,9 +344,9 @@ ol.md-list {
 .composer-chip.is-mention {
   padding: 0 7px;
   gap: 3px;
-  color: var(--ns-primary);
-  background: color-mix(in srgb, var(--ns-primary) 9%, var(--ag-floating));
-  border-color: color-mix(in srgb, var(--ns-primary) 30%, transparent);
+  color: var(--ui-primary);
+  background: color-mix(in srgb, var(--ui-primary) 9%, var(--ag-floating));
+  border-color: color-mix(in srgb, var(--ui-primary) 30%, transparent);
 }
 .composer-chip-at { opacity: 0.78; font-weight: 600; }
 .composer-chip[data-composer-chip-selected="true"]::after {
@@ -356,24 +354,22 @@ ol.md-list {
   position: absolute;
   inset: 0;
   border-radius: 6px;
-  background: color-mix(in srgb, var(--ns-primary) 26%, transparent);
+  background: color-mix(in srgb, var(--ui-primary) 26%, transparent);
   pointer-events: none;
 }
-:root[data-ns-theme="dark"] .composer-chip,
 :root[data-theme="dark"] .composer-chip {
   background: color-mix(in srgb, #ffffff 8%, var(--ag-chip-surface-dark));
 }
-:root[data-ns-theme="dark"] .composer-chip.is-mention,
 :root[data-theme="dark"] .composer-chip.is-mention {
-  background: color-mix(in srgb, var(--ns-primary) 16%, var(--ag-chip-hover-dark));
+  background: color-mix(in srgb, var(--ui-primary) 16%, var(--ag-chip-hover-dark));
 }
 .composer-chip-thumb { width: 16px; height: 16px; border-radius: 4px; object-fit: cover; flex-shrink: 0; cursor: pointer; }
-.composer-chip-icon { display: inline-flex; align-items: center; justify-content: center; color: var(--ns-muted); flex-shrink: 0; }
+.composer-chip-icon { display: inline-flex; align-items: center; justify-content: center; color: var(--ui-muted); flex-shrink: 0; }
 .composer-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-chip-remove {
   border: none;
   background: transparent;
-  color: var(--ns-muted);
+  color: var(--ui-muted);
   font-size: 13px;
   line-height: 1;
   padding: 0 2px;
@@ -384,7 +380,7 @@ ol.md-list {
   align-items: center;
   justify-content: center;
 }
-.composer-chip-remove:hover { color: var(--ns-ink); background: color-mix(in srgb, var(--ns-ink) 10%, transparent); }
+.composer-chip-remove:hover { color: var(--ui-ink); background: color-mix(in srgb, var(--ui-ink) 10%, transparent); }
 
 .ag-cap-center {
   text-box-trim: trim-both;
@@ -400,15 +396,15 @@ ol.md-list {
   }
 
   .composer-box.is-plan {
-    border-color: color-mix(in srgb, var(--ns-primary) 52%, transparent);
+    border-color: color-mix(in srgb, var(--ui-primary) 52%, transparent);
   }
 
   .composer-box:focus-within {
     background: var(--ag-composer-glass-bg-focus);
-    border-color: color-mix(in srgb, var(--ns-primary) 62%, transparent);
+    border-color: color-mix(in srgb, var(--ui-primary) 62%, transparent);
     box-shadow:
       var(--ag-composer-box-shadow),
-      0 0 0 3px color-mix(in srgb, var(--ns-primary) 15%, transparent);
+      0 0 0 3px color-mix(in srgb, var(--ui-primary) 15%, transparent);
   }
 }
 
@@ -423,6 +419,6 @@ ol.md-list {
   justify-content: center;
   font-size: 12.5px;
   font-weight: 600;
-  color: var(--ns-primary);
+  color: var(--ui-primary);
   pointer-events: none;
 }

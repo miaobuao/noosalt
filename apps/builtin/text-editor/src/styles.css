@@ -5,8 +5,8 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    background: var(--ns-surface);
-    color: var(--ns-ink);
+    background: var(--ui-surface);
+    color: var(--ui-ink);
   }
   #app {
     flex: 1;
@@ -23,7 +23,7 @@
   #editor .cm-gutters {
     padding-left: 0 !important;
     background-color: transparent !important;
-    border-right-color: color-mix(in srgb, var(--ns-border) 55%, transparent) !important;
+    border-right-color: color-mix(in srgb, var(--ui-border) 55%, transparent) !important;
   }
   #editor .cm-lineNumbers .cm-gutterElement {
     min-width: 2.1em !important;

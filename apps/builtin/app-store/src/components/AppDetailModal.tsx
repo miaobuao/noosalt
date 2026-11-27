@@ -123,7 +123,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
       <Show when={props.pkg}>
         {(item) => (
           <Dialog.Portal>
-            <Dialog.Overlay class="fixed inset-0 z-999 bg-ns-scrim backdrop-blur-[2px]" />
+            <Dialog.Overlay class="fixed inset-0 z-999 bg-ui-scrim backdrop-blur-[2px]" />
             <div
               class="fixed inset-0 z-1000 flex items-center justify-center p-4 sm:p-6"
               onClick={(e) => {
@@ -131,7 +131,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
               }}
             >
               <Dialog.Content
-                class="flex max-h-[min(700px,88dvh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[22px] border border-ns-border bg-ns-surface text-ns-ink shadow-[0_24px_64px_rgba(0,0,0,0.28)] outline-none"
+                class="flex max-h-[min(700px,88dvh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[22px] border border-ui-border bg-ui-surface text-ui-ink shadow-[0_24px_64px_rgba(0,0,0,0.28)] outline-none"
                 aria-label={resolvedName()}
               >
                 {/* Hero Header */}
@@ -145,7 +145,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
                   />
                   <div class="flex min-w-0 flex-1 flex-col gap-1 pt-0.5">
                     <div class="flex items-start justify-between gap-2">
-                      <Dialog.Title class="m-0 text-[20px] leading-tight font-bold tracking-[-0.02em] text-ns-ink">
+                      <Dialog.Title class="m-0 text-[20px] leading-tight font-bold tracking-[-0.02em] text-ui-ink">
                         {resolvedName()}
                       </Dialog.Title>
                       <NsIconButton
@@ -207,7 +207,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
                           item().installStatus === "NotInstalled"
                         }
                       >
-                        <span class="inline-flex items-center rounded-full bg-ns-primary-container px-3 py-1 text-[11.5px] font-semibold text-ns-on-primary-container">
+                        <span class="inline-flex items-center rounded-full bg-ui-primary-container px-3 py-1 text-[11.5px] font-semibold text-ui-on-primary-container">
                           {props.dict.installedOnAnotherDevice}
                         </span>
                       </Show>
@@ -216,8 +216,8 @@ export function AppDetailModal(props: AppDetailModalProps) {
                           class={cn(
                             "inline-flex items-center rounded-full px-3 py-1 text-[11.5px] font-semibold",
                             isActiveDesktop()
-                              ? "bg-ns-primary-container text-ns-on-primary-container"
-                              : "bg-ns-surface-container text-ns-muted",
+                              ? "bg-ui-primary-container text-ui-on-primary-container"
+                              : "bg-ui-surface-container text-ui-muted",
                           )}
                         >
                           {isActiveDesktop()
@@ -230,37 +230,37 @@ export function AppDetailModal(props: AppDetailModalProps) {
                 </div>
 
                 {/* Apple App Store 4-column Key Metrics Strip */}
-                <div class="grid shrink-0 grid-cols-2 gap-y-2 border-y border-ns-border bg-ns-surface-low/65 py-2.5 text-center min-[380px]:grid-cols-4 min-[380px]:gap-y-0 min-[380px]:divide-x min-[380px]:divide-ns-border">
+                <div class="grid shrink-0 grid-cols-2 gap-y-2 border-y border-ui-border bg-ui-surface-low/65 py-2.5 text-center min-[380px]:grid-cols-4 min-[380px]:gap-y-0 min-[380px]:divide-x min-[380px]:divide-ui-border">
                   <div class="px-2">
-                    <div class="text-[10px] font-bold tracking-[0.05em] text-ns-muted uppercase">
+                    <div class="text-[10px] font-bold tracking-[0.05em] text-ui-muted uppercase">
                       {props.dict.detailVersion}
                     </div>
-                    <div class="ns-mono mt-0.5 text-[13.5px] font-bold text-ns-ink">
+                    <div class="ns-mono mt-0.5 text-[13.5px] font-bold text-ui-ink">
                       v{item().version}
                     </div>
                   </div>
                   <div class="px-2">
-                    <div class="text-[10px] font-bold tracking-[0.05em] text-ns-muted uppercase">
+                    <div class="text-[10px] font-bold tracking-[0.05em] text-ui-muted uppercase">
                       {props.dict.detailScope}
                     </div>
-                    <div class="ns-truncate mt-0.5 flex items-center justify-center gap-1 text-[12.5px] font-semibold text-ns-ink">
-                      <GlobeIcon size={12} class="shrink-0 text-ns-muted" />
+                    <div class="ns-truncate mt-0.5 flex items-center justify-center gap-1 text-[12.5px] font-semibold text-ui-ink">
+                      <GlobeIcon size={12} class="shrink-0 text-ui-muted" />
                       <span class="ns-truncate">{scopeLabel()}</span>
                     </div>
                   </div>
                   <div class="px-2">
-                    <div class="text-[10px] font-bold tracking-[0.05em] text-ns-muted uppercase">
+                    <div class="text-[10px] font-bold tracking-[0.05em] text-ui-muted uppercase">
                       {props.dict.detailHandlers}
                     </div>
-                    <div class="mt-0.5 text-[13.5px] font-bold text-ns-ink">
+                    <div class="mt-0.5 text-[13.5px] font-bold text-ui-ink">
                       {item().fileHandlers?.length || "—"}
                     </div>
                   </div>
                   <div class="px-2">
-                    <div class="text-[10px] font-bold tracking-[0.05em] text-ns-muted uppercase">
+                    <div class="text-[10px] font-bold tracking-[0.05em] text-ui-muted uppercase">
                       {props.dict.detailServices}
                     </div>
-                    <div class="mt-0.5 text-[13.5px] font-bold text-ns-ink">
+                    <div class="mt-0.5 text-[13.5px] font-bold text-ui-ink">
                       {item().services?.length || "—"}
                     </div>
                   </div>
@@ -270,7 +270,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
                 <div class="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-6 py-5">
                   <Show when={resolvedDescription()}>
                     {(desc) => (
-                      <p class="m-0 text-[13.5px] leading-[1.6] text-ns-ink/85">
+                      <p class="m-0 text-[13.5px] leading-[1.6] text-ui-ink/85">
                         {desc()}
                       </p>
                     )}
@@ -278,13 +278,13 @@ export function AppDetailModal(props: AppDetailModalProps) {
 
                   <Show when={hasPermissions()}>
                     <section class="flex flex-col gap-2.5">
-                      <h3 class="m-0 text-[13px] font-bold text-ns-ink">
+                      <h3 class="m-0 text-[13px] font-bold text-ui-ink">
                         {props.dict.detailPermissions}
                       </h3>
-                      <div class="flex flex-col gap-3 rounded-[14px] border border-ns-border bg-ns-surface-low p-3.5">
+                      <div class="flex flex-col gap-3 rounded-[14px] border border-ui-border bg-ui-surface-low p-3.5">
                         <Show when={(item().requestedCapabilities?.length ?? 0) > 0}>
                           <div class="flex flex-col gap-1.5">
-                            <div class="text-[11px] font-semibold tracking-[0.03em] text-ns-muted uppercase">
+                            <div class="text-[11px] font-semibold tracking-[0.03em] text-ui-muted uppercase">
                               {props.dict.detailCapabilities}
                             </div>
                             <div class="flex flex-col gap-1.5">
@@ -297,14 +297,14 @@ export function AppDetailModal(props: AppDetailModalProps) {
                                       "",
                                     );
                                   return (
-                                    <div class="flex flex-col gap-0.5 rounded-lg border border-ns-border/70 bg-ns-surface px-2.5 py-1.5">
-                                      <span class="ns-mono inline-flex max-w-full items-center gap-1.5 text-[11px] font-medium text-ns-ink break-all">
-                                        <ShieldIcon size={11} class="shrink-0 text-ns-primary" />
+                                    <div class="flex flex-col gap-0.5 rounded-lg border border-ui-border/70 bg-ui-surface px-2.5 py-1.5">
+                                      <span class="ns-mono inline-flex max-w-full items-center gap-1.5 text-[11px] font-medium text-ui-ink break-all">
+                                        <ShieldIcon size={11} class="shrink-0 text-ui-primary" />
                                         {cap}
                                       </span>
                                       <Show when={reason()}>
                                         {(text) => (
-                                          <span class="text-[11.5px] leading-snug text-ns-muted">
+                                          <span class="text-[11.5px] leading-snug text-ui-muted">
                                             {text()}
                                           </span>
                                         )}
@@ -319,7 +319,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
 
                         <Show when={(item().requestedMounts?.length ?? 0) > 0}>
                           <div class="flex flex-col gap-1.5">
-                            <div class="text-[11px] font-semibold tracking-[0.03em] text-ns-muted uppercase">
+                            <div class="text-[11px] font-semibold tracking-[0.03em] text-ui-muted uppercase">
                               {props.dict.detailMounts}
                             </div>
                             <div class="flex flex-col gap-1.5">
@@ -332,17 +332,17 @@ export function AppDetailModal(props: AppDetailModalProps) {
                                       "",
                                     );
                                   return (
-                                    <div class="flex flex-col gap-0.5 rounded-lg border border-ns-border bg-ns-surface px-2.5 py-1.5">
-                                      <span class="ns-mono inline-flex items-center gap-1.5 text-[11.5px] text-ns-ink">
-                                        <FolderIcon size={12} class="text-ns-muted" />
+                                    <div class="flex flex-col gap-0.5 rounded-lg border border-ui-border bg-ui-surface px-2.5 py-1.5">
+                                      <span class="ns-mono inline-flex items-center gap-1.5 text-[11.5px] text-ui-ink">
+                                        <FolderIcon size={12} class="text-ui-muted" />
                                         {mnt.mountPoint}
-                                        <span class="rounded bg-ns-primary-container px-1 py-px text-[10px] font-bold text-ns-on-primary-container">
+                                        <span class="rounded bg-ui-primary-container px-1 py-px text-[10px] font-bold text-ui-on-primary-container">
                                           {mnt.writable ? "RW" : "RO"}
                                         </span>
                                       </span>
                                       <Show when={reason()}>
                                         {(text) => (
-                                          <span class="text-[11.5px] leading-snug text-ns-muted">
+                                          <span class="text-[11.5px] leading-snug text-ui-muted">
                                             {text()}
                                           </span>
                                         )}
@@ -357,13 +357,13 @@ export function AppDetailModal(props: AppDetailModalProps) {
 
                         <Show when={(item().fileHandlers?.length ?? 0) > 0}>
                           <div class="flex flex-col gap-1.5">
-                            <div class="text-[11px] font-semibold tracking-[0.03em] text-ns-muted uppercase">
+                            <div class="text-[11px] font-semibold tracking-[0.03em] text-ui-muted uppercase">
                               {props.dict.detailFileHandlers}
                             </div>
                             <div class="flex flex-wrap gap-1.5">
                               <For each={item().fileHandlers}>
                                 {(fh) => (
-                                  <span class="rounded-full bg-ns-surface-container px-2.5 py-0.5 text-[11.5px] font-medium text-ns-ink">
+                                  <span class="rounded-full bg-ui-surface-container px-2.5 py-0.5 text-[11.5px] font-medium text-ui-ink">
                                     {[
                                       ...(fh.extensions || []),
                                       ...(fh.mimeTypes || []),
@@ -377,14 +377,14 @@ export function AppDetailModal(props: AppDetailModalProps) {
 
                         <Show when={(item().services?.length ?? 0) > 0}>
                           <div class="flex flex-col gap-1.5">
-                            <div class="text-[11px] font-semibold tracking-[0.03em] text-ns-muted uppercase">
+                            <div class="text-[11px] font-semibold tracking-[0.03em] text-ui-muted uppercase">
                               {props.dict.detailBackgroundServices}
                             </div>
                             <div class="flex flex-wrap gap-1.5">
                               <For each={item().services}>
                                 {(svc) => (
-                                  <span class="ns-mono inline-flex items-center gap-1 rounded-full bg-ns-surface-container px-2.5 py-0.5 text-[11.5px] text-ns-ink">
-                                    <ServerIcon size={11} class="text-ns-muted" />
+                                  <span class="ns-mono inline-flex items-center gap-1 rounded-full bg-ui-surface-container px-2.5 py-0.5 text-[11.5px] text-ui-ink">
+                                    <ServerIcon size={11} class="text-ui-muted" />
                                     {svc.id}
                                   </span>
                                 )}
@@ -397,25 +397,25 @@ export function AppDetailModal(props: AppDetailModalProps) {
                   </Show>
 
                   <section class="flex flex-col gap-2">
-                    <h3 class="m-0 text-[13px] font-bold text-ns-ink">
+                    <h3 class="m-0 text-[13px] font-bold text-ui-ink">
                       {props.dict.detailPackageInfo}
                     </h3>
-                    <div class="divide-y divide-ns-border overflow-hidden rounded-[14px] border border-ns-border bg-ns-surface-low text-[12.5px]">
+                    <div class="divide-y divide-ui-border overflow-hidden rounded-[14px] border border-ui-border bg-ui-surface-low text-[12.5px]">
                       <div class="flex items-center justify-between gap-4 px-3.5 py-2.5">
-                        <span class="text-ns-muted">{props.dict.detailPackageId}</span>
-                        <span class="ns-mono ns-truncate font-medium text-ns-ink">
+                        <span class="text-ui-muted">{props.dict.detailPackageId}</span>
+                        <span class="ns-mono ns-truncate font-medium text-ui-ink">
                           {item().appId}
                         </span>
                       </div>
                       <div class="flex items-center justify-between gap-4 px-3.5 py-2.5">
-                        <span class="text-ns-muted">{props.dict.detailSource}</span>
-                        <span class="ns-mono ns-truncate font-medium text-ns-ink">
+                        <span class="text-ui-muted">{props.dict.detailSource}</span>
+                        <span class="ns-mono ns-truncate font-medium text-ui-ink">
                           {item().sourcePath}
                         </span>
                       </div>
                       <div class="flex items-center justify-between gap-4 px-3.5 py-2.5">
-                        <span class="text-ns-muted">{props.dict.detailLaunchMode}</span>
-                        <span class="font-medium text-ns-ink">
+                        <span class="text-ui-muted">{props.dict.detailLaunchMode}</span>
+                        <span class="font-medium text-ui-ink">
                           {item().launchType === "multiton" || item().launchType === "specified"
                             ? props.dict.launchMulti
                             : props.dict.launchSingle}
@@ -424,7 +424,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
                       <Show when={publishTargets().length > 0 && props.onPublishToSpace}>
                         <div class="flex flex-col gap-1.5 px-3.5 py-2.5">
                           <div class="flex flex-wrap items-center justify-between gap-2">
-                            <span class="text-ns-muted">{props.dict.publishToSpace}</span>
+                            <span class="text-ui-muted">{props.dict.publishToSpace}</span>
                             <div class="flex flex-wrap items-center gap-1.5">
                               <For each={publishTargets()}>
                                 {(target) => (
@@ -445,7 +445,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
                           </div>
                           <Show when={props.publishNotice}>
                             {(msg) => (
-                              <div class="text-[11.5px] font-medium text-ns-primary" role="status">
+                              <div class="text-[11.5px] font-medium text-ui-primary" role="status">
                                 {msg()}
                               </div>
                             )}

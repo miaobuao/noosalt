@@ -783,18 +783,18 @@ export function ConversationFeed(props: ConversationFeedProps) {
             onOpenChange={scheduleRemeasure}
             class="overflow-visible bg-transparent"
           >
-            <NsCollapsibleTrigger class="group -ml-1.5 inline-flex min-h-[26px] w-auto items-center gap-[7px] rounded-[7px] px-1.5 py-[3px] text-[12px] leading-[1.2] font-normal text-ns-muted select-none hover:bg-ns-ink/[0.045] hover:text-ns-ink">
-              <span class="inline-block h-[5px] w-[5px] shrink-0 rounded-full bg-ns-primary opacity-55" />
+            <NsCollapsibleTrigger class="group -ml-1.5 inline-flex min-h-[26px] w-auto items-center gap-[7px] rounded-[7px] px-1.5 py-[3px] text-[12px] leading-[1.2] font-normal text-ui-muted select-none hover:bg-ui-ink/[0.045] hover:text-ui-ink">
+              <span class="inline-block h-[5px] w-[5px] shrink-0 rounded-full bg-ui-primary opacity-55" />
               <span>{props.t().thinking}</span>
               <span
-                class="ml-0.5 inline-flex shrink-0 items-center justify-center text-ns-muted opacity-55 transition duration-150 group-data-[expanded]:rotate-90 group-data-[expanded]:opacity-90"
+                class="ml-0.5 inline-flex shrink-0 items-center justify-center text-ui-muted opacity-55 transition duration-150 group-data-[expanded]:rotate-90 group-data-[expanded]:opacity-90"
                 aria-hidden="true"
               >
                 <ChevronRightIcon size={12} />
               </span>
             </NsCollapsibleTrigger>
             <NsCollapsibleContent>
-              <div class="my-1 ml-1 border-l-2 border-ag-rim-strong py-1 pl-3 text-[12px] break-words whitespace-pre-wrap text-ns-muted">
+              <div class="my-1 ml-1 border-l-2 border-ag-rim-strong py-1 pl-3 text-[12px] break-words whitespace-pre-wrap text-ui-muted">
                 {thinkingBlocks.map((b) => b.thinking).join("\n\n")}
               </div>
             </NsCollapsibleContent>
@@ -920,7 +920,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
         </Show>
 
         <Show when={msg.errorMessage}>
-          <div class="rounded-[9px] bg-ns-error-container px-2.5 py-2 text-[12px] text-ns-on-error-container">
+          <div class="rounded-[9px] bg-ui-error-container px-2.5 py-2 text-[12px] text-ui-on-error-container">
             <span>
               {props.t().errorPrefix} {msg.errorMessage}
             </span>
@@ -933,7 +933,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
             >
               <button
                 type="button"
-                class="ml-1.5 inline-flex cursor-pointer items-center gap-1 rounded-md border border-ns-error/45 bg-transparent px-[7px] py-0.5 font-[inherit] text-[11px] font-semibold text-inherit hover:bg-ns-error/14"
+                class="ml-1.5 inline-flex cursor-pointer items-center gap-1 rounded-md border border-ui-error/45 bg-transparent px-[7px] py-0.5 font-[inherit] text-[11px] font-semibold text-inherit hover:bg-ui-error/14"
                 data-testid="agent-retry-btn"
                 onClick={() => props.onRetryTurn?.(step.entryUuid ?? undefined)}
               >
@@ -962,9 +962,9 @@ export function ConversationFeed(props: ConversationFeedProps) {
         >
           <NsCollapsibleTrigger class="group flex items-center gap-3 py-0.5 select-none">
             <span class="h-px flex-1 bg-ag-rim" aria-hidden="true" />
-            <span class="inline-flex min-h-7 items-center gap-[7px] rounded-full border border-ag-rim bg-ag-chat px-[11px] py-1 text-[11.5px] leading-[1.2] font-medium text-ns-muted transition group-hover:border-ag-rim-strong group-hover:bg-ag-card group-hover:text-ns-ink">
+            <span class="inline-flex min-h-7 items-center gap-[7px] rounded-full border border-ag-rim bg-ag-chat px-[11px] py-1 text-[11.5px] leading-[1.2] font-medium text-ui-muted transition group-hover:border-ag-rim-strong group-hover:bg-ag-card group-hover:text-ui-ink">
               <span
-                class="inline-flex shrink-0 items-center justify-center text-ns-primary opacity-85"
+                class="inline-flex shrink-0 items-center justify-center text-ui-primary opacity-85"
                 aria-hidden="true"
               >
                 <CompressIcon size={12} />
@@ -976,7 +976,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
                 {props.t().compactionViewSummary}
               </span>
               <span
-                class="inline-flex shrink-0 items-center justify-center text-ns-muted opacity-70 transition duration-150 group-data-[expanded]:rotate-90 group-data-[expanded]:opacity-100"
+                class="inline-flex shrink-0 items-center justify-center text-ui-muted opacity-70 transition duration-150 group-data-[expanded]:rotate-90 group-data-[expanded]:opacity-100"
                 aria-hidden="true"
               >
                 <ChevronRightIcon size={12} />
@@ -1082,7 +1082,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
               data-entry-uuid={b.entryUuid}
             >
               <div
-                class="flex max-w-[84%] items-center gap-2 rounded-[16px_16px_4px_16px] border border-ag-rim/85 bg-ag-bubble-user px-3.5 py-[9px] text-ns-ink shadow-[var(--ag-shadow-xs)]"
+                class="flex max-w-[84%] items-center gap-2 rounded-[16px_16px_4px_16px] border border-ag-rim/85 bg-ag-bubble-user px-3.5 py-[9px] text-ui-ink shadow-[var(--ag-shadow-xs)]"
                 data-raw-text={b.item.text}
               >
                 <div class="flex min-w-0 flex-col gap-2">
@@ -1123,7 +1123,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
                       if (seg.type === "file") {
                         return (
                           <span
-                            class="mx-0.5 my-px inline-flex h-6 items-center gap-1 rounded-[7px] border border-ag-rim-strong/75 bg-ns-ink/[0.07] px-[7px] align-middle text-[12px] leading-none font-medium text-ns-ink dark:bg-white/[0.09]"
+                            class="mx-0.5 my-px inline-flex h-6 items-center gap-1 rounded-[7px] border border-ag-rim-strong/75 bg-ui-ink/[0.07] px-[7px] align-middle text-[12px] leading-none font-medium text-ui-ink dark:bg-white/[0.09]"
                             title={seg.path}
                           >
                             <FileIcon size={11} />
@@ -1157,7 +1157,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
                             <Show
                               when={src()}
                               fallback={
-                                <span class="inline-flex h-12 w-16 items-center justify-center text-ns-muted">
+                                <span class="inline-flex h-12 w-16 items-center justify-center text-ui-muted">
                                   <ImageIcon size={16} />
                                 </span>
                               }
@@ -1173,7 +1173,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
                       ) : (
                         <button
                           type="button"
-                          class="mx-[3px] my-px inline-flex h-6 cursor-pointer items-center gap-[5px] rounded-[7px] border border-ag-rim-strong/80 bg-ns-ink/[0.07] py-0 pr-[7px] pl-[3px] align-middle font-[inherit] text-[12px] leading-none font-medium text-ns-ink transition hover:border-ns-primary/42 hover:bg-ns-ink/[0.11] dark:bg-white/[0.09]"
+                          class="mx-[3px] my-px inline-flex h-6 cursor-pointer items-center gap-[5px] rounded-[7px] border border-ag-rim-strong/80 bg-ui-ink/[0.07] py-0 pr-[7px] pl-[3px] align-middle font-[inherit] text-[12px] leading-none font-medium text-ui-ink transition hover:border-ui-primary/42 hover:bg-ui-ink/[0.11] dark:bg-white/[0.09]"
                           title={`${seg.label} (${seg.path})`}
                           onClick={() => {
                             const url = src();
@@ -1188,7 +1188,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
                           <Show
                             when={src()}
                             fallback={
-                              <span class="inline-flex h-[18px] w-[18px] items-center justify-center rounded-[4px] text-ns-muted">
+                              <span class="inline-flex h-[18px] w-[18px] items-center justify-center rounded-[4px] text-ui-muted">
                                 <ImageIcon size={11} />
                               </span>
                             }
@@ -1215,10 +1215,10 @@ export function ConversationFeed(props: ConversationFeedProps) {
                 <Show when={(renderedText() || b.item.text).trim().length > 0}>
                   <button
                     type="button"
-                    class={`inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent transition hover:bg-ns-surface-high hover:text-ns-ink hover:opacity-100 ${
+                    class={`inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent transition hover:bg-ui-surface-high hover:text-ui-ink hover:opacity-100 ${
                       isCopied()
-                        ? "text-ns-success opacity-100"
-                        : "text-ns-muted opacity-40 group-focus-within:opacity-78 group-hover:opacity-78"
+                        ? "text-ui-success opacity-100"
+                        : "text-ui-muted opacity-40 group-focus-within:opacity-78 group-hover:opacity-78"
                     }`}
                     data-testid="user-copy-msg-btn"
                     data-copied={isCopied() ? "true" : "false"}
@@ -1241,7 +1241,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
                 <Show when={props.canFork?.() && props.onForkFromEntry}>
                   <button
                     type="button"
-                    class="inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-ns-muted opacity-40 transition group-focus-within:opacity-78 group-hover:opacity-78 hover:bg-ns-surface-high hover:text-ns-ink hover:opacity-100"
+                    class="inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-ui-muted opacity-40 transition group-focus-within:opacity-78 group-hover:opacity-78 hover:bg-ui-surface-high hover:text-ui-ink hover:opacity-100"
                     data-testid="user-fork-msg-btn"
                     title={props.t().forkFromHere}
                     aria-label={props.t().forkFromHere}
@@ -1306,7 +1306,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
         <Show when={showHeader()}>
           <div class="flex items-center gap-1.5 leading-[1.25]">
             <span
-              class={`inline-flex shrink-0 items-center justify-center text-ns-muted opacity-72${
+              class={`inline-flex shrink-0 items-center justify-center text-ui-muted opacity-72${
                 b.isLive ? " ag-pulse" : ""
               }`}
             >
@@ -1315,7 +1315,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
               </Show>
             </span>
             <span
-              class="text-[12px] leading-[1.2] font-medium tracking-[-0.01em] text-ns-muted"
+              class="text-[12px] leading-[1.2] font-medium tracking-[-0.01em] text-ui-muted"
               data-testid="agent-turn-sender"
             >
               {resolveModelDisplayName(
@@ -1327,7 +1327,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
             <Show when={b.isLive && props.liveSpeedBadge?.()}>
               {(badge) => (
                 <span
-                  class="ml-auto text-[10.5px] leading-[1.2] font-normal text-ns-muted opacity-48 tabular-nums"
+                  class="ml-auto text-[10.5px] leading-[1.2] font-normal text-ui-muted opacity-48 tabular-nums"
                   data-testid="agent-live-speed"
                 >
                   {badge()}
@@ -1348,10 +1348,10 @@ export function ConversationFeed(props: ConversationFeedProps) {
                 <Show when={turnCopyText().length > 0}>
                   <button
                     type="button"
-                    class={`inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent transition hover:bg-ns-surface-high hover:text-ns-ink hover:opacity-100 ${
+                    class={`inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent transition hover:bg-ui-surface-high hover:text-ui-ink hover:opacity-100 ${
                       isCopied()
-                        ? "text-ns-success opacity-100"
-                        : "text-ns-muted opacity-40 group-focus-within:opacity-78 group-hover:opacity-78"
+                        ? "text-ui-success opacity-100"
+                        : "text-ui-muted opacity-40 group-focus-within:opacity-78 group-hover:opacity-78"
                     }`}
                     data-testid="agent-copy-msg-btn"
                     data-copied={isCopied() ? "true" : "false"}
@@ -1375,7 +1375,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
                 >
                   <button
                     type="button"
-                    class="inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-ns-muted opacity-40 transition group-focus-within:opacity-78 group-hover:opacity-78 hover:bg-ns-surface-high hover:text-ns-ink hover:opacity-100"
+                    class="inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-ui-muted opacity-40 transition group-focus-within:opacity-78 group-hover:opacity-78 hover:bg-ui-surface-high hover:text-ui-ink hover:opacity-100"
                     data-testid="agent-fork-msg-btn"
                     title={props.t().forkFromHere}
                     aria-label={props.t().forkFromHere}
@@ -1390,7 +1390,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
 
               <Show when={hasTelemetry()}>
                 <div
-                  class="ml-1 inline-flex flex-wrap items-center gap-[5px] text-[10px] font-normal tracking-[0.01em] text-ns-muted/74 opacity-54 tabular-nums [&>span:not(:first-child)]:before:mr-[5px] [&>span:not(:first-child)]:before:opacity-45 [&>span:not(:first-child)]:before:content-['·']"
+                  class="ml-1 inline-flex flex-wrap items-center gap-[5px] text-[10px] font-normal tracking-[0.01em] text-ui-muted/74 opacity-54 tabular-nums [&>span:not(:first-child)]:before:mr-[5px] [&>span:not(:first-child)]:before:opacity-45 [&>span:not(:first-child)]:before:content-['·']"
                   data-testid="agent-turn-telemetry"
                   title={[
                     metaSummary().modelName
@@ -1447,8 +1447,8 @@ export function ConversationFeed(props: ConversationFeedProps) {
 
   const streamingPill = () => (
     <Show when={props.showStreamingPill?.() ?? (props.isRunning() && !props.streamingMessage())}>
-      <div class="mt-1 inline-flex items-center gap-[7px] rounded-full bg-ns-surface-low px-[11px] py-1.5 text-[12px] text-ns-muted">
-        <span class="inline-block h-[5px] w-[5px] shrink-0 rounded-full bg-ns-primary opacity-55" />
+      <div class="mt-1 inline-flex items-center gap-[7px] rounded-full bg-ui-surface-low px-[11px] py-1.5 text-[12px] text-ui-muted">
+        <span class="inline-block h-[5px] w-[5px] shrink-0 rounded-full bg-ui-primary opacity-55" />
         <span class="leading-[1.2]">{props.t().streaming}</span>
       </div>
     </Show>
@@ -1480,7 +1480,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
           onScroll={handleScroll}
           onClick={props.onFeedClick}
         >
-          <div class="mx-auto w-full max-w-[680px]" ref={contentEl}>
+          <div class="mx-auto w-full max-w-[clamp(42.5rem,64cqi,54rem)]" ref={contentEl}>
             <Show when={feedBlocks().length > 0} fallback={props.emptyFallback}>
               <div
                 class="relative w-full"

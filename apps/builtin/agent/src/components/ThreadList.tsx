@@ -97,16 +97,16 @@ export function ThreadList(props: {
   };
 
   const iconBtnCls =
-    "inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-ns-muted opacity-72 transition hover:bg-ns-ink/[0.08] hover:text-ns-ink hover:opacity-100";
+    "inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-ui-muted opacity-72 transition hover:bg-ui-ink/[0.08] hover:text-ui-ink hover:opacity-100";
 
   return (
     <div class="flex min-h-0 flex-1 flex-col">
-      <div class="flex items-center justify-between gap-1.5 border-b border-ag-rim bg-transparent px-2.5 py-2 text-[11.5px] font-bold text-ns-muted">
+      <div class="flex items-center justify-between gap-1.5 border-b border-ag-rim bg-transparent px-2.5 py-2 text-[11.5px] font-bold text-ui-muted">
         <span>{props.t().sessions}</span>
         <div class="inline-flex items-center gap-1">
           <button
             type="button"
-            class="inline-flex h-6 cursor-pointer items-center justify-center gap-1 rounded-md border-none bg-ns-primary-container px-2 text-[11px] leading-none font-semibold text-ns-on-primary-container transition hover:brightness-95"
+            class="inline-flex h-6 cursor-pointer items-center justify-center gap-1 rounded-md border-none bg-ui-primary-container px-2 text-[11px] leading-none font-semibold text-ui-on-primary-container transition hover:brightness-95"
             data-testid="agent-new-chat-btn"
             onClick={props.onNewChat}
           >
@@ -128,11 +128,11 @@ export function ThreadList(props: {
         </div>
       </div>
 
-      <div class="flex items-center gap-1.5 border-b border-ag-rim px-2 py-1.5 text-ns-muted">
+      <div class="flex items-center gap-1.5 border-b border-ag-rim px-2 py-1.5 text-ui-muted">
         <SearchIcon size={13} />
         <input
           type="search"
-          class="min-w-0 flex-1 border-none bg-transparent font-[inherit] text-[12px] text-ns-ink outline-none placeholder:text-ns-muted placeholder:opacity-70 [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-cancel-button]:appearance-none"
+          class="min-w-0 flex-1 border-none bg-transparent font-[inherit] text-[12px] text-ui-ink outline-none placeholder:text-ui-muted placeholder:opacity-70 [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-cancel-button]:appearance-none"
           data-testid="agent-thread-search-input"
           placeholder={props.t().searchThreadsPlaceholder}
           value={props.searchQuery}
@@ -156,8 +156,8 @@ export function ThreadList(props: {
           type="button"
           class={`inline-flex h-[22px] cursor-pointer items-center justify-center rounded-full border px-2.5 font-[inherit] text-[11px] leading-none transition ${
             props.filterSubagents
-              ? "border-ns-primary/38 bg-ns-primary/14 font-semibold text-ns-primary"
-              : "border-ag-rim bg-transparent font-medium text-ns-muted hover:bg-ns-ink/5 hover:text-ns-ink"
+              ? "border-ui-primary/38 bg-ui-primary/14 font-semibold text-ui-primary"
+              : "border-ag-rim bg-transparent font-medium text-ui-muted hover:bg-ui-ink/5 hover:text-ui-ink"
           }`}
           data-testid="agent-thread-filter-subagents"
           onClick={props.onToggleSubagents}
@@ -168,8 +168,8 @@ export function ThreadList(props: {
           type="button"
           class={`inline-flex h-[22px] cursor-pointer items-center justify-center rounded-full border px-2.5 font-[inherit] text-[11px] leading-none transition ${
             props.filterArchived
-              ? "border-ns-primary/38 bg-ns-primary/14 font-semibold text-ns-primary"
-              : "border-ag-rim bg-transparent font-medium text-ns-muted hover:bg-ns-ink/5 hover:text-ns-ink"
+              ? "border-ui-primary/38 bg-ui-primary/14 font-semibold text-ui-primary"
+              : "border-ag-rim bg-transparent font-medium text-ui-muted hover:bg-ui-ink/5 hover:text-ui-ink"
           }`}
           data-testid="agent-thread-filter-archived"
           onClick={props.onToggleArchived}
@@ -182,13 +182,13 @@ export function ThreadList(props: {
         <Show
           when={hasAnyRows()}
           fallback={
-            <div class="px-3 py-[18px] text-center text-[12px] text-ns-muted">
+            <div class="px-3 py-[18px] text-center text-[12px] text-ui-muted">
               {isSearchMode() ? props.t().noMatchingThreads : props.t().noSessions}
             </div>
           }
         >
           <Show when={tree().pinned.length > 0}>
-            <div class="px-3 pt-1.5 pb-[3px] text-[10px] leading-none font-bold tracking-[0.04em] text-ns-muted uppercase opacity-78">
+            <div class="px-3 pt-1.5 pb-[3px] text-[10px] leading-none font-bold tracking-[0.04em] text-ui-muted uppercase opacity-78">
               {props.t().pinnedSection}
             </div>
             <ThreadTree
@@ -219,7 +219,7 @@ export function ThreadList(props: {
           </Show>
           <Show when={tree().roots.length > 0}>
             <Show when={tree().pinned.length > 0 && !isSearchMode()}>
-              <div class="px-3 pt-2 pb-[3px] text-[10px] leading-none font-bold tracking-[0.04em] text-ns-muted uppercase opacity-78">
+              <div class="px-3 pt-2 pb-[3px] text-[10px] leading-none font-bold tracking-[0.04em] text-ui-muted uppercase opacity-78">
                 {props.t().recentSection}
               </div>
             </Show>
@@ -258,10 +258,10 @@ export function ThreadList(props: {
             class="flex shrink-0 items-center justify-between gap-2 border-t border-ag-rim bg-ag-card px-2.5 py-[7px] text-[11.5px]"
             data-testid="sidebar-undo-notice"
           >
-            <span class="truncate text-ns-ink">{notice().label}</span>
+            <span class="truncate text-ui-ink">{notice().label}</span>
             <button
               type="button"
-              class="inline-flex h-[22px] shrink-0 cursor-pointer items-center justify-center gap-1 rounded-md border border-ns-primary/35 bg-ns-primary/12 px-2 font-[inherit] text-[11px] leading-none font-semibold text-ns-primary transition hover:bg-ns-primary/18"
+              class="inline-flex h-[22px] shrink-0 cursor-pointer items-center justify-center gap-1 rounded-md border border-ui-primary/35 bg-ui-primary/12 px-2 font-[inherit] text-[11px] leading-none font-semibold text-ui-primary transition hover:bg-ui-primary/18"
               data-testid="thread-undo-btn"
               onClick={() => props.onUndo?.()}
             >

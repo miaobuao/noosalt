@@ -23,11 +23,11 @@ export function readTerminalTheme(): ITheme {
     (document.documentElement.dataset.nsTheme !== "light" &&
       window.matchMedia?.("(prefers-color-scheme: dark)").matches);
 
-  const background = cssVar("--ns-surface", isDark ? "#1b1c22" : "#fbfbfe");
-  const foreground = cssVar("--ns-ink", isDark ? "#e4e2ea" : "#1a1b22");
-  const cursor = cssVar("--ns-primary", isDark ? "#b9c4ff" : "#3145d2");
+  const background = cssVar("--ui-surface", isDark ? "#1b1c22" : "#fbfbfe");
+  const foreground = cssVar("--ui-ink", isDark ? "#e4e2ea" : "#1a1b22");
+  const cursor = cssVar("--ui-primary", isDark ? "#b9c4ff" : "#3145d2");
   const selectionBackground = cssVar(
-    "--ns-primary-container",
+    "--ui-primary-container",
     isDark ? "rgba(185, 196, 255, 0.25)" : "rgba(49, 69, 210, 0.16)",
   );
 

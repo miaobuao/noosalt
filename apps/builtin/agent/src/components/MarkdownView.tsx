@@ -20,7 +20,7 @@ import {
 } from "./codeHighlight";
 
 const INLINE_CODE_CLS =
-  "md-inline-code rounded-[4px] bg-ns-ink/[0.055] px-1 py-px font-mono text-[0.9em] dark:bg-white/[0.08]";
+  "md-inline-code rounded-[4px] bg-ui-ink/[0.055] px-1 py-px font-mono text-[0.9em] dark:bg-white/[0.08]";
 
 export function renderHighlightedText(
   text: string,
@@ -35,7 +35,7 @@ export function renderHighlightedText(
   for (const [start, end] of ranges) {
     if (start > cursor) out.push(text.slice(cursor, start));
     out.push(
-      <mark class="rounded-[3px] bg-ns-primary/26 px-px text-inherit">
+      <mark class="rounded-[3px] bg-ui-primary/26 px-px text-inherit">
         {text.slice(start, end)}
       </mark>,
     );
@@ -94,7 +94,7 @@ function renderInlineTokens(
         if (safeHref) {
           out.push(
             <a
-              class="text-ns-primary underline"
+              class="text-ui-primary underline"
               href={safeHref}
               target="_blank"
               rel="noopener noreferrer"
@@ -179,7 +179,7 @@ function CodeBlock(props: {
       class="overflow-hidden rounded-[9px] border border-ag-rim-strong/80 bg-ag-code"
       data-lang={props.lang || "text"}
     >
-      <div class="flex min-h-7 items-center justify-between border-b border-ag-rim/80 bg-transparent px-2.5 text-[11px] leading-[1.2] text-ns-muted">
+      <div class="flex min-h-7 items-center justify-between border-b border-ag-rim/80 bg-transparent px-2.5 text-[11px] leading-[1.2] text-ui-muted">
         <span class="font-mono leading-none font-medium opacity-78">
           {props.lang || "text"}
         </span>
@@ -187,10 +187,10 @@ function CodeBlock(props: {
           <Show when={isMermaid()}>
             <button
               type="button"
-              class={`inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border border-transparent transition hover:bg-ag-well hover:text-ns-ink ${
+              class={`inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border border-transparent transition hover:bg-ag-well hover:text-ui-ink ${
                 showMermaidSource()
-                  ? "bg-ns-primary/12 text-ns-primary"
-                  : "bg-transparent text-ns-muted"
+                  ? "bg-ui-primary/12 text-ui-primary"
+                  : "bg-transparent text-ui-muted"
               }`}
               title={showMermaidSource() ? "Render diagram" : "View Mermaid source"}
               aria-label={showMermaidSource() ? "Render diagram" : "View Mermaid source"}
@@ -201,8 +201,8 @@ function CodeBlock(props: {
           </Show>
           <button
             type="button"
-            class={`inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border border-transparent bg-transparent transition hover:bg-ag-well hover:text-ns-ink ${
-              copied() ? "text-ns-success" : "text-ns-muted"
+            class={`inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border border-transparent bg-transparent transition hover:bg-ag-well hover:text-ui-ink ${
+              copied() ? "text-ui-success" : "text-ui-muted"
             }`}
             title={copied() ? props.copiedLabel : props.copyLabel}
             aria-label={copied() ? props.copiedLabel : props.copyLabel}
@@ -322,7 +322,7 @@ function renderListItemContent(
       <Show when={item.task}>
         <input
           type="checkbox"
-          class="mr-1.5 align-middle accent-ns-primary"
+          class="mr-1.5 align-middle accent-ui-primary"
           checked={Boolean(item.checked)}
           disabled
         />
@@ -447,7 +447,7 @@ function MarkdownBlockItem(props: {
         })()}
       </Match>
       <Match when={kind() === "blockquote"}>
-        <blockquote class="m-0 rounded-r-[7px] border-l-[3px] border-ns-primary bg-ns-surface-low px-[11px] py-[5px] text-ns-muted">
+        <blockquote class="m-0 rounded-r-[7px] border-l-[3px] border-ui-primary bg-ui-surface-low px-[11px] py-[5px] text-ui-muted">
           {renderBlockList((stableToken() as Tokens.Blockquote).tokens ?? [], {
             isDark: props.isDark,
             copyLabel: props.copyLabel,
@@ -457,7 +457,7 @@ function MarkdownBlockItem(props: {
         </blockquote>
       </Match>
       <Match when={kind() === "hr"}>
-        <hr class="my-1 border-0 border-t border-ns-border" />
+        <hr class="my-1 border-0 border-t border-ui-border" />
       </Match>
       <Match when={kind() === "paragraph"}>
         <p class="m-0 whitespace-pre-wrap">

@@ -167,7 +167,7 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
         }}
       >
         <div
-          class="wb-surface-card flex w-[min(92vw,540px)] flex-col overflow-hidden rounded-2xl border shadow-2xl"
+          class="wb-surface-card flex w-[min(92vw,40rem)] flex-col overflow-hidden rounded-2xl border shadow-2xl"
           onKeyDown={(e) => {
             const list = items();
             if (e.key === "Escape") {
@@ -188,8 +188,8 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
             }
           }}
         >
-          <div class="flex items-center gap-2.5 border-b border-[var(--ns-border)] px-3.5 py-2.5">
-            <SearchIcon size={16} class="shrink-0 text-[var(--ns-muted)]" />
+          <div class="flex items-center gap-2.5 border-b border-[var(--ui-border)] px-3.5 py-2.5">
+            <SearchIcon size={16} class="shrink-0 text-[var(--ui-muted)]" />
             <input
               ref={(el) => {
                 inputRef = el;
@@ -197,7 +197,7 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
               type="text"
               value={query()}
               placeholder={props.dict.searchPlaceholder}
-              class="min-w-0 flex-1 bg-transparent text-sm text-[var(--ns-ink)] outline-none placeholder:text-[var(--ns-muted)]"
+              class="min-w-0 flex-1 bg-transparent text-sm text-[var(--ui-ink)] outline-none placeholder:text-[var(--ui-muted)]"
               onInput={(e) => {
                 setQuery(e.currentTarget.value);
                 setSelectedIndex(0);
@@ -205,11 +205,11 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
             />
           </div>
 
-          <div class="max-h-80 overflow-y-auto p-1.5">
+          <div class="max-h-[26rem] overflow-y-auto p-1.5">
             <Show
               when={items().length > 0}
               fallback={
-                <div class="px-3 py-6 text-center text-xs text-[var(--ns-muted)]">
+                <div class="px-3 py-6 text-center text-xs text-[var(--ui-muted)]">
                   {props.dict.noResults}
                 </div>
               }
@@ -221,8 +221,8 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
                     class={cn(
                       "flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-sm transition-colors",
                       idx() === selectedIndex()
-                        ? "bg-[var(--ns-primary-container,rgba(79,70,229,0.14))] text-[var(--ns-on-primary-container,var(--ns-primary,#4f46e5))]"
-                        : "text-[var(--ns-text,#1e293b)] hover:bg-[var(--ns-hover,rgba(128,128,128,0.08))]",
+                        ? "bg-[var(--ui-primary-container,rgba(79,70,229,0.14))] text-[var(--ui-on-primary-container,var(--ui-primary,#4f46e5))]"
+                        : "text-[var(--ui-ink)] hover:bg-[var(--ui-surface-high)]",
                     )}
                     onMouseEnter={() => setSelectedIndex(idx())}
                     onClick={() => activate(item)}
@@ -235,7 +235,7 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
                       />
                       <span class="truncate font-medium">{item.label}</span>
                     </span>
-                    <span class="shrink-0 text-xs text-[var(--ns-muted)]">
+                    <span class="shrink-0 text-xs text-[var(--ui-muted)]">
                       {item.subtitle}
                     </span>
                   </button>

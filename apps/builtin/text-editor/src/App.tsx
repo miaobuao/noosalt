@@ -592,7 +592,7 @@ export function App() {
             />
           </span>
           <span
-            class="ns-truncate text-[14.5px] font-bold text-ns-ink max-[560px]:hidden"
+            class="ns-truncate text-[14.5px] font-bold text-ui-ink max-[560px]:hidden"
             id="activeFileTitle"
           >
             {target() ? target()!.name : dict().untitled}
@@ -659,7 +659,7 @@ export function App() {
                 size="sm"
                 class={cn(
                   findOpen() &&
-                    "bg-ns-secondary-container text-ns-on-secondary-container",
+                    "bg-ui-secondary-container text-ui-on-secondary-container",
                 )}
                 title={dict().findTitle}
                 aria-label={dict().findTitle}
@@ -690,7 +690,7 @@ export function App() {
               </div>
             </div>
             <span
-              class="mx-0.5 h-[18px] w-px shrink-0 bg-ns-border max-[680px]:hidden"
+              class="mx-0.5 h-[18px] w-px shrink-0 bg-ui-border max-[680px]:hidden"
               aria-hidden="true"
             />
           </Show>
@@ -903,7 +903,7 @@ export function App() {
             <CodeIcon size={24} strokeWidth={1.9} />
           </div>
           <div
-            class="ns-truncate max-w-full text-[14.5px] font-bold text-ns-ink"
+            class="ns-truncate max-w-full text-[14.5px] font-bold text-ui-ink"
             id="binaryTitle"
           >
             {target()?.name || ""}
@@ -911,7 +911,7 @@ export function App() {
           <div class="ns-muted" id="binaryMeta">
             {dict().binaryLabel(formatByteSize(byteLength()))}
           </div>
-          <div class="text-[12px] text-ns-muted">
+          <div class="text-[12px] text-ui-muted">
             {dict().binaryHint}
           </div>
         </div>
@@ -943,7 +943,7 @@ export function App() {
             })()}
           </div>
           <Show when={docState().kind === "too-large"}>
-            <div class="text-[12.5px] text-ns-muted">
+            <div class="text-[12.5px] text-ui-muted">
               {dict().tooLargeHint(
                 formatByteSize(byteLength()),
                 formatByteSize(MAX_EDITABLE_BYTES),

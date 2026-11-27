@@ -82,7 +82,7 @@ export function ThreadTree(props: ThreadTreeProps) {
     if (isRunning) {
       return (
         <span
-          class="ag-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-ns-primary"
+          class="ag-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-ui-primary"
           title={props.t().threadRunning}
         />
       );
@@ -96,11 +96,11 @@ export function ThreadTree(props: ThreadTreeProps) {
       );
     }
     if (session.status === "failed") {
-      return <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-ns-error" />;
+      return <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-ui-error" />;
     }
     if (!isChild && (session.settled || session.status === "completed")) {
       return (
-        <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-ns-success/85" />
+        <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-ui-success/85" />
       );
     }
     return null;
@@ -109,18 +109,18 @@ export function ThreadTree(props: ThreadTreeProps) {
   const renderChildGlyph = (session: ThreadRowItem) => {
     switch (session.origin.kind) {
       case "fork":
-        return <BranchIcon size={12} class="shrink-0 text-ns-muted/85" />;
+        return <BranchIcon size={12} class="shrink-0 text-ui-muted/85" />;
       case "side_chat":
-        return <Columns2Icon size={12} class="shrink-0 text-ns-primary/85" />;
+        return <Columns2Icon size={12} class="shrink-0 text-ui-primary/85" />;
       case "subagent":
-        return <LayersIcon size={12} class="shrink-0 text-ns-muted/85" />;
+        return <LayersIcon size={12} class="shrink-0 text-ui-muted/85" />;
       default:
         return null;
     }
   };
 
   const iconBtnCls =
-    "thread-row-action-btn inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-ns-muted opacity-72 transition hover:bg-ns-ink/[0.08] hover:text-ns-ink hover:opacity-100";
+    "thread-row-action-btn inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border-none bg-transparent text-ui-muted opacity-72 transition hover:bg-ui-ink/[0.08] hover:text-ui-ink hover:opacity-100";
 
   const handleTreeKeyDown = (
     ev: KeyboardEvent & { currentTarget: HTMLDivElement },
@@ -245,10 +245,10 @@ export function ThreadTree(props: ThreadTreeProps) {
                   isChild
                     ? `text-[12px] ${
                         isActive()
-                          ? "font-semibold text-ns-ink"
-                          : "font-normal text-ns-ink/82 group-hover/row:text-ns-ink"
+                          ? "font-semibold text-ui-ink"
+                          : "font-normal text-ui-ink/82 group-hover/row:text-ui-ink"
                       }`
-                    : `text-[12.5px] text-ns-ink ${
+                    : `text-[12.5px] text-ui-ink ${
                         isActive() ? "font-semibold" : "font-medium"
                       }`
                 }`}
@@ -265,7 +265,7 @@ export function ThreadTree(props: ThreadTreeProps) {
           >
             <input
               type="text"
-              class="thread-rename-input h-[22px] min-w-0 flex-1 rounded-[5px] border border-ns-primary bg-ag-card px-1.5 font-[inherit] text-[12px] text-ns-ink outline-none"
+              class="thread-rename-input h-[22px] min-w-0 flex-1 rounded-[5px] border border-ui-primary bg-ag-card px-1.5 font-[inherit] text-[12px] text-ui-ink outline-none"
               value={props.draftTitle}
               ref={(el) =>
                 queueMicrotask(() => {
@@ -291,7 +291,7 @@ export function ThreadTree(props: ThreadTreeProps) {
 
           <Show when={hasChildren && !isExpandedBranch()}>
             <span
-              class="inline-flex h-[17px] min-w-[17px] shrink-0 items-center justify-center rounded-full bg-ns-ink/[0.08] px-1 font-mono text-[10px] leading-none font-semibold text-ns-muted"
+              class="inline-flex h-[17px] min-w-[17px] shrink-0 items-center justify-center rounded-full bg-ui-ink/[0.08] px-1 font-mono text-[10px] leading-none font-semibold text-ui-muted"
               title={`${totalDescendants}`}
             >
               <span class="ag-cap-center">{totalDescendants}</span>
@@ -299,7 +299,7 @@ export function ThreadTree(props: ThreadTreeProps) {
           </Show>
 
           <Show when={session.origin.kind === "subagent"}>
-            <span class="inline-flex h-[18px] shrink-0 items-center justify-center rounded-[4px] bg-ns-ink/[0.07] px-1.5 text-[10px] leading-none font-medium text-ns-muted">
+            <span class="inline-flex h-[18px] shrink-0 items-center justify-center rounded-[4px] bg-ui-ink/[0.07] px-1.5 text-[10px] leading-none font-medium text-ui-muted">
               <span class="ag-cap-center">
                 {session.policy.runtimeMode === "read-only"
                   ? props.t().runtimeModeReadOnly
@@ -310,7 +310,7 @@ export function ThreadTree(props: ThreadTreeProps) {
 
           <Show when={session.origin.kind === "side_chat"}>
             <span
-              class="inline-flex h-[18px] shrink-0 items-center justify-center rounded-[4px] bg-ns-primary/12 px-1.5 text-[10px] leading-none font-medium text-ns-primary"
+              class="inline-flex h-[18px] shrink-0 items-center justify-center rounded-[4px] bg-ui-primary/12 px-1.5 text-[10px] leading-none font-medium text-ui-primary"
               data-testid={`agent-thread-badge-side-chat-${session.id}`}
             >
               <span class="ag-cap-center">{props.t().openSideChatAction}</span>
@@ -320,7 +320,7 @@ export function ThreadTree(props: ThreadTreeProps) {
           <div class="relative ml-auto inline-flex shrink-0 items-center">
             <Show when={relTime()}>
               <span
-                class="text-[10.5px] leading-none whitespace-nowrap text-ns-muted/75 tabular-nums group-focus-within/row:hidden group-hover/row:hidden"
+                class="text-[10.5px] leading-none whitespace-nowrap text-ui-muted/75 tabular-nums group-focus-within/row:hidden group-hover/row:hidden"
                 title={new Date(
                   session.searchMatch?.messageTs ?? session.updatedAt,
                 ).toLocaleString()}
@@ -331,7 +331,7 @@ export function ThreadTree(props: ThreadTreeProps) {
             <div class="hidden shrink-0 items-center gap-0.5 group-focus-within/row:inline-flex group-hover/row:inline-flex">
               <button
                 type="button"
-                class={`${iconBtnCls}${session.pinned ? " !text-ns-primary !opacity-100" : ""}`}
+                class={`${iconBtnCls}${session.pinned ? " !text-ui-primary !opacity-100" : ""}`}
                 data-testid={`agent-thread-pin-${session.id}`}
                 title={
                   session.pinned ? props.t().unpinThread : props.t().pinThread
@@ -381,7 +381,7 @@ export function ThreadTree(props: ThreadTreeProps) {
               </button>
               <button
                 type="button"
-                class="thread-row-action-btn inline-flex h-[22px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-md border-none bg-transparent p-0 text-ns-muted hover:bg-ns-error-container hover:text-ns-on-error-container"
+                class="thread-row-action-btn inline-flex h-[22px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-md border-none bg-transparent p-0 text-ui-muted hover:bg-ui-error-container hover:text-ui-on-error-container"
                 title={props.t().deleteSession}
                 aria-label={props.t().deleteSession}
                 onClick={(ev) => {
@@ -398,11 +398,11 @@ export function ThreadTree(props: ThreadTreeProps) {
         <Show when={session.searchMatch}>
           {(match) => (
             <div
-              class="truncate text-[11px] leading-snug text-ns-muted"
+              class="truncate text-[11px] leading-snug text-ui-muted"
               data-testid="agent-thread-search-snippet"
             >
               <Show when={match().source === "message"}>
-                <span class="font-semibold text-ns-ink opacity-72">
+                <span class="font-semibold text-ui-ink opacity-72">
                   {props.t().bodyMatchTag} ·{" "}
                 </span>
               </Show>
@@ -430,10 +430,10 @@ export function ThreadTree(props: ThreadTreeProps) {
 
     const rowBgCls = () =>
       isActive()
-        ? "bg-ns-primary/12 text-ns-ink"
+        ? "bg-ui-primary/12 text-ui-ink"
         : isSideOpen()
-          ? "bg-ns-ink/[0.07] text-ns-ink"
-          : "hover:bg-ns-ink/[0.05]";
+          ? "bg-ui-ink/[0.07] text-ui-ink"
+          : "hover:bg-ui-ink/[0.05]";
 
     return (
       <li
@@ -465,7 +465,7 @@ export function ThreadTree(props: ThreadTreeProps) {
               isActive() || (node.depth === 0 && index() === 0) ? 0 : -1
             }
             data-testid={`agent-thread-row-${session.id}`}
-            class={`group/row flex min-w-0 cursor-pointer items-center gap-1 rounded-lg outline-none transition focus-visible:ring-1 focus-visible:ring-ns-primary/60 ${
+            class={`group/row flex min-w-0 cursor-pointer items-center gap-1 rounded-lg outline-none transition focus-visible:ring-1 focus-visible:ring-ui-primary/60 ${
               isChild ? "min-h-[27px]" : "min-h-[30px]"
             } ${hasChildren ? "pr-2 pl-1.5" : "px-2"} ${rowBgCls()}`}
             onClick={() => {
@@ -477,7 +477,7 @@ export function ThreadTree(props: ThreadTreeProps) {
               <button
                 type="button"
                 tabIndex={-1}
-                class="relative z-10 inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-[4px] border-none bg-transparent p-0 text-ns-muted transition hover:bg-ns-ink/10 hover:text-ns-ink"
+                class="relative z-10 inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-[4px] border-none bg-transparent p-0 text-ui-muted transition hover:bg-ui-ink/10 hover:text-ui-ink"
                 aria-label="Toggle child threads"
                 aria-expanded={isExpanded()}
                 onClick={(ev) => {
