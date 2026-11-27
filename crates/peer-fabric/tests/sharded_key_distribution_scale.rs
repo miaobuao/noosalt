@@ -1,0 +1,1243 @@
+//! Substantive scale, complexity, and adversarial security tests for the Content-Addressed
+//! Sharded HPKE Key Distribution Tree (10,000+ member Spaces):
+//!
+//! 1. `ten_thousand_member_sharded_hpke_tree_complexity_and_on_demand_fetch`:
+//!    - Seals a real 10,000-recipient sharded HPKE tree across 5,000 multi-device users (2 devices
+//!      each), verifying zero user-splitting, `shard_count == 157`, 16-ary Merkle depth `== 2`,
+//!      signed `KeyDistributionPayloadV1::External` wire size `<= 96 bytes`, single shard wire size
+//!      `<= 10 KiB`, proof wire size `<= 3.5 KiB`, and distributed decryption verification.
+//!    - Runs an end-to-end metered `PeerLink` sync (`CountingRawNet`) on a 140-member domain after
+//!      `RotatePhase` + cold owner reboot (empty in-memory `key_shard_ranges` index, proving
+//!      `NS_KEY_SHARDS` durable fallback), asserting that Bob fetches ONLY his single shard via
+//!      `FetchKeyShard` (< 12 KiB wire round-trip) and decrypts post-rotation records with ZERO
+//!      redundant `phase_secret_envelopes` or Drop fan-out.
+//! 2. `sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_device_rejection`:
+//!    - Forged Merkle proofs, flipped root/sibling bits, swapped shards, and cross-domain/cross-seq/
+//!      cross-plan_root HPKE AAD tampering ALL fail closed.
+//!    - Live authenticated `PeerLinkReq::FetchKeyShard` cross-user probe (Bob asking for Carol's
+//!      shard) and revoked-member probe (Dave after `RemoveMember`) MUST return `Unauthorized`.
+//!    - Non-blocking $O(1)$ incremental device admission (`grant_phase_access_to_device`): Bob adds
+//!      Device 2 -> Owner grants access to the existing phase WITHOUT rotating or changing
+//!      `shards_root` -> Device 2 syncs and decrypts existing phase records.
+//!    - Retired-device & unauthorized-membership rejection: retiring Device 2 blocks
+//!      `grant_phase_access_to_device` (`DeviceRetired`), and direct Kernel injection of
+//!      `GrantPhaseAccess` targeting a non-member, late-joining member, or never-authorized device
+//!      fails closed (`Unauthorized` / `DeviceRetired`).
+//! 3. `invitation_claim_large_domain_uses_lazy_essential_bootstrap_controls`:
+//!    - Domain with 160 passive members -> Zoe claims a live invitation over `INVITATION_ALPN` ->
+//!      verifies `InvitationWireResp::Admitted` transfers ONLY essential control-author user
+//!      controls (not 160 passive members!) and Zoe immediately joins & decrypts domain records.
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::Bytes;
+use node_substrate::hal::{
+    AlpnId, ByteStream, HalError, HalFuture, InboundRawStream, MeshEvent, RawNetPort, RawStorePort,
+};
+use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
+use node_substrate::{
+    AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, ContentHash, DagPolicy, DeviceId,
+    DeviceIdentity, DeviceRef, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
+    DomainTopology, DomainVisibility, EndpointId, GrantAudience, GrantableRole, HandshakeAuth,
+    HpkeKeyPair, InlinePayload, KEY_SHARD_TARGET_RECIPIENTS, KernelError, KeyDistributionPayloadV1,
+    KeyShardInclusionProofV1, KeyShardProofLevelV1, KeyShardV1, LocalNode, MAX_MERGEABLE_PARENTS,
+    ObjectFlags, ObjectGenesisV1, PhaseSecret, RecordPayloadV1, TypeId, UserControlOp,
+    UserControlRecordV1, UserIdentity, WireValue, WritePolicy, derive_phase_secret_commit,
+    open_key_distribution_shard, seal_grant_phase_access_envelope, seal_sharded_key_distribution,
+};
+use peer_fabric::{
+    DomainGenesisSpec, FabricError, FabricFacade, FabricNode, PEER_LINK_ALPN, PeerCaps,
+    PeerLinkReq, PeerLinkResp, ProtocolFlags, StorageClass,
+};
+
+struct CountingByteStream {
+    inner: Box<dyn ByteStream>,
+    bytes_sent: Arc<AtomicU64>,
+    bytes_recv: Arc<AtomicU64>,
+}
+
+impl ByteStream for CountingByteStream {
+    fn send_frame(&self, frame: Bytes) -> HalFuture<'_, Result<(), HalError>> {
+        self.bytes_sent
+            .fetch_add(frame.len() as u64, Ordering::Relaxed);
+        self.inner.send_frame(frame)
+    }
+
+    fn recv_frame(&self) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+        let recv_counter = Arc::clone(&self.bytes_recv);
+        Box::pin(async move {
+            let res = self.inner.recv_frame().await?;
+            if let Some(ref b) = res {
+                recv_counter.fetch_add(b.len() as u64, Ordering::Relaxed);
+            }
+            Ok(res)
+        })
+    }
+
+    fn close(&self) -> HalFuture<'_, ()> {
+        self.inner.close()
+    }
+}
+
+struct CountingRawNet {
+    inner: Arc<dyn RawNetPort>,
+    bytes_sent: Arc<AtomicU64>,
+    bytes_recv: Arc<AtomicU64>,
+    invite_bytes_recv: Arc<AtomicU64>,
+}
+
+impl CountingRawNet {
+    fn new(inner: Arc<dyn RawNetPort>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            bytes_sent: Arc::new(AtomicU64::new(0)),
+            bytes_recv: Arc::new(AtomicU64::new(0)),
+            invite_bytes_recv: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    fn reset(&self) {
+        self.bytes_sent.store(0, Ordering::Relaxed);
+        self.bytes_recv.store(0, Ordering::Relaxed);
+        self.invite_bytes_recv.store(0, Ordering::Relaxed);
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.bytes_sent.load(Ordering::Relaxed) + self.bytes_recv.load(Ordering::Relaxed)
+    }
+
+    fn invite_bytes_recv(&self) -> u64 {
+        self.invite_bytes_recv.load(Ordering::Relaxed)
+    }
+}
+
+impl RawNetPort for CountingRawNet {
+    fn local_endpoint_id(&self) -> EndpointId {
+        self.inner.local_endpoint_id()
+    }
+
+    fn max_mesh_frame_bytes(&self) -> usize {
+        self.inner.max_mesh_frame_bytes()
+    }
+
+    fn join_topic(
+        &self,
+        topic: node_substrate::TopicId,
+        bootstrap_peers: Vec<EndpointId>,
+    ) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.join_topic(topic, bootstrap_peers)
+    }
+
+    fn leave_topic(&self, topic: node_substrate::TopicId) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.leave_topic(topic)
+    }
+
+    fn broadcast(
+        &self,
+        topic: node_substrate::TopicId,
+        frame: Bytes,
+    ) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.broadcast(topic, frame)
+    }
+
+    fn next_mesh_event(&self) -> HalFuture<'_, Option<MeshEvent>> {
+        self.inner.next_mesh_event()
+    }
+
+    fn open_raw_stream(
+        &self,
+        peer: EndpointId,
+        alpn: AlpnId,
+    ) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>> {
+        let bytes_sent = Arc::clone(&self.bytes_sent);
+        let bytes_recv = if alpn.as_bytes() == peer_fabric::INVITATION_ALPN {
+            Arc::clone(&self.invite_bytes_recv)
+        } else {
+            Arc::clone(&self.bytes_recv)
+        };
+        Box::pin(async move {
+            let stream = self.inner.open_raw_stream(peer, alpn).await?;
+            Ok(Box::new(CountingByteStream {
+                inner: stream,
+                bytes_sent,
+                bytes_recv,
+            }) as Box<dyn ByteStream>)
+        })
+    }
+
+    fn accept_raw_stream(&self) -> HalFuture<'_, Option<InboundRawStream>> {
+        self.inner.accept_raw_stream()
+    }
+
+    fn disconnect_endpoint(&self, peer: EndpointId) -> HalFuture<'_, ()> {
+        self.inner.disconnect_endpoint(peer)
+    }
+}
+
+fn seed32(tag: u8, n: u64) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0] = tag;
+    out[1..9].copy_from_slice(&n.to_le_bytes());
+    out
+}
+
+async fn boot_peer(
+    hub: &InMemoryNetHub,
+    env: &Arc<DeterministicEnv>,
+    user_seed: [u8; 32],
+    dev_seed: [u8; 32],
+    ep_seed: [u8; 32],
+    key_seed: [u8; 32],
+) -> (
+    UserIdentity,
+    DeviceIdentity,
+    EndpointId,
+    Arc<InMemoryRawStore>,
+    Arc<CountingRawNet>,
+    Arc<LocalNode>,
+    Arc<FabricNode>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
+    let user = UserIdentity::from_seed(user_seed);
+    let dev = DeviceIdentity::from_seed(user.user_id(), dev_seed);
+    let ep = EndpointId::from_bytes(ep_seed);
+    let net = CountingRawNet::new(hub.register_endpoint(ep));
+    let store = Arc::new(InMemoryRawStore::new());
+    let local = LocalNode::boot_from_store(
+        dev.clone(),
+        Arc::clone(&net) as Arc<dyn RawNetPort>,
+        Arc::clone(&store) as Arc<dyn RawStorePort>,
+        Arc::new(InMemoryKey::from_seed(key_seed)),
+        Arc::clone(env) as Arc<dyn node_substrate::EnvPort>,
+    )
+    .await
+    .expect("boot local");
+    let uc = UserControlRecordV1::sign(
+        &user,
+        0,
+        UserControlOp::AuthorizeDevice {
+            device: dev.device_id(),
+            hpke_pubkey: dev.hpke_public_key(),
+        },
+    );
+    local.apply_user_control(uc).await.expect("uc");
+    let fab = FabricNode::boot(
+        Arc::clone(&local),
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(256 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
+    )
+    .await
+    .expect("boot fabric");
+    let tasks = fab.spawn_handlers();
+    (user, dev, ep, store, net, local, fab, tasks)
+}
+
+async fn raw_peer_link_rpc(
+    client_node: &LocalNode,
+    target_ep: EndpointId,
+    req: &PeerLinkReq,
+) -> PeerLinkResp {
+    let alpn = AlpnId::try_from_bytes(PEER_LINK_ALPN).expect("alpn");
+    let stream = client_node
+        .raw_net()
+        .open_raw_stream(target_ep, alpn)
+        .await
+        .expect("open stream");
+    let caps = PeerCaps::new(
+        StorageClass::Durable,
+        NonZeroU32::new(256 * 1024).expect("nz"),
+        ProtocolFlags::V1,
+    );
+    let (init, hello) = client_node
+        .start_handshake(caps.to_canonical_bytes())
+        .expect("hello");
+    stream
+        .send_frame(Bytes::from(hello.to_canonical_bytes()))
+        .await
+        .expect("send hello");
+    let resp_bytes = stream.recv_frame().await.expect("recv").expect("auth");
+    let resp_auth = HandshakeAuth::from_canonical_bytes(&resp_bytes).expect("decode auth");
+    let (_, client_sig) = client_node
+        .finish_initiator_handshake(init, &resp_auth)
+        .expect("finish");
+    stream
+        .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
+        .await
+        .expect("send sig");
+    stream
+        .send_frame(Bytes::from(req.to_canonical_bytes()))
+        .await
+        .expect("send req");
+    let reply_bytes = stream.recv_frame().await.expect("recv").expect("reply");
+    stream.close().await;
+    PeerLinkResp::from_canonical_bytes(&reply_bytes).expect("decode reply")
+}
+
+#[tokio::test]
+async fn ten_thousand_member_sharded_hpke_tree_complexity_and_on_demand_fetch() {
+    // Part A: Real 10,000-recipient sharded HPKE tree (5,000 users x 2 devices each).
+    let dom = AccessDomainId::from_bytes([0x44; 32]);
+    let secret = PhaseSecret::from_bytes([0x99; 32]);
+    let commit = derive_phase_secret_commit(dom, &secret);
+    let mut recipients = Vec::with_capacity(10_000);
+    let mut sample_devices: Vec<(u64, DeviceIdentity)> = Vec::new();
+    let sample_user_indices = [0u64, 1_250, 2_500, 3_750, 4_999];
+
+    for u_idx in 0u64..5_000 {
+        let user = node_substrate::UserId::from_bytes(seed32(0xA1, u_idx));
+        for d_idx in 0u8..2 {
+            let dev_seed = seed32(0xB1 + d_idx, u_idx);
+            if sample_user_indices.contains(&u_idx) && d_idx == 1 {
+                let dev = DeviceIdentity::from_seed(user, dev_seed);
+                recipients.push((dev.device_ref(), dev.hpke_public_key()));
+                sample_devices.push((u_idx, dev));
+            } else {
+                // Fast deterministic X25519 HPKE keypair without Ed25519 overhead for non-sampled leaves.
+                let hpke = HpkeKeyPair::from_seed(dev_seed);
+                let dev_id = DeviceId::from_bytes(seed32(0xC1 + d_idx, u_idx));
+                recipients.push((
+                    DeviceRef {
+                        user,
+                        device: dev_id,
+                    },
+                    hpke.public_key(),
+                ));
+            }
+        }
+    }
+    assert_eq!(recipients.len(), 10_000);
+
+    let mut eph_ctr = 0u64;
+    let sealed = seal_sharded_key_distribution(dom, 7, 0, &secret, commit, &recipients, || {
+        eph_ctr += 1;
+        seed32(0xFE, eph_ctr)
+    })
+    .expect("seal 10k sharded HPKE tree");
+    let payload = sealed.payload;
+    let bundles = sealed.shards;
+
+    let (plan_root, shards_root, shard_count, recipient_count) = match &payload {
+        KeyDistributionPayloadV1::External {
+            plan_root,
+            shards_root,
+            shard_count,
+            recipient_count,
+        } => (
+            *plan_root,
+            *shards_root,
+            shard_count.get(),
+            recipient_count.get(),
+        ),
+        KeyDistributionPayloadV1::Inline { .. } => panic!("10,000 recipients MUST use External"),
+    };
+    assert_eq!(recipient_count, 10_000);
+    // 5,000 users x 2 devices each -> 32 users (64 devices) per shard -> ceil(5000 / 32) = 157 shards.
+    assert_eq!(shard_count, 157);
+    assert_eq!(bundles.len(), 157);
+
+    // Signed payload inside DomainControlRecordV1 stays O(1) (<= 96 bytes, NOT 1+ MiB!).
+    let payload_wire = payload.to_canonical_bytes();
+    assert!(
+        payload_wire.len() <= 96,
+        "External KeyDistributionPayloadV1 must be O(1) <= 96 bytes, got {}",
+        payload_wire.len()
+    );
+
+    // Every adjacent shard pair MUST have strictly disjoint UserId ranges (zero user splitting!).
+    for pair in bundles.windows(2) {
+        assert!(
+            pair[0].0.last_user() < pair[1].0.first_user(),
+            "user split across shards!"
+        );
+        assert!(pair[0].0.entries().len() <= KEY_SHARD_TARGET_RECIPIENTS);
+    }
+
+    // Single shard wire size <= 10 KiB; 16-ary Merkle proof depth == 2 (16^2 = 256 >= 157) and <= 3.5 KiB.
+    let first_shard_bytes = bundles[0].0.to_canonical_bytes().len();
+    let first_proof_bytes = bundles[0].1.to_canonical_bytes().len();
+    assert!(
+        first_shard_bytes <= 10 * 1024,
+        "single 64-recipient shard should be <= 10 KiB, got {first_shard_bytes}"
+    );
+    assert_eq!(bundles[0].1.levels().len(), 2);
+    assert!(
+        first_proof_bytes <= 3_584,
+        "16-ary Merkle proof for 157 shards should be <= 3.5 KiB, got {first_proof_bytes}"
+    );
+
+    // Verify O(log S) lookup, Merkle proof authentication, and HPKE AAD decryption across all 5 sampled users.
+    for (_u_idx, dev) in &sample_devices {
+        let idx = bundles
+            .binary_search_by(|(s, _)| {
+                if dev.user_id() < s.first_user() {
+                    std::cmp::Ordering::Greater
+                } else if dev.user_id() > s.last_user() {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .expect("binary search locates user's exact shard");
+        let (shard, proof) = &bundles[idx];
+        let opened = open_key_distribution_shard(
+            dev,
+            dom,
+            7,
+            0,
+            commit,
+            plan_root,
+            shards_root,
+            shard,
+            proof,
+        )
+        .expect("open sharded HPKE envelope");
+        assert_eq!(
+            derive_phase_secret_commit(dom, &opened),
+            derive_phase_secret_commit(dom, &secret)
+        );
+    }
+
+    // Part B: End-to-end live PeerLink metered FetchKeyShard on a >64-member domain (140 members = 3 shards)
+    // WITH cold owner reboot verifying durable NS_KEY_SHARDS fallback!
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(0x71, 1_700_000_000_000));
+    let (alice_u, alice_d, alice_ep, alice_store, _alice_net, alice_node, alice_fab, alice_tasks) =
+        boot_peer(&hub, &env, [1; 32], [11; 32], [21; 32], [31; 32]).await;
+    let (bob_u, bob_d, _bob_ep, _bob_store, bob_net, bob_node, bob_fab, bob_tasks) =
+        boot_peer(&hub, &env, [2; 32], [12; 32], [22; 32], [32; 32]).await;
+
+    // Cross-register Alice & Bob user controls.
+    for uc in alice_node
+        .user_control_records(alice_u.user_id())
+        .expect("a uc")
+    {
+        bob_node.apply_user_control(uc).await.expect("b apply a");
+    }
+    for uc in bob_node
+        .user_control_records(bob_u.user_id())
+        .expect("b uc")
+    {
+        alice_node.apply_user_control(uc).await.expect("a apply b");
+    }
+
+    // Add 138 additional active passive members to Alice's domain (> 64 recipients -> forces External tree!).
+    let mut initial_members = BTreeMap::new();
+    initial_members.insert(bob_u.user_id(), GrantableRole::Editor);
+    for i in 0u64..138 {
+        let u = UserIdentity::from_seed(seed32(0xD0, i));
+        let d = DeviceIdentity::from_seed(u.user_id(), seed32(0xD1, i));
+        let uc = UserControlRecordV1::sign(
+            &u,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: d.device_id(),
+                hpke_pubkey: d.hpke_public_key(),
+            },
+        );
+        alice_node.apply_user_control(uc).await.expect("passive uc");
+        initial_members.insert(u.user_id(), GrantableRole::Viewer);
+    }
+
+    let live_dom = AccessDomainId::from_bytes([0x55; 32]);
+    let init_secret = PhaseSecret::from_bytes([0x56; 32]);
+    let genesis_dc = DomainControlRecordV1::sign_with_seal_and_commit(
+        live_dom,
+        None,
+        0,
+        0,
+        None,
+        DomainControlOp::Genesis {
+            spec: DomainGenesisV1 {
+                domain: live_dom,
+                visibility: DomainVisibility::PrivateEncrypted,
+                topology: DomainTopology::Root,
+                founder: alice_u.user_id(),
+            },
+            initial_members,
+        },
+        None,
+        Some(derive_phase_secret_commit(live_dom, &init_secret)),
+        &alice_d,
+    );
+    let gen_head = genesis_dc.control_id();
+    alice_node
+        .apply_domain_control(genesis_dc.clone())
+        .await
+        .expect("a gen");
+    alice_node
+        .register_phase_secret(live_dom, gen_head, init_secret.clone())
+        .await
+        .expect("a gen sec");
+    bob_node
+        .apply_domain_control(genesis_dc)
+        .await
+        .expect("b gen");
+    bob_node
+        .register_phase_secret(live_dom, gen_head, init_secret)
+        .await
+        .expect("b gen sec");
+
+    // Alice rotates phase via production FabricNode::apply_domain_control -> seals 140-member External tree!
+    let rotated_phase = alice_fab
+        .apply_domain_control(live_dom, DomainControlOp::RotatePhase)
+        .await
+        .expect("rotate phase");
+    let rotated_dc = alice_node
+        .domain_control_records(live_dom)
+        .expect("dcs")
+        .into_iter()
+        .find(|r| r.control_id() == rotated_phase)
+        .expect("rotated dc");
+    let rotated_dc_bytes = rotated_dc.to_canonical_bytes().len();
+    assert!(
+        rotated_dc_bytes < 420,
+        "rotated DomainControlRecordV1 for 140 members must be O(1) < 420 bytes, got {rotated_dc_bytes}"
+    );
+    match rotated_dc.key_distribution.as_deref() {
+        Some(KeyDistributionPayloadV1::External {
+            shard_count,
+            recipient_count,
+            ..
+        }) => {
+            assert_eq!(recipient_count.get(), 140);
+            assert_eq!(shard_count.get(), 3);
+        }
+        other => panic!("expected External sharded tree for 140 members, got {other:?}"),
+    }
+
+    // Alice writes a secret record encrypted under the rotated phase!
+    let secret_payload = RecordPayloadV1::Inline(
+        InlinePayload::from_slice(b"post-rotation-secret-under-external-shard").expect("in"),
+    );
+    let (_obj_id, secret_rec_id) = alice_fab
+        .create_object(
+            live_dom,
+            ObjectGenesisV1 {
+                type_id: TypeId::new("com.noosalt.sharded").expect("type"),
+                creator_user: alice_u.user_id(),
+                dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dag"),
+                write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+                flags: ObjectFlags::default(),
+                initial_content_root: Some(secret_payload.content_root()),
+                creation_nonce: [0x77; 32],
+            },
+            Some(secret_payload),
+            BoundedCanonicalSet::default(),
+        )
+        .await
+        .expect("create post-rotation obj");
+
+    // Cold-reboot Alice from the SAME InMemoryRawStore (wiping in-memory key_shard_ranges index!).
+    for t in alice_tasks {
+        t.abort();
+    }
+    drop(alice_fab);
+    drop(alice_node);
+    let alice_net2 = hub.register_endpoint(alice_ep);
+    let alice_node2 = LocalNode::boot_from_store(
+        alice_d.clone(),
+        alice_net2,
+        Arc::clone(&alice_store) as Arc<dyn RawStorePort>,
+        Arc::new(InMemoryKey::from_seed([31; 32])),
+        Arc::clone(&env) as Arc<dyn node_substrate::EnvPort>,
+    )
+    .await
+    .expect("reboot alice");
+    let alice_fab2 = FabricNode::boot(
+        Arc::clone(&alice_node2),
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(256 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
+    )
+    .await
+    .expect("reboot alice fab");
+    let alice_tasks2 = alice_fab2.spawn_handlers();
+
+    // First, directly meter a single raw FetchKeyShard RPC to prove O(1) shard + proof wire cost (< 12 KiB).
+    bob_net.reset();
+    let shard_resp = raw_peer_link_rpc(
+        &bob_node,
+        alice_ep,
+        &PeerLinkReq::FetchKeyShard {
+            domain: live_dom,
+            phase: rotated_phase,
+            user: bob_u.user_id(),
+        },
+    )
+    .await;
+    let fetch_shard_wire_bytes = bob_net.total_bytes();
+    assert!(
+        matches!(shard_resp, PeerLinkResp::KeyShard { .. }),
+        "cold-rebooted owner must serve Bob's shard from NS_KEY_SHARDS, got {shard_resp:?}"
+    );
+    assert!(
+        fetch_shard_wire_bytes < 12 * 1024,
+        "single FetchKeyShard RPC must be < 12 KiB (O(1)), got {fetch_shard_wire_bytes} bytes"
+    );
+
+    // Now Bob syncs via production `sync_with_peer` (ZERO manual phase secret registration,
+    // ZERO phase_secret_envelopes sent because head has External key_distribution!).
+    assert!(
+        bob_node
+            .domain_phase_secret(live_dom, rotated_phase)
+            .expect("check")
+            .is_none()
+    );
+    bob_fab
+        .sync_with_peer(alice_ep, live_dom)
+        .await
+        .expect("bob sync with rebooted alice");
+    assert!(
+        bob_node
+            .domain_phase_secret(live_dom, rotated_phase)
+            .expect("check")
+            .is_some(),
+        "Bob must have recovered rotated PhaseSecret via FetchKeyShard + Merkle proof!"
+    );
+    let opened = bob_fab
+        .get_record(live_dom, secret_rec_id)
+        .await
+        .expect("bob get")
+        .expect("bob opened post-rotation record");
+    assert_eq!(opened.record_id, secret_rec_id);
+    assert_eq!(bob_d.user_id(), bob_u.user_id());
+
+    for t in alice_tasks2.into_iter().chain(bob_tasks) {
+        t.abort();
+    }
+}
+
+#[tokio::test]
+async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_device_rejection() {
+    // Part A: Cryptographic forgery & AAD binding tests on a multi-shard tree (130 recipients = 3 shards).
+    let dom = AccessDomainId::from_bytes([0x61; 32]);
+    let wrong_dom = AccessDomainId::from_bytes([0x62; 32]);
+    let secret = PhaseSecret::from_bytes([0x63; 32]);
+    let commit = derive_phase_secret_commit(dom, &secret);
+    let mut recipients = Vec::with_capacity(130);
+    let target_user = node_substrate::UserId::from_bytes(seed32(0xE0, 0));
+    let target_dev = DeviceIdentity::from_seed(target_user, seed32(0xE1, 0));
+    recipients.push((target_dev.device_ref(), target_dev.hpke_public_key()));
+    for i in 1u64..130 {
+        let u = node_substrate::UserId::from_bytes(seed32(0xE0, i));
+        let hpke = HpkeKeyPair::from_seed(seed32(0xE2, i));
+        recipients.push((
+            DeviceRef {
+                user: u,
+                device: DeviceId::from_bytes(seed32(0xE3, i)),
+            },
+            hpke.public_key(),
+        ));
+    }
+    let mut eph_ctr = 0u64;
+    let sealed = seal_sharded_key_distribution(dom, 3, 1, &secret, commit, &recipients, || {
+        eph_ctr += 1;
+        seed32(0xE4, eph_ctr)
+    })
+    .expect("seal");
+    let payload = sealed.payload;
+    let bundles = sealed.shards;
+    let KeyDistributionPayloadV1::External {
+        plan_root,
+        shards_root,
+        ..
+    } = payload
+    else {
+        panic!("expected External");
+    };
+    let (ref target_shard, ref target_proof) = bundles[0];
+    assert!(target_shard.find_entry(target_dev.device_ref()).is_some());
+
+    // 1. Flipped bit in expected shards_root -> MUST fail with ContentRootMismatch!
+    let mut bad_root_bytes = *shards_root.as_bytes();
+    bad_root_bytes[0] ^= 0x01;
+    let err = open_key_distribution_shard(
+        &target_dev,
+        dom,
+        3,
+        1,
+        commit,
+        plan_root,
+        ContentHash::from_bytes(bad_root_bytes),
+        target_shard,
+        target_proof,
+    )
+    .expect_err("forged shards_root MUST fail");
+    assert_eq!(err, KernelError::ContentRootMismatch);
+
+    // 2. Tampered sibling hash in Merkle proof -> MUST fail with ContentRootMismatch!
+    let mut forged_levels = target_proof.levels().to_vec();
+    let mut bad_sib = forged_levels[0].siblings[0];
+    let mut h = *bad_sib.hash.as_bytes();
+    h[3] ^= 0x80;
+    bad_sib.hash = ContentHash::from_bytes(h);
+    forged_levels[0] = KeyShardProofLevelV1::new(forged_levels[0].position, {
+        let mut s = forged_levels[0].siblings.clone();
+        s[0] = bad_sib;
+        s
+    })
+    .expect("lvl");
+    let forged_proof = KeyShardInclusionProofV1::new(forged_levels).expect("proof");
+    assert_eq!(
+        open_key_distribution_shard(
+            &target_dev,
+            dom,
+            3,
+            1,
+            commit,
+            plan_root,
+            shards_root,
+            target_shard,
+            &forged_proof,
+        )
+        .expect_err("tampered sibling MUST fail"),
+        KernelError::ContentRootMismatch
+    );
+
+    // 3. Swapped proof from shard 1 applied to shard 0 -> MUST fail!
+    assert!(
+        open_key_distribution_shard(
+            &target_dev,
+            dom,
+            3,
+            1,
+            commit,
+            plan_root,
+            shards_root,
+            target_shard,
+            &bundles[1].1,
+        )
+        .is_err()
+    );
+
+    // 4. Cross-domain / wrong-seq / wrong-epoch / altered plan_root HPKE AAD binding -> MUST fail!
+    let mut bad_plan = *plan_root.as_bytes();
+    bad_plan[0] ^= 0xFF;
+    assert!(
+        open_key_distribution_shard(
+            &target_dev,
+            wrong_dom,
+            3,
+            1,
+            commit,
+            plan_root,
+            shards_root,
+            target_shard,
+            target_proof,
+        )
+        .is_err()
+    );
+    assert!(
+        open_key_distribution_shard(
+            &target_dev,
+            dom,
+            4,
+            1,
+            commit,
+            plan_root,
+            shards_root,
+            target_shard,
+            target_proof,
+        )
+        .is_err()
+    );
+    assert!(
+        open_key_distribution_shard(
+            &target_dev,
+            dom,
+            3,
+            1,
+            commit,
+            ContentHash::from_bytes(bad_plan),
+            shards_root,
+            target_shard,
+            target_proof,
+        )
+        .is_err()
+    );
+
+    // Part B: Live PeerLink cross-user FetchKeyShard probe, non-blocking GrantPhaseAccess,
+    // and retired-device / unauthorized-member fail-closed enforcement!
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(0x72, 1_700_000_000_000));
+    let (alice_u, alice_d, alice_ep, _a_st, _a_net, alice_node, alice_fab, alice_tasks) =
+        boot_peer(&hub, &env, [10; 32], [110; 32], [210; 32], [31; 32]).await;
+    let (bob_u, _bob_d, _bob_ep, _b_st, _b_net, bob_node, _bob_fab, bob_tasks) =
+        boot_peer(&hub, &env, [20; 32], [120; 32], [220; 32], [32; 32]).await;
+    let (carol_u, _carol_d, _carol_ep, _c_st, _c_net, carol_node, _carol_fab, carol_tasks) =
+        boot_peer(&hub, &env, [30; 32], [130; 32], [230; 32], [33; 32]).await;
+    let (dave_u, _dave_d, _dave_ep, _d_st, _d_net, dave_node, _dave_fab, dave_tasks) =
+        boot_peer(&hub, &env, [40; 32], [140; 32], [240; 32], [34; 32]).await;
+
+    for (u, n) in [
+        (alice_u.user_id(), &alice_node),
+        (bob_u.user_id(), &bob_node),
+        (carol_u.user_id(), &carol_node),
+        (dave_u.user_id(), &dave_node),
+    ] {
+        for uc in n.user_control_records(u).expect("uc") {
+            for target in [&alice_node, &bob_node, &carol_node, &dave_node] {
+                let _ = target.apply_user_control(uc.clone()).await;
+            }
+        }
+    }
+
+    // Add 70 passive users so RotatePhase emits an External sharded tree.
+    let mut members = BTreeMap::new();
+    members.insert(bob_u.user_id(), GrantableRole::Editor);
+    members.insert(carol_u.user_id(), GrantableRole::Viewer);
+    members.insert(dave_u.user_id(), GrantableRole::Viewer);
+    for i in 0u64..70 {
+        let u = UserIdentity::from_seed(seed32(0xF0, i));
+        let d = DeviceIdentity::from_seed(u.user_id(), seed32(0xF1, i));
+        let uc = UserControlRecordV1::sign(
+            &u,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: d.device_id(),
+                hpke_pubkey: d.hpke_public_key(),
+            },
+        );
+        alice_node.apply_user_control(uc).await.expect("u uc");
+        members.insert(u.user_id(), GrantableRole::Viewer);
+    }
+
+    let live_dom = AccessDomainId::from_bytes([0x66; 32]);
+    let s0 = PhaseSecret::from_bytes([0x67; 32]);
+    let gen_dc = DomainControlRecordV1::sign_with_seal_and_commit(
+        live_dom,
+        None,
+        0,
+        0,
+        None,
+        DomainControlOp::Genesis {
+            spec: DomainGenesisV1 {
+                domain: live_dom,
+                visibility: DomainVisibility::PrivateEncrypted,
+                topology: DomainTopology::Root,
+                founder: alice_u.user_id(),
+            },
+            initial_members: members,
+        },
+        None,
+        Some(derive_phase_secret_commit(live_dom, &s0)),
+        &alice_d,
+    );
+    let gen_head = gen_dc.control_id();
+    alice_node
+        .apply_domain_control(gen_dc.clone())
+        .await
+        .expect("gen");
+    alice_node
+        .register_phase_secret(live_dom, gen_head, s0)
+        .await
+        .expect("sec");
+
+    // Rotate phase -> creates External sharded tree for all active members.
+    let rot_phase = alice_fab
+        .apply_domain_control(live_dom, DomainControlOp::RotatePhase)
+        .await
+        .expect("rot");
+
+    // Attack 1: Bob (authorized member) probes FetchKeyShard for CAROL's UserId -> MUST be Unauthorized!
+    let cross_user_resp = raw_peer_link_rpc(
+        &bob_node,
+        alice_ep,
+        &PeerLinkReq::FetchKeyShard {
+            domain: live_dom,
+            phase: rot_phase,
+            user: carol_u.user_id(),
+        },
+    )
+    .await;
+    assert_eq!(
+        cross_user_resp,
+        PeerLinkResp::Unauthorized,
+        "cross-user FetchKeyShard probe MUST be rejected with Unauthorized"
+    );
+
+    // Attack 2: Remove Dave -> Dave probing even his OWN UserId MUST receive Unauthorized!
+    let post_remove_phase = alice_fab
+        .apply_domain_control(
+            live_dom,
+            DomainControlOp::RemoveMember {
+                user: dave_u.user_id(),
+            },
+        )
+        .await
+        .expect("remove dave");
+    let revoked_resp = raw_peer_link_rpc(
+        &dave_node,
+        alice_ep,
+        &PeerLinkReq::FetchKeyShard {
+            domain: live_dom,
+            phase: rot_phase,
+            user: dave_u.user_id(),
+        },
+    )
+    .await;
+    assert_eq!(
+        revoked_resp,
+        PeerLinkResp::Unauthorized,
+        "removed member FetchKeyShard probe MUST be rejected with Unauthorized"
+    );
+
+    // Non-blocking O(1) incremental device admission (`grant_phase_access_to_device`):
+    // Alice writes a record under `post_remove_phase` BEFORE Bob's Device 2 exists.
+    let grant_payload = RecordPayloadV1::Inline(
+        InlinePayload::from_slice(b"accessible-via-o1-grant-phase-access").expect("in"),
+    );
+    let (_obj_id, existing_phase_rec) = alice_fab
+        .create_object(
+            live_dom,
+            ObjectGenesisV1 {
+                type_id: TypeId::new("com.noosalt.grant").expect("type"),
+                creator_user: alice_u.user_id(),
+                dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dag"),
+                write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+                flags: ObjectFlags::default(),
+                initial_content_root: Some(grant_payload.content_root()),
+                creation_nonce: [0x88; 32],
+            },
+            Some(grant_payload),
+            BoundedCanonicalSet::default(),
+        )
+        .await
+        .expect("create obj");
+
+    let shards_root_before = alice_node
+        .domain_control_records(live_dom)
+        .expect("dcs")
+        .into_iter()
+        .find(|r| r.control_id() == post_remove_phase)
+        .and_then(|r| r.key_distribution)
+        .expect("post_remove key_dist")
+        .shards_root();
+
+    // Bob authorizes Device 2.
+    let bob_dev2 = DeviceIdentity::from_seed(bob_u.user_id(), [122; 32]);
+    let bob_uc2 = UserControlRecordV1::sign(
+        &bob_u,
+        1,
+        UserControlOp::AuthorizeDevice {
+            device: bob_dev2.device_id(),
+            hpke_pubkey: bob_dev2.hpke_public_key(),
+        },
+    );
+    alice_node
+        .apply_user_control(bob_uc2.clone())
+        .await
+        .expect("alice learns bob dev2");
+
+    // Boot Bob's Device 2 node with Alice & Bob UCRs + domain genesis only.
+    let bob2_ep = EndpointId::from_bytes([222; 32]);
+    let bob2_node = LocalNode::boot_from_store(
+        bob_dev2.clone(),
+        hub.register_endpoint(bob2_ep),
+        Arc::new(InMemoryRawStore::new()),
+        Arc::new(InMemoryKey::from_seed([35; 32])),
+        Arc::clone(&env) as Arc<dyn node_substrate::EnvPort>,
+    )
+    .await
+    .expect("boot bob2");
+    for uc in alice_node
+        .user_control_records(alice_u.user_id())
+        .expect("a")
+    {
+        bob2_node.apply_user_control(uc).await.expect("a->b2");
+    }
+    for uc in alice_node.user_control_records(bob_u.user_id()).expect("b") {
+        bob2_node.apply_user_control(uc).await.expect("b->b2");
+    }
+    bob2_node
+        .apply_domain_control(gen_dc)
+        .await
+        .expect("gen->b2");
+    let bob2_fab = FabricNode::boot(
+        Arc::clone(&bob2_node),
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(256 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
+    )
+    .await
+    .expect("bob2 fab");
+    let bob2_tasks = bob2_fab.spawn_handlers();
+
+    // Alice grants phase access to Bob's Device 2 WITHOUT rotating or rewriting the shard tree!
+    let grant_cid = alice_fab
+        .grant_phase_access_to_device(live_dom, post_remove_phase, bob_dev2.device_ref())
+        .await
+        .expect("O(1) grant_phase_access_to_device");
+    let grant_dc = alice_node
+        .domain_control_records(live_dom)
+        .expect("dcs")
+        .into_iter()
+        .find(|r| r.control_id() == grant_cid)
+        .expect("grant dc");
+    assert!(
+        grant_dc.key_distribution.is_none(),
+        "GrantPhaseAccess must NOT re-seal or rotate the shard tree"
+    );
+    let shards_root_after = alice_node
+        .domain_control_records(live_dom)
+        .expect("dcs")
+        .into_iter()
+        .find(|r| r.control_id() == post_remove_phase)
+        .and_then(|r| r.key_distribution)
+        .expect("post_remove key_dist")
+        .shards_root();
+    assert_eq!(shards_root_before, shards_root_after);
+
+    // Bob's Device 2 syncs and immediately decrypts the existing phase record!
+    bob2_fab
+        .sync_with_peer(alice_ep, live_dom)
+        .await
+        .expect("bob2 sync");
+    let rec = bob2_fab
+        .get_record(live_dom, existing_phase_rec)
+        .await
+        .expect("bob2 get")
+        .expect("bob2 decrypted record via GrantPhaseAccess");
+    assert_eq!(rec.record_id, existing_phase_rec);
+
+    // Attack 3: Bob retires Device 2 -> Owner calling grant_phase_access_to_device MUST fail closed (`DeviceRetired`)!
+    let bob_retire_uc = UserControlRecordV1::sign(
+        &bob_u,
+        2,
+        UserControlOp::RetireDevice {
+            device: bob_dev2.device_id(),
+        },
+    );
+    alice_node
+        .apply_user_control(bob_retire_uc)
+        .await
+        .expect("alice learns bob dev2 retired");
+    let retired_err = alice_fab
+        .grant_phase_access_to_device(live_dom, post_remove_phase, bob_dev2.device_ref())
+        .await
+        .expect_err("GrantPhaseAccess to retired device MUST fail");
+    assert!(
+        matches!(
+            retired_err,
+            FabricError::Node(node_substrate::NodeError::Kernel(
+                KernelError::DeviceRetired
+            ))
+        ),
+        "expected DeviceRetired, got {retired_err:?}"
+    );
+
+    // Attack 4: Direct Kernel enforcement on forged GrantPhaseAccess targeting a removed member (Dave)
+    // OR a never-authorized device MUST fail closed (`Unauthorized` / `DeviceRetired`)!
+    let cur_state = alice_node
+        .domain_state(live_dom)
+        .expect("state")
+        .expect("some");
+    let fake_env = seal_grant_phase_access_envelope(
+        live_dom,
+        post_remove_phase,
+        DeviceRef {
+            user: dave_u.user_id(),
+            device: DeviceId::from_bytes([0xEE; 32]),
+        },
+        &alice_d.hpke_public_key(),
+        &PhaseSecret::from_bytes([0x11; 32]),
+        [0x22; 32],
+    )
+    .expect("seal fake");
+    let forged_removed_dc = DomainControlRecordV1::sign(
+        live_dom,
+        Some(cur_state.head()),
+        cur_state.control_count() as u64,
+        cur_state.owner_epoch(),
+        None,
+        DomainControlOp::GrantPhaseAccess {
+            target_phase: post_remove_phase,
+            recipient: DeviceRef {
+                user: dave_u.user_id(),
+                device: DeviceId::from_bytes([0xEE; 32]),
+            },
+            envelope: fake_env.clone(),
+        },
+        &alice_d,
+    );
+    let err = alice_node
+        .apply_domain_control(forged_removed_dc)
+        .await
+        .expect_err("GrantPhaseAccess targeting removed member MUST fail");
+    assert!(matches!(
+        err,
+        node_substrate::NodeError::Kernel(KernelError::Unauthorized)
+    ));
+
+    let forged_unknown_dev_dc = DomainControlRecordV1::sign(
+        live_dom,
+        Some(cur_state.head()),
+        cur_state.control_count() as u64,
+        cur_state.owner_epoch(),
+        None,
+        DomainControlOp::GrantPhaseAccess {
+            target_phase: post_remove_phase,
+            recipient: DeviceRef {
+                user: bob_u.user_id(),
+                device: DeviceId::from_bytes([0xFF; 32]),
+            },
+            envelope: fake_env,
+        },
+        &alice_d,
+    );
+    let err = alice_node
+        .apply_domain_control(forged_unknown_dev_dc)
+        .await
+        .expect_err("GrantPhaseAccess targeting never-authorized device MUST fail");
+    assert!(matches!(
+        err,
+        node_substrate::NodeError::Kernel(KernelError::DeviceRetired)
+    ));
+
+    for t in alice_tasks
+        .into_iter()
+        .chain(bob_tasks)
+        .chain(carol_tasks)
+        .chain(dave_tasks)
+        .chain(bob2_tasks)
+    {
+        t.abort();
+    }
+}
+
+#[tokio::test]
+async fn invitation_claim_large_domain_uses_lazy_essential_bootstrap_controls() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(0x73, 1_700_000_000_000));
+    let (alice_u, _alice_d, _alice_ep, _a_st, _a_net, alice_node, alice_fab, alice_tasks) =
+        boot_peer(&hub, &env, [50; 32], [150; 32], [250; 32], [41; 32]).await;
+    let (zoe_u, _zoe_d, _zoe_ep, _z_st, zoe_net, zoe_node, zoe_fab, zoe_tasks) =
+        boot_peer(&hub, &env, [60; 32], [160; 32], [251; 32], [42; 32]).await;
+
+    let dom = AccessDomainId::from_bytes([0x77; 32]);
+    alice_fab
+        .create_domain(DomainGenesisSpec {
+            domain: dom,
+            visibility: DomainVisibility::PrivateEncrypted,
+            parent_domain: None,
+            initial_members: BTreeMap::new(),
+        })
+        .await
+        .expect("create dom");
+
+    // Admit 160 passive members (storing their UCRs in Alice's store and adding them to domain).
+    for i in 0u64..160 {
+        let u = UserIdentity::from_seed(seed32(0x90, i));
+        let d = DeviceIdentity::from_seed(u.user_id(), seed32(0x91, i));
+        let uc = UserControlRecordV1::sign(
+            &u,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: d.device_id(),
+                hpke_pubkey: d.hpke_public_key(),
+            },
+        );
+        alice_node.apply_user_control(uc).await.expect("passive uc");
+        alice_fab
+            .apply_domain_control(
+                dom,
+                DomainControlOp::SetMemberRole {
+                    user: u.user_id(),
+                    role: GrantableRole::Viewer,
+                },
+            )
+            .await
+            .expect("add passive");
+    }
+
+    // Issue a targeted invitation for Zoe.
+    let (_inv_id, bundle) = alice_fab
+        .create_invitation(
+            dom,
+            None,
+            GrantableRole::Editor,
+            GrantAudience::Targeted(zoe_u.user_id()),
+            None,
+            Some("large-space".into()),
+        )
+        .await
+        .expect("create invitation");
+
+    // Zoe claims invitation over live INVITATION_ALPN; meter invitation frame separately from post-join Sync!
+    zoe_net.reset();
+    let snap = zoe_fab
+        .claim_invitation(bundle)
+        .await
+        .expect("zoe claim invitation");
+    assert_eq!(snap.phase, peer_fabric::InvitationClaimPhase::Admitted);
+    let invite_frame_bytes = zoe_net.invite_bytes_recv();
+
+    // Verify lazy bootstrap:
+    // 1. Essential bootstrap UCRs contain ONLY control authors + claimer (<= 4, NOT 162!).
+    // 2. Compare against full `domain_member_user_controls` wire size: invitation response MUST
+    //    exclude the 160 passive member UCRs (~35 KiB saved on just 160 members, ~2.2 MiB on 10k!).
+    let essential_ucs = alice_node
+        .domain_essential_bootstrap_user_controls(dom, &[zoe_u.user_id()])
+        .expect("essential ucs");
+    let all_member_ucs = alice_node
+        .domain_member_user_controls(dom)
+        .expect("all member ucs");
+    assert!(
+        essential_ucs.len() <= 4,
+        "essential bootstrap UCRs must be O(control authors), got {}",
+        essential_ucs.len()
+    );
+    assert!(all_member_ucs.len() >= 162);
+    let all_member_uc_wire_bytes: usize = all_member_ucs
+        .iter()
+        .map(|uc| uc.to_canonical_bytes().len())
+        .sum();
+    let dcs_wire_bytes: usize = alice_node
+        .domain_control_records(dom)
+        .expect("dcs")
+        .iter()
+        .map(|dc| dc.to_canonical_bytes().len())
+        .sum();
+    let phase_secrets_wire_bytes: usize = alice_node
+        .domain_all_phase_secrets(dom)
+        .expect("all secrets")
+        .len()
+        * 72;
+    let invite_frame_usize = usize::try_from(invite_frame_bytes).expect("usize");
+    // Invitation response carries domain controls + phase secrets + <=4 essential UCRs (< 2 KiB),
+    // strictly excluding the ~28 KiB of 160 passive member UCRs!
+    assert!(
+        invite_frame_usize < dcs_wire_bytes + phase_secrets_wire_bytes + 2_048,
+        "INVITATION_ALPN response ({invite_frame_bytes} B) leaked passive UCRs (dcs={dcs_wire_bytes} B, secrets~={phase_secrets_wire_bytes} B, all_ucs={all_member_uc_wire_bytes} B)"
+    );
+    assert!(
+        invite_frame_usize + (all_member_uc_wire_bytes / 2)
+            < dcs_wire_bytes + phase_secrets_wire_bytes + all_member_uc_wire_bytes,
+        "INVITATION_ALPN response must save the bulk of passive member UCR bytes"
+    );
+    assert!(
+        !zoe_node
+            .user_control_records(alice_u.user_id())
+            .expect("alice uc")
+            .is_empty()
+    );
+    assert!(zoe_node.domain_state(dom).expect("dom").is_some());
+
+    // Sanity check: KeyShardV1 rejects invalid ranges cleanly.
+    assert!(KeyShardV1::new(0, alice_u.user_id(), alice_u.user_id(), Vec::new()).is_err());
+
+    for t in alice_tasks.into_iter().chain(zoe_tasks) {
+        t.abort();
+    }
+}

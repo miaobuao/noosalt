@@ -438,9 +438,12 @@ fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_pe
         .expect("g_b"),
         0x61,
     );
+    // Always parent `o1` off the non-canonical (lexicographically greater) alternate Genesis so
+    // cross-Genesis tip supersession is exercised deterministically independent of BLAKE3 hash order.
+    let o1_parent = g_a.record_id().max(g_b.record_id());
     let o1 = seal_rec(
         file_oid,
-        vec![g_a.record_id()],
+        vec![o1_parent],
         &RecordPlaintextV1::append(
             StorageEpoch(1),
             None,

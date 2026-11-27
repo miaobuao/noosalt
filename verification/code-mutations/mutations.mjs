@@ -515,4 +515,75 @@ export const CODE_SECURITY_MUTATIONS = [
       'rbsr_adversarial_malformed_bounds_dos_and_unauthorized_isolation',
     ],
   },
+  {
+    id: 'key-shard-merkle-root-check-bypass',
+    layer: 'L1',
+    invariant: 'KeyShardInclusionProofV1 MUST reject any shard or Merkle proof whose reconstructed root differs from signed shards_root',
+    file: 'crates/replica-kernel/src/key_distribution.rs',
+    before: `        if current.hash != expected_root {
+            return Err(KernelError::ContentRootMismatch);
+        }`,
+    after: `        if false && current.hash != expected_root {
+            return Err(KernelError::ContentRootMismatch);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sharded_key_distribution_scale',
+      'sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_device_rejection',
+    ],
+  },
+  {
+    id: 'fetch-key-shard-self-only-bypass',
+    layer: 'L3',
+    invariant: 'PeerLinkReq::FetchKeyShard MUST enforce self-only user scope and active membership to block cross-user enumeration',
+    file: 'crates/peer-fabric/src/engine.rs',
+    before: `                if peer.user != user || self.node.effective_role(domain, peer.user)?.is_none() {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }`,
+    after: `                if false && (peer.user != user || self.node.effective_role(domain, peer.user)?.is_none()) {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sharded_key_distribution_scale',
+      'sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_device_rejection',
+    ],
+  },
+  {
+    id: 'grant-phase-access-membership-bypass',
+    layer: 'L1',
+    invariant: 'DomainState MUST reject GrantPhaseAccess targeting a removed or unauthorized user',
+    file: 'crates/replica-kernel/src/domain.rs',
+    before: `                if member_role_after_strip(&recipient.user).is_none()
+                    || self
+                        .effective_role_at_phase(recipient.user, *target_phase, parent)
+                        .is_none()
+                {
+                    return Err(KernelError::Unauthorized);
+                }`,
+    after: `                if false && (member_role_after_strip(&recipient.user).is_none()
+                    || self
+                        .effective_role_at_phase(recipient.user, *target_phase, parent)
+                        .is_none())
+                {
+                    return Err(KernelError::Unauthorized);
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sharded_key_distribution_scale',
+      'sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_device_rejection',
+    ],
+  },
 ];

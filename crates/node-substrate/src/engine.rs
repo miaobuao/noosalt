@@ -20,14 +20,15 @@ use replica_kernel::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BatchPrepareOutcome, BlobChunkId,
     BlobCompressionPolicy, BlobManifestV1, BlobRef, CanonicalSet, ChunkDescriptor,
     ChunkFingerprint, CipherObjectV1, ColdLookupRequest, ColdRecordMeta, ContentHash, Decoder,
-    DeviceId, DeviceIdentity, DeviceStatus, DomainControlId, DomainControlRecordV1, DomainIndexKey,
-    DomainState, Encoder, GcStepOutcome, HandshakeAuth, HandshakeHello, HpkePublicKey, Kernel,
-    KernelCheckpointV1, KernelError, LeaseId, LocalWorkEntry, LocalWorkReason,
-    MANIFEST_BRANCH_FANOUT, MAX_MANIFEST_DEPTH, ManifestBranchNodeV1, ManifestBranchRef, ObjectId,
-    ObjectLease, ObjectNonce, PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret,
-    RecordId, RecordPlaintextV1, RefScope, RetentionPin, Role, SchemaVersion, SealedChunk,
-    SignedRecordV1, UserControlRecordV1, UserId, VerifiedPeerLink, WireValue, derive_content_hash,
-    open_chunk, open_manifest_branch, seal_chunk, seal_manifest_branch,
+    DeviceId, DeviceIdentity, DeviceRef, DeviceStatus, DomainControlId, DomainControlRecordV1,
+    DomainIndexKey, DomainState, Encoder, GcStepOutcome, HandshakeAuth, HandshakeHello,
+    HpkePublicKey, Kernel, KernelCheckpointV1, KernelError, KeyShardInclusionProofV1, KeyShardV1,
+    LeaseId, LocalWorkEntry, LocalWorkReason, MANIFEST_BRANCH_FANOUT, MAX_MANIFEST_DEPTH,
+    ManifestBranchNodeV1, ManifestBranchRef, ObjectId, ObjectLease, ObjectNonce,
+    PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret, RecordId, RecordPlaintextV1,
+    RefScope, RetentionPin, Role, SchemaVersion, SealedChunk, SignedRecordV1, UserControlRecordV1,
+    UserId, VerifiedPeerLink, WireValue, derive_content_hash, open_chunk, open_manifest_branch,
+    seal_chunk, seal_manifest_branch,
 };
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use zeroize::Zeroizing;
@@ -43,6 +44,7 @@ const NS_RETENTION_PIN: KvNamespace = KvNamespace::Kernel(2);
 const NS_SEALED_LOCAL_KV: KvNamespace = KvNamespace::Kernel(3);
 const NS_CHECKPOINT_SLOT: KvNamespace = KvNamespace::Kernel(4);
 const NS_COLD_RECORDS: KvNamespace = KvNamespace::Kernel(5);
+const NS_KEY_SHARDS: KvNamespace = KvNamespace::Kernel(6);
 
 const META_KEY_BOOT_EPOCH: &[u8] = b"boot_epoch";
 const META_KEY_STORE_ID: &[u8] = b"store_id_v1";
@@ -583,6 +585,10 @@ impl ChunkQuotaLedger {
     }
 }
 
+/// Per-(domain, phase) sorted `(first_user, last_user, shard_index)` index for O(log S)
+/// sharded HPKE key lookup without scanning `NS_KEY_SHARDS`.
+type KeyShardRangeIndex = BTreeMap<(AccessDomainId, DomainControlId), Vec<(UserId, UserId, u32)>>;
+
 /// Active unlocked session state: holds keys, local device identity, active streaming sessions,
 /// and plaintext-fingerprint dedup index. Dropping this struct on `lock()` automatically zeroizes
 /// `master_key` and clears all ephemeral session material.
@@ -593,6 +599,7 @@ struct UnlockedNodeState {
     blob_sessions: BTreeMap<BlobWriteSessionId, ActiveBlobSession>,
     /// Per-(domain, phase) plaintext fingerprint dedup index.
     dedup_index: BTreeMap<(AccessDomainId, DomainControlId, ChunkFingerprint), ChunkDescriptor>,
+    key_shard_ranges: KeyShardRangeIndex,
 }
 
 /// Observable node lifecycle state (preserves the distinction between an uninitialized store
@@ -1259,6 +1266,7 @@ impl LocalNode {
                 next_session_id: 1,
                 blob_sessions: BTreeMap::new(),
                 dedup_index: BTreeMap::new(),
+                key_shard_ranges: BTreeMap::new(),
             })),
             None => NodeLifecycle::Uninitialized,
         };
@@ -1909,6 +1917,7 @@ impl LocalNode {
             next_session_id: 1,
             blob_sessions: BTreeMap::new(),
             dedup_index: BTreeMap::new(),
+            key_shard_ranges: BTreeMap::new(),
         }));
         guard.kernel = staged;
         guard.next_commit_seq = seq;
@@ -2056,6 +2065,7 @@ impl LocalNode {
             next_session_id: 1,
             blob_sessions: BTreeMap::new(),
             dedup_index: BTreeMap::new(),
+            key_shard_ranges: BTreeMap::new(),
         }));
         guard.kernel = staged;
         guard.next_commit_seq = seq;
@@ -2242,6 +2252,7 @@ impl LocalNode {
             next_session_id: 1,
             blob_sessions: BTreeMap::new(),
             dedup_index: BTreeMap::new(),
+            key_shard_ranges: BTreeMap::new(),
         }));
         Ok(())
     }
@@ -4619,6 +4630,233 @@ impl LocalNode {
             }
         }
         Ok(out)
+    }
+
+    /// Returns ONLY the essential bootstrap `UserControlRecordV1` chains required to verify
+    /// `domain`'s control chain (`founder`, `current_owner`, all control authors, local user,
+    /// and `extra_users`), avoiding dumping 10,000+ passive members into invitation frames.
+    pub fn domain_essential_bootstrap_user_controls(
+        &self,
+        domain: AccessDomainId,
+        extra_users: &[UserId],
+    ) -> Result<Vec<UserControlRecordV1>, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        let unlocked = guard.unlocked()?;
+        let mut users = BTreeSet::new();
+        users.insert(unlocked.local_device.user_id());
+        for &u in extra_users {
+            users.insert(u);
+        }
+        if let Some(dom) = guard.kernel.domain(domain) {
+            users.insert(dom.genesis().founder);
+            users.insert(dom.current_owner());
+            for rec in dom.control_records() {
+                users.insert(rec.author.user);
+            }
+        }
+        let mut out = Vec::new();
+        for u in users {
+            if let Some(st) = guard.kernel.user(u) {
+                out.extend(st.records().iter().cloned());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Collects every currently active `(DeviceRef, HpkePublicKey)` across all effectively
+    /// authorized members of `domain` (strictly excluding retired devices), sorted canonically
+    /// by `(UserId, DeviceId)` for deterministic user-boundary sharded HPKE distribution.
+    pub fn active_domain_recipient_devices(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<Vec<(DeviceRef, HpkePublicKey)>, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        let _ = guard.unlocked()?;
+        let Some(dom) = guard.kernel.domain(domain) else {
+            return Ok(Vec::new());
+        };
+        let parent = dom
+            .genesis()
+            .parent_domain()
+            .and_then(|pid| guard.kernel.domain(pid));
+        let mut recipients = Vec::new();
+        for &user in dom.members().keys() {
+            if dom.effective_role(user, parent).is_none() {
+                continue;
+            }
+            if let Some(ustate) = guard.kernel.user(user) {
+                for (&dev_id, &status) in ustate.devices() {
+                    if let DeviceStatus::Active { hpke_pubkey, .. } = status {
+                        recipients.push((
+                            DeviceRef {
+                                user,
+                                device: dev_id,
+                            },
+                            hpke_pubkey,
+                        ));
+                    }
+                }
+            }
+        }
+        recipients.sort_by_key(|(d, _)| *d);
+        Ok(recipients)
+    }
+
+    /// Persists a batch of `(KeyShardV1, KeyShardInclusionProofV1)` bundles for `(domain, phase)`
+    /// into `NS_KEY_SHARDS` in a single atomic transaction and updates the O(log S) in-memory
+    /// user-range index.
+    pub async fn store_key_distribution_shards(
+        &self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+        shards: &[(KeyShardV1, KeyShardInclusionProofV1)],
+    ) -> Result<(), NodeError> {
+        if shards.is_empty() {
+            return Ok(());
+        }
+        self.check_commit_healthy()?;
+        let mut ops = Vec::with_capacity(shards.len());
+        let mut ranges = Vec::with_capacity(shards.len());
+        for (shard, proof) in shards {
+            let mut key = Vec::with_capacity(68);
+            key.extend_from_slice(domain.as_bytes());
+            key.extend_from_slice(phase.as_bytes());
+            key.extend_from_slice(&shard.shard_index().to_be_bytes());
+            let mut enc = Encoder::with_capacity(256);
+            enc.array(3);
+            SchemaVersion.encode(&mut enc);
+            shard.encode(&mut enc);
+            proof.encode(&mut enc);
+            ops.push(KvWriteOp::Put {
+                ns: NS_KEY_SHARDS,
+                key,
+                value: Bytes::from(enc.into_bytes()),
+            });
+            ranges.push((shard.first_user(), shard.last_user(), shard.shard_index()));
+        }
+        self.store.commit_batch(ops).await?;
+        self.flush_durable_guarded().await?;
+
+        ranges.sort_by_key(|(first, _, _)| *first);
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        if let Ok(unlocked) = guard.unlocked_mut() {
+            unlocked.key_shard_ranges.insert((domain, phase), ranges);
+        }
+        Ok(())
+    }
+
+    /// Looks up the exact `(KeyShardV1, KeyShardInclusionProofV1)` covering `user` for
+    /// `(domain, phase)` in O(log S) time using the in-memory range index, falling back to a
+    /// `NS_KEY_SHARDS` prefix scan after cold reboot so persisted shards remain servable.
+    pub async fn find_key_shard_for_user(
+        &self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+        user: UserId,
+    ) -> Result<Option<(KeyShardV1, KeyShardInclusionProofV1)>, NodeError> {
+        let cached_idx: Option<Option<u32>> = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let unlocked = guard.unlocked()?;
+            unlocked
+                .key_shard_ranges
+                .get(&(domain, phase))
+                .map(|ranges| {
+                    let pos = ranges.partition_point(|(_, last, _)| *last < user);
+                    ranges
+                        .get(pos)
+                        .filter(|(first, last, _)| *first <= user && user <= *last)
+                        .map(|(_, _, idx)| *idx)
+                })
+        };
+
+        let decode_bundle =
+            |raw: &[u8]| -> Result<(KeyShardV1, KeyShardInclusionProofV1), NodeError> {
+                let mut dec = Decoder::new(raw);
+                dec.array(3).map_err(KernelError::from)?;
+                SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
+                let shard = KeyShardV1::decode(&mut dec).map_err(KernelError::from)?;
+                let proof =
+                    KeyShardInclusionProofV1::decode(&mut dec).map_err(KernelError::from)?;
+                dec.finish().map_err(KernelError::from)?;
+                Ok((shard, proof))
+            };
+
+        if let Some(hit) = cached_idx {
+            let Some(shard_idx) = hit else {
+                return Ok(None);
+            };
+            let mut key = Vec::with_capacity(68);
+            key.extend_from_slice(domain.as_bytes());
+            key.extend_from_slice(phase.as_bytes());
+            key.extend_from_slice(&shard_idx.to_be_bytes());
+            let Some(raw) = self.store.get(NS_KEY_SHARDS, &key).await? else {
+                return Ok(None);
+            };
+            return Ok(Some(decode_bundle(&raw)?));
+        }
+
+        // Cold-reboot cache miss: scan `NS_KEY_SHARDS` prefix `[domain | phase]` once to rebuild index.
+        let mut prefix = Vec::with_capacity(64);
+        prefix.extend_from_slice(domain.as_bytes());
+        prefix.extend_from_slice(phase.as_bytes());
+        let mut cursor = None;
+        let mut rebuilt_ranges = Vec::new();
+        let mut found: Option<(KeyShardV1, KeyShardInclusionProofV1)> = None;
+        loop {
+            let page = self
+                .store
+                .scan_range(
+                    NS_KEY_SHARDS,
+                    KeyRange {
+                        prefix: prefix.clone(),
+                    },
+                    cursor,
+                    NonZeroU32::MIN.saturating_add(255),
+                )
+                .await?;
+            let (entries, next) = page.into_parts();
+            for (_, raw) in entries {
+                if let Ok((shard, proof)) = decode_bundle(&raw) {
+                    rebuilt_ranges.push((
+                        shard.first_user(),
+                        shard.last_user(),
+                        shard.shard_index(),
+                    ));
+                    if found.is_none() && shard.contains_user(user) {
+                        found = Some((shard, proof));
+                    }
+                }
+            }
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        if !rebuilt_ranges.is_empty() {
+            rebuilt_ranges.sort_by_key(|(first, _, _)| *first);
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            if let Ok(unlocked) = guard.unlocked_mut() {
+                unlocked
+                    .key_shard_ranges
+                    .insert((domain, phase), rebuilt_ranges);
+            }
+        }
+        Ok(found)
     }
 
     pub fn domain_live_blob_chunks(

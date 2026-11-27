@@ -7,8 +7,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 use node_substrate::{
     AccessDomainId, BlobChunkId, CanonicalSet, ContentHash, DecodeError, Decoder, DeviceIdentity,
     DeviceRef, DomainControlId, DomainControlRecordV1, Ed25519Signature, Encoder, HpkeBox,
-    ObjectId, ReconcileMessageV1, RecordId, SchemaVersion, SignedRecordV1, UserControlRecordV1,
-    WireValue, verify_ed25519,
+    KeyShardInclusionProofV1, KeyShardV1, ObjectId, ReconcileMessageV1, RecordId, SchemaVersion,
+    SignedRecordV1, UserControlRecordV1, UserId, WireValue, verify_ed25519,
 };
 
 use crate::drop::{
@@ -863,6 +863,13 @@ pub enum PeerLinkReq {
         domain: AccessDomainId,
         aoi: ObjectScope,
     },
+    /// On-demand O(1) fetch of the single 64-recipient `KeyShardV1` + 16-ary Merkle inclusion
+    /// proof covering `user` for `(domain, phase)` (peer may only request its own `UserId`).
+    FetchKeyShard {
+        domain: AccessDomainId,
+        phase: DomainControlId,
+        user: UserId,
+    },
 }
 
 impl WireValue for PeerLinkReq {
@@ -979,6 +986,18 @@ impl WireValue for PeerLinkReq {
                 domain.encode(encoder);
                 aoi.encode(encoder);
             }
+            Self::FetchKeyShard {
+                domain,
+                phase,
+                user,
+            } => {
+                encoder.array(5);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(8);
+                domain.encode(encoder);
+                phase.encode(encoder);
+                user.encode(encoder);
+            }
         }
     }
 
@@ -1076,6 +1095,11 @@ impl WireValue for PeerLinkReq {
                 domain: AccessDomainId::decode(decoder)?,
                 aoi: ObjectScope::decode(decoder)?,
             }),
+            (8, 5) => Ok(Self::FetchKeyShard {
+                domain: AccessDomainId::decode(decoder)?,
+                phase: DomainControlId::decode(decoder)?,
+                user: UserId::decode(decoder)?,
+            }),
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -1133,6 +1157,11 @@ pub enum PeerLinkResp {
         phase_secret_envelopes: Vec<(DomainControlId, HpkeBox)>,
     },
     FinalizeSync(Box<FinalizeSyncResponsePayload>),
+    KeyShard {
+        shard: Box<KeyShardV1>,
+        proof: Box<KeyShardInclusionProofV1>,
+    },
+    KeyShardNotFound,
 }
 
 impl WireValue for PeerLinkResp {
@@ -1259,6 +1288,18 @@ impl WireValue for PeerLinkResp {
                     cid.encode(encoder);
                     boxed.encode(encoder);
                 }
+            }
+            Self::KeyShard { shard, proof } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(10);
+                shard.encode(encoder);
+                proof.encode(encoder);
+            }
+            Self::KeyShardNotFound => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(11);
             }
         }
     }
@@ -1401,6 +1442,11 @@ impl WireValue for PeerLinkResp {
                     phase_secret_envelopes,
                 })))
             }
+            (10, 4) => Ok(Self::KeyShard {
+                shard: Box::new(KeyShardV1::decode(decoder)?),
+                proof: Box::new(KeyShardInclusionProofV1::decode(decoder)?),
+            }),
+            (11, 2) => Ok(Self::KeyShardNotFound),
             _ => Err(DecodeError::InvalidValue),
         }
     }
