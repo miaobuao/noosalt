@@ -1129,12 +1129,6 @@ class AppLocalizationsEn extends AppLocalizations {
       'This app belongs to another Space and can only access this single file.';
 
   @override
-  String get appNameAgent => 'Agent';
-
-  @override
-  String get toggleAgentDrawer => 'Toggle Agent (Ctrl+J)';
-
-  @override
   String standaloneExpandDrawer(String app) {
     return 'Expand $app';
   }

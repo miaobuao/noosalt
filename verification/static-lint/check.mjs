@@ -1221,10 +1221,19 @@ export function runAllStaticLintChecks(repoRoot = root) {
   }
 
   const appsRoot = join(repoRoot, 'apps/builtin');
-  const appDirs = readdirSync(appsRoot, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && existsSync(join(appsRoot, d.name, 'package.json')))
+  const builtinEntries = readdirSync(appsRoot, { withFileTypes: true }).filter((d) =>
+    d.isDirectory(),
+  );
+  const strayBuiltinDirErrors = builtinEntries
+    .filter((d) => !existsSync(join(appsRoot, d.name, 'package.json')))
+    .map(
+      (d) =>
+        `apps/builtin/${d.name}: non-app directory is forbidden in apps/builtin/ (missing package.json)`,
+    );
+  const appDirs = builtinEntries
+    .filter((d) => existsSync(join(appsRoot, d.name, 'package.json')))
     .map((d) => d.name);
-  const legacyManifestErrors = [];
+  const legacyManifestErrors = [...strayBuiltinDirErrors];
   const manifests = appDirs.map((dirName) => {
     const legacy = join(appsRoot, dirName, 'manifest.json');
     if (existsSync(legacy)) {

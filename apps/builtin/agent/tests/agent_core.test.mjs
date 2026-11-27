@@ -2295,10 +2295,10 @@ test("truncate, editDiff, fsTools + multimodal + skillLoader", async () => {
       ["/ctx/alpha/src/app.ts", "export const greeting = 'hello';\n"],
       ["/data/attachments/s1/mock.png", pngBytes],
       ["/data/sessions/secret.jsonl", "secret"],
-      ["/sys/skills/noosalt-architecture/SKILL.md", "---\nname: noosalt-architecture\ndescription: OS guide\n---\n"],
+      ["/app/skills/noosalt-architecture/SKILL.md", "---\nname: noosalt-architecture\ndescription: OS guide\n---\n"],
       ["/data/skills/custom/SKILL.md", "---\nname: custom\ndescription: User skill\n---\nBody\n"],
     ],
-    ["/ctx/alpha", "/ctx/alpha/src", "/sys/skills", "/sys/skills/noosalt-architecture", "/data/skills", "/data/skills/custom"],
+    ["/ctx/alpha", "/ctx/alpha/src", "/app/skills", "/app/skills/noosalt-architecture", "/data/skills", "/data/skills/custom"],
   );
 
   assert.throws(() => normalizeCtxPath("/data/sessions/s1.jsonl"));

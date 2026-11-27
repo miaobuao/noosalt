@@ -2138,18 +2138,6 @@ abstract class AppLocalizations {
   /// **'This app belongs to another Space and can only access this single file.'**
   String get openWithCrossSpaceWarning;
 
-  /// No description provided for @appNameAgent.
-  ///
-  /// In en, this message translates to:
-  /// **'Agent'**
-  String get appNameAgent;
-
-  /// No description provided for @toggleAgentDrawer.
-  ///
-  /// In en, this message translates to:
-  /// **'Toggle Agent (Ctrl+J)'**
-  String get toggleAgentDrawer;
-
   /// No description provided for @standaloneExpandDrawer.
   ///
   /// In en, this message translates to:

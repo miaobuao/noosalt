@@ -483,8 +483,6 @@
     }
   },
   "openWithCrossSpaceWarning": "This app belongs to another Space and can only access this single file.",
-  "appNameAgent": "Agent",
-  "toggleAgentDrawer": "Toggle Agent (Ctrl+J)",
   "standaloneExpandDrawer": "Expand {app}",
   "@standaloneExpandDrawer": {
     "placeholders": {

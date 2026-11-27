@@ -1074,12 +1074,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get openWithCrossSpaceWarning => '此应用来自其他空间，仅可访问当前打开的这一个文件。';
 
   @override
-  String get appNameAgent => '智能体';
-
-  @override
-  String get toggleAgentDrawer => '展开/收起智能体 (Ctrl+J)';
-
-  @override
   String standaloneExpandDrawer(String app) {
     return '全屏展开$app';
   }

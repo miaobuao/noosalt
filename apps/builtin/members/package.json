@@ -51,5 +51,8 @@
     "@noosalt/ui": "workspace:*",
     "@tanstack/solid-virtual": "3.13.55",
     "solid-js": "1.9.20"
+  },
+  "scripts": {
+    "build": "vite build"
   }
 }

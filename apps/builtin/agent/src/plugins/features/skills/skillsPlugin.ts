@@ -94,13 +94,13 @@ export function createSkillsPlugin(
       const offCmd = tools.registerCommand({
         name: "/skills",
         usage: "/skills",
-        description: "List discovered Skills (/sys/skills, /data/skills, .pi/skills)",
+        description: "List discovered Skills (/app/skills, /data/skills, .pi/skills)",
         pluginId: "feature:skills",
         handler: () => {
           bus.emit("ui:notify", {
             message:
               skills.length === 0
-                ? "No skills discovered in /sys/skills, /data/skills, or .pi/skills."
+                ? "No skills discovered in /app/skills, /data/skills, or .pi/skills."
                 : `Skills (${skills.length}): ${skills.map((s) => `${s.name} [${s.source}]`).join(" · ")}`,
             level: "info",
           });

@@ -35,7 +35,9 @@
         "capabilities": [
           {
             "id": "com.noosalt.net@1:http",
-            "hosts": ["*"],
+            "hosts": [
+              "*"
+            ],
             "reason": {
               "en": "Connect to user-configured LLM APIs and remote MCP servers",
               "zh": "连接用户配置的模型接口与远程 MCP 服务"
@@ -83,5 +85,8 @@
     "mitt": "^3.0.1",
     "solid-js": "1.9.20",
     "yaml": "^2.9.1"
+  },
+  "scripts": {
+    "build": "vite build"
   }
 }
