@@ -1373,6 +1373,30 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       .locator('iframe[data-role="window"][data-app-id="sys.files"]:not([inert])')
       .first()
       .waitFor({ state: "visible", timeout: 15000 });
+    const mobileHeaderBox = await workbenchFrame
+      .locator('[data-testid="compact-window-header"]')
+      .boundingBox();
+    const mobileTitleBox = await workbenchFrame
+      .locator('[data-testid="compact-window-title"]')
+      .boundingBox();
+    const mobileBackBox = await workbenchFrame
+      .locator('[data-testid="compact-back-btn"]')
+      .boundingBox();
+    const mobileCloseBox = await workbenchFrame
+      .locator('[data-testid="compact-close-btn"]')
+      .boundingBox();
+    assert(
+      mobileHeaderBox && mobileTitleBox && mobileBackBox && mobileCloseBox,
+      `Expected mobile compact window header controls, got header=${JSON.stringify(mobileHeaderBox)} title=${JSON.stringify(mobileTitleBox)} back=${JSON.stringify(mobileBackBox)} close=${JSON.stringify(mobileCloseBox)}`,
+    );
+    const mobileHeaderCenterX = mobileHeaderBox.x + mobileHeaderBox.width / 2;
+    const mobileTitleCenterX = mobileTitleBox.x + mobileTitleBox.width / 2;
+    assert(
+      Math.abs(mobileTitleCenterX - mobileHeaderCenterX) <= 1.5 &&
+        mobileBackBox.x + mobileBackBox.width <= mobileTitleBox.x + 1 &&
+        mobileTitleBox.x + mobileTitleBox.width <= mobileCloseBox.x + 1,
+      `Expected mobile window title to be centered without overlapping controls: headerCenter=${mobileHeaderCenterX.toFixed(1)} titleCenter=${mobileTitleCenterX.toFixed(1)} back=${JSON.stringify(mobileBackBox)} title=${JSON.stringify(mobileTitleBox)} close=${JSON.stringify(mobileCloseBox)}`,
+    );
     console.log("  -> Scenario 5 passed (flat Stage, container_violation proof & 3 form factors).");
   } finally {
     await ctx.close();
