@@ -137,6 +137,9 @@ importers:
 
   apps/builtin/chat:
     dependencies:
+      '@noosalt/board':
+        specifier: workspace:*
+        version: link:../../../packages/board
       '@noosalt/sdk':
         specifier: workspace:*
         version: link:../../../packages/sdk
@@ -317,6 +320,15 @@ importers:
       '@noosalt/ui':
         specifier: workspace:*
         version: link:../../../packages/ui
+      solid-js:
+        specifier: 1.9.20
+        version: 1.9.20
+
+  packages/board:
+    dependencies:
+      '@noosalt/sdk':
+        specifier: workspace:*
+        version: link:../sdk
       solid-js:
         specifier: 1.9.20
         version: 1.9.20

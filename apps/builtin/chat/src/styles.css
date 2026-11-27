@@ -1,4 +1,5 @@
 @import "@noosalt/ui/tailwind.css";
+@import "@noosalt/board/board.css";
 
 @layer base {
   body {
@@ -862,6 +863,53 @@
   width: 100%;
 }
 
+/* Shared whiteboard card bubbles expand fluidly up to 368px while staying bounded on narrow panes */
+.msg-bubble.has-board {
+  width: min(368px, 100%);
+  padding: 6px;
+}
+
+.msg-row:has(.msg-bubble.has-board) {
+  width: min(368px, 86%);
+}
+
+.msg-row:has(.msg-bubble.has-board) .msg-bubble-wrap {
+  width: 100%;
+}
+
+.composer-board-btn:hover:not(:disabled) {
+  color: var(--ns-primary);
+}
+
+.board-bg-picker {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.board-bg-option {
+  height: 36px;
+  border-radius: var(--ns-radius-md);
+  border: 1px solid var(--ns-border);
+  background: var(--ns-surface-low);
+  color: var(--ns-ink);
+  font-family: inherit;
+  font-size: var(--ns-text-sm);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.board-bg-option:hover {
+  background: var(--ns-surface-container);
+}
+
+.board-bg-option.selected {
+  background: var(--ns-primary-container);
+  border-color: var(--ns-primary);
+  color: var(--ns-primary);
+}
+
 .msg-row.own .msg-bubble {
   background: var(--ns-primary-container);
   border-color: color-mix(in srgb, var(--ns-primary) 18%, transparent);
@@ -1234,6 +1282,9 @@
   .msg-row:has(.msg-bubble.has-audio) {
     width: min(312px, 86%);
   }
+  .msg-row:has(.msg-bubble.has-board) {
+    width: min(368px, 88%);
+  }
   .voice-preview-label .ns-mono {
     display: none;
   }
@@ -1249,7 +1300,8 @@
     gap: 6px;
   }
   .msg-row,
-  .msg-row:has(.msg-bubble.has-audio) {
+  .msg-row:has(.msg-bubble.has-audio),
+  .msg-row:has(.msg-bubble.has-board) {
     width: 96%;
     max-width: 96%;
   }

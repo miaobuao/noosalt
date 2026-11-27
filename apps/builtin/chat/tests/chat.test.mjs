@@ -202,9 +202,8 @@ test("pagination clamping, chronological sorting, GB formatting, and receipt wat
     messageId: "m1",
     recordHex: "00".repeat(32),
     authorUserHex: self,
-    body: "hi",
     sentAtMs: 1000,
-    attachments: [],
+    content: { kind: "text", body: "hi", attachments: [] },
     deliveryStatus: "CustodianStored",
   };
   const peerMsg1 = { ...ownOld, messageId: "m2", authorUserHex: peer, sentAtMs: 2000 };
@@ -453,7 +452,8 @@ test("pure user-space chatStore manages Space channels, child-domain DMs/groups,
   assert.equal(sent.messageId, "m_eng_1");
   const engMsgs = await listConversationMessages(vfs, eng, 50);
   assert.equal(engMsgs.length, 1);
-  assert.equal(engMsgs[0].body, "hello pure user-space chat");
+  assert.equal(engMsgs[0].content.kind, "text");
+  assert.equal(engMsgs[0].content.body, "hello pure user-space chat");
 
   // Create private child-domain DM & write read receipt
   const dm = await createPrivateConversation({
@@ -910,22 +910,59 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
     JSON.stringify({
       schema_version: 1,
       messageId: "m_evil",
-      body: "click me",
       sentAtMs: 1000,
-      attachments: [
-        { name: "ok.txt", path: `${dm.rootPath}/attachments/m_evil_ok.txt`, size: 4 },
-        { name: "steal.txt", path: "/space/private.key", size: 4 },
-        { name: "trav.txt", path: `${dm.rootPath}/attachments/../meta.json`, size: 4 },
-      ],
+      content: {
+        kind: "text",
+        body: "click me",
+        attachments: [
+          { name: "ok.txt", path: `${dm.rootPath}/attachments/m_evil_ok.txt`, size: 4 },
+          { name: "steal.txt", path: "/space/private.key", size: 4 },
+          { name: "trav.txt", path: `${dm.rootPath}/attachments/../meta.json`, size: 4 },
+        ],
+      },
+    }),
+  );
+  // Untrusted board message with escaping bundlePath MUST be rejected fail-closed
+  await vfs.appendLog(
+    `${dm.rootPath}/messages`,
+    JSON.stringify({
+      schema_version: 1,
+      messageId: "m_evil_board",
+      sentAtMs: 1001,
+      content: {
+        kind: "board",
+        boardId: "b_evil",
+        title: "Escape",
+        bundlePath: "/space/secret-board",
+        background: "dot",
+      },
     }),
   );
   const msgs = await listConversationMessages(vfs, dm, 50, alice);
   assert.equal(msgs.length, 1);
   assert.equal(msgs[0].deliveryStatus, "Pending");
+  assert.equal(msgs[0].content.kind, "text");
   assert.deepEqual(
-    msgs[0].attachments.map((a) => a.name),
+    msgs[0].content.attachments.map((a) => a.name),
     ["ok.txt"],
   );
+
+  // Valid board message creates sharded bundle directory + ops log and reloads cleanly
+  const boardMsg = await appendConversationMessage(vfs, dm, {
+    clientMessageId: "m_board_1",
+    kind: "board",
+    boardId: "b_sprint",
+    title: "Sprint Sketch",
+    background: "grid",
+  });
+  assert.equal(boardMsg.content.kind, "board");
+  assert.equal(boardMsg.content.boardId, "b_sprint");
+  assert.equal(boardMsg.content.background, "grid");
+  assert.ok(vfs.logs.has(`${boardMsg.content.bundlePath}/ops`));
+  const reloadedWithBoard = await listConversationMessages(vfs, dm, 50, alice);
+  assert.equal(reloadedWithBoard.length, 2);
+  assert.equal(reloadedWithBoard[1].content.kind, "board");
+  assert.equal(reloadedWithBoard[1].content.title, "Sprint Sketch");
 
   // Forged receipt where filename does not match userHex must be rejected
   await vfs.mkdir(`${dm.rootPath}/receipts`);
@@ -957,18 +994,16 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
       messageId: "dup_id",
       recordHex: "01".repeat(32),
       authorUserHex: alice,
-      body: "Alice original",
       sentAtMs: 1000,
-      attachments: [],
+      content: { kind: "text", body: "Alice original", attachments: [] },
       deliveryStatus: "Delivered",
     },
     {
       messageId: "dup_id",
       recordHex: "02".repeat(32),
       authorUserHex: bob,
-      body: "Bob spoof",
       sentAtMs: 1000,
-      attachments: [],
+      content: { kind: "text", body: "Bob spoof", attachments: [] },
       deliveryStatus: "Delivered",
     },
   ]);
@@ -999,8 +1034,8 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
     JSON.stringify({
       schema_version: 1,
       messageId: "m_future",
-      body: "future clock attack",
       sentAtMs: farFuture,
+      content: { kind: "text", body: "future clock attack" },
     }),
   );
   const msgs = await listConversationMessages(vfs, dmConv, 50, alice);
