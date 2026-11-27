@@ -12,7 +12,14 @@
   },
   "noosalt": {
     "schemaVersion": 1,
-    "displayName": "Settings",
+    "displayName": {
+      "en": "Settings",
+      "zh": "设置"
+    },
+    "description": {
+      "en": "System preferences, appearance, devices, spaces, and storage overview",
+      "zh": "系统偏好、外观主题、已配对设备、空间与存储概览"
+    },
     "icon": "assets/icon.svg",
     "scope": "home",
     "units": [
@@ -26,19 +33,31 @@
         "capabilities": [
           {
             "id": "com.noosalt.host.settings@1:read",
-            "reason": "Display appearance preferences, device status, and local storage details"
+            "reason": {
+              "en": "Display appearance preferences, device status, and local storage details",
+              "zh": "展示外观偏好、设备状态与本地存储详情"
+            }
           },
           {
             "id": "com.noosalt.host.settings@1:write",
-            "reason": "Update client theme mode and display language preferences"
+            "reason": {
+              "en": "Update client theme mode and display language preferences",
+              "zh": "更新客户端主题模式与界面语言偏好"
+            }
           },
           {
             "id": "com.noosalt.host.security@1:invoke",
-            "reason": "Open trusted host dialogs for pairing, spaces, and account management"
+            "reason": {
+              "en": "Open trusted host dialogs for pairing, spaces, and account management",
+              "zh": "打开受信任宿主弹窗以管理设备配对、空间与账号"
+            }
           },
           {
             "id": "com.noosalt.spaces@1:read",
-            "reason": "Display joined Spaces and trust boundaries"
+            "reason": {
+              "en": "Display joined Spaces and trust boundaries",
+              "zh": "展示已加入的空间及其信任边界"
+            }
           }
         ]
       }

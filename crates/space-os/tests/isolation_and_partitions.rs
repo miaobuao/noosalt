@@ -63,7 +63,7 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
         "noosalt": {
             "schemaVersion": 1,
             "scope": "home",
-            "displayName": "Workbench",
+            "displayName": { "en": "Workbench" },
             "icon": "assets/icon.svg",
             "units": [
                 {
@@ -72,8 +72,8 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
                     "entry": "index.html",
                     "provides": [CONTRACT_SURFACE_WORKBENCH],
                     "capabilities": [
-                        { "id": CAP_WM, "reason": "Manage workspace windows" },
-                        { "id": CAP_COMPOSITOR, "reason": "Manage compositor layout" }
+                        { "id": CAP_WM, "reason": { "en": "Manage workspace windows" } },
+                        { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }
                     ]
                 }
             ]
@@ -311,7 +311,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "Alice Tool",
+            "displayName": { "en": "Alice Tool" },
             "icon": "assets/icon.svg",
             "units": [
                 {
@@ -320,7 +320,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
                     "entry": "ui.html",
                     "storage": { "domainData": { "writable": true } },
                     "capabilities": [
-                        { "id": CAP_NET_HTTP, "hosts": ["*"], "reason": "Connect to model endpoints" }
+                        { "id": CAP_NET_HTTP, "hosts": ["*"], "reason": { "en": "Connect to model endpoints" } }
                     ]
                 },
                 {
@@ -329,8 +329,8 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
                     "entry": "helper.js",
                     "exported": true,
                     "capabilities": [
-                        { "id": CAP_SERVICE_BACKGROUND, "reason": "Handle exported helper tasks" },
-                        { "id": CAP_NET_HTTP, "hosts": ["*"], "reason": "Connect to model endpoints" }
+                        { "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Handle exported helper tasks" } },
+                        { "id": CAP_NET_HTTP, "hosts": ["*"], "reason": { "en": "Connect to model endpoints" } }
                     ]
                 }
             ]
@@ -619,7 +619,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
         "version": "2.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "Alice Tool",
+            "displayName": { "en": "Alice Tool" },
             "icon": "assets/icon.svg",
             "units": [
                 {
@@ -628,7 +628,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
                     "entry": "ui.html",
                     "storage": { "domainData": { "writable": true } },
                     "capabilities": [
-                        { "id": CAP_NET_HTTP, "hosts": ["*"], "reason": "Connect to model endpoints" }
+                        { "id": CAP_NET_HTTP, "hosts": ["*"], "reason": { "en": "Connect to model endpoints" } }
                     ]
                 }
             ]
@@ -736,12 +736,12 @@ async fn five_partition_write_policy_jail_and_deterministic_conflict_merge_with_
             "version": "1.0.0",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "FilesViewer",
+                "displayName": { "en": "FilesViewer" },
                 "icon": "assets/icon.svg",
                 "entry": "index.html",
                 "storage": {
                     "filesMounts": [
-                        { "mountPoint": "/space", "subpath": "/", "writable": true, "reason": "Browse space files" }
+                        { "mountPoint": "/space", "subpath": "/", "writable": true, "reason": { "en": "Browse space files" } }
                     ]
                 }
             }
@@ -1042,7 +1042,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "Bad",
+            "displayName": { "en": "Bad" },
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "bogusField": true
@@ -1063,7 +1063,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "Accent",
+            "displayName": { "en": "Accent" },
             "icon": "assets/icon.svg",
             "accent": "#ff0000",
             "entry": "index.html"
@@ -1090,7 +1090,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             "version": "1.0.0",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "BadIcon",
+                "displayName": { "en": "BadIcon" },
                 "icon": bad_icon,
                 "entry": "index.html"
             }
@@ -1108,7 +1108,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "NoReason",
+            "displayName": { "en": "NoReason" },
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [{ "id": CAP_NET_HTTP, "hosts": ["api.example.com"] }]
@@ -1129,15 +1129,15 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "HeadlessWm",
+            "displayName": { "en": "HeadlessWm" },
             "icon": "assets/icon.svg",
             "units": [{
                 "id": "svc",
                 "kind": "service",
                 "entry": "svc.js",
                 "capabilities": [
-                    { "id": CAP_SERVICE_BACKGROUND, "reason": "Run service" },
-                    { "id": CAP_WM, "reason": "Try hijack WM" }
+                    { "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Run service" } },
+                    { "id": CAP_WM, "reason": { "en": "Try hijack WM" } }
                 ]
             }]
         }
@@ -1156,13 +1156,13 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "FastTimer",
+            "displayName": { "en": "FastTimer" },
             "icon": "assets/icon.svg",
             "units": [{
                 "id": "tick",
                 "kind": "oneshot",
                 "entry": "tick.js",
-                "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": "Run timer" }],
+                "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Run timer" } }],
                 "triggers": [{ "kind": "timer", "id": "t1", "intervalSecs": 60 }]
             }]
         }
@@ -1181,14 +1181,14 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "LongOneshot",
+            "displayName": { "en": "LongOneshot" },
             "icon": "assets/icon.svg",
             "units": [{
                 "id": "job",
                 "kind": "oneshot",
                 "entry": "job.js",
                 "maxDurationSecs": 300,
-                "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": "Run job" }]
+                "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Run job" } }]
             }]
         }
     });
@@ -1206,14 +1206,14 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "LongIdle",
+            "displayName": { "en": "LongIdle" },
             "icon": "assets/icon.svg",
             "units": [{
                 "id": "svc",
                 "kind": "service",
                 "entry": "svc.js",
                 "idleTimeoutSecs": 600,
-                "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": "Run svc" }]
+                "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Run svc" } }]
             }]
         }
     });
@@ -1246,11 +1246,11 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "PermGuard",
+            "displayName": { "en": "PermGuard" },
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": "Fetch API" }
+                { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "Fetch API" } }
             ]
         }
     });
@@ -1281,11 +1281,11 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "version": "2.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "PermGuard",
+            "displayName": { "en": "PermGuard" },
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_NET_HTTP, "hosts": ["api.example.com", "evil.example.com"], "reason": "Fetch API" }
+                { "id": CAP_NET_HTTP, "hosts": ["api.example.com", "evil.example.com"], "reason": { "en": "Fetch API" } }
             ]
         }
     });
@@ -1335,7 +1335,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             "version": "1.0.0",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "PerUnit",
+                "displayName": { "en": "PerUnit" },
                 "icon": "assets/icon.svg",
                 "scope": "home",
                 "units": [
@@ -1344,9 +1344,9 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "kind": "surface",
                         "entry": "ui.html",
                         "exported": false,
-                        "capabilities": [{ "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": "API" }],
+                        "capabilities": [{ "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } }],
                         "storage": {
-                            "contextMounts": [{ "subpath": "/docs", "writable": false, "reason": "Read docs" }]
+                            "contextMounts": [{ "subpath": "/docs", "writable": false, "reason": { "en": "Read docs" } }]
                         }
                     },
                     {
@@ -1354,7 +1354,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "kind": "service",
                         "entry": "helper.js",
                         "exported": true,
-                        "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": "Bg" }]
+                        "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Bg" } }]
                     }
                 ]
             }
@@ -1373,7 +1373,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             "version": "1.0.1",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "PerUnit",
+                "displayName": { "en": "PerUnit" },
                 "icon": "assets/icon.svg",
                 "scope": "home",
                 "units": [
@@ -1382,9 +1382,9 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "kind": "surface",
                         "entry": "ui.html",
                         "exported": true,
-                        "capabilities": [{ "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": "API" }],
+                        "capabilities": [{ "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } }],
                         "storage": {
-                            "contextMounts": [{ "subpath": "/docs", "writable": false, "reason": "Read docs" }]
+                            "contextMounts": [{ "subpath": "/docs", "writable": false, "reason": { "en": "Read docs" } }]
                         }
                     },
                     {
@@ -1392,7 +1392,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "kind": "service",
                         "entry": "helper.js",
                         "exported": true,
-                        "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": "Bg" }]
+                        "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Bg" } }]
                     }
                 ]
             }
@@ -1412,7 +1412,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             "version": "1.0.1",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "PerUnit",
+                "displayName": { "en": "PerUnit" },
                 "icon": "assets/icon.svg",
                 "scope": "home",
                 "units": [
@@ -1421,9 +1421,9 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "kind": "surface",
                         "entry": "ui.html",
                         "exported": false,
-                        "capabilities": [{ "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": "API" }],
+                        "capabilities": [{ "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } }],
                         "storage": {
-                            "contextMounts": [{ "subpath": "/docs", "writable": false, "reason": "Read docs" }]
+                            "contextMounts": [{ "subpath": "/docs", "writable": false, "reason": { "en": "Read docs" } }]
                         }
                     },
                     {
@@ -1432,8 +1432,8 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "entry": "helper.js",
                         "exported": true,
                         "capabilities": [
-                            { "id": CAP_SERVICE_BACKGROUND, "reason": "Bg" },
-                            { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": "API" }
+                            { "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Bg" } },
+                            { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } }
                         ]
                     }
                 ]
@@ -1454,7 +1454,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             "version": "1.0.1",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "PerUnit",
+                "displayName": { "en": "PerUnit" },
                 "icon": "assets/icon.svg",
                 "scope": "home",
                 "units": [
@@ -1463,9 +1463,9 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "kind": "surface",
                         "entry": "ui.html",
                         "exported": false,
-                        "capabilities": [{ "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": "API" }],
+                        "capabilities": [{ "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } }],
                         "storage": {
-                            "contextMounts": [{ "subpath": "/docs", "writable": true, "reason": "Write docs" }]
+                            "contextMounts": [{ "subpath": "/docs", "writable": true, "reason": { "en": "Write docs" } }]
                         }
                     },
                     {
@@ -1473,7 +1473,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "kind": "service",
                         "entry": "helper.js",
                         "exported": true,
-                        "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": "Bg" }]
+                        "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Bg" } }]
                     }
                 ]
             }

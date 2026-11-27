@@ -10,7 +10,9 @@ import {
   CONTRACT_SURFACE_WORKBENCH,
   PKG_APP_STORE,
   PKG_WORKBENCH,
+  allLocalizedTextValues,
   noosalt,
+  resolveLocalizedText,
   type BindingEntry,
   type PackageSummary,
   type SpaceStatusSummary,
@@ -71,15 +73,22 @@ function packageKey(pkg: PackageSummary): string {
   return `${pkg.sourceSpaceHex ?? ""}::${pkg.appId}`;
 }
 
-function rankPackage(pkg: PackageSummary, query: string): RankedPackage | null {
-  const name = pkg.name || pkg.appId;
+function rankPackage(
+  pkg: PackageSummary,
+  query: string,
+  locale: string,
+): RankedPackage | null {
+  const primaryName = resolveLocalizedText(pkg.name, locale, pkg.appId);
+  const allNames = allLocalizedTextValues(pkg.name).filter((v) => v !== primaryName);
+  const allDescs = allLocalizedTextValues(pkg.description);
   const exts = (pkg.fileHandlers || [])
     .flatMap((h) => [...(h.extensions || []), ...(h.mimeTypes || [])])
     .join(" ");
   const res = matchFuzzyFields(query, [
-    { text: name, weight: 25 },
+    { text: primaryName, weight: 25 },
+    ...allNames.map((text) => ({ text, weight: 20 })),
     { text: appIdLeaf(pkg.appId), weight: 6 },
-    { text: pkg.description || "", weight: 4 },
+    ...allDescs.map((text) => ({ text, weight: 4 })),
     { text: pkg.appId, weight: 2 },
     { text: exts, weight: 1 },
   ]);
@@ -160,7 +169,7 @@ export function App() {
     if (!q) return [];
     const out: RankedPackage[] = [];
     for (const pkg of catalog()) {
-      const m = rankPackage(pkg, q);
+      const m = rankPackage(pkg, q, locale());
       if (m) out.push(m);
     }
     out.sort((a, b) => b.score - a.score);
@@ -463,7 +472,9 @@ export function App() {
             appId: id,
             sourceSpaceHex,
             sourcePath: pkg?.sourcePath,
-            displayName: pkg?.name,
+            displayName: pkg
+              ? resolveLocalizedText(pkg.name, locale(), pkg.appId)
+              : undefined,
           }),
         ).catch(() => {});
       });

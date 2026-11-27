@@ -6,7 +6,14 @@
   "type": "module",
   "noosalt": {
     "schemaVersion": 1,
-    "displayName": "Markdown",
+    "displayName": {
+      "en": "Markdown",
+      "zh": "Markdown"
+    },
+    "description": {
+      "en": "Obsidian-inspired Markdown editor with Live Preview, Code Mode, and Reading view",
+      "zh": "支持实时预览、源码模式与阅读视图的 Markdown 编辑器"
+    },
     "icon": "assets/icon.svg",
     "scope": "home",
     "units": [

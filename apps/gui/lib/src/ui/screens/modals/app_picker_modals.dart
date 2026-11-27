@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../../../l10n/app_localizations.dart';
 import '../../../rust/api/dto.dart';
+import '../../localized_text.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/workspace_primitives.dart';
 
@@ -234,7 +235,11 @@ class _OpenWithChooserDialogState extends State<_OpenWithChooserDialog> {
                                 const SizedBox(width: 10),
                                 Expanded(
                                   child: Text(
-                                    c.name,
+                                    resolveLocalizedText(
+                                      c.name,
+                                      Localizations.localeOf(context),
+                                      fallback: c.appId,
+                                    ),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(

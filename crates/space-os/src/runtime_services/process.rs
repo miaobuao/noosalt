@@ -355,7 +355,7 @@ pub struct ProcessSummary {
     pub app_id: String,
     #[serde(default)]
     pub source_space_hex: Option<String>,
-    pub name: String,
+    pub name: super::manifest::LocalizedText,
     pub space_hex: String,
     pub built_in: bool,
     pub active_target: Option<OpenTargetInfo>,
@@ -376,7 +376,7 @@ pub struct LaunchedProcess {
     pub app_id: String,
     #[serde(default)]
     pub source_space_hex: Option<String>,
-    pub name: String,
+    pub name: super::manifest::LocalizedText,
     pub icon_data_url: Option<String>,
     #[serde(default)]
     pub scope: DomainKind,
@@ -480,7 +480,7 @@ pub struct AppProcess {
     pub space: Option<SpaceId>,
     pub source_space: Option<SpaceId>,
     pub app_id: String,
-    pub name: String,
+    pub name: super::manifest::LocalizedText,
     pub built_in: bool,
     pub safe_mode: bool,
     pub namespace: Arc<Namespace>,
@@ -2212,7 +2212,7 @@ impl ProcessManager {
 
         let unit_id = unit.id.clone();
         let launch_type = unit.launch_type;
-        let title = resolved.manifest.name.clone();
+        let title = super::manifest::resolve_localized_text(&resolved.manifest.name, "en").to_owned();
         let app_id_owned = resolved.app_id.clone();
         let (_, launched) = self
             .build_and_register_process(
@@ -3478,7 +3478,8 @@ impl ProcessManager {
         let pkg_ref = resolved_pkg.package_ref();
         let unit_id = unit.id.clone();
         let launch_type = unit.launch_type;
-        let title = resolved_pkg.manifest.name.clone();
+        let title =
+            super::manifest::resolve_localized_text(&resolved_pkg.manifest.name, "en").to_owned();
         let app_id_owned = resolved_pkg.app_id.clone();
         let (target_proc, mut launched) = Box::pin(self.build_and_register_process(
             Some(target_space),

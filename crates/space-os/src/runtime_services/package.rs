@@ -9,9 +9,9 @@ use space_vfs::{
 };
 
 use super::manifest::{
-    AppManifest, ApprovedMount, DomainKind, FileHandlerSpec, LaunchType, MAX_PACKAGE_FILES,
-    MAX_PACKAGE_TOTAL_BYTES, PACKAGE_MANIFEST_FILE, PackageRef, RequestedMount, ServiceSpec,
-    UnitActivation, UnitKind, build_app_sandboxed, collect_tree_entries,
+    AppManifest, ApprovedMount, DomainKind, FileHandlerSpec, LaunchType, LocalizedText,
+    MAX_PACKAGE_FILES, MAX_PACKAGE_TOTAL_BYTES, PACKAGE_MANIFEST_FILE, PackageRef, RequestedMount,
+    ServiceSpec, UnitActivation, UnitKind, build_app_sandboxed, collect_tree_entries,
     is_reserved_system_package, load_safe_icon_data_url, require_valid_package_icon,
     validate_app_mount_point, validate_capability_mutual_exclusion, validate_package_id,
 };
@@ -198,13 +198,13 @@ pub struct PackageSummary {
     pub app_id: String,
     #[serde(default)]
     pub source_space_hex: Option<String>,
-    pub name: String,
+    pub name: LocalizedText,
     pub version: String,
     pub entry: String,
     pub icon_data_url: Option<String>,
     #[serde(default)]
     pub scope: DomainKind,
-    pub description: Option<String>,
+    pub description: Option<LocalizedText>,
     pub ui_kit: bool,
     pub launch_type: LaunchType,
     pub built_in: bool,
@@ -222,6 +222,8 @@ pub struct PackageSummary {
     pub approved_mounts: Vec<ApprovedMount>,
     pub requested_capabilities: Vec<String>,
     pub approved_capabilities: Vec<String>,
+    #[serde(default)]
+    pub capability_reasons: BTreeMap<String, LocalizedText>,
     pub file_handlers: Vec<FileHandlerSpec>,
     pub services: Vec<ServiceSpec>,
     pub provides: Vec<String>,
@@ -417,6 +419,7 @@ async fn inspect_builtin_summary(sys: &SysTree, app_id: &str) -> Result<PackageS
     let perm_hash =
         manifest.compute_permission_set_hash(&hash_hex, &manifest.capabilities, &default_mounts);
     let http_hosts = manifest_http_hosts(&manifest);
+    let capability_reasons = manifest.capability_reasons();
     let provides = manifest.all_provides();
     let units = unit_summaries(&manifest);
     Ok(PackageSummary {
@@ -442,6 +445,7 @@ async fn inspect_builtin_summary(sys: &SysTree, app_id: &str) -> Result<PackageS
         approved_mounts: default_mounts,
         requested_capabilities: manifest.capabilities.clone(),
         approved_capabilities: manifest.capabilities,
+        capability_reasons,
         file_handlers: manifest.file_handlers,
         services: manifest.services,
         provides,
@@ -498,6 +502,7 @@ fn summary_from_installed(
         )
     };
     let http_hosts = manifest_http_hosts(&latest_manifest);
+    let capability_reasons = latest_manifest.capability_reasons();
     let provides = latest_manifest.all_provides();
     let units = unit_summaries(&latest_manifest);
 
@@ -528,6 +533,7 @@ fn summary_from_installed(
         approved_mounts,
         requested_capabilities: latest_manifest.capabilities,
         approved_capabilities: record.approved_capabilities.clone(),
+        capability_reasons,
         file_handlers: latest_manifest.file_handlers,
         services: latest_manifest.services,
         provides,
@@ -785,6 +791,7 @@ pub(crate) async fn inspect_source_package(
                 let provides = manifest.all_provides();
                 let units = unit_summaries(&manifest);
                 let http_hosts = manifest_http_hosts(&manifest);
+                let capability_reasons = manifest.capability_reasons();
                 let perm_hash = manifest.compute_permission_set_hash(
                     &source_hash,
                     &manifest.capabilities,
@@ -825,6 +832,7 @@ pub(crate) async fn inspect_source_package(
                     approved_mounts: Vec::new(),
                     requested_capabilities: manifest.capabilities,
                     approved_capabilities: Vec::new(),
+                    capability_reasons,
                     file_handlers: manifest.file_handlers,
                     services: manifest.services,
                     provides,

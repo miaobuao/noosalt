@@ -534,6 +534,39 @@ export function checkRustPurity(rustFiles) {
   return errors;
 }
 
+function validateLocalizedTextObj(value, fieldLabel, relPath, errors, requireEnZh = false) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    errors.push(`${relPath}: ${fieldLabel} must be a non-empty BCP-47 locale map object (plain strings are forbidden)`);
+    return;
+  }
+  const keys = Object.keys(value);
+  if (keys.length === 0) {
+    errors.push(`${relPath}: ${fieldLabel} must not be empty`);
+    return;
+  }
+  const bcp47Re = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{1,8}){0,3}$/;
+  const seenLower = new Set();
+  for (const k of keys) {
+    if (!bcp47Re.test(k) || k.length > 35) {
+      errors.push(`${relPath}: ${fieldLabel} has invalid BCP-47 locale key '${k}'`);
+    }
+    const lower = k.toLowerCase();
+    if (seenLower.has(lower)) {
+      errors.push(`${relPath}: ${fieldLabel} has duplicate locale key '${k}'`);
+    }
+    seenLower.add(lower);
+    const v = value[k];
+    if (typeof v !== 'string' || !v.trim()) {
+      errors.push(`${relPath}: ${fieldLabel}.${k} must be a non-empty string`);
+    }
+  }
+  if (requireEnZh) {
+    if (!seenLower.has('en') || !seenLower.has('zh')) {
+      errors.push(`${relPath}: built-in manifest ${fieldLabel} must provide both 'en' and 'zh' entries`);
+    }
+  }
+}
+
 export function checkSchemaVersion(manifests, rustFiles) {
   const errors = [];
   for (const { relPath, text } of manifests) {
@@ -549,11 +582,18 @@ export function checkSchemaVersion(manifests, rustFiles) {
       errors.push(`${relPath}: package.json missing 'noosalt' metadata block`);
       continue;
     }
+    const isBuiltIn = typeof parsed.name === 'string' && parsed.name.startsWith('com.noosalt.');
     if (noosalt.schemaVersion !== 1) {
       errors.push(`${relPath}: package.json noosalt.schemaVersion must be 1, got ${JSON.stringify(noosalt.schemaVersion)}`);
     }
     if (Object.prototype.hasOwnProperty.call(noosalt, 'accent')) {
       errors.push(`${relPath}: deprecated noosalt.accent field is forbidden`);
+    }
+    validateLocalizedTextObj(noosalt.displayName, 'noosalt.displayName', relPath, errors, isBuiltIn);
+    if (Object.prototype.hasOwnProperty.call(noosalt, 'description')) {
+      validateLocalizedTextObj(noosalt.description, 'noosalt.description', relPath, errors, isBuiltIn);
+    } else if (isBuiltIn) {
+      errors.push(`${relPath}: built-in manifest must declare localized noosalt.description`);
     }
     if (typeof noosalt.icon !== 'string' || !noosalt.icon.trim() || noosalt.icon.includes('..') || noosalt.icon.startsWith('/')) {
       errors.push(`${relPath}: package.json noosalt.icon must be a safe relative asset path`);
@@ -573,18 +613,39 @@ export function checkSchemaVersion(manifests, rustFiles) {
       'com.noosalt.spaces@1:mount_own_data',
       'com.noosalt.media@1:microphone',
     ]);
-    const capLists = [];
-    if (Array.isArray(noosalt.capabilities)) capLists.push(noosalt.capabilities);
-    if (Array.isArray(noosalt.units)) {
-      for (const u of noosalt.units) {
-        if (u && Array.isArray(u.capabilities)) capLists.push(u.capabilities);
+    const unitList = Array.isArray(noosalt.units) ? noosalt.units : [noosalt];
+    for (const u of unitList) {
+      if (!u || typeof u !== 'object') continue;
+      if (Array.isArray(u.capabilities)) {
+        for (const cap of u.capabilities) {
+          if (!cap || typeof cap !== 'object') continue;
+          if (tier2Caps.has(cap.id)) {
+            validateLocalizedTextObj(cap.reason, `capability '${cap.id}'.reason`, relPath, errors, isBuiltIn);
+          } else if (Object.prototype.hasOwnProperty.call(cap, 'reason')) {
+            validateLocalizedTextObj(cap.reason, `capability '${cap.id}'.reason`, relPath, errors, isBuiltIn);
+          }
+        }
       }
-    }
-    for (const list of capLists) {
-      for (const cap of list) {
-        if (cap && typeof cap === 'object' && tier2Caps.has(cap.id)) {
-          if (typeof cap.reason !== 'string' || !cap.reason.trim()) {
-            errors.push(`${relPath}: tier-2 capability '${cap.id}' requires a non-empty reason`);
+      if (u.storage && typeof u.storage === 'object') {
+        for (const k of ['domainData', 'sharedVar']) {
+          if (u.storage[k] && typeof u.storage[k] === 'object' && Object.prototype.hasOwnProperty.call(u.storage[k], 'reason')) {
+            validateLocalizedTextObj(u.storage[k].reason, `storage.${k}.reason`, relPath, errors, isBuiltIn);
+          }
+        }
+        for (const k of ['filesMounts', 'contextMounts']) {
+          if (Array.isArray(u.storage[k])) {
+            for (const m of u.storage[k]) {
+              if (m && typeof m === 'object') {
+                validateLocalizedTextObj(m.reason, `storage.${k}.reason`, relPath, errors, isBuiltIn);
+              }
+            }
+          }
+        }
+      }
+      if (Array.isArray(u.actions)) {
+        for (const act of u.actions) {
+          if (act && typeof act === 'object') {
+            validateLocalizedTextObj(act.description, `action '${act.id ?? ''}'.description`, relPath, errors, isBuiltIn);
           }
         }
       }

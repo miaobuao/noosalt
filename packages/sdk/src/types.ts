@@ -1,3 +1,5 @@
+import type { LocalizedText } from "./localizedText.ts";
+
 export type GrantableRole = "Manager" | "Editor" | "Viewer";
 export type MemberRole = "Owner" | GrantableRole;
 export type DomainMemberRole = "owner" | "manager" | "editor" | "viewer";
@@ -181,7 +183,7 @@ export interface InstanceRecord {
   appId: string;
   sourceSpaceHex?: string | null;
   unitId: string;
-  name: string;
+  name: LocalizedText;
   iconDataUrl?: string | null;
   launchType: LaunchType;
   role: "window" | "layer";
@@ -558,12 +560,12 @@ export interface OpenTarget {
 export interface PackageSummary {
   appId: string;
   sourceSpaceHex?: string | null;
-  name: string;
+  name: LocalizedText;
   version: string;
   entry: string;
   iconDataUrl?: string | null;
   scope?: DomainKind;
-  description?: string | null;
+  description?: LocalizedText | null;
   uiKit: boolean;
   launchType: LaunchType;
   builtIn: boolean;
@@ -576,8 +578,10 @@ export interface PackageSummary {
   httpHosts?: string[];
   requestedMounts: AppMountSpec[];
   approvedMounts: AppMountSpec[];
+  mountReasons?: Record<string, LocalizedText>;
   requestedCapabilities: string[];
   approvedCapabilities: string[];
+  capabilityReasons?: Record<string, LocalizedText>;
   fileHandlers: FileHandlerSpec[];
   services: ServiceSpec[];
   provides: string[];
@@ -598,7 +602,7 @@ export interface LaunchedProcessBase {
   kind: ProcessKind;
   appId: string;
   sourceSpaceHex?: string | null;
-  name: string;
+  name: LocalizedText;
   iconDataUrl?: string | null;
   scope?: DomainKind;
   uiKit: boolean;

@@ -267,7 +267,7 @@ class _FakeClientGateway implements ClientGateway {
     pid: BigInt.two,
     kind: ProcessKindDto.gui,
     appId: 'com.noosalt.workbench',
-    name: 'Workbench',
+    name: {'en': 'Workbench'},
     scope: DomainKindDto.home,
     uiKit: true,
     launchType: LaunchTypeDto.singleton,

@@ -35,6 +35,13 @@ abstract class GuiBridgeLibApiImplPlatform
   AnyhowException dco_decode_AnyhowException(dynamic raw);
 
   @protected
+  Map<String, Map<String, String>>
+  dco_decode_Map_String_Map_String_String_None_None(dynamic raw);
+
+  @protected
+  Map<String, String> dco_decode_Map_String_String_None(dynamic raw);
+
+  @protected
   RustStreamSink<WatchBatchDto> dco_decode_StreamSink_watch_batch_dto_Sse(
     dynamic raw,
   );
@@ -315,6 +322,13 @@ abstract class GuiBridgeLibApiImplPlatform
   List<ProcessSummaryDto> dco_decode_list_process_summary_dto(dynamic raw);
 
   @protected
+  List<(String, Map<String, String>)>
+  dco_decode_list_record_string_map_string_string_none(dynamic raw);
+
+  @protected
+  List<(String, String)> dco_decode_list_record_string_string(dynamic raw);
+
+  @protected
   List<ServiceEventDto> dco_decode_list_service_event_dto(dynamic raw);
 
   @protected
@@ -383,6 +397,9 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   OpenTargetDto dco_decode_open_target_dto(dynamic raw);
+
+  @protected
+  Map<String, String>? dco_decode_opt_Map_String_String_None(dynamic raw);
 
   @protected
   String? dco_decode_opt_String(dynamic raw);
@@ -497,6 +514,14 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   ProcessSummaryDto dco_decode_process_summary_dto(dynamic raw);
+
+  @protected
+  (String, Map<String, String>) dco_decode_record_string_map_string_string_none(
+    dynamic raw,
+  );
+
+  @protected
+  (String, String) dco_decode_record_string_string(dynamic raw);
 
   @protected
   RecoveryCardPreviewDto dco_decode_recovery_card_preview_dto(dynamic raw);
@@ -623,6 +648,17 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer);
+
+  @protected
+  Map<String, Map<String, String>>
+  sse_decode_Map_String_Map_String_String_None_None(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  Map<String, String> sse_decode_Map_String_String_None(
+    SseDeserializer deserializer,
+  );
 
   @protected
   RustStreamSink<WatchBatchDto> sse_decode_StreamSink_watch_batch_dto_Sse(
@@ -995,6 +1031,17 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  List<(String, Map<String, String>)>
+  sse_decode_list_record_string_map_string_string_none(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<(String, String)> sse_decode_list_record_string_string(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<ServiceEventDto> sse_decode_list_service_event_dto(
     SseDeserializer deserializer,
   );
@@ -1089,6 +1136,11 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   OpenTargetDto sse_decode_open_target_dto(SseDeserializer deserializer);
+
+  @protected
+  Map<String, String>? sse_decode_opt_Map_String_String_None(
+    SseDeserializer deserializer,
+  );
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
@@ -1227,6 +1279,16 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   ProcessSummaryDto sse_decode_process_summary_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  (String, Map<String, String>) sse_decode_record_string_map_string_string_none(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  (String, String) sse_decode_record_string_string(
     SseDeserializer deserializer,
   );
 
@@ -1390,6 +1452,18 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_AnyhowException(
     AnyhowException self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_Map_String_Map_String_String_None_None(
+    Map<String, Map<String, String>> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_Map_String_String_None(
+    Map<String, String> self,
     SseSerializer serializer,
   );
 
@@ -1868,6 +1942,18 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_list_record_string_map_string_string_none(
+    List<(String, Map<String, String>)> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_record_string_string(
+    List<(String, String)> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_service_event_dto(
     List<ServiceEventDto> self,
     SseSerializer serializer,
@@ -1983,6 +2069,12 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   void sse_encode_open_target_dto(OpenTargetDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_Map_String_String_None(
+    Map<String, String>? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
@@ -2155,6 +2247,18 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_process_summary_dto(
     ProcessSummaryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_record_string_map_string_string_none(
+    (String, Map<String, String>) self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_record_string_string(
+    (String, String) self,
     SseSerializer serializer,
   );
 

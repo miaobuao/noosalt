@@ -15,7 +15,14 @@
   },
   "noosalt": {
     "schemaVersion": 1,
-    "displayName": "Workbench",
+    "displayName": {
+      "en": "Workbench",
+      "zh": "工作台"
+    },
+    "description": {
+      "en": "Self-hosted global session workbench with Space frames, BSP tabs, and a unified global pinned pane",
+      "zh": "自托管全局工作台，集成空间切换、分屏标签页与全局固定侧栏"
+    },
     "icon": "assets/icon.svg",
     "scope": "home",
     "units": [
@@ -31,33 +38,54 @@
         "storage": {
           "domainData": {
             "writable": true,
-            "reason": "Sync Space rail ordering, aliases, and groups across devices"
+            "reason": {
+              "en": "Sync Space rail ordering, aliases, and groups across devices",
+              "zh": "在多设备间同步空间排序、别名与分组配置"
+            }
           }
         },
         "capabilities": [
           {
             "id": "com.noosalt.wm@1",
-            "reason": "Launch, focus, resume, and close application instances across spaces"
+            "reason": {
+              "en": "Launch, focus, resume, and close application instances across spaces",
+              "zh": "跨空间启动、聚焦、恢复与关闭应用实例"
+            }
           },
           {
             "id": "com.noosalt.compositor@1",
-            "reason": "Commit declarative surface geometry, transparent slots, and overlay sessions"
+            "reason": {
+              "en": "Commit declarative surface geometry, transparent slots, and overlay sessions",
+              "zh": "提交声明式窗口布局、透明视口与叠层会话"
+            }
           },
           {
             "id": "com.noosalt.spaces@1:read",
-            "reason": "Display joined spaces, roles, and sync status in the workspace sidebar"
+            "reason": {
+              "en": "Display joined spaces, roles, and sync status in the workspace sidebar",
+              "zh": "在侧边栏展示已加入空间、角色与同步状态"
+            }
           },
           {
             "id": "com.noosalt.pkg@1:read",
-            "reason": "List installed applications per space in the launcher and quick switcher"
+            "reason": {
+              "en": "List installed applications per space in the launcher and quick switcher",
+              "zh": "在启动器与快速切换器中列出各空间已安装应用"
+            }
           },
           {
             "id": "com.noosalt.intent@1:open",
-            "reason": "Route open requests to matching application instances"
+            "reason": {
+              "en": "Route open requests to matching application instances",
+              "zh": "将文件打开请求路由至匹配的应用实例"
+            }
           },
           {
             "id": "com.noosalt.host.security@1:invoke",
-            "reason": "Trigger trusted host dialogs for accounts and creating or joining spaces"
+            "reason": {
+              "en": "Trigger trusted host dialogs for accounts and creating or joining spaces",
+              "zh": "触发受信任宿主弹窗以管理账号、创建或加入空间"
+            }
           },
           {
             "id": "com.noosalt.pubsub@1:watch"

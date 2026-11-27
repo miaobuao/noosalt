@@ -43,7 +43,7 @@ mod tests {
             StaticTreeBackend::from_assets(&[
                 (
                     "/apps/com.noosalt.demo/package.json",
-                    br#"{"name":"com.noosalt.demo","version":"1.0.0","noosalt":{"schemaVersion":1,"displayName":"Demo","icon":"assets/icon.svg","entry":"index.html"}}"# as &[u8],
+                    br#"{"name":"com.noosalt.demo","version":"1.0.0","noosalt":{"schemaVersion":1,"displayName": { "en": "Demo" },"icon":"assets/icon.svg","entry":"index.html"}}"# as &[u8],
                 ),
                 ("/apps/com.noosalt.demo/index.html", b"<h1>Demo</h1>" as &[u8]),
             ])
@@ -329,7 +329,7 @@ cat /space/docs/list.txt /space/docs/out.txt
             StaticTreeBackend::from_assets(&[
                 (
                     "/apps/com.noosalt.demo/package.json",
-                    br#"{"name":"com.noosalt.demo","version":"1.0.0","noosalt":{"schemaVersion":1,"displayName":"Demo","icon":"assets/icon.svg","entry":"index.html"}}"# as &[u8],
+                    br#"{"name":"com.noosalt.demo","version":"1.0.0","noosalt":{"schemaVersion":1,"displayName": { "en": "Demo" },"icon":"assets/icon.svg","entry":"index.html"}}"# as &[u8],
                 ),
                 ("/apps/com.noosalt.demo/index.html", b"<h1>Demo</h1>" as &[u8]),
             ])

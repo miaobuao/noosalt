@@ -22,7 +22,7 @@ class HostLaunchedProcess {
   final int? ppid;
   final String appId;
   final String? sourceSpaceHex;
-  final String name;
+  final Map<String, String> name;
   final String? iconDataUrl;
   final String scope;
   final bool uiKit;

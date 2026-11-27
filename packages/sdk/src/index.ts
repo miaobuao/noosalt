@@ -1,6 +1,7 @@
 import type { NoosaltApi, NoosaltErrorCode } from "./types.ts";
 
 export type * from "./types.ts";
+export * from "./localizedText.ts";
 export * from "./pathUtil.ts";
 export * from "./transferables.ts";
 export * from "./prefs.ts";

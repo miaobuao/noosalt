@@ -6,7 +6,14 @@
   "type": "module",
   "noosalt": {
     "schemaVersion": 1,
-    "displayName": "App Store",
+    "displayName": {
+      "en": "App Store",
+      "zh": "应用商店"
+    },
+    "description": {
+      "en": "Manage installed Space applications and default contract/file bindings",
+      "zh": "管理已安装的空间应用与默认文件及契约打开方式"
+    },
     "icon": "assets/icon.svg",
     "scope": "home",
     "units": [
@@ -19,25 +26,40 @@
         "storage": {
           "domainData": {
             "writable": true,
-            "reason": "Sync installed application catalog and non-privileged default bindings across devices"
+            "reason": {
+              "en": "Sync installed application catalog and non-privileged default bindings across devices",
+              "zh": "在多设备间同步已安装应用目录与默认打开方式"
+            }
           }
         },
         "capabilities": [
           {
             "id": "com.noosalt.spaces@1:mount_apps",
-            "reason": "Scan joined Space apps/ directories to discover and publish applications"
+            "reason": {
+              "en": "Scan joined Space apps/ directories to discover and publish applications",
+              "zh": "扫描已加入空间的应用目录以发现和发布应用"
+            }
           },
           {
             "id": "com.noosalt.spaces@1:read",
-            "reason": "Display source Space names alongside discoverable applications"
+            "reason": {
+              "en": "Display source Space names alongside discoverable applications",
+              "zh": "在应用列表中展示来源空间名称"
+            }
           },
           {
             "id": "com.noosalt.pkg@1:manage",
-            "reason": "Install, update, and uninstall Space applications"
+            "reason": {
+              "en": "Install, update, and uninstall Space applications",
+              "zh": "安装、更新与卸载空间应用"
+            }
           },
           {
             "id": "com.noosalt.bindings@1",
-            "reason": "Configure default file and contract handlers"
+            "reason": {
+              "en": "Configure default file and contract handlers",
+              "zh": "配置默认文件与契约处理程序"
+            }
           }
         ]
       }
