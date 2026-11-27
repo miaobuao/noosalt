@@ -154,6 +154,10 @@ description = "Build and deploy Flutter Web to Cloudflare Workers"
 depends = ["build-web"]
 run = "wrangler deploy"
 
+[tasks.check-fuzz]
+description = "Compile-check all libFuzzer targets in fuzz/ so protocol changes cannot break fuzzers"
+run = "cargo check --manifest-path fuzz/Cargo.toml"
+
 [tasks.check-kani]
 description = "Run parallel Kani bounded symbolic proofs (including Dolev-Yao stubbing) across L0-L3 and space-vfs"
 run = [
