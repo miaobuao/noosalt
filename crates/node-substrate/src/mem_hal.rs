@@ -588,6 +588,39 @@ impl RawStorePort for InMemoryRawStore {
         })
     }
 
+    fn delete_range(
+        &self,
+        ns: KvNamespace,
+        start_inclusive: Vec<u8>,
+        end_inclusive: Vec<u8>,
+    ) -> HalFuture<'_, Result<u64, HalError>> {
+        Box::pin(async move {
+            if start_inclusive > end_inclusive {
+                return Ok(0);
+            }
+            let mut st = self
+                .inner
+                .lock()
+                .map_err(|_| HalError::Store("store lock poisoned".into()))?;
+            if st.fail_next_commit {
+                st.fail_next_commit = false;
+                return Err(HalError::Store("injected delete_range I/O failure".into()));
+            }
+            let keys: Vec<(KvNamespace, Vec<u8>)> = st
+                .live
+                .kv
+                .range((ns, start_inclusive)..=(ns, end_inclusive))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let count = keys.len() as u64;
+            for k in keys {
+                st.live.kv.remove(&k);
+                st.dirty_kv.insert(k);
+            }
+            Ok(count)
+        })
+    }
+
     fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>> {
         Box::pin(async move {
             let mut st = self

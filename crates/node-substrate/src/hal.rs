@@ -204,6 +204,54 @@ pub trait RawStorePort: Send + Sync {
         limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>>;
 
+    /// Deletes all keys in `ns` satisfying `start_inclusive <= key <= end_inclusive`.
+    /// Returns the number of deleted keys.
+    fn delete_range(
+        &self,
+        ns: KvNamespace,
+        start_inclusive: Vec<u8>,
+        end_inclusive: Vec<u8>,
+    ) -> HalFuture<'_, Result<u64, HalError>> {
+        Box::pin(async move {
+            if start_inclusive > end_inclusive {
+                return Ok(0);
+            }
+            let mut deleted: u64 = 0;
+            let mut cursor: Option<PageCursor> = None;
+            let page_limit = NonZeroU32::MIN.saturating_add(255);
+            loop {
+                let page = self
+                    .scan_range(ns, KeyRange::default(), cursor, page_limit)
+                    .await?;
+                let (entries, next_cursor) = page.into_parts();
+                let mut ops = Vec::new();
+                let mut passed_end = false;
+                for (k, _) in entries {
+                    if k < start_inclusive {
+                        continue;
+                    }
+                    if k > end_inclusive {
+                        passed_end = true;
+                        break;
+                    }
+                    ops.push(KvWriteOp::Delete { ns, key: k });
+                }
+                if !ops.is_empty() {
+                    deleted = deleted.saturating_add(ops.len() as u64);
+                    self.commit_batch(ops).await?;
+                }
+                if passed_end {
+                    break;
+                }
+                match next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            Ok(deleted)
+        })
+    }
+
     fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>>;
     /// Batched content-addressed blob chunk write (default falls back to sequential writes).
     fn put_blob_chunks(

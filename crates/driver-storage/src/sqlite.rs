@@ -658,6 +658,56 @@ impl RawStorePort for SqliteRawStore {
         })
     }
 
+    fn delete_range(
+        &self,
+        ns: KvNamespace,
+        start_inclusive: Vec<u8>,
+        end_inclusive: Vec<u8>,
+    ) -> HalFuture<'_, Result<u64, HalError>> {
+        Box::pin(async move {
+            if start_inclusive > end_inclusive {
+                return Ok(0);
+            }
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
+            let tx = guard
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let deleted = {
+                let mut stmt = tx
+                    .prepare(
+                        "DELETE FROM kv_store
+                         WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key >= ?3 AND key <= ?4",
+                    )
+                    .map_err(map_sql_err)?;
+                let (k, b) = ns_parts(ns);
+                stmt.execute(params![k, b, start_inclusive, end_inclusive])
+                    .map_err(map_sql_err)?
+            };
+            if let Err(err) = tx.commit() {
+                if let SqliteBacking::DurableDisk {
+                    force_next_wal_sync,
+                    ..
+                } = &mut guard.backing
+                {
+                    *force_next_wal_sync = true;
+                }
+                return Err(map_sql_err(err));
+            }
+            if deleted > 0 {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort incremental page reclamation after range deletion"
+                )]
+                let _ = guard.conn.execute_batch("PRAGMA incremental_vacuum(64);");
+            }
+            Ok(deleted as u64)
+        })
+    }
+
     fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>> {
         Box::pin(async move {
             let guard = self

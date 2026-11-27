@@ -553,8 +553,10 @@ impl FabricNode {
     /// Prunes any local `SyncObligation` entries whose record was retroactively evicted by
     /// `reconcile_sealed_objects` when a `HistorySeal` arrived out of order.
     async fn prune_evicted_obligations(&self, domain: AccessDomainId) -> Result<(), FabricError> {
-        let admitted: BTreeSet<RecordId> =
-            self.node.domain_record_ids(domain)?.into_iter().collect();
+        let admitted: BTreeSet<RecordId> = self
+            .node
+            .domain_record_ids_in_scope_async(domain, None)
+            .await?;
         let evicted_ids: Vec<RecordId> = self
             .state
             .lock()
@@ -762,7 +764,7 @@ impl FabricNode {
 
     /// Computes deterministic `scoped_sync_root` over all admitted records in `domain` whose object
     /// belongs to `scope`.
-    fn compute_scoped_root(
+    async fn compute_scoped_root(
         &self,
         domain: AccessDomainId,
         scope: &ObjectScope,
@@ -772,29 +774,14 @@ impl FabricNode {
         scope.encode(&mut scope_enc);
         let scope_hash = derive_content_hash(&scope_enc.into_bytes());
 
+        let ids = self
+            .node
+            .domain_record_ids_in_scope_async(domain, scope.as_subset())
+            .await?;
         let mut root_enc = Encoder::default();
-        match scope {
-            ObjectScope::All => {
-                let ids = self.node.domain_record_ids(domain)?;
-                root_enc.array(ids.len() as u64);
-                for id in ids {
-                    id.encode(&mut root_enc);
-                }
-            }
-            ObjectScope::Subset(_) => {
-                let records = self.node.domain_records(domain)?;
-                let mut ids: Vec<RecordId> = records
-                    .into_iter()
-                    .filter(|r| scope.contains(&r.context.object))
-                    .map(|r| r.record_id())
-                    .collect();
-                ids.sort();
-                ids.dedup();
-                root_enc.array(ids.len() as u64);
-                for id in ids {
-                    id.encode(&mut root_enc);
-                }
-            }
+        root_enc.array(ids.len() as u64);
+        for id in ids {
+            id.encode(&mut root_enc);
         }
         let sync_root = derive_content_hash(&root_enc.into_bytes());
         Ok((scope_hash, sync_root))
@@ -904,7 +891,8 @@ impl FabricNode {
             .ok()
             .and_then(|st| st.aoi.get(&domain).cloned())
             .unwrap_or((0, ObjectScope::All));
-        let (aoi_scope_hash, scoped_sync_root) = self.compute_scoped_root(domain, &local_aoi)?;
+        let (aoi_scope_hash, scoped_sync_root) =
+            self.compute_scoped_root(domain, &local_aoi).await?;
         let digest = GossipFrameV1::StateDigest {
             domain,
             control_head: dom.head(),
@@ -1157,7 +1145,7 @@ impl FabricNode {
                     return Ok(PeerLinkResp::Unauthorized);
                 }
 
-                // Admit any offered records in topological causal order (strictly scoped to `domain`!)
+                // Admit any offered records in topological causal order via Group Commit (strictly scoped to `domain`!)
                 let mut pending = topo_sort_records(
                     offered_records
                         .into_iter()
@@ -1168,19 +1156,15 @@ impl FabricNode {
                     if pending.is_empty() {
                         break;
                     }
+                    let outcomes = self
+                        .node
+                        .admit_record_batch(pending.clone(), AdmissionOrigin::Remote, Vec::new())
+                        .await?;
                     let mut next_pending = Vec::new();
                     let mut progressed = false;
-                    for rec in pending {
+                    for (rec, outcome) in pending.into_iter().zip(outcomes) {
                         let obj_id = rec.context.object;
-                        match self
-                            .node
-                            .admit_record_with_fabric_ops(
-                                rec.clone(),
-                                AdmissionOrigin::Remote,
-                                Vec::new(),
-                            )
-                            .await?
-                        {
+                        match outcome {
                             AcceptOutcome::Admitted { record_id, .. } => {
                                 progressed = true;
                                 #[expect(
@@ -1213,11 +1197,11 @@ impl FabricNode {
                     .unwrap_or((0, ObjectScope::All));
                 let shared_s = local_aoi.intersect(&remote_aoi);
                 let (shared_scope_hash, shared_scope_root) =
-                    self.compute_scoped_root(domain, &shared_s)?;
-                let (_, peer_aoi_digest) = self.compute_scoped_root(domain, &local_aoi)?;
+                    self.compute_scoped_root(domain, &shared_s).await?;
+                let (_, peer_aoi_digest) = self.compute_scoped_root(domain, &local_aoi).await?;
 
                 // Return records missing from requester within shared_s, bounded per round.
-                let all_local_records = self.node.domain_records(domain)?;
+                let all_local_records = self.node.domain_records_async(domain).await?;
                 let mut missing_records = Vec::new();
                 let mut packed_bytes = 0usize;
                 let mut has_more_records = false;
@@ -1557,7 +1541,8 @@ impl FabricNode {
         // `offered_records` per round to stay safely within stream frame & decoder limits.
         let aoi_records: Vec<SignedRecordV1> = self
             .node
-            .domain_records(domain)?
+            .domain_records_async(domain)
+            .await?
             .into_iter()
             .filter(|r| local_aoi.contains(&r.context.object))
             .collect();
@@ -1689,7 +1674,7 @@ impl FabricNode {
             self.prune_evicted_obligations(domain).await?;
         }
 
-        // Admit pulled records in topological causal order (strictly scoped to `domain`)!
+        // Admit pulled records in topological causal order via Group Commit (strictly scoped to `domain`)!
         let mut pending = topo_sort_records(
             missing_records
                 .into_iter()
@@ -1700,15 +1685,15 @@ impl FabricNode {
             if pending.is_empty() {
                 break;
             }
+            let outcomes = self
+                .node
+                .admit_record_batch(pending.clone(), AdmissionOrigin::Remote, Vec::new())
+                .await?;
             let mut next_pending = Vec::new();
             let mut progressed = false;
-            for rec in pending {
+            for (rec, outcome) in pending.into_iter().zip(outcomes) {
                 let obj_id = rec.context.object;
-                match self
-                    .node
-                    .admit_record_with_fabric_ops(rec.clone(), AdmissionOrigin::Remote, Vec::new())
-                    .await?
-                {
+                match outcome {
                     AcceptOutcome::Admitted { record_id, .. } => {
                         progressed = true;
                         #[expect(
@@ -1756,7 +1741,8 @@ impl FabricNode {
         }
 
         // Update Shared AOI intersection $S$ convergence cache ONLY when root_A(S) == root_B(S) AND S ⊆ local_aoi!
-        let (_, local_shared_root_after) = self.compute_scoped_root(domain, &shared_objects)?;
+        let (_, local_shared_root_after) =
+            self.compute_scoped_root(domain, &shared_objects).await?;
         let converged_in_shared = shared_subset_valid
             && !has_more_records
             && !offered_more
@@ -2091,7 +2077,12 @@ impl FabricNode {
                         }
                     }
                     GossipFrameV1::RecordPushAnnounce { record_id, .. } => {
-                        if self.node.get_record(domain, record_id)?.is_none() {
+                        if self
+                            .node
+                            .get_record_async(domain, record_id)
+                            .await?
+                            .is_none()
+                        {
                             followups.push(MeshFollowupAction::Sync { peer: from, domain });
                         }
                     }
@@ -2105,14 +2096,17 @@ impl FabricNode {
                         if d != domain {
                             return Ok(followups);
                         }
-                        if self.state_digest_needs_sync(
-                            from,
-                            domain,
-                            control_head,
-                            aoi_version,
-                            aoi_scope_hash,
-                            scoped_sync_root,
-                        )? {
+                        if self
+                            .state_digest_needs_sync(
+                                from,
+                                domain,
+                                control_head,
+                                aoi_version,
+                                aoi_scope_hash,
+                                scoped_sync_root,
+                            )
+                            .await?
+                        {
                             followups.push(MeshFollowupAction::Sync { peer: from, domain });
                         }
                     }
@@ -2200,7 +2194,7 @@ impl FabricNode {
         Ok(followups)
     }
 
-    fn state_digest_needs_sync(
+    async fn state_digest_needs_sync(
         &self,
         from: EndpointId,
         domain: AccessDomainId,
@@ -2218,7 +2212,8 @@ impl FabricNode {
             .ok()
             .and_then(|st| st.aoi.get(&domain).cloned())
             .unwrap_or((0, ObjectScope::All));
-        let (local_scope_hash, local_scoped_root) = self.compute_scoped_root(domain, &local_aoi)?;
+        let (local_scope_hash, local_scoped_root) =
+            self.compute_scoped_root(domain, &local_aoi).await?;
 
         // Fast path 1: exact same control head, AOI scope, and sync root -> ZERO Sync streams!
         if local_dom.head() == peer_control_head
@@ -2236,7 +2231,7 @@ impl FabricNode {
             .and_then(|st| st.converged_shared.get(&(from, domain)).cloned());
         if let Some(c) = cached {
             let (_, current_local_shared_root) =
-                self.compute_scoped_root(domain, &c.shared_objects)?;
+                self.compute_scoped_root(domain, &c.shared_objects).await?;
             if c.peer_control_head == peer_control_head
                 && c.peer_aoi_version == peer_aoi_version
                 && c.local_aoi_version == local_aoi_version
@@ -3004,7 +2999,8 @@ impl FabricFacade for FabricNode {
             let history_seal = if needs_seal {
                 let unsealed = self
                     .node
-                    .admitted_records_in_unsealed_phases(domain, prev_cid)?;
+                    .admitted_records_in_unsealed_phases_async(domain, prev_cid)
+                    .await?;
                 if unsealed.len() <= MAX_INLINE_SEAL_RECORDS || is_takeover {
                     let set =
                         BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(unsealed)
@@ -3409,7 +3405,7 @@ impl FabricFacade for FabricNode {
         record: RecordId,
     ) -> FabricFuture<'_, Result<Option<OpenedRecord>, FabricError>> {
         Box::pin(async move {
-            Ok(self.node.get_record(domain, record)?.map(
+            Ok(self.node.get_record_async(domain, record).await?.map(
                 |(signed, plaintext, scope, causal_height)| OpenedRecord {
                     record_id: record,
                     signed,
@@ -3427,7 +3423,7 @@ impl FabricFacade for FabricNode {
         object: ObjectId,
     ) -> FabricFuture<'_, Result<Vec<OpenedRecord>, FabricError>> {
         Box::pin(async move {
-            let list = self.node.object_records(domain, object)?;
+            let list = self.node.object_records_async(domain, object).await?;
             Ok(list
                 .into_iter()
                 .map(|r| OpenedRecord {

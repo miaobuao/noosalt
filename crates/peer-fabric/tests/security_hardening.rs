@@ -1678,7 +1678,8 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
     .expect("D3: cold boot replay with >4096 sealed records MUST succeed!");
     assert_eq!(
         d3_rebooted
-            .object_records(d3_dom, d3_obj)
+            .object_records_async(d3_dom, d3_obj)
+            .await
             .expect("rebooted recs")
             .len(),
         total_records

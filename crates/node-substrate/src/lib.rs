@@ -18,9 +18,10 @@ pub mod hal;
 pub mod mem_hal;
 
 pub use engine::{
-    AdmittedObjectRecord, BlobStorageStats, BlobWriteSessionId, FabricKv, FabricKvOp, LocalNode,
-    NodeError, NodeLifecycleStatus, RecordSummary, RecordSummaryPage, RetentionPinReceipt,
-    RetentionPinRequest, TipsPageLimit, TipsQuery, UserDeviceStatus, UserDeviceSummary,
+    AdmittedObjectRecord, BlobStorageStats, BlobWriteSessionId, CompactionPolicy, FabricKv,
+    FabricKvOp, LocalNode, NodeError, NodeLifecycleStatus, RecordSummary, RecordSummaryPage,
+    RetentionPinReceipt, RetentionPinRequest, TipsPageLimit, TipsQuery, UserDeviceStatus,
+    UserDeviceSummary,
 };
 pub use hal::{
     AlpnId, ByteStream, EnvPort, HalError, HalFuture, InboundRawStream, KeyHostSecurityTier,
@@ -31,10 +32,11 @@ pub use hal::{
 // Transparent re-export of L1/L0 pure value handles.
 pub use replica_kernel::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, AeadBox, Argon2idParams, BaseWritePolicy,
-    BlobChunkId, BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1, BlobRef,
-    BoundedCanonicalSet, CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE, CanonicalSet,
-    CeremonySecret, ChildTakeoverGrant, ChunkDescriptor, ChunkEncoding, ChunkFingerprint, ChunkKey,
-    ChunkLogicalLen, CipherHeaderV1, CipherKind, CipherObjectV1, ContentHash, CoreError, DagPolicy,
+    BatchPrepareOutcome, BlobChunkId, BlobCompressionPolicy, BlobCompressionPreset,
+    BlobCompressionV1, BlobRef, BoundedCanonicalSet, CLIENT_IDENTITY_PROFILE,
+    CLIENT_PROTOCOL_PROFILE, CanonicalSet, CeremonySecret, ChildTakeoverGrant, ChunkDescriptor,
+    ChunkEncoding, ChunkFingerprint, ChunkKey, ChunkLogicalLen, CipherHeaderV1, CipherKind,
+    CipherObjectV1, ColdLookupRequest, ColdRecordMeta, ContentHash, CoreError, DagPolicy,
     DecodeError, Decoder, DeviceId, DeviceIdentity, DeviceRef, DeviceStatus, DomainBootstrapBundle,
     DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainIndexKey,
     DomainInvitationV1, DomainState, DomainTopology, DomainVisibility, ENCRYPTED_CARD_ARMOR_PREFIX,
@@ -43,14 +45,15 @@ pub use replica_kernel::{
     GrantAudience, GrantableRole, GroupId, HandshakeAuth, HandshakeHello, HistorySealV1, HpkeBox,
     HpkeKeyPair, HpkePublicKey, INVITATION_ALPN, IdentityProfileId, InlinePayload,
     InvitationBundleV1, InvitationEntrypoint, InvitationId, InvitationWireReq, InvitationWireResp,
-    JoinGrantLifecycle, JoinGrantSpec, JoinGrantState, KernelError, LeaseId, LocalWorkEntry,
-    LocalWorkReason, LogParentCap, MAX_BLOB_CHUNKS, MAX_CHUNK_BYTES, MAX_ENCODED_CHUNK_BYTES,
-    MAX_HISTORY_SEAL_CHUNKS, MAX_INITIAL_MEMBERS, MAX_INLINE_RECORD_BYTES, MAX_INLINE_SEAL_RECORDS,
-    MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, MAX_RECOVERY_HINT_BYTES, MAX_RETAINED_REFS_PER_RECORD,
-    MIN_RECOVERY_PASSWORD_CHARS, MergeableParentCap, ObjectFlags, ObjectGenesisV1, ObjectId,
-    ObjectLease, ObjectNonce, OperationId, PAIRING_ALPN, PASSWORD_CARD_TYPE, PUBLIC_READ_ALPN,
-    PairingBundleV1, PairingCeremonyId, PairingOfferV1, PairingWireReq, PairingWireResp,
-    PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret, ProtocolProfileId, RECOVERY_ALPN,
+    JoinGrantLifecycle, JoinGrantSpec, JoinGrantState, KernelCheckpointV1, KernelError, LeaseId,
+    LocalWorkEntry, LocalWorkReason, LogParentCap, MAX_BLOB_CHUNKS, MAX_CHUNK_BYTES,
+    MAX_ENCODED_CHUNK_BYTES, MAX_HISTORY_SEAL_CHUNKS, MAX_INITIAL_MEMBERS, MAX_INLINE_RECORD_BYTES,
+    MAX_INLINE_SEAL_RECORDS, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, MAX_RECOVERY_HINT_BYTES,
+    MAX_RETAINED_REFS_PER_RECORD, MIN_RECOVERY_PASSWORD_CHARS, MergeableParentCap,
+    ObjectCheckpointV1, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectLease, ObjectNonce,
+    OperationId, PAIRING_ALPN, PASSWORD_CARD_TYPE, PUBLIC_READ_ALPN, PairingBundleV1,
+    PairingCeremonyId, PairingOfferV1, PairingWireReq, PairingWireResp, PeerHandshakeInitiator,
+    PeerHandshakeResponder, PhaseSecret, PreparedBatchAccept, ProtocolProfileId, RECOVERY_ALPN,
     RecordAdmissionState, RecordBodyV1, RecordContextV1, RecordId, RecordPayloadV1,
     RecordPlaintextV1, RecoveryAssistBundleV1, RecoveryCard, RecoveryCardBytes, RecoveryCardId,
     RecoveryCardScheme, RecoveryError, RecoveryHint, RecoveryMaterialBinding, RecoveryPhrase,

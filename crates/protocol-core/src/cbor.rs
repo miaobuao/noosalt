@@ -39,72 +39,32 @@ pub trait WireValue: Sized {
     }
 }
 
-#[derive(Clone, Debug)]
-enum EncoderSink {
-    Vec(Vec<u8>),
-    Blake3(Box<blake3::Hasher>),
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Encoder {
-    sink: EncoderSink,
-}
-
-impl Default for Encoder {
-    fn default() -> Self {
-        Self {
-            sink: EncoderSink::Vec(Vec::new()),
-        }
-    }
+    buf: Vec<u8>,
 }
 
 impl Encoder {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            sink: EncoderSink::Vec(Vec::with_capacity(capacity)),
-        }
-    }
-
-    /// Creates a streaming BLAKE3 hashing encoder pre-seeded with `prefix`, avoiding
-    /// intermediate canonical CBOR byte-vector allocations for large values.
-    pub fn blake3_with_prefix(prefix: &[u8]) -> Self {
-        let mut h = Box::new(blake3::Hasher::new());
-        h.update(prefix);
-        Self {
-            sink: EncoderSink::Blake3(h),
+            buf: Vec::with_capacity(capacity),
         }
     }
 
     pub fn update_raw(&mut self, bytes: &[u8]) {
-        match &mut self.sink {
-            EncoderSink::Vec(buf) => buf.extend_from_slice(bytes),
-            EncoderSink::Blake3(h) => {
-                h.update(bytes);
-            }
-        }
+        self.buf.extend_from_slice(bytes);
     }
 
     pub fn push_raw(&mut self, byte: u8) {
-        match &mut self.sink {
-            EncoderSink::Vec(buf) => buf.push(byte),
-            EncoderSink::Blake3(h) => {
-                h.update(&[byte]);
-            }
-        }
+        self.buf.push(byte);
     }
 
-    pub fn finalize_blake3(self) -> [u8; 32] {
-        match self.sink {
-            EncoderSink::Blake3(h) => *h.finalize().as_bytes(),
-            EncoderSink::Vec(buf) => *blake3::hash(&buf).as_bytes(),
-        }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
-        match self.sink {
-            EncoderSink::Vec(buf) => buf,
-            EncoderSink::Blake3(_) => Vec::new(),
-        }
+        self.buf
     }
 
     fn write_head(&mut self, major: u8, value: u64) {
@@ -154,6 +114,10 @@ impl Encoder {
 
     pub fn null(&mut self) {
         self.push_raw(0xf6);
+    }
+
+    pub fn bytes_head(&mut self, len: u64) {
+        self.write_head(2, len);
     }
 
     pub fn bytes(&mut self, value: &[u8]) {
