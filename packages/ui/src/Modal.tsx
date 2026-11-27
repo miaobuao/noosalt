@@ -72,11 +72,11 @@ export function PromptModal(props: PromptModalProps) {
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay class="ns-modal-backdrop fixed inset-0 z-999 bg-ns-scrim" />
-        <div class="pointer-events-none fixed inset-0 z-1000 flex items-center justify-center p-[clamp(8px,3vw,16px)]">
+        <Dialog.Overlay class="ns-modal-backdrop fixed inset-0 z-999 bg-ui-scrim" />
+        <div class="pointer-events-none fixed inset-0 z-1000 flex items-center justify-center p-[clamp(0.5rem,3vw,1rem)]">
           <Dialog.Content
             ref={contentRef}
-            class="ns-modal pointer-events-auto flex max-h-[calc(100dvh-16px)] w-full max-w-[400px] flex-col gap-4 overflow-y-auto rounded-ns-xl bg-ns-surface-high p-[clamp(16px,4vw,24px)] text-ns-ink shadow-[0_12px_36px_rgba(0,0,0,0.22)] outline-none"
+            class="ns-modal pointer-events-auto flex max-h-[calc(100dvh-1rem)] w-full max-w-[26rem] flex-col gap-4 overflow-y-auto rounded-ui-xl border border-ui-border bg-ui-surface-floating p-[clamp(1rem,4vw,1.5rem)] text-ui-ink shadow-[var(--ui-shadow-lg)] outline-none"
             onOpenAutoFocus={(e) => {
               e.preventDefault();
               requestAnimationFrame(() => {
@@ -104,12 +104,12 @@ export function PromptModal(props: PromptModalProps) {
               });
             }}
           >
-            <Dialog.Title class="ns-modal-title m-0 text-[18px] font-semibold text-ns-ink">
+            <Dialog.Title class="ns-modal-title m-0 text-[1.125rem] font-semibold text-ui-ink">
               {props.title}
             </Dialog.Title>
             <Show when={props.body}>
               {(b) => (
-                <Dialog.Description class="ns-modal-body text-[12.5px] leading-relaxed text-ns-muted">
+                <Dialog.Description class="ns-modal-body text-[0.8125rem] leading-relaxed text-ui-muted">
                   {b()}
                 </Dialog.Description>
               )}
@@ -118,7 +118,7 @@ export function PromptModal(props: PromptModalProps) {
               <input
                 ref={inputRef}
                 type="text"
-                class="ns-input w-full rounded-ns-sm border-2 border-transparent bg-ns-surface-low px-3.5 py-2 text-[14px] text-ns-ink outline-none focus:border-ns-primary"
+                class="ns-input w-full rounded-ui-sm border-[1.5px] border-transparent bg-ui-surface-low px-3.5 py-2 text-[0.875rem] text-ui-ink outline-none focus:border-ui-primary"
                 value={val()}
                 placeholder={props.mode === "prompt" ? (props.placeholder || "") : ""}
                 onInput={(e) => setVal(e.currentTarget.value)}
@@ -138,7 +138,7 @@ export function PromptModal(props: PromptModalProps) {
                 <button
                   type="button"
                   class={cn(
-                    "ns-btn ns-btn-text inline-flex min-h-9 cursor-pointer items-center justify-center rounded-ns-pill px-3 text-[12.5px] font-semibold text-ns-primary hover:bg-ns-surface-container",
+                    "ns-btn ns-btn-text inline-flex min-h-9 cursor-pointer items-center justify-center rounded-ui-control px-3 text-[0.8125rem] font-semibold text-ui-primary hover:bg-ui-surface-container",
                   )}
                   onClick={() => dismiss()}
                 >
@@ -149,10 +149,10 @@ export function PromptModal(props: PromptModalProps) {
                 ref={confirmRef}
                 type="button"
                 class={cn(
-                  "ns-btn inline-flex min-h-9 cursor-pointer items-center justify-center rounded-ns-pill px-4 text-[12.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-45",
+                  "ns-btn inline-flex min-h-9 cursor-pointer items-center justify-center rounded-ui-control px-4 text-[0.8125rem] font-semibold disabled:cursor-not-allowed disabled:opacity-45",
                   props.destructive
-                    ? "ns-btn-danger bg-ns-error text-ns-on-error hover:brightness-105"
-                    : "ns-btn-primary bg-ns-primary text-ns-on-primary hover:brightness-106",
+                    ? "ns-btn-danger bg-ui-error text-ui-on-error hover:brightness-105"
+                    : "ns-btn-primary bg-ui-primary text-ui-on-primary hover:brightness-106",
                 )}
                 disabled={confirmDisabled()}
                 onClick={() => submit()}

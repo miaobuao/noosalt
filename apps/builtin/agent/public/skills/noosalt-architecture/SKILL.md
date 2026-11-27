@@ -46,7 +46,7 @@ Every running app process gets an isolated virtual filesystem namespace exposing
 - `crates/sys-apps` — Embedded `/sys` assets crate (`build.rs` embeds `dist/**` into the client binary/WASM).
 - `packages/` — Shared TypeScript/JS workspace packages (`@noosalt/sdk`, `@noosalt/sdk-solid`, `@noosalt/ui`, `@noosalt/editor-core`, `@noosalt/board`).
 - `apps/builtin/<slug>` — Built-in system micro-frontends (`workbench`, `files`, `text-editor`, `markdown`, `members`, `app-store`, `terminal`, `agent`, `chat`, `settings`), each declaring its runtime package ID via `package.json#name` and built via Vite (`@noosalt/sdk/vite`).
-- `apps/gui` — Flutter Desktop/Mobile/Web Host shell, theme tokens (`--ns-*`), generic Host HTTP proxy (`com.noosalt.net@1:http`), standalone app container, and trusted mount grant dialogs.
+- `apps/gui` — Flutter Desktop/Mobile/Web Host shell, theme tokens (`--ui-*`), generic Host HTTP proxy (`com.noosalt.net@1:http`), standalone app container, and trusted mount grant dialogs.
 
 ## 5. Creating or Packaging a Noosalt App
 
@@ -54,4 +54,4 @@ Each app directory contains:
 - `package.json` (`name`, `version`, `noosalt: { schemaVersion: 1, displayName, description, icon, scope, units / entry, uiKit, capabilities, storage }`)
 - `vite.config.mjs` using `defineNoosaltAppConfig()` from `@noosalt/sdk/vite`
 - `index.html` + compiled JS/CSS assets (`assets/main.js`, `assets/style.css`, `assets/icon.svg`)
-- Consume Host design tokens via CSS variables (`--ns-surface`, `--ns-ink`, `--ns-primary`, `--ns-border`, `--ns-font-mono`) so Light/Dark themes stay synchronized automatically.
+- Consume Host design tokens via CSS variables (`--ui-surface`, `--ui-ink`, `--ui-primary`, `--ui-border`, `--ui-font-mono`) so Light/Dark themes stay synchronized automatically.

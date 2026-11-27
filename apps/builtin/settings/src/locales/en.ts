@@ -13,6 +13,17 @@ export const settingsEn = {
   languageSystem: "System default",
   languageEnglish: "English",
   languageChinese: "简体中文",
+  displayScaleLabel: "Display Scale",
+  displayScaleAdaptiveLabel: "Adaptive scaling",
+  displayScaleAdaptiveHint:
+    "Automatically computes an ergonomic scale for your current window size and updates smoothly when resizing.",
+  displayScaleManualLabel: "Manual scale",
+  displayScaleManualDisabledHint:
+    "Turn off adaptive scaling to fine-tune the interface scale manually.",
+  displayScaleActiveAuto: (pct: number, w?: number | null, h?: number | null) =>
+    w && h ? `Auto · ${pct}% (${w} × ${h})` : `Auto · ${pct}%`,
+  displayScaleActiveManual: (pct: number) => `Manual · ${pct}%`,
+  displayScaleReset: "Reset 100%",
   unnamedAccount: "Unnamed account",
   onlineStatus: "Online",
   syncingStatus: "Syncing",
@@ -39,6 +50,7 @@ export const settingsEn = {
   spacesTitle: "Joined Spaces",
   newSpace: "New Space",
   joinSpace: "Join Space",
+  removeSpace: "Remove Space",
   personalBadge: "Private",
   sharedBadge: "Shared",
   readOnlyBadge: "Read-only",

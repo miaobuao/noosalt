@@ -1,4 +1,4 @@
-/* @noosalt/board — fluid container-query styles built on --ns-* design tokens */
+/* @noosalt/board — fluid container-query styles built on --ui-* design tokens */
 
 .ns-board-card {
   container: board-card / inline-size;
@@ -6,8 +6,8 @@
   min-width: 0;
   box-sizing: border-box;
   border-radius: 12px;
-  border: 1px solid var(--ns-border);
-  background: var(--ns-surface);
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -19,8 +19,8 @@
   justify-content: space-between;
   gap: 8px;
   padding: 8px 10px;
-  border-bottom: 1px solid var(--ns-border);
-  background: var(--ns-surface);
+  border-bottom: 1px solid var(--ui-border);
+  background: var(--ui-surface);
   min-width: 0;
 }
 
@@ -36,8 +36,8 @@
   width: 22px;
   height: 22px;
   border-radius: 7px;
-  background: var(--ns-primary-container);
-  color: var(--ns-primary);
+  background: var(--ui-primary-container);
+  color: var(--ui-primary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -47,7 +47,7 @@
 .ns-board-card-title {
   font-size: 13px;
   font-weight: 650;
-  color: var(--ns-ink);
+  color: var(--ui-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -62,11 +62,11 @@
 }
 
 .ns-board-count-tag {
-  font-family: var(--ns-font-mono);
+  font-family: var(--ui-font-mono);
   font-size: 11px;
-  color: var(--ns-muted);
-  background: var(--ns-surface-low);
-  border: 1px solid var(--ns-border);
+  color: var(--ui-muted);
+  background: var(--ui-surface-low);
+  border: 1px solid var(--ui-border);
   border-radius: 999px;
   padding: 1px 7px;
   white-space: nowrap;
@@ -78,8 +78,8 @@
   gap: 5px;
   font-size: 11px;
   font-weight: 600;
-  color: var(--ns-success);
-  background: color-mix(in srgb, var(--ns-success) 12%, transparent);
+  color: var(--ui-success);
+  background: color-mix(in srgb, var(--ui-success) 12%, transparent);
   border-radius: 999px;
   padding: 1px 8px;
   white-space: nowrap;
@@ -89,7 +89,7 @@
   width: 6px;
   height: 6px;
   border-radius: 999px;
-  background: var(--ns-success);
+  background: var(--ui-success);
 }
 
 .ns-board-card-stage-btn {
@@ -111,7 +111,7 @@
   width: 100%;
   height: clamp(132px, 24cqi, 186px);
   overflow: hidden;
-  background: var(--ns-surface-low);
+  background: var(--ui-surface-low);
 }
 
 .ns-board-card-canvas {
@@ -128,7 +128,7 @@
   justify-content: center;
   font-size: 12.5px;
   font-weight: 500;
-  color: var(--ns-muted);
+  color: var(--ui-muted);
   pointer-events: none;
   padding: 0 12px;
   text-align: center;
@@ -139,8 +139,8 @@
   align-items: center;
   justify-content: flex-end;
   padding: 6px 10px;
-  border-top: 1px solid var(--ns-border);
-  background: var(--ns-surface);
+  border-top: 1px solid var(--ui-border);
+  background: var(--ui-surface);
 }
 
 .ns-board-card-open-cta {
@@ -149,11 +149,11 @@
   gap: 5px;
   font-size: 12px;
   font-weight: 600;
-  color: var(--ns-primary);
+  color: var(--ui-primary);
 }
 
 .ns-board-card-stage-btn:hover .ns-board-card-footer {
-  background: var(--ns-surface-low);
+  background: var(--ui-surface-low);
 }
 
 @container board-card (max-width: 240px) {
@@ -184,8 +184,8 @@
   min-width: 0;
   min-height: 0;
   border-radius: clamp(0px, 1.5vw, 16px);
-  border: 1px solid var(--ns-border);
-  background: var(--ns-surface);
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -202,8 +202,8 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--ns-surface);
-  color: var(--ns-ink);
+  background: var(--ui-surface);
+  color: var(--ui-ink);
   position: relative;
 }
 
@@ -211,8 +211,8 @@
   height: 46px;
   min-height: 46px;
   padding: 0 12px;
-  border-bottom: 1px solid var(--ns-border);
-  background: var(--ns-surface);
+  border-bottom: 1px solid var(--ui-border);
+  background: var(--ui-surface);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -232,7 +232,7 @@
 .ns-board-topbar-title {
   font-size: 14px;
   font-weight: 650;
-  color: var(--ns-ink);
+  color: var(--ui-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -240,11 +240,11 @@
 }
 
 .ns-board-topbar-pill {
-  font-family: var(--ns-font-mono);
+  font-family: var(--ui-font-mono);
   font-size: 11px;
-  color: var(--ns-muted);
-  background: var(--ns-surface-low);
-  border: 1px solid var(--ns-border);
+  color: var(--ui-muted);
+  background: var(--ui-surface-low);
+  border: 1px solid var(--ui-border);
   border-radius: 999px;
   padding: 2px 8px;
   white-space: nowrap;
@@ -252,8 +252,8 @@
 }
 
 .ns-board-topbar-pill.warn {
-  color: var(--ns-error);
-  border-color: color-mix(in srgb, var(--ns-error) 35%, var(--ns-border));
+  color: var(--ui-error);
+  border-color: color-mix(in srgb, var(--ui-error) 35%, var(--ui-border));
 }
 
 .ns-board-topbar-right {
@@ -269,7 +269,7 @@
   border-radius: 8px;
   border: 0;
   background: transparent;
-  color: var(--ns-ink);
+  color: var(--ui-ink);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -279,7 +279,7 @@
 }
 
 .ns-board-icon-btn:hover:not(:disabled) {
-  background: var(--ns-surface-high);
+  background: var(--ui-surface-high);
 }
 
 .ns-board-icon-btn:disabled {
@@ -288,8 +288,8 @@
 }
 
 .ns-board-icon-btn.close-btn:hover {
-  background: color-mix(in srgb, var(--ns-error) 14%, transparent);
-  color: var(--ns-error);
+  background: color-mix(in srgb, var(--ui-error) 14%, transparent);
+  color: var(--ui-error);
 }
 
 .ns-board-zoom-readout {
@@ -297,10 +297,10 @@
   min-width: 44px;
   padding: 0 7px;
   border-radius: 8px;
-  border: 1px solid var(--ns-border);
-  background: var(--ns-surface-low);
-  color: var(--ns-ink);
-  font-family: var(--ns-font-mono);
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface-low);
+  color: var(--ui-ink);
+  font-family: var(--ui-font-mono);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
@@ -308,13 +308,13 @@
 }
 
 .ns-board-zoom-readout:hover {
-  background: var(--ns-surface-high);
+  background: var(--ui-surface-high);
 }
 
 .ns-board-divider {
   width: 1px;
   height: 18px;
-  background: var(--ns-border);
+  background: var(--ui-border);
   margin: 0 2px;
   flex-shrink: 0;
 }
@@ -359,8 +359,8 @@
   min-height: 36px;
   padding: 6px 8px;
   border-radius: 8px;
-  border: 2px solid var(--ns-primary);
-  background: color-mix(in srgb, var(--ns-surface) 92%, transparent);
+  border: 2px solid var(--ui-primary);
+  background: color-mix(in srgb, var(--ui-surface) 92%, transparent);
   font-family: inherit;
   font-weight: 600;
   line-height: 1.35;
@@ -384,9 +384,9 @@
   height: 32px;
   padding: 0 12px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--ns-error) 30%, var(--ns-border));
-  background: var(--ns-surface);
-  color: var(--ns-error);
+  border: 1px solid color-mix(in srgb, var(--ui-error) 30%, var(--ui-border));
+  background: var(--ui-surface);
+  color: var(--ui-error);
   font-family: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -413,8 +413,8 @@
   gap: 4px;
   padding: 5px 8px;
   border-radius: 999px;
-  border: 1px solid var(--ns-border);
-  background: color-mix(in srgb, var(--ns-surface) 92%, transparent);
+  border: 1px solid var(--ui-border);
+  background: color-mix(in srgb, var(--ui-surface) 92%, transparent);
   backdrop-filter: blur(14px);
   box-shadow: 0 10px 30px color-mix(in srgb, #000 20%, transparent);
   max-width: 100%;
@@ -441,7 +441,7 @@
   border-radius: 999px;
   border: 0;
   background: transparent;
-  color: var(--ns-ink);
+  color: var(--ui-ink);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -451,12 +451,12 @@
 }
 
 .ns-board-tool-btn:hover {
-  background: var(--ns-surface-high);
+  background: var(--ui-surface-high);
 }
 
 .ns-board-tool-btn.active {
-  background: var(--ns-primary);
-  color: var(--ns-on-primary);
+  background: var(--ui-primary);
+  color: var(--ui-on-primary);
 }
 
 .ns-board-sticker-icon {
@@ -480,7 +480,7 @@
 }
 
 .ns-board-swatch.active {
-  border-color: var(--ns-ink);
+  border-color: var(--ui-ink);
   transform: scale(1.15);
 }
 
@@ -498,13 +498,13 @@
 }
 
 .ns-board-size-btn.active {
-  background: var(--ns-primary-container);
-  border-color: var(--ns-primary);
+  background: var(--ui-primary-container);
+  border-color: var(--ui-primary);
 }
 
 .ns-board-size-dot {
   border-radius: 999px;
-  background: var(--ns-ink);
+  background: var(--ui-ink);
   display: block;
 }
 
@@ -514,8 +514,8 @@
   gap: 4px;
   padding: 8px;
   border-radius: 14px;
-  border: 1px solid var(--ns-border);
-  background: var(--ns-surface);
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
   box-shadow: 0 12px 32px color-mix(in srgb, #000 22%, transparent);
 }
 
@@ -533,12 +533,12 @@
 }
 
 .ns-board-sticker-cell:hover {
-  background: var(--ns-surface-high);
+  background: var(--ui-surface-high);
 }
 
 .ns-board-sticker-cell.active {
-  background: var(--ns-primary-container);
-  border-color: var(--ns-primary);
+  background: var(--ui-primary-container);
+  border-color: var(--ui-primary);
 }
 
 @container board-surface (max-width: 680px) {

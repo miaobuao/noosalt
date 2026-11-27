@@ -8,7 +8,7 @@ body,
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: var(--ns-surface, #ffffff);
-  color: var(--ns-ink, #1c1b1f);
-  font-family: var(--ns-font-sans, system-ui, -apple-system, sans-serif);
+  background: var(--ui-surface, #ffffff);
+  color: var(--ui-ink, #1c1b1f);
+  font-family: var(--ui-font-sans, system-ui, -apple-system, sans-serif);
 }

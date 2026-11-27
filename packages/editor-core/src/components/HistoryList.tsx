@@ -83,12 +83,12 @@ export function HistoryList(props: HistoryListProps) {
             };
             const isCopied = () => copiedHex() === v.versionHex;
             return (
-              <div class="flex w-full max-w-[640px] items-start gap-3 rounded-ns-md border border-ns-border bg-ns-surface-low px-4 py-[13px]">
+              <div class="flex w-full max-w-[640px] items-start gap-3 rounded-ui-md border border-ui-border bg-ui-surface-low px-4 py-[13px]">
                 <div
                   class={`flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-[10px] ${
                     idx() === 0
-                      ? "bg-ns-primary-container text-ns-on-primary-container"
-                      : "bg-ns-surface-highest text-ns-muted"
+                      ? "bg-ui-primary-container text-ui-on-primary-container"
+                      : "bg-ui-surface-highest text-ui-muted"
                   }`}
                 >
                   <svg
@@ -108,7 +108,7 @@ export function HistoryList(props: HistoryListProps) {
                 </div>
                 <div class="flex min-w-0 flex-1 flex-col gap-1">
                   <div class="flex flex-wrap items-center gap-2">
-                    <span class="text-[14px] font-bold text-ns-ink">
+                    <span class="text-[14px] font-bold text-ui-ink">
                       v{verNum()}
                     </span>
                     <Show when={idx() === 0}>
@@ -118,7 +118,7 @@ export function HistoryList(props: HistoryListProps) {
                     </Show>
                     <button
                       type="button"
-                      class="ns-mono cursor-pointer rounded-[6px] border-0 bg-transparent px-1.5 py-0.5 text-[12px] text-ns-muted transition hover:bg-ns-surface-high hover:text-ns-ink"
+                      class="ns-mono cursor-pointer rounded-[6px] border-0 bg-transparent px-1.5 py-0.5 text-[12px] text-ui-muted transition hover:bg-ui-surface-high hover:text-ui-ink"
                       title={props.dict.copyHash}
                       onClick={() => {
                         void copyVersionHex(v.versionHex);
@@ -129,7 +129,7 @@ export function HistoryList(props: HistoryListProps) {
                         : `#${String(v.versionHex || "").slice(0, 8)}`}
                     </button>
                   </div>
-                  <div class="text-[12px] text-ns-muted" title={v.authorUserHex}>
+                  <div class="text-[12px] text-ui-muted" title={v.authorUserHex}>
                     {subText()}
                   </div>
                 </div>

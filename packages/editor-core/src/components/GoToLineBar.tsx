@@ -49,14 +49,14 @@ export function GoToLineBar(props: GoToLineBarProps) {
 
   return (
     <Show when={props.open}>
-      <div class="flex shrink-0 flex-row items-center gap-2 border-b border-ns-border bg-ns-surface-low px-3.5 py-2">
-        <span class="text-[11px] font-semibold whitespace-nowrap text-ns-muted">
+      <div class="flex shrink-0 flex-row items-center gap-2 border-b border-ui-border bg-ui-surface-low px-3.5 py-2">
+        <span class="text-[11px] font-semibold whitespace-nowrap text-ui-muted">
           {props.dict.gotoTitle}
         </span>
         <input
           ref={inputEl}
           type="text"
-          class="h-[30px] min-w-0 max-w-[200px] flex-1 rounded-ns-xs border border-ns-border bg-ns-surface px-2.5 font-mono text-[12.5px] text-ns-ink outline-none transition-colors duration-140 placeholder:font-sans placeholder:text-ns-muted focus:border-ns-primary"
+          class="h-[30px] min-w-0 max-w-[200px] flex-1 rounded-ui-xs border border-ui-border bg-ui-surface px-2.5 font-mono text-[12.5px] text-ui-ink outline-none transition-colors duration-140 placeholder:font-sans placeholder:text-ui-muted focus:border-ui-primary"
           inputMode="numeric"
           placeholder={props.dict.gotoPlaceholder(props.maxLine)}
           value={raw()}
@@ -70,7 +70,7 @@ export function GoToLineBar(props: GoToLineBarProps) {
         />
         <button
           type="button"
-          class="inline-flex h-7 cursor-pointer items-center justify-center rounded-ns-xs border border-ns-border bg-ns-surface px-2.5 font-sans text-[12px] font-semibold text-ns-ink transition duration-140 hover:not-disabled:bg-ns-surface-high disabled:cursor-not-allowed disabled:opacity-40"
+          class="inline-flex h-7 cursor-pointer items-center justify-center rounded-ui-xs border border-ui-border bg-ui-surface px-2.5 font-sans text-[12px] font-semibold text-ui-ink transition duration-140 hover:not-disabled:bg-ui-surface-high disabled:cursor-not-allowed disabled:opacity-40"
           disabled={!parsed()}
           onClick={() => submit()}
         >
@@ -78,7 +78,7 @@ export function GoToLineBar(props: GoToLineBarProps) {
         </button>
         <button
           type="button"
-          class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-ns-xs border border-transparent bg-transparent text-ns-muted transition duration-140 hover:bg-ns-surface-high hover:text-ns-ink"
+          class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-ui-xs border border-transparent bg-transparent text-ui-muted transition duration-140 hover:bg-ui-surface-high hover:text-ui-ink"
           title={props.dict.closeFind}
           aria-label={props.dict.closeFind}
           onClick={() => props.onClose()}

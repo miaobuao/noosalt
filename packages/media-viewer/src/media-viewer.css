@@ -4,7 +4,7 @@
   --pswp-bg: rgba(10, 12, 16, 0.94);
   --pswp-placeholder-bg: rgba(255, 255, 255, 0.04);
   --pswp-root-z-index: 100000;
-  font-family: var(--ns-font-sans, system-ui, -apple-system, sans-serif);
+  font-family: var(--ui-font-sans, system-ui, -apple-system, sans-serif);
 }
 
 .ns-lightbox-pswp .pswp__img {
@@ -253,7 +253,7 @@
   justify-content: center;
   padding: 20px;
   box-sizing: border-box;
-  background: color-mix(in srgb, var(--ns-surface-low, #0b0d12) 96%, transparent);
+  background: color-mix(in srgb, var(--ui-surface-low, #0b0d12) 96%, transparent);
   cursor: pointer;
 }
 
@@ -291,7 +291,7 @@
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--ns-ink, #f8fafc);
+  color: var(--ui-ink, #f8fafc);
   opacity: 0.84;
   cursor: pointer;
   transition: opacity 130ms ease, transform 130ms ease, color 130ms ease;
