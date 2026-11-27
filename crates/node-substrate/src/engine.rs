@@ -851,8 +851,14 @@ fn decode_retention_pin(bytes: &[u8]) -> Result<RetentionPin, NodeError> {
         .bounded_array_len_max(16_384)
         .map_err(KernelError::from)?;
     let mut protected_chunks = BTreeSet::new();
+    let mut prev_cid: Option<BlobChunkId> = None;
     for _ in 0..n {
-        protected_chunks.insert(BlobChunkId::decode(&mut dec).map_err(KernelError::from)?);
+        let cid = BlobChunkId::decode(&mut dec).map_err(KernelError::from)?;
+        if prev_cid.is_some_and(|prev| cid <= prev) {
+            return Err(KernelError::Decode(replica_kernel::DecodeError::NonCanonical).into());
+        }
+        prev_cid = Some(cid);
+        protected_chunks.insert(cid);
     }
     dec.finish().map_err(KernelError::from)?;
     Ok(RetentionPin {
@@ -5990,6 +5996,178 @@ mod kani_proofs {
             Err(_) => {
                 assert!(slot > 1);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod persistence_codec_fuzz_tests {
+    use super::*;
+
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn assert_wire_canonical_or_err<T: WireValue>(bytes: &[u8]) {
+        if let Ok(v) = T::from_canonical_bytes(bytes) {
+            assert_eq!(v.to_canonical_bytes().as_slice(), bytes);
+        }
+    }
+
+    #[test]
+    fn persistence_codec_wire_malleability_fuzz() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+
+        // 1. Random & truncated untrusted byte streams across all persistence decoders.
+        for i in 0..4_000usize {
+            let len = usize::try_from(next_u64(&mut rng) % 192).unwrap_or(0);
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                *b = u8::try_from(next_u64(&mut rng) & 0xFF).unwrap_or(0);
+            }
+            if i % 4 == 0 && len >= 2 {
+                buf[0] = 0x82 + u8::try_from(i % 5).unwrap_or(0);
+                buf[1] = 0x01;
+            }
+
+            if let Ok(entry) = KernelLogEntryV1::decode_bytes(&buf) {
+                assert_eq!(entry.encode_bytes().as_slice(), buf.as_slice());
+            }
+            if let Ok(v) = decode_u64_meta(&buf) {
+                assert_eq!(encode_u64_meta(v).as_ref(), buf.as_slice());
+            }
+            if let Ok(pin) = decode_retention_pin(&buf) {
+                assert_eq!(encode_retention_pin(&pin).as_slice(), buf.as_slice());
+            }
+            assert_wire_canonical_or_err::<CheckpointPointerV1>(&buf);
+            assert_wire_canonical_or_err::<NodeCheckpointEnvelopeV1>(&buf);
+            assert_wire_canonical_or_err::<ColdRecordEntryV1>(&buf);
+            let _ = LocalNode::decode_key_shard_bundle(&buf);
+        }
+
+        // 2. Valid persistence sample roundtrips + truncation/trailing/single-byte mutations.
+        let sample_u64 = encode_u64_meta(42);
+        assert_eq!(decode_u64_meta(&sample_u64).unwrap(), 42);
+        assert!(decode_u64_meta(&sample_u64[..sample_u64.len() - 1]).is_err());
+        let mut trailing_u64 = sample_u64.to_vec();
+        trailing_u64.push(0x00);
+        assert!(decode_u64_meta(&trailing_u64).is_err());
+
+        let mut chunks = BTreeSet::new();
+        chunks.insert(BlobChunkId::from_bytes([0x11; 32]));
+        chunks.insert(BlobChunkId::from_bytes([0x22; 32]));
+        let sample_pin = RetentionPin {
+            pin_id: RecordId::from_bytes([0x33; 32]),
+            protected_chunks: chunks,
+            remaining_ttl_ms: 60_000,
+            checkpoint_boot_epoch: 2,
+            checkpoint_mono_ms: 1234,
+        };
+        let pin_bytes = encode_retention_pin(&sample_pin);
+        assert_eq!(decode_retention_pin(&pin_bytes).unwrap(), sample_pin);
+        assert!(decode_retention_pin(&pin_bytes[..pin_bytes.len() - 1]).is_err());
+
+        // Non-canonical (unsorted & duplicate) protected_chunks MUST be rejected.
+        for bad_pair in [([0x22u8; 32], [0x11u8; 32]), ([0x11u8; 32], [0x11u8; 32])] {
+            let mut enc = Encoder::default();
+            enc.array(6);
+            SchemaVersion.encode(&mut enc);
+            sample_pin.pin_id.encode(&mut enc);
+            enc.unsigned(sample_pin.remaining_ttl_ms);
+            enc.unsigned(sample_pin.checkpoint_boot_epoch);
+            enc.unsigned(sample_pin.checkpoint_mono_ms);
+            enc.array(2);
+            BlobChunkId::from_bytes(bad_pair.0).encode(&mut enc);
+            BlobChunkId::from_bytes(bad_pair.1).encode(&mut enc);
+            assert!(decode_retention_pin(&enc.into_bytes()).is_err());
+        }
+
+        let sample_ptr =
+            CheckpointPointerV1::new(1, 99, ContentHash::from_bytes([0xAB; 32])).unwrap();
+        let ptr_bytes = sample_ptr.to_canonical_bytes();
+        assert_eq!(
+            CheckpointPointerV1::from_canonical_bytes(&ptr_bytes).unwrap(),
+            sample_ptr
+        );
+        for pos in 0..ptr_bytes.len() {
+            let mut mutated = ptr_bytes.clone();
+            mutated[pos] ^= 0x01;
+            assert_wire_canonical_or_err::<CheckpointPointerV1>(&mutated);
+        }
+
+        let log_entry = KernelLogEntryV1::PhaseSecret {
+            domain: AccessDomainId::from_bytes([0x44; 32]),
+            phase: DomainControlId::from_bytes([0x55; 32]),
+            sealed: replica_kernel::AeadBox::from_parts(
+                ObjectNonce::from_bytes([0x66; 24]),
+                vec![0x77; 24],
+            )
+            .unwrap(),
+        };
+        let log_bytes = log_entry.encode_bytes();
+        let decoded_log = KernelLogEntryV1::decode_bytes(&log_bytes).unwrap();
+        assert_eq!(decoded_log.encode_bytes(), log_bytes);
+        for pos in 0..log_bytes.len() {
+            let mut mutated = log_bytes.clone();
+            mutated[pos] ^= 0x80;
+            if let Ok(decoded) = KernelLogEntryV1::decode_bytes(&mutated) {
+                assert_eq!(decoded.encode_bytes(), mutated);
+            }
+        }
+
+        let cold_entry = ColdRecordEntryV1::new_authenticated(
+            &[0x10; 32],
+            &[0x20; 32],
+            7,
+            SignedRecordV1 {
+                context: replica_kernel::RecordContextV1 {
+                    domain: AccessDomainId::from_bytes([0x30; 32]),
+                    object: ObjectId::from_bytes([0x40; 32]),
+                    author: DeviceRef {
+                        user: UserId::from_bytes([0x50; 32]),
+                        device: DeviceId::from_bytes([0x60; 32]),
+                    },
+                    policy_phase: DomainControlId::from_bytes([0x70; 32]),
+                    parents: replica_kernel::BoundedCanonicalSet::default(),
+                    write_grant: None,
+                },
+                ciphertext: replica_kernel::AeadBox::from_parts(
+                    ObjectNonce::from_bytes([0x80; 24]),
+                    vec![0x90; 20],
+                )
+                .unwrap(),
+                signature: replica_kernel::Ed25519Signature::from_bytes([0xA0; 64]),
+            },
+            ColdRecordMeta {
+                record_id: RecordId::from_bytes([0xB0; 32]),
+                scope: RefScope::Object,
+                causal_height: 3,
+                author: DeviceRef {
+                    user: UserId::from_bytes([0x50; 32]),
+                    device: DeviceId::from_bytes([0x60; 32]),
+                },
+                policy_phase: DomainControlId::from_bytes([0x70; 32]),
+            },
+        );
+        let cold_bytes = cold_entry.to_canonical_bytes();
+        assert_eq!(
+            ColdRecordEntryV1::from_canonical_bytes(&cold_bytes)
+                .unwrap()
+                .to_canonical_bytes(),
+            cold_bytes
+        );
+        assert!(
+            ColdRecordEntryV1::from_canonical_bytes(&cold_bytes[..cold_bytes.len() - 1]).is_err()
+        );
+        for pos in 0..cold_bytes.len() {
+            let mut mutated = cold_bytes.clone();
+            mutated[pos] ^= 0x01;
+            assert_wire_canonical_or_err::<ColdRecordEntryV1>(&mutated);
         }
     }
 }
