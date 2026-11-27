@@ -1,5 +1,5 @@
 import { For, Show, createSignal, onCleanup } from "solid-js";
-import type { InstanceRecord } from "@noosalt/sdk";
+import type { InstanceRecord, SpaceStatusSummary } from "@noosalt/sdk";
 import {
   AppIcon,
   PanelRightCloseIcon,
@@ -18,6 +18,7 @@ export interface PinnedPaneProps {
   dict: WorkbenchDict;
   pane: GlobalPinnedPaneState;
   viewportWidth: number;
+  spacesByHex: ReadonlyMap<string, SpaceStatusSummary>;
   instancesBySurface: Map<SurfaceId, InstanceRecord>;
   activeSurfaceId: SurfaceId | null;
   onSelectTab: (surfaceId: SurfaceId) => void;
@@ -122,6 +123,11 @@ export function PinnedPane(props: PinnedPaneProps) {
               {(surfaceId) => {
                 const inst = () => props.instancesBySurface.get(surfaceId);
                 const selected = () => activeSurface() === surfaceId;
+                const spaceBadge = () => {
+                  const cur = inst();
+                  if (!cur || cur.domainKind !== "space") return null;
+                  return props.spacesByHex.get(cur.domainId.toLowerCase())?.name ?? null;
+                };
                 return (
                   <div
                     role="tab"
@@ -136,7 +142,7 @@ export function PinnedPane(props: PinnedPaneProps) {
                       }
                     }}
                     class={cn(
-                      "flex h-[26px] max-w-[180px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] px-2 text-xs transition-colors",
+                      "flex h-[26px] max-w-[220px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] px-2 text-xs transition-colors",
                       selected()
                         ? "bg-[var(--ns-surface)] font-medium text-[var(--ns-ink)] shadow-[var(--ns-shadow-xs)]"
                         : "text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)]/70 hover:text-[var(--ns-ink)]",
@@ -148,6 +154,13 @@ export function PinnedPane(props: PinnedPaneProps) {
                       size={14}
                     />
                     <span class="truncate">{labelFor(surfaceId)}</span>
+                    <Show when={spaceBadge()}>
+                      {(spaceName) => (
+                        <span class="max-w-[76px] shrink-0 truncate rounded-md bg-[var(--ns-surface-high)] px-1.5 py-px text-[10px] font-medium text-[var(--ns-muted)]">
+                          {spaceName()}
+                        </span>
+                      )}
+                    </Show>
                     <button
                       type="button"
                       data-testid={`unpin-tab-${surfaceId}`}

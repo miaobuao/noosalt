@@ -1,0 +1,47 @@
+{
+  "name": "com.noosalt.settings",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "System preferences, appearance, devices, spaces, and storage overview",
+  "dependencies": {
+    "@noosalt/sdk": "workspace:*",
+    "@noosalt/sdk-solid": "workspace:*",
+    "@noosalt/ui": "workspace:*",
+    "solid-js": "1.9.20"
+  },
+  "noosalt": {
+    "schemaVersion": 1,
+    "displayName": "Settings",
+    "icon": "assets/icon.svg",
+    "scope": "home",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "entry": "index.html",
+        "uiKit": true,
+        "launchType": "singleton",
+        "exported": true,
+        "capabilities": [
+          {
+            "id": "com.noosalt.host.settings@1:read",
+            "reason": "Display appearance preferences, device status, and local storage details"
+          },
+          {
+            "id": "com.noosalt.host.settings@1:write",
+            "reason": "Update client theme mode and display language preferences"
+          },
+          {
+            "id": "com.noosalt.host.security@1:invoke",
+            "reason": "Open trusted host dialogs for pairing, spaces, and account management"
+          },
+          {
+            "id": "com.noosalt.spaces@1:read",
+            "reason": "Display joined Spaces and trust boundaries"
+          }
+        ]
+      }
+    ]
+  }
+}

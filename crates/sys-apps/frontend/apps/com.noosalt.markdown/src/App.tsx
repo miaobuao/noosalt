@@ -86,6 +86,10 @@ export function App() {
   const [versions, setVersions] = createSignal<FileVersion[]>([]);
 
   const [prefs, setPrefs] = createSignal<MarkdownPrefs>(defaultMarkdownPrefs());
+  const [narrowPane, setNarrowPane] = createSignal(
+    typeof window !== "undefined" ? window.matchMedia("(max-width: 760px)").matches : false,
+  );
+  const [outlineSessionOverride, setOutlineSessionOverride] = createSignal<boolean | null>(null);
   const [overlay, setOverlay] = createSignal<EditorOverlay>("none");
 
   const [metrics, setMetrics] = createSignal<MarkdownMetricsSnapshot>({
@@ -161,6 +165,22 @@ export function App() {
   const isEditorVisible = createMemo(
     () => activeTab() === "editor" && docState().kind === "ready",
   );
+
+  const effectiveOutlineOpen = createMemo(() => {
+    if (!isEditorVisible()) return false;
+    const override = outlineSessionOverride();
+    if (override !== null) return override;
+    return !narrowPane() && prefs().showOutline;
+  });
+
+  function toggleOutline() {
+    if (narrowPane()) {
+      setOutlineSessionOverride(!effectiveOutlineOpen());
+    } else {
+      setOutlineSessionOverride(null);
+      updatePrefs({ showOutline: !prefs().showOutline });
+    }
+  }
 
   const canSave = createMemo(() => {
     if (!canWrite() || docState().kind !== "ready" || saving()) {
@@ -539,7 +559,7 @@ export function App() {
         toggleLiveAndSource();
       } else if (mod && e.shiftKey && key === "o") {
         e.preventDefault();
-        updatePrefs({ showOutline: !prefs().showOutline });
+        toggleOutline();
       }
     };
     document.addEventListener("keydown", onKeyDown);
@@ -555,7 +575,16 @@ export function App() {
       }
     });
 
+    const mqNarrow = window.matchMedia("(max-width: 760px)");
+    setNarrowPane(mqNarrow.matches);
+    const onNarrowChange = (ev: MediaQueryListEvent) => {
+      setNarrowPane(ev.matches);
+      setOutlineSessionOverride(null);
+    };
+    mqNarrow.addEventListener("change", onNarrowChange);
+
     onCleanup(() => {
+      mqNarrow.removeEventListener("change", onNarrowChange);
       clearSyncRetryTimer();
       clearStatsTimer();
       abortPendingLoad();
@@ -621,14 +650,13 @@ export function App() {
           <NsIconButton
             size="sm"
             class={cn(
-              prefs().showOutline &&
-                isEditorVisible() &&
+              effectiveOutlineOpen() &&
                 "bg-ns-secondary-container text-ns-on-secondary-container",
-              "max-[560px]:hidden",
+              "max-[420px]:hidden",
             )}
             title={dict().outlineTitle}
             aria-label={dict().outlineTitle}
-            onClick={() => updatePrefs({ showOutline: !prefs().showOutline })}
+            onClick={() => toggleOutline()}
           >
             <svg
               width="16"
@@ -894,7 +922,7 @@ export function App() {
 
       <div class="flex min-h-0 flex-1 overflow-hidden">
         <OutlinePanel
-          open={isEditorVisible() && prefs().showOutline}
+          open={effectiveOutlineOpen()}
           items={outline()}
           currentLine={metrics().line}
           dict={dict()}
@@ -933,9 +961,7 @@ export function App() {
             onRequestFind={(withReplace) => openFindBar(withReplace)}
             onRequestGoto={() => openGotoBar()}
             onRequestToggleMode={() => toggleLiveAndSource()}
-            onRequestToggleOutline={() =>
-              updatePrefs({ showOutline: !prefs().showOutline })
-            }
+            onRequestToggleOutline={() => toggleOutline()}
             onFontSizeChange={(fontSize) => updatePrefs({ fontSize })}
           />
 

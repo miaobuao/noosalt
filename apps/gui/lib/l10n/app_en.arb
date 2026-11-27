@@ -522,6 +522,9 @@
   "standaloneSelectSpaceLabel": "Space",
   "standaloneNoMountableSpaces": "Create or join a collaborative Space first.",
   "capNetHttp": "Send outbound HTTP requests via Host proxy",
+  "capHostSettingsRead": "Read client settings, devices, and node status",
+  "capHostSettingsWrite": "Update client theme and display language",
+  "capHostSecurityAction": "Open trusted host dialogs for spaces, devices, and accounts",
   "httpHostApprovalTitle": "Allow network access?",
   "httpHostApprovalSubtitle": "{app} wants to connect to {endpoint}.",
   "@httpHostApprovalSubtitle": {

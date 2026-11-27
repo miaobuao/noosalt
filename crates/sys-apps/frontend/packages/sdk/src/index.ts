@@ -15,6 +15,7 @@ export const PKG_APP_STORE = "com.noosalt.app-store" as const;
 export const PKG_TERMINAL = "com.noosalt.terminal" as const;
 export const PKG_AGENT = "com.noosalt.agent" as const;
 export const PKG_CHAT = "com.noosalt.chat" as const;
+export const PKG_SETTINGS = "com.noosalt.settings" as const;
 
 export const CONTRACT_SURFACE_WORKBENCH = "com.noosalt.surface.workbench@1" as const;
 export const CONTRACT_SURFACE_FILES = "com.noosalt.surface.files@1" as const;
@@ -38,6 +39,9 @@ export const CAP_SERVICE_BACKGROUND = "com.noosalt.service@1:background" as cons
 export const CAP_MEMBERS_READ = "com.noosalt.members@1:read" as const;
 export const CAP_MEMBERS_MANAGE = "com.noosalt.members@1:manage" as const;
 export const CAP_NET_HTTP = "com.noosalt.net@1:http" as const;
+export const CAP_HOST_SETTINGS_READ = "com.noosalt.host.settings@1:read" as const;
+export const CAP_HOST_SETTINGS_WRITE = "com.noosalt.host.settings@1:write" as const;
+export const CAP_HOST_SECURITY_ACTION = "com.noosalt.host.security@1:invoke" as const;
 export const SRV_DOMAINS = "com.noosalt.domains@1" as const;
 export const SRV_PUBSUB = "com.noosalt.pubsub@1" as const;
 export const CAP_DOMAINS_READ = "com.noosalt.domains@1:read" as const;

@@ -7,14 +7,33 @@ import {
 
 export const WORKBENCH_PREFS_PATH = "/data/workbench-prefs.json";
 const SPACE_HEX_RE = /^[0-9a-f]{64}$/;
+const APP_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const MAX_ALIAS_LEN = 64;
 const MAX_GROUP_LEN = 48;
+const MAX_DOCK_PINS = 24;
 const MAX_SAFE_TS = Number.MAX_SAFE_INTEGER - 1;
 
 export interface SpaceOrderPref {
   order: string[];
   updatedAtMs: number;
 }
+
+export interface DockPinSpec {
+  appId: string;
+  spaceHex: string | null;
+}
+
+export interface DockPinsPref {
+  items: DockPinSpec[];
+  updatedAtMs: number;
+}
+
+export const DEFAULT_DOCK_PINS: readonly DockPinSpec[] = [
+  { appId: "com.noosalt.files", spaceHex: null },
+  { appId: "com.noosalt.app-store", spaceHex: null },
+  { appId: "com.noosalt.agent", spaceHex: null },
+  { appId: "com.noosalt.settings", spaceHex: null },
+];
 
 export interface SpaceAliasEntry {
   spaceHex: string;
@@ -33,6 +52,7 @@ export interface SpaceGroupEntry {
 export interface WorkbenchPrefsDocument {
   schemaVersion: 1;
   spaceOrder: SpaceOrderPref;
+  dockPins: DockPinsPref;
   aliases: SpaceAliasEntry[];
   groups: SpaceGroupEntry[];
 }
@@ -94,10 +114,43 @@ function normalizeOrderList(raw: unknown): string[] {
   return out;
 }
 
+export function dockPinKey(pin: DockPinSpec): string {
+  const hex = pin.spaceHex ? pin.spaceHex.trim().toLowerCase() : "global";
+  return `${pin.appId.trim()}::${hex}`;
+}
+
+function normalizeDockPinsList(raw: unknown): DockPinSpec[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: DockPinSpec[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const appId = typeof rec.appId === "string" ? rec.appId.trim() : "";
+    if (!APP_ID_RE.test(appId)) continue;
+    let spaceHex: string | null = null;
+    if (typeof rec.spaceHex === "string" && rec.spaceHex.trim().length > 0) {
+      const normalized = rec.spaceHex.trim().toLowerCase();
+      if (!isValidSpaceHex(normalized)) continue;
+      spaceHex = normalized;
+    } else if (rec.spaceHex !== null && rec.spaceHex !== undefined) {
+      continue;
+    }
+    const spec: DockPinSpec = { appId, spaceHex };
+    const key = dockPinKey(spec);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(spec);
+    if (out.length >= MAX_DOCK_PINS) break;
+  }
+  return out;
+}
+
 export function emptyWorkbenchPrefsDocument(): WorkbenchPrefsDocument {
   return {
     schemaVersion: 1,
     spaceOrder: { order: [], updatedAtMs: 0 },
+    dockPins: { items: [], updatedAtMs: 0 },
     aliases: [],
     groups: [],
   };
@@ -120,6 +173,17 @@ export function parseWorkbenchPrefsDocument(
         updatedAtMs: normalizeTs(rawOrder.updatedAtMs),
       }
     : { order: [], updatedAtMs: 0 };
+
+  const rawDockPins =
+    obj.dockPins && typeof obj.dockPins === "object"
+      ? (obj.dockPins as Record<string, unknown>)
+      : null;
+  const dockPins: DockPinsPref = rawDockPins
+    ? {
+        items: normalizeDockPinsList(rawDockPins.items),
+        updatedAtMs: normalizeTs(rawDockPins.updatedAtMs),
+      }
+    : { items: [], updatedAtMs: 0 };
 
   const aliases: SpaceAliasEntry[] = [];
   if (Array.isArray(obj.aliases)) {
@@ -168,13 +232,21 @@ export function parseWorkbenchPrefsDocument(
   }
 
   return mergeWorkbenchPrefsDocuments([
-    { schemaVersion: 1, spaceOrder, aliases, groups },
+    { schemaVersion: 1, spaceOrder, dockPins, aliases, groups },
   ]);
 }
 
 function compareOrderPref(a: SpaceOrderPref, b: SpaceOrderPref): number {
   if (a.updatedAtMs !== b.updatedAtMs) return a.updatedAtMs - b.updatedAtMs;
   return compareCodeUnits(a.order.join(","), b.order.join(","));
+}
+
+function compareDockPinsPref(a: DockPinsPref, b: DockPinsPref): number {
+  if (a.updatedAtMs !== b.updatedAtMs) return a.updatedAtMs - b.updatedAtMs;
+  return compareCodeUnits(
+    a.items.map(dockPinKey).join(","),
+    b.items.map(dockPinKey).join(","),
+  );
 }
 
 function compareLwwEntry<T extends { updatedAtMs: number; deleted?: boolean }>(
@@ -197,6 +269,7 @@ export function mergeWorkbenchPrefsDocuments(
   docs: readonly WorkbenchPrefsDocument[],
 ): WorkbenchPrefsDocument {
   let bestOrder: SpaceOrderPref = { order: [], updatedAtMs: 0 };
+  let bestDockPins: DockPinsPref = { items: [], updatedAtMs: 0 };
   const aliasByHex = new Map<string, SpaceAliasEntry>();
   const groupByHex = new Map<string, SpaceGroupEntry>();
 
@@ -205,6 +278,12 @@ export function mergeWorkbenchPrefsDocuments(
       bestOrder = {
         order: [...doc.spaceOrder.order],
         updatedAtMs: doc.spaceOrder.updatedAtMs,
+      };
+    }
+    if (compareDockPinsPref(bestDockPins, doc.dockPins) < 0) {
+      bestDockPins = {
+        items: doc.dockPins.items.map((item) => ({ ...item })),
+        updatedAtMs: doc.dockPins.updatedAtMs,
       };
     }
     for (const entry of doc.aliases) {
@@ -224,6 +303,7 @@ export function mergeWorkbenchPrefsDocuments(
   return {
     schemaVersion: 1,
     spaceOrder: bestOrder,
+    dockPins: bestDockPins,
     aliases: Array.from(aliasByHex.values()).sort((a, b) =>
       compareCodeUnits(a.spaceHex, b.spaceHex),
     ),
@@ -231,6 +311,84 @@ export function mergeWorkbenchPrefsDocuments(
       compareCodeUnits(a.spaceHex, b.spaceHex),
     ),
   };
+}
+
+export function resolveEffectiveDockPins(
+  prefs: WorkbenchPrefsDocument,
+): DockPinSpec[] {
+  if (prefs.dockPins.updatedAtMs === 0) {
+    return DEFAULT_DOCK_PINS.map((p) => ({ ...p }));
+  }
+  return prefs.dockPins.items.map((p) => ({ ...p }));
+}
+
+export function setDockPinsInPrefs(
+  doc: WorkbenchPrefsDocument,
+  items: readonly DockPinSpec[],
+  nowMs = Date.now(),
+): WorkbenchPrefsDocument {
+  const normalized = normalizeDockPinsList(items);
+  const nextTs = bumpLogicalClock(nowMs, doc.dockPins.updatedAtMs);
+  return mergeWorkbenchPrefsDocuments([
+    doc,
+    {
+      schemaVersion: 1,
+      spaceOrder: { order: [], updatedAtMs: 0 },
+      dockPins: { items: normalized, updatedAtMs: nextTs },
+      aliases: [],
+      groups: [],
+    },
+  ]);
+}
+
+export function pinToDockInPrefs(
+  doc: WorkbenchPrefsDocument,
+  pin: DockPinSpec,
+  nowMs = Date.now(),
+): WorkbenchPrefsDocument {
+  const normalized = normalizeDockPinsList([pin]);
+  if (normalized.length === 0) return doc;
+  const target = normalized[0]!;
+  const current = resolveEffectiveDockPins(doc);
+  const key = dockPinKey(target);
+  if (current.some((item) => dockPinKey(item) === key)) {
+    return doc.dockPins.updatedAtMs > 0
+      ? doc
+      : setDockPinsInPrefs(doc, current, nowMs);
+  }
+  return setDockPinsInPrefs(doc, [...current, target], nowMs);
+}
+
+export function unpinFromDockInPrefs(
+  doc: WorkbenchPrefsDocument,
+  pin: DockPinSpec,
+  nowMs = Date.now(),
+): WorkbenchPrefsDocument {
+  const targetKey = dockPinKey(pin);
+  const current = resolveEffectiveDockPins(doc);
+  const next = current.filter((item) => dockPinKey(item) !== targetKey);
+  if (next.length === current.length && doc.dockPins.updatedAtMs > 0) {
+    return doc;
+  }
+  return setDockPinsInPrefs(doc, next, nowMs);
+}
+
+export function moveDockPinInPrefs(
+  doc: WorkbenchPrefsDocument,
+  pin: DockPinSpec,
+  delta: -1 | 1,
+  nowMs = Date.now(),
+): WorkbenchPrefsDocument {
+  const targetKey = dockPinKey(pin);
+  const current = resolveEffectiveDockPins(doc);
+  const idx = current.findIndex((item) => dockPinKey(item) === targetKey);
+  if (idx < 0) return doc;
+  const nextIdx = idx + delta;
+  if (nextIdx < 0 || nextIdx >= current.length) return doc;
+  const reordered = [...current];
+  const [moved] = reordered.splice(idx, 1);
+  reordered.splice(nextIdx, 0, moved!);
+  return setDockPinsInPrefs(doc, reordered, nowMs);
 }
 
 export function setSpaceOrderInPrefs(
@@ -245,6 +403,7 @@ export function setSpaceOrderInPrefs(
     {
       schemaVersion: 1,
       spaceOrder: { order: normalized, updatedAtMs: nextTs },
+      dockPins: { items: [], updatedAtMs: 0 },
       aliases: [],
       groups: [],
     },
@@ -270,6 +429,7 @@ export function setSpaceAliasInPrefs(
     {
       schemaVersion: 1,
       spaceOrder: { order: [], updatedAtMs: 0 },
+      dockPins: { items: [], updatedAtMs: 0 },
       aliases: [entry],
       groups: [],
     },
@@ -295,6 +455,7 @@ export function setSpaceGroupInPrefs(
     {
       schemaVersion: 1,
       spaceOrder: { order: [], updatedAtMs: 0 },
+      dockPins: { items: [], updatedAtMs: 0 },
       aliases: [],
       groups: [entry],
     },

@@ -1115,6 +1115,15 @@ class AppLocalizationsZh extends AppLocalizations {
   String get capNetHttp => '通过宿主代理发起外部 HTTP 请求';
 
   @override
+  String get capHostSettingsRead => '读取客户端设置、设备与节点状态';
+
+  @override
+  String get capHostSettingsWrite => '修改客户端主题与显示语言';
+
+  @override
+  String get capHostSecurityAction => '唤起空间、设备与账号的受信任宿主弹窗';
+
+  @override
   String get httpHostApprovalTitle => '允许访问网络地址？';
 
   @override

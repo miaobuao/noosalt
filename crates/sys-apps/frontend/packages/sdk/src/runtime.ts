@@ -1979,6 +1979,23 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     host: {
       openSecurityAction: (action: HostSecurityAction, opts) =>
         call<void>("host.openSecurityAction", { action }, undefined, opts),
+      getSettingsState: (opts) =>
+        call(
+          "host.getSettingsState",
+          opts?.refreshDevices ? { refreshDevices: true } : {},
+          undefined,
+          opts,
+        ),
+      updatePreferences: (patch, opts) =>
+        call(
+          "host.updatePreferences",
+          {
+            ...(patch.themeMode !== undefined ? { themeMode: patch.themeMode } : {}),
+            ...(patch.locale !== undefined ? { locale: patch.locale } : {}),
+          },
+          undefined,
+          opts,
+        ),
     },
     shell: {
       exec: (cwd, command, opts) =>

@@ -259,11 +259,6 @@ class _FakeHostGateway implements TrustedHostGateway {
   }) async => null;
 
   @override
-  Future<void> openSecurityAction(String action) async {
-    openedSecurityActions.add(action);
-  }
-
-  @override
   void notifyFocusedPid(int? pid) {}
 
   @override

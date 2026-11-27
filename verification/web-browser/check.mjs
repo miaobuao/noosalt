@@ -291,29 +291,73 @@ async function getWorkbenchFrame(page, timeout = 25000) {
 async function waitForWorkbenchReady(page, timeout = 25000) {
   const { workbenchFrame } = await getWorkbenchFrame(page, timeout);
   await workbenchFrame
-    .locator('[data-testid="host-action-create-space"], [data-testid="mobile-space-home"]')
+    .locator('[data-testid="workbench-dock"], [data-testid="mobile-app-home"]')
     .first()
     .waitFor({ state: "visible", timeout });
   return workbenchFrame;
 }
 
-async function openSpaceInWorkbench(page, spaceName, { timeout = 25000 } = {}) {
-  const { workbenchIframeEl, workbenchFrame } = await getWorkbenchFrame(page, timeout);
-  const spaceBtn = workbenchFrame
-    .locator('[data-testid^="space-item-"]', { hasText: spaceName })
-    .first();
-  await spaceBtn.waitFor({ state: "visible", timeout });
-  await spaceBtn.click();
-  await workbenchFrame
-    .locator('[data-testid="space-app-com.noosalt.files"]')
-    .waitFor({ state: "visible", timeout });
-  return { workbenchIframeEl, workbenchFrame };
+async function openAppDrawer(workbenchFrame, { timeout = 15000 } = {}) {
+  const overlay = workbenchFrame.locator('[data-testid="app-drawer-overlay"]');
+  if ((await overlay.count()) === 0) {
+    await workbenchFrame.locator('[data-testid="dock-launcher-btn"]').click();
+    await overlay.waitFor({ state: "visible", timeout });
+  }
+  return overlay;
 }
 
-async function launchSpaceApp(page, workbenchFrame, appId, { timeout = 25000 } = {}) {
-  const launchBtn = workbenchFrame.locator(`[data-testid="space-app-${appId}"]`).first();
-  await launchBtn.waitFor({ state: "visible", timeout });
-  await launchBtn.click();
+async function closeAppDrawer(workbenchFrame) {
+  const overlay = workbenchFrame.locator('[data-testid="app-drawer-overlay"]');
+  if ((await overlay.count()) > 0) {
+    const closeBtn = overlay.locator('button[aria-label="Close"]').first();
+    if ((await closeBtn.count()) > 0) {
+      await closeBtn.click();
+    } else {
+      await overlay.click({ position: { x: 8, y: 8 } });
+    }
+    await overlay.waitFor({ state: "detached", timeout: 10000 }).catch(() => {});
+  }
+}
+
+async function waitForSpaceInDrawer(workbenchFrame, spaceName, { timeout = 25000 } = {}) {
+  await openAppDrawer(workbenchFrame, { timeout });
+  const section = workbenchFrame
+    .locator(`[data-testid^="drawer-section-space-"][data-space-name="${spaceName}"]`)
+    .first();
+  await section.waitFor({ state: "visible", timeout });
+  await closeAppDrawer(workbenchFrame);
+}
+
+async function assertSpaceAbsentInDrawer(workbenchFrame, spaceName, message) {
+  await openAppDrawer(workbenchFrame);
+  const count = await workbenchFrame
+    .locator(`[data-testid^="drawer-section-space-"][data-space-name="${spaceName}"]`)
+    .count();
+  await closeAppDrawer(workbenchFrame);
+  assert(count === 0, message);
+}
+
+async function launchApp(page, workbenchFrame, appId, { spaceName = null, timeout = 25000 } = {}) {
+  if (!spaceName) {
+    const dockBtn = workbenchFrame.locator(`[data-testid="dock-app-${appId}"]`).first();
+    if ((await dockBtn.count()) > 0) {
+      await dockBtn.click();
+    } else {
+      await openAppDrawer(workbenchFrame, { timeout });
+      const tile = workbenchFrame.locator(`[data-testid="drawer-app-${appId}"]`).first();
+      await tile.waitFor({ state: "visible", timeout });
+      await tile.click();
+    }
+  } else {
+    await openAppDrawer(workbenchFrame, { timeout });
+    const section = workbenchFrame
+      .locator(`[data-testid^="drawer-section-space-"][data-space-name="${spaceName}"]`)
+      .first();
+    await section.waitFor({ state: "visible", timeout });
+    const tile = section.locator(`[data-app-id="${appId}"]`).first();
+    await tile.waitFor({ state: "visible", timeout });
+    await tile.click();
+  }
   const appIframeEl = page
     .locator(`iframe[data-role="window"][data-app-id="${appId}"]:not([inert])`)
     .first();
@@ -325,21 +369,34 @@ async function launchSpaceApp(page, workbenchFrame, appId, { timeout = 25000 } =
 }
 
 async function getWorkbenchAndFilesFrames(page, spaceName, { timeout = 25000 } = {}) {
-  const { workbenchIframeEl, workbenchFrame } = spaceName
-    ? await openSpaceInWorkbench(page, spaceName, { timeout })
-    : await getWorkbenchFrame(page, timeout);
-  const { appIframeEl: filesIframeEl, appFrame: filesFrame } = await launchSpaceApp(
+  const { workbenchIframeEl, workbenchFrame } = await getWorkbenchFrame(page, timeout);
+  const { appIframeEl: filesIframeEl, appFrame: filesFrame } = await launchApp(
     page,
     workbenchFrame,
     "com.noosalt.files",
     { timeout },
   );
+  await filesFrame.locator('[data-testid="toggle-places-btn"]').waitFor({ state: "visible", timeout });
+  if (spaceName) {
+    const places = filesFrame.locator('[data-testid="files-places-sidebar"]');
+    if ((await places.count()) === 0) {
+      await filesFrame.locator('[data-testid="toggle-places-btn"]').click();
+      await places.waitFor({ state: "visible", timeout });
+    }
+    const volBtn = filesFrame
+      .locator('[data-testid^="volume-item-"]', { hasText: spaceName })
+      .first();
+    await volBtn.waitFor({ state: "visible", timeout });
+    await volBtn.click();
+    await filesFrame.locator("#breadcrumbs").getByText(spaceName, { exact: true }).first().waitFor({ timeout });
+  }
   await filesFrame.locator("#newFileBtn").waitFor({ state: "visible", timeout });
   return { workbenchIframeEl, workbenchFrame, filesIframeEl, filesFrame };
 }
 
 async function createSpaceAndSaveFile(page, spaceName, fileName, content) {
   const { workbenchFrame } = await getWorkbenchFrame(page);
+  await openAppDrawer(workbenchFrame);
   await workbenchFrame.locator('[data-testid="host-action-create-space"]').click();
   await fillFlutterTextBox(page, spaceName);
   await page.getByRole("button", { name: "Create", exact: true }).click();
@@ -386,9 +443,13 @@ async function openSpaceAndFile(page, spaceName, fileName, { timeout = 30000 } =
 
 async function openDevicesInTrustedSettings(page) {
   const { workbenchFrame } = await getWorkbenchFrame(page);
-  await workbenchFrame.locator('[data-testid="host-action-settings"]').click();
-  await page.getByText("Devices & Pairing").first().waitFor({ timeout: 15000 });
-  await page.getByText("Devices & Pairing").first().click();
+  const { appFrame: settingsFrame } = await launchApp(
+    page,
+    workbenchFrame,
+    "com.noosalt.settings",
+  );
+  await settingsFrame.locator('[data-testid="settings-nav-devices"]').click();
+  await settingsFrame.locator('[data-testid="settings-open-pairing-btn"]').click();
 }
 
 async function testMultiTabWebLocks(browser, baseUrl) {
@@ -659,7 +720,7 @@ async function testDualBrowserRelaySync(browser, baseUrl) {
     await pageA.getByRole("button", { name: "Approve", exact: true }).last().click();
 
     const wbB = await waitForWorkbenchReady(pageB, 60000);
-    await wbB.locator('[data-testid^="space-item-"]', { hasText: "Relay Space" }).first().waitFor({ timeout: 60000 });
+    await waitForSpaceInDrawer(wbB, "Relay Space", { timeout: 60000 });
     const relayFilesFrame = await openSpaceAndFile(pageB, "Relay Space", "synced.txt", { timeout: 60000 });
     const syncedContent = await readCodeEditor(relayFilesFrame);
     assert(
@@ -697,6 +758,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await createIdentity(page);
 
     const { workbenchIframeEl, workbenchFrame } = await getWorkbenchFrame(page);
+    await openAppDrawer(workbenchFrame);
     await workbenchFrame.locator('[data-testid="host-action-create-space"]').click();
     await fillFlutterTextBox(page, "Desktop Space");
     await page.getByRole("button", { name: "Create", exact: true }).click();
@@ -740,6 +802,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       "com.noosalt.members",
       "com.noosalt.markdown",
       "com.noosalt.text-editor",
+      "com.noosalt.settings",
     ]) {
       assert(
         !sysAppRequests.some((u) => u.includes(`/sys-apps/apps/${lazyApp}/`)),
@@ -752,12 +815,18 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       await page.screenshot({ path: path.join(screenshotsDir, "desktop-1280x800.png") });
     }
 
-    // 2. Launch self-hosted Members app -> verify hidden Files iframe becomes inert & Trusted Invite modal isolates secret.
-    const { appIframeEl: membersIframeEl, appFrame: membersFrame } = await launchSpaceApp(
+    // 2. Launch self-hosted Members app from Context-Grouped App Drawer under Desktop Space
+    //    -> verify hidden Files iframe becomes inert, Space tab badge appears, & Trusted Invite isolates secret.
+    const { appIframeEl: membersIframeEl, appFrame: membersFrame } = await launchApp(
       page,
       workbenchFrame,
       "com.noosalt.members",
+      { spaceName: "Desktop Space" },
     );
+    await workbenchFrame
+      .locator('[data-testid="tab-space-badge"]', { hasText: "Desktop Space" })
+      .first()
+      .waitFor({ state: "visible", timeout: 10000 });
     assert(
       (await membersIframeEl.getAttribute("sandbox")) === "allow-scripts",
       "Members app iframe must stay sandboxed with allow-scripts only",
@@ -791,7 +860,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     );
 
     // 3. Create notes.md in Files -> auto-opens Markdown via sys.open in a horizontal BSP split -> save & verify history.
-    await launchSpaceApp(page, workbenchFrame, "com.noosalt.files");
+    await launchApp(page, workbenchFrame, "com.noosalt.files");
     await filesFrame.locator("#newFileBtn").click();
     const fileModalInput = filesFrame.locator('.ns-modal input[type="text"]');
     await fileModalInput.waitFor({ timeout: 15000 });
@@ -811,6 +880,8 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
 
     // Assert real horizontal BSP split on Desktop (1280x800): Files left | Markdown right, both visible & non-overlapping!
     await workbenchFrame.locator('[data-testid="bsp-split-horizontal"]').waitFor({ state: "visible", timeout: 10000 });
+    await filesFrame.locator('[data-testid="files-places-sidebar"]').waitFor({ state: "visible", timeout: 10000 });
+    await filesFrame.locator('[data-testid="active-volume-trust-pill"]').waitFor({ state: "visible", timeout: 10000 });
     const desktopFilesBox = await page
       .locator('iframe[data-role="window"][data-app-id="com.noosalt.files"]:not([inert])')
       .first()
@@ -826,6 +897,10 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     );
     if (screenshotsDir) {
       await page.screenshot({ path: path.join(screenshotsDir, "desktop-1280x800.png") });
+      await openAppDrawer(workbenchFrame);
+      await sleep(180);
+      await page.screenshot({ path: path.join(screenshotsDir, "desktop-drawer-1280x800.png") });
+      await closeAppDrawer(workbenchFrame);
     }
 
     const notesByteLen = Buffer.byteLength("hello-os-kernel", "utf8");
@@ -833,11 +908,12 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await notesEditor.locator("#historyView").getByText(new RegExp(`\\b${notesByteLen} B\\b`)).first().waitFor({ timeout: 15000 });
     await notesEditor.locator("#tabHistoryBtn").click();
 
-    // 4. Launch Text Editor -> Trusted Save As modal -> scratch.txt appears in Files.
-    const { appFrame: scratchEditor } = await launchSpaceApp(
+    // 4. Launch Text Editor under Desktop Space -> Trusted Save As modal -> scratch.txt appears in Files.
+    const { appFrame: scratchEditor } = await launchApp(
       page,
       workbenchFrame,
       "com.noosalt.text-editor",
+      { spaceName: "Desktop Space" },
     );
     assert(
       sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.text-editor/assets/main.js")),
@@ -851,7 +927,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await scratchEditor.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
 
-    await launchSpaceApp(page, workbenchFrame, "com.noosalt.files");
+    await launchApp(page, workbenchFrame, "com.noosalt.files");
     await filesFrame.locator("#entries").getByRole("button", { name: "scratch.txt", exact: true }).waitFor({ timeout: 15000 });
 
     // 5. Open Quick Switcher -> fuzzy search -> launch Terminal lazily.
@@ -871,6 +947,40 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.terminal/assets/main.js")),
       `Expected Terminal main.js to be lazily fetched on launch, saw: ${JSON.stringify(sysAppRequests)}`,
     );
+
+    // 5b. Launch self-hosted Settings sys-app lazily from Dock -> verify live state, preferences, & trusted Devices modal.
+    const { appIframeEl: settingsIframeEl, appFrame: settingsFrame } = await launchApp(
+      page,
+      workbenchFrame,
+      "com.noosalt.settings",
+    );
+    assert(
+      (await settingsIframeEl.getAttribute("sandbox")) === "allow-scripts",
+      "Settings sys-app iframe must stay sandboxed with allow-scripts only",
+    );
+    assert(
+      sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.settings/assets/main.js")),
+      `Expected Settings main.js to be lazily fetched on launch, saw: ${JSON.stringify(sysAppRequests)}`,
+    );
+    await settingsFrame.locator('[data-testid="settings-app-root"]').waitFor({ state: "visible", timeout: 15000 });
+    if (screenshotsDir) {
+      await sleep(150);
+      await page.screenshot({ path: path.join(screenshotsDir, "desktop-settings-1280x800.png") });
+    }
+    await settingsFrame.locator('[data-testid="settings-nav-devices"]').click();
+    await settingsFrame.locator('[data-testid="settings-open-pairing-btn"]').click();
+    await page.getByRole("button", { name: "Generate Offer", exact: true }).waitFor({ timeout: 15000 });
+    await page.keyboard.press("Escape");
+    await sleep(150);
+    // Close Settings tab so subsequent Portrait Tablet vertical-split check starts cleanly with Files.
+    const closeSettingsBtn = workbenchFrame
+      .locator('[role="tab"]', { hasText: "Settings" })
+      .locator('button[aria-label="Close"]')
+      .first();
+    if ((await closeSettingsBtn.count()) > 0) {
+      await closeSettingsBtn.click();
+      await sleep(150);
+    }
 
     // 6. Real-browser security proofs: forged stage-attach nonce, sandbox penetration, and container_violation destroy+kill.
     const forgedAttachIgnored = await page.evaluate(() => {
@@ -943,7 +1053,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       .locator('iframe[data-role="window"][data-app-id="com.noosalt.terminal"]')
       .waitFor({ state: "detached", timeout: 5000 });
 
-    // 7. Portrait Tablet (768x980) form factor check: auto-collapsed space app rail + real vertical BSP split!
+    // 7. Portrait Tablet (768x980) form factor check: single Dock rail + real vertical BSP split!
     await page.setViewportSize({ width: 768, height: 980 });
     await sleep(300);
     // Close secondary-leaf tabs (notes.md + scratch.txt/Text Editor) so the right pane collapses back to
@@ -961,7 +1071,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await page
       .locator('iframe[data-role="window"][data-app-id="com.noosalt.markdown"]')
       .waitFor({ state: "detached", timeout: 10000 });
-    await launchSpaceApp(page, workbenchFrame, "com.noosalt.files");
+    await launchApp(page, workbenchFrame, "com.noosalt.files");
     await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).first().click();
     await workbenchFrame.locator('[data-testid="bsp-split-vertical"]').waitFor({ state: "visible", timeout: 15000 });
     const tabletFilesBox = await page
@@ -982,7 +1092,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       await page.screenshot({ path: path.join(screenshotsDir, "tablet-768x980.png") });
     }
 
-    // 8. Mobile (390x844) form factor check: Activity Stack (notes.md -> Files -> MobileSpaceHome) + screenshot.
+    // 8. Mobile (390x844) form factor check: Activity Stack (notes.md -> Files -> Mobile App Home) + screenshot.
     await page.setViewportSize({ width: 390, height: 844 });
     await sleep(300);
     for (let step = 0; step < 5; step++) {
@@ -990,16 +1100,16 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       await workbenchFrame.locator('[data-testid="compact-back-btn"]').click();
       await sleep(150);
     }
-    await workbenchFrame.locator('[data-testid="mobile-space-home"]').waitFor({ state: "visible", timeout: 15000 });
-    const mobileHomeBox = await workbenchFrame.locator('[data-testid="mobile-space-home"]').boundingBox();
+    await workbenchFrame.locator('[data-testid="mobile-app-home"]').waitFor({ state: "visible", timeout: 15000 });
+    const mobileHomeBox = await workbenchFrame.locator('[data-testid="mobile-app-home"]').boundingBox();
     assert(
       mobileHomeBox && mobileHomeBox.x >= 0 && mobileHomeBox.x + mobileHomeBox.width <= 391,
-      `Expected mobile Space Home to fit cleanly within 390px viewport, got ${JSON.stringify(mobileHomeBox)}`,
+      `Expected mobile App Home to fit cleanly within 390px viewport, got ${JSON.stringify(mobileHomeBox)}`,
     );
     if (screenshotsDir) {
       await page.screenshot({ path: path.join(screenshotsDir, "mobile-390x844.png") });
     }
-    await workbenchFrame.locator('[data-testid="mobile-app-com.noosalt.files"]').click();
+    await workbenchFrame.locator('[data-testid="drawer-app-com.noosalt.files"]').click();
     await page
       .locator('iframe[data-role="window"][data-app-id="com.noosalt.files"]:not([inert])')
       .first()
@@ -1069,7 +1179,7 @@ async function testEncryptedCardColdRecoveryAndDevices(browser, baseUrl) {
     await pageB.getByRole("button", { name: "Verify & Recover", exact: true }).click();
 
     const wbB = await waitForWorkbenchReady(pageB, 60000);
-    await wbB.locator('[data-testid^="space-item-"]', { hasText: "Recovery Vault" }).first().waitFor({ timeout: 60000 });
+    await waitForSpaceInDrawer(wbB, "Recovery Vault", { timeout: 60000 });
     const vaultFilesFrame = await openSpaceAndFile(
       pageB,
       "Recovery Vault",
@@ -1144,8 +1254,9 @@ async function testMultiAccountSwitchingAndIsolation(browser, baseUrl) {
       "beta-only-payload",
     );
     ({ workbenchFrame: wbFrame } = await getWorkbenchFrame(page));
-    assert(
-      (await wbFrame.locator('[data-testid^="space-item-"]', { hasText: "Alpha Space" }).count()) === 0,
+    await assertSpaceAbsentInDrawer(
+      wbFrame,
+      "Alpha Space",
       "Alpha Space must stay isolated from Account Beta",
     );
 
@@ -1155,9 +1266,10 @@ async function testMultiAccountSwitchingAndIsolation(browser, baseUrl) {
     await page.getByRole("group", { name: /Account Alpha/ }).first().click();
 
     ({ workbenchFrame: wbFrame } = await getWorkbenchFrame(page));
-    await wbFrame.locator('[data-testid^="space-item-"]', { hasText: "Alpha Space" }).first().waitFor({ timeout: 20000 });
-    assert(
-      (await wbFrame.locator('[data-testid^="space-item-"]', { hasText: "Beta Space" }).count()) === 0,
+    await waitForSpaceInDrawer(wbFrame, "Alpha Space", { timeout: 20000 });
+    await assertSpaceAbsentInDrawer(
+      wbFrame,
+      "Beta Space",
       "Beta Space must stay isolated from Account Alpha",
     );
     const alphaEditor = await openSpaceAndFile(page, "Alpha Space", "alpha.txt", {
@@ -1172,9 +1284,10 @@ async function testMultiAccountSwitchingAndIsolation(browser, baseUrl) {
     // Reload browser page and verify active account & both accounts survive cold reopen.
     await bootApp(page, `${baseUrl}/?profile=pw-multi-acct`);
     wbFrame = await waitForWorkbenchReady(page, 45000);
-    await wbFrame.locator('[data-testid^="space-item-"]', { hasText: "Alpha Space" }).first().waitFor({ timeout: 20000 });
-    assert(
-      (await wbFrame.locator('[data-testid^="space-item-"]', { hasText: "Beta Space" }).count()) === 0,
+    await waitForSpaceInDrawer(wbFrame, "Alpha Space", { timeout: 20000 });
+    await assertSpaceAbsentInDrawer(
+      wbFrame,
+      "Beta Space",
       "Active account after reload must remain Account Alpha",
     );
 
@@ -1193,7 +1306,7 @@ async function testMultiAccountSwitchingAndIsolation(browser, baseUrl) {
     await page.getByRole("button", { name: "Remove local account", exact: true }).last().click();
     await page.getByRole("group", { name: /Account Beta/ }).waitFor({ state: "detached", timeout: 25000 });
     await page.getByRole("button", { name: "Close", exact: true }).last().click();
-    await wbFrame.locator('[data-testid^="space-item-"]', { hasText: "Alpha Space" }).first().waitFor({ timeout: 15000 });
+    await waitForSpaceInDrawer(wbFrame, "Alpha Space", { timeout: 15000 });
     console.log("  -> Scenario 7 passed.");
   } finally {
     await ctx.close();
@@ -1283,9 +1396,9 @@ async function testWebHttpEgressAndRedirectGuards(browser, baseUrl) {
       document.cookie = "noosalt_host_cookie=must_not_leak; path=/";
     });
 
-    // Launch the built-in Agent via Workbench (holds com.noosalt.net@1:http).
+    // Launch the built-in Agent via Workbench Dock (holds com.noosalt.net@1:http).
     const { workbenchFrame } = await getWorkbenchFrame(page);
-    await launchSpaceApp(page, workbenchFrame, "com.noosalt.agent");
+    await launchApp(page, workbenchFrame, "com.noosalt.agent");
     const agentIframe = page.locator('iframe[data-role="window"][data-app-id="com.noosalt.agent"]').first();
     await agentIframe.waitFor({ state: "attached", timeout: 25000 });
     const agentFrameHandle = await agentIframe.elementHandle();

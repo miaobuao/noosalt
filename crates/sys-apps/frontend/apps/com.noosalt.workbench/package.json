@@ -56,6 +56,10 @@
             "reason": "Route open requests to matching application instances"
           },
           {
+            "id": "com.noosalt.host.security@1:invoke",
+            "reason": "Trigger trusted host dialogs for accounts and creating or joining spaces"
+          },
+          {
             "id": "com.noosalt.pubsub@1:watch"
           }
         ]

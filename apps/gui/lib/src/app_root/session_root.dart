@@ -15,7 +15,6 @@ import '../state/workspace_controller.dart';
 import '../ui/screens/app_modals.dart';
 import '../ui/screens/file_import.dart';
 import '../ui/screens/modals.dart';
-import '../ui/screens/settings_screen.dart';
 import '../ui/theme/design_tokens.dart';
 
 /// Thin composition root wiring `HostGatewayImpl` + `HostTrustedOverlay`
@@ -64,6 +63,7 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
   void initState() {
     super.initState();
     _safeMode = widget.initialSafeMode;
+    widget.controller.addListener(_onControllerChanged);
     _bindGatewayIfReady();
   }
 
@@ -76,6 +76,10 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
   @override
   void didUpdateWidget(covariant SessionRoot oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+    }
     if (widget.controller.nodeId != _boundNodeId) {
       unawaited(_gateway?.dispose());
       _gateway = null;
@@ -86,12 +90,18 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
     final gw = _gateway;
     _gateway = null;
     super.dispose();
     if (gw != null) {
       unawaited(gw.dispose());
     }
+  }
+
+  void _onControllerChanged() {
+    if (!mounted) return;
+    _syncDesignState();
   }
 
   void _bindGatewayIfReady() {
@@ -102,7 +112,6 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
       controller: widget.controller,
       nodeId: nodeId,
       uiDelegate: this,
-      onSecurityAction: _handleSecurityAction,
       useWebShell: kCompositorUsesWebShell,
     );
   }
@@ -141,6 +150,9 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
     }
   }
 
+  @override
+  Future<void> openSecurityAction(String action) => _handleSecurityAction(action);
+
   Future<void> _handleSecurityAction(String action) async {
     if (!mounted) return;
     final l10n = AppLocalizations.of(context)!;
@@ -165,10 +177,36 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
         await _runHostModal(
           () => showAccountSwitcherModal(context, widget.controller),
         );
-      case 'settings':
+      case 'devices_pairing':
         await _runHostModal(
-          () => showClientSettings(context, widget.controller),
+          () => showPairingModal(context, widget.controller),
         );
+      case 'rename_account':
+        final active = widget.controller.activeAccount;
+        if (active != null) {
+          final next = await _runHostModal(
+            () => showRenameAccountDialog(
+              context,
+              initialLabel: active.label ?? '',
+            ),
+          );
+          if (next != null && mounted) {
+            await widget.controller.renameAccount(
+              active.accountId,
+              next.trim().isEmpty ? null : next,
+            );
+          }
+        }
+      case 'remove_account':
+        final active = widget.controller.activeAccount;
+        if (active != null) {
+          final confirmed = await _runHostModal(
+            () => showRemoveAccountConfirmDialog(context, account: active),
+          );
+          if (confirmed == true && mounted) {
+            await widget.controller.removeAccount(active.accountId);
+          }
+        }
       case 'lock':
         _gateway?.notifySessionLocked();
     }

@@ -614,6 +614,7 @@ fn main() {
         "apps/com.noosalt.app-store/package.json",
         "apps/com.noosalt.terminal/package.json",
         "apps/com.noosalt.agent/package.json",
+        "apps/com.noosalt.settings/package.json",
     ];
     for rel in required {
         if !dist_dir.join(rel).is_file() {

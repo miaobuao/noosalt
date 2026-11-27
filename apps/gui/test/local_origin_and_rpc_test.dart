@@ -179,6 +179,13 @@ class _StubUiDelegate implements HostUiDelegate {
     required String host,
     required int port,
   }) async => null;
+
+  final List<String> openedSecurityActions = [];
+
+  @override
+  Future<void> openSecurityAction(String action) async {
+    openedSecurityActions.add(action);
+  }
 }
 
 class _RpcTestGateway implements ClientGateway {

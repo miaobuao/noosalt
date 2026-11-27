@@ -522,6 +522,9 @@
   "standaloneSelectSpaceLabel": "目标空间",
   "standaloneNoMountableSpaces": "请先创建或加入一个协作空间。",
   "capNetHttp": "通过宿主代理发起外部 HTTP 请求",
+  "capHostSettingsRead": "读取客户端设置、设备与节点状态",
+  "capHostSettingsWrite": "修改客户端主题与显示语言",
+  "capHostSecurityAction": "唤起空间、设备与账号的受信任宿主弹窗",
   "httpHostApprovalTitle": "允许访问网络地址？",
   "httpHostApprovalSubtitle": "{app} 请求连接至 {endpoint}。",
   "@httpHostApprovalSubtitle": {

@@ -659,7 +659,7 @@ void main() {
       final rootState = tester.state<SessionRootState>(
         find.byType(SessionRoot),
       );
-      unawaited(rootState.hostGateway!.openSecurityAction('accounts'));
+      unawaited(rootState.openSecurityAction('accounts'));
       await tester.pumpAndSettle();
 
       expect(
@@ -693,7 +693,7 @@ void main() {
         find.byType(SessionRoot),
       );
       unawaited(
-        rootStateAfterSwitch.hostGateway!.openSecurityAction('accounts'),
+        rootStateAfterSwitch.openSecurityAction('accounts'),
       );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('add_account_button')));
@@ -743,7 +743,7 @@ void main() {
       final rootState2 = tester.state<SessionRootState>(
         find.byType(SessionRoot),
       );
-      unawaited(rootState2.hostGateway!.openSecurityAction('accounts'));
+      unawaited(rootState2.openSecurityAction('accounts'));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(ValueKey('account_menu_${acctB.accountId}')));
       await tester.pumpAndSettle();
@@ -921,7 +921,7 @@ void main() {
   );
 
   testWidgets(
-    'Client Settings trusted modal manages account, theme, language, storage, and danger zone on desktop & mobile',
+    'Trusted security sheets handle devices/pairing, account rename, and live theme/locale updates cleanly',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
@@ -930,19 +930,6 @@ void main() {
 
       AppWebSurfaceDriver.testFactoryOverride = () => _NoopDriver();
       addTearDown(() => AppWebSurfaceDriver.testFactoryOverride = null);
-
-      String? clipboardText;
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-            if (call.method == 'Clipboard.setData') {
-              clipboardText = (call.arguments as Map)['text'] as String?;
-            }
-            return null;
-          });
-      addTearDown(() {
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(SystemChannels.platform, null);
-      });
 
       final acctA = makeAccountA();
       final acctB = makeAccountB();
@@ -964,37 +951,22 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
 
-      // Open Client Settings trusted modal via HostGatewayImpl.openSecurityAction('settings').
+      // Verify trusted security sheets invoked by self-hosted Settings/Files/Workbench:
+      // 1) devices_pairing opens Pairing & Devices modal with Generate Offer in Trusted Path.
       final rootState = tester.state<SessionRootState>(
         find.byType(SessionRoot),
       );
-      unawaited(rootState.hostGateway!.openSecurityAction('settings'));
-      await tester.pumpAndSettle();
-
-      expect(
-        find.byKey(const ValueKey('client_settings_dialog')),
-        findsOneWidget,
-      );
-
-      await tester.tap(find.byKey(const ValueKey('settings_nav_devices')));
+      unawaited(rootState.openSecurityAction('devices_pairing'));
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('generate_offer_button')),
         findsOneWidget,
       );
-      await tester.tap(find.byKey(const ValueKey('settings_nav_account')));
+      await tester.tap(find.text('Close').first);
       await tester.pumpAndSettle();
 
-      await tester.tap(
-        find.byKey(const ValueKey('settings_copy_identity_button')),
-      );
-      await tester.pump();
-      expect(clipboardText, userAHex);
-      await tester.pump(const Duration(milliseconds: 1250));
-
-      await tester.tap(
-        find.byKey(const ValueKey('settings_rename_account_button')),
-      );
+      // 2) rename_account opens Trusted Rename Account dialog and updates active account label.
+      unawaited(rootState.openSecurityAction('rename_account'));
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const ValueKey('rename_account_field')),
@@ -1007,82 +979,21 @@ void main() {
       expect(gateway.renameCalls.last, (acctA.accountId, 'Studio'));
       expect(controller.activeAccount?.label, 'Studio');
 
-      await tester.tap(find.byKey(const ValueKey('settings_nav_appearance')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('theme_option_dark')));
+      // 3) updateClientPreferences updates live Flutter theme & locale cleanly.
+      await controller.updateClientPreferences(
+        themeMode: ClientThemeModeDto.dark,
+        locale: ClientLocaleDto.zhCn,
+      );
       await tester.pumpAndSettle();
       expect(
         gateway.preferenceUpdates.last,
         const ClientPreferencesDto(
           themeMode: ClientThemeModeDto.dark,
-          locale: ClientLocaleDto.system,
+          locale: ClientLocaleDto.zhCn,
         ),
       );
-      expect(
-        Theme.of(
-          tester.element(find.byKey(const ValueKey('client_settings_dialog'))),
-        ).brightness,
-        Brightness.dark,
-      );
-
-      await tester.tap(find.byKey(const ValueKey('language_option_zh')));
-      await tester.pumpAndSettle();
-      expect(find.text('设置'), findsOneWidget);
-      expect(find.text('外观与语言'), findsAtLeastNWidgets(1));
-
-      await tester.tap(find.byKey(const ValueKey('language_option_en')));
-      await tester.pumpAndSettle();
-      expect(find.text('Settings'), findsOneWidget);
-
-      await tester.tap(find.byKey(const ValueKey('settings_nav_storage')));
-      await tester.pumpAndSettle();
-      expect(find.text('/tmp/noosalt-client-settings-test'), findsOneWidget);
-
-      await tester.tap(find.byKey(const ValueKey('settings_close_button')));
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('client_settings_dialog')),
-        findsNothing,
-      );
-
-      // Verify compact mobile full-screen Settings route.
-      tester.view.physicalSize = const Size(390, 844);
-      await tester.pumpAndSettle();
-      unawaited(rootState.hostGateway!.openSecurityAction('settings'));
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('mobile_settings_scaffold')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('settings_mobile_devices_tile')),
-        findsOneWidget,
-      );
-      final mobileRemoveBtn = find.byKey(
-        const ValueKey('settings_remove_account_button'),
-      );
-      await tester.scrollUntilVisible(
-        mobileRemoveBtn,
-        240,
-        scrollable: find
-            .descendant(
-              of: find.byKey(const ValueKey('mobile_settings_scaffold')),
-              matching: find.byType(Scrollable),
-            )
-            .first,
-      );
-      await tester.pumpAndSettle();
-      final langBottom = tester
-          .getRect(find.byKey(const ValueKey('settings_language_selector')))
-          .bottom;
-      expect(tester.getRect(mobileRemoveBtn).top, greaterThan(langBottom));
-
-      await tester.tap(find.byKey(const ValueKey('settings_back_button')));
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('mobile_settings_scaffold')),
-        findsNothing,
-      );
+      expect(controller.themeMode, ThemeMode.dark);
+      expect(controller.effectiveLocale, const Locale('zh'));
     },
   );
 }

@@ -6,6 +6,7 @@ import {
   PKG_FILES,
   PKG_MARKDOWN,
   PKG_MEMBERS,
+  PKG_SETTINGS,
   PKG_TERMINAL,
   PKG_TEXT_EDITOR,
   PKG_WORKBENCH,
@@ -16,6 +17,7 @@ import {
   FolderIcon,
   Grid2x2PlusIcon,
   MessageSquareIcon,
+  SlidersIcon,
   SparklesIcon,
   SquareTerminalIcon,
   UsersIcon,
@@ -40,6 +42,7 @@ const BUILTIN_ACCENTS: Record<string, string> = {
   [PKG_MARKDOWN]: "#6366F1",
   [PKG_TEXT_EDITOR]: "#F59E0B",
   [PKG_AGENT]: "#6366F1",
+  [PKG_SETTINGS]: "#475569",
 };
 
 const PALETTES: ReadonlyArray<readonly [string, string]> = [
@@ -91,6 +94,9 @@ function BuiltinFallbackGlyph(props: { appId: string; size: number }) {
   }
   if (props.appId === PKG_AGENT) {
     return <SparklesIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
+  }
+  if (props.appId === PKG_SETTINGS) {
+    return <SlidersIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
   }
   if (props.appId === PKG_MARKDOWN) {
     return (

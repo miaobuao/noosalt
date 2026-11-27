@@ -56,6 +56,9 @@ String localizeAppCapability(AppLocalizations l10n, String capability) {
     'com.noosalt.pubsub@1:watch' => l10n.capPubsubWatch,
     'com.noosalt.pubsub@1:ephemeral' => l10n.capPubsubEphemeral,
     'com.noosalt.net@1:http' => l10n.capNetHttp,
+    'com.noosalt.host.settings@1:read' => l10n.capHostSettingsRead,
+    'com.noosalt.host.settings@1:write' => l10n.capHostSettingsWrite,
+    'com.noosalt.host.security@1:invoke' => l10n.capHostSecurityAction,
     _ => capability,
   };
 }

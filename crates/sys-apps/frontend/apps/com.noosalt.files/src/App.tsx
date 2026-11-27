@@ -15,6 +15,7 @@ import {
   FolderPlusIcon,
   LayoutGridIcon,
   ListIcon,
+  LockIcon,
   NsButton,
   NsIconButton,
   NsSelect,
@@ -24,6 +25,7 @@ import {
   PromptModal,
   SearchIcon,
   UploadIcon,
+  UsersIcon,
   XIcon,
   cn,
 } from "@noosalt/ui";
@@ -135,7 +137,7 @@ export function App() {
   const [spaces, setSpaces] = createSignal<SpaceStatusSummary[]>([]);
   const [placesDoc, setPlacesDoc] = createSignal<PlacesDocument>(emptyPlacesDocument());
   const [placesOpen, setPlacesOpen] = createSignal(
-    typeof window !== "undefined" ? window.innerWidth > 680 : true,
+    typeof window !== "undefined" ? window.innerWidth > 480 : true,
   );
   const [spaceRoot, setSpaceRoot] = createSignal("");
   const [cwd, setCwd] = createSignal("");
@@ -1106,7 +1108,7 @@ export function App() {
     const mq = window.matchMedia("(max-width: 540px)");
     if (mq.matches) setViewMode("list");
 
-    const mqPlaces = window.matchMedia("(max-width: 680px)");
+    const mqPlaces = window.matchMedia("(max-width: 480px)");
     if (mqPlaces.matches) setPlacesOpen(false);
     const onPlacesMqChange = (ev: MediaQueryListEvent) => {
       setPlacesOpen(!ev.matches);
@@ -1227,7 +1229,7 @@ export function App() {
       <div class="relative flex min-h-0 flex-1 overflow-hidden bg-ns-surface">
         <Show when={placesOpen()}>
           <div
-            class="fixed inset-0 z-20 hidden bg-ns-scrim max-[680px]:block"
+            class="fixed inset-0 z-20 hidden bg-ns-scrim max-[480px]:block"
             onClick={() => setPlacesOpen(false)}
           />
         </Show>
@@ -1248,15 +1250,21 @@ export function App() {
           onUnpinPlace={(pin) => {
             void unpinPlace(pin);
           }}
+          onCreateSpace={() => {
+            void noosalt.host.openSecurityAction("create_space").catch(() => {});
+          }}
+          onJoinSpace={() => {
+            void noosalt.host.openSecurityAction("join_space").catch(() => {});
+          }}
           onCloseMobile={() => {
-            if (window.matchMedia("(max-width: 680px)").matches) {
+            if (window.matchMedia("(max-width: 480px)").matches) {
               setPlacesOpen(false);
             }
           }}
         />
 
         <section
-          class="relative flex min-h-0 min-w-0 flex-1 flex-col bg-ns-surface"
+          class="@container relative flex min-h-0 min-w-0 flex-1 flex-col bg-ns-surface"
           id="dirPane"
           onDragEnter={(e) => {
             if (!canWrite() || !hasFileDrag(e.dataTransfer)) return;
@@ -1283,8 +1291,8 @@ export function App() {
             handleDropOnTarget(e, cwd(), cwdLabel());
           }}
         >
-          <div class="ns-bar max-[540px]:h-auto max-[540px]:min-h-0 max-[540px]:flex-wrap max-[540px]:gap-x-2 max-[540px]:gap-y-2 max-[540px]:border-b max-[540px]:border-ns-border/80 max-[540px]:bg-ns-surface max-[540px]:px-3.5 max-[540px]:py-2">
-            <div class="flex min-w-0 flex-1 items-center gap-1.5 max-[540px]:order-1">
+          <div class="ns-bar @max-[600px]:h-auto @max-[600px]:min-h-0 @max-[600px]:flex-wrap @max-[600px]:gap-x-2 @max-[600px]:gap-y-1.5 @max-[600px]:px-3 @max-[600px]:py-2">
+            <div class="flex min-w-0 flex-1 items-center gap-1.5 @max-[600px]:basis-full">
               <NsIconButton
                 size="sm"
                 data-testid="toggle-places-btn"
@@ -1312,12 +1320,41 @@ export function App() {
                 onCrumbDragLeave={handleTargetDragLeave}
                 onCrumbDrop={handleDropOnTarget}
               />
+              <Show when={activeVolume()}>
+                {(vol) => (
+                  <span
+                    data-testid="active-volume-trust-pill"
+                    class={cn(
+                      "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium whitespace-nowrap",
+                      vol().isPersonal
+                        ? "bg-ns-primary-container/70 text-ns-on-primary-container"
+                        : !vol().writable
+                          ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                          : "bg-ns-surface-high text-ns-muted",
+                    )}
+                  >
+                    <Show
+                      when={vol().isPersonal || !vol().writable}
+                      fallback={<UsersIcon size={10} />}
+                    >
+                      <LockIcon size={10} />
+                    </Show>
+                    <span>
+                      {vol().isPersonal
+                        ? dict().personalBadge
+                        : !vol().writable
+                          ? dict().readOnlyBadge
+                          : dict().membersCount(vol().memberCount)}
+                    </span>
+                  </span>
+                )}
+              </Show>
             </div>
 
-            <div class="flex shrink-0 items-center gap-2 max-[540px]:contents">
+            <div class="flex shrink-0 items-center gap-2 @max-[600px]:w-full @max-[600px]:gap-1.5">
               <Show when={canWrite() ? clipboard() : null}>
                 {(clip) => (
-                  <div class="inline-flex items-center gap-1 rounded-[10px] border border-ns-primary/40 bg-ns-primary-container/50 px-2 py-1 text-[12px] text-ns-on-primary-container max-[540px]:order-4">
+                  <div class="inline-flex shrink-0 items-center gap-1 rounded-[10px] border border-ns-primary/40 bg-ns-primary-container/50 px-2 py-1 text-[12px] text-ns-on-primary-container">
                     <button
                       type="button"
                       data-testid="paste-clipboard-btn"
@@ -1345,7 +1382,7 @@ export function App() {
                 )}
               </Show>
 
-              <div class="relative flex items-center max-[540px]:order-3 max-[540px]:w-full max-[540px]:flex-[1_1_100%]">
+              <div class="relative flex items-center @max-[600px]:min-w-0 @max-[600px]:flex-1">
                 <SearchIcon
                   size={14}
                   strokeWidth={2}
@@ -1354,7 +1391,7 @@ export function App() {
                 <input
                   type="search"
                   id="fileSearchInput"
-                  class="h-8 w-[156px] rounded-[10px] border border-ns-border bg-ns-surface-low pr-3 pl-8 font-[inherit] text-[12.5px] text-ns-ink transition-[width,border-color] duration-140 outline-none placeholder:text-ns-muted focus:w-[200px] focus:border-ns-primary focus:bg-ns-surface max-[540px]:h-9 max-[540px]:w-full max-[540px]:text-[13px] max-[540px]:focus:w-full"
+                  class="h-8 w-[156px] rounded-[10px] border border-ns-border bg-ns-surface-low pr-3 pl-8 font-[inherit] text-[12.5px] text-ns-ink transition-[width,border-color] duration-140 outline-none placeholder:text-ns-muted focus:w-[200px] focus:border-ns-primary focus:bg-ns-surface @max-[600px]:w-full @max-[600px]:focus:w-full"
                   value={filterText()}
                   placeholder={dict().searchPlaceholder}
                   onInput={(e) => setFilterText(e.currentTarget.value)}
@@ -1362,7 +1399,7 @@ export function App() {
               </div>
 
               <div
-                class="inline-flex items-center gap-0.5 rounded-[10px] border border-ns-border bg-ns-surface-low p-0.5 max-[540px]:order-2"
+                class="inline-flex shrink-0 items-center gap-0.5 rounded-[10px] border border-ns-border bg-ns-surface-low p-0.5"
                 role="group"
                 aria-label={dict().viewGrid}
               >
@@ -1403,7 +1440,7 @@ export function App() {
               <div
                 class={
                   canWrite()
-                    ? "flex shrink-0 items-center gap-1 max-[540px]:fixed max-[540px]:right-4 max-[540px]:bottom-[calc(18px+env(safe-area-inset-bottom,0px))] max-[540px]:z-20 max-[540px]:gap-1.5 max-[540px]:rounded-full max-[540px]:border max-[540px]:border-ns-border max-[540px]:bg-ns-surface/96 max-[540px]:p-1.5 max-[540px]:shadow-[0_6px_20px_rgba(15,23,42,0.12),0_1px_3px_rgba(15,23,42,0.06)] max-[540px]:backdrop-blur-md"
+                    ? "flex shrink-0 items-center gap-1"
                     : "hidden"
                 }
                 id="dirActions"
@@ -1412,38 +1449,35 @@ export function App() {
                   size="sm"
                   variant="tonal"
                   id="newFileBtn"
-                  class="max-[540px]:h-9 max-[540px]:w-9 max-[540px]:bg-ns-primary max-[540px]:text-ns-on-primary"
                   title={dict().newFile}
                   aria-label={dict().newFile}
                   onClick={() => {
                     void promptNewFile();
                   }}
                 >
-                  <FilePlusIcon size={17} strokeWidth={2} />
+                  <FilePlusIcon size={16} strokeWidth={2} />
                 </NsIconButton>
                 <NsIconButton
                   size="sm"
                   id="newFolderBtn"
-                  class="max-[540px]:h-9 max-[540px]:w-9"
                   title={dict().newFolder}
                   aria-label={dict().newFolder}
                   onClick={() => {
                     void promptNewFolder();
                   }}
                 >
-                  <FolderPlusIcon size={17} strokeWidth={2} />
+                  <FolderPlusIcon size={16} strokeWidth={2} />
                 </NsIconButton>
                 <NsIconButton
                   size="sm"
                   id="importBtn"
-                  class="max-[540px]:h-9 max-[540px]:w-9"
                   title={dict().importFile}
                   aria-label={dict().importFile}
                   onClick={() => {
                     void importViaHost();
                   }}
                 >
-                  <UploadIcon size={17} strokeWidth={2} />
+                  <UploadIcon size={16} strokeWidth={2} />
                 </NsIconButton>
               </div>
             </div>

@@ -201,8 +201,6 @@ abstract interface class TrustedHostGateway {
     String? connectionId,
   });
 
-  Future<void> openSecurityAction(String action);
-
   void notifyFocusedPid(int? pid);
 
   HostHttpTargetPolicy httpTargetPolicyForPid(int pid);

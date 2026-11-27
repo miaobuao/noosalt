@@ -848,9 +848,10 @@ class CompositorStateMachine {
   }
 
   /// Clears all pending focus recovery targets on lock or account switch.
-  void onLockOrAccountSwitch() {
-    terminateOverlayExternally(OverlayEndReason.lock);
+  OverlayEndedOutcome? onLockOrAccountSwitch() {
+    final ended = terminateOverlayExternally(OverlayEndReason.lock);
     _grants.clear();
+    return ended;
   }
 
   void setAppCanGoBack(String surfaceId, bool canGoBack) {

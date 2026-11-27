@@ -4,6 +4,8 @@ import {
   HardDriveIcon,
   LockIcon,
   PinOffIcon,
+  PlusIcon,
+  ShieldPlusIcon,
   UserIcon,
   UsersIcon,
   cn,
@@ -30,6 +32,8 @@ export interface PlacesSidebarProps {
   onSelectVolume: (volume: SpaceVolumeEntry) => void;
   onSelectPinned: (pin: PinnedPlaceEntry) => void;
   onUnpinPlace: (pin: PinnedPlaceEntry) => void;
+  onCreateSpace?: () => void;
+  onJoinSpace?: () => void;
   onCloseMobile?: () => void;
 }
 
@@ -45,12 +49,42 @@ export function PlacesSidebar(props: PlacesSidebarProps) {
       <aside
         data-testid="files-places-sidebar"
         aria-label={props.dict.places}
-        class="flex h-full w-[212px] shrink-0 flex-col border-r border-ns-border bg-ns-surface-low/80 max-[680px]:absolute max-[680px]:inset-y-0 max-[680px]:left-0 max-[680px]:z-30 max-[680px]:w-[236px] max-[680px]:bg-ns-surface-low max-[680px]:shadow-xl"
+        class="flex h-full w-[186px] shrink-0 flex-col border-r border-ns-border bg-ns-surface-low/80 max-[480px]:absolute max-[480px]:inset-y-0 max-[480px]:left-0 max-[480px]:z-30 max-[480px]:w-[228px] max-[480px]:bg-ns-surface-low max-[480px]:shadow-xl"
       >
         <div class="flex-1 space-y-4 overflow-y-auto p-2.5">
           <section class="space-y-0.5">
-            <div class="px-2 pb-1 text-[10.5px] font-bold tracking-[0.06em] text-ns-muted uppercase">
-              {props.dict.spacesSection}
+            <div class="flex items-center justify-between gap-1 px-2 pb-1">
+              <span class="text-[10.5px] font-bold tracking-[0.06em] text-ns-muted uppercase">
+                {props.dict.spacesSection}
+              </span>
+              <Show when={props.onCreateSpace || props.onJoinSpace}>
+                <div class="flex items-center gap-0.5">
+                  <Show when={props.onCreateSpace}>
+                    <button
+                      type="button"
+                      data-testid="places-create-space-btn"
+                      class="flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-ns-muted transition-colors hover:bg-ns-surface-high hover:text-ns-ink"
+                      title={props.dict.newSpace}
+                      aria-label={props.dict.newSpace}
+                      onClick={() => props.onCreateSpace?.()}
+                    >
+                      <PlusIcon size={13} />
+                    </button>
+                  </Show>
+                  <Show when={props.onJoinSpace}>
+                    <button
+                      type="button"
+                      data-testid="places-join-space-btn"
+                      class="flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-ns-muted transition-colors hover:bg-ns-surface-high hover:text-ns-ink"
+                      title={props.dict.joinSpace}
+                      aria-label={props.dict.joinSpace}
+                      onClick={() => props.onJoinSpace?.()}
+                    >
+                      <ShieldPlusIcon size={12} />
+                    </button>
+                  </Show>
+                </div>
+              </Show>
             </div>
             <Show
               when={props.volumes.length > 0}
@@ -161,7 +195,7 @@ export function PlacesSidebar(props: PlacesSidebarProps) {
                       </button>
                       <button
                         type="button"
-                        class="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-ns-muted opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100 hover:bg-ns-surface-highest hover:text-ns-ink max-[680px]:opacity-100"
+                        class="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-ns-muted opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100 hover:bg-ns-surface-highest hover:text-ns-ink max-[480px]:opacity-100"
                         title={props.dict.unpinFromPlaces}
                         aria-label={props.dict.unpinFromPlaces}
                         onClick={(e) => {
