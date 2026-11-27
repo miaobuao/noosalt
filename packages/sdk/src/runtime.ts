@@ -2029,9 +2029,10 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           undefined,
           opts,
         ),
-      getSettingsState: (opts) =>
+      getPreferences: (opts) => call("host.getPreferences", {}, undefined, opts),
+      getNodeStatus: (opts) =>
         call(
-          "host.getSettingsState",
+          "host.getNodeStatus",
           opts?.refreshDevices ? { refreshDevices: true } : {},
           undefined,
           opts,

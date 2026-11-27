@@ -22,10 +22,10 @@ use space_os::runtime_services::error::ClientErrorCode;
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
     ApprovedMount, CAP_BINDINGS_MANAGE, CAP_COMPOSITOR, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ,
-    CAP_HOST_SETTINGS_READ, CAP_HOST_SETTINGS_WRITE, CAP_INTENT_OPEN, CAP_INTENT_SET_WALLPAPER,
-    CAP_MEMBERS_READ, CAP_NET_HTTP, CAP_SERVICE_BACKGROUND, CAP_SPACES_MOUNT_APPS,
-    CAP_SPACES_MOUNT_FILES, CAP_WM, CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WORKBENCH,
-    PKG_WORKBENCH,
+    CAP_HOST_NODE_READ, CAP_HOST_PREFERENCES_READ, CAP_HOST_PREFERENCES_WRITE, CAP_INTENT_OPEN,
+    CAP_INTENT_SET_WALLPAPER, CAP_MEMBERS_READ, CAP_NET_HTTP, CAP_SERVICE_BACKGROUND,
+    CAP_SPACES_MOUNT_APPS, CAP_SPACES_MOUNT_FILES, CAP_WM, CONTRACT_SURFACE_FILES,
+    CONTRACT_SURFACE_WORKBENCH, PKG_WORKBENCH,
 };
 use space_os::runtime_services::model::WallpaperMediaKind;
 use space_os::runtime_services::package::{PackageAvailabilityScope, UpdateIfNotExpandedOutcome};
@@ -2689,10 +2689,11 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     let space_hex = hex::encode(space.as_bytes());
     let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
 
-    // 1. Install three apps:
-    //    - untrusted: zero wallpaper/settings capabilities
+    // 1. Install four apps:
+    //    - untrusted: zero wallpaper/preferences capabilities
+    //    - node_only: CAP_HOST_NODE_READ + CAP_NET_HTTP (orthogonal to preferences/wallpaper and allowed with HTTP)
     //    - gallery: CAP_INTENT_SET_WALLPAPER + space files mount
-    //    - settings_app: CAP_HOST_SETTINGS_READ + CAP_HOST_SETTINGS_WRITE
+    //    - settings_app: CAP_HOST_PREFERENCES_READ + CAP_HOST_PREFERENCES_WRITE
     let untrusted_manifest = serde_json::json!({
         "name": "org.test.untrusted",
         "version": "1.0.0",
@@ -2707,6 +2708,25 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
                 "entry": "index.html",
                 "capabilities": [
                     { "id": CAP_SPACES_MOUNT_FILES, "reason": { "en": "Read space files" } }
+                ]
+            }]
+        }
+    });
+    let node_only_manifest = serde_json::json!({
+        "name": "org.test.nodeonly",
+        "version": "1.0.0",
+        "noosalt": {
+            "schemaVersion": 1,
+            "scope": "home",
+            "displayName": { "en": "NodeOnly" },
+            "icon": "assets/icon.svg",
+            "units": [{
+                "id": "main",
+                "kind": "surface",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_HOST_NODE_READ, "reason": { "en": "Read node diagnostics" } },
+                    { "id": CAP_NET_HTTP, "hosts": ["example.com"], "reason": { "en": "Upload diagnostics" } }
                 ]
             }]
         }
@@ -2743,8 +2763,8 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
                 "kind": "surface",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_HOST_SETTINGS_READ, "reason": { "en": "Read settings" } },
-                    { "id": CAP_HOST_SETTINGS_WRITE, "reason": { "en": "Write settings" } }
+                    { "id": CAP_HOST_PREFERENCES_READ, "reason": { "en": "Read preferences" } },
+                    { "id": CAP_HOST_PREFERENCES_WRITE, "reason": { "en": "Write preferences" } }
                 ]
             }]
         }
@@ -2752,6 +2772,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
 
     for (app_id, manifest) in [
         ("org.test.untrusted", &untrusted_manifest),
+        ("org.test.nodeonly", &node_only_manifest),
         ("org.test.gallery", &gallery_manifest),
         ("org.test.settings", &settings_manifest),
     ] {
@@ -2827,17 +2848,66 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         .install_from_source(
             space,
             Some(space),
+            "org.test.nodeonly",
+            vec![],
+            vec![CAP_HOST_NODE_READ.to_owned(), CAP_NET_HTTP.to_owned()],
+            PackageAvailabilityScope::SpaceScoped,
+            1_740_000_000_000,
+        )
+        .await
+        .expect("install nodeonly with HTTP coexistence");
+    alice
+        .pm
+        .install_from_source(
+            space,
+            Some(space),
             "org.test.settings",
             vec![],
             vec![
-                CAP_HOST_SETTINGS_READ.to_owned(),
-                CAP_HOST_SETTINGS_WRITE.to_owned(),
+                CAP_HOST_PREFERENCES_READ.to_owned(),
+                CAP_HOST_PREFERENCES_WRITE.to_owned(),
             ],
             PackageAvailabilityScope::SpaceScoped,
             1_740_000_000_000,
         )
         .await
         .expect("install settings");
+
+    let (node_only_opt, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            Some(space),
+            Some(&space_hex),
+            "org.test.nodeonly",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn nodeonly");
+    let node_only = node_only_opt.expect("nodeonly launched");
+    assert_eq!(
+        get_wallpaper_info(&alice.facade, &alice.pm, node_only.pid)
+            .await
+            .expect_err("host.node:read must not grant wallpaper read")
+            .code,
+        ClientErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        set_wallpaper_bytes(
+            &alice.facade,
+            &alice.pm,
+            node_only.pid,
+            "x.png",
+            b"\x89PNG\r\n\x1a\n"
+        )
+        .await
+        .expect_err("host.node:read must not grant wallpaper write")
+        .code,
+        ClientErrorCode::PermissionDenied
+    );
 
     let (untrusted_opt, _) = alice
         .pm
@@ -3022,4 +3092,163 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     );
 
     let _ = (alice.endpoint, &alice.local, &alice.fabric);
+}
+
+#[tokio::test]
+async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_builtin_id() {
+    use space_os::runtime_services::bindings::BindingScope;
+
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(91, 1_760_000_000_000));
+    let h = boot_harness(&hub, env, 91, 191, 91).await;
+    let personal = SpaceId::personal(h.user.user_id());
+    let space_a = SpaceId::from_bytes([0xC7; 32]);
+    let _ = init_space(&h, personal, "Personal", vec![], [90; 32])
+        .await
+        .expect("personal");
+    let _ = init_space(&h, space_a, "SpaceA", vec![], [92; 32])
+        .await
+        .expect("space a");
+    let backend_a = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space_a);
+
+    let custom_wb_id = "org.example.customwb";
+    let custom_wb_manifest = serde_json::json!({
+        "name": custom_wb_id,
+        "version": "1.0.0",
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": { "en": "Custom Workbench" },
+            "icon": "assets/icon.svg",
+            "scope": "home",
+            "units": [
+                {
+                    "id": "main",
+                    "kind": "surface",
+                    "entry": "index.html",
+                    "provides": [CONTRACT_SURFACE_WORKBENCH],
+                    "capabilities": [
+                        { "id": CAP_WM, "reason": { "en": "Manage windows" } },
+                        { "id": CAP_COMPOSITOR, "reason": { "en": "Composite surfaces" } }
+                    ]
+                }
+            ]
+        }
+    });
+    write_space_app(
+        &backend_a,
+        custom_wb_id,
+        &custom_wb_manifest,
+        &[("index.html", b"<html>custom-wb</html>")],
+    )
+    .await;
+    h.pm.install_from_source(
+        personal,
+        Some(space_a),
+        custom_wb_id,
+        vec![],
+        vec![CAP_WM.to_owned(), CAP_COMPOSITOR.to_owned()],
+        PackageAvailabilityScope::Global,
+        1_000,
+    )
+    .await
+    .expect("install custom workbench");
+
+    let ordinary_id = "org.example.ordinary";
+    let ordinary_manifest = serde_json::json!({
+        "name": ordinary_id,
+        "version": "1.0.0",
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": { "en": "Ordinary App" },
+            "icon": "assets/icon.svg",
+            "scope": "space",
+            "entry": "index.html"
+        }
+    });
+    write_space_app(
+        &backend_a,
+        ordinary_id,
+        &ordinary_manifest,
+        &[("index.html", b"<html>ordinary</html>")],
+    )
+    .await;
+    h.pm.install_from_source(
+        personal,
+        Some(space_a),
+        ordinary_id,
+        vec![],
+        vec![],
+        PackageAvailabilityScope::Global,
+        1_100,
+    )
+    .await
+    .expect("install ordinary app");
+
+    let space_a_hex = hex::encode(space_a.as_bytes());
+    h.pm.set_privileged_contract_binding(
+        personal,
+        BindingScope::Global,
+        CONTRACT_SURFACE_WORKBENCH,
+        custom_wb_id,
+        Some(space_a_hex.clone()),
+        None,
+    )
+    .await
+    .expect("bind custom workbench");
+
+    let custom_wb =
+        h.pm.spawn_workbench(TargetKind::SessionGraphical)
+            .await
+            .expect("spawn custom workbench");
+    assert_eq!(custom_wb.app_id, custom_wb_id);
+
+    let (ordinary_proc, _) =
+        h.pm.spawn_instance_in_domain(
+            custom_wb.pid,
+            Some(personal),
+            Some(&space_a_hex),
+            ordinary_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn ordinary app");
+    let ordinary_pid = ordinary_proc.expect("ordinary launched").pid;
+
+    // 1. Space teardown preserves any compositor-capable session workbench (not only built-in id),
+    //    while still terminating ordinary apps scoped to that space.
+    let killed_for_space =
+        h.pm.kill_processes_for_space(personal)
+            .expect("kill processes for space");
+    assert!(
+        killed_for_space.contains(&ordinary_pid),
+        "ordinary app in torn-down space must be terminated"
+    );
+    assert!(
+        !killed_for_space.contains(&custom_wb.pid),
+        "custom session workbench holding CAP_COMPOSITOR must survive space teardown"
+    );
+    assert!(
+        h.pm.process(custom_wb.pid).is_ok(),
+        "custom workbench process must remain alive"
+    );
+
+    // 2. Uninstalling the custom workbench package still tears down its running process cleanly.
+    let uninstall =
+        h.pm.uninstall_package(space_a, custom_wb_id)
+            .await
+            .expect("uninstall custom workbench");
+    assert!(uninstall.removed);
+    assert!(
+        uninstall.killed_pids.contains(&custom_wb.pid),
+        "uninstalling a custom workbench must terminate its live process"
+    );
+    assert!(
+        h.pm.process(custom_wb.pid).is_err(),
+        "uninstalled custom workbench pid must be invalidated"
+    );
+
+    let _ = (h.endpoint, &h.local, &h.fabric);
 }

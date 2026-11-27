@@ -998,9 +998,9 @@ void main() {
     );
   });
 
-  group('Host Settings RPC Capability Isolation', () {
+  group('Host Preferences & Node RPC Capability Isolation', () {
     test(
-      'host.getSettingsState and host.updatePreferences require explicit settings capabilities and reject unauthorized apps',
+      'host.getPreferences, host.updatePreferences, and host.getNodeStatus enforce orthogonal capabilities',
       () async {
         final gateway = _StandaloneTestGateway();
         addTearDown(gateway.dispose);
@@ -1047,44 +1047,61 @@ void main() {
           appId: kPkgAgent,
           capabilities: const [capNetHttp],
         );
-        final settingsApp = makeProc(
+        final prefsOnlyApp = makeProc(
           pid: 902,
-          appId: 'com.noosalt.settings',
+          appId: 'org.example.theme_switcher',
           capabilities: const [
-            capHostSettingsRead,
-            capHostSettingsWrite,
-            capHostSecurityAction,
+            capHostPreferencesRead,
+            capHostPreferencesWrite,
+            capNetHttp,
           ],
         );
+        final nodeOnlyApp = makeProc(
+          pid: 903,
+          appId: 'org.example.node_inspector',
+          capabilities: const [capHostNodeRead, capNetHttp],
+        );
         dispatcher.registerDesktop(unprivileged);
-        dispatcher.registerChildProcess(settingsApp);
+        dispatcher.registerChildProcess(prefsOnlyApp);
+        dispatcher.registerChildProcess(nodeOnlyApp);
 
-        await expectLater(
-          dispatcher.dispatch(BigInt.from(901), 'host.getSettingsState', const {}),
-          throwsA(isA<HostRpcException>()),
-        );
-        await expectLater(
-          dispatcher.dispatch(
-            BigInt.from(901),
-            'host.updatePreferences',
-            const {'themeMode': 'dark'},
-          ),
-          throwsA(isA<HostRpcException>()),
-        );
-        await expectLater(
-          dispatcher.dispatch(
-            BigInt.from(901),
+        // Unprivileged app is rejected from all host preference/node/security RPCs.
+        for (final call in const [
+          ('host.getPreferences', <String, dynamic>{}),
+          ('host.getNodeStatus', <String, dynamic>{}),
+          ('host.updatePreferences', <String, dynamic>{'themeMode': 'dark'}),
+          (
             'host.openSecurityAction',
-            const {'action': 'devices_pairing'},
+            <String, dynamic>{'action': 'devices_pairing'},
+          ),
+        ]) {
+          await expectLater(
+            dispatcher.dispatch(BigInt.from(901), call.$1, call.$2),
+            throwsA(isA<HostRpcException>()),
+          );
+        }
+
+        // Preferences-only app can read & update appearance preferences, NEVER node/device details.
+        final prefs =
+            await dispatcher.dispatch(
+                  BigInt.from(902),
+                  'host.getPreferences',
+                  const {},
+                )
+                as Map<String, Object?>;
+        expect(prefs['themeMode'], 'system');
+        expect(prefs.containsKey('dataDir'), isFalse);
+        expect(prefs.containsKey('devices'), isFalse);
+        expect(prefs.containsKey('addrs'), isFalse);
+
+        await expectLater(
+          dispatcher.dispatch(
+            BigInt.from(902),
+            'host.getNodeStatus',
+            const {},
           ),
           throwsA(isA<HostRpcException>()),
         );
-
-        final state =
-            await dispatcher.dispatch(BigInt.from(902), 'host.getSettingsState', const {})
-                as Map<String, Object?>;
-        expect(state['dataDir'], '/tmp/noosalt_host_settings_cap_test');
-        expect(state['themeMode'], 'system');
 
         final updated =
             await dispatcher.dispatch(
@@ -1097,6 +1114,28 @@ void main() {
         expect(updated['locale'], 'zh_CN');
         expect(controller.preferences.themeMode, ClientThemeModeDto.dark);
         expect(controller.preferences.locale, ClientLocaleDto.zhCn);
+
+        // Node-only app can read node diagnostics, NEVER appearance preferences or wallpaper.
+        final nodeStatus =
+            await dispatcher.dispatch(
+                  BigInt.from(903),
+                  'host.getNodeStatus',
+                  const {},
+                )
+                as Map<String, Object?>;
+        expect(nodeStatus['dataDir'], '/tmp/noosalt_host_settings_cap_test');
+        expect(nodeStatus.containsKey('themeMode'), isFalse);
+
+        for (final call in const [
+          ('host.getPreferences', <String, dynamic>{}),
+          ('host.getWallpaper', <String, dynamic>{}),
+          ('host.updatePreferences', <String, dynamic>{'themeMode': 'light'}),
+        ]) {
+          await expectLater(
+            dispatcher.dispatch(BigInt.from(903), call.$1, call.$2),
+            throwsA(isA<HostRpcException>()),
+          );
+        }
       },
     );
   });

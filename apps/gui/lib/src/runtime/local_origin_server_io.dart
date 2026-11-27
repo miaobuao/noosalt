@@ -13,7 +13,7 @@ import 'host_http_proxy_stub.dart';
 const String noosaltFrameMime = 'application/x-noosalt-frame';
 const String _capNetHttp = 'com.noosalt.net@1:http';
 const String _capCompositor = 'com.noosalt.compositor@1';
-const String _capHostSettingsRead = 'com.noosalt.host.settings@1:read';
+const String _capHostPreferencesRead = 'com.noosalt.host.preferences@1:read';
 const int _wallpaperHttpChunkBytes = 1024 * 1024;
 const String _bootEntryPrefix = '/_noosalt_boot_';
 
@@ -771,7 +771,7 @@ class LocalOriginServer {
       return;
     }
     if (!process.capabilities.contains(_capCompositor) &&
-        !process.capabilities.contains(_capHostSettingsRead)) {
+        !process.capabilities.contains(_capHostPreferencesRead)) {
       await _sendStatus(req.response, HttpStatus.forbidden, 'permission denied');
       return;
     }

@@ -25,8 +25,9 @@ const String capMembersRead = 'com.noosalt.members@1:read';
 const String capMembersManage = 'com.noosalt.members@1:manage';
 const String capSpacesRead = 'com.noosalt.spaces@1:read';
 const String capNetHttp = 'com.noosalt.net@1:http';
-const String capHostSettingsRead = 'com.noosalt.host.settings@1:read';
-const String capHostSettingsWrite = 'com.noosalt.host.settings@1:write';
+const String capHostPreferencesRead = 'com.noosalt.host.preferences@1:read';
+const String capHostPreferencesWrite = 'com.noosalt.host.preferences@1:write';
+const String capHostNodeRead = 'com.noosalt.host.node@1:read';
 const String capHostSecurityAction = 'com.noosalt.host.security@1:invoke';
 
 class HostRpcException implements Exception {
@@ -1699,7 +1700,7 @@ class HostRpcDispatcher {
 
       case 'sys.setWallpaper':
         if (!targetApp.capabilities.contains(capIntentSetWallpaper) &&
-            !targetApp.capabilities.contains(capHostSettingsWrite)) {
+            !targetApp.capabilities.contains(capHostPreferencesWrite)) {
           throw const HostRpcException(
             ClientErrorCodeDto.permissionDenied,
             'permission denied: $capIntentSetWallpaper required',
@@ -2740,13 +2741,8 @@ class HostRpcDispatcher {
           'controlHex': actionRes.controlHex,
         };
 
-      case 'host.getSettingsState':
-        _requireCapability(targetApp, capHostSettingsRead);
-        if (params['refreshDevices'] == true) {
-          await controller.refreshDevices();
-        }
-        final activeAcct = controller.activeAccount;
-        final status = controller.status;
+      case 'host.getPreferences':
+        _requireCapability(targetApp, capHostPreferencesRead);
         final prefs = controller.preferences;
         final wallpaper = await controller.hostGetWallpaperInfo(
           callerPid: pid,
@@ -2801,6 +2797,16 @@ class HostRpcDispatcher {
           'wallpaper': wallpaperInfoToWireMap(wallpaper),
           'viewportWidth': viewportWidth,
           'viewportHeight': viewportHeight,
+        };
+
+      case 'host.getNodeStatus':
+        _requireCapability(targetApp, capHostNodeRead);
+        if (params['refreshDevices'] == true) {
+          await controller.refreshDevices();
+        }
+        final activeAcct = controller.activeAccount;
+        final status = controller.status;
+        return <String, Object?>{
           'accountLabel': activeAcct?.label,
           'userHex': status?.userHex ?? activeAcct?.effectiveUserHex,
           'localAccountCount': controller.accounts.length,
@@ -2826,7 +2832,7 @@ class HostRpcDispatcher {
         };
 
       case 'host.updatePreferences':
-        _requireCapability(targetApp, capHostSettingsWrite);
+        _requireCapability(targetApp, capHostPreferencesWrite);
         ClientThemeModeDto? nextTheme;
         if (params.containsKey('themeMode') && params['themeMode'] != null) {
           nextTheme = switch (params['themeMode'].toString()) {
@@ -2977,11 +2983,11 @@ class HostRpcDispatcher {
         };
 
       case 'host.getWallpaper':
-        if (!targetApp.capabilities.contains(capHostSettingsRead) &&
+        if (!targetApp.capabilities.contains(capHostPreferencesRead) &&
             !targetApp.capabilities.contains(capCompositor)) {
           throw const HostRpcException(
             ClientErrorCodeDto.permissionDenied,
-            'permission denied: $capHostSettingsRead or $capCompositor required',
+            'permission denied: $capHostPreferencesRead or $capCompositor required',
           );
         }
         final wpInfo = await controller.hostGetWallpaperInfo(
@@ -2996,11 +3002,11 @@ class HostRpcDispatcher {
         };
 
       case 'host.readWallpaperRange':
-        if (!targetApp.capabilities.contains(capHostSettingsRead) &&
+        if (!targetApp.capabilities.contains(capHostPreferencesRead) &&
             !targetApp.capabilities.contains(capCompositor)) {
           throw const HostRpcException(
             ClientErrorCodeDto.permissionDenied,
-            'permission denied: $capHostSettingsRead or $capCompositor required',
+            'permission denied: $capHostPreferencesRead or $capCompositor required',
           );
         }
         final wpOffset =
@@ -3022,7 +3028,7 @@ class HostRpcDispatcher {
         };
 
       case 'host.setWallpaperBytes':
-        _requireCapability(targetApp, capHostSettingsWrite);
+        _requireCapability(targetApp, capHostPreferencesWrite);
         final wpFileName = _requireNonEmptyString(params, 'fileName');
         final wpBytes = _extractBytesParam(params);
         final savedWp = await controller.hostSetWallpaperBytes(
@@ -3039,7 +3045,7 @@ class HostRpcDispatcher {
         };
 
       case 'host.clearWallpaper':
-        _requireCapability(targetApp, capHostSettingsWrite);
+        _requireCapability(targetApp, capHostPreferencesWrite);
         await controller.hostClearWallpaper(callerPid: pid, nodeId: nodeId);
         return null;
 

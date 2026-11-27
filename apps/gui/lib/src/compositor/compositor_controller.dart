@@ -3,6 +3,11 @@ import 'dart:async';
 import '../host/trusted_host_gateway.dart';
 import 'compositor_state.dart';
 
+const String _capWm = 'com.noosalt.wm@1';
+const String _capCompositor = 'com.noosalt.compositor@1';
+const String _capSpacesRead = 'com.noosalt.spaces@1:read';
+const String _capMediaMicrophone = 'com.noosalt.media@1:microphone';
+
 /// Platform-agnostic Stage transport hooks implemented by
 /// `compositor_stage_io.dart` (single native WebView + per-PID loopback origins)
 /// and `compositor_stage_web.dart` (flat opaque `srcdoc` iframes + upward MessageChannel).
@@ -282,8 +287,7 @@ class CompositorController {
         _lastSpacesWireJson = sig;
         for (final entry in _processesByPid.entries) {
           final proc = entry.value;
-          if (proc.pid == _workbenchProc?.pid ||
-              proc.capabilities.contains('com.noosalt.spaces@1:read')) {
+          if (proc.capabilities.contains(_capSpacesRead)) {
             backend.pushProcessEvent(entry.key, 'spaces-changed', <String, Object?>{
               'spaces': wireSpaces,
             });
@@ -660,15 +664,15 @@ class CompositorController {
 
     switch (method) {
       case 'compositor.getViewport':
-        _ensureWorkbenchCaller(callerPid);
+        _ensureWorkbenchCapability(callerPid, _capCompositor);
         return currentViewportWire();
 
       case 'compositor.commitFrame':
-        _ensureWorkbenchCaller(callerPid);
+        _ensureWorkbenchCapability(callerPid, _capCompositor);
         return _handleCommitFrame(params);
 
       case 'compositor.registerGlobalShortcuts':
-        _ensureWorkbenchCaller(callerPid);
+        _ensureWorkbenchCapability(callerPid, _capCompositor);
         final raw = params['shortcuts'];
         final list = <Map<String, Object?>>[
           const <String, Object?>{'id': 'escape', 'key': 'Escape'},
@@ -684,25 +688,25 @@ class CompositorController {
         return null;
 
       case 'compositor.setCanHandleBack':
-        _ensureWorkbenchCaller(callerPid);
+        _ensureWorkbenchCapability(callerPid, _capCompositor);
         state.setWorkbenchCanHandleBack(params['canHandle'] == true);
         return null;
 
       case 'wm.snapshot':
-        _ensureWorkbenchCaller(callerPid);
+        _ensureWorkbenchCapability(callerPid, _capWm);
         return _handleWmSnapshot(callerPid);
 
       case 'wm.launch':
-        _ensureWorkbenchCaller(callerPid);
+        _ensureWorkbenchCapability(callerPid, _capWm);
         return _handleWmLaunch(callerPid, params);
 
       case 'wm.close':
-        _ensureWorkbenchCaller(callerPid);
+        _ensureWorkbenchCapability(callerPid, _capWm);
         await _handleWmClose(callerPid, params);
         return null;
 
       case 'wm.resume':
-        _ensureWorkbenchCaller(callerPid);
+        _ensureWorkbenchCapability(callerPid, _capWm);
         return _handleWmResume(callerPid, params);
 
       case 'spaces.list':
@@ -713,7 +717,8 @@ class CompositorController {
         final spaceHex = params['spaceHex']?.toString();
         if (spaceHex != null &&
             spaceHex.isNotEmpty &&
-            callerPid == _workbenchProc?.pid) {
+            callerPid == _workbenchProc?.pid &&
+            proc.capabilities.contains(_capWm)) {
           return gateway.listInstalledInDomain(
             workbenchPid: callerPid,
             domainHex: spaceHex,
@@ -749,15 +754,15 @@ class CompositorController {
         return null;
 
       case 'media.startAudioCapture':
-        _ensureProcessCapability(callerPid, 'com.noosalt.media@1:microphone');
+        _ensureProcessCapability(callerPid, _capMediaMicrophone);
         return backend.startAudioCapture(pid: callerPid);
 
       case 'media.stopAudioCapture':
-        _ensureProcessCapability(callerPid, 'com.noosalt.media@1:microphone');
+        _ensureProcessCapability(callerPid, _capMediaMicrophone);
         return backend.stopAudioCapture(pid: callerPid);
 
       case 'media.cancelAudioCapture':
-        _ensureProcessCapability(callerPid, 'com.noosalt.media@1:microphone');
+        _ensureProcessCapability(callerPid, _capMediaMicrophone);
         await backend.cancelAudioCapture(pid: callerPid);
         return null;
 
@@ -789,11 +794,18 @@ class CompositorController {
     }
   }
 
-  void _ensureWorkbenchCaller(int callerPid) {
-    if (_workbenchProc == null || callerPid != _workbenchProc!.pid) {
+  void _ensureWorkbenchCapability(int callerPid, String capability) {
+    final wb = _workbenchProc;
+    if (wb == null || callerPid != wb.pid) {
       throw const CompositorRpcError(
         'PermissionDenied',
         'capability restricted to active session workbench',
+      );
+    }
+    if (!wb.capabilities.contains(capability)) {
+      throw CompositorRpcError(
+        'PermissionDenied',
+        'capability $capability is required',
       );
     }
   }

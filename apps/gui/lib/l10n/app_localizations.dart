@@ -2204,17 +2204,23 @@ abstract class AppLocalizations {
   /// **'Send outbound HTTP requests via Host proxy'**
   String get capNetHttp;
 
-  /// No description provided for @capHostSettingsRead.
+  /// No description provided for @capHostPreferencesRead.
   ///
   /// In en, this message translates to:
-  /// **'Read client settings, devices, and node status'**
-  String get capHostSettingsRead;
+  /// **'Read client appearance, language, and wallpaper preferences'**
+  String get capHostPreferencesRead;
 
-  /// No description provided for @capHostSettingsWrite.
+  /// No description provided for @capHostPreferencesWrite.
   ///
   /// In en, this message translates to:
-  /// **'Update client theme and display language'**
-  String get capHostSettingsWrite;
+  /// **'Update client appearance, language, and wallpaper preferences'**
+  String get capHostPreferencesWrite;
+
+  /// No description provided for @capHostNodeRead.
+  ///
+  /// In en, this message translates to:
+  /// **'Read local account summary, paired devices, and node details'**
+  String get capHostNodeRead;
 
   /// No description provided for @capHostSecurityAction.
   ///

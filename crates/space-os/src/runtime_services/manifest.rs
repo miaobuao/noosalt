@@ -50,8 +50,9 @@ pub const CAP_MEMBERS_MANAGE: &str = "com.noosalt.members@1:manage";
 pub const CAP_NET_HTTP: &str = "com.noosalt.net@1:http";
 pub const CAP_MEDIA_MICROPHONE: &str = "com.noosalt.media@1:microphone";
 pub const CAP_ACTIONS_INVOKE: &str = "com.noosalt.actions@1:invoke";
-pub const CAP_HOST_SETTINGS_READ: &str = "com.noosalt.host.settings@1:read";
-pub const CAP_HOST_SETTINGS_WRITE: &str = "com.noosalt.host.settings@1:write";
+pub const CAP_HOST_PREFERENCES_READ: &str = "com.noosalt.host.preferences@1:read";
+pub const CAP_HOST_PREFERENCES_WRITE: &str = "com.noosalt.host.preferences@1:write";
+pub const CAP_HOST_NODE_READ: &str = "com.noosalt.host.node@1:read";
 pub const CAP_HOST_SECURITY_ACTION: &str = "com.noosalt.host.security@1:invoke";
 
 // General `/srv` bus services & capabilities (zero single-app privileged services):
@@ -297,8 +298,9 @@ pub fn capability_tier(id: &str) -> Option<CapabilityTier> {
         | CAP_SPACES_MOUNT_APPS
         | CAP_SPACES_MOUNT_OWN_DATA
         | CAP_ACTIONS_INVOKE
-        | CAP_HOST_SETTINGS_READ
-        | CAP_HOST_SETTINGS_WRITE
+        | CAP_HOST_PREFERENCES_READ
+        | CAP_HOST_PREFERENCES_WRITE
+        | CAP_HOST_NODE_READ
         | CAP_HOST_SECURITY_ACTION
         | CAP_SERVICE_BACKGROUND => Some(CapabilityTier::Tier2),
         _ => None,
@@ -350,8 +352,9 @@ fn is_ui_or_control_plane_capability(id: &str) -> bool {
             | CAP_INTENT_SAVE_AS
             | CAP_INTENT_SET_WALLPAPER
             | CAP_MEDIA_MICROPHONE
-            | CAP_HOST_SETTINGS_READ
-            | CAP_HOST_SETTINGS_WRITE
+            | CAP_HOST_PREFERENCES_READ
+            | CAP_HOST_PREFERENCES_WRITE
+            | CAP_HOST_NODE_READ
             | CAP_HOST_SECURITY_ACTION
     )
 }

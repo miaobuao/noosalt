@@ -2723,7 +2723,7 @@ void main() {
       );
       expect(body, videoPayload.sublist(100, 200));
 
-      // 4. Unauthorized child process (without CAP_COMPOSITOR / CAP_HOST_SETTINGS_READ) gets 403.
+      // 4. Unauthorized child process (without CAP_COMPOSITOR / CAP_HOST_PREFERENCES_READ) gets 403.
       final deniedReq = await client.getUrl(
         Uri.parse('http://localhost:${filesServer.port}/_noosalt/wallpaper/$rev'),
       );
