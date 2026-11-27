@@ -48,7 +48,7 @@ export function Breadcrumbs(props: BreadcrumbsProps) {
 
   return (
     <nav
-      class="ml-[-8px] flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden max-[540px]:order-1 max-[540px]:ml-[-6px]"
+      class="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       id="breadcrumbs"
       aria-label={props.ariaLabel}
     >
@@ -61,7 +61,7 @@ export function Breadcrumbs(props: BreadcrumbsProps) {
             <button
               type="button"
               class={cn(
-                "shrink-0 rounded-ns-xs border-0 bg-transparent px-2 py-[5px] font-[inherit] text-[14px] whitespace-nowrap max-[540px]:px-1.5",
+                "shrink-0 rounded-ns-xs border-0 bg-transparent px-1.5 py-[5px] font-[inherit] text-[14px] whitespace-nowrap",
                 c.current
                   ? "cursor-default font-semibold text-ns-ink"
                   : "cursor-pointer font-medium text-ns-muted hover:bg-ns-surface-container hover:text-ns-ink",

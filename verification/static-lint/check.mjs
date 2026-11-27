@@ -1203,6 +1203,7 @@ export function runAllStaticLintChecks(repoRoot = root) {
   const forbiddenLegacyFiles = [
     'crates/space-os/src/runtime_services/personal.rs',
     'crates/sys-apps/frontend/apps/com.noosalt.workbench/src/components/CompanionSlot.tsx',
+    'apps/gui/lib/src/ui/screens/settings_screen.dart',
   ].filter((rel) => existsSync(join(repoRoot, rel)));
 
   const allErrors = [

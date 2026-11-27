@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import type { InstanceRecord, PackageSummary, SpaceStatusSummary } from "@noosalt/sdk";
 import { AppIcon, SearchIcon, matchFuzzyFields, cn } from "@noosalt/ui";
 import type { WorkbenchDict } from "../locales";
@@ -7,22 +7,22 @@ export interface QuickSwitcherProps {
   open: boolean;
   dict: WorkbenchDict;
   spaces: SpaceStatusSummary[];
-  apps: PackageSummary[];
+  globalApps: PackageSummary[];
+  spaceAppsByDomain: Record<string, PackageSummary[]>;
   instances: InstanceRecord[];
-  onSelectSpace: (spaceHex: string) => void;
-  onLaunchApp: (appId: string) => void;
+  onLaunchApp: (appId: string, spaceHex: string | null) => void;
   onFocusInstance: (inst: InstanceRecord) => void;
   onClose: () => void;
 }
 
 type SwitcherItem =
-  | { kind: "space"; id: string; label: string; subtitle: string; spaceHex: string }
   | {
       kind: "app";
       id: string;
       label: string;
       subtitle: string;
       appId: string;
+      spaceHex: string | null;
       iconDataUrl?: string | null;
     }
   | {
@@ -44,61 +44,93 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
       setQuery("");
       setSelectedIndex(0);
       queueMicrotask(() => inputRef?.focus());
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          props.onClose();
+        }
+      };
+      window.addEventListener("keydown", onKey);
+      onCleanup(() => window.removeEventListener("keydown", onKey));
     }
+  });
+
+  const spacesByHex = createMemo(() => {
+    const map = new Map<string, SpaceStatusSummary>();
+    for (const s of props.spaces) map.set(s.spaceHex.toLowerCase(), s);
+    return map;
   });
 
   const items = createMemo<SwitcherItem[]>(() => {
     const all: SwitcherItem[] = [];
     for (const inst of props.instances) {
+      const space =
+        inst.domainKind === "space"
+          ? spacesByHex().get(inst.domainId.toLowerCase())
+          : undefined;
       all.push({
         kind: "instance",
         id: `inst:${inst.instanceId}`,
         label: inst.activeTarget?.name ? `${inst.name} — ${inst.activeTarget.name}` : inst.name,
-        subtitle: props.dict.openWindows,
+        subtitle: space ? `${props.dict.openWindows} · ${space.name}` : props.dict.openWindows,
         iconDataUrl: inst.iconDataUrl,
         instance: inst,
       });
     }
-    for (const app of props.apps) {
+    for (const app of props.globalApps) {
       all.push({
         kind: "app",
-        id: `app:${app.appId}`,
+        id: `global:${app.appId}`,
         label: app.name,
-        subtitle: props.dict.apps,
+        subtitle: props.dict.systemGlobalGroup,
         appId: app.appId,
+        spaceHex: null,
         iconDataUrl: app.iconDataUrl,
       });
     }
     for (const space of props.spaces) {
-      all.push({
-        kind: "space",
-        id: `space:${space.spaceHex}`,
-        label: space.name,
-        subtitle: props.dict.spaces,
-        spaceHex: space.spaceHex,
-      });
+      const seen = new Set<string>();
+      for (const app of props.spaceAppsByDomain[space.spaceHex] ?? []) {
+        if (
+          app.appId === "com.noosalt.workbench" ||
+          app.scope === "home" ||
+          (space.isPersonal && app.appId === "com.noosalt.members") ||
+          seen.has(app.appId)
+        ) {
+          continue;
+        }
+        seen.add(app.appId);
+        all.push({
+          kind: "app",
+          id: `space:${space.spaceHex}:${app.appId}`,
+          label: app.name,
+          subtitle: space.name,
+          appId: app.appId,
+          spaceHex: space.spaceHex,
+          iconDataUrl: app.iconDataUrl,
+        });
+      }
     }
+
     const q = query().trim();
-    if (!q) return all.slice(0, 20);
+    if (!q) return all.slice(0, 24);
     return all
       .map((item) => ({
         item,
         match: matchFuzzyFields(q, [
           { text: item.label, weight: 20 },
-          { text: item.subtitle, weight: 0 },
+          { text: item.subtitle, weight: 8 },
         ]),
       }))
       .filter((entry) => entry.match !== null)
       .sort((a, b) => (b.match?.score ?? 0) - (a.match?.score ?? 0))
-      .slice(0, 20)
+      .slice(0, 24)
       .map((entry) => entry.item);
   });
 
   function activate(item: SwitcherItem) {
-    if (item.kind === "space") {
-      props.onSelectSpace(item.spaceHex);
-    } else if (item.kind === "app") {
-      props.onLaunchApp(item.appId);
+    if (item.kind === "app") {
+      props.onLaunchApp(item.appId, item.spaceHex);
     } else {
       props.onFocusInstance(item.instance);
     }
@@ -176,22 +208,14 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
                     onClick={() => activate(item)}
                   >
                     <span class="flex min-w-0 items-center gap-2.5">
-                      <Show when={item.kind !== "space"}>
-                        <AppIcon
-                          appId={
-                            item.kind === "app"
-                              ? item.appId
-                              : item.kind === "instance"
-                                ? item.instance.appId
-                                : "com.noosalt.workbench"
-                          }
-                          iconDataUrl={item.kind === "space" ? null : item.iconDataUrl}
-                          size={18}
-                        />
-                      </Show>
+                      <AppIcon
+                        appId={item.kind === "app" ? item.appId : item.instance.appId}
+                        iconDataUrl={item.iconDataUrl}
+                        size={18}
+                      />
                       <span class="truncate font-medium">{item.label}</span>
                     </span>
-                    <span class="shrink-0 text-xs text-[var(--ns-text-muted,#64748b)]">
+                    <span class="shrink-0 text-xs text-[var(--ns-muted)]">
                       {item.subtitle}
                     </span>
                   </button>

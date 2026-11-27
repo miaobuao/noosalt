@@ -2,6 +2,8 @@ export const filesEn = {
   root: "Root",
   places: "Places",
   spacesSection: "Spaces",
+  newSpace: "New Space",
+  joinSpace: "Join Space",
   pinnedSection: "Pinned",
   personalBadge: "Personal",
   readOnlyBadge: "Read-only",

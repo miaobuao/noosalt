@@ -16,11 +16,11 @@ import {
   type SurfaceFrameSpec,
 } from "@noosalt/sdk";
 import { useLocale, useNoosaltEnv } from "@noosalt/sdk-solid";
-import { MobileSpaceHome } from "./components/MobileSpaceHome";
+import { AppDock } from "./components/AppDock";
+import { AppDrawer } from "./components/AppDrawer";
 import { PinnedPane } from "./components/PinnedPane";
 import { QuickSwitcher } from "./components/QuickSwitcher";
-import { SpaceFrame } from "./components/SpaceFrame";
-import { SpaceSidebar } from "./components/SpaceSidebar";
+import { WorkspaceCanvas } from "./components/WorkspaceCanvas";
 import {
   closeSurface,
   compactPopBack,
@@ -54,23 +54,28 @@ import type {
 import { getWorkbenchDict } from "./locales";
 import {
   applyPrefsToSpaces,
+  dockPinKey,
   emptyWorkbenchPrefsDocument,
   loadAndReconcileWorkbenchPrefs,
   mergeWorkbenchPrefsDocuments,
+  moveDockPinInPrefs,
   moveSpaceInOrder,
   mutateWorkbenchPrefsDocument,
+  pinToDockInPrefs,
+  resolveEffectiveDockPins,
   setSpaceAliasInPrefs,
   setSpaceOrderInPrefs,
+  unpinFromDockInPrefs,
+  type DockPinSpec,
   type WorkbenchPrefsDocument,
 } from "./storage/workbenchPrefs";
 
 const LAYOUT_STORE_PATH = "/var/workbench-layout.json";
+const GLOBAL_WORKSPACE_ID = "global";
 
 interface PersistedWorkbenchLayout {
-  activeSpaceHex: string | null;
-  sidebarCollapsed: boolean;
   pinnedPane: GlobalPinnedPaneState;
-  spaces: Record<string, SpaceWorkspaceState>;
+  workspace: SpaceWorkspaceState;
 }
 
 function defaultViewport(): CompositorViewportInfo {
@@ -105,6 +110,11 @@ export default function App() {
     emptyWorkbenchPrefsDocument(),
   );
   const spaces = createMemo(() => applyPrefsToSpaces(rawSpaces(), workbenchPrefs()));
+  const spacesByHex = createMemo(() => {
+    const map = new Map<string, SpaceStatusSummary>();
+    for (const s of spaces()) map.set(s.spaceHex.toLowerCase(), s);
+    return map;
+  });
   const aliasedSpaceHexes = createMemo(() => {
     const set = new Set<string>();
     for (const a of workbenchPrefs().aliases) {
@@ -112,22 +122,19 @@ export default function App() {
     }
     return set;
   });
-  const [spaceMenuOpen, setSpaceMenuOpen] = createSignal(false);
-  const [activeSpaceHex, setActiveSpaceHex] = createSignal<string | null>(null);
+  const effectiveDockPins = createMemo(() => resolveEffectiveDockPins(workbenchPrefs()));
+
   const [spaceAppsByDomain, setSpaceAppsByDomain] = createSignal<
     Record<string, PackageSummary[]>
   >({});
   const [instancesById, setInstancesById] = createSignal<Map<string, InstanceRecord>>(new Map());
-  const [workspaces, setWorkspaces] = createSignal<Record<string, SpaceWorkspaceState>>({});
+  const [workspace, setWorkspace] = createSignal<SpaceWorkspaceState>(
+    createEmptySpaceState(GLOBAL_WORKSPACE_ID),
+  );
   const [pinnedPane, setPinnedPane] = createSignal<GlobalPinnedPaneState>(createEmptyPinnedPane());
 
-  const [sidebarCollapsed, setSidebarCollapsed] = createSignal(false);
-  const [sidebarManualOverride, setSidebarManualOverride] = createSignal<boolean | null>(null);
-  const effectiveSidebarCollapsed = createMemo(() => {
-    const manual = sidebarManualOverride();
-    if (manual !== null) return manual;
-    return viewport().width < 960 || sidebarCollapsed();
-  });
+  const [appDrawerOpen, setAppDrawerOpen] = createSignal(false);
+  const [dockMenuOpen, setDockMenuOpen] = createSignal(false);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = createSignal(false);
   const [dragActive, setDragActive] = createSignal(false);
   const [activeTarget, setActiveTarget] = createSignal<SurfaceId | "workbench" | "host" | null>(
@@ -156,6 +163,10 @@ export default function App() {
     () => viewport().formFactor === "mobile" || Boolean(env().compactHost),
   );
 
+  const personalSpaceHex = createMemo(
+    () => spaces().find((s) => s.isPersonal)?.spaceHex ?? spaces()[0]?.spaceHex ?? null,
+  );
+
   const instancesBySurface = createMemo(() => {
     const map = new Map<SurfaceId, InstanceRecord>();
     for (const inst of instancesById().values()) {
@@ -164,58 +175,30 @@ export default function App() {
     return map;
   });
 
-  const activeSpace = createMemo(
-    () => spaces().find((s) => s.spaceHex === activeSpaceHex()) ?? null,
+  const windowInstances = createMemo(() =>
+    Array.from(instancesById().values()).filter((inst) => inst.role === "window"),
   );
 
-  const activeWorkspace = createMemo<SpaceWorkspaceState>(() => {
-    const hex = activeSpaceHex();
-    if (!hex) return createEmptySpaceState("");
-    return workspaces()[hex] ?? createEmptySpaceState(hex);
-  });
-
-  const activeSpaceApps = createMemo(() => {
-    const hex = activeSpaceHex();
-    if (!hex) return [];
+  const globalApps = createMemo(() => {
     const seen = new Set<string>();
-    const list: PackageSummary[] = [];
-    for (const pkg of spaceAppsByDomain()[hex] ?? []) {
-      if (!isLaunchableApp(pkg) || seen.has(pkg.appId)) continue;
-      seen.add(pkg.appId);
-      list.push(pkg);
-    }
-    return list;
-  });
-
-  const activeSpaceInstances = createMemo(() => {
-    const hex = activeSpaceHex();
-    if (!hex) return [];
-    const pinnedSet = new Set(pinnedPane().tabs);
-    const list: InstanceRecord[] = [];
-    for (const inst of instancesById().values()) {
-      if (inst.role !== "window") continue;
-      if (compact()) {
-        // Compact mode converges active Space instances and cross-space/pinned instances.
-        if (
-          inst.domainId === hex ||
-          inst.domainKind === "home" ||
-          pinnedSet.has(inst.surfaceId)
-        ) {
-          list.push(inst);
-        }
-      } else if (
-        !pinnedSet.has(inst.surfaceId) &&
-        (inst.domainId === hex ||
-          findLeafContainingSurface(activeWorkspace().root, inst.surfaceId) !== null)
-      ) {
-        list.push(inst);
+    const out: PackageSummary[] = [];
+    const byDomain = spaceAppsByDomain();
+    const order = [
+      ...(personalSpaceHex() ? [personalSpaceHex()!] : []),
+      ...Object.keys(byDomain),
+    ];
+    for (const hex of order) {
+      for (const pkg of byDomain[hex] ?? []) {
+        if (!isLaunchableApp(pkg) || pkg.scope !== "home" || seen.has(pkg.appId)) continue;
+        seen.add(pkg.appId);
+        out.push(pkg);
       }
     }
-    return list;
+    return out;
   });
 
   const compactActiveSurfaceId = createMemo<SurfaceId | null>(() => {
-    const ws = activeWorkspace();
+    const ws = workspace();
     if (!ws.activeNavEntryId) return null;
     const entry = ws.navStack.find((e) => e.entryId === ws.activeNavEntryId);
     return entry?.surfaceId ?? null;
@@ -227,7 +210,7 @@ export default function App() {
     if (target && target !== "workbench" && target !== "host") {
       return target;
     }
-    const ws = activeWorkspace();
+    const ws = workspace();
     const mruLeaf = ws.leafMru[0];
     if (mruLeaf) {
       const proj = projectDesktopLayout(ws, netRect());
@@ -246,10 +229,8 @@ export default function App() {
     persistTimer = window.setTimeout(() => {
       persistTimer = null;
       const payload: PersistedWorkbenchLayout = {
-        activeSpaceHex: activeSpaceHex(),
-        sidebarCollapsed: sidebarCollapsed(),
         pinnedPane: pinnedPane(),
-        spaces: workspaces(),
+        workspace: workspace(),
       };
       api.vfs
         .writeText(LAYOUT_STORE_PATH, JSON.stringify(payload))
@@ -258,34 +239,22 @@ export default function App() {
   }
 
   function updateWorkspace(
-    spaceHex: string,
     updater: (cur: SpaceWorkspaceState) => SpaceWorkspaceState,
   ): void {
-    setWorkspaces((prev) => {
-      const cur = prev[spaceHex] ?? createEmptySpaceState(spaceHex);
-      const next = updater(cur);
-      if (next === cur) return prev;
-      return { ...prev, [spaceHex]: next };
+    setWorkspace((prev) => {
+      const next = updater(prev);
+      return next === prev ? prev : next;
     });
     schedulePersist();
     scheduleFrameCommit();
   }
 
-  function removeSurfaceFromAllWorkspaces(surfaceId: SurfaceId): void {
-    setWorkspaces((prev) => {
-      let changed = false;
-      const next: Record<string, SpaceWorkspaceState> = {};
-      for (const [hex, ws] of Object.entries(prev)) {
-        const hasInTree = findLeafContainingSurface(ws.root, surfaceId) !== null;
-        const hasInNav = ws.navStack.some((e) => e.surfaceId === surfaceId);
-        if (hasInTree || hasInNav) {
-          next[hex] = closeSurface(ws, surfaceId, compact()).state;
-          changed = true;
-        } else {
-          next[hex] = ws;
-        }
-      }
-      return changed ? next : prev;
+  function removeSurfaceFromWorkspace(surfaceId: SurfaceId): void {
+    setWorkspace((prev) => {
+      const hasInTree = findLeafContainingSurface(prev.root, surfaceId) !== null;
+      const hasInNav = prev.navStack.some((e) => e.surfaceId === surfaceId);
+      if (!hasInTree && !hasInNav) return prev;
+      return closeSurface(prev, surfaceId, compact()).state;
     });
   }
 
@@ -349,7 +318,7 @@ export default function App() {
     const specs: SurfaceFrameSpec[] = [];
     const seen = new Set<SurfaceId>();
     const bySurface = instancesBySurface();
-    const isOverlayBlocking = quickSwitcherOpen();
+    const isOverlayBlocking = quickSwitcherOpen() || appDrawerOpen();
 
     if (compact()) {
       const activeSid = compactActiveSurfaceId();
@@ -375,7 +344,7 @@ export default function App() {
         }
       }
     } else {
-      const ws = activeWorkspace();
+      const ws = workspace();
       const proj = projectDesktopLayout(ws, netRect());
       let z = 10;
       for (const item of proj.visibleLeaves) {
@@ -451,7 +420,7 @@ export default function App() {
       }
     }
 
-    const isMenu = quickSwitcherOpen() || spaceMenuOpen();
+    const isMenu = quickSwitcherOpen() || appDrawerOpen() || dockMenuOpen();
     const isDrag = dragActive();
     let overlaySession: OverlaySession | null = null;
     if (isMenu) {
@@ -488,6 +457,12 @@ export default function App() {
         activeOverlaySession = null;
       }
       if (isNoosaltError(err, "StaleFocusGrant") || isNoosaltError(err, "InvalidInput")) {
+        if (overlaySession) {
+          setQuickSwitcherOpen(false);
+          setAppDrawerOpen(false);
+          setDockMenuOpen(false);
+          setDragActive(false);
+        }
         const retryCommit: CompositorFrameCommit = {
           ...commit,
           revision: ++frameRevision,
@@ -542,13 +517,28 @@ export default function App() {
     });
   }
 
-  async function refreshPackagesForSpace(spaceHex: string): Promise<void> {
-    try {
-      const list = await api.pkg.listInstalled({ spaceHex });
-      setSpaceAppsByDomain((prev) => ({ ...prev, [spaceHex]: list }));
-    } catch {
-      // Ignore transient refresh failures.
-    }
+  async function refreshPackagesForSpaces(targetSpaces: readonly SpaceStatusSummary[]): Promise<void> {
+    if (targetSpaces.length === 0) return;
+    const results = await Promise.all(
+      targetSpaces.map(async (sp) => {
+        try {
+          const list = await api.pkg.listInstalled({ spaceHex: sp.spaceHex });
+          return [sp.spaceHex, list] as const;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    setSpaceAppsByDomain((prev) => {
+      let changed = false;
+      const next: Record<string, PackageSummary[]> = { ...prev };
+      for (const entry of results) {
+        if (!entry) continue;
+        next[entry[0]] = entry[1];
+        changed = true;
+      }
+      return changed ? next : prev;
+    });
   }
 
   async function refreshWorkbenchPrefs(): Promise<void> {
@@ -583,20 +573,33 @@ export default function App() {
     enqueuePrefsMutation((cur) => setSpaceAliasInPrefs(cur, spaceHex, alias));
   }
 
+  function handlePinToDock(pin: DockPinSpec): void {
+    enqueuePrefsMutation((cur) => pinToDockInPrefs(cur, pin));
+  }
+
+  function handleUnpinFromDock(pin: DockPinSpec): void {
+    enqueuePrefsMutation((cur) => unpinFromDockInPrefs(cur, pin));
+  }
+
+  function handleMoveDockPin(pin: DockPinSpec, delta: -1 | 1): void {
+    enqueuePrefsMutation((cur) => moveDockPinInPrefs(cur, pin, delta));
+  }
+
+  function handleToggleDockPin(pin: DockPinSpec): void {
+    const key = dockPinKey(pin);
+    const exists = effectiveDockPins().some((p) => dockPinKey(p) === key);
+    if (exists) {
+      handleUnpinFromDock(pin);
+    } else {
+      handlePinToDock(pin);
+    }
+  }
+
   async function refreshSpaces(): Promise<void> {
     try {
       const list = await api.spaces.list();
       setRawSpaces(list);
-      const curHex = activeSpaceHex();
-      if (!curHex || !list.some((s) => s.spaceHex === curHex)) {
-        const personal = list.find((s) => s.isPersonal) ?? list[0] ?? null;
-        if (personal) {
-          setActiveSpaceHex(personal.spaceHex);
-          void refreshPackagesForSpace(personal.spaceHex);
-        }
-      } else {
-        void refreshPackagesForSpace(curHex);
-      }
+      void refreshPackagesForSpaces(list);
     } catch {
       // Keep cached space list on transient failures.
     }
@@ -626,11 +629,6 @@ export default function App() {
     return netRect();
   }
 
-  function targetSpaceHexForInstance(inst: InstanceRecord): string | null {
-    if (inst.domainKind === "space") return inst.domainId;
-    return activeSpaceHex() ?? inst.domainId ?? spaces()[0]?.spaceHex ?? null;
-  }
-
   function syncActiveWindow(inst: InstanceRecord | null): void {
     pendingActiveWindowInst = inst;
   }
@@ -650,38 +648,32 @@ export default function App() {
     syncActiveWindow(inst);
 
     if (!compact() && (opts?.pin || isSurfacePinned(pinnedPane(), inst.surfaceId))) {
-      removeSurfaceFromAllWorkspaces(inst.surfaceId);
+      removeSurfaceFromWorkspace(inst.surfaceId);
       setPinnedPane((prev) => pinSurfaceToPane(prev, inst.surfaceId));
       schedulePersist();
     } else {
-      const destHex = targetSpaceHexForInstance(inst);
-      if (destHex) {
-        const canvasRect = liveCanvasRect();
-        updateWorkspace(destHex, (ws) => {
-          const origin = inst.launchOrigin;
-          if (opts?.forceSplit || (origin && origin.kind === "derived_open")) {
-            const srcSurfaceId =
-              origin && origin.kind === "derived_open"
-                ? origin.sourceSurfaceId
-                : activeSurfaceId();
-            const srcLeaf = srcSurfaceId
-              ? findLeafContainingSurface(ws.root, srcSurfaceId)
-              : null;
-            return planOpen(
-              ws,
-              srcLeaf?.id ?? null,
-              inst.surfaceId,
-              canvasRect,
-              compact(),
-              ws.activeNavEntryId ?? undefined,
-            );
-          }
-          return openInActiveLeaf(ws, inst.surfaceId);
-        });
-        if (inst.domainKind === "space" && destHex !== activeSpaceHex()) {
-          setActiveSpaceHex(destHex);
+      const canvasRect = liveCanvasRect();
+      updateWorkspace((ws) => {
+        const origin = inst.launchOrigin;
+        if (opts?.forceSplit || (origin && origin.kind === "derived_open")) {
+          const srcSurfaceId =
+            origin && origin.kind === "derived_open"
+              ? origin.sourceSurfaceId
+              : activeSurfaceId();
+          const srcLeaf = srcSurfaceId
+            ? findLeafContainingSurface(ws.root, srcSurfaceId)
+            : null;
+          return planOpen(
+            ws,
+            srcLeaf?.id ?? null,
+            inst.surfaceId,
+            canvasRect,
+            compact(),
+            ws.activeNavEntryId ?? undefined,
+          );
         }
-      }
+        return openInActiveLeaf(ws, inst.surfaceId);
+      });
     }
 
     if (grantId && typeof controlEpoch === "number") {
@@ -704,7 +696,7 @@ export default function App() {
     if (isSurfacePinned(pinnedPane(), surfaceId)) {
       setPinnedPane((prev) => unpinSurfaceFromPane(prev, surfaceId));
     }
-    removeSurfaceFromAllWorkspaces(surfaceId);
+    removeSurfaceFromWorkspace(surfaceId);
     schedulePersist();
     scheduleFrameCommit();
   }
@@ -745,11 +737,7 @@ export default function App() {
       if (!compact() && isSurfacePinned(pinnedPane(), ev.surfaceId)) {
         setPinnedPane((prev) => focusPinnedSurface(prev, ev.surfaceId));
       } else {
-        const destHex =
-          inst.domainKind === "space"
-            ? ev.domainId
-            : activeSpaceHex() ?? ev.domainId;
-        updateWorkspace(destHex, (ws) => {
+        updateWorkspace((ws) => {
           const srcLeaf =
             ev.origin.kind === "derived_open"
               ? findLeafContainingSurface(ws.root, ev.origin.sourceSurfaceId)
@@ -763,9 +751,6 @@ export default function App() {
             ws.activeNavEntryId ?? undefined,
           );
         });
-        if (inst.domainKind === "space" && destHex !== activeSpaceHex()) {
-          setActiveSpaceHex(destHex);
-        }
       }
       if (ev.grantId && typeof ev.controlEpoch === "number") {
         pendingFocusIntent = {
@@ -787,7 +772,7 @@ export default function App() {
       setActiveTarget(ev.activeTarget);
       if (
         ev.activeTarget === "workbench" &&
-        (spaceMenuOpen() || quickSwitcherOpen()) &&
+        (dockMenuOpen() || appDrawerOpen() || quickSwitcherOpen()) &&
         !activeOverlaySession
       ) {
         scheduleFrameCommit();
@@ -797,10 +782,7 @@ export default function App() {
       if (!compact() && isSurfacePinned(pinnedPane(), ev.surfaceId)) {
         setPinnedPane((prev) => focusPinnedSurface(prev, ev.surfaceId));
       } else {
-        const destHex = inst ? targetSpaceHexForInstance(inst) : activeSpaceHex();
-        if (destHex) {
-          updateWorkspace(destHex, (ws) => focusSurface(ws, ev.surfaceId));
-        }
+        updateWorkspace((ws) => focusSurface(ws, ev.surfaceId));
       }
       if (inst) syncActiveWindow(inst);
       pendingFocusIntent = {
@@ -813,33 +795,42 @@ export default function App() {
     } else if (ev.kind === "overlay_session_ended") {
       activeOverlaySession = null;
       setQuickSwitcherOpen(false);
-      setSpaceMenuOpen(false);
+      setAppDrawerOpen(false);
+      setDockMenuOpen(false);
       setDragActive(false);
       scheduleFrameCommit();
     } else if (ev.kind === "shortcut_triggered") {
       if (ev.shortcutId === "quick-switcher") {
-        setSpaceMenuOpen(false);
-        pendingOverlayGrantId = ev.grantId;
-        pendingFocusIntent = {
-          kind: "activate",
-          target: "workbench",
-          grantId: ev.grantId,
-          controlEpoch: ev.controlEpoch,
-        };
-        setQuickSwitcherOpen((prev) => !prev);
+        if (dragActive()) return;
+        const opening = !quickSwitcherOpen();
+        setDockMenuOpen(false);
+        setAppDrawerOpen(false);
+        if (opening) {
+          pendingOverlayGrantId = ev.grantId;
+          pendingFocusIntent = {
+            kind: "activate",
+            target: "workbench",
+            grantId: ev.grantId,
+            controlEpoch: ev.controlEpoch,
+          };
+        } else {
+          pendingOverlayGrantId = null;
+          pendingFocusIntent = { kind: "preserve" };
+        }
+        setQuickSwitcherOpen(opening);
         scheduleFrameCommit();
       } else if (ev.shortcutId === "close-active") {
         const sid = activeSurfaceId();
         if (sid) void handleCloseSurface(sid);
       }
     } else if (ev.kind === "system_back_triggered") {
-      const hex = activeSpaceHex();
-      if (quickSwitcherOpen() || spaceMenuOpen()) {
+      if (quickSwitcherOpen() || appDrawerOpen() || dockMenuOpen()) {
         setQuickSwitcherOpen(false);
-        setSpaceMenuOpen(false);
+        setAppDrawerOpen(false);
+        setDockMenuOpen(false);
         scheduleFrameCommit();
-      } else if (hex && compact()) {
-        updateWorkspace(hex, (ws) => compactPopBack(ws));
+      } else if (compact()) {
+        updateWorkspace((ws) => compactPopBack(ws));
       }
     } else if (ev.kind === "surface_crashed") {
       if (ev.instanceId) {
@@ -850,19 +841,40 @@ export default function App() {
 
   async function handleLaunchApp(
     appId: string,
+    spaceHex: string | null,
     opts?: { split?: boolean; pin?: boolean },
   ): Promise<void> {
-    const hex = activeSpaceHex();
-    if (!hex) return;
+    setAppDrawerOpen(false);
+    setDockMenuOpen(false);
+    setQuickSwitcherOpen(false);
+
+    const launchDomainHex = spaceHex ?? personalSpaceHex();
+    if (!launchDomainHex) return;
+
     if (!opts?.split && !opts?.pin) {
-      const existing = activeSpaceInstances().find((inst) => inst.appId === appId);
+      const normalizedSpaceHex = spaceHex ? spaceHex.toLowerCase() : null;
+      const existing = windowInstances().find((inst) => {
+        if (inst.appId !== appId) return false;
+        if (normalizedSpaceHex === null) {
+          return inst.domainKind === "home";
+        }
+        return (
+          inst.domainKind === "space" &&
+          inst.domainId.toLowerCase() === normalizedSpaceHex
+        );
+      });
       if (existing) {
         handleFocusSurface(existing.surfaceId);
         return;
       }
     }
+
     try {
-      const res = await api.wm.launch({ appId, domainHex: hex, focus: true });
+      const res = await api.wm.launch({
+        appId,
+        domainHex: launchDomainHex,
+        focus: true,
+      });
       applyInstanceUpsert(res.instance, res.grantId, res.controlEpoch, {
         forceSplit: Boolean(opts?.split),
         pin: Boolean(opts?.pin),
@@ -872,18 +884,12 @@ export default function App() {
     }
   }
 
-  function findWorkspaceContainingSurface(surfaceId: SurfaceId): string | null {
-    for (const [hex, ws] of Object.entries(workspaces())) {
-      if (findLeafContainingSurface(ws.root, surfaceId) !== null) {
-        return hex;
-      }
-    }
-    return null;
-  }
-
   function handleFocusSurface(surfaceId: SurfaceId): void {
     const inst = instancesBySurface().get(surfaceId);
     if (!inst) return;
+    setAppDrawerOpen(false);
+    setDockMenuOpen(false);
+    setQuickSwitcherOpen(false);
     pendingFocusIntent = {
       kind: "activate",
       target: surfaceId,
@@ -897,16 +903,7 @@ export default function App() {
       flushFrameCommitSoon();
       return;
     }
-    const existingHex = findWorkspaceContainingSurface(surfaceId);
-    const destHex =
-      inst.domainKind === "space"
-        ? inst.domainId
-        : existingHex ?? targetSpaceHexForInstance(inst);
-    if (!destHex) return;
-    if (destHex !== activeSpaceHex()) {
-      setActiveSpaceHex(destHex);
-    }
-    updateWorkspace(destHex, (ws) =>
+    updateWorkspace((ws) =>
       findLeafContainingSurface(ws.root, surfaceId)
         ? focusSurface(ws, surfaceId)
         : openInActiveLeaf(ws, surfaceId),
@@ -916,7 +913,7 @@ export default function App() {
 
   function handlePinSurface(surfaceId: SurfaceId): void {
     if (compact()) return;
-    removeSurfaceFromAllWorkspaces(surfaceId);
+    removeSurfaceFromWorkspace(surfaceId);
     setPinnedPane((prev) => pinSurfaceToPane(prev, surfaceId));
     schedulePersist();
     scheduleFrameCommit();
@@ -926,13 +923,7 @@ export default function App() {
     const inst = instancesBySurface().get(surfaceId);
     setPinnedPane((prev) => unpinSurfaceFromPane(prev, surfaceId));
     if (inst) {
-      const destHex = targetSpaceHexForInstance(inst);
-      if (destHex) {
-        if (inst.domainKind === "space" && destHex !== activeSpaceHex()) {
-          setActiveSpaceHex(destHex);
-        }
-        updateWorkspace(destHex, (ws) => openInActiveLeaf(ws, surfaceId));
-      }
+      updateWorkspace((ws) => openInActiveLeaf(ws, surfaceId));
     }
     schedulePersist();
     scheduleFrameCommit();
@@ -960,22 +951,12 @@ export default function App() {
     }
   }
 
-  function handleSelectSpace(spaceHex: string): void {
-    if (activeSpaceHex() === spaceHex) return;
-    setActiveSpaceHex(spaceHex);
-    void refreshPackagesForSpace(spaceHex);
-    schedulePersist();
-    scheduleFrameCommit();
-  }
-
   function handleHostAction(action: HostSecurityAction): void {
     api.host.openSecurityAction(action).catch(() => {});
   }
 
   function handleSetSplitRatio(splitId: SplitId, ratio: number): void {
-    const hex = activeSpaceHex();
-    if (!hex) return;
-    updateWorkspace(hex, (ws) => setSplitRatio(ws, splitId, ratio));
+    updateWorkspace((ws) => setSplitRatio(ws, splitId, ratio));
   }
 
   function handleMoveSurfaceToDropZone(
@@ -983,9 +964,7 @@ export default function App() {
     targetLeafId: LeafId,
     zone: DropZone,
   ): void {
-    const hex = activeSpaceHex();
-    if (!hex) return;
-    updateWorkspace(hex, (ws) =>
+    updateWorkspace((ws) =>
       moveSurfaceToDropZone(ws, surfaceId, targetLeafId, zone, netRect()),
     );
   }
@@ -993,29 +972,28 @@ export default function App() {
   createEffect(() => {
     const canHandle =
       quickSwitcherOpen() ||
-      spaceMenuOpen() ||
-      (compact() && activeWorkspace().activeNavEntryId !== null);
+      appDrawerOpen() ||
+      dockMenuOpen() ||
+      (compact() && workspace().activeNavEntryId !== null);
     api.compositor.setCanHandleBack(canHandle).catch(() => {});
   });
 
   createEffect(() => {
     const nowCompact = compact();
-    if (nowCompact && spaceMenuOpen()) {
-      setSpaceMenuOpen(false);
+    if (nowCompact && (dockMenuOpen() || appDrawerOpen())) {
+      setDockMenuOpen(false);
+      setAppDrawerOpen(false);
     }
     if (wasCompact && !nowCompact) {
-      // Strip any pinned surfaces that were visited in compact navStack so desktop never duplicates them.
       for (const pinnedSid of pinnedPane().tabs) {
-        removeSurfaceFromAllWorkspaces(pinnedSid);
+        removeSurfaceFromWorkspace(pinnedSid);
       }
     }
     wasCompact = nowCompact;
-    void activeSpaceHex();
     void pinnedPane();
-    void sidebarCollapsed();
-    void effectiveSidebarCollapsed();
     void quickSwitcherOpen();
-    void spaceMenuOpen();
+    void appDrawerOpen();
+    void dockMenuOpen();
     scheduleFrameCommit();
   });
 
@@ -1024,24 +1002,21 @@ export default function App() {
     const offComp = api.compositor.subscribe(handleCompositorEvent);
     const offSpaces = api.spaces.subscribe((next) => {
       setRawSpaces(next);
-      if (!activeSpaceHex() && next.length > 0) {
-        const personal = next.find((s) => s.isPersonal) ?? next[0]!;
-        setActiveSpaceHex(personal.spaceHex);
-        void refreshPackagesForSpace(personal.spaceHex);
-      }
+      void refreshPackagesForSpaces(next);
       void refreshWorkbenchPrefs();
     });
     const offSpaceChange = api.onSpaceChange(() => {
       void refreshWorkbenchPrefs();
     });
     const offPkgs = api.onPackagesChange(() => {
-      const hex = activeSpaceHex();
-      if (hex) void refreshPackagesForSpace(hex);
+      void refreshPackagesForSpaces(rawSpaces());
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        setAppDrawerOpen(false);
+        setDockMenuOpen(false);
         setQuickSwitcherOpen((prev) => !prev);
       }
     };
@@ -1071,9 +1046,6 @@ export default function App() {
       const raw = await api.vfs.readText(LAYOUT_STORE_PATH);
       const parsed = JSON.parse(raw) as Partial<PersistedWorkbenchLayout>;
       if (parsed && typeof parsed === "object") {
-        if (typeof parsed.sidebarCollapsed === "boolean") {
-          setSidebarCollapsed(parsed.sidebarCollapsed);
-        }
         if (parsed.pinnedPane && typeof parsed.pinnedPane === "object") {
           setPinnedPane({
             open: Boolean(parsed.pinnedPane.open),
@@ -1090,11 +1062,8 @@ export default function App() {
                 : null,
           });
         }
-        if (parsed.spaces && typeof parsed.spaces === "object") {
-          setWorkspaces(parsed.spaces);
-        }
-        if (typeof parsed.activeSpaceHex === "string" && parsed.activeSpaceHex) {
-          setActiveSpaceHex(parsed.activeSpaceHex);
+        if (parsed.workspace && typeof parsed.workspace === "object") {
+          setWorkspace(parsed.workspace);
         }
       }
     } catch {
@@ -1130,37 +1099,31 @@ export default function App() {
       }
       setInstancesById(map);
       setPinnedPane((prev) => prunePinnedPane(prev, liveSurfaceIds));
-      setWorkspaces((prev) => {
-        const next: Record<string, SpaceWorkspaceState> = {};
-        for (const [hex, ws] of Object.entries(prev)) {
-          let cleaned = ws;
-          const visited = new Set<SurfaceId>();
-          const stack: Array<SpaceWorkspaceState["root"]> = [ws.root];
-          while (stack.length > 0) {
-            const node = stack.pop();
-            if (!node) continue;
-            if (node.kind === "leaf") {
-              for (const t of node.tabs) visited.add(t);
-            } else {
-              stack.push(node.first, node.second);
-            }
+      setWorkspace((prev) => {
+        let cleaned = prev;
+        const visited = new Set<SurfaceId>();
+        const stack: Array<SpaceWorkspaceState["root"]> = [prev.root];
+        while (stack.length > 0) {
+          const node = stack.pop();
+          if (!node) continue;
+          if (node.kind === "leaf") {
+            for (const t of node.tabs) visited.add(t);
+          } else {
+            stack.push(node.first, node.second);
           }
-          for (const e of ws.navStack) visited.add(e.surfaceId);
-          for (const sid of visited) {
-            if (!liveSurfaceIds.has(sid) || isSurfacePinned(pinnedPane(), sid)) {
-              cleaned = closeSurface(cleaned, sid, compact()).state;
-            }
-          }
-          next[hex] = cleaned;
         }
-        return next;
+        for (const e of prev.navStack) visited.add(e.surfaceId);
+        for (const sid of visited) {
+          if (!liveSurfaceIds.has(sid) || isSurfacePinned(pinnedPane(), sid)) {
+            cleaned = closeSurface(cleaned, sid, compact()).state;
+          }
+        }
+        return cleaned;
       });
       for (const inst of snap.instances) {
         if (inst.role !== "window") continue;
         if (isSurfacePinned(pinnedPane(), inst.surfaceId)) continue;
-        const destHex = targetSpaceHexForInstance(inst);
-        if (!destHex) continue;
-        updateWorkspace(destHex, (ws) =>
+        updateWorkspace((ws) =>
           findLeafContainingSurface(ws.root, inst.surfaceId)
             ? ws
             : openInActiveLeaf(ws, inst.surfaceId),
@@ -1180,18 +1143,51 @@ export default function App() {
   return (
     <div data-testid="workbench-root" class="wb-shell">
       <Show when={!compact()}>
-        <SpaceSidebar
+        <AppDock
           dict={dict()}
-          spaces={spaces()}
-          activeSpaceHex={activeSpaceHex()}
-          aliasedSpaceHexes={aliasedSpaceHexes()}
-          menuOpen={spaceMenuOpen()}
-          onSelectSpace={handleSelectSpace}
-          onMoveSpace={handleMoveSpace}
-          onSetSpaceAlias={handleSetSpaceAlias}
+          pinnedApps={effectiveDockPins()}
+          globalApps={globalApps()}
+          spaceAppsByDomain={spaceAppsByDomain()}
+          spacesByHex={spacesByHex()}
+          runningInstances={windowInstances()}
+          activeSurfaceId={activeSurfaceId()}
+          drawerOpen={appDrawerOpen()}
+          pinnedPaneCount={pinnedPane().tabs.length}
+          pinnedPaneOpen={pinnedPane().open}
+          menuOpen={dockMenuOpen()}
+          onToggleDrawer={() => {
+            setDockMenuOpen(false);
+            setQuickSwitcherOpen(false);
+            setAppDrawerOpen((prev) => !prev);
+            scheduleFrameCommit();
+          }}
+          onOpenQuickSwitcher={() => {
+            setDockMenuOpen(false);
+            setAppDrawerOpen(false);
+            setQuickSwitcherOpen(true);
+            scheduleFrameCommit();
+          }}
+          onActivatePin={(pin) => void handleLaunchApp(pin.appId, pin.spaceHex)}
+          onFocusInstance={(inst) => handleFocusSurface(inst.surfaceId)}
+          onPinToDock={handlePinToDock}
+          onUnpinFromDock={handleUnpinFromDock}
+          onMoveDockPin={handleMoveDockPin}
+          onPinSurfaceToPane={handlePinSurface}
+          onCloseSurface={(sid) => void handleCloseSurface(sid)}
+          onTogglePinnedPane={() => {
+            setPinnedPane((prev) => ({
+              ...prev,
+              open: prev.tabs.length > 0 ? !prev.open : false,
+            }));
+            schedulePersist();
+            scheduleFrameCommit();
+          }}
           onMenuOpenChange={(open) => {
-            if (open) setQuickSwitcherOpen(false);
-            setSpaceMenuOpen(open);
+            if (open) {
+              setQuickSwitcherOpen(false);
+              setAppDrawerOpen(false);
+            }
+            setDockMenuOpen(open);
             scheduleFrameCommit();
           }}
           onHostAction={handleHostAction}
@@ -1201,61 +1197,49 @@ export default function App() {
       <Show
         when={!showMobileHome()}
         fallback={
-          <MobileSpaceHome
+          <AppDrawer
+            mode="mobile"
+            open={true}
             dict={dict()}
             spaces={spaces()}
-            activeSpace={activeSpace()}
-            installedApps={activeSpaceApps()}
-            runningInstances={activeSpaceInstances()}
-            onSelectSpace={handleSelectSpace}
-            onLaunchApp={(appId) => void handleLaunchApp(appId)}
+            globalApps={globalApps()}
+            spaceAppsByDomain={spaceAppsByDomain()}
+            dockPins={effectiveDockPins()}
+            aliasedSpaceHexes={aliasedSpaceHexes()}
+            runningInstances={windowInstances()}
+            onLaunchApp={(appId, spaceHex, opts) => void handleLaunchApp(appId, spaceHex, opts)}
+            onToggleDockPin={handleToggleDockPin}
+            onMoveSpace={handleMoveSpace}
+            onSetSpaceAlias={handleSetSpaceAlias}
             onFocusInstance={(inst) => handleFocusSurface(inst.surfaceId)}
             onCloseInstance={(id) => void handleCloseInstance(id)}
-            onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
             onHostAction={handleHostAction}
           />
         }
       >
-        <SpaceFrame
+        <WorkspaceCanvas
           dict={dict()}
-          space={activeSpace()}
-          workspace={activeWorkspace()}
-          installedApps={activeSpaceApps()}
-          spaceInstances={activeSpaceInstances()}
+          hasSpaces={spaces().length > 0}
+          workspace={workspace()}
+          spacesByHex={spacesByHex()}
           instancesBySurface={instancesBySurface()}
           activeSurfaceId={activeSurfaceId()}
           compact={compact()}
-          sidebarCollapsed={effectiveSidebarCollapsed()}
           netRect={netRect()}
-          pinnedCount={pinnedPane().tabs.length}
-          pinnedOpen={pinnedPane().open}
-          onToggleSidebar={() => {
-            const next = !effectiveSidebarCollapsed();
-            setSidebarManualOverride(next);
-            setSidebarCollapsed(next);
-            schedulePersist();
+          onOpenDrawer={() => {
+            setDockMenuOpen(false);
+            setQuickSwitcherOpen(false);
+            setAppDrawerOpen(true);
+            scheduleFrameCommit();
           }}
-          onLaunchApp={(appId, opts) => void handleLaunchApp(appId, opts)}
           onFocusSurface={handleFocusSurface}
           onPinSurface={handlePinSurface}
           onCloseSurface={(sid) => void handleCloseSurface(sid)}
-          onCompactBack={() => {
-            const hex = activeSpaceHex();
-            if (hex) updateWorkspace(hex, (ws) => compactPopBack(ws));
-          }}
+          onCompactBack={() => updateWorkspace((ws) => compactPopBack(ws))}
           onSetSplitRatio={handleSetSplitRatio}
           onMoveSurfaceToDropZone={handleMoveSurfaceToDropZone}
           onDragSessionChange={(active) => {
             setDragActive(active);
-            scheduleFrameCommit();
-          }}
-          onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
-          onTogglePinnedPane={() => {
-            setPinnedPane((prev) => ({
-              ...prev,
-              open: prev.tabs.length > 0 ? !prev.open : false,
-            }));
-            schedulePersist();
             scheduleFrameCommit();
           }}
           onWorkspaceCanvasRef={(el) => {
@@ -1281,6 +1265,7 @@ export default function App() {
           dict={dict()}
           pane={pinnedPane()}
           viewportWidth={viewport().width}
+          spacesByHex={spacesByHex()}
           instancesBySurface={instancesBySurface()}
           activeSurfaceId={activeSurfaceId()}
           onSelectTab={(sid) => {
@@ -1327,14 +1312,36 @@ export default function App() {
         />
       </Show>
 
+      <Show when={!compact()}>
+        <AppDrawer
+          mode="overlay"
+          open={appDrawerOpen()}
+          dict={dict()}
+          spaces={spaces()}
+          globalApps={globalApps()}
+          spaceAppsByDomain={spaceAppsByDomain()}
+          dockPins={effectiveDockPins()}
+          aliasedSpaceHexes={aliasedSpaceHexes()}
+          onLaunchApp={(appId, spaceHex, opts) => void handleLaunchApp(appId, spaceHex, opts)}
+          onToggleDockPin={handleToggleDockPin}
+          onMoveSpace={handleMoveSpace}
+          onSetSpaceAlias={handleSetSpaceAlias}
+          onHostAction={handleHostAction}
+          onClose={() => {
+            setAppDrawerOpen(false);
+            scheduleFrameCommit();
+          }}
+        />
+      </Show>
+
       <QuickSwitcher
         open={quickSwitcherOpen()}
         dict={dict()}
         spaces={spaces()}
-        apps={activeSpaceApps()}
-        instances={Array.from(instancesById().values()).filter((i) => i.role === "window")}
-        onSelectSpace={handleSelectSpace}
-        onLaunchApp={(appId) => void handleLaunchApp(appId)}
+        globalApps={globalApps()}
+        spaceAppsByDomain={spaceAppsByDomain()}
+        instances={windowInstances()}
+        onLaunchApp={(appId, spaceHex) => void handleLaunchApp(appId, spaceHex)}
         onFocusInstance={(inst) => handleFocusSurface(inst.surfaceId)}
         onClose={() => setQuickSwitcherOpen(false)}
       />

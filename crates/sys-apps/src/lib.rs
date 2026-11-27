@@ -151,14 +151,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundles_sdk_and_nine_multifile_system_apps() {
+    fn bundles_sdk_and_ten_multifile_system_apps() {
         let index = system_asset_index();
         assert!(index.iter().any(|m| m.path == "/sdk/noosalt.js"));
         assert!(index.iter().any(|m| m.path == "/sdk/loader.js"));
         assert!(index.iter().any(|m| m.path == "/sdk/ui.css"));
 
         let app_index = system_app_index();
-        assert_eq!(app_index.len(), 9);
+        assert_eq!(app_index.len(), 10);
         for app in [
             "com.noosalt.workbench",
             "com.noosalt.files",
@@ -169,6 +169,7 @@ mod tests {
             "com.noosalt.app-store",
             "com.noosalt.terminal",
             "com.noosalt.agent",
+            "com.noosalt.settings",
         ] {
             let tree_hash = system_app_tree_hash(app).expect("precomputed tree hash");
             assert_eq!(tree_hash.len(), 64, "invalid tree hash len for {app}");

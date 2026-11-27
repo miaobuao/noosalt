@@ -17,7 +17,6 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
   final WorkspaceController controller;
   final BigInt nodeId;
   final HostUiDelegate uiDelegate;
-  final Future<void> Function(String action) onSecurityAction;
   final void Function(int pid, String eventName, Map<String, Object?> payload)?
       onPushKernelEvent;
 
@@ -52,7 +51,6 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
     required this.controller,
     required this.nodeId,
     required this.uiDelegate,
-    required this.onSecurityAction,
     required bool useWebShell,
     this.onPushKernelEvent,
   }) {
@@ -445,9 +443,6 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
   );
 
   @override
-  Future<void> openSecurityAction(String action) => onSecurityAction(action);
-
-  @override
   void notifyFocusedPid(int? pid) {
     _rpcDispatcher.syncFocusedPid(pid != null ? BigInt.from(pid) : null);
   }
@@ -464,13 +459,25 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
   ({String errorCode, String errorMessage}) encodeError(Object error) =>
       _rpcDispatcher.encodeRpcError(error);
 
+  static final RegExp _spacesMountPathRe = RegExp(
+    r'^/spaces/([0-9a-fA-F]{64})(?:/|$)',
+  );
+
+  static String? _extractSpaceHexFromPath(String? path) {
+    if (path == null || path.isEmpty) return null;
+    final m = _spacesMountPathRe.firstMatch(path);
+    return m?.group(1)?.toLowerCase();
+  }
+
   @override
   Future<LaunchDescriptor> onChildSpawned(
     LaunchedProcessDto launched, {
     OpenTargetDto? initialTarget,
     BigInt? callerPid,
   }) async {
+    final targetSpaceHex = _extractSpaceHexFromPath(initialTarget?.displayPath);
     final resolvedDomainId =
+        targetSpaceHex ??
         (callerPid != null ? _domainByPid[callerPid.toInt()] : null) ??
         controller.selectedSpace?.spaceHex ??
         (controller.spaces.isNotEmpty ? controller.spaces.first.spaceHex : '');
@@ -512,12 +519,19 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
           final targetMap = inner['target'];
           final reusedPid = procMap is Map ? (procMap['pid'] as num?)?.toInt() : null;
           if (reusedPid != null) {
+            final targetDisplayPath = targetMap is Map
+                ? targetMap['displayPath']?.toString()
+                : null;
             final domainId =
+                _extractSpaceHexFromPath(targetDisplayPath) ??
                 _domainByPid[reusedPid] ??
                 controller.selectedSpace?.spaceHex ??
                 (controller.spaces.isNotEmpty
                     ? controller.spaces.first.spaceHex
                     : '');
+            if (domainId.isNotEmpty) {
+              _domainByPid[reusedPid] = domainId;
+            }
             _derivedSpawnsCtrl.add(
               HostDerivedSpawnEvent(
                 process: null,

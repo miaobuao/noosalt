@@ -23,6 +23,7 @@ pub const PKG_APP_STORE: &str = "com.noosalt.app-store";
 pub const PKG_TERMINAL: &str = "com.noosalt.terminal";
 pub const PKG_AGENT: &str = "com.noosalt.agent";
 pub const PKG_CHAT: &str = "com.noosalt.chat";
+pub const PKG_SETTINGS: &str = "com.noosalt.settings";
 
 pub const CONTRACT_SURFACE_WORKBENCH: &str = "com.noosalt.surface.workbench@1";
 pub const CONTRACT_SURFACE_FILES: &str = "com.noosalt.surface.files@1";
@@ -46,6 +47,9 @@ pub const CAP_MEMBERS_READ: &str = "com.noosalt.members@1:read";
 pub const CAP_MEMBERS_MANAGE: &str = "com.noosalt.members@1:manage";
 pub const CAP_NET_HTTP: &str = "com.noosalt.net@1:http";
 pub const CAP_ACTIONS_INVOKE: &str = "com.noosalt.actions@1:invoke";
+pub const CAP_HOST_SETTINGS_READ: &str = "com.noosalt.host.settings@1:read";
+pub const CAP_HOST_SETTINGS_WRITE: &str = "com.noosalt.host.settings@1:write";
+pub const CAP_HOST_SECURITY_ACTION: &str = "com.noosalt.host.security@1:invoke";
 
 // General `/srv` bus services & capabilities (zero single-app privileged services):
 pub const SRV_DOMAINS: &str = "com.noosalt.domains@1";
@@ -166,6 +170,9 @@ pub fn capability_tier(id: &str) -> Option<CapabilityTier> {
         | CAP_SPACES_MOUNT_FILES
         | CAP_SPACES_MOUNT_APPS
         | CAP_ACTIONS_INVOKE
+        | CAP_HOST_SETTINGS_READ
+        | CAP_HOST_SETTINGS_WRITE
+        | CAP_HOST_SECURITY_ACTION
         | CAP_SERVICE_BACKGROUND => Some(CapabilityTier::Tier2),
         _ => None,
     }
@@ -198,6 +205,9 @@ fn is_ui_or_control_plane_capability(id: &str) -> bool {
             | CAP_INTENT_OPEN
             | CAP_INTENT_PICK_FILES
             | CAP_INTENT_SAVE_AS
+            | CAP_HOST_SETTINGS_READ
+            | CAP_HOST_SETTINGS_WRITE
+            | CAP_HOST_SECURITY_ACTION
     )
 }
 

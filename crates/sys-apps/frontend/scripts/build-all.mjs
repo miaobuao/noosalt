@@ -19,6 +19,7 @@ const SYSTEM_APPS = [
   "com.noosalt.app-store",
   "com.noosalt.terminal",
   "com.noosalt.agent",
+  "com.noosalt.settings",
 ];
 
 function collectFilesRecursively(dir, out = []) {

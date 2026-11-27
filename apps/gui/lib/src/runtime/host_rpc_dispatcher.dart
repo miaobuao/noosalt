@@ -20,6 +20,9 @@ const String capShellExec = 'com.noosalt.shell@1';
 const String capMembersRead = 'com.noosalt.members@1:read';
 const String capMembersManage = 'com.noosalt.members@1:manage';
 const String capNetHttp = 'com.noosalt.net@1:http';
+const String capHostSettingsRead = 'com.noosalt.host.settings@1:read';
+const String capHostSettingsWrite = 'com.noosalt.host.settings@1:write';
+const String capHostSecurityAction = 'com.noosalt.host.security@1:invoke';
 
 class HostRpcException implements Exception {
   final ClientErrorCodeDto code;
@@ -158,6 +161,8 @@ abstract interface class HostUiDelegate {
     required String host,
     required int port,
   });
+
+  Future<void> openSecurityAction(String action);
 }
 
 abstract interface class HostProcessTransportDelegate {
@@ -2544,6 +2549,122 @@ class HostRpcDispatcher {
         return <String, Object?>{
           'controlHex': actionRes.controlHex,
         };
+
+      case 'host.getSettingsState':
+        _requireCapability(targetApp, capHostSettingsRead);
+        if (params['refreshDevices'] == true) {
+          await controller.refreshDevices();
+        }
+        final activeAcct = controller.activeAccount;
+        final status = controller.status;
+        final prefs = controller.preferences;
+        final themeWire = switch (prefs.themeMode) {
+          ClientThemeModeDto.system => 'system',
+          ClientThemeModeDto.light => 'light',
+          ClientThemeModeDto.dark => 'dark',
+        };
+        final localeWire = switch (prefs.locale) {
+          ClientLocaleDto.system => 'system',
+          ClientLocaleDto.enUs => 'en_US',
+          ClientLocaleDto.zhCn => 'zh_CN',
+        };
+        return <String, Object?>{
+          'themeMode': themeWire,
+          'locale': localeWire,
+          'accountLabel': activeAcct?.label,
+          'userHex': status?.userHex ?? activeAcct?.effectiveUserHex,
+          'localAccountCount': controller.accounts.length,
+          'online': controller.nodeId != null,
+          'syncing': controller.busy || controller.syncingPulse,
+          'dataDir': controller.dataDir,
+          'deviceHex': status?.deviceHex ?? activeAcct?.effectiveDeviceHex,
+          'endpointHex': status?.endpointHex,
+          'addrs': status?.addrs ?? const <String>[],
+          'devices': [
+            for (final d in controller.devices)
+              <String, Object?>{
+                'deviceHex': d.deviceHex,
+                'isLocal': d.isLocal,
+                'status': switch (d.status) {
+                  DeviceStatusDto.active => 'active',
+                  DeviceStatusDto.managementHost => 'management_host',
+                  DeviceStatusDto.retired => 'retired',
+                },
+              },
+          ],
+          'pendingPairingsCount': controller.pendingPairingsCount,
+        };
+
+      case 'host.updatePreferences':
+        _requireCapability(targetApp, capHostSettingsWrite);
+        ClientThemeModeDto? nextTheme;
+        if (params.containsKey('themeMode') && params['themeMode'] != null) {
+          nextTheme = switch (params['themeMode'].toString()) {
+            'system' => ClientThemeModeDto.system,
+            'light' => ClientThemeModeDto.light,
+            'dark' => ClientThemeModeDto.dark,
+            final other => throw ArgumentError('invalid themeMode: $other'),
+          };
+        }
+        ClientLocaleDto? nextLocale;
+        if (params.containsKey('locale') && params['locale'] != null) {
+          nextLocale = switch (params['locale'].toString()) {
+            'system' => ClientLocaleDto.system,
+            'en_US' => ClientLocaleDto.enUs,
+            'zh_CN' => ClientLocaleDto.zhCn,
+            final other => throw ArgumentError('invalid locale: $other'),
+          };
+        }
+        if (nextTheme != null || nextLocale != null) {
+          await controller.updateClientPreferences(
+            themeMode: nextTheme,
+            locale: nextLocale,
+          );
+        }
+        final updated = controller.preferences;
+        return <String, Object?>{
+          'themeMode': switch (updated.themeMode) {
+            ClientThemeModeDto.system => 'system',
+            ClientThemeModeDto.light => 'light',
+            ClientThemeModeDto.dark => 'dark',
+          },
+          'locale': switch (updated.locale) {
+            ClientLocaleDto.system => 'system',
+            ClientLocaleDto.enUs => 'en_US',
+            ClientLocaleDto.zhCn => 'zh_CN',
+          },
+        };
+
+      case 'host.openSecurityAction':
+        _requireCapability(targetApp, capHostSecurityAction);
+        if (controller.rootModalDepth.value > 0) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'permission denied: another host modal is already active',
+          );
+        }
+        final focusedPid = activeWindowPid;
+        if (pid != desk.pid && focusedPid != null && pid != focusedPid) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'permission denied: background window cannot trigger host security action',
+          );
+        }
+        final secAction = params['action']?.toString().trim() ?? '';
+        const allowedActions = <String>{
+          'create_space',
+          'join_space',
+          'accounts',
+          'devices_pairing',
+          'rename_account',
+          'remove_account',
+          'lock',
+        };
+        if (!allowedActions.contains(secAction)) {
+          throw ArgumentError('unsupported security action: $secAction');
+        }
+        await uiDelegate.openSecurityAction(secAction);
+        return null;
 
       default:
         throw ArgumentError('unsupported RPC method: $method');

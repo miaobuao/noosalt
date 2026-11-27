@@ -384,9 +384,40 @@ export type HostSecurityAction =
   | "create_space"
   | "join_space"
   | "accounts"
-  | "settings"
-  | "lock"
-  | "recovery";
+  | "devices_pairing"
+  | "rename_account"
+  | "remove_account"
+  | "lock";
+
+export type HostThemeMode = "system" | "light" | "dark";
+export type HostLocalePref = "system" | "en_US" | "zh_CN";
+
+export interface HostDeviceSummary {
+  deviceHex: string;
+  isLocal: boolean;
+  status: "active" | "management_host" | "retired";
+}
+
+export interface HostSettingsState {
+  themeMode: HostThemeMode;
+  locale: HostLocalePref;
+  accountLabel: string | null;
+  userHex: string | null;
+  localAccountCount: number;
+  online: boolean;
+  syncing: boolean;
+  dataDir: string;
+  deviceHex: string | null;
+  endpointHex: string | null;
+  addrs: string[];
+  devices: HostDeviceSummary[];
+  pendingPairingsCount: number;
+}
+
+export interface HostPreferencesPatch {
+  themeMode?: HostThemeMode;
+  locale?: HostLocalePref;
+}
 
 export interface WmLaunchOptions extends CallOptions {
   appId: string;
@@ -1253,6 +1284,13 @@ export interface NoosaltApi {
       action: HostSecurityAction,
       opts?: CallOptions,
     ) => Promise<void>;
+    getSettingsState: (
+      opts?: { refreshDevices?: boolean } & CallOptions,
+    ) => Promise<HostSettingsState>;
+    updatePreferences: (
+      patch: HostPreferencesPatch,
+      opts?: CallOptions,
+    ) => Promise<{ themeMode: HostThemeMode; locale: HostLocalePref }>;
   };
   shell: {
     exec: (

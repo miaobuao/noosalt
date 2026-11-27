@@ -40,6 +40,10 @@
           },
           {
             "id": "com.noosalt.intent@1:open"
+          },
+          {
+            "id": "com.noosalt.host.security@1:invoke",
+            "reason": "Trigger trusted host dialogs to create or join Space volumes from Places"
           }
         ]
       }

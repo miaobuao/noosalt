@@ -4,6 +4,8 @@ export const filesZh: FilesDict = {
   root: "根目录",
   places: "位置",
   spacesSection: "空间卷",
+  newSpace: "新建空间",
+  joinSpace: "加入空间",
   pinnedSection: "已固定",
   personalBadge: "个人",
   readOnlyBadge: "只读",

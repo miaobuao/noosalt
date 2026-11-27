@@ -69,6 +69,8 @@ class CompositorController {
   final Map<String, String> _instanceIdBySurfaceId = <String, String>{};
   final Map<String, String> _surfaceIdByInstanceId = <String, String>{};
   final Map<String, String> _domainIdBySurfaceId = <String, String>{};
+  final Map<String, HostSpaceSummary> _spacesByHex =
+      <String, HostSpaceSummary>{};
   final Map<String, Map<String, Object?>> _initialTargetBySurfaceId =
       <String, Map<String, Object?>>{};
 
@@ -89,6 +91,29 @@ class CompositorController {
   bool get safeMode => _safeMode;
   int? get workbenchPid => _workbenchProc?.pid;
 
+  void _updateSpacesCache(List<HostSpaceSummary> spaces) {
+    _spacesByHex
+      ..clear()
+      ..addEntries(
+        spaces.map((s) => MapEntry(s.spaceHex.toLowerCase(), s)),
+      );
+  }
+
+  void _broadcastEnvUpdate() {
+    if (_disposed) return;
+    final rawEnv = gateway.currentEnv;
+    final tokens = gateway.currentTokens;
+    for (final pid in _processesByPid.keys) {
+      final surfaceId = _surfaceIdByPid[pid];
+      backend.pushProcessEvent(pid, 'host-update', <String, Object?>{
+        'meta': <String, Object?>{
+          'tokens': tokens,
+          'env': _envForSurface(surfaceId, rawEnv),
+        },
+      });
+    }
+  }
+
   Map<String, Object?> _envForSurface(
     String? surfaceId,
     Map<String, Object?> baseEnv,
@@ -97,30 +122,54 @@ class CompositorController {
     if (domainId == null || domainId.isEmpty) {
       return baseEnv;
     }
+    final lowerDomain = domainId.toLowerCase();
     final next = Map<String, Object?>.of(baseEnv);
     next['spaceHex'] = domainId;
-    var matched = false;
+    final knownSpace = _spacesByHex[lowerDomain];
+    if (knownSpace != null) {
+      final encoded = <String, Object?>{
+        'spaceHex': knownSpace.spaceHex,
+        'name': knownSpace.name,
+        'role': knownSpace.role,
+        'canWrite': knownSpace.canWrite,
+        'isPersonal': knownSpace.isPersonal,
+      };
+      next['spaceName'] = knownSpace.name;
+      next['spaceRole'] = knownSpace.role;
+      next['canWriteSpace'] = knownSpace.canWrite;
+      next['isPersonalSpace'] = knownSpace.isPersonal;
+      next['activeSpace'] = encoded;
+      return next;
+    }
+    final activeSpace = baseEnv['activeSpace'];
+    if (activeSpace is Map &&
+        activeSpace['spaceHex']?.toString().toLowerCase() == lowerDomain) {
+      next['spaceName'] = activeSpace['name'];
+      next['spaceRole'] = activeSpace['role'];
+      next['canWriteSpace'] = activeSpace['canWrite'];
+      next['isPersonalSpace'] = activeSpace['isPersonal'];
+      next['activeSpace'] = activeSpace;
+      return next;
+    }
     final rawSpaces = baseEnv['availableSpaces'];
     if (rawSpaces is List) {
       for (final item in rawSpaces) {
-        if (item is Map && item['spaceHex']?.toString() == domainId) {
+        if (item is Map &&
+            item['spaceHex']?.toString().toLowerCase() == lowerDomain) {
           next['spaceName'] = item['name'];
           next['spaceRole'] = item['role'];
           next['canWriteSpace'] = item['canWrite'];
           next['isPersonalSpace'] = item['isPersonal'];
           next['activeSpace'] = item;
-          matched = true;
-          break;
+          return next;
         }
       }
     }
-    if (!matched) {
-      next['spaceName'] = '';
-      next['spaceRole'] = 'Viewer';
-      next['canWriteSpace'] = false;
-      next['isPersonalSpace'] = false;
-      next['activeSpace'] = null;
-    }
+    next['spaceName'] = '';
+    next['spaceRole'] = 'Viewer';
+    next['canWriteSpace'] = false;
+    next['isPersonalSpace'] = false;
+    next['activeSpace'] = null;
     return next;
   }
 
@@ -201,6 +250,7 @@ class CompositorController {
     _subs.add(
       gateway.spacesUpdates.listen((spaces) {
         if (_disposed) return;
+        _updateSpacesCache(spaces);
         final wireSpaces = [for (final s in spaces) s.toWireMap()];
         final sig = wireSpaces.toString();
         if (sig == _lastSpacesWireJson) return;
@@ -214,6 +264,7 @@ class CompositorController {
             });
           }
         }
+        _broadcastEnvUpdate();
       }),
     );
     _subs.add(
@@ -250,7 +301,10 @@ class CompositorController {
     _subs.add(
       gateway.sessionLockedStream.listen((_) {
         if (_disposed) return;
-        state.onLockOrAccountSwitch();
+        final ended = state.onLockOrAccountSwitch();
+        if (ended != null) {
+          _pushOverlayEnded(ended);
+        }
         backend.focusSurface(CompositorStateMachine.seatHost);
         _pushSeatFocusChanged();
       }),
@@ -357,6 +411,10 @@ class CompositorController {
     }
 
     final proc = await gateway.spawnWorkbench(safeMode: _safeMode);
+    if (_disposed) return;
+    try {
+      _updateSpacesCache(await gateway.listSpacesForPid(pid: proc.pid));
+    } catch (_) {}
     if (_disposed) return;
     _workbenchProc = proc;
     _processesByPid[proc.pid] = proc;
@@ -655,13 +713,22 @@ class CompositorController {
         return null;
 
       case 'host.openSecurityAction':
-        _ensureWorkbenchCaller(callerPid);
         final action = params['action']?.toString() ?? '';
         if (action.isEmpty) {
           throw const CompositorRpcError('InvalidInput', 'action is required');
         }
-        await gateway.openSecurityAction(action);
-        return null;
+        if (state.hostModalActive) {
+          throw const CompositorRpcError(
+            'PermissionDenied',
+            'cannot open security action while a host modal is active',
+          );
+        }
+        return gateway.dispatchKernelRpc(
+          pid: callerPid,
+          method: method,
+          params: params,
+          connectionId: connectionId,
+        );
 
       default:
         return gateway.dispatchKernelRpc(
@@ -1160,6 +1227,7 @@ class CompositorController {
     _instanceIdBySurfaceId.clear();
     _surfaceIdByInstanceId.clear();
     _domainIdBySurfaceId.clear();
+    _spacesByHex.clear();
     _lastSpacesWireJson = null;
     _workbenchProc = null;
   }

@@ -8,11 +8,6 @@ import '../../../state/account_session.dart';
 import '../../../state/workspace_controller.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/workspace_primitives.dart';
-import '../settings_screen.dart';
-
-enum _AccountSwitcherResult {
-  openSettings,
-}
 
 Future<String?> showRenameAccountDialog(
   BuildContext context, {
@@ -36,29 +31,18 @@ Future<bool?> showRemoveAccountConfirmDialog(
 
 Future<void> showAccountSwitcherModal(
   BuildContext context,
-  WorkspaceController controller, {
-  bool showSettingsAction = true,
-}) async {
-  final result = await showDialog<_AccountSwitcherResult?>(
+  WorkspaceController controller,
+) async {
+  await showDialog<void>(
     context: context,
-    builder: (ctx) => _AccountSwitcherDialog(
-      controller: controller,
-      showSettingsAction: showSettingsAction,
-    ),
+    builder: (ctx) => _AccountSwitcherDialog(controller: controller),
   );
-  if (result == _AccountSwitcherResult.openSettings && context.mounted) {
-    await showClientSettings(context, controller);
-  }
 }
 
 class _AccountSwitcherDialog extends StatelessWidget {
   final WorkspaceController controller;
-  final bool showSettingsAction;
 
-  const _AccountSwitcherDialog({
-    required this.controller,
-    this.showSettingsAction = true,
-  });
+  const _AccountSwitcherDialog({required this.controller});
 
   Future<void> _rename(
     BuildContext context,
@@ -423,17 +407,6 @@ class _AccountSwitcherDialog extends StatelessWidget {
                     spacing: 8,
                     overflowSpacing: 8,
                     children: [
-                      if (showSettingsAction)
-                        OutlinedButton.icon(
-                          key: const ValueKey(
-                            'account_switcher_settings_button',
-                          ),
-                          onPressed: () => Navigator.of(context).pop(
-                            _AccountSwitcherResult.openSettings,
-                          ),
-                          icon: const Icon(Icons.settings_outlined, size: 18),
-                          label: Text(l10n.settingsTitle),
-                        ),
                       TextButton(
                         onPressed: () => Navigator.of(context).pop(),
                         child: Text(l10n.close),

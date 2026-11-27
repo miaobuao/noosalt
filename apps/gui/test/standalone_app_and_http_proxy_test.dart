@@ -3,9 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:gui/l10n/app_localizations.dart';
 import 'package:gui/src/bridge/gateway.dart';
 import 'package:gui/src/runtime/host_http_proxy.dart';
 import 'package:gui/src/runtime/host_rpc_dispatcher.dart';
@@ -14,7 +12,6 @@ import 'package:gui/src/rust/api/dto.dart';
 import 'package:gui/src/state/workspace_controller.dart';
 import 'package:gui/src/ui/screens/app_modals.dart';
 import 'package:gui/src/ui/screens/file_import.dart';
-import 'package:gui/src/ui/screens/settings_screen.dart';
 
 const String kPkgAgent = 'com.noosalt.agent';
 
@@ -87,6 +84,9 @@ class _NoopUiDelegate implements HostUiDelegate {
     required String host,
     required int port,
   }) async => null;
+
+  @override
+  Future<void> openSecurityAction(String action) async {}
 }
 
 class _StandaloneTestGateway implements ClientGateway {
@@ -194,6 +194,12 @@ class _StandaloneTestGateway implements ClientGateway {
   Future<List<ApproverPairingDto>> listPairings({
     required BigInt nodeId,
   }) async => const [];
+
+  @override
+  Future<ClientPreferencesDto> updateClientPreferences({
+    required String rootDir,
+    required ClientPreferencesDto preferences,
+  }) async => preferences;
 
   @override
   Future<List<DeviceInfoDto>> listDevices({required BigInt nodeId}) async =>
@@ -972,48 +978,105 @@ void main() {
     );
   });
 
-  group('Standalone App Companion Drawer UI', () {
-    testWidgets(
-      'Global Settings stays free of app-scoped AI settings',
-      (tester) async {
-        tester.view.physicalSize = const Size(1280, 800);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
-
+  group('Host Settings RPC Capability Isolation', () {
+    test(
+      'host.getSettingsState and host.updatePreferences require explicit settings capabilities and reject unauthorized apps',
+      () async {
         final gateway = _StandaloneTestGateway();
         addTearDown(gateway.dispose);
         final controller = WorkspaceController(
           gateway: gateway,
-          dataDir: '/tmp/noosalt_ai_settings_test',
+          dataDir: '/tmp/noosalt_host_settings_cap_test',
         );
         await controller.bootstrap();
         addTearDown(controller.dispose);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            home: Builder(
-              builder: (ctx) => Scaffold(
-                body: Center(
-                  child: FilledButton(
-                    key: const ValueKey('open_global_settings'),
-                    onPressed: () => showClientSettings(ctx, controller),
-                    child: const Text('Global Settings'),
-                  ),
-                ),
-              ),
-            ),
-          ),
+        final dispatcher = HostRpcDispatcher(
+          controller: controller,
+          nodeId: BigInt.one,
+          uiDelegate: _NoopUiDelegate(),
+          transportDelegate: _RecordingTransport(),
+          useWebShell: false,
         );
-        await tester.pumpAndSettle();
+        addTearDown(dispatcher.dispose);
 
-        await tester.tap(find.byKey(const ValueKey('open_global_settings')));
-        await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('client_settings_dialog')), findsOneWidget);
-        expect(find.byKey(const ValueKey('settings_nav_ai')), findsNothing);
-        expect(find.text('AI Models'), findsNothing);
+        LaunchedProcessDto makeProc({
+          required int pid,
+          required String appId,
+          required List<String> capabilities,
+        }) => LaunchedProcessDto(
+          pid: BigInt.from(pid),
+          kind: ProcessKindDto.gui,
+          appId: appId,
+          name: appId,
+          scope: DomainKindDto.home,
+          uiKit: true,
+          launchType: LaunchTypeDto.singleton,
+          builtIn: true,
+          treeHashHex: 'aa',
+          entryPath: '/app/index.html',
+          entryHtml: '<!doctype html><html><body>$appId</body></html>',
+          appFiles: const [],
+          mounts: const [],
+          capabilities: capabilities,
+          httpHosts: const [],
+        );
+
+        final unprivileged = makeProc(
+          pid: 901,
+          appId: kPkgAgent,
+          capabilities: const [capNetHttp],
+        );
+        final settingsApp = makeProc(
+          pid: 902,
+          appId: 'com.noosalt.settings',
+          capabilities: const [
+            capHostSettingsRead,
+            capHostSettingsWrite,
+            capHostSecurityAction,
+          ],
+        );
+        dispatcher.registerDesktop(unprivileged);
+        dispatcher.registerChildProcess(settingsApp);
+
+        await expectLater(
+          dispatcher.dispatch(BigInt.from(901), 'host.getSettingsState', const {}),
+          throwsA(isA<HostRpcException>()),
+        );
+        await expectLater(
+          dispatcher.dispatch(
+            BigInt.from(901),
+            'host.updatePreferences',
+            const {'themeMode': 'dark'},
+          ),
+          throwsA(isA<HostRpcException>()),
+        );
+        await expectLater(
+          dispatcher.dispatch(
+            BigInt.from(901),
+            'host.openSecurityAction',
+            const {'action': 'devices_pairing'},
+          ),
+          throwsA(isA<HostRpcException>()),
+        );
+
+        final state =
+            await dispatcher.dispatch(BigInt.from(902), 'host.getSettingsState', const {})
+                as Map<String, Object?>;
+        expect(state['dataDir'], '/tmp/noosalt_host_settings_cap_test');
+        expect(state['themeMode'], 'system');
+
+        final updated =
+            await dispatcher.dispatch(
+                  BigInt.from(902),
+                  'host.updatePreferences',
+                  const {'themeMode': 'dark', 'locale': 'zh_CN'},
+                )
+                as Map<String, Object?>;
+        expect(updated['themeMode'], 'dark');
+        expect(updated['locale'], 'zh_CN');
+        expect(controller.preferences.themeMode, ClientThemeModeDto.dark);
+        expect(controller.preferences.locale, ClientLocaleDto.zhCn);
       },
     );
   });
