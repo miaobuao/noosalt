@@ -10,15 +10,15 @@ use std::num::{NonZeroU8, NonZeroU16};
 use std::ops::Deref;
 
 use protocol_core::{
-    AccessDomainId, AeadBox, BlobChunkId, BlobCompressionV1, BoundedCanonicalSet, CanonicalSet,
-    ContentHash, DecodeError, Decoder, DeviceRef, DomainControlId, Ed25519Signature, Encoder,
-    GroupId, ObjectId, ObjectNonce, PhaseSecret, RecordId, SchemaVersion, StorageEpoch, SubkeyId,
-    TypeId, UserId, WireValue, WriteGrantId, aead_decrypt, aead_encrypt, derive_content_hash,
+    AccessDomainId, AeadBox, BlobChunkId, BoundedCanonicalSet, CanonicalSet, ContentHash,
+    DecodeError, Decoder, DeviceRef, DomainControlId, Ed25519Signature, Encoder, GroupId, ObjectId,
+    ObjectNonce, PhaseSecret, RecordId, SchemaVersion, StorageEpoch, SubkeyId, TypeId, UserId,
+    WireValue, WriteGrantId, aead_decrypt, aead_encrypt, derive_content_hash,
     derive_content_hash_wire, derive_object_id_wire, derive_record_aad_wire, derive_record_id_wire,
     derive_record_sig_msg_wire, derive_subkey_id, verify_ed25519,
 };
 
-use crate::blob::BlobRef;
+use crate::blob::{BlobRef, ManifestBranchRef};
 use crate::checkpoint::{
     ColdRecordMeta, KernelCheckpointV1, ObjectCheckpointV1, cold_record_fingerprint,
     xor_digest_in_place,
@@ -1123,6 +1123,20 @@ impl ObjectState {
         out
     }
 
+    pub fn live_manifest_roots(&self) -> Vec<ManifestBranchRef> {
+        let mut out = Vec::new();
+        for refs in self.active_refs.values() {
+            for r in refs {
+                if let RetentionRef::Blob(blob) = r
+                    && let Some(root) = blob.tree_root()
+                {
+                    out.push(root.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub fn live_same_domain_objects(&self) -> BTreeSet<ObjectId> {
         let mut out = BTreeSet::new();
         for refs in self.active_refs.values() {
@@ -1398,19 +1412,13 @@ pub fn validate_no_compression_flag(
         return Ok(());
     }
     if let Some(RecordPayloadV1::External(blob)) = payload
-        && blob
-            .chunks()
-            .iter()
-            .any(|c| c.compression() != BlobCompressionV1::None)
+        && blob.has_compressed_chunks()
     {
         return Err(KernelError::CompressionForbiddenForObject);
     }
     for r in retained_refs.iter() {
         if let RetentionRef::Blob(blob) = r
-            && blob
-                .chunks()
-                .iter()
-                .any(|c| c.compression() != BlobCompressionV1::None)
+            && blob.has_compressed_chunks()
         {
             return Err(KernelError::CompressionForbiddenForObject);
         }
@@ -1787,6 +1795,21 @@ impl Kernel {
             .range(start..=end)
             .map(|(&(_, cid), _)| cid)
             .collect()
+    }
+
+    pub fn domain_live_manifest_roots(&self, domain: AccessDomainId) -> Vec<ManifestBranchRef> {
+        let start = (domain, ObjectId::from_bytes([0u8; 32]));
+        let end = (domain, ObjectId::from_bytes([0xFF; 32]));
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for (_, obj) in self.objects.range(start..=end) {
+            for root in obj.live_manifest_roots() {
+                if seen.insert(root.chunk_id()) {
+                    out.push(root);
+                }
+            }
+        }
+        out
     }
 
     pub fn record_state(&self, rid: RecordId) -> Option<RecordAdmissionState> {
@@ -3697,6 +3720,54 @@ impl Kernel {
         self.collect_non_graph_protected_chunks(boot_epoch, mono_ms, &mut protected);
 
         protected
+    }
+
+    /// Returns all live Merkle B-tree `ManifestBranchRef` roots reachable from `DomainRoot`,
+    /// `LiveCausalRefRoot`, or `LocalWorkRoot` so the storage layer can expand them fail-closed
+    /// before GC sweeps any unreferenced chunks.
+    pub fn protected_manifest_roots(&self) -> Vec<ManifestBranchRef> {
+        let mut seen = BTreeSet::new();
+        let mut roots = Vec::new();
+
+        let mut worklist = self.seed_gc_objects();
+        let mut visited = BTreeSet::new();
+        while let Some(key) = worklist.pop() {
+            if !visited.insert(key) {
+                continue;
+            }
+            if let Some(obj) = self.objects.get(&key) {
+                for root in obj.live_manifest_roots() {
+                    if seen.insert(root.chunk_id()) {
+                        roots.push(root);
+                    }
+                }
+                for child_obj in obj.live_same_domain_objects() {
+                    let child_key = (key.0, child_obj);
+                    if !visited.contains(&child_key) {
+                        worklist.push(child_key);
+                    }
+                }
+            }
+        }
+
+        for work in &self.local_works {
+            if let Some(secret) = self
+                .phase_secrets
+                .get(&(work.domain(), work.record.context.policy_phase))
+                && let Ok(pt) = work.record.open_plaintext(secret)
+            {
+                for r in pt.retained_refs().iter() {
+                    if let RetentionRef::Blob(blob) = r
+                        && let Some(root) = blob.tree_root()
+                        && seen.insert(root.chunk_id())
+                    {
+                        roots.push(root.clone());
+                    }
+                }
+            }
+        }
+
+        roots
     }
 
     /// Re-verifies sweep candidates inside the Async Write/Sweep Gate.

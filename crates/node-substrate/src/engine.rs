@@ -18,15 +18,16 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use replica_kernel::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BatchPrepareOutcome, BlobChunkId,
-    BlobCompressionPolicy, BlobRef, CanonicalSet, ChunkDescriptor, ChunkFingerprint,
-    CipherObjectV1, ColdLookupRequest, ColdRecordMeta, ContentHash, Decoder, DeviceId,
-    DeviceIdentity, DeviceStatus, DomainControlId, DomainControlRecordV1, DomainIndexKey,
+    BlobCompressionPolicy, BlobManifestV1, BlobRef, CanonicalSet, ChunkDescriptor,
+    ChunkFingerprint, CipherObjectV1, ColdLookupRequest, ColdRecordMeta, ContentHash, Decoder,
+    DeviceId, DeviceIdentity, DeviceStatus, DomainControlId, DomainControlRecordV1, DomainIndexKey,
     DomainState, Encoder, GcStepOutcome, HandshakeAuth, HandshakeHello, HpkePublicKey, Kernel,
-    KernelCheckpointV1, KernelError, LeaseId, LocalWorkEntry, LocalWorkReason, ObjectId,
+    KernelCheckpointV1, KernelError, LeaseId, LocalWorkEntry, LocalWorkReason,
+    MANIFEST_BRANCH_FANOUT, MAX_MANIFEST_DEPTH, ManifestBranchNodeV1, ManifestBranchRef, ObjectId,
     ObjectLease, ObjectNonce, PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret,
     RecordId, RecordPlaintextV1, RefScope, RetentionPin, Role, SchemaVersion, SealedChunk,
     SignedRecordV1, UserControlRecordV1, UserId, VerifiedPeerLink, WireValue, derive_content_hash,
-    open_chunk, seal_chunk,
+    open_chunk, open_manifest_branch, seal_chunk, seal_manifest_branch,
 };
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use zeroize::Zeroizing;
@@ -351,11 +352,132 @@ pub struct AdmittedObjectRecord {
     pub scope: RefScope,
 }
 
+/// Constant-memory streaming Merkle B-tree manifest builder (`O(log_128 N)` RAM).
+/// Keeps blobs with `<= MANIFEST_BRANCH_FANOUT` chunks inline (zero extra hops) and promotes
+/// larger blobs into a balanced, uniform-height encrypted `CipherKind::ManifestBranch` tree
+/// (`1..=MAX_MANIFEST_DEPTH`).
+struct StreamingManifestBuilder {
+    domain: AccessDomainId,
+    leaf_buf: Vec<ChunkDescriptor>,
+    /// `levels[0]` = height-1 `Leaf` refs, `levels[1]` = height-2 `Internal` refs, `levels[2]` = height-3 `Internal` refs.
+    levels: [Vec<ManifestBranchRef>; (MAX_MANIFEST_DEPTH as usize) - 1],
+}
+
+impl StreamingManifestBuilder {
+    fn new(domain: AccessDomainId) -> Self {
+        Self {
+            domain,
+            leaf_buf: Vec::new(),
+            levels: [Vec::new(), Vec::new(), Vec::new()],
+        }
+    }
+
+    /// Appends finalized data chunk descriptors and seals any full `MANIFEST_BRANCH_FANOUT`-sized
+    /// branch nodes into `out_branch_writes` (never sealing the last `<= 128` chunks prematurely so
+    /// small blobs stay `BlobManifestV1::Inline`).
+    fn push_chunks<F>(
+        &mut self,
+        chunks: Vec<ChunkDescriptor>,
+        out_branch_writes: &mut Vec<(BlobChunkId, Bytes)>,
+        mut seal_node: F,
+    ) -> Result<(), NodeError>
+    where
+        F: FnMut(
+            AccessDomainId,
+            &ManifestBranchNodeV1,
+        ) -> Result<(BlobChunkId, Bytes, ManifestBranchRef), NodeError>,
+    {
+        for desc in chunks {
+            self.leaf_buf.push(desc);
+            if self.leaf_buf.len() > MANIFEST_BRANCH_FANOUT {
+                let batch: Vec<ChunkDescriptor> =
+                    self.leaf_buf.drain(..MANIFEST_BRANCH_FANOUT).collect();
+                let (cid, raw, branch_ref) =
+                    seal_node(self.domain, &ManifestBranchNodeV1::Leaf(batch))?;
+                out_branch_writes.push((cid, raw));
+                self.levels[0].push(branch_ref);
+
+                for lvl in 0..self.levels.len() {
+                    if self.levels[lvl].len() > MANIFEST_BRANCH_FANOUT {
+                        let parent_batch: Vec<ManifestBranchRef> =
+                            self.levels[lvl].drain(..MANIFEST_BRANCH_FANOUT).collect();
+                        if lvl + 1 >= self.levels.len() {
+                            return Err(KernelError::InvalidBlobRange.into());
+                        }
+                        let (pcid, praw, pref) =
+                            seal_node(self.domain, &ManifestBranchNodeV1::Internal(parent_batch))?;
+                        out_branch_writes.push((pcid, praw));
+                        self.levels[lvl + 1].push(pref);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Finalizes the streaming manifest into either `BlobManifestV1::Inline` (`<= 128` chunks) or
+    /// a balanced uniform-height `BlobManifestV1::Tree`, emitting any remaining branch chunks.
+    fn finish<F>(
+        mut self,
+        out_branch_writes: &mut Vec<(BlobChunkId, Bytes)>,
+        mut seal_node: F,
+    ) -> Result<BlobRef, NodeError>
+    where
+        F: FnMut(
+            AccessDomainId,
+            &ManifestBranchNodeV1,
+        ) -> Result<(BlobChunkId, Bytes, ManifestBranchRef), NodeError>,
+    {
+        let has_tree = self.levels.iter().any(|lvl| !lvl.is_empty());
+        if !has_tree {
+            return Ok(BlobRef::new(self.domain, self.leaf_buf)?);
+        }
+        if !self.leaf_buf.is_empty() {
+            let batch = std::mem::take(&mut self.leaf_buf);
+            let (cid, raw, branch_ref) =
+                seal_node(self.domain, &ManifestBranchNodeV1::Leaf(batch))?;
+            out_branch_writes.push((cid, raw));
+            self.levels[0].push(branch_ref);
+        }
+
+        let mut root: Option<ManifestBranchRef> = None;
+        for lvl in 0..self.levels.len() {
+            if self.levels[lvl].is_empty() {
+                continue;
+            }
+            let higher_non_empty = self.levels[(lvl + 1)..].iter().any(|h| !h.is_empty());
+            if !higher_non_empty && self.levels[lvl].len() == 1 {
+                root = self.levels[lvl].pop();
+                break;
+            }
+            while !self.levels[lvl].is_empty() {
+                let take = self.levels[lvl].len().min(MANIFEST_BRANCH_FANOUT);
+                let batch: Vec<ManifestBranchRef> = self.levels[lvl].drain(..take).collect();
+                let (pcid, praw, pref) =
+                    seal_node(self.domain, &ManifestBranchNodeV1::Internal(batch))?;
+                out_branch_writes.push((pcid, praw));
+                if lvl + 1 < self.levels.len() {
+                    self.levels[lvl + 1].push(pref);
+                } else {
+                    if !self.levels[lvl].is_empty() || root.is_some() {
+                        return Err(KernelError::InvalidBlobRange.into());
+                    }
+                    root = Some(pref);
+                }
+            }
+        }
+        let root = root.ok_or(KernelError::InvalidBlobRange)?;
+        Ok(BlobRef::from_tree(self.domain, root)?)
+    }
+}
+
 struct ActiveBlobSession {
     domain: AccessDomainId,
     policy: BlobCompressionPolicy,
     tail: Vec<u8>,
-    chunks: Vec<ChunkDescriptor>,
+    manifest: StreamingManifestBuilder,
     staged_new_chunks: Vec<ChunkDescriptor>,
     staged_dedup: BTreeMap<(DomainControlId, ChunkFingerprint), ChunkDescriptor>,
     pending_added_logical: u64,
@@ -3346,7 +3468,7 @@ impl LocalNode {
                 domain,
                 policy,
                 tail: Vec::new(),
-                chunks: Vec::new(),
+                manifest: StreamingManifestBuilder::new(domain),
                 staged_new_chunks: Vec::new(),
                 staged_dedup: BTreeMap::new(),
                 pending_added_logical: 0,
@@ -3427,13 +3549,15 @@ impl LocalNode {
         };
         let (index_phase, index) = self.latest_index_key(domain)?;
 
-        // Seal every finalized FastCDC chunk from the prefix of `active.tail` without draining
-        // until `put_blob_chunk` succeeds.
+        // Seal every finalized FastCDC chunk from the prefix of `active.tail` AND any newly full
+        // Merkle B-tree manifest branches without mutating `active` until `put_blob_chunks` succeeds.
         let mut batch_descs: Vec<ChunkDescriptor> = Vec::new();
         let mut batch_new_writes: Vec<(ChunkDescriptor, Bytes)> = Vec::new();
+        let mut batch_branch_writes: Vec<(BlobChunkId, Bytes)> = Vec::new();
         let mut batch_added_physical: u64 = 0;
         let mut batch_added_logical: u64 = 0;
         let mut consumed_bytes: usize = 0;
+        let mut next_manifest: Option<StreamingManifestBuilder> = None;
 
         {
             let guard = self
@@ -3502,22 +3626,57 @@ impl LocalNode {
                 }
                 consumed_bytes = split_end;
             }
+
+            if consumed_bytes > 0 {
+                // Stage manifest updates on a shadow copy so persistence failure leaves `active` untouched.
+                let mut staged_manifest = StreamingManifestBuilder {
+                    domain: active.manifest.domain,
+                    leaf_buf: active.manifest.leaf_buf.clone(),
+                    levels: active.manifest.levels.clone(),
+                };
+                staged_manifest.push_chunks(
+                    batch_descs.clone(),
+                    &mut batch_branch_writes,
+                    |dom, node| {
+                        let mut dek = [0u8; 32];
+                        let mut nonce_raw = [0u8; 24];
+                        self.env.fill_random(&mut dek);
+                        self.env.fill_random(&mut nonce_raw);
+                        let (obj, bref) = seal_manifest_branch(
+                            dom,
+                            node,
+                            dek,
+                            ObjectNonce::from_bytes(nonce_raw),
+                        )?;
+                        let raw = Bytes::from(obj.to_canonical_bytes());
+                        let added = raw.len() as u64;
+                        guard
+                            .quota
+                            .check_additional_bytes(batch_added_physical.saturating_add(added))?;
+                        batch_added_physical = batch_added_physical.saturating_add(added);
+                        Ok((bref.chunk_id(), raw, bref))
+                    },
+                )?;
+                next_manifest = Some(staged_manifest);
+            }
         }
 
         if consumed_bytes == 0 {
             return Ok(());
         }
 
-        // Persist newly sealed chunks in a single batched transaction to minimize WAL fsyncs.
-        let written_ids: Vec<BlobChunkId> = batch_new_writes
+        // Persist newly sealed data + manifest branch chunks in a single batched transaction.
+        let mut written_ids: Vec<BlobChunkId> = batch_new_writes
             .iter()
             .map(|(desc, _)| desc.chunk_id())
             .collect();
-        if !batch_new_writes.is_empty() {
-            let chunk_batch: Vec<(BlobChunkId, Bytes)> = batch_new_writes
+        written_ids.extend(batch_branch_writes.iter().map(|(cid, _)| *cid));
+        if !written_ids.is_empty() {
+            let mut chunk_batch: Vec<(BlobChunkId, Bytes)> = batch_new_writes
                 .iter()
                 .map(|(desc, raw)| (desc.chunk_id(), raw.clone()))
                 .collect();
+            chunk_batch.extend(batch_branch_writes.iter().cloned());
             self.store.put_blob_chunks(chunk_batch).await?;
         }
 
@@ -3532,18 +3691,26 @@ impl LocalNode {
                     {
                         let _ = guard.kernel.extend_object_lease_chunks(
                             lease_id,
-                            batch_descs.iter().map(|d| d.chunk_id()),
+                            batch_descs
+                                .iter()
+                                .map(|d| d.chunk_id())
+                                .chain(batch_branch_writes.iter().map(|(cid, _)| *cid)),
                         );
                         let mut newly_recorded: Vec<ChunkDescriptor> = Vec::new();
                         for (desc, raw) in batch_new_writes {
                             guard.quota.record_chunk(desc.chunk_id(), raw.len() as u64);
                             newly_recorded.push(desc);
                         }
+                        for (cid, raw) in batch_branch_writes {
+                            guard.quota.record_chunk(cid, raw.len() as u64);
+                        }
                         if let Ok(unlocked_mut) = guard.unlocked_mut()
                             && let Some(active) = unlocked_mut.blob_sessions.get_mut(&session)
                         {
                             active.tail.drain(..consumed_bytes);
-                            active.chunks.extend(batch_descs);
+                            if let Some(updated_manifest) = next_manifest {
+                                active.manifest = updated_manifest;
+                            }
                             for desc in newly_recorded {
                                 active
                                     .staged_dedup
@@ -3627,10 +3794,12 @@ impl LocalNode {
         let splits = replica_kernel::split_fastcdc(&active.tail);
 
         let mut final_new_writes: Vec<(ChunkDescriptor, Bytes)> = Vec::new();
+        let mut final_branch_writes: Vec<(BlobChunkId, Bytes)> = Vec::new();
+        let mut final_tail_descs: Vec<ChunkDescriptor> = Vec::new();
         let mut final_added_physical: u64 = 0;
         let mut final_added_logical: u64 = 0;
 
-        {
+        let blob_ref = {
             let guard = self
                 .inner
                 .lock()
@@ -3673,31 +3842,60 @@ impl LocalNode {
                             .staged_dedup
                             .insert((index_phase, descriptor.fingerprint()), descriptor.clone());
                         final_new_writes.push((descriptor.clone(), raw));
-                        active.chunks.push(descriptor);
+                        final_tail_descs.push(descriptor);
                     }
                     SealedChunk::Deduplicated { descriptor } => {
-                        active.chunks.push(descriptor);
+                        final_tail_descs.push(descriptor);
                     }
                 }
             }
-        }
 
-        let blob_ref = BlobRef::new(active.domain, active.chunks)?;
+            let seal_branch =
+                |dom: AccessDomainId,
+                 node: &ManifestBranchNodeV1,
+                 added_phys: &mut u64|
+                 -> Result<(BlobChunkId, Bytes, ManifestBranchRef), NodeError> {
+                    let mut dek = [0u8; 32];
+                    let mut nonce_raw = [0u8; 24];
+                    self.env.fill_random(&mut dek);
+                    self.env.fill_random(&mut nonce_raw);
+                    let (obj, bref) =
+                        seal_manifest_branch(dom, node, dek, ObjectNonce::from_bytes(nonce_raw))?;
+                    let raw = Bytes::from(obj.to_canonical_bytes());
+                    let added = raw.len() as u64;
+                    guard
+                        .quota
+                        .check_additional_bytes(added_phys.saturating_add(added))?;
+                    *added_phys = added_phys.saturating_add(added);
+                    Ok((bref.chunk_id(), raw, bref))
+                };
 
-        // Persist final tail chunks in a single batched transaction + durability barrier FIRST.
+            let mut manifest = active.manifest;
+            manifest.push_chunks(
+                final_tail_descs.clone(),
+                &mut final_branch_writes,
+                |dom, node| seal_branch(dom, node, &mut final_added_physical),
+            )?;
+            manifest.finish(&mut final_branch_writes, |dom, node| {
+                seal_branch(dom, node, &mut final_added_physical)
+            })?
+        };
+
+        // Persist final tail chunks + manifest branch chunks in a single batched transaction + durability barrier FIRST.
         // On flush_durable error, latch IndeterminateCommit instead of continuing on stale memory.
         self.check_commit_healthy()?;
-        if !final_new_writes.is_empty() {
-            let chunk_batch: Vec<(BlobChunkId, Bytes)> = final_new_writes
+        if !final_new_writes.is_empty() || !final_branch_writes.is_empty() {
+            let mut chunk_batch: Vec<(BlobChunkId, Bytes)> = final_new_writes
                 .iter()
                 .map(|(desc, raw)| (desc.chunk_id(), raw.clone()))
                 .collect();
+            chunk_batch.extend(final_branch_writes.iter().cloned());
             self.store.put_blob_chunks(chunk_batch).await?;
         }
         self.flush_durable_guarded().await?;
 
-        // Only AFTER flush_durable succeeds: commit in-memory dedup, stats, AND finalize ObjectLease!
-        let lease_chunks: BTreeSet<BlobChunkId> = blob_ref.chunk_ids().into_iter().collect();
+        // Only AFTER flush_durable succeeds: commit in-memory dedup, stats, AND extend ObjectLease
+        // (preserving every previously leased data + branch chunk until `admit_record` takes ownership!).
         let total_added_logical = active
             .pending_added_logical
             .saturating_add(final_added_logical);
@@ -3707,15 +3905,23 @@ impl LocalNode {
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
             if !matches!(guard.lifecycle, NodeLifecycle::Unlocked(_))
-                || !guard
-                    .kernel
-                    .replace_object_lease_chunks(active.lease_id, lease_chunks)
+                || !guard.kernel.extend_object_lease_chunks(
+                    active.lease_id,
+                    final_tail_descs
+                        .iter()
+                        .map(|d| d.chunk_id())
+                        .chain(final_branch_writes.iter().map(|(cid, _)| *cid))
+                        .chain(blob_ref.chunk_ids()),
+                )
             {
                 return Err(NodeError::Locked);
             }
             guard.quota.add_logical_bytes(total_added_logical);
             for (desc, raw) in &final_new_writes {
                 guard.quota.record_chunk(desc.chunk_id(), raw.len() as u64);
+            }
+            for (cid, raw) in &final_branch_writes {
+                guard.quota.record_chunk(*cid, raw.len() as u64);
             }
             let unlocked = guard.unlocked_mut()?;
             for desc in active.staged_new_chunks {
@@ -3735,9 +3941,9 @@ impl LocalNode {
         Ok((blob_ref, committed_lease))
     }
 
-    /// Reads an arbitrary logical byte range `[offset, offset + len)` by streaming, verifying, and
-    /// decrypting ONLY the FastCDC chunks intersecting the requested range without buffering all
-    /// ciphertexts in RAM.
+    /// Reads an arbitrary logical byte range `[offset, offset + len)` by traversing ONLY
+    /// intersecting Merkle B-tree manifest branches (`O(log_128 N)`) and decrypting/decompressing
+    /// ONLY intersecting FastCDC data chunks without buffering all ciphertexts in RAM.
     pub async fn read_blob_range(
         &self,
         blob: &BlobRef,
@@ -3758,29 +3964,81 @@ impl LocalNode {
             return Ok(Vec::new());
         }
 
-        // Collect intersecting chunk indices & required phases in a single O(C) pass.
+        // Collect intersecting `(ChunkDescriptor, rel_start, rel_end)` slices via O(log_128 N) descent.
         let mut needed_phases = BTreeSet::new();
-        let mut plan: Vec<(usize, usize, usize)> = Vec::new();
-        let mut cursor: u64 = 0;
-        for (idx, chunk) in blob.chunks().iter().enumerate() {
-            let chunk_start = cursor;
-            let chunk_end = chunk_start
-                .checked_add(chunk.logical_length())
-                .ok_or(KernelError::InvalidBlobRange)?;
-            cursor = chunk_end;
+        let mut plan: Vec<(ChunkDescriptor, usize, usize)> = Vec::new();
 
-            if chunk_start >= end {
-                break;
+        let mut plan_leaf =
+            |leaf_start: u64, chunks: &[ChunkDescriptor]| -> Result<(), NodeError> {
+                let mut cursor = leaf_start;
+                for chunk in chunks {
+                    let chunk_start = cursor;
+                    let chunk_end = chunk_start
+                        .checked_add(chunk.logical_length())
+                        .ok_or(KernelError::InvalidBlobRange)?;
+                    cursor = chunk_end;
+
+                    if chunk_start >= end {
+                        break;
+                    }
+                    let overlap_start = chunk_start.max(offset);
+                    let overlap_end = chunk_end.min(end);
+                    if overlap_start < overlap_end {
+                        needed_phases.insert(chunk.index_phase());
+                        let rel_start = usize::try_from(overlap_start - chunk_start)
+                            .map_err(|_| KernelError::InvalidBlobRange)?;
+                        let rel_end = usize::try_from(overlap_end - chunk_start)
+                            .map_err(|_| KernelError::InvalidBlobRange)?;
+                        plan.push((chunk.clone(), rel_start, rel_end));
+                    }
+                }
+                Ok(())
+            };
+
+        match blob.manifest() {
+            BlobManifestV1::Inline(chunks) => {
+                plan_leaf(0, chunks)?;
             }
-            let overlap_start = chunk_start.max(offset);
-            let overlap_end = chunk_end.min(end);
-            if overlap_start < overlap_end {
-                needed_phases.insert(chunk.index_phase());
-                let rel_start = usize::try_from(overlap_start - chunk_start)
-                    .map_err(|_| KernelError::InvalidBlobRange)?;
-                let rel_end = usize::try_from(overlap_end - chunk_start)
-                    .map_err(|_| KernelError::InvalidBlobRange)?;
-                plan.push((idx, rel_start, rel_end));
+            BlobManifestV1::Tree(root) => {
+                let mut stack: Vec<(u64, ManifestBranchRef)> = vec![(0, root.clone())];
+                while let Some((node_start, branch_ref)) = stack.pop() {
+                    let node_end = node_start
+                        .checked_add(branch_ref.subtree_logical_length())
+                        .ok_or(KernelError::InvalidBlobRange)?;
+                    if node_start >= end || node_end <= offset {
+                        continue;
+                    }
+                    let raw = self
+                        .store
+                        .get_blob_chunk(branch_ref.chunk_id())
+                        .await?
+                        .ok_or(KernelError::MissingBlobChunk)?;
+                    let obj =
+                        CipherObjectV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+                    let node = open_manifest_branch(blob.domain(), &branch_ref, &obj)?;
+                    match node {
+                        ManifestBranchNodeV1::Leaf(chunks) => {
+                            plan_leaf(node_start, &chunks)?;
+                        }
+                        ManifestBranchNodeV1::Internal(children) => {
+                            let mut child_spans: Vec<(u64, ManifestBranchRef)> = Vec::new();
+                            let mut cursor = node_start;
+                            for child in children {
+                                let c_start = cursor;
+                                let c_end = c_start
+                                    .checked_add(child.subtree_logical_length())
+                                    .ok_or(KernelError::InvalidBlobRange)?;
+                                cursor = c_end;
+                                if c_start < end && c_end > offset {
+                                    child_spans.push((c_start, child));
+                                }
+                            }
+                            for span in child_spans.into_iter().rev() {
+                                stack.push(span);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -3804,8 +4062,7 @@ impl LocalNode {
 
         let out_cap = usize::try_from(len).map_err(|_| KernelError::InvalidBlobRange)?;
         let mut out = Vec::with_capacity(out_cap);
-        for (idx, rel_start, rel_end) in plan {
-            let chunk = &blob.chunks()[idx];
+        for (chunk, rel_start, rel_end) in plan {
             let index = index_keys
                 .get(&chunk.index_phase())
                 .ok_or(KernelError::MissingPhaseSecret)?;
@@ -3815,7 +4072,7 @@ impl LocalNode {
                 .await?
                 .ok_or(KernelError::MissingBlobChunk)?;
             let obj = CipherObjectV1::from_canonical_bytes(&bytes).map_err(KernelError::from)?;
-            let plain = open_chunk(index, chunk, &obj)?;
+            let plain = open_chunk(index, &chunk, &obj)?;
             let slice = plain
                 .get(rel_start..rel_end)
                 .ok_or(KernelError::InvalidBlobRange)?;
@@ -4122,7 +4379,8 @@ impl LocalNode {
     }
 
     /// Returns `true` iff `chunk` is referenced by at least one live admitted record
-    /// scoped to `domain`, preventing cross-domain chunk-existence oracles.
+    /// Returns true iff `chunk` is referenced by a live Blob (inline, root branch, internal branch,
+    /// or leaf data chunk) strictly scoped to `domain`, preventing cross-domain chunk-existence oracles.
     pub fn domain_owns_blob_chunk(
         &self,
         domain: AccessDomainId,
@@ -4134,6 +4392,201 @@ impl LocalNode {
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
         let _ = guard.unlocked()?;
         Ok(guard.kernel.domain_owns_blob_chunk(domain, chunk))
+    }
+
+    /// Tree-aware async ownership check covering both inline blobs and locally present
+    /// Merkle B-tree `ManifestBranch` / leaf `DataChunk` descendants strictly scoped to `domain`.
+    pub async fn domain_owns_blob_chunk_async(
+        &self,
+        domain: AccessDomainId,
+        chunk: BlobChunkId,
+    ) -> Result<bool, NodeError> {
+        let roots = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let _ = guard.unlocked()?;
+            if guard.kernel.domain_owns_blob_chunk(domain, chunk) {
+                return Ok(true);
+            }
+            guard.kernel.domain_live_manifest_roots(domain)
+        };
+        if roots.is_empty() {
+            return Ok(false);
+        }
+        let mut stack = roots;
+        let mut visited = BTreeSet::new();
+        while let Some(branch_ref) = stack.pop() {
+            if branch_ref.chunk_id() == chunk {
+                return Ok(true);
+            }
+            if !visited.insert(branch_ref.chunk_id()) {
+                continue;
+            }
+            let Some(raw) = self.store.get_blob_chunk(branch_ref.chunk_id()).await? else {
+                continue;
+            };
+            let Ok(obj) = CipherObjectV1::from_canonical_bytes(&raw) else {
+                continue;
+            };
+            let Ok(node) = open_manifest_branch(domain, &branch_ref, &obj) else {
+                continue;
+            };
+            match node {
+                ManifestBranchNodeV1::Leaf(chunks) => {
+                    if chunks.iter().any(|c| c.chunk_id() == chunk) {
+                        return Ok(true);
+                    }
+                }
+                ManifestBranchNodeV1::Internal(children) => {
+                    for child in children {
+                        if child.chunk_id() == chunk {
+                            return Ok(true);
+                        }
+                        if !visited.contains(&child.chunk_id()) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Expands live Merkle B-tree `ManifestBranchRef` roots fail-closed for conservative GC.
+    /// Returns `Ok(None)` if ANY branch chunk is missing or fails cryptographic verification
+    /// (preventing GC from ever reclaiming reachable leaf data chunks behind an un-fetched branch).
+    async fn expand_manifest_roots_for_gc(
+        &self,
+        roots: &[ManifestBranchRef],
+    ) -> Result<Option<BTreeSet<BlobChunkId>>, NodeError> {
+        let mut protected = BTreeSet::new();
+        let mut visited_branches = BTreeSet::new();
+        let mut stack: Vec<ManifestBranchRef> = roots.to_vec();
+        while let Some(branch_ref) = stack.pop() {
+            protected.insert(branch_ref.chunk_id());
+            if !visited_branches.insert(branch_ref.chunk_id()) {
+                continue;
+            }
+            let Some(raw) = self.store.get_blob_chunk(branch_ref.chunk_id()).await? else {
+                return Ok(None);
+            };
+            let Ok(obj) = CipherObjectV1::from_canonical_bytes(&raw) else {
+                return Ok(None);
+            };
+            let Ok(node) = open_manifest_branch(branch_ref.domain_id(), &branch_ref, &obj) else {
+                return Ok(None);
+            };
+            match node {
+                ManifestBranchNodeV1::Leaf(chunks) => {
+                    for desc in chunks {
+                        protected.insert(desc.chunk_id());
+                    }
+                }
+                ManifestBranchNodeV1::Internal(children) => {
+                    for child in children {
+                        protected.insert(child.chunk_id());
+                        if !visited_branches.contains(&child.chunk_id()) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(protected))
+    }
+
+    /// Computes the exact set of missing blob chunks (inline data chunks, un-fetched manifest
+    /// branches, and missing leaf data chunks under locally present branches) for `domain`,
+    /// optionally restricted to `scope_objects`.
+    pub async fn missing_blob_chunks_for_domain(
+        &self,
+        domain: AccessDomainId,
+        scope_objects: Option<&CanonicalSet<ObjectId>>,
+    ) -> Result<BTreeSet<BlobChunkId>, NodeError> {
+        let (immediate_ids, roots): (BTreeSet<BlobChunkId>, Vec<ManifestBranchRef>) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let _ = guard.unlocked()?;
+            match scope_objects {
+                None => (
+                    guard.kernel.domain_live_blob_chunks(domain),
+                    guard.kernel.domain_live_manifest_roots(domain),
+                ),
+                Some(set) => {
+                    let mut ids = BTreeSet::new();
+                    let mut rts = Vec::new();
+                    let mut seen_roots = BTreeSet::new();
+                    for &obj_id in set.iter() {
+                        if let Some(obj) = guard.kernel.object(domain, obj_id) {
+                            for cid in obj.live_blob_chunks() {
+                                ids.insert(cid);
+                            }
+                            for root in obj.live_manifest_roots() {
+                                if seen_roots.insert(root.chunk_id()) {
+                                    rts.push(root);
+                                }
+                            }
+                        }
+                    }
+                    (ids, rts)
+                }
+            }
+        };
+
+        let mut missing = BTreeSet::new();
+        if !immediate_ids.is_empty() {
+            let id_vec: Vec<BlobChunkId> = immediate_ids.iter().copied().collect();
+            let present = self.store.has_blob_chunks(&id_vec).await?;
+            for cid in immediate_ids {
+                if !present.contains(&cid) {
+                    missing.insert(cid);
+                }
+            }
+        }
+
+        // Descend every locally present manifest branch to discover missing child branches/leaves.
+        let mut stack = roots;
+        let mut visited = BTreeSet::new();
+        while let Some(branch_ref) = stack.pop() {
+            if !visited.insert(branch_ref.chunk_id()) {
+                continue;
+            }
+            let Some(raw) = self.store.get_blob_chunk(branch_ref.chunk_id()).await? else {
+                missing.insert(branch_ref.chunk_id());
+                continue;
+            };
+            let Ok(obj) = CipherObjectV1::from_canonical_bytes(&raw) else {
+                missing.insert(branch_ref.chunk_id());
+                continue;
+            };
+            let Ok(node) = open_manifest_branch(domain, &branch_ref, &obj) else {
+                missing.insert(branch_ref.chunk_id());
+                continue;
+            };
+            match node {
+                ManifestBranchNodeV1::Leaf(chunks) => {
+                    let leaf_ids: Vec<BlobChunkId> = chunks.iter().map(|c| c.chunk_id()).collect();
+                    let present = self.store.has_blob_chunks(&leaf_ids).await?;
+                    for cid in leaf_ids {
+                        if !present.contains(&cid) {
+                            missing.insert(cid);
+                        }
+                    }
+                }
+                ManifestBranchNodeV1::Internal(children) => {
+                    for child in children {
+                        if !visited.contains(&child.chunk_id()) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(missing)
     }
 
     /// Returns `UserControlRecordV1` chains strictly scoped to members of `domain` (plus the
@@ -4498,6 +4951,8 @@ impl LocalNode {
     }
 
     /// Executes ONLY the lock-free resumable Mark step (no physical deletion).
+    /// Expands live Merkle B-tree manifest branches fail-closed so un-fetched or corrupt branches
+    /// abort GC rather than reclaiming reachable leaf data chunks.
     /// Call `finish_gc_sweep` with the returned candidates to perform generation-gated deletion.
     pub async fn step_gc_mark_only(&self, step_budget: usize) -> Result<GcStepOutcome, NodeError> {
         self.check_commit_healthy()?;
@@ -4508,21 +4963,51 @@ impl LocalNode {
         let stored: BTreeSet<BlobChunkId> = stored_vec.into_iter().collect();
         let mono_ms = self.env.monotonic_ms();
 
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        let _ = guard.unlocked()?;
-        let boot_epoch = guard.boot_epoch;
-        Ok(guard
-            .kernel
-            .step_conservative_gc(&stored, boot_epoch, mono_ms, step_budget))
+        let (outcome, manifest_roots) = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let _ = guard.unlocked()?;
+            let boot_epoch = guard.boot_epoch;
+            let out = guard
+                .kernel
+                .step_conservative_gc(&stored, boot_epoch, mono_ms, step_budget);
+            let roots = if matches!(out, GcStepOutcome::Complete { .. }) {
+                guard.kernel.protected_manifest_roots()
+            } else {
+                Vec::new()
+            };
+            (out, roots)
+        };
+        match outcome {
+            GcStepOutcome::Complete {
+                reclaimable,
+                verified_generation,
+            } if !manifest_roots.is_empty() => {
+                let Some(tree_protected) =
+                    self.expand_manifest_roots_for_gc(&manifest_roots).await?
+                else {
+                    return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
+                };
+                let filtered: Vec<BlobChunkId> = reclaimable
+                    .into_iter()
+                    .filter(|cid| !tree_protected.contains(cid))
+                    .collect();
+                Ok(GcStepOutcome::Complete {
+                    reclaimable: filtered,
+                    verified_generation,
+                })
+            }
+            other => Ok(other),
+        }
     }
 
     /// Executes the linearized Sweep phase inside `write_sweep_gate`:
     /// blocked while `IndeterminateCommit`; re-verifies ALL 5 kernel retention roots (including
-    /// `ObjectLease` and any commits that occurred after Mark finished), deletes only genuinely
-    /// unprotected chunks, flushes durable, and prunes deleted chunk IDs from `dedup_index` & `storage_stats`.
+    /// `ObjectLease`, fail-closed Merkle B-tree manifest expansion, and any commits that occurred
+    /// after Mark finished), deletes only genuinely unprotected chunks, flushes durable, and
+    /// prunes deleted chunk IDs from `dedup_index` & `storage_stats`.
     pub async fn finish_gc_sweep(
         &self,
         candidates: &[BlobChunkId],
@@ -4530,7 +5015,7 @@ impl LocalNode {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
         let mono_ms = self.env.monotonic_ms();
-        let (final_reclaimable, verified_gen) = {
+        let (mut final_reclaimable, verified_gen, manifest_roots) = {
             let guard = self
                 .inner
                 .lock()
@@ -4543,8 +5028,29 @@ impl LocalNode {
             else {
                 return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
             };
-            (filtered, guard.kernel.retention_root_generation())
+            (
+                filtered,
+                guard.kernel.retention_root_generation(),
+                guard.kernel.protected_manifest_roots(),
+            )
         };
+
+        if !manifest_roots.is_empty() {
+            let Some(tree_protected) = self.expand_manifest_roots_for_gc(&manifest_roots).await?
+            else {
+                return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
+            };
+            final_reclaimable.retain(|cid| !tree_protected.contains(cid));
+            // Re-verify no new retention root / tree blob landed while reading branch chunks.
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let _ = guard.unlocked()?;
+            if guard.kernel.retention_root_generation() != verified_gen {
+                return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
+            }
+        }
 
         if !final_reclaimable.is_empty() {
             if let Err(err) = self.store.delete_blob_chunks(&final_reclaimable).await {
