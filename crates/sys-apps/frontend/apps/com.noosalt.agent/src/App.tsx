@@ -46,7 +46,7 @@ export function App() {
         <div class="relative flex min-h-0 flex-1 overflow-hidden">
           <Show when={s.effectiveSidebarOpen()}>
             <aside
-              class="z-[25] flex min-h-0 w-[248px] shrink-0 flex-col border-r border-ag-rim bg-ag-canvas"
+              class="z-[25] flex min-h-0 w-[clamp(184px,26vw,248px)] max-w-[calc(100vw-40px)] shrink-0 flex-col border-r border-ag-rim bg-ag-canvas"
               data-testid="agent-thread-sidebar"
             >
               <ThreadList
@@ -191,7 +191,7 @@ export function App() {
       <Show when={!s.effectiveSidebarOpen() ? s.undoToast() : null}>
         {(toast) => (
           <div
-            class="fixed bottom-[22px] left-1/2 z-[65] inline-flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-ag-rim-strong bg-ag-floating py-[7px] pr-2.5 pl-3.5 text-[12px] text-ns-ink shadow-[var(--ag-shadow-lg)]"
+            class="fixed bottom-[22px] left-1/2 z-[65] inline-flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2.5 rounded-full border border-ag-rim-strong bg-ag-floating py-[7px] pr-2.5 pl-3.5 text-[12px] text-ns-ink shadow-[var(--ag-shadow-lg)]"
             data-testid="thread-undo-toast"
           >
             <span>

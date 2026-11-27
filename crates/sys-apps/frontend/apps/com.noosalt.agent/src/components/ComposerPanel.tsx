@@ -265,7 +265,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
 
                       <Popover.Portal>
                         <Popover.Content
-                          class="ag-fade-up z-40 flex max-h-[290px] w-[248px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[13px] border border-[var(--ag-composer-glass-border)] bg-[var(--ag-popover-glass-bg)] shadow-[var(--ag-composer-glass-highlight),var(--ag-shadow-lg)] backdrop-blur-[14px] backdrop-saturate-130 outline-none"
+                          class="ag-fade-up z-40 flex max-h-[min(290px,65dvh)] w-[min(248px,calc(100vw-24px))] flex-col overflow-hidden rounded-[13px] border border-[var(--ag-composer-glass-border)] bg-[var(--ag-popover-glass-bg)] shadow-[var(--ag-composer-glass-highlight),var(--ag-shadow-lg)] backdrop-blur-[14px] backdrop-saturate-130 outline-none"
                           data-testid="agent-model-popover"
                         >
                           <div class="flex-1 overflow-y-auto p-[5px]">

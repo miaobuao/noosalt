@@ -1688,7 +1688,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
           <Dialog.Overlay class="fixed inset-0 z-60 bg-ns-scrim/90 backdrop-blur-[7px]" />
           <div class="pointer-events-none fixed inset-0 z-61 flex items-center justify-center p-4">
             <Dialog.Content
-              class="ag-fade-up pointer-events-auto flex w-full max-w-[452px] flex-col overflow-hidden rounded-2xl border border-ag-rim-strong bg-ag-floating shadow-[var(--ag-top-light),var(--ag-shadow-lg)] outline-none"
+              class="ag-fade-up pointer-events-auto flex max-h-[calc(100dvh-24px)] w-full max-w-[452px] flex-col overflow-hidden rounded-2xl border border-ag-rim-strong bg-ag-floating shadow-[var(--ag-top-light),var(--ag-shadow-lg)] outline-none"
               data-testid="mcp-server-editor-modal"
               onOpenAutoFocus={(e) => {
                 const targetIdx = mcpFocusHeaderIdx();
@@ -1721,7 +1721,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                 </Dialog.CloseButton>
               </div>
 
-              <div class="flex max-h-[360px] flex-col gap-[11px] overflow-y-auto bg-ag-floating px-4 py-3.5">
+              <div class="flex max-h-[min(360px,62dvh)] flex-col gap-[11px] overflow-y-auto bg-ag-floating px-4 py-3.5">
                 <Show when={mcpEditNote()}>
                   {(note) => (
                     <div class="rounded-lg border border-ag-rim bg-ag-well px-2.5 py-2 text-[11.5px] leading-[1.45] text-ns-muted">

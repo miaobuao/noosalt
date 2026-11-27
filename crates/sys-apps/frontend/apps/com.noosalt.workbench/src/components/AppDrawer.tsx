@@ -444,7 +444,7 @@ export function AppDrawer(props: AppDrawerProps) {
                 </span>
               </div>
             </div>
-            <div class="grid grid-cols-4 gap-1.5 sm:grid-cols-5">
+            <div class="grid grid-cols-2 gap-1.5 min-[260px]:grid-cols-3 min-[340px]:grid-cols-4 sm:grid-cols-5">
               <For each={filteredGlobalApps()}>{(app) => renderAppTile(app, null)}</For>
             </div>
           </section>
@@ -566,7 +566,7 @@ export function AppDrawer(props: AppDrawerProps) {
                 </Show>
 
                 <Show when={expanded()}>
-                  <div class="grid grid-cols-4 gap-1.5 sm:grid-cols-5">
+                  <div class="grid grid-cols-2 gap-1.5 min-[260px]:grid-cols-3 min-[340px]:grid-cols-4 sm:grid-cols-5">
                     <For each={section.apps}>
                       {(app) => renderAppTile(app, section.space)}
                     </For>
@@ -645,7 +645,7 @@ export function AppDrawer(props: AppDrawerProps) {
           }}
         >
           <div
-            class="wb-surface-card flex max-h-[min(82vh,640px)] w-[min(92vw,600px)] flex-col overflow-hidden rounded-2xl border shadow-2xl"
+            class="wb-surface-card flex max-h-[min(82dvh,640px)] w-[min(92vw,600px)] flex-col overflow-hidden rounded-2xl border shadow-2xl"
           >
             <div class="flex items-center justify-between gap-2 border-b border-[var(--ns-border)] px-4 py-2.5">
               <span class="text-[13.5px] font-semibold text-[var(--ns-ink)]">

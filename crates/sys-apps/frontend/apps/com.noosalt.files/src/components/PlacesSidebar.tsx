@@ -49,7 +49,7 @@ export function PlacesSidebar(props: PlacesSidebarProps) {
       <aside
         data-testid="files-places-sidebar"
         aria-label={props.dict.places}
-        class="flex h-full w-[186px] shrink-0 flex-col border-r border-ns-border bg-ns-surface-low/80 max-[480px]:absolute max-[480px]:inset-y-0 max-[480px]:left-0 max-[480px]:z-30 max-[480px]:w-[228px] max-[480px]:bg-ns-surface-low max-[480px]:shadow-xl"
+        class="flex h-full w-[clamp(156px,22vw,186px)] shrink-0 flex-col border-r border-ns-border bg-ns-surface-low/80 max-[480px]:absolute max-[480px]:inset-y-0 max-[480px]:left-0 max-[480px]:z-30 max-[480px]:w-[min(228px,calc(100vw-40px))] max-[480px]:bg-ns-surface-low max-[480px]:shadow-xl"
       >
         <div class="flex-1 space-y-4 overflow-y-auto p-2.5">
           <section class="space-y-0.5">

@@ -262,7 +262,7 @@ ol.md-list {
   font-size: 13px;
   line-height: 1.5;
   min-height: 36px;
-  max-height: 180px;
+  max-height: min(180px, 34dvh);
   overflow-y: auto;
   white-space: pre-wrap;
   word-break: break-word;
@@ -340,7 +340,7 @@ ol.md-list {
   line-height: 1;
   vertical-align: middle;
   user-select: none;
-  max-width: 240px;
+  max-width: min(240px, 100%);
   position: relative;
 }
 .composer-chip.is-mention {

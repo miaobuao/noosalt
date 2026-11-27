@@ -193,7 +193,7 @@ export function App() {
       class="flex h-full w-full flex-row overflow-hidden bg-ns-surface text-ns-ink max-[640px]:flex-col"
     >
       {/* Navigation Rail (left sidebar on desktop, scrollable pill strip on narrow/mobile) */}
-      <aside class="flex w-[212px] shrink-0 flex-col border-r border-ns-border bg-ns-surface-low/80 p-3 max-[640px]:w-full max-[640px]:border-r-0 max-[640px]:border-b max-[640px]:px-3 max-[640px]:py-2.5">
+      <aside class="flex w-[clamp(168px,24vw,212px)] shrink-0 flex-col border-r border-ns-border bg-ns-surface-low/80 p-3 max-[640px]:w-full max-[640px]:border-r-0 max-[640px]:border-b max-[640px]:px-3 max-[640px]:py-2.5">
         <div class="mb-3 flex items-center gap-2 px-2 max-[640px]:mb-2 max-[640px]:px-0">
           <SlidersIcon size={17} class="text-ns-primary" />
           <h1 class="text-[15px] font-semibold tracking-tight text-ns-ink">
@@ -276,7 +276,7 @@ export function App() {
                       <h2 class="text-[12px] font-semibold tracking-wide text-ns-muted uppercase">
                         {dict().themeLabel}
                       </h2>
-                      <div class="grid grid-cols-3 gap-2.5">
+                      <div class="grid grid-cols-1 gap-2.5 min-[300px]:grid-cols-3">
                         {(
                           [
                             { id: "system" as const, label: dict().themeSystem },

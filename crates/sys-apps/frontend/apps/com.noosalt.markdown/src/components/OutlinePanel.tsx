@@ -34,7 +34,7 @@ export function OutlinePanel(props: OutlinePanelProps) {
   return (
     <Show when={props.open}>
       <aside
-        class="flex min-h-0 w-[224px] shrink-0 flex-col border-r border-ns-border bg-ns-surface-low max-[760px]:w-[180px] max-[560px]:hidden"
+        class="flex min-h-0 w-[clamp(164px,24vw,224px)] shrink-0 flex-col border-r border-ns-border bg-ns-surface-low max-[560px]:hidden"
         aria-label={props.dict.outlineHeading}
       >
         <div class="px-3.5 pt-3 pb-2 text-[11px] font-bold tracking-[0.06em] text-ns-muted uppercase">

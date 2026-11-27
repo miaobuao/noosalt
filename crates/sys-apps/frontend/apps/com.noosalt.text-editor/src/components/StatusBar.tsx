@@ -101,7 +101,7 @@ export function StatusBar(props: StatusBarProps) {
             onChange={(lang) => props.onLanguageChange(lang)}
             options={langOptions()}
             triggerClass="h-[22px] min-h-0 gap-1 rounded-[6px] border-0 bg-transparent px-1.5 py-0 text-[11.5px] font-semibold text-ns-muted hover:border-transparent hover:bg-ns-surface-high hover:text-ns-ink"
-            contentClass="min-w-[140px]"
+            contentClass="min-w-[min(140px,calc(100vw-16px))]"
           />
         </div>
 

@@ -287,7 +287,7 @@ export function CommandPalette(props: {
           }}
         >
           <Dialog.Content
-            class="ag-fade-up flex max-h-[480px] w-full max-w-[560px] flex-col overflow-hidden rounded-[14px] border border-ag-rim-strong bg-ag-floating shadow-[var(--ag-shadow-lg)] outline-none"
+            class="ag-fade-up flex max-h-[min(480px,80dvh)] w-full max-w-[560px] flex-col overflow-hidden rounded-[14px] border border-ag-rim-strong bg-ag-floating shadow-[var(--ag-shadow-lg)] outline-none"
             data-testid="agent-command-palette"
             onOpenAutoFocus={(e) => {
               e.preventDefault();
