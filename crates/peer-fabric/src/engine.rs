@@ -24,11 +24,12 @@ use node_substrate::{
     GcStepOutcome, GrantableRole, HandshakeAuth, HandshakeHello, HistorySealV1, KernelError,
     LeaseId, LocalNode, LocalWorkEntry, LocalWorkReason, MAX_INLINE_SEAL_RECORDS,
     MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, MeshEvent, NodeError, ObjectGenesisV1,
-    ObjectId, ObjectLease, ObjectNonce, PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1,
-    RecordPlaintextV1, RecordSummaryPage, RetentionPinRequest, RetentionRef, Role, SchemaVersion,
-    SealChunkCoord, SealChunkCount, SignedRecordV1, StorageEpoch, SymmetricKey, TipsQuery, TopicId,
-    UserId, WireValue, aead_decrypt, aead_encrypt, derive_content_hash, derive_history_seal_root,
-    derive_phase_secret_commit, derive_topic_keys, domain_separated_hash, hpke_seal,
+    ObjectId, ObjectLease, ObjectNonce, PhaseSecret, ReconcileIndex, RecordContextV1, RecordId,
+    RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage, RetentionPinRequest, RetentionRef, Role,
+    SchemaVersion, SealChunkCoord, SealChunkCount, SignedRecordV1, StorageEpoch, SymmetricKey,
+    TipsQuery, TopicId, UserId, WireValue, aead_decrypt, aead_encrypt, derive_content_hash,
+    derive_history_seal_root, derive_phase_secret_commit, derive_topic_keys, domain_separated_hash,
+    hpke_seal, reconcile_step,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::Semaphore;
@@ -44,9 +45,10 @@ use crate::facade::{
     FabricNodeStatus, NodeIdentityStatus, OpenedRecord, PendingInvitationSnapshot, ProgressCounter,
 };
 use crate::wire::{
-    AckCoverageKind, AckScope, DropTtlMs, DurableAckV1, EphemeralTarget, GossipFrameV1,
-    ObjectScope, PEER_LINK_ALPN, PeerCaps, PeerLinkReq, PeerLinkResp, StorageClass,
-    SyncResponsePayload, VerifiedFabricPeerLink,
+    AckCoverageKind, AckScope, DropTtlMs, DurableAckV1, EphemeralTarget,
+    FinalizeSyncResponsePayload, GossipFrameV1, MAX_SYNC_CONTROL_PAGE_ITEMS, ObjectScope,
+    PEER_LINK_ALPN, PeerCaps, PeerLinkReq, PeerLinkResp, StorageClass, SyncControlsResponsePayload,
+    VerifiedFabricPeerLink,
 };
 
 /// Exclusive L3 `FabricKv` bucket partition IDs (prevents silent numeric collisions across subsystems).
@@ -79,7 +81,9 @@ const MAX_CONCURRENT_MESH_SYNCS: usize = 32;
 const STREAM_IO_TIMEOUT_MS: u64 = 15_000;
 const MAX_SYNC_RECORDS_PER_ROUND: usize = 256;
 const MAX_SYNC_RECORDS_BYTES: usize = 3 * 1024 * 1024;
-const MAX_SYNC_ROUNDS: usize = 64;
+const MAX_RBSR_ROUNDS: usize = 64;
+const MAX_CONTROL_SYNC_PAGES: usize = 512;
+const MAX_FRAMES_PER_PEER_STREAM: usize = 4_096;
 const MAX_FETCH_CHUNKS_RESP_BYTES: usize = 6 * 1024 * 1024;
 const FETCH_CHUNKS_BATCH_SIZE: usize = 4;
 
@@ -1059,50 +1063,194 @@ impl FabricNode {
             .node
             .finish_responder_handshake(responder, &client_sig)?;
 
-        // Step 2: Receive authenticated PeerLinkReq (`Sync`, `FetchChunks`, `DropPut`, or `DropSubscribe`)
-        let Some(req_bytes) = self.recv_frame_timed(inbound.stream.as_ref()).await? else {
-            return Ok(());
-        };
-        let req = PeerLinkReq::from_canonical_bytes(&req_bytes).map_err(KernelError::from)?;
-        if let PeerLinkReq::DropSubscribe {
-            parent_domain,
-            subscriptions,
-        } = req
-        {
-            return self
-                .handle_drop_subscribe_stream(
-                    verified.peer(),
-                    inbound.stream,
-                    parent_domain,
-                    subscriptions,
-                )
-                .await;
+        // Step 2: Receive authenticated PeerLinkReq frames on this stream (supports both single-RPC
+        // callers and multi-frame RBSR / paginated control sync over ONE authenticated stream).
+        let mut cached_reconcile: Option<(AccessDomainId, ObjectScope, ReconcileIndex)> = None;
+        for _ in 0..MAX_FRAMES_PER_PEER_STREAM {
+            let Some(req_bytes) = self.recv_frame_timed(inbound.stream.as_ref()).await? else {
+                break;
+            };
+            let req = PeerLinkReq::from_canonical_bytes(&req_bytes).map_err(KernelError::from)?;
+            if let PeerLinkReq::DropSubscribe {
+                parent_domain,
+                subscriptions,
+            } = req
+            {
+                return self
+                    .handle_drop_subscribe_stream(
+                        verified.peer(),
+                        inbound.stream,
+                        parent_domain,
+                        subscriptions,
+                    )
+                    .await;
+            }
+            if matches!(
+                req,
+                PeerLinkReq::SyncControls { .. } | PeerLinkReq::PushRecords { .. }
+            ) {
+                cached_reconcile = None;
+            }
+            let resp = self
+                .process_peer_request(verified.peer(), req, &mut cached_reconcile)
+                .await?;
+            inbound
+                .stream
+                .send_frame(Bytes::from(resp.to_canonical_bytes()))
+                .await
+                .map_err(|e| FabricError::Transport(e.to_string()))?;
         }
-        let resp = self.process_peer_request(verified.peer(), req).await?;
-        inbound
-            .stream
-            .send_frame(Bytes::from(resp.to_canonical_bytes()))
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
         inbound.stream.close().await;
         Ok(())
+    }
+
+    fn seal_authorized_phase_secrets(
+        &self,
+        domain: AccessDomainId,
+        peer: node_substrate::DeviceRef,
+        phases: impl IntoIterator<Item = DomainControlId>,
+    ) -> Result<Vec<(DomainControlId, node_substrate::HpkeBox)>, FabricError> {
+        let mut out = Vec::new();
+        let Some(dom) = self.node.domain_state(domain)? else {
+            return Ok(out);
+        };
+        let parent_state = match dom.genesis().parent_domain() {
+            Some(pid) => self.node.domain_state(pid)?,
+            None => None,
+        };
+        let Some(peer_hpke) = self.node.active_device_hpke_key(peer)? else {
+            return Ok(out);
+        };
+        let unique: BTreeSet<DomainControlId> = phases.into_iter().collect();
+        for phase_cid in unique.into_iter().take(64) {
+            let authorized_at_phase = dom
+                .effective_role_at_phase(peer.user, phase_cid, parent_state.as_ref())
+                .is_some();
+            if !authorized_at_phase {
+                continue;
+            }
+            if let Some(secret) = self.node.domain_phase_secret(domain, phase_cid)? {
+                let mut eph_seed = Zeroizing::new([0u8; 32]);
+                self.node.env().fill_random(&mut *eph_seed);
+                let aad = sync_phase_secret_aad(domain, phase_cid, peer);
+                if let Ok(boxed) = hpke_seal(
+                    &peer_hpke,
+                    PURPOSE_SYNC_PHASE_SECRET_INFO,
+                    &aad,
+                    secret.expose_secret(),
+                    *eph_seed,
+                ) {
+                    out.push((phase_cid, boxed));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn open_and_register_phase_secrets(
+        &self,
+        domain: AccessDomainId,
+        envelopes: Vec<(DomainControlId, node_substrate::HpkeBox)>,
+    ) -> Result<bool, FabricError> {
+        let mut updated = false;
+        if envelopes.is_empty() {
+            return Ok(false);
+        }
+        if let Ok(local_dev) = self.node.local_device() {
+            let local_ref = local_dev.device_ref();
+            for (phase_cid, hpke_box) in envelopes {
+                if self.node.domain_phase_secret(domain, phase_cid)?.is_some() {
+                    continue;
+                }
+                let aad = sync_phase_secret_aad(domain, phase_cid, local_ref);
+                if let Ok(plain) =
+                    local_dev
+                        .hpke_key()
+                        .open(&hpke_box, PURPOSE_SYNC_PHASE_SECRET_INFO, &aad)
+                    && let Ok(raw) = <[u8; 32]>::try_from(plain.as_slice())
+                    && self
+                        .node
+                        .register_phase_secret(domain, phase_cid, PhaseSecret::from_bytes(raw))
+                        .await
+                        .is_ok()
+                {
+                    updated = true;
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    async fn admit_synced_records_topo(
+        &self,
+        domain: AccessDomainId,
+        records: Vec<SignedRecordV1>,
+    ) -> Result<(u32, Vec<SignedRecordV1>), FabricError> {
+        let mut pending = topo_sort_records(
+            records
+                .into_iter()
+                .filter(|rec| rec.context.domain == domain)
+                .collect(),
+        );
+        let mut admitted_total = 0u32;
+        for _ in 0..8 {
+            if pending.is_empty() {
+                break;
+            }
+            let outcomes = self
+                .node
+                .admit_record_batch(pending.clone(), AdmissionOrigin::Remote, Vec::new())
+                .await?;
+            let mut next_pending = Vec::new();
+            let mut progressed = false;
+            for (rec, outcome) in pending.into_iter().zip(outcomes) {
+                let obj_id = rec.context.object;
+                match outcome {
+                    AcceptOutcome::Admitted { record_id, .. } => {
+                        progressed = true;
+                        admitted_total = admitted_total.saturating_add(1);
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "watch channel may have no subscribers"
+                        )]
+                        let _ = self.events_tx.send(FabricEvent::RecordAccepted {
+                            domain,
+                            object: obj_id,
+                            record_id,
+                        });
+                    }
+                    AcceptOutcome::PendingDependency { .. } => next_pending.push(rec),
+                    AcceptOutcome::RoutedToLocalWork(_)
+                    | AcceptOutcome::DeterministicallyRejected(_) => {}
+                }
+            }
+            pending = next_pending;
+            if !progressed {
+                break;
+            }
+        }
+        Ok((admitted_total, pending))
     }
 
     async fn process_peer_request(
         &self,
         peer: node_substrate::DeviceRef,
         req: PeerLinkReq,
+        cached_reconcile: &mut Option<(AccessDomainId, ObjectScope, ReconcileIndex)>,
     ) -> Result<PeerLinkResp, FabricError> {
         match req {
-            PeerLinkReq::Sync {
+            PeerLinkReq::SyncControls {
                 domain,
                 aoi: remote_aoi,
-                known_record_ids,
-                offered_records,
+                known_domain_head,
+                known_parent_head,
+                domain_control_offset,
+                user_control_offset,
+                push_only,
                 offered_domain_controls,
                 offered_user_controls,
             } => {
-                // Apply offered user controls first (enables learning new devices)
+                // Apply offered user controls first (enables learning new devices).
                 for uc in offered_user_controls {
                     #[expect(
                         clippy::let_underscore_must_use,
@@ -1140,55 +1288,192 @@ impl FabricNode {
                     )]
                     let _ = self.refresh_or_leave_domain_topic(domain).await;
                 }
-                // Check peer's effective authorization in `domain` (domain-scoped check!)
+
+                // Multi-page push-only intake returns an empty ack without disclosing ANY local state.
+                if push_only {
+                    return Ok(PeerLinkResp::SyncControls(Box::new(
+                        SyncControlsResponsePayload {
+                            user_controls: Vec::new(),
+                            has_more_user_controls: false,
+                            domain_controls: Vec::new(),
+                            has_more_domain_controls: false,
+                            remote_control_head: None,
+                            shared_objects: ObjectScope::All,
+                            remote_aoi_version: 0,
+                            phase_secret_envelopes: Vec::new(),
+                        },
+                    )));
+                }
+
+                // Check peer's effective authorization in `domain` BEFORE disclosing any local state!
                 if self.node.effective_role(domain, peer.user)?.is_none() {
                     return Ok(PeerLinkResp::Unauthorized);
                 }
 
-                // Admit any offered records in topological causal order via Group Commit (strictly scoped to `domain`!)
-                let mut pending = topo_sort_records(
-                    offered_records
-                        .into_iter()
-                        .filter(|rec| rec.context.domain == domain)
-                        .collect(),
-                );
-                for _ in 0..8 {
-                    if pending.is_empty() {
-                        break;
-                    }
-                    let outcomes = self
-                        .node
-                        .admit_record_batch(pending.clone(), AdmissionOrigin::Remote, Vec::new())
-                        .await?;
-                    let mut next_pending = Vec::new();
-                    let mut progressed = false;
-                    for (rec, outcome) in pending.into_iter().zip(outcomes) {
-                        let obj_id = rec.context.object;
-                        match outcome {
-                            AcceptOutcome::Admitted { record_id, .. } => {
-                                progressed = true;
-                                #[expect(
-                                    clippy::let_underscore_must_use,
-                                    reason = "watch channel may have no subscribers"
-                                )]
-                                let _ = self.events_tx.send(FabricEvent::RecordAccepted {
-                                    domain,
-                                    object: obj_id,
-                                    record_id,
-                                });
-                            }
-                            AcceptOutcome::PendingDependency { .. } => next_pending.push(rec),
-                            AcceptOutcome::RoutedToLocalWork(_)
-                            | AcceptOutcome::DeterministicallyRejected(_) => {}
+                let (local_aoi_version, local_aoi) = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.aoi.get(&domain).cloned())
+                    .unwrap_or((0, ObjectScope::All));
+                let shared_s = local_aoi.intersect(&remote_aoi);
+
+                let dom_opt = self.node.domain_state(domain)?;
+                let remote_control_head = dom_opt.as_ref().map(node_substrate::DomainState::head);
+                let mut all_domain_controls = Vec::new();
+                let mut parent_head_opt = None;
+                if let Some(ref dom) = dom_opt {
+                    if let Some(pid) = dom.genesis().parent_domain() {
+                        parent_head_opt = self.node.domain_state(pid)?.map(|pd| pd.head());
+                        if known_parent_head != parent_head_opt {
+                            all_domain_controls.extend(self.node.domain_control_records(pid)?);
                         }
                     }
-                    pending = next_pending;
-                    if !progressed {
-                        break;
+                    if known_domain_head != remote_control_head
+                        || known_parent_head != parent_head_opt
+                    {
+                        all_domain_controls.extend(dom.control_records().cloned());
                     }
                 }
+                let d_off = usize::try_from(domain_control_offset)
+                    .unwrap_or(all_domain_controls.len())
+                    .min(all_domain_controls.len());
+                let d_end = d_off
+                    .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
+                    .min(all_domain_controls.len());
+                let has_more_domain_controls = d_end < all_domain_controls.len();
+                let domain_controls = all_domain_controls[d_off..d_end].to_vec();
 
-                // Compute intersection S = local_aoi \cap remote_aoi
+                let all_user_controls = self.node.domain_member_user_controls(domain)?;
+                let u_off = usize::try_from(user_control_offset)
+                    .unwrap_or(all_user_controls.len())
+                    .min(all_user_controls.len());
+                let u_end = u_off
+                    .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
+                    .min(all_user_controls.len());
+                let has_more_user_controls = u_end < all_user_controls.len();
+                let user_controls = all_user_controls[u_off..u_end].to_vec();
+
+                let phase_secret_envelopes = if domain_control_offset == 0 {
+                    if let Some(head) = remote_control_head {
+                        self.seal_authorized_phase_secrets(domain, peer, [head])?
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                Ok(PeerLinkResp::SyncControls(Box::new(
+                    SyncControlsResponsePayload {
+                        user_controls,
+                        has_more_user_controls,
+                        domain_controls,
+                        has_more_domain_controls,
+                        remote_control_head,
+                        shared_objects: shared_s,
+                        remote_aoi_version: local_aoi_version,
+                        phase_secret_envelopes,
+                    },
+                )))
+            }
+            PeerLinkReq::Reconcile {
+                domain,
+                aoi: remote_aoi,
+                message,
+            } => {
+                if self.node.effective_role(domain, peer.user)?.is_none() {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }
+                let local_aoi = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.aoi.get(&domain).map(|(_, a)| a.clone()))
+                    .unwrap_or(ObjectScope::All);
+                let shared_s = local_aoi.intersect(&remote_aoi);
+
+                let needs_rebuild = match cached_reconcile.as_ref() {
+                    Some((d, s, _)) => *d != domain || *s != shared_s,
+                    None => true,
+                };
+                if needs_rebuild {
+                    let ids = self
+                        .node
+                        .domain_record_ids_in_scope_async(domain, shared_s.as_subset())
+                        .await?;
+                    let idx = ReconcileIndex::from_ids(ids.into_iter().collect());
+                    *cached_reconcile = Some((domain, shared_s, idx));
+                }
+                let Some((_, _, idx)) = cached_reconcile.as_ref() else {
+                    return Err(FabricError::Transport("reconcile index missing".into()));
+                };
+                let step = reconcile_step(idx, &message).map_err(KernelError::from)?;
+                Ok(PeerLinkResp::Reconcile {
+                    message: step.response,
+                    request_ids: step.need_from_peer,
+                    offer_ids: step.have_for_peer,
+                })
+            }
+            PeerLinkReq::PushRecords { domain, records } => {
+                if self.node.effective_role(domain, peer.user)?.is_none() {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }
+                let (admitted, _) = self.admit_synced_records_topo(domain, records).await?;
+                Ok(PeerLinkResp::PushRecordsAck { admitted })
+            }
+            PeerLinkReq::FetchRecords {
+                domain,
+                aoi: remote_aoi,
+                record_ids,
+            } => {
+                if self.node.effective_role(domain, peer.user)?.is_none() {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }
+                let local_aoi = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.aoi.get(&domain).map(|(_, a)| a.clone()))
+                    .unwrap_or(ObjectScope::All);
+                let shared_s = local_aoi.intersect(&remote_aoi);
+                let mut records = Vec::new();
+                let mut packed_bytes = 0usize;
+                let mut seen = BTreeSet::new();
+                let mut phases = Vec::new();
+                for rid in record_ids {
+                    if !seen.insert(rid) {
+                        continue;
+                    }
+                    if let Some((rec, _, _, _)) = self.node.get_record_async(domain, rid).await? {
+                        if !shared_s.contains(&rec.context.object) {
+                            continue;
+                        }
+                        let est = rec.ciphertext.ciphertext().len().saturating_add(512);
+                        if !records.is_empty()
+                            && packed_bytes.saturating_add(est) > MAX_SYNC_RECORDS_BYTES
+                        {
+                            break;
+                        }
+                        packed_bytes = packed_bytes.saturating_add(est);
+                        phases.push(rec.context.policy_phase);
+                        records.push(rec);
+                    }
+                }
+                let phase_secret_envelopes =
+                    self.seal_authorized_phase_secrets(domain, peer, phases)?;
+                Ok(PeerLinkResp::FetchRecords {
+                    records,
+                    phase_secret_envelopes,
+                })
+            }
+            PeerLinkReq::FinalizeSync {
+                domain,
+                aoi: remote_aoi,
+            } => {
+                if self.node.effective_role(domain, peer.user)?.is_none() {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }
                 let (local_aoi_version, local_aoi) = self
                     .state
                     .lock()
@@ -1200,31 +1485,8 @@ impl FabricNode {
                     self.compute_scoped_root(domain, &shared_s).await?;
                 let (_, peer_aoi_digest) = self.compute_scoped_root(domain, &local_aoi).await?;
 
-                // Return records missing from requester within shared_s, bounded per round.
-                let all_local_records = self.node.domain_records_async(domain).await?;
-                let mut missing_records = Vec::new();
-                let mut packed_bytes = 0usize;
-                let mut has_more_records = false;
-                for r in all_local_records {
-                    if !shared_s.contains(&r.context.object)
-                        || known_record_ids.contains(&r.record_id())
-                    {
-                        continue;
-                    }
-                    let est = r.ciphertext.ciphertext().len().saturating_add(512);
-                    if !missing_records.is_empty()
-                        && (missing_records.len() >= MAX_SYNC_RECORDS_PER_ROUND
-                            || packed_bytes.saturating_add(est) > MAX_SYNC_RECORDS_BYTES)
-                    {
-                        has_more_records = true;
-                        break;
-                    }
-                    packed_bytes = packed_bytes.saturating_add(est);
-                    missing_records.push(r);
-                }
-
-                // Collect LIVE blob chunks referenced in shared_s and verify local residency +
-                // register a per-(peer, domain) L2 RetentionPin BEFORE issuing FullClosureWithBlobs DurableAckV1!
+                // Collect LIVE blob closure (including Merkle B-tree branches) in shared_s and
+                // register per-(peer, domain) L2 RetentionPin BEFORE signing FullClosureWithBlobs!
                 let (all_blobs_present, shared_chunks) = self
                     .collect_blobs_for_domain(domain, shared_s.as_subset())
                     .await?;
@@ -1234,7 +1496,6 @@ impl FabricNode {
                     None
                 } else if all_blobs_present {
                     if !shared_chunks.is_empty() {
-                        // Replace any previous sync pin for `(peer, domain)` so pins stay O(peers * domains).
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "best-effort release of superseded per-peer sync retention pin"
@@ -1299,73 +1560,25 @@ impl FabricNode {
                     ))
                 };
 
-                // Also include parent domain control chain if `domain` is a managed child domain
-                let mut domain_controls = Vec::new();
-                let mut phase_secret_envelopes = Vec::new();
-                let dom_opt = self.node.domain_state(domain)?;
-                let remote_control_head = dom_opt.as_ref().map(node_substrate::DomainState::head);
-                if let Some(dom) = dom_opt {
-                    let parent_state = match dom.genesis().parent_domain() {
-                        Some(pid) => {
-                            domain_controls.extend(self.node.domain_control_records(pid)?);
-                            self.node.domain_state(pid)?
-                        }
-                        None => None,
-                    };
-                    // S3: HPKE-seal rotated PhaseSecrets for the verified active member device
-                    // ONLY for phases where `peer.user` was genuinely an authorized member!
-                    if let Some(peer_hpke) = self.node.active_device_hpke_key(peer)? {
-                        let mut phases_to_seal = BTreeSet::new();
-                        phases_to_seal.insert(dom.head());
-                        for rec in &missing_records {
-                            phases_to_seal.insert(rec.context.policy_phase);
-                        }
-                        for phase_cid in phases_to_seal.into_iter().take(64) {
-                            let authorized_at_phase = dom
-                                .effective_role_at_phase(
-                                    peer.user,
-                                    phase_cid,
-                                    parent_state.as_ref(),
-                                )
-                                .is_some();
-                            if !authorized_at_phase {
-                                continue;
-                            }
-                            if let Some(secret) =
-                                self.node.domain_phase_secret(domain, phase_cid)?
-                            {
-                                let mut eph_seed = Zeroizing::new([0u8; 32]);
-                                self.node.env().fill_random(&mut *eph_seed);
-                                let aad = sync_phase_secret_aad(domain, phase_cid, peer);
-                                if let Ok(boxed) = hpke_seal(
-                                    &peer_hpke,
-                                    PURPOSE_SYNC_PHASE_SECRET_INFO,
-                                    &aad,
-                                    secret.expose_secret(),
-                                    *eph_seed,
-                                ) {
-                                    phase_secret_envelopes.push((phase_cid, boxed));
-                                }
-                            }
-                        }
-                    }
-                    domain_controls.extend(dom.control_records().cloned());
-                }
+                let remote_control_head = self.node.domain_state(domain)?.map(|d| d.head());
+                let phase_secret_envelopes = if let Some(head) = remote_control_head {
+                    self.seal_authorized_phase_secrets(domain, peer, [head])?
+                } else {
+                    Vec::new()
+                };
 
-                Ok(PeerLinkResp::Sync(Box::new(SyncResponsePayload {
-                    user_controls: self.node.domain_member_user_controls(domain)?,
-                    domain_controls,
-                    missing_records,
-                    remote_control_head,
-                    shared_scope_hash,
-                    shared_scope_root,
-                    shared_objects: shared_s,
-                    peer_aoi_digest,
-                    remote_aoi_version: local_aoi_version,
-                    durable_ack,
-                    phase_secret_envelopes,
-                    has_more_records,
-                })))
+                Ok(PeerLinkResp::FinalizeSync(Box::new(
+                    FinalizeSyncResponsePayload {
+                        remote_control_head,
+                        shared_scope_hash,
+                        shared_scope_root,
+                        shared_objects: shared_s,
+                        peer_aoi_digest,
+                        remote_aoi_version: local_aoi_version,
+                        durable_ack,
+                        phase_secret_envelopes,
+                    },
+                )))
             }
             PeerLinkReq::FetchChunks { domain, chunk_ids } => {
                 if self.node.effective_role(domain, peer.user)?.is_none() {
@@ -1490,32 +1703,33 @@ impl FabricNode {
         Ok(resp)
     }
 
-    /// Executes an authenticated `Sync` (+ on-demand `Fetch` for missing Blob chunks) with `peer`
-    /// for `domain`, updating the Shared AOI $S$ convergence cache and satisfying `SyncObligation`s.
-    /// Paginates cleanly across multiple rounds when records exceed per-frame bounds.
+    async fn stream_rpc(
+        &self,
+        stream: &dyn node_substrate::ByteStream,
+        req: &PeerLinkReq,
+    ) -> Result<PeerLinkResp, FabricError> {
+        stream
+            .send_frame(Bytes::from(req.to_canonical_bytes()))
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        let resp_bytes = self
+            .recv_frame_timed(stream)
+            .await?
+            .ok_or_else(|| FabricError::Transport("stream closed before response".into()))?;
+        let resp = PeerLinkResp::from_canonical_bytes(&resp_bytes).map_err(KernelError::from)?;
+        Ok(resp)
+    }
+
+    /// Executes an authenticated streaming Sync over ONE `PeerLink` stream:
+    /// 1. Paginated `SyncControls` (no 2,048 control ceiling) + HPKE phase secret exchange,
+    /// 2. Multi-round Negentropy / RBSR `Reconcile` over `(hot + cold)` record IDs (no 4,096 cap),
+    /// 3. Exact-delta `PushRecords` / `FetchRecords` admitted via Group Commit,
+    /// 4. Recursive Merkle B-tree blob backfill + `FinalizeSync` honest `DurableAckV1`.
     pub async fn sync_with_peer(
         &self,
         peer: EndpointId,
         domain: AccessDomainId,
     ) -> Result<(), FabricError> {
-        let mut offered_cursor = 0usize;
-        for _round in 0..MAX_SYNC_ROUNDS {
-            let (has_more_remote, offered_more) = self
-                .sync_with_peer_round(peer, domain, &mut offered_cursor)
-                .await?;
-            if !has_more_remote && !offered_more {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    async fn sync_with_peer_round(
-        &self,
-        peer: EndpointId,
-        domain: AccessDomainId,
-        offered_cursor: &mut usize,
-    ) -> Result<(bool, bool), FabricError> {
         // D1: Authenticate the remote peer FIRST and verify membership BEFORE disclosing any
         // domain control records, member lists, or ciphertext records!
         let (verified, stream) = self.open_authenticated_peer_stream(peer).await?;
@@ -1536,134 +1750,143 @@ impl FabricNode {
             .and_then(|st| st.aoi.get(&domain).cloned())
             .unwrap_or((0, ObjectScope::All));
 
-        // Scope `known_record_ids` & `offered_records` strictly to `local_aoi`, and bound
-        // `offered_records` per round to stay safely within stream frame & decoder limits.
-        let aoi_records: Vec<SignedRecordV1> = self
-            .node
-            .domain_records_async(domain)
-            .await?
-            .into_iter()
-            .filter(|r| local_aoi.contains(&r.context.object))
-            .collect();
-        let known_ids: Vec<RecordId> = aoi_records.iter().map(SignedRecordV1::record_id).collect();
-        let mut offered_records = Vec::new();
-        let mut offered_bytes = 0usize;
-        let mut offered_more = false;
-        let start_idx = (*offered_cursor).min(aoi_records.len());
-        let mut next_cursor = start_idx;
-        for r in aoi_records.into_iter().skip(start_idx) {
-            let est = r.ciphertext.ciphertext().len().saturating_add(512);
-            if !offered_records.is_empty()
-                && (offered_records.len() >= MAX_SYNC_RECORDS_PER_ROUND
-                    || offered_bytes.saturating_add(est) > MAX_SYNC_RECORDS_BYTES)
-            {
-                offered_more = true;
-                break;
-            }
-            offered_bytes = offered_bytes.saturating_add(est);
-            offered_records.push(r);
-            next_cursor = next_cursor.saturating_add(1);
-        }
-        *offered_cursor = next_cursor;
-
-        let mut offered_domain_controls = Vec::new();
+        // ---- Phase 1: Paginated Control & Member UserControl Sync ----
+        let mut all_local_domain_controls = Vec::new();
         let mut expected_parent_domain = None;
+        let mut known_domain_head = None;
+        let mut known_parent_head = None;
         if let Some(dom) = self.node.domain_state(domain)? {
+            known_domain_head = Some(dom.head());
             expected_parent_domain = dom.genesis().parent_domain();
             if let Some(pid) = expected_parent_domain {
-                offered_domain_controls.extend(self.node.domain_control_records(pid)?);
+                known_parent_head = self.node.domain_state(pid)?.map(|pd| pd.head());
+                all_local_domain_controls.extend(self.node.domain_control_records(pid)?);
             }
-            offered_domain_controls.extend(dom.control_records().cloned());
+            all_local_domain_controls.extend(dom.control_records().cloned());
+        }
+        let all_local_user_controls = self.node.domain_member_user_controls(domain)?;
+
+        // If local controls exceed one page, push all leading pages with `push_only: true` first.
+        let mut d_push_off = 0usize;
+        let mut u_push_off = 0usize;
+        while all_local_domain_controls.len().saturating_sub(d_push_off)
+            > MAX_SYNC_CONTROL_PAGE_ITEMS
+            || all_local_user_controls.len().saturating_sub(u_push_off)
+                > MAX_SYNC_CONTROL_PAGE_ITEMS
+        {
+            let d_end = d_push_off
+                .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
+                .min(all_local_domain_controls.len());
+            let u_end = u_push_off
+                .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
+                .min(all_local_user_controls.len());
+            let push_req = PeerLinkReq::SyncControls {
+                domain,
+                aoi: local_aoi.clone(),
+                known_domain_head,
+                known_parent_head,
+                domain_control_offset: 0,
+                user_control_offset: 0,
+                push_only: true,
+                offered_domain_controls: all_local_domain_controls[d_push_off..d_end].to_vec(),
+                offered_user_controls: all_local_user_controls[u_push_off..u_end].to_vec(),
+            };
+            let _ = self.stream_rpc(stream.as_ref(), &push_req).await?;
+            d_push_off = d_end;
+            u_push_off = u_end;
         }
 
-        let req = PeerLinkReq::Sync {
-            domain,
-            aoi: local_aoi.clone(),
-            known_record_ids: CanonicalSet::new(known_ids),
-            offered_records,
-            offered_domain_controls,
-            offered_user_controls: self.node.domain_member_user_controls(domain)?,
-        };
-        stream
-            .send_frame(Bytes::from(req.to_canonical_bytes()))
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
-        let resp_bytes = self
-            .recv_frame_timed(stream.as_ref())
-            .await?
-            .ok_or_else(|| FabricError::Transport("stream closed before response".into()))?;
-        stream.close().await;
-        let resp = PeerLinkResp::from_canonical_bytes(&resp_bytes).map_err(KernelError::from)?;
-        let PeerLinkResp::Sync(sync_payload) = resp else {
-            return Err(FabricError::Unauthorized);
-        };
-        let SyncResponsePayload {
-            user_controls,
-            domain_controls,
-            missing_records,
-            remote_control_head,
-            shared_scope_hash,
-            shared_scope_root,
-            shared_objects,
-            peer_aoi_digest,
-            remote_aoi_version,
-            durable_ack,
-            phase_secret_envelopes,
-            has_more_records,
-        } = *sync_payload;
-
-        for uc in user_controls {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort intake of already-known or future user control records"
-            )]
-            let _ = self.node.apply_user_control(uc).await;
-        }
-        // Only accept domain controls belonging to `domain` or its parent anchor!
+        let mut d_pull_off = 0u64;
+        let mut u_pull_off = 0u64;
+        let mut first_pull = true;
         let mut controls_applied = false;
-        for dc in domain_controls {
-            let dc_domain = dc.domain;
-            if dc_domain != domain && Some(dc_domain) != expected_parent_domain {
-                continue;
-            }
-            if let Ok(head) = self.node.apply_domain_control(dc).await {
-                controls_applied = true;
+        let mut secrets_updated = false;
+        let mut negotiated_shared_objects = local_aoi.clone();
+        for _page in 0..MAX_CONTROL_SYNC_PAGES {
+            let (offered_dc, offered_uc) = if first_pull {
+                first_pull = false;
+                (
+                    all_local_domain_controls[d_push_off..].to_vec(),
+                    all_local_user_controls[u_push_off..].to_vec(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let req = PeerLinkReq::SyncControls {
+                domain,
+                aoi: local_aoi.clone(),
+                known_domain_head,
+                known_parent_head,
+                domain_control_offset: d_pull_off,
+                user_control_offset: u_pull_off,
+                push_only: false,
+                offered_domain_controls: offered_dc,
+                offered_user_controls: offered_uc,
+            };
+            let resp = self.stream_rpc(stream.as_ref(), &req).await?;
+            let PeerLinkResp::SyncControls(ctrl_payload) = resp else {
+                stream.close().await;
+                return Err(FabricError::Unauthorized);
+            };
+            let SyncControlsResponsePayload {
+                user_controls,
+                has_more_user_controls,
+                domain_controls,
+                has_more_domain_controls,
+                remote_control_head: _,
+                shared_objects,
+                remote_aoi_version: _,
+                phase_secret_envelopes,
+            } = *ctrl_payload;
+
+            negotiated_shared_objects = shared_objects;
+            let pulled_u = user_controls.len() as u64;
+            let pulled_d = domain_controls.len() as u64;
+
+            for uc in user_controls {
                 #[expect(
                     clippy::let_underscore_must_use,
-                    reason = "watch channel may have no subscribers"
+                    reason = "best-effort intake of already-known or future user control records"
                 )]
-                let _ = self.events_tx.send(FabricEvent::DomainControlUpdated {
-                    domain: dc_domain,
-                    head,
-                });
+                let _ = self.node.apply_user_control(uc).await;
             }
-        }
-
-        // S3: Open any HPKE-sealed rotated PhaseSecrets BEFORE admitting missing_records!
-        // L1 `register_phase_secret` cryptographically verifies `phase_secret_commit`!
-        let mut secrets_updated = false;
-        if !phase_secret_envelopes.is_empty()
-            && let Ok(local_dev) = self.node.local_device()
-        {
-            let local_ref = local_dev.device_ref();
-            for (phase_cid, hpke_box) in phase_secret_envelopes {
-                if self.node.domain_phase_secret(domain, phase_cid)?.is_some() {
+            for dc in domain_controls {
+                let dc_domain = dc.domain;
+                if dc_domain != domain && Some(dc_domain) != expected_parent_domain {
                     continue;
                 }
-                let aad = sync_phase_secret_aad(domain, phase_cid, local_ref);
-                if let Ok(plain) =
-                    local_dev
-                        .hpke_key()
-                        .open(&hpke_box, PURPOSE_SYNC_PHASE_SECRET_INFO, &aad)
-                    && let Ok(raw) = <[u8; 32]>::try_from(plain.as_slice())
-                    && self
-                        .node
-                        .register_phase_secret(domain, phase_cid, PhaseSecret::from_bytes(raw))
-                        .await
-                        .is_ok()
-                {
-                    secrets_updated = true;
+                if let Ok(head) = self.node.apply_domain_control(dc).await {
+                    controls_applied = true;
+                    if expected_parent_domain.is_none() && dc_domain == domain {
+                        expected_parent_domain = self
+                            .node
+                            .domain_state(domain)?
+                            .and_then(|d| d.genesis().parent_domain());
+                    }
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "watch channel may have no subscribers"
+                    )]
+                    let _ = self.events_tx.send(FabricEvent::DomainControlUpdated {
+                        domain: dc_domain,
+                        head,
+                    });
                 }
+            }
+            if self
+                .open_and_register_phase_secrets(domain, phase_secret_envelopes)
+                .await?
+            {
+                secrets_updated = true;
+            }
+
+            d_pull_off = d_pull_off.saturating_add(pulled_d);
+            u_pull_off = u_pull_off.saturating_add(pulled_u);
+            if !has_more_domain_controls && !has_more_user_controls {
+                break;
+            }
+            if pulled_d == 0 && pulled_u == 0 {
+                break;
             }
         }
         if controls_applied || secrets_updated {
@@ -1673,71 +1896,201 @@ impl FabricNode {
             self.prune_evicted_obligations(domain).await?;
         }
 
-        // Admit pulled records in topological causal order via Group Commit (strictly scoped to `domain`)!
-        let mut pending = topo_sort_records(
-            missing_records
-                .into_iter()
-                .filter(|rec| rec.context.domain == domain)
-                .collect(),
-        );
-        for _ in 0..8 {
-            if pending.is_empty() {
+        // Validate responder's shared_objects is a subset of local_aoi before scoping RBSR.
+        let rbsr_scope = if negotiated_shared_objects.is_subset_of(&local_aoi) {
+            negotiated_shared_objects.clone()
+        } else {
+            local_aoi.clone()
+        };
+
+        // ---- Phase 2: Multi-Round Negentropy / RBSR Record Set Reconciliation ----
+        let local_ids = self
+            .node
+            .domain_record_ids_in_scope_async(domain, rbsr_scope.as_subset())
+            .await?;
+        let local_index = ReconcileIndex::from_ids(local_ids.into_iter().collect());
+        let mut outgoing_msg = Some(local_index.initial_message());
+        let mut to_push: BTreeSet<RecordId> = BTreeSet::new();
+        let mut to_fetch: BTreeSet<RecordId> = BTreeSet::new();
+
+        for _round in 0..MAX_RBSR_ROUNDS {
+            let Some(msg) = outgoing_msg.take() else {
                 break;
-            }
-            let outcomes = self
-                .node
-                .admit_record_batch(pending.clone(), AdmissionOrigin::Remote, Vec::new())
-                .await?;
-            let mut next_pending = Vec::new();
-            let mut progressed = false;
-            for (rec, outcome) in pending.into_iter().zip(outcomes) {
-                let obj_id = rec.context.object;
-                match outcome {
-                    AcceptOutcome::Admitted { record_id, .. } => {
-                        progressed = true;
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "watch channel may have no subscribers"
-                        )]
-                        let _ = self.events_tx.send(FabricEvent::RecordAccepted {
-                            domain,
-                            object: obj_id,
-                            record_id,
-                        });
-                    }
-                    AcceptOutcome::PendingDependency { .. } => next_pending.push(rec),
-                    AcceptOutcome::RoutedToLocalWork(_)
-                    | AcceptOutcome::DeterministicallyRejected(_) => {}
-                }
-            }
-            pending = next_pending;
-            if !progressed {
+            };
+            let req = PeerLinkReq::Reconcile {
+                domain,
+                aoi: rbsr_scope.clone(),
+                message: msg,
+            };
+            let resp = self.stream_rpc(stream.as_ref(), &req).await?;
+            let PeerLinkResp::Reconcile {
+                message: remote_msg,
+                request_ids,
+                offer_ids,
+            } = resp
+            else {
+                stream.close().await;
+                return Err(FabricError::Unauthorized);
+            };
+            to_push.extend(request_ids);
+            to_fetch.extend(offer_ids);
+
+            if let Some(rm) = remote_msg {
+                let step = reconcile_step(&local_index, &rm).map_err(KernelError::from)?;
+                to_fetch.extend(step.need_from_peer);
+                to_push.extend(step.have_for_peer);
+                outgoing_msg = step.response;
+            } else {
                 break;
             }
         }
 
-        // Validate responder's `shared_objects` is a valid subset of `local_aoi` BEFORE
-        // using it for blob backfill, convergence cache, or DurableAckV1 discharge!
-        let shared_subset_valid = shared_objects.is_subset_of(&local_aoi);
+        // ---- Phase 3A: Push exact missing records to responder (bounded topological batches) ----
+        if !to_push.is_empty() {
+            let mut push_recs = Vec::new();
+            for rid in to_push {
+                if let Some((rec, _, _, _)) = self.node.get_record_async(domain, rid).await?
+                    && rbsr_scope.contains(&rec.context.object)
+                {
+                    push_recs.push(rec);
+                }
+            }
+            push_recs = topo_sort_records(push_recs);
+            let mut batch = Vec::new();
+            let mut batch_bytes = 0usize;
+            for rec in push_recs {
+                let est = rec.ciphertext.ciphertext().len().saturating_add(512);
+                if !batch.is_empty()
+                    && (batch.len() >= MAX_SYNC_RECORDS_PER_ROUND
+                        || batch_bytes.saturating_add(est) > MAX_SYNC_RECORDS_BYTES)
+                {
+                    let req = PeerLinkReq::PushRecords {
+                        domain,
+                        records: std::mem::take(&mut batch),
+                    };
+                    let resp = self.stream_rpc(stream.as_ref(), &req).await?;
+                    if !matches!(resp, PeerLinkResp::PushRecordsAck { .. }) {
+                        stream.close().await;
+                        return Err(FabricError::Unauthorized);
+                    }
+                    batch_bytes = 0;
+                }
+                batch_bytes = batch_bytes.saturating_add(est);
+                batch.push(rec);
+            }
+            if !batch.is_empty() {
+                let req = PeerLinkReq::PushRecords {
+                    domain,
+                    records: batch,
+                };
+                let resp = self.stream_rpc(stream.as_ref(), &req).await?;
+                if !matches!(resp, PeerLinkResp::PushRecordsAck { .. }) {
+                    stream.close().await;
+                    return Err(FabricError::Unauthorized);
+                }
+            }
+        }
 
-        // Pull ALL missing live Blob chunks referenced in `shared_objects` (or `local_aoi`),
-        // Pull missing Blob chunks (including recursive Merkle B-tree manifest branches + leaves)
-        // for ALL live BlobRefs in the shared scope, so Gossip/Drop blob gaps always converge!
-        let blob_scope = if shared_subset_valid {
-            shared_objects.as_subset()
-        } else {
-            local_aoi.as_subset()
-        };
+        // ---- Phase 3B: Fetch exact missing records from responder + cross-batch topo admission ----
+        let mut fetch_remaining: Vec<RecordId> = to_fetch.into_iter().collect();
+        let mut deferred_pending: Vec<SignedRecordV1> = Vec::new();
+        while !fetch_remaining.is_empty() {
+            let take = fetch_remaining.len().min(MAX_SYNC_RECORDS_PER_ROUND);
+            let req_ids: Vec<RecordId> = fetch_remaining.drain(..take).collect();
+            let requested_set: BTreeSet<RecordId> = req_ids.iter().copied().collect();
+            let req = PeerLinkReq::FetchRecords {
+                domain,
+                aoi: rbsr_scope.clone(),
+                record_ids: req_ids,
+            };
+            let resp = self.stream_rpc(stream.as_ref(), &req).await?;
+            let PeerLinkResp::FetchRecords {
+                records,
+                phase_secret_envelopes,
+            } = resp
+            else {
+                stream.close().await;
+                return Err(FabricError::Unauthorized);
+            };
+            if self
+                .open_and_register_phase_secrets(domain, phase_secret_envelopes)
+                .await?
+            {
+                self.refresh_or_leave_domain_topic(domain).await?;
+            }
+            let mut received_ids: BTreeSet<RecordId> = BTreeSet::new();
+            let mut batch_to_admit = std::mem::take(&mut deferred_pending);
+            for rec in records {
+                let rid = rec.record_id();
+                if requested_set.contains(&rid) && rec.context.domain == domain {
+                    received_ids.insert(rid);
+                    batch_to_admit.push(rec);
+                }
+            }
+            // If responder truncated by byte budget and returned a strict non-empty subset, re-queue remainder.
+            if !received_ids.is_empty() && received_ids.len() < requested_set.len() {
+                for rid in requested_set {
+                    if !received_ids.contains(&rid) {
+                        fetch_remaining.push(rid);
+                    }
+                }
+            }
+            if !batch_to_admit.is_empty() {
+                let (_, still_pending) = self
+                    .admit_synced_records_topo(domain, batch_to_admit)
+                    .await?;
+                deferred_pending = still_pending;
+            }
+            if received_ids.is_empty() {
+                break;
+            }
+        }
+        if !deferred_pending.is_empty() {
+            let _ = self
+                .admit_synced_records_topo(domain, deferred_pending)
+                .await?;
+        }
+
+        // ---- Phase 4: Recursive Merkle B-tree Blob Closure + FinalizeSync DurableAckV1 ----
+        let blob_scope = rbsr_scope.as_subset();
         self.fetch_blob_closure_from_peer(peer, domain, blob_scope)
             .await?;
 
-        // Update Shared AOI intersection $S$ convergence cache ONLY when root_A(S) == root_B(S) AND S ⊆ local_aoi!
+        let fin_resp = self
+            .stream_rpc(
+                stream.as_ref(),
+                &PeerLinkReq::FinalizeSync {
+                    domain,
+                    aoi: local_aoi.clone(),
+                },
+            )
+            .await?;
+        stream.close().await;
+        let PeerLinkResp::FinalizeSync(fin_payload) = fin_resp else {
+            return Err(FabricError::Unauthorized);
+        };
+        let FinalizeSyncResponsePayload {
+            remote_control_head,
+            shared_scope_hash,
+            shared_scope_root,
+            shared_objects,
+            peer_aoi_digest,
+            remote_aoi_version,
+            durable_ack,
+            phase_secret_envelopes,
+        } = *fin_payload;
+        if self
+            .open_and_register_phase_secrets(domain, phase_secret_envelopes)
+            .await?
+        {
+            self.refresh_or_leave_domain_topic(domain).await?;
+        }
+
+        let shared_subset_valid = shared_objects.is_subset_of(&local_aoi);
         let (_, local_shared_root_after) =
             self.compute_scoped_root(domain, &shared_objects).await?;
-        let converged_in_shared = shared_subset_valid
-            && !has_more_records
-            && !offered_more
-            && local_shared_root_after == shared_scope_root;
+        let converged_in_shared =
+            shared_subset_valid && local_shared_root_after == shared_scope_root;
         let verified_ack = durable_ack.and_then(DurableAckV1::into_verified);
 
         // Check DurableAckV1 honesty (Persist-Before-Commit!):
@@ -1818,7 +2171,7 @@ impl FabricNode {
             verified_ack.as_ref(),
         )
         .await?;
-        Ok((has_more_records, offered_more))
+        Ok(())
     }
 
     /// Fetches missing blob chunks layer-by-layer (up to `MAX_MANIFEST_DEPTH + 1` rounds)

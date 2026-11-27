@@ -283,6 +283,37 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
         12
     );
 
+    // Cross-domain internal ManifestBranch oracle resistance: a second domain on Alice MUST NOT
+    // report ownership of `mid_ref` or `l1_ref` belonging to `dom`.
+    let other_dom = AccessDomainId::from_bytes([0xCC; 32]);
+    assert!(
+        !alice_node
+            .domain_owns_blob_chunk_async(other_dom, mid_ref.chunk_id())
+            .await
+            .expect("other dom mid")
+    );
+    assert!(
+        !alice_node
+            .domain_owns_blob_chunk_async(other_dom, l1_ref.chunk_id())
+            .await
+            .expect("other dom l1")
+    );
+
+    // Partial-closure honesty: if 1 leaf branch is missing on Bob, `missing_blob_chunks_for_domain`
+    // MUST report it (preventing honest DurableAckV1 from claiming FullClosureWithBlobs).
+    bob_store
+        .delete_blob_chunks(&[l1_ref.chunk_id()])
+        .await
+        .expect("drop l1 on bob");
+    let bob_missing_after_drop = bob_node
+        .missing_blob_chunks_for_domain(dom, None)
+        .await
+        .expect("bob missing after drop");
+    assert!(
+        bob_missing_after_drop.contains(&l1_ref.chunk_id()),
+        "missing internal/leaf ManifestBranch MUST be detected by closure check"
+    );
+
     for t in alice_tasks.into_iter().chain(bob_tasks) {
         t.abort();
     }

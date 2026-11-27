@@ -42,9 +42,10 @@ pub use facade::{
 };
 pub use wire::{
     AckCoverageKind, AckScope, DropTtlMs, DurableAckV1, EphemeralChannel, EphemeralClass,
-    EphemeralPayload, EphemeralTarget, GossipFrameV1, MAX_EPHEMERAL_CHANNEL_BYTES,
-    MAX_EPHEMERAL_PAYLOAD_BYTES, ObjectScope, PEER_LINK_ALPN, PeerCaps, PeerLinkReq, PeerLinkResp,
-    ProtocolFlags, StorageClass, SyncResponsePayload, VerifiedDurableAck, VerifiedFabricPeerLink,
+    EphemeralPayload, EphemeralTarget, FinalizeSyncResponsePayload, GossipFrameV1,
+    MAX_EPHEMERAL_CHANNEL_BYTES, MAX_EPHEMERAL_PAYLOAD_BYTES, ObjectScope, PEER_LINK_ALPN,
+    PeerCaps, PeerLinkReq, PeerLinkResp, ProtocolFlags, StorageClass, SyncControlsResponsePayload,
+    VerifiedDurableAck, VerifiedFabricPeerLink,
 };
 
 /// All L3 peer-fabric ALPNs registered on the peripheral network driver by the composition root.

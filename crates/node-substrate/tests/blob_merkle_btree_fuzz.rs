@@ -3,13 +3,17 @@
 //! writer, O(log_128 N) random range reader, kind confusion, `NO_COMPRESSION`, and fail-closed GC).
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use node_substrate::hal::RawStorePort;
+use node_substrate::hal::{
+    HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp, PageCursor, RawStorePort,
+};
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobChunkId,
@@ -51,17 +55,88 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     panic!("deterministic LocalNode future did not resolve");
 }
 
+struct CountingRawStore {
+    inner: Arc<InMemoryRawStore>,
+    blob_chunk_reads: AtomicU64,
+}
+
+impl CountingRawStore {
+    fn new(inner: Arc<InMemoryRawStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            blob_chunk_reads: AtomicU64::new(0),
+        })
+    }
+
+    fn reset_reads(&self) {
+        self.blob_chunk_reads.store(0, Ordering::Relaxed);
+    }
+
+    fn reads(&self) -> u64 {
+        self.blob_chunk_reads.load(Ordering::Relaxed)
+    }
+}
+
+impl RawStorePort for CountingRawStore {
+    fn commit_batch(&self, ops: Vec<KvWriteOp>) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.commit_batch(ops)
+    }
+    fn flush_durable(&self) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.flush_durable()
+    }
+    fn get(&self, ns: KvNamespace, key: &[u8]) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+        self.inner.get(ns, key)
+    }
+    fn multi_get(
+        &self,
+        ns: KvNamespace,
+        keys: &[Vec<u8>],
+    ) -> HalFuture<'_, Result<Vec<Option<Bytes>>, HalError>> {
+        self.inner.multi_get(ns, keys)
+    }
+    fn scan_range(
+        &self,
+        ns: KvNamespace,
+        range: KeyRange,
+        cursor: Option<PageCursor>,
+        limit: NonZeroU32,
+    ) -> HalFuture<'_, Result<KvPage, HalError>> {
+        self.inner.scan_range(ns, range, cursor, limit)
+    }
+    fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.put_blob_chunk(id, bytes)
+    }
+    fn get_blob_chunk(&self, id: BlobChunkId) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+        self.blob_chunk_reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_blob_chunk(id)
+    }
+    fn has_blob_chunks(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> HalFuture<'_, Result<BTreeSet<BlobChunkId>, HalError>> {
+        self.inner.has_blob_chunks(ids)
+    }
+    fn delete_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.delete_blob_chunks(ids)
+    }
+    fn list_blob_chunk_ids(&self) -> HalFuture<'_, Result<Vec<BlobChunkId>, HalError>> {
+        self.inner.list_blob_chunk_ids()
+    }
+}
+
 async fn boot_node_with_domain(
     seed: u8,
 ) -> (
     Arc<LocalNode>,
     Arc<InMemoryRawStore>,
+    Arc<CountingRawStore>,
     DeviceIdentity,
     AccessDomainId,
     DomainControlId,
     PhaseSecret,
 ) {
     let store = Arc::new(InMemoryRawStore::new());
+    let counted_store = CountingRawStore::new(Arc::clone(&store));
     let key_port = Arc::new(InMemoryKey::from_seed([seed; 32]));
     let env = Arc::new(DeterministicEnv::new(
         u64::from(seed) + 10,
@@ -76,7 +151,7 @@ async fn boot_node_with_domain(
     let node = LocalNode::boot_from_store(
         dev.clone(),
         net,
-        Arc::clone(&store) as Arc<dyn RawStorePort>,
+        Arc::clone(&counted_store) as Arc<dyn RawStorePort>,
         key_port,
         env,
     )
@@ -121,7 +196,7 @@ async fn boot_node_with_domain(
         .await
         .expect("register phase secret");
 
-    (node, store, dev, dom, phase_id, phase_secret)
+    (node, store, counted_store, dev, dom, phase_id, phase_secret)
 }
 
 fn make_object_with_blob(
@@ -173,7 +248,8 @@ fn make_object_with_blob(
 #[test]
 fn streaming_merkle_btree_blob_sizes_random_ranges_and_compression_fuzz() {
     block_on(async {
-        let (node, _store, _dev, dom, _phase_id, _secret) = boot_node_with_domain(11).await;
+        let (node, _store, counted_store, _dev, dom, _phase_id, _secret) =
+            boot_node_with_domain(11).await;
 
         // 1. 0-byte blob stays Inline([]).
         let s0 = node
@@ -266,6 +342,8 @@ fn streaming_merkle_btree_blob_sizes_random_ranges_and_compression_fuzz() {
         );
 
         // Random range reads across start, middle, cross-branch boundaries, and end!
+        // Assert EVERY 16-byte range read performs O(log_128 N) store reads (<= 4 chunks: root + leaf + 1..=2 data chunks),
+        // falsifying any regression to linear chunk/branch scanning across the 140+ chunks!
         let mut read_rng = Rng(0x1234_5678_9ABC_DEF0);
         for _ in 0..24 {
             let b_idx = read_rng.next_usize(num_blocks);
@@ -273,10 +351,16 @@ fn streaming_merkle_btree_blob_sizes_random_ranges_and_compression_fuzz() {
             let b_idx_u32 = u32::try_from(b_idx).expect("b_idx u32");
             let stripe_u32 = u32::try_from(stripe).expect("stripe u32");
             let offset = (b_idx * block_len + stripe * (256 * 1024)) as u64;
+            counted_store.reset_reads();
             let got = node
                 .read_blob_range(&b_tree, offset, 16)
                 .await
                 .expect("read tree range");
+            let chunk_io = counted_store.reads();
+            assert!(
+                chunk_io <= 4,
+                "16-byte range read on height-2 Merkle B-tree did {chunk_io} chunk reads (expected <= 4)"
+            );
             assert_eq!(&got[..8], &block_tags[b_idx]);
             assert_eq!(&got[8..12], &b_idx_u32.to_le_bytes());
             assert_eq!(&got[12..16], &stripe_u32.to_le_bytes());
@@ -307,7 +391,8 @@ fn streaming_merkle_btree_blob_sizes_random_ranges_and_compression_fuzz() {
 #[test]
 fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
     block_on(async {
-        let (node, store, dev, dom, phase_id, phase_secret) = boot_node_with_domain(33).await;
+        let (node, store, _counted, dev, dom, phase_id, phase_secret) =
+            boot_node_with_domain(33).await;
         let index = DomainIndexKey::derive_from_phase_secret(dom, &phase_secret);
 
         let mut data_descs: Vec<ChunkDescriptor> = Vec::new();
