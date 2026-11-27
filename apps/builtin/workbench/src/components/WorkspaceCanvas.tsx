@@ -598,17 +598,23 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
       class="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-transparent"
     >
       <Show when={props.compact}>
-        <header class="wb-chrome flex h-11 shrink-0 items-center justify-between gap-2 border-b px-2.5">
+        <header
+          data-testid="compact-window-header"
+          class="wb-chrome grid h-11 shrink-0 grid-cols-[1fr_minmax(0,auto)_1fr] items-center gap-2 border-b px-2.5"
+        >
           <button
             type="button"
             data-testid="compact-back-btn"
-            class="flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-[var(--ui-ink)] hover:bg-[var(--ui-surface-high)]"
+            class="flex h-8 w-fit shrink-0 items-center gap-1.5 justify-self-start whitespace-nowrap rounded-lg px-2 text-xs font-medium text-[var(--ui-ink)] hover:bg-[var(--ui-surface-high)]"
             onClick={props.onCompactBack}
           >
             <ArrowLeftIcon size={15} />
             <span>{props.dict.back}</span>
           </button>
-          <div class="flex min-w-0 flex-1 items-center justify-center gap-1.5">
+          <div
+            data-testid="compact-window-title"
+            class="flex min-w-0 max-w-full items-center justify-center gap-1.5 justify-self-center"
+          >
             <span class="truncate text-sm font-medium text-[var(--ui-ink)]">
               {props.activeSurfaceId
                 ? instanceLabel(props.activeSurfaceId)
@@ -641,20 +647,22 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
               )}
             </Show>
           </div>
-          <Show when={props.activeSurfaceId}>
-            {(sid) => (
-              <button
-                type="button"
-                data-testid="compact-close-btn"
-                class="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
-                title={props.dict.close}
-                aria-label={props.dict.close}
-                onClick={() => props.onCloseSurface(sid())}
-              >
-                <XIcon size={15} />
-              </button>
-            )}
-          </Show>
+          <div class="flex items-center justify-end justify-self-end">
+            <Show when={props.activeSurfaceId}>
+              {(sid) => (
+                <button
+                  type="button"
+                  data-testid="compact-close-btn"
+                  class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
+                  title={props.dict.close}
+                  aria-label={props.dict.close}
+                  onClick={() => props.onCloseSurface(sid())}
+                >
+                  <XIcon size={15} />
+                </button>
+              )}
+            </Show>
+          </div>
         </header>
       </Show>
 
