@@ -3,7 +3,6 @@ import {
   CONTRACT_SURFACE_WORKBENCH,
   getNoosalt,
   isNoosaltError,
-  resolveLocalizedText,
   type CompositorEvent,
   type CompositorFrameCommit,
   type CompositorViewportInfo,
@@ -34,6 +33,7 @@ import {
   projectDesktopLayout,
   setSplitRatio,
 } from "./layout/bspTree";
+import { resolveInstanceTitle } from "./layout/instanceTitle";
 import {
   clampPinnedPaneWidth,
   createEmptyPinnedPane,
@@ -493,9 +493,10 @@ export default function App() {
       ) {
         api.wm
           .setActiveWindow(targetInst.lifecycle.pid, {
-            title:
-              targetInst.activeTarget?.name ??
-              resolveLocalizedText(targetInst.name, locale(), targetInst.appId),
+            title: resolveInstanceTitle(targetInst, locale()),
+            ...(targetInst.windowSubtitle
+              ? { subtitle: targetInst.windowSubtitle }
+              : {}),
           })
           .catch(() => {});
       }
@@ -732,6 +733,38 @@ export default function App() {
         return next;
       });
       scheduleFrameCommit();
+    } else if (ev.kind === "instance_meta_changed") {
+      let updatedFocused: InstanceRecord | null = null;
+      setInstancesById((prev) => {
+        const cur = prev.get(ev.instanceId);
+        if (!cur) return prev;
+        const updated: InstanceRecord = {
+          ...cur,
+          windowTitle: ev.windowTitle,
+          windowSubtitle: ev.windowSubtitle,
+          windowDirty: ev.windowDirty,
+        };
+        if (
+          activeSurfaceId() === updated.surfaceId &&
+          updated.lifecycle.state === "Running"
+        ) {
+          updatedFocused = updated;
+        }
+        const next = new Map(prev);
+        next.set(ev.instanceId, updated);
+        return next;
+      });
+      if (updatedFocused !== null) {
+        const inst: InstanceRecord = updatedFocused;
+        if (inst.lifecycle.state === "Running") {
+          api.wm
+            .setActiveWindow(inst.lifecycle.pid, {
+              title: resolveInstanceTitle(inst, locale()),
+              ...(inst.windowSubtitle ? { subtitle: inst.windowSubtitle } : {}),
+            })
+            .catch(() => {});
+        }
+      }
     } else if (ev.kind === "instance_closed") {
       applyInstanceClosed(ev.instanceId, ev.surfaceId);
     } else if (ev.kind === "open_routed") {

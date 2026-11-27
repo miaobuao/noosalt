@@ -1,4 +1,4 @@
-import { Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
   EMPTY_SEARCH_STATS,
   FileTooLargeError,
@@ -26,7 +26,6 @@ import {
 } from "@noosalt/sdk";
 import { useLocale, useNoosaltEnv } from "@noosalt/sdk-solid";
 import {
-  FileTypeIcon,
   HistoryIcon,
   NsButton,
   NsIconButton,
@@ -63,6 +62,7 @@ export function App() {
   const env = useNoosaltEnv();
   const dict = createMemo(() => getMarkdownDict(locale()));
 
+  const [sdkReady, setSdkReady] = createSignal(false);
   const [target, setTarget] = createSignal<OpenTarget | null>(null);
   const [savedText, setSavedText] = createSignal("");
   const [savedEol, setSavedEol] = createSignal<EolStyle>("LF");
@@ -595,6 +595,7 @@ export function App() {
     });
 
     void noosalt.ready().then(async (readyMeta) => {
+      setSdkReady(true);
       const loadedPrefs = await loadMarkdownPrefs();
       setPrefs(loadedPrefs);
       setViewMode(loadedPrefs.defaultMode);
@@ -603,6 +604,17 @@ export function App() {
         await loadTargetFile(initial);
       }
     });
+  });
+
+  createEffect(() => {
+    if (!sdkReady()) return;
+    const t = target();
+    void noosalt.window
+      .setMeta({
+        title: t ? t.name : dict().untitled,
+        dirty: isDirty(),
+      })
+      .catch(() => {});
   });
 
   const showStatusCard = () => {
@@ -646,7 +658,7 @@ export function App() {
   return (
     <div class="relative flex min-h-0 flex-1 flex-col">
       <header class="ns-bar relative justify-between gap-2.5 max-[560px]:h-[44px] max-[560px]:gap-1.5 max-[560px]:px-2.5">
-        <div class="flex min-w-0 flex-1 items-center gap-2 max-[560px]:flex-initial">
+        <div class="flex shrink-0 items-center gap-1.5">
           <NsIconButton
             size="sm"
             class={cn(
@@ -674,30 +686,12 @@ export function App() {
             </svg>
           </NsIconButton>
 
-          <span class="inline-flex shrink-0 max-[560px]:hidden">
-            <FileTypeIcon
-              name={target()?.name || "untitled.md"}
-              isDir={false}
-              size={24}
-            />
-          </span>
-          <span
-            class="ns-truncate text-[0.9063rem] font-semibold text-ui-ink max-[560px]:hidden"
-            id="activeFileTitle"
-          >
-            {target() ? target()!.name : dict().untitled}
-          </span>
-          <span
-            class={isDirty() ? "ns-dot-unsaved max-[560px]:hidden" : "hidden"}
-            id="unsavedDot"
-            title={dict().unsaved}
-          />
           <Show when={!canWrite()}>
             <span class="ns-pill">{dict().readOnly}</span>
           </Show>
         </div>
 
-        <div class="flex shrink-0 items-center gap-1.5 max-[560px]:w-full max-[560px]:justify-between">
+        <div class="flex min-w-0 items-center gap-1.5 max-[560px]:flex-1 max-[560px]:justify-between">
           <SegmentedControl
             id="modeSwitch"
             value={activeTab() === "history" ? "reading" : viewMode()}
@@ -797,12 +791,6 @@ export function App() {
               void saveCurrentFile();
             }}
           >
-            <Show when={isDirty()}>
-              <span
-                class="hidden h-1.5 w-1.5 rounded-full bg-current opacity-85 max-[560px]:inline-block"
-                aria-hidden="true"
-              />
-            </Show>
             {saving()
               ? dict().saving
               : target()

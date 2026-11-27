@@ -20,7 +20,6 @@ import {
   PlusIcon,
   SquareSplitHorizontalIcon,
   SquareSplitVerticalIcon,
-  TerminalIcon,
   XIcon,
   cn,
 } from "@noosalt/ui";
@@ -455,14 +454,6 @@ export function App() {
   return (
     <>
       <div class="ns-bar h-[46px] min-h-[46px] gap-1.5 bg-ui-surface-low/80 px-2.5">
-        <span
-          class="inline-flex shrink-0 items-center gap-1.5 pr-1 pl-0.5 text-[0.8125rem] font-bold text-ui-ink"
-          id="terminalTitle"
-        >
-          <TerminalIcon size={15} class="text-ui-primary" strokeWidth={2.1} />
-          <span class="hidden sm:inline">{dict().title}</span>
-        </span>
-
         <div
           role="tablist"
           aria-label={dict().title}

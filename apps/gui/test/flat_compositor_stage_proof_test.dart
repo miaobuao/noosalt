@@ -578,6 +578,45 @@ void main() {
             isTrue,
           );
 
+          // App window metadata update: s2 reports dynamic title + dirty state -> forwarded to workbench
+          await ctrl.dispatchRpc(s2Pid, 'window.setMeta', {
+            'title': '  notes.md\n',
+            'dirty': true,
+          });
+          final metaEvents = backend.events
+              .where(
+                (e) =>
+                    e.pid == ctrl.workbenchPid &&
+                    e.eventName == 'wm-instance-event' &&
+                    (e.payload['payload'] as Map?)?['kind'] ==
+                        'instance_meta_changed',
+              )
+              .toList();
+          expect(metaEvents.length, 1);
+          final metaPayload =
+              metaEvents.last.payload['payload'] as Map<Object?, Object?>;
+          expect(metaPayload['surfaceId'], s2);
+          expect(metaPayload['windowTitle'], 'notes.md');
+          expect(metaPayload['windowDirty'], isTrue);
+
+          // Duplicate identical meta update is deduplicated
+          await ctrl.dispatchRpc(s2Pid, 'window.setMeta', {
+            'title': 'notes.md',
+            'dirty': true,
+          });
+          expect(
+            backend.events
+                .where(
+                  (e) =>
+                      e.pid == ctrl.workbenchPid &&
+                      e.eventName == 'wm-instance-event' &&
+                      (e.payload['payload'] as Map?)?['kind'] ==
+                          'instance_meta_changed',
+                )
+                .length,
+            1,
+          );
+
           // Host modal locks Seat to "host" and restores s2 on exit
           gw.emitHostModal(true);
           await Future<void>.delayed(Duration.zero);

@@ -24,6 +24,7 @@ import {
 } from "@noosalt/ui";
 import type { WorkbenchDict } from "../locales";
 import { dockPinKey, type DockPinSpec } from "../storage/workbenchPrefs";
+import { resolveInstanceTitle } from "../layout/instanceTitle";
 
 export interface AppDrawerProps {
   mode: "overlay" | "mobile";
@@ -407,8 +408,7 @@ export function AppDrawer(props: AppDrawerProps) {
                       >
                         <AppIcon appId={inst.appId} iconDataUrl={inst.iconDataUrl} size={15} />
                         <span class="max-w-[110px] truncate">
-                          {inst.activeTarget?.name ??
-                            resolveLocalizedText(inst.name, locale(), inst.appId)}
+                          {resolveInstanceTitle(inst, locale())}
                         </span>
                         <Show when={sp()}>
                           {(s) => (

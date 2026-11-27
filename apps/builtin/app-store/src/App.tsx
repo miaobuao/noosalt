@@ -8,7 +8,6 @@ import {
 } from "solid-js";
 import {
   CONTRACT_SURFACE_WORKBENCH,
-  PKG_APP_STORE,
   PKG_WORKBENCH,
   allLocalizedTextValues,
   noosalt,
@@ -20,7 +19,6 @@ import {
 } from "@noosalt/sdk";
 import { useLocale } from "@noosalt/sdk-solid";
 import {
-  AppIcon,
   DownloadIcon,
   EmptyState,
   NsButton,
@@ -199,10 +197,6 @@ export function App() {
     if (!key) return null;
     return catalog().find((p) => packageKey(p) === key) ?? null;
   });
-
-  const storePkg = createMemo(
-    () => catalog().find((p) => p.appId === PKG_APP_STORE) ?? null,
-  );
 
   const desktopBinding = createMemo(() => {
     const all = bindings().filter(
@@ -546,26 +540,10 @@ export function App() {
         }
       }}
     >
-      {/* Sticky Store Header aligned to shared --ui-bar-height */}
-      <div class="ns-bar gap-3 bg-ui-surface/92 px-4 backdrop-blur-md sm:px-5 max-[560px]:gap-2 max-[560px]:px-3">
-        <div class="flex shrink-0 items-center gap-2.5 max-[560px]:hidden">
-          <AppIcon
-            appId={PKG_APP_STORE}
-            iconDataUrl={storePkg()?.iconDataUrl}
-            size={28}
-            radius={8}
-            class="shrink-0"
-          />
-          <span
-            class="text-[0.9375rem] font-bold tracking-[-0.015em] text-ui-ink"
-            id="storeTitle"
-          >
-            {dict().title}
-          </span>
-        </div>
-
-        {/* Center Fuzzy Search Bar */}
-        <div class="flex min-w-0 flex-1 justify-center">
+      {/* Sticky Store Toolbar aligned to shared --ui-bar-height */}
+      <div class="ns-bar justify-between gap-3 bg-ui-surface/92 px-4 backdrop-blur-md sm:px-5 max-[560px]:gap-2 max-[560px]:px-3">
+        {/* Fuzzy Search Bar */}
+        <div class="flex min-w-0 flex-1 items-center">
           <div class="relative flex h-[34px] w-full max-w-[380px] items-center gap-2 rounded-full border border-ui-border bg-ui-surface-low px-3 transition duration-140 focus-within:border-ui-primary focus-within:bg-ui-surface focus-within:ring-2 focus-within:ring-ui-primary/15">
             <SearchIcon size={14} class="shrink-0 text-ui-muted" />
             <input

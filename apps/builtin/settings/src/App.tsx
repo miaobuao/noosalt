@@ -19,7 +19,6 @@ import {
   NsSwitch,
   PlusIcon,
   ShieldPlusIcon,
-  SlidersIcon,
   UserIcon,
   UsersIcon,
   cn,
@@ -249,13 +248,7 @@ export function App() {
     >
       <div class="flex h-full w-full max-w-[66rem] flex-row overflow-hidden bg-ui-surface min-[1100px]:border-x min-[1100px]:border-ui-border/60 max-[640px]:flex-col">
       {/* Navigation Rail (left sidebar on desktop, scrollable pill strip on narrow/mobile) */}
-      <aside class="flex w-[clamp(11.5rem,22vw,14.5rem)] shrink-0 flex-col border-r border-ui-border bg-ui-surface-low/80 p-3 max-[640px]:w-full max-[640px]:border-r-0 max-[640px]:border-b max-[640px]:px-3 max-[640px]:py-2.5">
-        <div class="mb-3 flex items-center gap-2 px-2 max-[640px]:mb-2 max-[640px]:px-0">
-          <SlidersIcon size={17} class="text-ui-primary" />
-          <h1 class="text-[0.9375rem] font-semibold tracking-tight text-ui-ink">
-            {dict().title}
-          </h1>
-        </div>
+      <aside class="flex w-[clamp(11.5rem,22vw,14.5rem)] shrink-0 flex-col border-r border-ui-border bg-ui-surface-low/80 p-3 max-[640px]:w-full max-[640px]:border-r-0 max-[640px]:border-b max-[640px]:px-3 max-[640px]:py-2">
         <nav
           aria-label={dict().title}
           class="flex flex-col gap-1 max-[640px]:flex-row max-[640px]:overflow-x-auto max-[640px]:pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"

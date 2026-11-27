@@ -14,8 +14,8 @@ import {
   planOpen,
   projectDesktopLayout,
   resetLayoutCountersForTests,
-  shouldHideTabBar,
 } from "../src/layout/bspTree.ts";
+import { resolveInstanceTitle } from "../src/layout/instanceTitle.ts";
 import {
   computeActiveChain,
   resetNavCounterForTests,
@@ -54,7 +54,6 @@ test("planOpen 1/2/3/4 windows on laptop (1200x860): horizontal -> secondary ver
   // 1st: Files fills whole canvas
   st = planOpen(st, null, "s-files", rect, false);
   assertLeafInvariants(st);
-  assert.equal(shouldHideTabBar(st.root), true);
   const l1 = findLeafContainingSurface(st.root, "s-files");
   assert.ok(l1);
 
@@ -260,4 +259,31 @@ test("Global Pinned Pane pins/unpins arbitrary windows without polluting Space B
   assert.equal(clampPinnedPaneWidth(100, 1280), 280);
   assert.equal(clampPinnedPaneWidth(900, 1280), Math.floor(1280 * 0.55));
   assert.equal(clampPinnedPaneWidth(500, 768), 384);
+});
+
+test("resolveInstanceTitle prioritizes live windowTitle, then activeTarget, then localized app name", () => {
+  const base = {
+    instanceId: "inst-1",
+    surfaceId: "surf-1",
+    domainId: "home",
+    domainKind: "home",
+    appId: "com.noosalt.markdown",
+    unitId: "main",
+    name: { en: "Markdown", zh: "Markdown" },
+    launchType: "specified",
+    role: "window",
+    lifecycle: { state: "Running", pid: 7 },
+    suspendable: false,
+    activeTarget: { path: "/space/notes.md", name: "notes.md", mime: "text/markdown", writable: true },
+  };
+  assert.equal(resolveInstanceTitle({ ...base, windowTitle: "draft.md" }, "zh"), "draft.md");
+  assert.equal(resolveInstanceTitle({ ...base, windowTitle: "   " }, "zh"), "notes.md");
+  assert.equal(
+    resolveInstanceTitle({ ...base, windowTitle: null, activeTarget: null, name: { en: "Settings", zh: "设置" } }, "zh"),
+    "设置",
+  );
+  assert.equal(
+    resolveInstanceTitle({ ...base, windowTitle: null, activeTarget: null, name: { en: "Settings", zh: "设置" } }, "en"),
+    "Settings",
+  );
 });

@@ -80,14 +80,16 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
           ? spacesByHex().get(inst.domainId.toLowerCase())
           : undefined;
       const resolvedName = resolveLocalizedText(inst.name, loc, inst.appId);
+      const customDoc = inst.windowTitle?.trim() || inst.activeTarget?.name?.trim() || "";
       const searchNames = allLocalizedTextValues(inst.name);
-      if (inst.activeTarget?.name) searchNames.push(inst.activeTarget.name);
+      if (customDoc) searchNames.push(customDoc);
       all.push({
         kind: "instance",
         id: `inst:${inst.instanceId}`,
-        label: inst.activeTarget?.name
-          ? `${resolvedName} — ${inst.activeTarget.name}`
-          : resolvedName,
+        label:
+          customDoc && customDoc !== resolvedName
+            ? `${resolvedName} — ${customDoc}`
+            : resolvedName,
         searchNames,
         subtitle: space ? `${props.dict.openWindows} · ${space.name}` : props.dict.openWindows,
         iconDataUrl: inst.iconDataUrl,

@@ -175,6 +175,12 @@ export type LaunchOrigin =
     }
   | { kind: "host_action"; operationId: OperationId };
 
+export interface WindowMeta {
+  title?: string | null;
+  subtitle?: string | null;
+  dirty?: boolean;
+}
+
 export interface InstanceRecord {
   instanceId: InstanceId;
   surfaceId: SurfaceId;
@@ -191,6 +197,9 @@ export interface InstanceRecord {
   suspendable: boolean;
   activeTarget: OpenTarget | null;
   launchOrigin?: LaunchOrigin | null;
+  windowTitle?: string | null;
+  windowSubtitle?: string | null;
+  windowDirty?: boolean;
 }
 
 export interface SessionSnapshot {
@@ -219,6 +228,15 @@ export type InstanceWmEvent =
       instanceId: InstanceId;
       surfaceId: SurfaceId;
       lifecycle: InstanceLifecycleState;
+    }
+  | {
+      seq: number;
+      kind: "instance_meta_changed";
+      instanceId: InstanceId;
+      surfaceId: SurfaceId;
+      windowTitle: string | null;
+      windowSubtitle: string | null;
+      windowDirty: boolean;
     }
   | {
       seq: number;
@@ -1312,6 +1330,9 @@ export interface NoosaltApi {
   nav: {
     setCanGoBack: (canGoBack: boolean, opts?: CallOptions) => Promise<void>;
     onBack: (fn: () => void) => () => void;
+  };
+  window: {
+    setMeta: (meta: WindowMeta, opts?: CallOptions) => Promise<void>;
   };
   host: {
     openSecurityAction: (

@@ -46,29 +46,13 @@
 .mv-file-info {
   display: flex;
   align-items: center;
-  gap: 9px;
   min-width: 0;
   flex: 1;
 }
 
-.mv-file-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.mv-file-name {
-  font-size: 0.8438rem;
-  font-weight: 600;
-  color: var(--ui-ink);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  line-height: 1.25;
-}
-
 .mv-file-meta {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
+  font-weight: 500;
   color: var(--ui-muted);
   white-space: nowrap;
   overflow: hidden;

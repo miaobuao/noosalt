@@ -434,7 +434,7 @@ test("native loopback transport uses binary framing, X-Noosalt-Token, replaceSta
         },
       );
     }
-    if (parsed.method === "wm.setActiveWindow") {
+    if (parsed.method === "wm.setActiveWindow" || parsed.method === "window.setMeta") {
       return new Response(JSON.stringify({ ok: true, result: null }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -518,6 +518,27 @@ test("native loopback transport uses binary framing, X-Noosalt-Token, replaceSta
   assert.equal(st.writePolicy, "managers_only");
   assert.equal(st.creatorUserHex, "aa");
   await api.wm.setActiveWindow(77);
+  await api.window.setMeta({ title: "notes.md", dirty: true });
+  const metaEvents = [];
+  api.wm.subscribe((ev) => metaEvents.push(ev));
+  wsSockets[0].onmessage?.({
+    data: JSON.stringify({
+      event: "wm-instance-event",
+      payload: {
+        seq: 10,
+        kind: "instance_meta_changed",
+        instanceId: "inst-1",
+        surfaceId: "surf-1",
+        windowTitle: "notes.md",
+        windowSubtitle: null,
+        windowDirty: true,
+      },
+    }),
+  });
+  assert.equal(metaEvents.length, 1);
+  assert.equal(metaEvents[0].kind, "instance_meta_changed");
+  assert.equal(metaEvents[0].windowTitle, "notes.md");
+  assert.equal(metaEvents[0].windowDirty, true);
 });
 
 test("Web MessagePort http.stream & http.fetch relay meta/chunks/done, support abort, and expose Plan 9 mount & version RPCs", async () => {
