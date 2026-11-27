@@ -1,11 +1,20 @@
 import {
   For,
   Show,
+  Suspense,
   createMemo,
   createSignal,
+  lazy,
   onCleanup,
   onMount,
 } from "solid-js";
+import type {
+  BoardBackground,
+  BoardLabels,
+  BoardSyncAdapter,
+} from "@noosalt/board";
+import { createNoosaltBoardAdapter } from "@noosalt/board/adapters/noosalt";
+import { BoardPreviewCard } from "@noosalt/board/solid";
 import {
   SRV_DOMAINS,
   SRV_PUBSUB,
@@ -31,6 +40,7 @@ import {
   findOwnReactionEvent,
   formatByteSize,
   formatMessageTime,
+  generateBoardId,
   generateClientMessageId,
   groupConversations,
   isConversationBlocked,
@@ -44,6 +54,7 @@ import {
   shortHex,
   sortMessagesChronologically,
   type AggregatedReaction,
+  type BoardMessageContent,
   type ConversationAttachmentRef,
   type ConversationMessage,
   type ConversationReactionEvent,
@@ -94,7 +105,17 @@ type CreateModalState =
   | { kind: "none" }
   | { kind: "channel"; busy: boolean }
   | { kind: "dm"; busy: boolean }
-  | { kind: "group"; title: string; selectedPeers: string[]; busy: boolean };
+  | { kind: "group"; title: string; selectedPeers: string[]; busy: boolean }
+  | { kind: "board"; title: string; background: BoardBackground; busy: boolean };
+
+interface ActiveBoardModalState {
+  board: BoardMessageContent;
+  adapter: BoardSyncAdapter;
+}
+
+const LazyBoardModal = lazy(() =>
+  import("@noosalt/board/solid").then((m) => ({ default: m.BoardModal })),
+);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -164,6 +185,11 @@ export function App() {
   const [createModal, setCreateModal] = createSignal<CreateModalState>({
     kind: "none",
   });
+  const [activeBoardModal, setActiveBoardModal] =
+    createSignal<ActiveBoardModalState | null>(null);
+  const [boardRefreshById, setBoardRefreshById] = createSignal<
+    Record<string, number>
+  >({});
 
   let domainsConn: DomainsServiceConnection | null = null;
   let pubsubConn: PubsubServiceConnection | null = null;
@@ -256,6 +282,41 @@ export function App() {
       loading: d.audioLoading,
       loadError: d.audioLoadError,
       sliderLabel: d.audioSeekSlider,
+    };
+  });
+  const boardLabels = createMemo<BoardLabels>(() => {
+    const d = dict();
+    return {
+      defaultTitle: d.boardDefaultTitle,
+      open: d.boardOpen,
+      emptyHint: d.boardEmptyHint,
+      objectsCount: d.boardObjectsCount,
+      collaboratorsCount: d.boardCollaboratorsCount,
+      readOnly: d.boardReadOnly,
+      toolSelect: d.boardToolSelect,
+      toolPan: d.boardToolPan,
+      toolPen: d.boardToolPen,
+      toolMarker: d.boardToolMarker,
+      toolHighlighter: d.boardToolHighlighter,
+      toolCalligraphy: d.boardToolCalligraphy,
+      toolEraser: d.boardToolEraser,
+      toolText: d.boardToolText,
+      toolSticker: d.boardToolSticker,
+      undo: d.boardUndo,
+      redo: d.boardRedo,
+      fitView: d.boardFitView,
+      zoomIn: d.boardZoomIn,
+      zoomOut: d.boardZoomOut,
+      exportPng: d.boardExportPng,
+      close: d.boardClose,
+      textPlaceholder: d.boardTextPlaceholder,
+      deleteSelected: d.boardDeleteSelected,
+      sizeLabel: d.boardSizeLabel,
+      colorLabel: d.boardColorLabel,
+      backgroundLabel: d.boardBackgroundLabel,
+      bgDot: d.boardBgDot,
+      bgGrid: d.boardBgGrid,
+      bgPlain: d.boardBgPlain,
     };
   });
   const activeMessageLimit = createMemo(() => {
@@ -1191,6 +1252,93 @@ export function App() {
     removePersistedFailedDraftNow(clientMessageId).catch(() => {});
   }
 
+  function createBoardAdapterFor(
+    board: BoardMessageContent,
+    onMutated?: () => void,
+  ): BoardSyncAdapter {
+    return createNoosaltBoardAdapter({
+      vfs: noosalt.vfs,
+      bundleDir: board.bundlePath,
+      pubsub: pubsubConn,
+      channel: `chat.board.${board.boardId}`,
+      selfUserHex: selfHex(),
+      canWrite: canSendInActive(),
+      onMutated,
+    });
+  }
+
+  function bumpBoardRefresh(boardId: string) {
+    setBoardRefreshById((prev) => ({
+      ...prev,
+      [boardId]: (prev[boardId] ?? 0) + 1,
+    }));
+  }
+
+  function openBoardModal(board: BoardMessageContent) {
+    const prev = activeBoardModal();
+    if (prev) {
+      prev.adapter.dispose();
+    }
+    const adapter = createBoardAdapterFor(board, () => {
+      bumpBoardRefresh(board.boardId);
+    });
+    setActiveBoardModal({ board, adapter });
+  }
+
+  function closeBoardModal() {
+    const prev = activeBoardModal();
+    if (!prev) return;
+    prev.adapter.dispose();
+    setActiveBoardModal(null);
+    bumpBoardRefresh(prev.board.boardId);
+  }
+
+  async function createSharedBoard() {
+    const conv = activeConv();
+    const modal = createModal();
+    if (!conv || !canSendInActive() || modal.kind !== "board" || modal.busy) {
+      return;
+    }
+    setCreateModal({ ...modal, busy: true });
+    try {
+      const boardId = generateBoardId();
+      const clientMessageId = generateClientMessageId();
+      const message = await appendConversationMessage(
+        noosalt.vfs,
+        conv,
+        {
+          clientMessageId,
+          kind: "board",
+          boardId,
+          title: modal.title.trim() || dict().boardDefaultTitle,
+          background: modal.background,
+        },
+        { signal: lifecycleAbort.signal },
+      );
+      if (disposed) return;
+      setCreateModal({ kind: "none" });
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [conv.conversationId]: mergeConversationMessage(
+          prev[conv.conversationId] || [],
+          message,
+        ),
+      }));
+      scrollToBottom();
+      setErrorMsg(null);
+      if (message.content.kind === "board") {
+        openBoardModal(message.content);
+      }
+    } catch (err) {
+      if (!disposed) {
+        setCreateModal((cur) =>
+          cur.kind === "board" ? { ...cur, busy: false } : cur,
+        );
+        setErrorMsg(errText(err, dict().actionFailed));
+      }
+    }
+  }
+
   async function saveAttachment(
     path: string,
     fileName: string,
@@ -1352,6 +1500,7 @@ export function App() {
     onCleanup(() => {
       flushAllPendingComposerDrafts();
       voiceRecorder.cancel();
+      activeBoardModal()?.adapter.dispose();
       liveBarsRo?.disconnect();
       liveBarsRo = null;
       disposed = true;
@@ -1865,65 +2014,126 @@ export function App() {
                             </Show>
 
                             <div
-                              class={`msg-bubble${msg.attachments.some((a) => isAudioFileName(a.name)) ? " has-audio" : ""}`}
+                              class={`msg-bubble${
+                                msg.content.kind === "board"
+                                  ? " has-board"
+                                  : msg.content.attachments.some((a) =>
+                                        isAudioFileName(a.name),
+                                      )
+                                    ? " has-audio"
+                                    : ""
+                              }`}
                             >
-                              <Show when={msg.body.length > 0}>
-                                <div>{msg.body}</div>
-                              </Show>
-                              <Show when={msg.attachments.length > 0}>
-                                <div class="msg-attachments">
-                                  <For each={msg.attachments}>
-                                    {(att) => (
-                                      <Show
-                                        when={isAudioFileName(att.name)}
-                                        fallback={
-                                          <button
-                                            type="button"
-                                            class="att-chip"
-                                            title={dict().downloadAttachment}
-                                            onClick={() => {
-                                              saveAttachment(
-                                                att.path,
-                                                att.name,
-                                                att.size,
-                                              ).catch(() => {});
-                                            }}
-                                          >
-                                            <span class="att-name">{att.name}</span>
-                                            <span class="att-size">
-                                              {formatByteSize(att.size)} ·{" "}
-                                              {dict().downloadAttachment}
-                                            </span>
-                                          </button>
-                                        }
-                                      >
-                                        <AudioCard
-                                          fileName={att.name}
-                                          sizeBytes={att.size}
-                                          initialMeta={att.audioMeta}
-                                          loadBytes={() =>
-                                            streamReadAttachmentBytes(
-                                              noosalt.vfs,
-                                              {
-                                                path: att.path,
-                                                conversationRootPath: conv().rootPath,
-                                              },
-                                              { signal: lifecycleAbort.signal },
-                                            )
+                              <Show
+                                when={
+                                  msg.content.kind === "board"
+                                    ? msg.content
+                                    : null
+                                }
+                                fallback={
+                                  <>
+                                    <Show
+                                      when={
+                                        msg.content.kind === "text" &&
+                                        msg.content.body.length > 0
+                                      }
+                                    >
+                                      <div>
+                                        {msg.content.kind === "text"
+                                          ? msg.content.body
+                                          : ""}
+                                      </div>
+                                    </Show>
+                                    <Show
+                                      when={
+                                        msg.content.kind === "text" &&
+                                        msg.content.attachments.length > 0
+                                      }
+                                    >
+                                      <div class="msg-attachments">
+                                        <For
+                                          each={
+                                            msg.content.kind === "text"
+                                              ? msg.content.attachments
+                                              : []
                                           }
-                                          onSave={() => {
-                                            saveAttachment(
-                                              att.path,
-                                              att.name,
-                                              att.size,
-                                            ).catch(() => {});
-                                          }}
-                                          labels={audioLabels()}
-                                        />
-                                      </Show>
-                                    )}
-                                  </For>
-                                </div>
+                                        >
+                                          {(att) => (
+                                            <Show
+                                              when={isAudioFileName(att.name)}
+                                              fallback={
+                                                <button
+                                                  type="button"
+                                                  class="att-chip"
+                                                  title={dict().downloadAttachment}
+                                                  onClick={() => {
+                                                    saveAttachment(
+                                                      att.path,
+                                                      att.name,
+                                                      att.size,
+                                                    ).catch(() => {});
+                                                  }}
+                                                >
+                                                  <span class="att-name">
+                                                    {att.name}
+                                                  </span>
+                                                  <span class="att-size">
+                                                    {formatByteSize(att.size)} ·{" "}
+                                                    {dict().downloadAttachment}
+                                                  </span>
+                                                </button>
+                                              }
+                                            >
+                                              <AudioCard
+                                                fileName={att.name}
+                                                sizeBytes={att.size}
+                                                initialMeta={att.audioMeta}
+                                                loadBytes={() =>
+                                                  streamReadAttachmentBytes(
+                                                    noosalt.vfs,
+                                                    {
+                                                      path: att.path,
+                                                      conversationRootPath:
+                                                        conv().rootPath,
+                                                    },
+                                                    {
+                                                      signal:
+                                                        lifecycleAbort.signal,
+                                                    },
+                                                  )
+                                                }
+                                                onSave={() => {
+                                                  saveAttachment(
+                                                    att.path,
+                                                    att.name,
+                                                    att.size,
+                                                  ).catch(() => {});
+                                                }}
+                                                labels={audioLabels()}
+                                              />
+                                            </Show>
+                                          )}
+                                        </For>
+                                      </div>
+                                    </Show>
+                                  </>
+                                }
+                              >
+                                {(board) => (
+                                  <BoardPreviewCard
+                                    createAdapter={() =>
+                                      createBoardAdapterFor(board())
+                                    }
+                                    title={board().title}
+                                    background={board().background}
+                                    isDark={env().isDark}
+                                    labels={boardLabels()}
+                                    refreshKey={
+                                      boardRefreshById()[board().boardId] ?? 0
+                                    }
+                                    onOpen={() => openBoardModal(board())}
+                                  />
+                                )}
                               </Show>
                             </div>
                           </div>
@@ -2182,6 +2392,39 @@ export function App() {
                           stroke-linejoin="round"
                         >
                           <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        class="ns-icon-btn composer-board-btn"
+                        id="newBoardBtn"
+                        data-testid="new-board-btn"
+                        title={dict().newBoard}
+                        aria-label={dict().newBoard}
+                        disabled={!canSendInActive() || sending()}
+                        onClick={() =>
+                          setCreateModal({
+                            kind: "board",
+                            title: "",
+                            background: "dot",
+                            busy: false,
+                          })
+                        }
+                      >
+                        <svg
+                          width="17"
+                          height="17"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        >
+                          <path d="M12 19l7-7 3 3-7 7-3-3z" />
+                          <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z" />
+                          <path d="M2 2l7.586 7.586" />
+                          <circle cx="11" cy="11" r="2" />
                         </svg>
                       </button>
                       <textarea
@@ -2481,6 +2724,108 @@ export function App() {
             </div>
           );
         }}
+      </Show>
+
+      <Show when={createModal().kind === "board" ? createModal() : null}>
+        {(boardModal) => {
+          const bm = () => {
+            const cur = boardModal();
+            return cur.kind === "board" ? cur : null;
+          };
+          return (
+            <div
+              class="ns-modal-backdrop"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setCreateModal({ kind: "none" });
+              }}
+            >
+              <div class="ns-modal" role="dialog" aria-modal="true">
+                <h3 class="ns-modal-title">{dict().newBoardTitle}</h3>
+                <input
+                  type="text"
+                  class="ns-input"
+                  data-testid="board-title-input"
+                  placeholder={dict().boardTitlePlaceholder}
+                  value={bm()?.title ?? ""}
+                  onInput={(e) => {
+                    const value = e.currentTarget.value;
+                    setCreateModal((cur) =>
+                      cur.kind === "board" ? { ...cur, title: value } : cur,
+                    );
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      createSharedBoard().catch(() => {});
+                    }
+                  }}
+                />
+                <div class="chat-section-label">{dict().boardBackgroundLabel}</div>
+                <div class="board-bg-picker">
+                  <For each={["dot", "grid", "plain"] as const}>
+                    {(bg) => (
+                      <button
+                        type="button"
+                        class={`board-bg-option${bm()?.background === bg ? " selected" : ""}`}
+                        onClick={() =>
+                          setCreateModal((cur) =>
+                            cur.kind === "board"
+                              ? { ...cur, background: bg }
+                              : cur,
+                          )
+                        }
+                      >
+                        {bg === "dot"
+                          ? dict().boardBgDot
+                          : bg === "grid"
+                            ? dict().boardBgGrid
+                            : dict().boardBgPlain}
+                      </button>
+                    )}
+                  </For>
+                </div>
+                <div class="ns-modal-actions">
+                  <button
+                    type="button"
+                    class="ns-btn ns-btn-text"
+                    onClick={() => setCreateModal({ kind: "none" })}
+                  >
+                    {dict().cancel}
+                  </button>
+                  <button
+                    type="button"
+                    class="ns-btn ns-btn-primary"
+                    data-testid="create-board-confirm-btn"
+                    disabled={bm()?.busy ?? false}
+                    onClick={() => {
+                      createSharedBoard().catch(() => {});
+                    }}
+                  >
+                    {dict().create}
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        }}
+      </Show>
+
+      <Show when={activeBoardModal()}>
+        {(active) => (
+          <Suspense>
+            <LazyBoardModal
+              adapter={active().adapter}
+              title={active().board.title}
+              background={active().board.background}
+              isDark={env().isDark}
+              labels={boardLabels()}
+              onExportPng={async (bytes, suggestedName) => {
+                await noosalt.sys.saveAs(suggestedName, { bytes });
+              }}
+              onClose={closeBoardModal}
+            />
+          </Suspense>
+        )}
       </Show>
     </div>
   );

@@ -98,6 +98,19 @@ async function buildApp({ slug, appRoot, rawPkg }) {
     plugins: [tailwindcss(), solidPlugin()],
     resolve: {
       alias: {
+        "@noosalt/board/board.css": path.join(
+          repoRoot,
+          "packages/board/src/board.css",
+        ),
+        "@noosalt/board/adapters/noosalt": path.join(
+          repoRoot,
+          "packages/board/src/adapters/noosalt.ts",
+        ),
+        "@noosalt/board/solid": path.join(
+          repoRoot,
+          "packages/board/src/solid/index.ts",
+        ),
+        "@noosalt/board": path.join(repoRoot, "packages/board/src/index.ts"),
         "@noosalt/editor-core": path.join(
           repoRoot,
           "packages/editor-core/src/index.ts",

@@ -1,3 +1,7 @@
+import {
+  sanitizeBoardBackground,
+  type BoardBackground,
+} from "@noosalt/board";
 import type {
   CallOptions,
   DomainsServiceConnection,
@@ -7,16 +11,22 @@ import type {
 } from "@noosalt/sdk";
 import { sanitizeAudioMeta } from "./audioCodec.ts";
 import {
+  boardBundlePath,
+  boardShardDir,
   clampMessageLimit,
   findOwnReactionEvent,
   formatReactionMonthBucket,
+  generateBoardId,
+  isSafeConversationBoardBundlePath,
   reactionShardDir,
   reactionShardPath,
   reactionTokenKey,
+  sanitizeBoardId,
   sanitizeReactionShardMessageId,
   sanitizeReactionToken,
   slugifyChannelName,
   sortMessagesChronologically,
+  type BoardMessageContent,
   type ConversationAttachmentRef,
   type ConversationKind,
   type ConversationMessage,
@@ -24,6 +34,7 @@ import {
   type ConversationReceiptWatermark,
   type ConversationReceiptsResult,
   type ConversationSummary,
+  type MessageContent,
   type PrivateConversationSummary,
   type ReactionOp,
   type ReactionToken,
@@ -102,12 +113,25 @@ interface ChannelMetaV1 {
   createdAtMs: number;
 }
 
+type WireMessageContentV1 =
+  | {
+      kind: "text";
+      body: string;
+      attachments?: ConversationAttachmentRef[];
+    }
+  | {
+      kind: "board";
+      boardId: string;
+      title: string;
+      bundlePath: string;
+      background: BoardBackground;
+    };
+
 interface MessagePayloadV1 {
   schema_version: 1;
   messageId: string;
-  body: string;
   sentAtMs: number;
-  attachments?: ConversationAttachmentRef[];
+  content: WireMessageContentV1;
 }
 
 interface ReactionPayloadV1 {
@@ -149,22 +173,15 @@ function clampSentAtMs(raw: unknown, nowMs: number): number {
   return n > maxAllowed ? maxAllowed : n;
 }
 
-function parseLogEventToMessage(
-  ev: VfsLogEvent,
+function sanitizeWireContent(
+  raw: unknown,
   conversationRootPath: string,
-  selfUserHex?: string,
-  nowMs = Date.now(),
-): ConversationMessage | null {
-  if (ev.redacted || ev.body.byteLength === 0) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(textDecoder.decode(ev.body)) as Partial<MessagePayloadV1>;
-    if (!parsed || typeof parsed.messageId !== "string" || !parsed.messageId) {
-      return null;
-    }
-    const attachments: ConversationAttachmentRef[] = Array.isArray(parsed.attachments)
-      ? parsed.attachments
+): MessageContent | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.kind === "text") {
+    const attachments: ConversationAttachmentRef[] = Array.isArray(obj.attachments)
+      ? obj.attachments
           .filter(
             (a): a is ConversationAttachmentRef =>
               Boolean(a) &&
@@ -182,6 +199,52 @@ function parseLogEventToMessage(
             };
           })
       : [];
+    return {
+      kind: "text",
+      body: typeof obj.body === "string" ? obj.body : "",
+      attachments,
+    };
+  }
+  if (obj.kind === "board") {
+    const boardId = sanitizeBoardId(obj.boardId);
+    if (!boardId) return null;
+    if (!isSafeConversationBoardBundlePath(obj.bundlePath, conversationRootPath)) {
+      return null;
+    }
+    const rawTitle = typeof obj.title === "string" ? obj.title.trim() : "";
+    const title = rawTitle.slice(0, 96);
+    return {
+      kind: "board",
+      boardId,
+      title,
+      bundlePath: obj.bundlePath,
+      background: sanitizeBoardBackground(obj.background),
+    };
+  }
+  return null;
+}
+
+function parseLogEventToMessage(
+  ev: VfsLogEvent,
+  conversationRootPath: string,
+  selfUserHex?: string,
+  nowMs = Date.now(),
+): ConversationMessage | null {
+  if (ev.redacted || ev.body.byteLength === 0) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(textDecoder.decode(ev.body)) as Partial<MessagePayloadV1>;
+    if (
+      !parsed ||
+      parsed.schema_version !== 1 ||
+      typeof parsed.messageId !== "string" ||
+      !parsed.messageId
+    ) {
+      return null;
+    }
+    const content = sanitizeWireContent(parsed.content, conversationRootPath);
+    if (!content) return null;
     const cleanSelf = (selfUserHex ?? "").trim().toLowerCase();
     const isSelfAuthor =
       Boolean(cleanSelf) && ev.authorUserHex.trim().toLowerCase() === cleanSelf;
@@ -189,9 +252,8 @@ function parseLogEventToMessage(
       messageId: parsed.messageId,
       recordHex: ev.latestRecordHex,
       authorUserHex: ev.authorUserHex,
-      body: typeof parsed.body === "string" ? parsed.body : "",
       sentAtMs: clampSentAtMs(parsed.sentAtMs, nowMs),
-      attachments,
+      content,
       deliveryStatus: isSelfAuthor ? "Pending" : "Delivered",
     };
   } catch {
@@ -515,45 +577,92 @@ export async function listConversationMessages(
   }
 }
 
+export type AppendMessageInput =
+  | {
+      clientMessageId: string;
+      kind?: "text";
+      body: string;
+      attachments?: ConversationAttachmentRef[];
+    }
+  | {
+      clientMessageId: string;
+      kind: "board";
+      boardId?: string;
+      title: string;
+      background?: BoardBackground;
+    };
+
 export async function appendConversationMessage(
   vfs: ChatVfs,
   conv: ConversationSummary,
-  input: {
-    clientMessageId: string;
-    body: string;
-    attachments?: ConversationAttachmentRef[];
-  },
+  input: AppendMessageInput,
   opts?: CallOptions,
 ): Promise<ConversationMessage> {
   const messagesPath = `${conv.rootPath}/messages`;
   await ensureLog(vfs, messagesPath);
   const sentAtMs = Date.now();
-  const safeAttachments = (input.attachments ?? [])
-    .filter((a) => isSafeConversationAttachmentPath(a.path, conv.rootPath))
-    .map((a) => {
-      const audioMeta = sanitizeAudioMeta(a.audioMeta);
-      return {
-        name: a.name,
-        path: a.path,
-        size: Number(a.size) || 0,
-        ...(audioMeta ? { audioMeta } : {}),
-      };
-    });
+
+  let wireContent: WireMessageContentV1;
+  let content: MessageContent;
+
+  if (input.kind === "board") {
+    const boardId = sanitizeBoardId(input.boardId) ?? generateBoardId();
+    const root = conv.rootPath.trim().replace(/\/+$/, "");
+    const shardDir = boardShardDir(root, sentAtMs);
+    const bundleDir = boardBundlePath(root, sentAtMs, boardId);
+    if (!bundleDir) {
+      throw new Error("Invalid board bundle path");
+    }
+    await ensureDir(vfs, `${root}/boards`);
+    await ensureDir(vfs, shardDir);
+    await ensureDir(vfs, bundleDir);
+    await ensureLog(vfs, `${bundleDir}/ops`);
+    const boardContent: BoardMessageContent = {
+      kind: "board",
+      boardId,
+      title: input.title.trim().slice(0, 96),
+      bundlePath: bundleDir,
+      background: sanitizeBoardBackground(input.background),
+    };
+    wireContent = boardContent;
+    content = boardContent;
+  } else {
+    const safeAttachments = (input.attachments ?? [])
+      .filter((a) => isSafeConversationAttachmentPath(a.path, conv.rootPath))
+      .map((a) => {
+        const audioMeta = sanitizeAudioMeta(a.audioMeta);
+        return {
+          name: a.name,
+          path: a.path,
+          size: Number(a.size) || 0,
+          ...(audioMeta ? { audioMeta } : {}),
+        };
+      });
+    wireContent = {
+      kind: "text",
+      body: input.body,
+      ...(safeAttachments.length > 0 ? { attachments: safeAttachments } : {}),
+    };
+    content = {
+      kind: "text",
+      body: input.body,
+      attachments: safeAttachments,
+    };
+  }
+
   const payload: MessagePayloadV1 = {
     schema_version: 1,
     messageId: input.clientMessageId,
-    body: input.body,
     sentAtMs,
-    ...(safeAttachments.length > 0 ? { attachments: safeAttachments } : {}),
+    content: wireContent,
   };
   const ev = await vfs.appendLog(messagesPath, JSON.stringify(payload), opts);
   return {
     messageId: payload.messageId,
     recordHex: ev.latestRecordHex,
     authorUserHex: ev.authorUserHex,
-    body: payload.body,
     sentAtMs,
-    attachments: safeAttachments,
+    content,
     deliveryStatus: "Pending",
   };
 }

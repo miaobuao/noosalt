@@ -1,0 +1,180 @@
+import {
+  openCrdtBundle,
+  type CrdtBundleHandle,
+  type CrdtBundleVfs,
+  type PubsubServiceConnection,
+} from "@noosalt/sdk";
+import type {
+  BoardRemotePresenceEvent,
+  BoardSyncAdapter,
+} from "../core/adapter.ts";
+import {
+  boardCrdtCodec,
+  decodeBoardPresence,
+  encodeBoardPresence,
+  mergeBoardStates,
+  type BoardCrdtDelta,
+  type BoardCrdtState,
+  type BoardPresencePacket,
+} from "../core/model.ts";
+
+export interface NoosaltBoardAdapterOptions {
+  vfs: CrdtBundleVfs;
+  bundleDir: string;
+  pubsub?: PubsubServiceConnection | null;
+  channel: string;
+  selfUserHex: string;
+  canWrite: boolean;
+  compactThresholdOps?: number;
+  onMutated?: () => void;
+}
+
+/**
+ * Noosalt backend adapter bridging `@noosalt/board` onto `@noosalt/sdk`'s
+ * user-space CRDT Bundle (`AppendLog` WAL + CAS `snapshot` + `pubsub` ephemeral gossip).
+ *
+ * Updates local state optimistically on every `applyDelta` and awaits the initial
+ * bundle open promise before persisting, guaranteeing zero dropped strokes even
+ * when a user begins drawing immediately after opening a board.
+ */
+export function createNoosaltBoardAdapter(
+  options: NoosaltBoardAdapterOptions,
+): BoardSyncAdapter {
+  const selfAuthorId = options.selfUserHex.trim().toLowerCase();
+  const canWrite = options.canWrite;
+
+  let localState: BoardCrdtState = boardCrdtCodec.createInitialState();
+  let bundle: CrdtBundleHandle<BoardCrdtState, BoardCrdtDelta> | null = null;
+  let disposed = false;
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const stateListeners = new Set<(state: BoardCrdtState) => void>();
+  const presenceListeners = new Set<(ev: BoardRemotePresenceEvent) => void>();
+
+  function emitState() {
+    for (const fn of stateListeners) fn(localState);
+  }
+
+  function scheduleRefresh() {
+    if (!bundle || disposed) return;
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      if (!bundle || disposed) return;
+      bundle
+        .refresh()
+        .then((next) => {
+          if (disposed) return;
+          localState = next;
+          emitState();
+        })
+        .catch(() => {});
+    }, 120);
+  }
+
+  const readyPromise: Promise<CrdtBundleHandle<BoardCrdtState, BoardCrdtDelta> | null> =
+    openCrdtBundle({
+      vfs: options.vfs,
+      bundleDir: options.bundleDir,
+      codec: boardCrdtCodec,
+      pubsub: options.pubsub,
+      channel: options.channel,
+      compactThresholdOps: options.compactThresholdOps ?? 80,
+    })
+      .then((opened) => {
+        if (disposed) {
+          opened.dispose();
+          return null;
+        }
+        bundle = opened;
+        localState = mergeBoardStates(opened.getState(), localState);
+        emitState();
+
+        opened.onEphemeralDelta((delta, raw) => {
+          if (disposed) return;
+          const sender = String(raw.senderUserHex || "").trim().toLowerCase();
+          localState = boardCrdtCodec.applyDelta(localState, delta, {
+            recordHex: `ephemeral_${Date.now()}`,
+            authorUserHex: sender,
+          });
+          emitState();
+          scheduleRefresh();
+        });
+
+        opened.onPresence((payload, raw) => {
+          if (disposed) return;
+          const sender = String(raw.senderUserHex || "").trim().toLowerCase();
+          if (!sender || sender === selfAuthorId) return;
+          const packet = decodeBoardPresence(payload);
+          if (!packet) return;
+          for (const fn of presenceListeners) {
+            fn({ authorId: sender, packet });
+          }
+        });
+
+        return opened;
+      })
+      .catch(() => null);
+
+  return {
+    canWrite,
+    selfAuthorId,
+    getState: () => localState,
+    subscribeState(fn) {
+      stateListeners.add(fn);
+      return () => {
+        stateListeners.delete(fn);
+      };
+    },
+    subscribePresence(fn) {
+      presenceListeners.add(fn);
+      return () => {
+        presenceListeners.delete(fn);
+      };
+    },
+    async applyDelta(delta) {
+      if (!canWrite || disposed) return;
+      // Apply optimistically immediately so zero frames or initial strokes are dropped
+      localState = boardCrdtCodec.applyDelta(localState, delta, {
+        recordHex: `local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        authorUserHex: selfAuthorId,
+      });
+      emitState();
+
+      const opened = bundle ?? (await readyPromise);
+      if (!opened || disposed) return;
+      const res = await opened.applyDelta(delta);
+      if (disposed) return;
+      localState = mergeBoardStates(res.state, localState);
+      emitState();
+      options.onMutated?.();
+    },
+    publishPresence(packet: BoardPresencePacket) {
+      if (disposed || !bundle) return;
+      bundle.publishPresence(encodeBoardPresence(packet)).catch(() => {});
+    },
+    async refresh() {
+      const opened = bundle ?? (await readyPromise);
+      if (!opened || disposed) return;
+      const next = await opened.refresh();
+      if (disposed) return;
+      localState = next;
+      emitState();
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+      if (bundle) {
+        bundle.publishPresence(encodeBoardPresence({ kind: "leave" })).catch(() => {});
+        bundle.dispose();
+        bundle = null;
+      }
+      stateListeners.clear();
+      presenceListeners.clear();
+    },
+  };
+}

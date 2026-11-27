@@ -1,3 +1,4 @@
+import type { BoardBackground } from "@noosalt/board";
 import type { ConversationAudioMeta } from "./audioCodec.ts";
 
 export type ConversationKind = "SpaceChannel" | "Dm" | "PrivateGroup";
@@ -121,13 +122,28 @@ export function isConversationBlocked(conv: ConversationSummary): boolean {
   return conv.kind !== "SpaceChannel" && conv.parentAccessBlocked;
 }
 
+export interface TextMessageContent {
+  kind: "text";
+  body: string;
+  attachments: ConversationAttachmentRef[];
+}
+
+export interface BoardMessageContent {
+  kind: "board";
+  boardId: string;
+  title: string;
+  bundlePath: string;
+  background: BoardBackground;
+}
+
+export type MessageContent = TextMessageContent | BoardMessageContent;
+
 export interface ConversationMessage {
   messageId: string;
   recordHex: string;
   authorUserHex: string;
-  body: string;
   sentAtMs: number;
-  attachments: ConversationAttachmentRef[];
+  content: MessageContent;
   deliveryStatus: ConversationDeliveryStatus;
 }
 
@@ -378,6 +394,73 @@ export function findLatestPeerMessage(
 
 const CUSTOM_REACTION_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 const SHARD_MESSAGE_ID_RE = /^[a-zA-Z0-9._-]{1,96}$/;
+const BOARD_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const MONTH_BUCKET_RE = /^\d{4}-\d{2}$/;
+
+let boardSeq = 0;
+
+export function generateBoardId(): string {
+  boardSeq += 1;
+  let rand = "";
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    const bytes = new Uint8Array(5);
+    globalThis.crypto.getRandomValues(bytes);
+    rand = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  } else {
+    rand = Math.floor(Math.random() * 0xffffffff)
+      .toString(16)
+      .padStart(8, "0");
+  }
+  return `b_${Date.now().toString(36)}_${boardSeq.toString(36)}_${rand}`;
+}
+
+export function sanitizeBoardId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim();
+  if (!clean || clean === "." || clean === "..") return null;
+  return BOARD_ID_RE.test(clean) ? clean : null;
+}
+
+export function boardShardDir(
+  conversationRootPath: string,
+  sentAtMs: number,
+): string {
+  const root = conversationRootPath.trim().replace(/\/+$/, "");
+  return `${root}/boards/${formatReactionMonthBucket(sentAtMs)}`;
+}
+
+export function boardBundlePath(
+  conversationRootPath: string,
+  sentAtMs: number,
+  boardId: string,
+): string | null {
+  const safeId = sanitizeBoardId(boardId);
+  if (!safeId) return null;
+  return `${boardShardDir(conversationRootPath, sentAtMs)}/${safeId}`;
+}
+
+export function isSafeConversationBoardBundlePath(
+  path: unknown,
+  conversationRootPath: string,
+): path is string {
+  if (
+    typeof path !== "string" ||
+    !path ||
+    path.includes("\\") ||
+    path.includes("\0") ||
+    path.includes("//")
+  ) {
+    return false;
+  }
+  const root = conversationRootPath.trim().replace(/\/+$/, "");
+  if (!root || !root.startsWith("/")) return false;
+  const prefix = `${root}/boards/`;
+  if (!path.startsWith(prefix)) return false;
+  const rest = path.slice(prefix.length).split("/");
+  if (rest.length !== 2) return false;
+  const [bucket, boardId] = rest;
+  return Boolean(bucket && MONTH_BUCKET_RE.test(bucket) && sanitizeBoardId(boardId));
+}
 
 export function formatReactionMonthBucket(sentAtMs: number): string {
   if (!Number.isFinite(sentAtMs) || sentAtMs <= 0) {

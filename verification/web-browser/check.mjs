@@ -1124,13 +1124,97 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await voiceMsg.locator('[data-testid="quick-react-👍"]').click();
     await voiceMsg.locator('[data-testid="reaction-pill-👍"]').waitFor({ state: "visible", timeout: 10000 });
 
-    // Refresh Chat and confirm both WAV card and sharded/mutated AppendLog reactions persisted
+    // 5d. Shared collaborative whiteboard in Chatbox: create board card, draw strokes + sticker + text,
+    //     verify undo/redo, close modal, verify live preview card zero-overflow and reload persistence.
+    await chatFrame.locator('[data-testid="new-board-btn"]').click();
+    await chatFrame.locator('[data-testid="board-title-input"]').waitFor({ state: "visible", timeout: 10000 });
+    await chatFrame.locator('[data-testid="board-title-input"]').fill("System Architecture");
+    await chatFrame.locator('[data-testid="create-board-confirm-btn"]').click();
+
+    const boardModal = chatFrame.locator('[data-testid="board-modal"]');
+    await boardModal.waitFor({ state: "visible", timeout: 15000 });
+    const boardCanvas = boardModal.locator('[data-testid="board-canvas"]');
+    const canvasBox = await boardCanvas.boundingBox();
+    assert(canvasBox && canvasBox.width > 200 && canvasBox.height > 150, "Board canvas must have measurable size");
+
+    // 1. Draw pen stroke immediately (verifies zero dropped early strokes before bundle open settles!)
+    await page.mouse.move(canvasBox.x + 120, canvasBox.y + 120);
+    await page.mouse.down();
+    await page.mouse.move(canvasBox.x + 260, canvasBox.y + 140, { steps: 6 });
+    await page.mouse.move(canvasBox.x + 320, canvasBox.y + 220, { steps: 6 });
+    await page.mouse.up();
+
+    // 2. Switch to calligraphy brush and draw second stroke
+    await boardModal.locator('[data-testid="board-tool-calligraphy"]').click();
+    await page.mouse.move(canvasBox.x + 150, canvasBox.y + 240);
+    await page.mouse.down();
+    await page.mouse.move(canvasBox.x + 340, canvasBox.y + 260, { steps: 6 });
+    await page.mouse.up();
+
+    // 3. Stamp a sticker
+    await boardModal.locator('[data-testid="board-tool-sticker"]').click();
+    await boardModal.locator('[data-testid="board-sticker-🚀"]').waitFor({ state: "visible", timeout: 5000 });
+    await boardModal.locator('[data-testid="board-sticker-🚀"]').click();
+    await page.mouse.click(canvasBox.x + 420, canvasBox.y + 160);
+
+    // 4. Place editable text label
+    await boardModal.locator('[data-testid="board-tool-text"]').click();
+    await page.mouse.click(canvasBox.x + 180, canvasBox.y + 90);
+    const boardTextInput = boardModal.locator('[data-testid="board-text-input"]');
+    await boardTextInput.waitFor({ state: "visible", timeout: 5000 });
+    await boardTextInput.fill("CRDT Sync Layer");
+    await boardTextInput.press("Enter");
+
+    await boardModal
+      .locator('[data-testid="board-modal-count"]')
+      .getByText("4 items", { exact: true })
+      .waitFor({ timeout: 10000 });
+
+    if (screenshotsDir) {
+      await sleep(160);
+      await page.screenshot({ path: path.join(screenshotsDir, "desktop-chat-board-modal-1280x800.png") });
+    }
+
+    // Exercise Undo -> 3 items, Redo -> 4 items
+    await boardModal.locator('[data-testid="board-undo-btn"]').click();
+    await boardModal
+      .locator('[data-testid="board-modal-count"]')
+      .getByText("3 items", { exact: true })
+      .waitFor({ timeout: 10000 });
+    await boardModal.locator('[data-testid="board-redo-btn"]').click();
+    await boardModal
+      .locator('[data-testid="board-modal-count"]')
+      .getByText("4 items", { exact: true })
+      .waitFor({ timeout: 10000 });
+
+    // Close modal & verify preview card in thread
+    await boardModal.locator('[data-testid="board-close-btn"]').click();
+    await boardModal.waitFor({ state: "hidden", timeout: 10000 });
+
+    const boardCard = chatFrame.locator('[data-testid="board-preview-card"]').first();
+    await boardCard.waitFor({ state: "visible", timeout: 10000 });
+    await boardCard
+      .locator('[data-testid="board-card-count"]')
+      .getByText("4 items", { exact: true })
+      .waitFor({ timeout: 10000 });
+    const boardCardOverflow = await boardCard.evaluate((el) => el.scrollWidth - el.clientWidth);
+    assert(
+      boardCardOverflow <= 1,
+      `Board preview card must never overflow horizontally: ${boardCardOverflow}`,
+    );
+
+    // Refresh Chat and confirm WAV card, reactions, and whiteboard card + 4 items all persisted!
     await chatFrame.locator("#refreshChatsBtn").click();
-    await sleep(300);
+    await sleep(350);
     await chatFrame.locator('[data-testid="audio-card"]').first().waitFor({ state: "visible", timeout: 10000 });
     await chatFrame.locator('[data-testid="reaction-pill-🔥"]').first().waitFor({ state: "visible", timeout: 10000 });
     await chatFrame.locator('[data-testid="reaction-pill-👍"]').first().waitFor({ state: "visible", timeout: 10000 });
-    await voiceMsg.hover();
+    await chatFrame
+      .locator('[data-testid="board-preview-card"]')
+      .first()
+      .locator('[data-testid="board-card-count"]')
+      .getByText("4 items", { exact: true })
+      .waitFor({ timeout: 10000 });
     if (screenshotsDir) {
       await sleep(180);
       await page.screenshot({ path: path.join(screenshotsDir, "desktop-chat-1280x800.png") });
