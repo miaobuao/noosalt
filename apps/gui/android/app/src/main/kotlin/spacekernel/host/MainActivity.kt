@@ -1,4 +1,4 @@
-package sys.app
+package spacekernel.host
 
 import android.os.Bundle
 import io.flutter.embedding.android.FlutterActivity
