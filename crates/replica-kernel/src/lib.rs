@@ -50,8 +50,8 @@ pub use ceremony::{
     seal_pairing_bootstrap,
 };
 pub use checkpoint::{
-    ColdRecordMeta, KernelCheckpointV1, ObjectCheckpointV1, cold_record_fingerprint,
-    xor_digest_in_place,
+    ColdRecordMeta, KernelCheckpointV1, MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ, ObjectCheckpointV1,
+    cold_record_fingerprint, xor_digest_in_place,
 };
 pub use domain::{
     ChildTakeoverGrant, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainState,

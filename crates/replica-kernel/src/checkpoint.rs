@@ -221,6 +221,35 @@ pub struct KernelCheckpointV1 {
     pub history_retained_chunks: Vec<BlobChunkId>,
 }
 
+impl KernelCheckpointV1 {
+    /// Returns `true` iff every collection in this checkpoint fits strictly within its canonical
+    /// wire decoder limits (`MAX_CHECKPOINT_*`). Must be checked BEFORE sealing a checkpoint and
+    /// truncating the WAL so a node can never brick itself on reboot.
+    pub fn fits_decode_limits(&self) -> bool {
+        if self.users.len() > MAX_CHECKPOINT_USER_CONTROLS
+            || self.domains.len() > MAX_CHECKPOINT_DOMAIN_CONTROLS
+            || self.objects.len() > MAX_CHECKPOINT_OBJECTS
+            || self.local_works.len() > MAX_CHECKPOINT_LOCAL_WORKS
+            || self.history_retained_chunks.len() > MAX_CHECKPOINT_HISTORY_CHUNKS
+        {
+            return false;
+        }
+        for obj in &self.objects {
+            if obj.genesis_record_ids.is_empty()
+                || obj.genesis_record_ids.len() > MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
+                || obj.hot_records.is_empty()
+                || obj.hot_records.len() > MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
+                || obj.tips.len() > MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
+                || obj.causal_heights.len() > MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
+                || obj.active_refs.len() > MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 impl WireValue for KernelCheckpointV1 {
     fn encode(&self, encoder: &mut Encoder) {
         encoder.array(7);

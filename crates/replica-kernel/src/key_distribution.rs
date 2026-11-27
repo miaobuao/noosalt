@@ -305,8 +305,15 @@ impl KeyShardProofLevelV1 {
         if total > KEY_SHARD_MERKLE_FANOUT || usize::from(position) >= total {
             return Err(DecodeError::InvalidValue);
         }
+        let mut prev_last: Option<UserId> = None;
         for s in &siblings {
             s.validate()?;
+            if let Some(pl) = prev_last
+                && s.first_user <= pl
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+            prev_last = Some(s.last_user);
         }
         Ok(Self { position, siblings })
     }
@@ -516,6 +523,11 @@ impl WireValue for KeyDistributionPayloadV1 {
                     .ok()
                     .and_then(NonZeroU32::new)
                     .ok_or(DecodeError::InvalidValue)?;
+                let max_recips = u64::from(sc.get())
+                    .saturating_mul(u64::try_from(MAX_RECIPIENTS_PER_KEY_SHARD).unwrap_or(1_024));
+                if rc.get() < sc.get() || u64::from(rc.get()) > max_recips {
+                    return Err(DecodeError::InvalidValue);
+                }
                 Ok(Self::External {
                     plan_root,
                     shards_root,
@@ -900,8 +912,11 @@ pub fn open_key_distribution_shard(
     shard: &KeyShardV1,
     proof: &KeyShardInclusionProofV1,
 ) -> Result<PhaseSecret, KernelError> {
-    proof.verify_shard(expected_shards_root, shard)?;
     let recipient = device.device_ref();
+    if !shard.contains_user(recipient.user) {
+        return Err(KernelError::Unauthorized);
+    }
+    proof.verify_shard(expected_shards_root, shard)?;
     let entry = shard
         .find_entry(recipient)
         .ok_or(KernelError::Unauthorized)?;
