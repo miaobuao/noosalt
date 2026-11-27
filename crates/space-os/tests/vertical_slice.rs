@@ -306,7 +306,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     assert!(ns_a.stat(&tmp_path).await.expect("stat tmp").flags.is_tmp());
 
     // 2. Large structured file (> 256 KiB) with transparent Zstd compression + Off dedup isolation
-    let big_payload = b"noosalt structured collaborative log & markdown text\n".repeat(7_000);
+    let big_payload = b"spacekernel structured collaborative log & markdown text\n".repeat(7_000);
     let compressed_path =
         VfsPath::parse("/space/channels/general/attachments/report.md").expect("p");
     let (report_obj, _) = ns_a

@@ -1,4 +1,4 @@
-package com.noosalt.app
+package sys.app
 
 import android.app.Activity
 import android.graphics.Bitmap
@@ -22,11 +22,11 @@ import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-class NoosaltWebViewPlugin(
+class SpaceWebViewPlugin(
     private val activity: Activity,
     messenger: BinaryMessenger,
 ) : MethodChannel.MethodCallHandler {
-    private val channel = MethodChannel(messenger, "noosalt_webview")
+    private val channel = MethodChannel(messenger, "spacekernel_webview")
     private val views = mutableMapOf<String, WebView>()
     private val stagePorts = mutableMapOf<String, Int>()
     private val childPorts = mutableMapOf<String, Set<Int>>()

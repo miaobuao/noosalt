@@ -26,11 +26,11 @@ const IDENTITY_SALT: &[u8] = b"resource-identity-v1";
 const USER_ROOT_INFO: &[u8] = b"user-root-ed25519";
 const RECOVERY_HPKE_INFO: &[u8] = b"recovery-hpke-ikm";
 const CARD_PURPOSE: &[u8] = b"resource-recovery-card-v1";
-const ENCRYPTED_CARD_PURPOSE: &[u8] = b"noosalt-encrypted-recovery-card-v1";
+const ENCRYPTED_CARD_PURPOSE: &[u8] = b"spacekernel/encrypted-recovery-card/v1";
 const MAX_ENCRYPTED_CARD_BYTES: usize = 4096;
 
 pub const PASSWORD_CARD_TYPE: &str = "password-argon2id-xchacha20poly1305";
-pub const ENCRYPTED_CARD_ARMOR_PREFIX: &str = "noosalt-recovery-v1:";
+pub const ENCRYPTED_CARD_ARMOR_PREFIX: &str = "space-recovery-v1:";
 pub const MIN_RECOVERY_PASSWORD_CHARS: usize = 8;
 pub const MAX_RECOVERY_HINT_BYTES: usize = 256;
 pub const MAX_RECOVERY_DISPLAY_NAME_BYTES: usize = 128;

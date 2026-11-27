@@ -950,7 +950,7 @@ mod tests {
     use super::*;
 
     fn pkg() -> PackageRef {
-        PackageRef::built_in("com.noosalt.markdown")
+        PackageRef::built_in("sys.markdown")
     }
 
     fn spawn_one(reg: &mut InstanceRegistry, pid: u64, launch_type: LaunchType) -> InstanceMeta {
@@ -959,7 +959,7 @@ mod tests {
             "aa".repeat(32),
             DomainKind::Space,
             &pkg(),
-            "com.noosalt.markdown".to_owned(),
+            "sys.markdown".to_owned(),
             "main".to_owned(),
             "Notes".to_owned(),
             None,

@@ -21,7 +21,7 @@ import {
   ShieldIcon,
   SlidersIcon,
   XIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type { AgentMessages } from "../locales";
 import type {
   InteractionMode,

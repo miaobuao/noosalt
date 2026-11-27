@@ -1,4 +1,4 @@
-import type { NoosaltApi, VfsMountInfo } from "@noosalt/sdk";
+import type { SpaceKernelApi, VfsMountInfo } from "@spacekernel/sdk";
 import { formatSize, truncateHead } from "../utils/truncate.ts";
 
 /**
@@ -53,7 +53,7 @@ export const MAX_PROJECT_INSTRUCTIONS_BYTES = 12 * 1024;
  * Sorted deterministically by mountPoint so KV cache fingerprints stay stable.
  */
 export async function discoverWorkspaceProjectInstructions(
-  api: { vfs: Pick<NoosaltApi["vfs"], "readdir" | "readText"> },
+  api: { vfs: Pick<SpaceKernelApi["vfs"], "readdir" | "readText"> },
   mounts: VfsMountInfo[],
 ): Promise<ProjectInstructionFile[]> {
   const ctxMounts = mounts

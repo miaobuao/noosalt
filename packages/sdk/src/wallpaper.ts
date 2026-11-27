@@ -1,4 +1,4 @@
-import type { CallOptions, HostWallpaperInfo, NoosaltApi } from "./types.ts";
+import type { CallOptions, HostWallpaperInfo, SpaceKernelApi } from "./types.ts";
 
 export interface ResolvedWallpaperMedia {
   info: HostWallpaperInfo;
@@ -17,7 +17,7 @@ const WALLPAPER_READ_CHUNK_BYTES = 2 * 1024 * 1024;
  *   into a revocable `Blob` URL.
  */
 export async function resolveWallpaperMedia(
-  api: NoosaltApi,
+  api: SpaceKernelApi,
   opts?: CallOptions,
 ): Promise<ResolvedWallpaperMedia | null> {
   const snap = await api.host.getWallpaper(opts);

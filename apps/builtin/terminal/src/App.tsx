@@ -6,8 +6,8 @@ import {
   onCleanup,
   onMount,
 } from "solid-js";
-import { noosalt } from "@noosalt/sdk";
-import { useLocale } from "@noosalt/sdk-solid";
+import { spacekernel } from "@spacekernel/sdk";
+import { useLocale } from "@spacekernel/sdk-solid";
 import {
   CompressIcon,
   KeyboardIcon,
@@ -22,7 +22,7 @@ import {
   SquareSplitVerticalIcon,
   XIcon,
   cn,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import { SplitTreeView } from "./components/SplitTreeView";
 import {
   containsPane,
@@ -415,7 +415,7 @@ export function App() {
   }
 
   onMount(() => {
-    const offEnv = noosalt.onEnvChange(() => {
+    const offEnv = spacekernel.onEnvChange(() => {
       for (const s of sessions.values()) {
         s.applyTheme();
       }

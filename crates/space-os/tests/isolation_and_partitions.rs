@@ -60,7 +60,7 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
     let workbench_pkg = serde_json::json!({
         "name": PKG_WORKBENCH,
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "scope": "home",
             "displayName": { "en": "Workbench" },
@@ -309,7 +309,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
     let pkg_v1 = serde_json::json!({
         "name": app_id,
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Alice Tool" },
             "icon": "assets/icon.svg",
@@ -398,6 +398,13 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
         )
         .await
         .expect("alice install B");
+    // Sync Alice's initialized `data/<key>` partition to Bob before Bob installs
+    // so both managers share the same primary app-data root (concurrent offline
+    // `data/<key>` conflict resolution is tested separately below).
+    bob.fabric
+        .sync_with_peer(alice.endpoint, space_a.default_domain())
+        .await
+        .expect("bob sync alice data dir");
     bob.pm
         .install_from_source(
             space_a,
@@ -617,7 +624,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
     let pkg_v2 = serde_json::json!({
         "name": app_id,
         "version": "2.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Alice Tool" },
             "icon": "assets/icon.svg",
@@ -734,7 +741,7 @@ async fn five_partition_write_policy_jail_and_deterministic_conflict_merge_with_
         &serde_json::json!({
             "name": files_app_id,
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "FilesViewer" },
                 "icon": "assets/icon.svg",
@@ -818,7 +825,7 @@ async fn five_partition_write_policy_jail_and_deterministic_conflict_merge_with_
 
     // 2. Partition network between Alice (Owner) and Bob (Manager), then concurrently create
     //    `data/<key>` with colliding + distinct files!
-    let data_key = PackageRef::built_in("com.noosalt.chat").domain_local_key();
+    let data_key = PackageRef::built_in("sys.chat").domain_local_key();
     hub.set_partition(alice.endpoint, bob.endpoint, true);
     hub.set_partition(alice.endpoint, carol.endpoint, true);
     hub.set_partition(bob.endpoint, carol.endpoint, true);
@@ -910,7 +917,7 @@ async fn five_partition_write_policy_jail_and_deterministic_conflict_merge_with_
 
     // 4. Plain Editor (Carol) CAN write inside `data/<key>`, CANNOT delete a non-conflicting
     //    `data/<single_key>` from `ManagersOnly` `data/`!
-    let single_key = PackageRef::built_in("com.noosalt.notes").domain_local_key();
+    let single_key = PackageRef::built_in("sys.notes").domain_local_key();
     let single_res = ensure_app_data_dir(&alice.facade, domain, &single_key)
         .await
         .expect("alice init single_key");
@@ -1040,7 +1047,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     let with_unknown = serde_json::json!({
         "name": "org.example.bad",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Bad" },
             "icon": "assets/icon.svg",
@@ -1061,7 +1068,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     let with_accent = serde_json::json!({
         "name": "org.example.accent",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Accent" },
             "icon": "assets/icon.svg",
@@ -1088,7 +1095,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         let pkg = serde_json::json!({
             "name": "org.example.badicon",
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "BadIcon" },
                 "icon": bad_icon,
@@ -1106,7 +1113,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     let missing_reason = serde_json::json!({
         "name": "org.example.noreason",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "NoReason" },
             "icon": "assets/icon.svg",
@@ -1127,7 +1134,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     let headless_wm = serde_json::json!({
         "name": "org.example.headlesswm",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "HeadlessWm" },
             "icon": "assets/icon.svg",
@@ -1154,7 +1161,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     let fast_timer = serde_json::json!({
         "name": "org.example.fasttimer",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "FastTimer" },
             "icon": "assets/icon.svg",
@@ -1179,7 +1186,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     let long_oneshot = serde_json::json!({
         "name": "org.example.longoneshot",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "LongOneshot" },
             "icon": "assets/icon.svg",
@@ -1204,7 +1211,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     let long_idle = serde_json::json!({
         "name": "org.example.longidle",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "LongIdle" },
             "icon": "assets/icon.svg",
@@ -1244,7 +1251,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     let pkg_v1 = serde_json::json!({
         "name": app_id,
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "PermGuard" },
             "icon": "assets/icon.svg",
@@ -1279,7 +1286,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     let pkg_v2 = serde_json::json!({
         "name": app_id,
         "version": "2.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "PermGuard" },
             "icon": "assets/icon.svg",
@@ -1333,7 +1340,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         serde_json::json!({
             "name": "org.example.perunit",
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "PerUnit" },
                 "icon": "assets/icon.svg",
@@ -1371,7 +1378,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         serde_json::json!({
             "name": "org.example.perunit",
             "version": "1.0.1",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "PerUnit" },
                 "icon": "assets/icon.svg",
@@ -1410,7 +1417,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         serde_json::json!({
             "name": "org.example.perunit",
             "version": "1.0.1",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "PerUnit" },
                 "icon": "assets/icon.svg",
@@ -1452,7 +1459,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         serde_json::json!({
             "name": "org.example.perunit",
             "version": "1.0.1",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "PerUnit" },
                 "icon": "assets/icon.svg",

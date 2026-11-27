@@ -101,7 +101,7 @@ class _CompositorStageWebState extends State<CompositorStage>
     implements CompositorStageBackend {
   static int _viewCounter = 1;
 
-  late final String _viewType = 'noosalt-flat-stage-${_viewCounter++}';
+  late final String _viewType = 'spacekernel-flat-stage-${_viewCounter++}';
   late final CompositorController _controller;
 
   JSObject? _stageRoot;
@@ -189,11 +189,11 @@ class _CompositorStageWebState extends State<CompositorStage>
   void _registerPlatformView() {
     final doc = globalContext['document'] as JSObject;
     final div = doc.callMethod<JSObject>('createElement'.toJS, 'div'.toJS);
-    div['className'] = 'noosalt-stage-root'.toJS;
+    div['className'] = 'spacekernel-stage-root'.toJS;
     div.callMethod<JSAny?>(
       'setAttribute'.toJS,
       'data-testid'.toJS,
-      'noosalt-flat-stage'.toJS,
+      'spacekernel-flat-stage'.toJS,
     );
     final style = div['style'] as JSObject;
     style['position'] = 'relative'.toJS;
@@ -334,7 +334,7 @@ class _CompositorStageWebState extends State<CompositorStage>
   }
 
   Future<void> _bootStage(bool safeMode) async {
-    _sdkJsBytes = await widget.gateway.readSysAsset('/sys/sdk/noosalt.js');
+    _sdkJsBytes = await widget.gateway.readSysAsset('/sys/sdk/spacekernel.js');
     try {
       _uiKitCssBytes = await widget.gateway.readSysAsset('/sys/sdk/ui.css');
     } catch (_) {
@@ -355,7 +355,7 @@ class _CompositorStageWebState extends State<CompositorStage>
     if (dataJs == null || !dataJs.typeofEquals('object')) return;
     final typeJs = dataJs['type'];
     final type = typeJs.isA<JSString>() ? (typeJs as JSString).toDart : null;
-    if (type != 'noosalt:stage-attach') return;
+    if (type != 'spacekernel:stage-attach') return;
 
     final nonceJs = dataJs['attachNonce'];
     final nonce =
@@ -392,7 +392,7 @@ class _CompositorStageWebState extends State<CompositorStage>
     port.callMethod<JSAny?>(
       'postMessage'.toJS,
       <String, Object?>{
-        'type': 'noosalt:init',
+        'type': 'spacekernel:init',
         'meta': _controller.buildSessionMeta(
           pending.process,
           launchTarget: pending.launchTarget,
@@ -488,7 +488,7 @@ class _CompositorStageWebState extends State<CompositorStage>
     if (dataJs == null || !dataJs.typeofEquals('object')) return;
     final typeJs = dataJs['type'];
     if (typeJs.isA<JSString>() &&
-        (typeJs as JSString).toDart == 'noosalt:surface-interacted') {
+        (typeJs as JSString).toDart == 'spacekernel:surface-interacted') {
       _observePortSurfaceInteraction(callerPid);
       return;
     }
@@ -603,7 +603,7 @@ class _CompositorStageWebState extends State<CompositorStage>
       'no-referrer'.toJS,
     );
     // Guest iframes NEVER access raw hardware directly; microphone capture is
-    // strictly mediated by the trusted Host RPC gated on `com.noosalt.media@1:microphone`.
+    // strictly mediated by the trusted Host RPC gated on `sys.media@1:microphone`.
     iframe.callMethod<JSAny?>(
       'setAttribute'.toJS,
       'allow'.toJS,

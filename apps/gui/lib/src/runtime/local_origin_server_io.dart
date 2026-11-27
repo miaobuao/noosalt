@@ -10,12 +10,12 @@ import '../ui/theme/design_tokens.dart';
 import 'host_http_proxy.dart';
 import 'host_http_proxy_stub.dart';
 
-const String noosaltFrameMime = 'application/x-noosalt-frame';
-const String _capNetHttp = 'com.noosalt.net@1:http';
-const String _capCompositor = 'com.noosalt.compositor@1';
-const String _capHostPreferencesRead = 'com.noosalt.host.preferences@1:read';
+const String spaceKernelFrameMime = 'application/x-spacekernel-frame';
+const String _capNetHttp = 'sys.net@1:http';
+const String _capCompositor = 'sys.compositor@1';
+const String _capHostPreferencesRead = 'sys.host.preferences@1:read';
 const int _wallpaperHttpChunkBytes = 1024 * 1024;
-const String _bootEntryPrefix = '/_noosalt_boot_';
+const String _bootEntryPrefix = '/_spacekernel_boot_';
 
 typedef LocalOriginRpcHandler = Future<Object?> Function(
   BigInt pid,
@@ -41,7 +41,7 @@ typedef LocalOriginErrorEncoder =
 
 /// Encodes a binary RPC frame:
 /// [4B big-endian uint32 JSON metadata length][UTF-8 JSON header][raw payload bytes].
-Uint8List encodeNoosaltFrame(
+Uint8List encodeSpaceKernelFrame(
   Map<String, Object?> header,
   Uint8List payload,
 ) {
@@ -54,22 +54,22 @@ Uint8List encodeNoosaltFrame(
   return out;
 }
 
-/// Decodes a binary RPC frame produced by [encodeNoosaltFrame] or `runtime.ts`.
-({Map<String, dynamic> header, Uint8List payload}) decodeNoosaltFrame(
+/// Decodes a binary RPC frame produced by [encodeSpaceKernelFrame] or `runtime.ts`.
+({Map<String, dynamic> header, Uint8List payload}) decodeSpaceKernelFrame(
   Uint8List bytes,
 ) {
   if (bytes.length < 4) {
-    throw const FormatException('truncated noosalt binary frame');
+    throw const FormatException('truncated spacekernel binary frame');
   }
   final bd = ByteData.sublistView(bytes);
   final metaLen = bd.getUint32(0, Endian.big);
   if (4 + metaLen > bytes.length) {
-    throw const FormatException('invalid noosalt binary frame length');
+    throw const FormatException('invalid spacekernel binary frame length');
   }
   final headerJson = utf8.decode(Uint8List.sublistView(bytes, 4, 4 + metaLen));
   final decoded = jsonDecode(headerJson);
   if (decoded is! Map<String, dynamic>) {
-    throw const FormatException('invalid noosalt binary frame header');
+    throw const FormatException('invalid spacekernel binary frame header');
   }
   final payload = Uint8List.fromList(
     Uint8List.sublistView(bytes, 4 + metaLen),
@@ -136,8 +136,8 @@ bool _isIpv6UnsupportedBindError(Object err) {
       msg.contains('protocol not supported');
 }
 
-/// Inserts minimal `<head>` bootstrap tags (`/s/<sdkBootSecret>/noosalt.js`,
-/// `/_noosalt/tokens.css`, optional `/_noosalt/ui.css`) without rewriting
+/// Inserts minimal `<head>` bootstrap tags (`/s/<sdkBootSecret>/spacekernel.js`,
+/// `/_spacekernel/tokens.css`, optional `/_spacekernel/ui.css`) without rewriting
 /// application scripts/styles/images. CSP is enforced authoritatively via HTTP.
 String _injectMinimalOriginHead(
   String rawHtml, {
@@ -146,13 +146,13 @@ String _injectMinimalOriginHead(
 }) {
   final bootstrap = StringBuffer();
   if (includeUiKit) {
-    bootstrap.write('<link rel="stylesheet" href="/_noosalt/ui.css">');
+    bootstrap.write('<link rel="stylesheet" href="/_spacekernel/ui.css">');
   }
   bootstrap
     ..write(
-      '<link id="noosalt-tokens-link" rel="stylesheet" href="/_noosalt/tokens.css">',
+      '<link id="spacekernel-tokens-link" rel="stylesheet" href="/_spacekernel/tokens.css">',
     )
-    ..write('<script src="/s/$sdkBootSecret/noosalt.js"></script>');
+    ..write('<script src="/s/$sdkBootSecret/spacekernel.js"></script>');
   final tags = bootstrap.toString();
 
   final len = rawHtml.length;
@@ -460,7 +460,7 @@ class LocalOriginServer {
 
   // Root-level single-use boot route so relative asset links in entry HTML
   // (e.g. `./assets/style.css`) resolve to `/assets/...` during HTML preload
-  // scanning before `noosalt.js` runs `history.replaceState(..., "/")`.
+  // scanning before `spacekernel.js` runs `history.replaceState(..., "/")`.
   String get launchUrl => 'http://localhost:$port$_bootEntryPrefix$bootSecret';
 
   String get cspHeaderValue => _cspHeaderValue;
@@ -580,17 +580,17 @@ class LocalOriginServer {
         return;
       }
 
-      if (path == '/_noosalt/rpc') {
+      if (path == '/_spacekernel/rpc') {
         await _handleRpc(req);
         return;
       }
 
-      if (path == '/_noosalt/http/proxy') {
+      if (path == '/_spacekernel/http/proxy') {
         await _handleHttpProxy(req);
         return;
       }
 
-      if (path == '/_noosalt/events') {
+      if (path == '/_spacekernel/events') {
         await _handleEventsWs(req);
         return;
       }
@@ -604,7 +604,7 @@ class LocalOriginServer {
         return;
       }
 
-      if (path == '/_noosalt/tokens.css') {
+      if (path == '/_spacekernel/tokens.css') {
         _applySecurityHeaders(req.response);
         req.response.statusCode = HttpStatus.ok;
         req.response.headers.set(
@@ -616,7 +616,7 @@ class LocalOriginServer {
         return;
       }
 
-      if (path == '/_noosalt/ui.css') {
+      if (path == '/_spacekernel/ui.css') {
         _applySecurityHeaders(req.response);
         req.response.statusCode = HttpStatus.ok;
         req.response.headers.set(
@@ -635,7 +635,7 @@ class LocalOriginServer {
         return;
       }
 
-      if (path.startsWith('/_noosalt/wallpaper/')) {
+      if (path.startsWith('/_spacekernel/wallpaper/')) {
         await _handleWallpaperMedia(req);
         return;
       }
@@ -702,7 +702,7 @@ class LocalOriginServer {
     final segments = path.split('/').where((s) => s.isNotEmpty).toList();
     if (segments.length != 3 ||
         segments[0] != 's' ||
-        segments[2] != 'noosalt.js' ||
+        segments[2] != 'spacekernel.js' ||
         _bootPhase != _BootPhase.awaitingSdk ||
         !_constantTimeEquals(segments[1], sdkBootSecret)) {
       await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden');
@@ -714,16 +714,16 @@ class LocalOriginServer {
 
   Future<void> _handleSdkBootstrap(HttpRequest req) async {
     final bootConfig = <String, Object?>{
-      'rpcUrl': '/_noosalt/rpc',
+      'rpcUrl': '/_spacekernel/rpc',
       if (process.capabilities.contains(_capNetHttp))
-        'httpProxyUrl': '/_noosalt/http/proxy',
-      'eventsUrl': 'ws://localhost:$port/_noosalt/events',
+        'httpProxyUrl': '/_spacekernel/http/proxy',
+      'eventsUrl': 'ws://localhost:$port/_spacekernel/events',
       'rpcToken': rpcToken,
       'meta': _sessionMetaBuilder(),
     };
     final sdkSource = utf8.decode(_sdkJsBytes, allowMalformed: true);
     final wrapped =
-        '(function(__NOOSALT_BOOT__){\n$sdkSource\n})(${jsonEncode(bootConfig)});\n';
+        '(function(__SPACEKERNEL_BOOT__){\n$sdkSource\n})(${jsonEncode(bootConfig)});\n';
     _applySecurityHeaders(req.response);
     req.response.statusCode = HttpStatus.ok;
     req.response.headers.set(
@@ -737,7 +737,7 @@ class LocalOriginServer {
   Future<void> _handleStaticAsset(HttpRequest req, String path) async {
     if (path.contains('..') ||
         path.contains('\x00') ||
-        path.startsWith('/_noosalt/') ||
+        path.startsWith('/_spacekernel/') ||
         path.startsWith(_bootEntryPrefix)) {
       await _sendStatus(req.response, HttpStatus.notFound, 'not found');
       return;
@@ -920,7 +920,7 @@ class LocalOriginServer {
       await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden origin');
       return;
     }
-    final providedToken = req.headers.value('x-noosalt-token');
+    final providedToken = req.headers.value('x-spacekernel-token');
     if (providedToken == null || !_constantTimeEquals(providedToken, rpcToken)) {
       await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden token');
       return;
@@ -1059,7 +1059,7 @@ class LocalOriginServer {
       await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden origin');
       return;
     }
-    final providedToken = req.headers.value('x-noosalt-token');
+    final providedToken = req.headers.value('x-spacekernel-token');
     if (providedToken == null || !_constantTimeEquals(providedToken, rpcToken)) {
       await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden token');
       return;
@@ -1089,8 +1089,8 @@ class LocalOriginServer {
     final String? connectionId;
 
     try {
-      if (contentType.startsWith(noosaltFrameMime)) {
-        final decoded = decodeNoosaltFrame(rawBody);
+      if (contentType.startsWith(spaceKernelFrameMime)) {
+        final decoded = decodeSpaceKernelFrame(rawBody);
         method = decoded.header['method']?.toString() ?? '';
         final rawParams = decoded.header['params'];
         params = rawParams is Map
@@ -1183,14 +1183,14 @@ class LocalOriginServer {
           offset += bytes.length;
         }
       }
-      final frame = encodeNoosaltFrame(<String, Object?>{
+      final frame = encodeSpaceKernelFrame(<String, Object?>{
         'ok': true,
         'binaryMode': 'files',
         'files': fileMetas,
       }, payloadBuilder.takeBytes());
       _applySecurityHeaders(res);
       res.statusCode = HttpStatus.ok;
-      res.headers.set(HttpHeaders.contentTypeHeader, noosaltFrameMime);
+      res.headers.set(HttpHeaders.contentTypeHeader, spaceKernelFrameMime);
       res.add(frame);
       await res.close();
       return;
@@ -1214,7 +1214,7 @@ class LocalOriginServer {
           for (final e in result.entries)
             if (e.key != binaryKey) e.key: e.value,
         };
-        final frame = encodeNoosaltFrame(<String, Object?>{
+        final frame = encodeSpaceKernelFrame(<String, Object?>{
           'ok': true,
           'binaryMode': 'field',
           'binaryKey': binaryKey,
@@ -1222,7 +1222,7 @@ class LocalOriginServer {
         }, binaryPayload);
         _applySecurityHeaders(res);
         res.statusCode = HttpStatus.ok;
-        res.headers.set(HttpHeaders.contentTypeHeader, noosaltFrameMime);
+        res.headers.set(HttpHeaders.contentTypeHeader, spaceKernelFrameMime);
         res.add(frame);
         await res.close();
         return;
@@ -1255,7 +1255,7 @@ class LocalOriginServer {
       await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden origin');
       return;
     }
-    final headerToken = req.headers.value('x-noosalt-token');
+    final headerToken = req.headers.value('x-spacekernel-token');
     final preAuthenticated =
         headerToken != null && _constantTimeEquals(headerToken, rpcToken);
     if (headerToken != null && !preAuthenticated) {

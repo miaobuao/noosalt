@@ -92,7 +92,7 @@ test("pure user-space CRDT Bundle replays AppendLog deltas, compacts CausalFront
   const listeners = new Set();
   const published = [];
   const pubsub = {
-    serviceId: "com.noosalt.pubsub@1",
+    serviceId: "sys.pubsub@1",
     connectionId: "ps-1",
     async call(method, params) {
       published.push({ method, params });
@@ -152,14 +152,14 @@ test("pure user-space CRDT Bundle replays AppendLog deltas, compacts CausalFront
   for (const fn of listeners) {
     fn({
       connectionId: "ps-1",
-      serviceId: "com.noosalt.pubsub@1",
+      serviceId: "sys.pubsub@1",
       channel: "crdt:roadmap",
       payload: lwwMapCrdtCodec.encodeDelta({ key: "cursor", value: 99, hlc: 31 }),
       raw: { kind: "ephemeral", channel: "crdt:roadmap", class: "EditDelta" },
     });
     fn({
       connectionId: "ps-1",
-      serviceId: "com.noosalt.pubsub@1",
+      serviceId: "sys.pubsub@1",
       channel: "crdt:roadmap",
       payload: new TextEncoder().encode("alice:line5"),
       raw: { kind: "ephemeral", channel: "crdt:roadmap", class: "Presence" },

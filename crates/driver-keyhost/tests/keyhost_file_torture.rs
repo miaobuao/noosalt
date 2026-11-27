@@ -21,7 +21,7 @@ fn fresh_temp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "noosalt-keyhost-torture-{tag}-{}-{n}",
+        "spacekernel-keyhost-torture-{tag}-{}-{n}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);

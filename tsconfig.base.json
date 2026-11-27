@@ -18,15 +18,15 @@
     "noEmit": true,
     "resolveJsonModule": true,
     "paths": {
-      "@noosalt/board": ["./packages/board/src/index.ts"],
-      "@noosalt/board/adapters/noosalt": ["./packages/board/src/adapters/noosalt.ts"],
-      "@noosalt/board/solid": ["./packages/board/src/solid/index.ts"],
-      "@noosalt/editor-core": ["./packages/editor-core/src/index.ts"],
-      "@noosalt/media-viewer": ["./packages/media-viewer/src/index.ts"],
-      "@noosalt/media-viewer/solid": ["./packages/media-viewer/src/solid/index.ts"],
-      "@noosalt/sdk": ["./packages/sdk/src/index.ts"],
-      "@noosalt/sdk-solid": ["./packages/sdk-solid/src/index.ts"],
-      "@noosalt/ui": ["./packages/ui/src/index.ts"]
+      "@spacekernel/board": ["./packages/board/src/index.ts"],
+      "@spacekernel/board/adapters/spacekernel": ["./packages/board/src/adapters/spacekernel.ts"],
+      "@spacekernel/board/solid": ["./packages/board/src/solid/index.ts"],
+      "@spacekernel/editor-core": ["./packages/editor-core/src/index.ts"],
+      "@spacekernel/media-viewer": ["./packages/media-viewer/src/index.ts"],
+      "@spacekernel/media-viewer/solid": ["./packages/media-viewer/src/solid/index.ts"],
+      "@spacekernel/sdk": ["./packages/sdk/src/index.ts"],
+      "@spacekernel/sdk-solid": ["./packages/sdk-solid/src/index.ts"],
+      "@spacekernel/ui": ["./packages/ui/src/index.ts"]
     }
   }
 }

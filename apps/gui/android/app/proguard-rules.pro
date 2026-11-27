@@ -1,1 +1,1 @@
--keep class com.noosalt.app.AndroidKeystoreHelper { *; }
+-keep class sys.app.AndroidKeystoreHelper { *; }

@@ -2,15 +2,15 @@ import { For, Show, createSignal, onCleanup } from "solid-js";
 import {
   type InstanceRecord,
   type SpaceStatusSummary,
-} from "@noosalt/sdk";
-import { useLocale } from "@noosalt/sdk-solid";
+} from "@spacekernel/sdk";
+import { useLocale } from "@spacekernel/sdk-solid";
 import {
   AppIcon,
   PanelRightCloseIcon,
   PinOffIcon,
   XIcon,
   cn,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import { resolveInstanceTitle } from "../layout/instanceTitle";
 import {
   DEFAULT_PINNED_PANE_WIDTH,
@@ -167,7 +167,7 @@ export function PinnedPane(props: PinnedPaneProps) {
                     )}
                   >
                     <AppIcon
-                      appId={inst()?.appId ?? "com.noosalt.workbench"}
+                      appId={inst()?.appId ?? "sys.workbench"}
                       iconDataUrl={inst()?.iconDataUrl}
                       size={14}
                     />

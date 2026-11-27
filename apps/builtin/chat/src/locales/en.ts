@@ -1,4 +1,4 @@
-import type { MemberRole } from "@noosalt/sdk";
+import type { MemberRole } from "@spacekernel/sdk";
 
 export const chatEn = {
   title: "Chat",

@@ -14,54 +14,54 @@ use crate::vfs::SchemaVersionV1;
 
 pub const PACKAGE_MANIFEST_FILE: &str = "package.json";
 
-pub const PKG_WORKBENCH: &str = "com.noosalt.workbench";
-pub const PKG_FILES: &str = "com.noosalt.files";
-pub const PKG_MARKDOWN: &str = "com.noosalt.markdown";
-pub const PKG_TEXT_EDITOR: &str = "com.noosalt.text-editor";
-pub const PKG_MEDIA_VIEWER: &str = "com.noosalt.media-viewer";
-pub const PKG_MEMBERS: &str = "com.noosalt.members";
-pub const PKG_APP_STORE: &str = "com.noosalt.app-store";
-pub const PKG_TERMINAL: &str = "com.noosalt.terminal";
-pub const PKG_CHAT: &str = "com.noosalt.chat";
-pub const PKG_SETTINGS: &str = "com.noosalt.settings";
+pub const PKG_WORKBENCH: &str = "sys.workbench";
+pub const PKG_FILES: &str = "sys.files";
+pub const PKG_MARKDOWN: &str = "sys.markdown";
+pub const PKG_TEXT_EDITOR: &str = "sys.text-editor";
+pub const PKG_MEDIA_VIEWER: &str = "sys.media-viewer";
+pub const PKG_MEMBERS: &str = "sys.members";
+pub const PKG_APP_STORE: &str = "sys.app-store";
+pub const PKG_TERMINAL: &str = "sys.terminal";
+pub const PKG_CHAT: &str = "sys.chat";
+pub const PKG_SETTINGS: &str = "sys.settings";
 
-pub const CONTRACT_SURFACE_WORKBENCH: &str = "com.noosalt.surface.workbench@1";
-pub const CONTRACT_SURFACE_FILES: &str = "com.noosalt.surface.files@1";
-pub const CONTRACT_BUILDER_STATIC: &str = "com.noosalt.builder.static@1";
-pub const CONTRACT_BUILDER_TSX: &str = "com.noosalt.builder.tsx@1";
+pub const CONTRACT_SURFACE_WORKBENCH: &str = "sys.surface.workbench@1";
+pub const CONTRACT_SURFACE_FILES: &str = "sys.surface.files@1";
+pub const CONTRACT_BUILDER_STATIC: &str = "sys.builder.static@1";
+pub const CONTRACT_BUILDER_TSX: &str = "sys.builder.tsx@1";
 
-pub const CAP_WM: &str = "com.noosalt.wm@1";
-pub const CAP_COMPOSITOR: &str = "com.noosalt.compositor@1";
-pub const CAP_SPACES_READ: &str = "com.noosalt.spaces@1:read";
-pub const CAP_SPACES_MOUNT_FILES: &str = "com.noosalt.spaces@1:mount_files";
-pub const CAP_SPACES_MOUNT_APPS: &str = "com.noosalt.spaces@1:mount_apps";
-pub const CAP_SPACES_MOUNT_OWN_DATA: &str = "com.noosalt.spaces@1:mount_own_data";
-pub const CAP_PKG_READ: &str = "com.noosalt.pkg@1:read";
-pub const CAP_PKG_MANAGE: &str = "com.noosalt.pkg@1:manage";
-pub const CAP_BINDINGS_MANAGE: &str = "com.noosalt.bindings@1";
-pub const CAP_INTENT_OPEN: &str = "com.noosalt.intent@1:open";
-pub const CAP_INTENT_SAVE_AS: &str = "com.noosalt.intent@1:save_as";
-pub const CAP_INTENT_PICK_FILES: &str = "com.noosalt.intent@1:pick_files";
-pub const CAP_INTENT_SET_WALLPAPER: &str = "com.noosalt.intent@1:set_wallpaper";
-pub const CAP_SHELL_EXEC: &str = "com.noosalt.shell@1";
-pub const CAP_SERVICE_BACKGROUND: &str = "com.noosalt.service@1:background";
-pub const CAP_MEMBERS_READ: &str = "com.noosalt.members@1:read";
-pub const CAP_MEMBERS_MANAGE: &str = "com.noosalt.members@1:manage";
-pub const CAP_NET_HTTP: &str = "com.noosalt.net@1:http";
-pub const CAP_MEDIA_MICROPHONE: &str = "com.noosalt.media@1:microphone";
-pub const CAP_ACTIONS_INVOKE: &str = "com.noosalt.actions@1:invoke";
-pub const CAP_HOST_PREFERENCES_READ: &str = "com.noosalt.host.preferences@1:read";
-pub const CAP_HOST_PREFERENCES_WRITE: &str = "com.noosalt.host.preferences@1:write";
-pub const CAP_HOST_NODE_READ: &str = "com.noosalt.host.node@1:read";
-pub const CAP_HOST_SECURITY_ACTION: &str = "com.noosalt.host.security@1:invoke";
+pub const CAP_WM: &str = "sys.wm@1";
+pub const CAP_COMPOSITOR: &str = "sys.compositor@1";
+pub const CAP_SPACES_READ: &str = "sys.spaces@1:read";
+pub const CAP_SPACES_MOUNT_FILES: &str = "sys.spaces@1:mount_files";
+pub const CAP_SPACES_MOUNT_APPS: &str = "sys.spaces@1:mount_apps";
+pub const CAP_SPACES_MOUNT_OWN_DATA: &str = "sys.spaces@1:mount_own_data";
+pub const CAP_PKG_READ: &str = "sys.pkg@1:read";
+pub const CAP_PKG_MANAGE: &str = "sys.pkg@1:manage";
+pub const CAP_BINDINGS_MANAGE: &str = "sys.bindings@1";
+pub const CAP_INTENT_OPEN: &str = "sys.intent@1:open";
+pub const CAP_INTENT_SAVE_AS: &str = "sys.intent@1:save_as";
+pub const CAP_INTENT_PICK_FILES: &str = "sys.intent@1:pick_files";
+pub const CAP_INTENT_SET_WALLPAPER: &str = "sys.intent@1:set_wallpaper";
+pub const CAP_SHELL_EXEC: &str = "sys.shell@1";
+pub const CAP_SERVICE_BACKGROUND: &str = "sys.service@1:background";
+pub const CAP_MEMBERS_READ: &str = "sys.members@1:read";
+pub const CAP_MEMBERS_MANAGE: &str = "sys.members@1:manage";
+pub const CAP_NET_HTTP: &str = "sys.net@1:http";
+pub const CAP_MEDIA_MICROPHONE: &str = "sys.media@1:microphone";
+pub const CAP_ACTIONS_INVOKE: &str = "sys.actions@1:invoke";
+pub const CAP_HOST_PREFERENCES_READ: &str = "sys.host.preferences@1:read";
+pub const CAP_HOST_PREFERENCES_WRITE: &str = "sys.host.preferences@1:write";
+pub const CAP_HOST_NODE_READ: &str = "sys.host.node@1:read";
+pub const CAP_HOST_SECURITY_ACTION: &str = "sys.host.security@1:invoke";
 
 // General `/srv` bus services & capabilities (zero single-app privileged services):
-pub const SRV_DOMAINS: &str = "com.noosalt.domains@1";
-pub const SRV_PUBSUB: &str = "com.noosalt.pubsub@1";
-pub const CAP_DOMAINS_READ: &str = "com.noosalt.domains@1:read";
-pub const CAP_DOMAINS_MANAGE: &str = "com.noosalt.domains@1:manage";
-pub const CAP_PUBSUB_WATCH: &str = "com.noosalt.pubsub@1:watch";
-pub const CAP_PUBSUB_EPHEMERAL: &str = "com.noosalt.pubsub@1:ephemeral";
+pub const SRV_DOMAINS: &str = "sys.domains@1";
+pub const SRV_PUBSUB: &str = "sys.pubsub@1";
+pub const CAP_DOMAINS_READ: &str = "sys.domains@1:read";
+pub const CAP_DOMAINS_MANAGE: &str = "sys.domains@1:manage";
+pub const CAP_PUBSUB_WATCH: &str = "sys.pubsub@1:watch";
+pub const CAP_PUBSUB_EPHEMERAL: &str = "sys.pubsub@1:ephemeral";
 
 pub const MAX_PACKAGE_FILES: usize = 512;
 pub const MAX_PACKAGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
@@ -438,9 +438,10 @@ pub fn validate_package_id(id: &str) -> Result<(), VfsError> {
         )));
     }
     let segments: Vec<&str> = id.split('.').collect();
-    if segments.len() < 3 {
+    let min_segments = if is_reserved_system_package(id) { 2 } else { 3 };
+    if segments.len() < min_segments {
         return Err(VfsError::InvalidInput(format!(
-            "package id '{id}' must contain at least 3 dot-separated segments"
+            "package id '{id}' must contain at least {min_segments} dot-separated segments"
         )));
     }
     for (idx, seg) in segments.iter().enumerate() {
@@ -471,7 +472,7 @@ pub fn validate_package_id(id: &str) -> Result<(), VfsError> {
 }
 
 pub fn is_reserved_system_package(id: &str) -> bool {
-    id == "com.noosalt" || id.starts_with("com.noosalt.")
+    id == "sys" || id.starts_with("sys.") || id == "core" || id.starts_with("core.")
 }
 
 pub fn validate_semver(raw: &str) -> Result<(), VfsError> {
@@ -512,7 +513,7 @@ fn is_valid_dns_label(label: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Validates a static `com.noosalt.net@1:http` host allowlist pattern:
+/// Validates a static `sys.net@1:http` host allowlist pattern:
 /// - `"*"` (public HTTPS wildcard only; never authorizes loopback/local/private targets)
 /// - Exact lowercase domain name (e.g. `api.openai.com`)
 /// - Single-level subdomain wildcard `*.example.com` (at least 2 base labels)
@@ -882,7 +883,8 @@ pub struct AppBuildSpec {
 struct RawPackageJson {
     name: String,
     version: String,
-    noosalt: RawNoosaltBlock,
+    #[serde(rename = "spaceApp")]
+    space_app: RawSpaceAppBlock,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -924,7 +926,7 @@ struct RawUnitSpec {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawNoosaltBlock {
+struct RawSpaceAppBlock {
     schema_version: SchemaVersionV1,
     display_name: LocalizedText,
     #[serde(default)]
@@ -1156,7 +1158,7 @@ impl AppManifest {
         let raw: RawPackageJson = serde_json::from_slice(bytes)
             .map_err(|e| VfsError::InvalidInput(format!("invalid package.json: {e}")))?;
 
-        let block = raw.noosalt;
+        let block = raw.space_app;
         let has_single_unit_fields = block.entry.is_some()
             || block.ui_kit.is_some()
             || block.launch_type.is_some()
@@ -1172,13 +1174,13 @@ impl AppManifest {
             Some(raw_units) => {
                 if has_single_unit_fields {
                     return Err(VfsError::InvalidInput(
-                        "package.json noosalt block cannot combine top-level single-unit fields with 'units'"
+                        "package.json spaceApp block cannot combine top-level single-unit fields with 'units'"
                             .into(),
                     ));
                 }
                 if raw_units.is_empty() {
                     return Err(VfsError::InvalidInput(
-                        "package.json noosalt.units must not be empty".into(),
+                        "package.json spaceApp.units must not be empty".into(),
                     ));
                 }
                 let mut primary_surface_seen = false;
@@ -1221,7 +1223,7 @@ impl AppManifest {
             None => {
                 let entry = block.entry.ok_or_else(|| {
                     VfsError::InvalidInput(
-                        "package.json noosalt block must declare either 'units' or top-level 'entry'"
+                        "package.json spaceApp block must declare either 'units' or top-level 'entry'"
                             .into(),
                     )
                 })?;
@@ -1290,12 +1292,12 @@ impl AppManifest {
 
         self.name = validate_and_normalize_localized_text(
             std::mem::take(&mut self.name),
-            "package.json noosalt.displayName",
+            "package.json spaceApp.displayName",
         )?;
         self.description = match self.description.take() {
             Some(desc) => Some(validate_and_normalize_localized_text(
                 desc,
-                "package.json noosalt.description",
+                "package.json spaceApp.description",
             )?),
             None => None,
         };
@@ -1303,7 +1305,7 @@ impl AppManifest {
         self.icon = self.icon.trim().to_owned();
         if self.icon.is_empty() {
             return Err(VfsError::InvalidInput(
-                "package.json noosalt.icon is required and must not be empty".into(),
+                "package.json spaceApp.icon is required and must not be empty".into(),
             ));
         }
         let icon_path = VfsPath::parse("/app")?.join(&self.icon)?;
@@ -1319,7 +1321,7 @@ impl AppManifest {
         if let Some(ref build) = self.build {
             if build.builder.trim().is_empty() {
                 return Err(VfsError::InvalidInput(
-                    "package.json noosalt.build.builder must not be empty".into(),
+                    "package.json spaceApp.build.builder must not be empty".into(),
                 ));
             }
             for entry in &build.entries {
@@ -1704,7 +1706,7 @@ impl AppManifest {
         let approved_cap_set: BTreeSet<&str> =
             approved_capabilities.iter().map(String::as_str).collect();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"noosalt-permission-set-v1\0");
+        hasher.update(b"spacekernel/permission-set/v1\0");
         hasher.update(package_revision_hex.as_bytes());
         hasher.update(b"\0");
         hasher.update(match self.scope {
@@ -2032,7 +2034,7 @@ pub async fn compute_app_tree_hash(
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut total_bytes: u64 = 0;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"noosalt-app-tree-v1\0");
+    hasher.update(b"spacekernel/app-tree/v1\0");
     for (rel, full_path) in files {
         let bytes = backend.read(&full_path).await?;
         total_bytes = total_bytes.saturating_add(bytes.len() as u64);
@@ -2105,7 +2107,7 @@ pub async fn build_app_sandboxed(
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"noosalt-build-out-v1\0");
+    hasher.update(b"spacekernel/build-out/v1\0");
     hasher.update(manifest.entry.as_bytes());
     hasher.update(b"\0");
     for (dst, bytes) in files {
@@ -2203,7 +2205,7 @@ mod localized_text_tests {
             "name": "com.example.demo",
             "version": "1.0.0",
             "description": "npm only description must never leak",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": "Demo",
                 "icon": "assets/icon.svg",
@@ -2215,13 +2217,13 @@ mod localized_text_tests {
         let plain_reason = br#"{
             "name": "com.example.demo",
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "Demo" },
                 "icon": "assets/icon.svg",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": "com.noosalt.media@1:microphone", "reason": "Record audio" }
+                    { "id": "sys.media@1:microphone", "reason": "Record audio" }
                 ]
             }
         }"#;
@@ -2230,7 +2232,7 @@ mod localized_text_tests {
         let plain_desc = br#"{
             "name": "com.example.demo",
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "Demo" },
                 "description": "Plain string description",
@@ -2243,11 +2245,11 @@ mod localized_text_tests {
 
     #[test]
     fn enforces_bcp47_keys_no_npm_fallback_and_deterministic_resolution() {
-        let valid_without_noosalt_desc = r#"{
+        let valid_without_space_app_desc = r#"{
             "name": "com.example.demo",
             "version": "1.0.0",
-            "description": "npm-only description must not be read by Noosalt",
-            "noosalt": {
+            "description": "npm-only description must not be read by Space Kernel",
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "Demo", "zh-cn": "示例" },
                 "icon": "assets/icon.svg",
@@ -2256,7 +2258,7 @@ mod localized_text_tests {
         }"#
         .as_bytes();
         let parsed =
-            AppManifest::parse_validated(valid_without_noosalt_desc, "com.example.demo", false)
+            AppManifest::parse_validated(valid_without_space_app_desc, "com.example.demo", false)
                 .expect("valid manifest");
         assert_eq!(parsed.description, None);
         assert_eq!(parsed.name.get("zh-CN").map(String::as_str), Some("示例"));
@@ -2267,7 +2269,7 @@ mod localized_text_tests {
         let invalid_key = br#"{
             "name": "com.example.demo",
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "english": "Demo" },
                 "icon": "assets/icon.svg",
@@ -2279,7 +2281,7 @@ mod localized_text_tests {
         let duplicate_canonical = r#"{
             "name": "com.example.demo",
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "zh-cn": "示例1", "zh-CN": "示例2" },
                 "icon": "assets/icon.svg",
@@ -2294,7 +2296,7 @@ mod localized_text_tests {
         let empty_map = br#"{
             "name": "com.example.demo",
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": {},
                 "icon": "assets/icon.svg",

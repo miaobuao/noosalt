@@ -1,5 +1,5 @@
 import { For, Show, createSignal, onCleanup } from "solid-js";
-import type { FileVersion } from "@noosalt/sdk";
+import type { FileVersion } from "@spacekernel/sdk";
 import { formatByteSize } from "../document";
 
 function shortHex(hexStr: string, head = 6, tail = 4): string {

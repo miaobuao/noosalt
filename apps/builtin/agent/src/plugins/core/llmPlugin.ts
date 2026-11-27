@@ -12,7 +12,7 @@ import { streamSimple as streamAnthropic } from "@earendil-works/pi-ai/api/anthr
 import { streamSimple as streamGoogle } from "@earendil-works/pi-ai/api/google-generative-ai";
 import { streamSimple as streamOpenAiCompletions } from "@earendil-works/pi-ai/api/openai-completions";
 import { streamSimple as streamOpenAiResponses } from "@earendil-works/pi-ai/api/openai-responses";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import type {
   AgentThinkingLevel,
   LlmApiKind,
@@ -27,7 +27,7 @@ import {
   thinkingLevelToBudgetTokens,
 } from "../../llm/modelCatalog.ts";
 
-const NO_KEY_SENTINEL = "noosalt-local-no-key";
+const NO_KEY_SENTINEL = "spacekernel-local-no-key";
 
 function headersInitToRecord(initHeaders?: HeadersInit): Record<string, string> {
   const out: Record<string, string> = {};
@@ -68,12 +68,12 @@ function looksLikeSseHead(chunk: Uint8Array): boolean {
 }
 
 /**
- * Bridges `NoosaltApi["http"]` (single `stream()` RPC resolving with `{ status, contentType }` at EOF)
+ * Bridges `SpaceKernelApi["http"]` (single `stream()` RPC resolving with `{ status, contentType }` at EOF)
  * into a standard Web `fetch` implementation for `@earendil-works/pi-ai` SDK adapters:
  * - SSE responses resolve immediately upon receiving the first SSE chunk so tokens stream live for TTFT & tok/s.
  * - Non-SSE / HTTP error responses buffer to completion and return exact `{ status, headers }` so SDKs parse 4xx/5xx accurately.
  */
-export function createNoosaltFetch(http: Pick<NoosaltApi["http"], "stream">): typeof fetch {
+export function createSpaceKernelFetch(http: Pick<SpaceKernelApi["http"], "stream">): typeof fetch {
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const reqUrl =
       typeof input === "string"
@@ -249,8 +249,8 @@ function makeErrorStream(model: Model<Api>, message: string): AssistantMessageEv
   return stream;
 }
 
-export function createLlmService(http: Pick<NoosaltApi["http"], "stream">): LlmService {
-  const noosaltFetch = createNoosaltFetch(http);
+export function createLlmService(http: Pick<SpaceKernelApi["http"], "stream">): LlmService {
+  const spaceKernelFetch = createSpaceKernelFetch(http);
 
   const buildModel = (provider: LlmProviderProfile, modelId: string): Model<Api> => {
     const base = buildPiModel(provider, modelId);
@@ -288,7 +288,7 @@ export function createLlmService(http: Pick<NoosaltApi["http"], "stream">): LlmS
       const mergedOpts: SimpleStreamOptions = {
         ...options,
         apiKey,
-        fetch: options?.fetch ?? noosaltFetch,
+        fetch: options?.fetch ?? spaceKernelFetch,
         maxRetries: options?.maxRetries ?? 0,
         sessionId,
         ...(reasoning ? { reasoning } : {}),
@@ -336,7 +336,7 @@ export function createLlmService(http: Pick<NoosaltApi["http"], "stream">): LlmS
   };
 }
 
-export function createLlmPlugin(http: Pick<NoosaltApi["http"], "stream">): Plugin {
+export function createLlmPlugin(http: Pick<SpaceKernelApi["http"], "stream">): Plugin {
   return {
     id: "core:llm",
     name: "pi-ai SDK LLM Gateway Plugin",

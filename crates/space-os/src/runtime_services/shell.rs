@@ -99,7 +99,7 @@ pub async fn shell_exec(
         if !proc_ref.has_capability(CAP_SHELL_EXEC) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
-                "process lacks com.noosalt.shell@1 capability",
+                "process lacks sys.shell@1 capability",
             ));
         }
         #[cfg(target_arch = "wasm32")]
@@ -182,7 +182,7 @@ pub async fn shell_pty_open(
         if !proc_ref.has_capability(CAP_SHELL_EXEC) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
-                "process lacks com.noosalt.shell@1 capability",
+                "process lacks sys.shell@1 capability",
             ));
         }
         #[cfg(target_arch = "wasm32")]
@@ -251,7 +251,7 @@ pub async fn shell_pty_write(
         if !proc_ref.has_capability(CAP_SHELL_EXEC) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
-                "process lacks com.noosalt.shell@1 capability",
+                "process lacks sys.shell@1 capability",
             ));
         }
         #[cfg(target_arch = "wasm32")]
@@ -309,7 +309,7 @@ pub async fn shell_pty_resize(
         if !proc_ref.has_capability(CAP_SHELL_EXEC) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
-                "process lacks com.noosalt.shell@1 capability",
+                "process lacks sys.shell@1 capability",
             ));
         }
         #[cfg(target_arch = "wasm32")]
@@ -359,7 +359,7 @@ pub async fn shell_pty_transcript(
         if !proc_ref.has_capability(CAP_SHELL_EXEC) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
-                "process lacks com.noosalt.shell@1 capability",
+                "process lacks sys.shell@1 capability",
             ));
         }
         #[cfg(target_arch = "wasm32")]
@@ -411,7 +411,7 @@ pub async fn shell_pty_close(node_id: u64, pid: u64, pty_id: u64) -> Result<(), 
         if !proc_ref.has_capability(CAP_SHELL_EXEC) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
-                "process lacks com.noosalt.shell@1 capability",
+                "process lacks sys.shell@1 capability",
             ));
         }
         #[cfg(target_arch = "wasm32")]
@@ -451,7 +451,7 @@ pub async fn shell_reset(node_id: u64, pid: u64) -> Result<(), ClientError> {
         if !proc_ref.has_capability(CAP_SHELL_EXEC) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
-                "process lacks com.noosalt.shell@1 capability",
+                "process lacks sys.shell@1 capability",
             ));
         }
         #[cfg(not(target_arch = "wasm32"))]

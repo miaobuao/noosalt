@@ -19,14 +19,14 @@ import {
   type FindQueryState,
   type LanguageId,
   type SearchStats,
-} from "@noosalt/editor-core";
+} from "@spacekernel/editor-core";
 import {
-  isNoosaltError,
-  noosalt,
+  isSpaceKernelError,
+  spacekernel,
   type FileVersion,
   type OpenTarget,
-} from "@noosalt/sdk";
-import { useLocale, useNoosaltEnv } from "@noosalt/sdk-solid";
+} from "@spacekernel/sdk";
+import { useLocale, useSpaceKernelEnv } from "@spacekernel/sdk-solid";
 import {
   CodeIcon,
   NsButton,
@@ -36,7 +36,7 @@ import {
   SegmentedControl,
   UndoIcon,
   cn,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import {
   CodeEditor,
   type EditorController,
@@ -55,7 +55,7 @@ import {
 
 export function App() {
   const locale = useLocale();
-  const env = useNoosaltEnv();
+  const env = useSpaceKernelEnv();
   const dict = createMemo(() => getTextEditorDict(locale()));
 
   const [sdkReady, setSdkReady] = createSignal(false);
@@ -247,7 +247,7 @@ export function App() {
       return;
     }
     try {
-      const list = await noosalt.vfs.history(tgt.path);
+      const list = await spacekernel.vfs.history(tgt.path);
       setVersions(list || []);
     } catch {
       setVersions([]);
@@ -279,7 +279,7 @@ export function App() {
     }
 
     try {
-      const st = await noosalt.vfs.stat(nextTarget.path, {
+      const st = await spacekernel.vfs.stat(nextTarget.path, {
         signal: abortController.signal,
       });
       if (seq !== openSeq) return;
@@ -293,8 +293,7 @@ export function App() {
         return;
       }
 
-      const bytes = await readFileBytesStreamed(
-        noosalt,
+      const bytes = await readFileBytesStreamed(spacekernel,
         nextTarget.path,
         abortController.signal,
       );
@@ -342,7 +341,7 @@ export function App() {
       }
       const msg = err instanceof Error ? err.message : String(err);
       if (
-        isNoosaltError(err, "MissingObject") ||
+        isSpaceKernelError(err, "MissingObject") ||
         /missingObject|still syncing/i.test(msg)
       ) {
         setDocState({ kind: "syncing" });
@@ -374,7 +373,7 @@ export function App() {
       const bom = hasBom();
       const bytes = encodeDocumentText(text, eol, bom);
       const suggested = target()?.name || "untitled.txt";
-      const createdTarget = await noosalt.sys.saveAs(suggested, bytes);
+      const createdTarget = await spacekernel.sys.saveAs(suggested, bytes);
       if (createdTarget && createdTarget.path) {
         setTarget(createdTarget);
         setLanguageId(detectLanguageId(createdTarget.name, createdTarget.mime));
@@ -382,7 +381,7 @@ export function App() {
         setSavedEol(eol);
         setByteLength(bytes.byteLength);
         setIsDirty(false);
-        const st = await noosalt.vfs.stat(createdTarget.path).catch(() => null);
+        const st = await spacekernel.vfs.stat(createdTarget.path).catch(() => null);
         setLoadedVersionHex(st?.kind === "File" ? (st.versionHex ?? null) : null);
         setBanner(null);
       }
@@ -408,7 +407,7 @@ export function App() {
       const nextText = controller ? controller.getText() : "";
       const nextEol = currentEol();
       const nextBytes = encodeDocumentText(nextText, nextEol, hasBom());
-      const nextVer = await noosalt.vfs.writeCas(
+      const nextVer = await spacekernel.vfs.writeCas(
         curTarget.path,
         nextBytes,
         loadedVersionHex(),
@@ -420,7 +419,7 @@ export function App() {
       if (nextVer) {
         setLoadedVersionHex(nextVer);
       } else {
-        const st = await noosalt.vfs.stat(curTarget.path).catch(() => null);
+        const st = await spacekernel.vfs.stat(curTarget.path).catch(() => null);
         if (st?.kind === "File" && st.versionHex) {
           setLoadedVersionHex(st.versionHex);
         }
@@ -430,7 +429,7 @@ export function App() {
         await loadHistory().catch(() => {});
       }
     } catch (err) {
-      if (isNoosaltError(err, "Conflict")) {
+      if (isSpaceKernelError(err, "Conflict")) {
         setBanner({ kind: "remote-conflict" });
       } else {
         setBanner({
@@ -453,7 +452,7 @@ export function App() {
       return;
     }
     try {
-      const st = await noosalt.vfs.stat(cur.path);
+      const st = await spacekernel.vfs.stat(cur.path);
       if (st.kind === "File" && st.versionHex && st.versionHex !== loadedVersionHex()) {
         if (isDirty()) {
           setBanner({ kind: "remote-updated" });
@@ -466,7 +465,7 @@ export function App() {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (isNoosaltError(err, "NotFound") || /notFound|not found/i.test(msg)) {
+      if (isSpaceKernelError(err, "NotFound") || /notFound|not found/i.test(msg)) {
         setBanner({ kind: "remote-removed" });
       }
     }
@@ -519,10 +518,10 @@ export function App() {
     };
     document.addEventListener("keydown", onKeyDown);
 
-    const offSpace = noosalt.onSpaceChange(() => {
+    const offSpace = spacekernel.onSpaceChange(() => {
       void handleRemoteSync();
     });
-    const offTarget = noosalt.onOpenTarget((nextTarget) => {
+    const offTarget = spacekernel.onOpenTarget((nextTarget) => {
       if (nextTarget && nextTarget.path) {
         setActiveTab("content");
         setOverlay("none");
@@ -539,7 +538,7 @@ export function App() {
       offTarget();
     });
 
-    void noosalt.ready().then(async (readyMeta) => {
+    void spacekernel.ready().then(async (readyMeta) => {
       setSdkReady(true);
       const loadedPrefs = await loadTextEditorPrefs();
       setPrefs(loadedPrefs);
@@ -553,7 +552,7 @@ export function App() {
   createEffect(() => {
     if (!sdkReady()) return;
     const t = target();
-    void noosalt.window
+    void spacekernel.window
       .setMeta({
         title: t ? t.name : dict().untitled,
         dirty: isDirty(),

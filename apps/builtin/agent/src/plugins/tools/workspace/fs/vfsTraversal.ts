@@ -1,4 +1,4 @@
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import { Minimatch } from "minimatch";
 
 /**
@@ -33,7 +33,7 @@ export function compileGlobMatcher(rawPattern: string): {
  * before writing a nested file.
  */
 export async function ensureParentDirs(
-  vfs: Pick<NoosaltApi["vfs"], "mkdir">,
+  vfs: Pick<SpaceKernelApi["vfs"], "mkdir">,
   targetPath: string,
 ): Promise<void> {
   const parts = targetPath.split("/").filter(Boolean);

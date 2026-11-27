@@ -10,7 +10,7 @@ import {
   UserIcon,
   UsersIcon,
   cn,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type { FilesDict } from "../locales";
 import type { PinnedPlaceEntry } from "../storage/placesStore";
 

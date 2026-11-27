@@ -693,7 +693,7 @@ async fn snapshot_verified_source_tree(
     let meta_fp = if saw_file && all_files_versioned {
         records.sort_by(|a, b| a.0.cmp(&b.0));
         let mut fp_hasher = blake3::Hasher::new();
-        fp_hasher.update(b"noosalt-app-meta-fp-v1\0");
+        fp_hasher.update(b"spacekernel/app-meta-fp/v1\0");
         fp_hasher.update(root_stat.resource_hex.as_deref().unwrap_or("").as_bytes());
         fp_hasher.update(b"\0");
         for (rel, kind_tag, res_hex, ver_hex, size) in records {
@@ -714,7 +714,7 @@ async fn snapshot_verified_source_tree(
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let src_mem = Arc::new(MemoryBackend::new());
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"noosalt-app-tree-v1\0");
+    hasher.update(b"spacekernel/app-tree/v1\0");
     let mut created_dirs = BTreeSet::new();
     for (rel, bytes) in files {
         hasher.update(b"F\0");

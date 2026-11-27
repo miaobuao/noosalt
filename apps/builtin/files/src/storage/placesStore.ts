@@ -1,4 +1,4 @@
-import type { CallOptions, VfsFileTip } from "@noosalt/sdk";
+import type { CallOptions, VfsFileTip } from "@spacekernel/sdk";
 
 export const PLACES_STORE_PATH = "/data/places.json";
 const SPACE_HEX_RE = /^[0-9a-f]{64}$/;

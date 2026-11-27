@@ -1,13 +1,13 @@
 import {
-  isNoosaltError,
-  noosalt,
+  isSpaceKernelError,
+  spacekernel,
   type CallOptions,
   type VfsBeginWriteOptions,
   type VfsDirEntry,
   type VfsStat,
   type VfsWriteChunkAck,
   type VfsWriteSession,
-} from "@noosalt/sdk";
+} from "@spacekernel/sdk";
 
 export type UploadPhase =
   | "scanning"
@@ -157,7 +157,7 @@ function createAbortError(): Error {
 
 function isCancelledError(err: unknown, signal: AbortSignal): boolean {
   if (signal.aborted) return true;
-  if (isNoosaltError(err, "Cancelled")) return true;
+  if (isSpaceKernelError(err, "Cancelled")) return true;
   return err instanceof Error && err.name === "AbortError";
 }
 
@@ -315,7 +315,7 @@ export async function runUploadBatch(
     onProgress,
     onShouldRefresh,
   } = params;
-  const vfs: UploadVfsAdapter = params.vfs ?? noosalt.vfs;
+  const vfs: UploadVfsAdapter = params.vfs ?? spacekernel.vfs;
 
   const orderedDirs = collectOrderedDirectories(params.directories, files);
   const emptyDirs = findEmptyDirectories(orderedDirs, files);
@@ -510,7 +510,7 @@ export async function runUploadBatch(
       return true;
     } catch (err) {
       if (isCancelledError(err, signal)) throw err;
-      if (isNoosaltError(err, "AlreadyExists")) {
+      if (isSpaceKernelError(err, "AlreadyExists")) {
         try {
           const st = await vfs.stat(fullDir, { signal });
           if (st.kind === "Directory") {

@@ -47,7 +47,7 @@ fun wrapWithMise(vararg command: String): List<String> {
 }
 
 fun resolveRustAndroidAbis(): List<String> {
-    val overrideProp = providers.gradleProperty("noosalt.androidAbis").orNull
+    val overrideProp = providers.gradleProperty("spacekernel.androidAbis").orNull
     if (!overrideProp.isNullOrBlank()) {
         return overrideProp.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
     }

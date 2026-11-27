@@ -92,19 +92,19 @@ pub struct TerminalCommandRecord {
     pub exit_code: i32,
 }
 
-pub fn build_noosalt_bash(ns: Arc<Namespace>, initial_cwd: Option<&VfsPath>) -> BashBuilder {
-    build_noosalt_bash_with_policy(ns, initial_cwd, ShellFsPolicyHandle::read_write())
+pub fn build_space_bash(ns: Arc<Namespace>, initial_cwd: Option<&VfsPath>) -> BashBuilder {
+    build_space_bash_with_policy(ns, initial_cwd, ShellFsPolicyHandle::read_write())
 }
 
-pub fn build_noosalt_bash_with_policy(
+pub fn build_space_bash_with_policy(
     ns: Arc<Namespace>,
     initial_cwd: Option<&VfsPath>,
     policy: ShellFsPolicyHandle,
 ) -> BashBuilder {
-    build_noosalt_bash_with_policy_and_hook(ns, initial_cwd, policy, None)
+    build_space_bash_with_policy_and_hook(ns, initial_cwd, policy, None)
 }
 
-pub fn build_noosalt_bash_with_policy_and_hook(
+pub fn build_space_bash_with_policy_and_hook(
     ns: Arc<Namespace>,
     initial_cwd: Option<&VfsPath>,
     policy: ShellFsPolicyHandle,
@@ -135,7 +135,7 @@ pub fn build_noosalt_bash_with_policy_and_hook(
         .env("HOME", "/space")
         .env("PATH", "/sys/bin:/bin")
         .username("space")
-        .hostname("noosalt")
+        .hostname("space")
         .limits(limits)
         .builtin("app-copy", Box::new(builtin))
 }
@@ -158,7 +158,7 @@ impl ShellSession {
 
     pub fn new_with_policy(ns: Arc<Namespace>, default_policy: ShellFsPolicy) -> Self {
         let policy = ShellFsPolicyHandle::new(default_policy);
-        let bash = build_noosalt_bash_with_policy(Arc::clone(&ns), None, policy.clone()).build();
+        let bash = build_space_bash_with_policy(Arc::clone(&ns), None, policy.clone()).build();
         Self {
             bash,
             ns,
@@ -264,7 +264,7 @@ impl TerminalSession {
         initial_cwd: Option<&VfsPath>,
         dims: TerminalDimensions,
     ) -> Self {
-        let builder = build_noosalt_bash(Arc::clone(&ns), initial_cwd);
+        let builder = build_space_bash(Arc::clone(&ns), initial_cwd);
         let term = Terminal::with_size(
             builder,
             TerminalSize::new(dims.rows().get(), dims.cols().get()),

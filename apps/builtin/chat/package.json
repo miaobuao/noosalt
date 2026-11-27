@@ -1,10 +1,10 @@
 {
-  "name": "com.noosalt.chat",
+  "name": "sys.chat",
   "version": "0.1.0",
   "description": "Space channels, end-to-end encrypted private conversations, and real-time member presence",
   "private": true,
   "type": "module",
-  "noosalt": {
+  "spaceApp": {
     "schemaVersion": 1,
     "displayName": {
       "en": "Chat",
@@ -25,25 +25,25 @@
         "launchType": "singleton",
         "capabilities": [
           {
-            "id": "com.noosalt.spaces@1:read",
+            "id": "sys.spaces@1:read",
             "reason": {
               "en": "List joined Spaces in the unified Chat sidebar",
               "zh": "在统一聊天侧边栏中列出已加入的空间"
             }
           },
           {
-            "id": "com.noosalt.spaces@1:mount_own_data",
+            "id": "sys.spaces@1:mount_own_data",
             "reason": {
               "en": "Access encrypted Chat channels and history across your joined Spaces",
               "zh": "访问已加入空间中的加密频道与消息历史"
             }
           },
           {
-            "id": "com.noosalt.domains@1:read",
+            "id": "sys.domains@1:read",
             "scope": "app"
           },
           {
-            "id": "com.noosalt.domains@1:manage",
+            "id": "sys.domains@1:manage",
             "scope": "app",
             "reason": {
               "en": "Create and manage private encrypted chat channel subdomains",
@@ -51,22 +51,22 @@
             }
           },
           {
-            "id": "com.noosalt.pubsub@1:watch"
+            "id": "sys.pubsub@1:watch"
           },
           {
-            "id": "com.noosalt.pubsub@1:ephemeral"
+            "id": "sys.pubsub@1:ephemeral"
           },
           {
-            "id": "com.noosalt.members@1:read"
+            "id": "sys.members@1:read"
           },
           {
-            "id": "com.noosalt.intent@1:pick_files"
+            "id": "sys.intent@1:pick_files"
           },
           {
-            "id": "com.noosalt.intent@1:save_as"
+            "id": "sys.intent@1:save_as"
           },
           {
-            "id": "com.noosalt.media@1:microphone",
+            "id": "sys.media@1:microphone",
             "reason": {
               "en": "Record voice messages saved as WAV attachments",
               "zh": "录制并发送 WAV 语音消息"
@@ -77,11 +77,11 @@
     ]
   },
   "dependencies": {
-    "@noosalt/board": "workspace:*",
-    "@noosalt/media-viewer": "workspace:*",
-    "@noosalt/sdk": "workspace:*",
-    "@noosalt/sdk-solid": "workspace:*",
-    "@noosalt/ui": "workspace:*",
+    "@spacekernel/board": "workspace:*",
+    "@spacekernel/media-viewer": "workspace:*",
+    "@spacekernel/sdk": "workspace:*",
+    "@spacekernel/sdk-solid": "workspace:*",
+    "@spacekernel/ui": "workspace:*",
     "solid-js": "1.9.20"
   },
   "scripts": {

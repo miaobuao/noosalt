@@ -12,7 +12,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_web.dart'
 import '../rust/frb_generated.dart';
 
 const String _workerScriptRelativePath = 'gui_bridge_worker.js';
-const String _workerProxyGlobalName = '__noosalt_gui_bridge_worker';
+const String _workerProxyGlobalName = '__spacekernel_gui_bridge_worker';
 
 Future<void>? _initFuture;
 JSObject? _activeWorker;

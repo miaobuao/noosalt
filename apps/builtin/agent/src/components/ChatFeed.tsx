@@ -4,7 +4,7 @@ import {
   NsButton,
   SlidersIcon,
   SparklesIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type { AgentStateContext } from "../state/useAgentState";
 import { ConversationFeed } from "./ConversationFeed";
 

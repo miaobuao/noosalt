@@ -13,7 +13,7 @@ import {
   SparklesIcon,
   XIcon,
   ZapIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type { AgentMessages } from "../locales";
 import type {
   ApprovalRequestRecord,

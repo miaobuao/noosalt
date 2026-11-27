@@ -52,7 +52,7 @@ fn init_android_ndk_context(
     reason = "JNI exported entry point required by Android runtime and Keystore bridge"
 )]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_noosalt_app_AndroidKeystoreHelper_nativeInit<'local>(
+pub extern "system" fn Java_spacekernel_host_AndroidKeystoreHelper_nativeInit<'local>(
     mut env: jni::JNIEnv<'local>,
     class: jni::objects::JClass<'local>,
     app_context: jni::objects::JObject<'local>,

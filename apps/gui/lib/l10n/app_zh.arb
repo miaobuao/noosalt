@@ -267,7 +267,7 @@
   "generatingEncryptedCard": "正在加密生成…",
   "recoverIdentity": "恢复身份",
   "chooseRecoveryCardFile": "选择卡片文件",
-  "pasteRecoveryCardText": "或粘贴加密恢复密文（noosalt-recovery-v1:...）",
+  "pasteRecoveryCardText": "或粘贴加密恢复密文（space-recovery-v1:...）",
   "recoveryCardLoaded": "已载入卡片：{name}",
   "@recoveryCardLoaded": {
     "placeholders": {
@@ -469,7 +469,7 @@
   },
   "appNameDesktop": "桌面",
   "defaultUntitledFileName": "未命名.txt",
-  "recoveryCardFileTypeLabel": "Noosalt 恢复卡",
+  "recoveryCardFileTypeLabel": "空间恢复卡",
   "serviceTriggerManual": "手动",
   "personalSpaceBadge": "个人",
   "packageAvailabilityLabel": "应用可用范围",

@@ -214,7 +214,7 @@ test("cold recovery on second device surfaces remote-installed apps without sile
         scope: "Global",
         matchKind: "Contract",
         key: PRIVILEGED_SURFACE_WORKBENCH,
-        targetPackageId: "com.noosalt.workbench",
+        targetPackageId: "sys.workbench",
         targetSourceSpaceHex: null,
         targetUnitId: "main",
       },

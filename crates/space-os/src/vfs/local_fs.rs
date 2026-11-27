@@ -73,7 +73,7 @@ enum LocalFsPartition {
 impl LocalFsPartition {
     fn key_prefix(&self) -> String {
         match self {
-            Self::UserLocal => "noosalt-localfs-v1".to_owned(),
+            Self::UserLocal => "spacekernel-localfs-v1".to_owned(),
             Self::UnitVar {
                 actor,
                 context_domain,
@@ -81,7 +81,7 @@ impl LocalFsPartition {
                 package_id,
                 unit_id,
             } => format!(
-                "noosalt-var-v1:{}:{}:origin:{}:{package_id}:{unit_id}",
+                "spacekernel-var-v1:{}:{}:origin:{}:{package_id}:{unit_id}",
                 hex::encode(actor.as_bytes()),
                 hex::encode(context_domain.as_bytes()),
                 hex::encode(src.as_bytes()),
@@ -93,7 +93,7 @@ impl LocalFsPartition {
                 package_id,
                 unit_id,
             } => format!(
-                "noosalt-var-v1:{}:{}:builtin:{package_id}:{unit_id}",
+                "spacekernel-var-v1:{}:{}:builtin:{package_id}:{unit_id}",
                 hex::encode(actor.as_bytes()),
                 hex::encode(context_domain.as_bytes()),
             ),
@@ -103,7 +103,7 @@ impl LocalFsPartition {
                 source_domain: Some(src),
                 package_id,
             } => format!(
-                "noosalt-shared-var-v1:{}:{}:origin:{}:{package_id}",
+                "spacekernel-shared-var-v1:{}:{}:origin:{}:{package_id}",
                 hex::encode(actor.as_bytes()),
                 hex::encode(context_domain.as_bytes()),
                 hex::encode(src.as_bytes()),
@@ -114,7 +114,7 @@ impl LocalFsPartition {
                 source_domain: None,
                 package_id,
             } => format!(
-                "noosalt-shared-var-v1:{}:{}:builtin:{package_id}",
+                "spacekernel-shared-var-v1:{}:{}:builtin:{package_id}",
                 hex::encode(actor.as_bytes()),
                 hex::encode(context_domain.as_bytes()),
             ),

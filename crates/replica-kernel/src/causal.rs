@@ -32,7 +32,7 @@ pub const MAX_RETAINED_REFS_PER_RECORD: usize = 64;
 pub const MAX_MERGEABLE_PARENTS: u16 = 64;
 pub const MAX_LOG_PARENTS: u8 = 8;
 
-const PURPOSE_SIGNED_RECORD: &[u8] = b"noosalt/signed-record/v1";
+const PURPOSE_SIGNED_RECORD: &[u8] = b"spacekernel/signed-record/v1";
 
 /// Validated object-level immutable flags (rejects unknown reserved bits on construction & decode).
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]

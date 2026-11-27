@@ -27,7 +27,7 @@ impl UserAppPackageId {
         }
         if is_reserved_system_package(raw) {
             return Err(format!(
-                "permission denied: '{raw}' uses reserved com.noosalt namespace"
+                "permission denied: '{raw}' uses reserved sys/core namespace"
             ));
         }
         Ok(Self(raw.to_owned()))
@@ -43,7 +43,8 @@ pub fn is_valid_package_id(id: &str) -> bool {
         return false;
     }
     let segments: Vec<&str> = id.split('.').collect();
-    if segments.len() < 3 {
+    let min_segments = if is_reserved_system_package(id) { 2 } else { 3 };
+    if segments.len() < min_segments {
         return false;
     }
     for (idx, seg) in segments.iter().enumerate() {
@@ -70,7 +71,7 @@ pub fn is_valid_package_id(id: &str) -> bool {
 }
 
 pub fn is_reserved_system_package(id: &str) -> bool {
-    id == "com.noosalt" || id.starts_with("com.noosalt.")
+    id == "sys" || id.starts_with("sys.") || id == "core" || id.starts_with("core.")
 }
 
 fn resolve_path(cwd: &Path, raw: &str) -> Option<PathBuf> {
@@ -288,8 +289,8 @@ fn copy_dir_recursive_managers_only<'a>(
 }
 
 /// Builtin command `app-copy` clones a malleable app package directory while
-/// enforcing reverse-DNS package naming, rejecting reserved `com.noosalt.*`,
-/// validating the source `package.json` (`noosalt.schemaVersion == 1`) before writing,
+/// enforcing reverse-DNS package naming, rejecting reserved `sys.*`,
+/// validating the source `package.json` (`spaceApp.schemaVersion == 1`) before writing,
 /// and enforcing `ManagersOnly` write policy under `/space/apps`.
 pub struct AppCopyBuiltin {
     ns: Arc<Namespace>,
@@ -333,7 +334,7 @@ impl AppCopyBuiltin {
 #[async_trait]
 impl Builtin for AppCopyBuiltin {
     fn llm_hint(&self) -> Option<&'static str> {
-        Some("Clone a Noosalt app package to a valid reverse-DNS destination directory")
+        Some("Clone a Space Kernel app package to a valid reverse-DNS destination directory")
     }
 
     async fn execute(&self, ctx: BuiltinContext<'_>) -> BashResult<ExecResult> {
@@ -385,7 +386,7 @@ impl Builtin for AppCopyBuiltin {
             ));
         }
 
-        // Validate source package.json (JSON object, noosalt.schemaVersion == 1) BEFORE mutating destination.
+        // Validate source package.json (JSON object, spaceApp.schemaVersion == 1) BEFORE mutating destination.
         let src_manifest_path = src.join("package.json");
         let bytes = match ctx.fs.read_file(&src_manifest_path).await {
             Ok(bytes) => bytes,
@@ -412,14 +413,14 @@ impl Builtin for AppCopyBuiltin {
             ));
         };
         if obj
-            .get("noosalt")
+            .get("spaceApp")
             .and_then(serde_json::Value::as_object)
             .and_then(|ns| ns.get("schemaVersion"))
             .and_then(serde_json::Value::as_u64)
             != Some(1)
         {
             return Ok(ExecResult::err(
-                "app-copy: invalid package.json: noosalt.schemaVersion must be 1\n",
+                "app-copy: invalid package.json: spaceApp.schemaVersion must be 1\n",
                 1,
             ));
         }

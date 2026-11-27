@@ -1,4 +1,4 @@
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 
 export type EolStyle = "LF" | "CRLF";
 
@@ -127,7 +127,7 @@ export function parseGotoInput(
 }
 
 export async function readFileBytesStreamed(
-  api: NoosaltApi,
+  api: SpaceKernelApi,
   path: string,
   signal: AbortSignal,
   maxBytes = MAX_EDITABLE_BYTES,

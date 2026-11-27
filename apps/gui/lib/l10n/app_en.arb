@@ -267,7 +267,7 @@
   "generatingEncryptedCard": "Encrypting…",
   "recoverIdentity": "Recover",
   "chooseRecoveryCardFile": "Choose Card File",
-  "pasteRecoveryCardText": "Or paste encrypted recovery text (noosalt-recovery-v1:...)",
+  "pasteRecoveryCardText": "Or paste encrypted recovery text (space-recovery-v1:...)",
   "recoveryCardLoaded": "Loaded: {name}",
   "@recoveryCardLoaded": {
     "placeholders": {
@@ -469,7 +469,7 @@
   },
   "appNameDesktop": "Desktop",
   "defaultUntitledFileName": "untitled.txt",
-  "recoveryCardFileTypeLabel": "Noosalt Recovery Card",
+  "recoveryCardFileTypeLabel": "Space Recovery Card",
   "serviceTriggerManual": "manual",
   "personalSpaceBadge": "Personal",
   "packageAvailabilityLabel": "App Availability",

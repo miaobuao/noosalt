@@ -61,7 +61,7 @@ import {
   type FindQueryState,
   type LanguageId,
   type SearchStats,
-} from "@noosalt/editor-core";
+} from "@spacekernel/editor-core";
 import { Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
 import { MAX_FONT_SIZE, MIN_FONT_SIZE } from "../storage/localPrefs";
 import type { CursorSnapshot } from "./StatusBar";

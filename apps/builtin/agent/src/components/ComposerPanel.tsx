@@ -13,7 +13,7 @@ import {
   Popover,
   SlidersIcon,
   StopIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import { resolveModelDisplayName } from "../llm/modelCatalog";
 import { resolveProviderLogoId } from "../query/queryClient";
 import type { AgentStateContext } from "../state/useAgentState";

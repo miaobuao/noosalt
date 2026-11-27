@@ -1,4 +1,4 @@
-import type { NoosaltApi } from "./types.ts";
+import type { SpaceKernelApi } from "./types.ts";
 
 export interface JsonPrefsStoreOptions<T> {
   path: string;
@@ -8,9 +8,9 @@ export interface JsonPrefsStoreOptions<T> {
 }
 
 export interface JsonPrefsStore<T> {
-  load: (api: NoosaltApi) => Promise<T>;
-  scheduleSave: (api: NoosaltApi, next: T) => void;
-  flush: (api: NoosaltApi) => Promise<void>;
+  load: (api: SpaceKernelApi) => Promise<T>;
+  scheduleSave: (api: SpaceKernelApi, next: T) => void;
+  flush: (api: SpaceKernelApi) => Promise<void>;
   dispose: () => void;
 }
 
@@ -24,7 +24,7 @@ export function createJsonPrefsStore<T>(
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pending: T | null = null;
 
-  async function writeSnapshot(api: NoosaltApi, snapshot: T): Promise<void> {
+  async function writeSnapshot(api: SpaceKernelApi, snapshot: T): Promise<void> {
     try {
       await api.vfs.writeText(options.path, JSON.stringify(snapshot, null, 2));
     } catch {
@@ -33,7 +33,7 @@ export function createJsonPrefsStore<T>(
   }
 
   return {
-    async load(api: NoosaltApi): Promise<T> {
+    async load(api: SpaceKernelApi): Promise<T> {
       try {
         const rawText = await api.vfs.readText(options.path);
         if (!rawText.trim()) return options.defaultValue();
@@ -43,7 +43,7 @@ export function createJsonPrefsStore<T>(
       }
     },
 
-    scheduleSave(api: NoosaltApi, next: T): void {
+    scheduleSave(api: SpaceKernelApi, next: T): void {
       pending = options.normalize(next);
       if (timer !== null) clearTimeout(timer);
       timer = setTimeout(() => {
@@ -56,7 +56,7 @@ export function createJsonPrefsStore<T>(
       }, delayMs);
     },
 
-    async flush(api: NoosaltApi): Promise<void> {
+    async flush(api: SpaceKernelApi): Promise<void> {
       if (timer !== null) {
         clearTimeout(timer);
         timer = null;

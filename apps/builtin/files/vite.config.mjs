@@ -1,3 +1,3 @@
-import { defineNoosaltAppConfig } from "@noosalt/sdk/vite";
+import { defineSpaceAppConfig } from "@spacekernel/sdk/vite";
 
-export default defineNoosaltAppConfig();
+export default defineSpaceAppConfig();

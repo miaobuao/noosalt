@@ -1,5 +1,5 @@
 /**
- * Self-contained Agent Settings Studio inside `com.noosalt.agent` (SolidJS Web App).
+ * Self-contained Agent Settings Studio inside `sys.agent` (SolidJS Web App).
  *
  * Includes:
  * 1. AI Models Studio (Master-Detail presets + Custom provider, OpenAI Chat Completions /
@@ -18,7 +18,7 @@ import {
   type Accessor,
 } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import {
   BUILTIN_PROVIDER_PRESETS,
   CURATED_REMOTE_MCP_SERVERS,
@@ -61,7 +61,7 @@ import {
   TrashIcon,
   XIcon,
   cn,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import fuzzysort from "fuzzysort";
 import { ProviderLogoMask } from "./ProviderLogoMask";
 
@@ -160,7 +160,7 @@ function formatCompactEndpoint(url: string): string {
 }
 
 export interface AgentSettingsViewProps {
-  api: NoosaltApi;
+  api: SpaceKernelApi;
   t: Accessor<AgentMessages>;
   isZh: Accessor<boolean>;
   initialTab?: Accessor<"models" | "mcp">;

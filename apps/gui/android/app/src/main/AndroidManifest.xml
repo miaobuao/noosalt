@@ -10,7 +10,7 @@
         android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules">
         <activity
-            android:name=".MainActivity"
+            android:name="spacekernel.host.MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
             android:taskAffinity=""

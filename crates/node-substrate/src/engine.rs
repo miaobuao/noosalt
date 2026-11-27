@@ -51,10 +51,10 @@ const META_KEY_BOOT_EPOCH: &[u8] = b"boot_epoch";
 const META_KEY_STORE_ID: &[u8] = b"store_id_v1";
 const META_KEY_SEALED_DEVICE: &[u8] = b"sealed_device_v1";
 const META_KEY_CHECKPOINT_POINTER: &[u8] = b"checkpoint_ptr_v1";
-const AAD_SEALED_DEVICE: &[u8] = b"noosalt/substrate/sealed-device/v1";
-const AAD_SEALED_LOCAL_KV: &[u8] = b"noosalt/substrate/local-kv/v1";
-const AAD_CHECKPOINT_SLOT: &[u8] = b"noosalt/substrate/checkpoint-slot/v1";
-const MAC_COLD_RECORD: &[u8] = b"noosalt/substrate/cold-record-mac/v1";
+const AAD_SEALED_DEVICE: &[u8] = b"spacekernel/substrate/sealed-device/v1";
+const AAD_SEALED_LOCAL_KV: &[u8] = b"spacekernel/substrate/local-kv/v1";
+const AAD_CHECKPOINT_SLOT: &[u8] = b"spacekernel/substrate/checkpoint-slot/v1";
+const MAC_COLD_RECORD: &[u8] = b"spacekernel/substrate/cold-record-mac/v1";
 const MAX_COALESCED_ADMIT_BATCH: usize = 64;
 const MAX_CHECKPOINT_PHASE_SECRETS: usize = 65_536;
 
@@ -1244,7 +1244,7 @@ fn phase_secret_aad(
     phase: DomainControlId,
 ) -> [u8; 32] {
     replica_kernel::domain_separated_hash(
-        b"noosalt/node-phase-secret/v1",
+        b"spacekernel/node-phase-secret/v1",
         &[store_id, domain.as_bytes(), phase.as_bytes()],
     )
 }

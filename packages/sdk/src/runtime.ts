@@ -20,9 +20,9 @@ import type {
   LaunchedProcessBase,
   ListInstalledOptions,
   MediaCaptureLevelEvent,
-  NoosaltApi,
-  NoosaltErrorCode,
-  NoosaltServiceConnection,
+  SpaceKernelApi,
+  SpaceKernelErrorCode,
+  SpaceKernelServiceConnection,
   OpenTarget,
   PackagesChangeEvent,
   PartialSessionMeta,
@@ -51,9 +51,9 @@ import type {
 } from "./types.ts";
 import { collectTransferables } from "./transferables.ts";
 
-export const NOOSALT_FRAME_MIME = "application/x-noosalt-frame";
+export const SPACEKERNEL_FRAME_MIME = "application/x-spacekernel-frame";
 
-const VALID_ERROR_CODES: ReadonlySet<NoosaltErrorCode> = new Set<NoosaltErrorCode>([
+const VALID_ERROR_CODES: ReadonlySet<SpaceKernelErrorCode> = new Set<SpaceKernelErrorCode>([
   "InvalidInput",
   "NotFound",
   "AlreadyExists",
@@ -81,10 +81,10 @@ const VALID_ERROR_CODES: ReadonlySet<NoosaltErrorCode> = new Set<NoosaltErrorCod
 
 function normalizeErrorCode(
   raw: unknown,
-  fallback: NoosaltErrorCode = "Internal",
-): NoosaltErrorCode {
-  if (typeof raw === "string" && VALID_ERROR_CODES.has(raw as NoosaltErrorCode)) {
-    return raw as NoosaltErrorCode;
+  fallback: SpaceKernelErrorCode = "Internal",
+): SpaceKernelErrorCode {
+  if (typeof raw === "string" && VALID_ERROR_CODES.has(raw as SpaceKernelErrorCode)) {
+    return raw as SpaceKernelErrorCode;
   }
   return fallback;
 }
@@ -101,8 +101,8 @@ export interface NativeBootConfig {
   meta: PartialSessionMeta;
 }
 
-declare const __NOOSALT_BOOT__: NativeBootConfig | undefined;
-declare const __NOOSALT_STAGE_ATTACH_NONCE__: string | undefined;
+declare const __SPACEKERNEL_BOOT__: NativeBootConfig | undefined;
+declare const __SPACEKERNEL_STAGE_ATTACH_NONCE__: string | undefined;
 
 export interface RuntimeWebSocketLike {
   onopen: ((ev: unknown) => void) | null;
@@ -114,7 +114,7 @@ export interface RuntimeWebSocketLike {
 }
 
 export interface RuntimeHostEnv {
-  globalTarget?: { noosalt?: NoosaltApi };
+  globalTarget?: { spacekernel?: SpaceKernelApi };
   win?: Pick<Window, "addEventListener" | "removeEventListener" | "parent"> & {
     top?: Pick<Window, "postMessage"> | null;
     history?: Pick<History, "replaceState">;
@@ -155,19 +155,19 @@ export function decodeBinaryRpcFrame(buf: ArrayBuffer): {
   payload: Uint8Array;
 } {
   if (buf.byteLength < 4) {
-    throw new Error("truncated noosalt binary frame");
+    throw new Error("truncated spacekernel binary frame");
   }
   const view = new DataView(buf);
   const metaLen = view.getUint32(0, false);
   if (4 + metaLen > buf.byteLength) {
-    throw new Error("invalid noosalt binary frame metadata length");
+    throw new Error("invalid spacekernel binary frame metadata length");
   }
   const headerJson = new TextDecoder("utf-8").decode(
     new Uint8Array(buf, 4, metaLen),
   );
   const parsed: unknown = JSON.parse(headerJson);
   if (!isPlainRecord(parsed)) {
-    throw new Error("invalid noosalt binary frame header");
+    throw new Error("invalid spacekernel binary frame header");
   }
   const payload = new Uint8Array(buf.slice(4 + metaLen));
   return { header: parsed, payload };
@@ -384,11 +384,11 @@ function parseWmEvent(raw: unknown): WmEvent | null {
   }
 }
 
-export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
+export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernelApi {
   const g =
     hostEnv?.globalTarget ??
-    (globalThis as unknown as { noosalt?: NoosaltApi });
-  if (g.noosalt) return g.noosalt;
+    (globalThis as unknown as { spacekernel?: SpaceKernelApi });
+  if (g.spacekernel) return g.spacekernel;
 
   const win = (hostEnv?.win ?? window) as RuntimeHostEnv["win"] & {
     addEventListener: Window["addEventListener"];
@@ -400,19 +400,19 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
 
   const nativeBoot =
     hostEnv?.nativeBoot ??
-    (typeof __NOOSALT_BOOT__ !== "undefined" ? __NOOSALT_BOOT__ : undefined);
+    (typeof __SPACEKERNEL_BOOT__ !== "undefined" ? __SPACEKERNEL_BOOT__ : undefined);
   const stageAttachNonce =
     hostEnv?.stageAttachNonce ??
-    (typeof __NOOSALT_STAGE_ATTACH_NONCE__ !== "undefined"
-      ? __NOOSALT_STAGE_ATTACH_NONCE__
+    (typeof __SPACEKERNEL_STAGE_ATTACH_NONCE__ !== "undefined"
+      ? __SPACEKERNEL_STAGE_ATTACH_NONCE__
       : undefined);
 
-  class RuntimeNoosaltError extends Error {
-    readonly code: NoosaltErrorCode;
+  class RuntimeSpaceKernelError extends Error {
+    readonly code: SpaceKernelErrorCode;
 
-    constructor(code: NoosaltErrorCode, message: string) {
+    constructor(code: SpaceKernelErrorCode, message: string) {
       super(message);
-      this.name = "NoosaltError";
+      this.name = "SpaceKernelError";
       this.code = code;
     }
   }
@@ -587,14 +587,14 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         : "solid";
 
     const css = tokensToCss(tokens, env);
-    let styleEl = doc.getElementById("noosalt-tokens");
+    let styleEl = doc.getElementById("spacekernel-tokens");
     if (!styleEl) {
       styleEl = doc.createElement("style");
-      styleEl.id = "noosalt-tokens";
+      styleEl.id = "spacekernel-tokens";
       (doc.head || root).appendChild(styleEl);
     }
     styleEl.textContent = css;
-    const tokensLink = doc.getElementById("noosalt-tokens-link") as
+    const tokensLink = doc.getElementById("spacekernel-tokens-link") as
       | (Element & { parentNode?: { removeChild?: (node: unknown) => void } })
       | null;
     if (tokensLink) {
@@ -789,7 +789,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         entry.cleanup();
         const code = normalizeErrorCode(msg.errorCode, "NetworkError");
         const message = String(msg.errorMessage ?? "http stream failed");
-        entry.reject(new RuntimeNoosaltError(code, message));
+        entry.reject(new RuntimeSpaceKernelError(code, message));
       }
       return true;
     }
@@ -803,10 +803,10 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         typeof msg.serviceId === "string" ? msg.serviceId : "";
       const rawData = isPlainRecord(msg.data) ? msg.data : {};
       const parsedData: unknown =
-        serviceId === "com.noosalt.pubsub@1"
+        serviceId === "sys.pubsub@1"
           ? parsePubsubWatchEvent(rawData)
           : rawData;
-      if (serviceId === "com.noosalt.pubsub@1" && parsedData === null) {
+      if (serviceId === "sys.pubsub@1" && parsedData === null) {
         return true;
       }
       const payload =
@@ -924,17 +924,17 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   ): Promise<T> {
     const signal = opts?.signal;
     if (signal?.aborted) {
-      throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+      throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
     }
     const fetchFn = hostEnv?.fetchImpl ?? fetch;
     const mergedParams = Object.assign({}, params || {});
     const binaryPart = extractRequestBinaryParam(mergedParams);
     const headers: Record<string, string> = {
-      "X-Noosalt-Token": boot.rpcToken,
+      "X-SpaceKernel-Token": boot.rpcToken,
     };
     let body: BodyInit;
     if (binaryPart) {
-      headers["Content-Type"] = NOOSALT_FRAME_MIME;
+      headers["Content-Type"] = SPACEKERNEL_FRAME_MIME;
       const frame = encodeBinaryRpcFrame(
         Object.assign(
           {
@@ -970,9 +970,9 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         signal?.aborted ||
         (err instanceof Error && err.name === "AbortError")
       ) {
-        throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+        throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
       }
-      throw new RuntimeNoosaltError(
+      throw new RuntimeSpaceKernelError(
         "NetworkError",
         err instanceof Error ? err.message : String(err),
       );
@@ -981,21 +981,21 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     const contentType = (response.headers.get("content-type") || "").toLowerCase();
     if (!response.ok) {
       if (response.status === 403) {
-        throw new RuntimeNoosaltError("PermissionDenied", "permission denied");
+        throw new RuntimeSpaceKernelError("PermissionDenied", "permission denied");
       }
-      throw new RuntimeNoosaltError(
+      throw new RuntimeSpaceKernelError(
         "Internal",
         `rpc http error: ${response.status}`,
       );
     }
 
-    if (contentType.startsWith(NOOSALT_FRAME_MIME)) {
+    if (contentType.startsWith(SPACEKERNEL_FRAME_MIME)) {
       const buf = await response.arrayBuffer();
       const { header, payload } = decodeBinaryRpcFrame(buf);
       if (header.ok !== true) {
         const rawCode = normalizeErrorCode(header.errorCode, "Internal");
         const errMsg = String(header.errorMessage ?? header.error ?? "rpc error");
-        throw new RuntimeNoosaltError(rawCode, errMsg);
+        throw new RuntimeSpaceKernelError(rawCode, errMsg);
       }
       if (header.binaryMode === "files") {
         const metaFiles = Array.isArray(header.files)
@@ -1017,14 +1017,14 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
 
     const json: unknown = await response.json();
     if (!isPlainRecord(json)) {
-      throw new RuntimeNoosaltError("Internal", "malformed rpc response");
+      throw new RuntimeSpaceKernelError("Internal", "malformed rpc response");
     }
     if (json.ok === true) {
       return json.result as T;
     }
     const rawCode = normalizeErrorCode(json.errorCode, "Internal");
     const errMsg = String(json.errorMessage ?? json.error ?? "rpc error");
-    throw new RuntimeNoosaltError(rawCode, errMsg);
+    throw new RuntimeSpaceKernelError(rawCode, errMsg);
   }
 
   // ---- Transport 2: Web MessagePort (Direct to window.top or parent) ----
@@ -1045,7 +1045,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       } else {
         const rawCode = normalizeErrorCode(msg.errorCode, "Internal");
         const errMsg = String(msg.errorMessage ?? msg.error ?? "rpc error");
-        waiter.reject(new RuntimeNoosaltError(rawCode, errMsg));
+        waiter.reject(new RuntimeSpaceKernelError(rawCode, errMsg));
       }
     };
     if (typeof port.start === "function") port.start();
@@ -1058,7 +1058,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     const notifySurfaceInteracted = (ev: Event): void => {
       if (!ev.isTrusted || transport.kind !== "port") return;
       try {
-        transport.port.postMessage({ type: "noosalt:surface-interacted" });
+        transport.port.postMessage({ type: "spacekernel:surface-interacted" });
       } catch {
         // Ignore notifications if the host port is closing.
       }
@@ -1098,7 +1098,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     ch.port1.onmessage = (ev: MessageEvent) => {
       if (transport.kind !== "uninitialized") return;
       const data = isPlainRecord(ev.data) ? ev.data : {};
-      if (data.type === "noosalt:init") {
+      if (data.type === "spacekernel:init") {
         attachPort(
           ch.port1,
           isPlainRecord(data.meta) ? (data.meta as PartialSessionMeta) : {},
@@ -1107,7 +1107,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     };
     if (typeof ch.port1.start === "function") ch.port1.start();
     win.parent?.postMessage(
-      { type: "noosalt:stage-attach", attachNonce: stageAttachNonce },
+      { type: "spacekernel:stage-attach", attachNonce: stageAttachNonce },
       "*",
       [ch.port2],
     );
@@ -1117,7 +1117,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       if (transport.kind !== "uninitialized") return;
       const data = isPlainRecord(ev.data) ? ev.data : {};
       if (
-        (data.type === "noosalt:init" || data.type === "noosalt:desktop-init") &&
+        (data.type === "spacekernel:init" || data.type === "spacekernel:desktop-init") &&
         ev.ports &&
         ev.ports[0]
       ) {
@@ -1139,17 +1139,17 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   ): Promise<T> {
     const signal = opts?.signal;
     if (signal?.aborted) {
-      throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+      throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
     }
     await readyPromise;
     if (signal?.aborted) {
-      throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+      throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
     }
     if (transport.kind === "native") {
       return callNative<T>(transport.boot, method, params, extra, opts);
     }
     if (transport.kind !== "port") {
-      throw new RuntimeNoosaltError("SessionInvalidated", "host transport is not attached");
+      throw new RuntimeSpaceKernelError("SessionInvalidated", "host transport is not attached");
     }
     const activePort = transport.port;
     return new Promise<T>((resolve, reject) => {
@@ -1165,7 +1165,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       const onAbort = () => {
         if (pending.delete(id)) {
           cleanup();
-          reject(new RuntimeNoosaltError("Cancelled", "operation cancelled"));
+          reject(new RuntimeSpaceKernelError("Cancelled", "operation cancelled"));
         }
       };
       if (signal) {
@@ -1197,17 +1197,17 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   ): Promise<HttpStreamMeta> {
     const signal = opts?.signal;
     if (signal?.aborted) {
-      throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+      throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
     }
     const fetchFn = hostEnv?.fetchImpl ?? fetch;
-    const proxyUrl = boot.httpProxyUrl || "/_noosalt/http/proxy";
+    const proxyUrl = boot.httpProxyUrl || "/_spacekernel/http/proxy";
     let response: Response;
     try {
       response = await fetchFn(proxyUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Noosalt-Token": boot.rpcToken,
+          "X-SpaceKernel-Token": boot.rpcToken,
         },
         body: JSON.stringify({
           url: req.url,
@@ -1222,9 +1222,9 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         signal?.aborted ||
         (err instanceof Error && err.name === "AbortError")
       ) {
-        throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+        throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
       }
-      throw new RuntimeNoosaltError(
+      throw new RuntimeSpaceKernelError(
         "NetworkError",
         err instanceof Error ? err.message : String(err),
       );
@@ -1246,9 +1246,9 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           signal?.aborted ||
           (err instanceof Error && err.name === "AbortError")
         ) {
-          throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+          throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
         }
-        throw new RuntimeNoosaltError(
+        throw new RuntimeSpaceKernelError(
           "NetworkError",
           err instanceof Error ? err.message : String(err),
         );
@@ -1276,7 +1276,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   ): Promise<HttpStreamMeta> {
     const signal = opts?.signal;
     if (signal?.aborted) {
-      throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+      throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
     }
     const streamId = `http-${nextStreamSeq++}`;
     return new Promise<HttpStreamMeta>((resolve, reject) => {
@@ -1292,7 +1292,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         if (activeHttpStreams.delete(streamId)) {
           cleanup();
           call("http.streamAbort", { streamId }).catch(() => {});
-          reject(new RuntimeNoosaltError("Cancelled", "operation cancelled"));
+          reject(new RuntimeSpaceKernelError("Cancelled", "operation cancelled"));
         }
       };
       if (signal) {
@@ -1375,12 +1375,12 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   }
 
   async function connectImpl(
-    serviceId: "com.noosalt.domains@1",
+    serviceId: "sys.domains@1",
     versionRange?: string,
     opts?: CallOptions,
   ): Promise<DomainsServiceConnection>;
   async function connectImpl(
-    serviceId: "com.noosalt.pubsub@1",
+    serviceId: "sys.pubsub@1",
     versionRange?: string,
     opts?: CallOptions,
   ): Promise<PubsubServiceConnection>;
@@ -1388,13 +1388,13 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     serviceId: string,
     versionRange?: string,
     opts?: CallOptions,
-  ): Promise<NoosaltServiceConnection>;
+  ): Promise<SpaceKernelServiceConnection>;
   async function connectImpl(
     serviceId: string,
     versionRange?: string,
     opts?: CallOptions,
   ): Promise<
-    NoosaltServiceConnection | DomainsServiceConnection | PubsubServiceConnection
+    SpaceKernelServiceConnection | DomainsServiceConnection | PubsubServiceConnection
   > {
     const res = await call<{ connectionId?: string; serviceId?: string }>(
       "sys.connect",
@@ -1433,10 +1433,10 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         serviceEventListeners.delete(connectionId);
         await call<void>("sys.disconnect", { connectionId });
       },
-    } as NoosaltServiceConnection;
+    } as SpaceKernelServiceConnection;
   }
 
-  const api: NoosaltApi = {
+  const api: SpaceKernelApi = {
     abiVersion: 1,
     ready: () => readyPromise,
     info: snapshotSessionMeta,
@@ -2209,10 +2209,10 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     },
   };
 
-  g.noosalt = api;
+  g.spacekernel = api;
   return api;
 }
 
 if (typeof window !== "undefined" && typeof document !== "undefined") {
-  installNoosaltRuntime();
+  installSpaceKernelRuntime();
 }

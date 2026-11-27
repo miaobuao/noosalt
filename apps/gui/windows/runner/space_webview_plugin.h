@@ -1,5 +1,5 @@
-#ifndef RUNNER_NOOSALT_WEBVIEW_PLUGIN_H_
-#define RUNNER_NOOSALT_WEBVIEW_PLUGIN_H_
+#ifndef RUNNER_SPACE_WEBVIEW_PLUGIN_H_
+#define RUNNER_SPACE_WEBVIEW_PLUGIN_H_
 
 #include <flutter/binary_messenger.h>
 #include <flutter/method_channel.h>
@@ -10,10 +10,10 @@
 #include <string>
 #include <unordered_map>
 
-class NoosaltWebViewPlugin {
+class SpaceWebViewPlugin {
  public:
-  NoosaltWebViewPlugin(flutter::BinaryMessenger* messenger, HWND parent_hwnd);
-  ~NoosaltWebViewPlugin();
+  SpaceWebViewPlugin(flutter::BinaryMessenger* messenger, HWND parent_hwnd);
+  ~SpaceWebViewPlugin();
 
   void DisposeAll();
 
@@ -34,4 +34,4 @@ class NoosaltWebViewPlugin {
   std::unordered_map<std::string, std::unique_ptr<ViewEntry>> views_;
 };
 
-#endif  // RUNNER_NOOSALT_WEBVIEW_PLUGIN_H_
+#endif  // RUNNER_SPACE_WEBVIEW_PLUGIN_H_

@@ -90,15 +90,15 @@ fuzz_target!(|data: &[u8]| {
         let mut caps = Vec::new();
         if with_http {
             caps.push(format!(
-                r#"{{"id":"com.noosalt.net@1:http","hosts":["{host_esc}"]}}"#
+                r#"{{"id":"sys.net@1:http","hosts":["{host_esc}"]}}"#
             ));
         }
         if with_files {
-            caps.push(r#"{"id":"com.noosalt.spaces@1:mount_files"}"#.to_owned());
+            caps.push(r#"{"id":"sys.spaces@1:mount_files"}"#.to_owned());
         }
         let caps_json = caps.join(",");
         let app_json = format!(
-            r#"{{"name":"{pkg_esc}","version":"{ver_esc}","noosalt":{{"schemaVersion":1,"displayName":{{"en":"Fuzzed"}},"icon":"assets/icon.svg","entry":"index.html","capabilities":[{caps_json}],"mounts":[{{"mountPoint":"{mount_esc}","kind":"space_files"}}],"events":{{"subscribe":["{topic_esc}"]}}}}}}"#
+            r#"{{"name":"{pkg_esc}","version":"{ver_esc}","spaceApp":{{"schemaVersion":1,"displayName":{{"en":"Fuzzed"}},"icon":"assets/icon.svg","entry":"index.html","capabilities":[{caps_json}],"mounts":[{{"mountPoint":"{mount_esc}","kind":"space_files"}}],"events":{{"subscribe":["{topic_esc}"]}}}}}}"#
         );
         let parsed = AppManifest::parse_validated(app_json.as_bytes(), &pkg, false);
         if with_http && with_files {

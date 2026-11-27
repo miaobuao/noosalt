@@ -104,9 +104,9 @@ class _FakeHostGateway implements TrustedHostGateway {
   final List<String> listInstalledInDomainCalls = [];
   final List<String> kernelRpcMethods = [];
   List<String> workbenchCapabilities = const [
-    'com.noosalt.wm@1',
-    'com.noosalt.compositor@1',
-    'com.noosalt.spaces@1:read',
+    'sys.wm@1',
+    'sys.compositor@1',
+    'sys.spaces@1:read',
   ];
   List<String> childCapabilities = const [];
 
@@ -159,7 +159,7 @@ class _FakeHostGateway implements TrustedHostGateway {
     return HostLaunchedProcess(
       pid: pid,
       ppid: null,
-      appId: 'com.noosalt.workbench',
+      appId: 'sys.workbench',
       sourceSpaceHex: null,
       name: {'en': 'Workbench'},
       iconDataUrl: null,
@@ -324,7 +324,7 @@ void main() {
           expect(csp, contains('frame-src http://localhost:*'));
           expect(res1.headers.value('origin-agent-cluster'), '?1');
           final body1 = await utf8.decodeStream(res1);
-          expect(body1, contains('noosalt-stage-root'));
+          expect(body1, contains('spacekernel-stage-root'));
           expect(body1, contains('loadCount >= 2'));
           expect(body1, contains('contentWindow.length > 0'));
 
@@ -338,7 +338,7 @@ void main() {
           final childProc = HostLaunchedProcess(
             pid: 42,
             ppid: 1,
-            appId: 'com.noosalt.files',
+            appId: 'sys.files',
             sourceSpaceHex: null,
             name: {'en': 'Files'},
             iconDataUrl: null,
@@ -451,7 +451,7 @@ void main() {
         expect(html, contains("frame-src 'none'"));
         expect(html, isNot(contains("child-src 'none'")));
         expect(html, isNot(contains('document.write')));
-        expect(html, contains('__NOOSALT_STAGE_ATTACH_NONCE__'));
+        expect(html, contains('__SPACEKERNEL_STAGE_ATTACH_NONCE__'));
         expect(html, contains('document.currentScript.remove()'));
       },
     );
@@ -476,7 +476,7 @@ void main() {
           // Launch two instances via wm.launch
           final r1 =
               await ctrl.dispatchRpc(wbPid, 'wm.launch', <String, dynamic>{
-                    'appId': 'com.noosalt.files',
+                    'appId': 'sys.files',
                     'domainHex': '11' * 32,
                   })
                   as Map<String, Object?>;
@@ -486,7 +486,7 @@ void main() {
 
           final r2 =
               await ctrl.dispatchRpc(wbPid, 'wm.launch', <String, dynamic>{
-                    'appId': 'com.noosalt.chat',
+                    'appId': 'sys.chat',
                     'domainHex': '11' * 32,
                   })
                   as Map<String, Object?>;
@@ -666,8 +666,8 @@ void main() {
       () async {
         // 1. Active workbench lacking compositor@1 and spaces@1:read (holding only wm@1)
         final gw1 = _FakeHostGateway()
-          ..workbenchCapabilities = const ['com.noosalt.wm@1']
-          ..childCapabilities = const ['com.noosalt.spaces@1:read'];
+          ..workbenchCapabilities = const ['sys.wm@1']
+          ..childCapabilities = const ['sys.spaces@1:read'];
         final backend1 = _FakeStageBackend();
         final ctrl1 = CompositorController(gateway: gw1, backend: backend1);
         try {
@@ -689,7 +689,7 @@ void main() {
                   'PermissionDenied',
                 ),
               ),
-              reason: '$method must require com.noosalt.compositor@1',
+              reason: '$method must require sys.compositor@1',
             );
           }
 
@@ -736,7 +736,7 @@ void main() {
 
         // 2. Active workbench lacking wm@1 (holding only compositor@1)
         final gw2 = _FakeHostGateway()
-          ..workbenchCapabilities = const ['com.noosalt.compositor@1'];
+          ..workbenchCapabilities = const ['sys.compositor@1'];
         final backend2 = _FakeStageBackend();
         final ctrl2 = CompositorController(gateway: gw2, backend: backend2);
         try {
@@ -762,7 +762,7 @@ void main() {
           ]) {
             await expectLater(
               ctrl2.dispatchRpc(wbPid, method, const <String, dynamic>{
-                'appId': 'com.noosalt.files',
+                'appId': 'sys.files',
                 'instanceId': 'inst-1',
               }),
               throwsA(
@@ -772,7 +772,7 @@ void main() {
                   'PermissionDenied',
                 ),
               ),
-              reason: '$method must require com.noosalt.wm@1',
+              reason: '$method must require sys.wm@1',
             );
           }
 

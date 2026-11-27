@@ -13,7 +13,7 @@ import 'package:gui/src/state/workspace_controller.dart';
 import 'package:gui/src/ui/screens/app_modals.dart';
 import 'package:gui/src/ui/screens/file_import.dart';
 
-const String kPkgAgent = 'com.noosalt.agent';
+const String kPkgAgent = 'sys.agent';
 
 class _DirectHttpOverrides extends HttpOverrides {}
 
@@ -253,7 +253,7 @@ class _StandaloneTestGateway implements ClientGateway {
       const VfsMountDto(
         mountPoint: '/data',
         readonly: false,
-        source: 'personal:/data/builtin:com.noosalt.agent',
+        source: 'personal:/data/builtin:sys.agent',
       ),
       const VfsMountDto(mountPoint: '/var', readonly: false, source: 'local:var'),
     ];
@@ -261,7 +261,7 @@ class _StandaloneTestGateway implements ClientGateway {
     return LaunchedProcessDto(
       pid: pid,
       kind: ProcessKindDto.gui,
-      appId: 'com.noosalt.agent',
+      appId: 'sys.agent',
       name: {'en': 'Agent'},
       scope: DomainKindDto.home,
       uiKit: true,
@@ -344,7 +344,7 @@ class _StandaloneTestGateway implements ClientGateway {
 void main() {
   group('Capability-gated HTTP proxy & standalone Plan 9 RPCs', () {
     test(
-      'LocalOriginServer /_noosalt/http/proxy enforces com.noosalt.net@1:http, rejects invalid schemes, and streams SSE',
+      'LocalOriginServer /_spacekernel/http/proxy enforces sys.net@1:http, rejects invalid schemes, and streams SSE',
       () async {
         await HttpOverrides.runZoned(() async {
           String? seenAuthHeader;
@@ -402,10 +402,10 @@ void main() {
 
           // 1. Valid streaming request forwards headers & streams SSE.
           final req = await client.postUrl(
-            Uri.parse('${server.origin}/_noosalt/http/proxy'),
+            Uri.parse('${server.origin}/_spacekernel/http/proxy'),
           );
           req.headers.set('Origin', server.origin);
-          req.headers.set('X-Noosalt-Token', server.rpcToken);
+          req.headers.set('X-SpaceKernel-Token', server.rpcToken);
           req.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
           req.write(
             jsonEncode({
@@ -428,10 +428,10 @@ void main() {
 
           // 2. Non-HTTP(S) scheme must be rejected.
           final badReq = await client.postUrl(
-            Uri.parse('${server.origin}/_noosalt/http/proxy'),
+            Uri.parse('${server.origin}/_spacekernel/http/proxy'),
           );
           badReq.headers.set('Origin', server.origin);
-          badReq.headers.set('X-Noosalt-Token', server.rpcToken);
+          badReq.headers.set('X-SpaceKernel-Token', server.rpcToken);
           badReq.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
           badReq.write(
             jsonEncode({
@@ -442,11 +442,11 @@ void main() {
           final badRes = await badReq.close();
           expect(badRes.statusCode, HttpStatus.badRequest);
 
-          // 3. Process WITHOUT com.noosalt.net@1:http must receive 403 Forbidden.
+          // 3. Process WITHOUT sys.net@1:http must receive 403 Forbidden.
           final unprivProc = LaunchedProcessDto(
             pid: BigInt.from(78),
             kind: ProcessKindDto.gui,
-            appId: 'com.noosalt.files',
+            appId: 'sys.files',
             name: {'en': 'Files'},
             scope: DomainKindDto.space,
             uiKit: true,
@@ -473,10 +473,10 @@ void main() {
           addTearDown(unprivServer.close);
 
           final forbiddenReq = await client.postUrl(
-            Uri.parse('${unprivServer.origin}/_noosalt/http/proxy'),
+            Uri.parse('${unprivServer.origin}/_spacekernel/http/proxy'),
           );
           forbiddenReq.headers.set('Origin', unprivServer.origin);
-          forbiddenReq.headers.set('X-Noosalt-Token', unprivServer.rpcToken);
+          forbiddenReq.headers.set('X-SpaceKernel-Token', unprivServer.rpcToken);
           forbiddenReq.headers.set(
             HttpHeaders.contentTypeHeader,
             'application/json',
@@ -540,7 +540,7 @@ void main() {
               headerSeen['origin'] = req.headers.value('origin');
               headerSeen['referer'] = req.headers.value('referer');
               headerSeen['proxy-authorization'] = req.headers.value('proxy-authorization');
-              headerSeen['x-noosalt-token'] = req.headers.value('x-noosalt-token');
+              headerSeen['x-spacekernel-token'] = req.headers.value('x-spacekernel-token');
               headerSeen['sec-fetch-site'] = req.headers.value('sec-fetch-site');
               headerSeen['authorization'] = req.headers.value('authorization');
               req.response.statusCode = HttpStatus.ok;
@@ -552,7 +552,7 @@ void main() {
               req.response.statusCode = HttpStatus.found;
               req.response.headers.set(
                 HttpHeaders.locationHeader,
-                'http://127.0.0.1:${targetLocalServerPortOwner.port}/_noosalt/rpc',
+                'http://127.0.0.1:${targetLocalServerPortOwner.port}/_spacekernel/rpc',
               );
               await req.response.close();
               return;
@@ -606,7 +606,7 @@ void main() {
             process: LaunchedProcessDto(
               pid: BigInt.from(703),
               kind: ProcessKindDto.gui,
-              appId: 'com.noosalt.files',
+              appId: 'sys.files',
               name: {'en': 'Files'},
               scope: DomainKindDto.space,
               uiKit: true,
@@ -636,10 +636,10 @@ void main() {
 
           Future<HttpClientResponse> postProxy(Map<String, Object?> payload) async {
             final r = await client.postUrl(
-              Uri.parse('${server.origin}/_noosalt/http/proxy'),
+              Uri.parse('${server.origin}/_spacekernel/http/proxy'),
             );
             r.headers.set('Origin', server.origin);
-            r.headers.set('X-Noosalt-Token', server.rpcToken);
+            r.headers.set('X-SpaceKernel-Token', server.rpcToken);
             r.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
             r.write(jsonEncode(payload));
             return r.close();
@@ -655,7 +655,7 @@ void main() {
               'Origin': 'http://evil.example',
               'Referer': 'http://evil.example/pwn',
               'Proxy-Authorization': 'Basic aaa',
-              'X-Noosalt-Token': 'leak',
+              'X-SpaceKernel-Token': 'leak',
               'Sec-Fetch-Site': 'same-origin',
             },
           });
@@ -666,13 +666,13 @@ void main() {
           expect(headerSeen['origin'], isNull);
           expect(headerSeen['referer'], isNull);
           expect(headerSeen['proxy-authorization'], isNull);
-          expect(headerSeen['x-noosalt-token'], isNull);
+          expect(headerSeen['x-spacekernel-token'], isNull);
           expect(headerSeen['sec-fetch-site'], isNull);
 
           // 2. Direct SSRF to active LocalOriginServer port and metadata IP must fail with 403.
           for (final blockedUrl in [
-            'http://127.0.0.1:${otherServer.port}/_noosalt/rpc',
-            'http://localhost:${server.port}/_noosalt/rpc',
+            'http://127.0.0.1:${otherServer.port}/_spacekernel/rpc',
+            'http://localhost:${server.port}/_spacekernel/rpc',
             'http://127.0.0.2:${otherServer.port}/',
             'http://169.254.169.254/latest/meta-data/',
           ]) {
@@ -872,10 +872,10 @@ void main() {
 
           Future<HttpClientResponse> postProxy(String url) async {
             final r = await client.postUrl(
-              Uri.parse('${server.origin}/_noosalt/http/proxy'),
+              Uri.parse('${server.origin}/_spacekernel/http/proxy'),
             );
             r.headers.set('Origin', server.origin);
-            r.headers.set('X-Noosalt-Token', server.rpcToken);
+            r.headers.set('X-SpaceKernel-Token', server.rpcToken);
             r.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
             r.write(jsonEncode({'url': url, 'method': 'GET'}));
             return r.close();
@@ -904,7 +904,7 @@ void main() {
 
           // 5. Active internal LocalOriginServer port is permanently hard-banned BEFORE policy callback!
           approvedPorts.add(server.port);
-          final selfRes = await postProxy('http://127.0.0.1:${server.port}/_noosalt/rpc');
+          final selfRes = await postProxy('http://127.0.0.1:${server.port}/_spacekernel/rpc');
           await selfRes.drain<void>();
           expect(selfRes.statusCode, HttpStatus.forbidden);
           expect(policyCallsForSelf, 0);

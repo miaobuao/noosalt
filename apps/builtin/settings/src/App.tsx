@@ -8,7 +8,7 @@ import {
   onMount,
 } from "solid-js";
 import {
-  getNoosalt,
+  getSpaceKernel,
   resolveWallpaperMedia,
   type HostNodeStatus,
   type HostPreferencesPatch,
@@ -19,8 +19,8 @@ import {
   type HostWallpaperFit,
   type ResolvedWallpaperMedia,
   type SpaceStatusSummary,
-} from "@noosalt/sdk";
-import { useLocale } from "@noosalt/sdk-solid";
+} from "@spacekernel/sdk";
+import { useLocale } from "@spacekernel/sdk-solid";
 import {
   CheckIcon,
   CopyIcon,
@@ -37,7 +37,7 @@ import {
   UserIcon,
   UsersIcon,
   cn,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import { getSettingsDict } from "./locales";
 
 type SectionId = "appearance" | "account" | "devices" | "spaces" | "storage";
@@ -100,7 +100,7 @@ function hardenPreviewVideo(el: HTMLVideoElement): void {
 }
 
 export function App() {
-  const api = getNoosalt();
+  const api = getSpaceKernel();
   const locale = useLocale();
   const dict = createMemo(() => getSettingsDict(locale()));
 

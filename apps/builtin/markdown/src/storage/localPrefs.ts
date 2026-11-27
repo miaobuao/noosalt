@@ -1,4 +1,4 @@
-import { createJsonPrefsStore, noosalt } from "@noosalt/sdk";
+import { createJsonPrefsStore, spacekernel } from "@spacekernel/sdk";
 
 const MARKDOWN_PREFS_PATH = "/var/markdown-prefs.json";
 
@@ -78,13 +78,13 @@ const markdownPrefsStore = createJsonPrefsStore<MarkdownPrefs>({
 });
 
 export async function loadMarkdownPrefs(): Promise<MarkdownPrefs> {
-  return markdownPrefsStore.load(noosalt);
+  return markdownPrefsStore.load(spacekernel);
 }
 
 export function createMarkdownPrefsSaver() {
   return {
     schedule(next: MarkdownPrefs) {
-      markdownPrefsStore.scheduleSave(noosalt, next);
+      markdownPrefsStore.scheduleSave(spacekernel, next);
     },
     dispose() {
       markdownPrefsStore.dispose();

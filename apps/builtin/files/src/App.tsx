@@ -1,13 +1,13 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
-  noosalt,
+  spacekernel,
   type SpaceStatusSummary,
   type VfsDirEntry,
   type VfsMountInfo,
   type VfsWritePolicy,
-} from "@noosalt/sdk";
-import { useLocale, useNoosaltMeta } from "@noosalt/sdk-solid";
+} from "@spacekernel/sdk";
+import { useLocale, useSpaceKernelMeta } from "@spacekernel/sdk-solid";
 import {
   EmptyState,
   FilePlusIcon,
@@ -28,7 +28,7 @@ import {
   XIcon,
   cn,
   matchFuzzyFields,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import { Breadcrumbs } from "./components/Breadcrumbs";
 import { ConflictModal } from "./components/ConflictModal";
 import {
@@ -129,7 +129,7 @@ const VOLUME_MOUNT_RE = /^\/spaces\/([0-9a-fA-F]{64})$/;
 
 export function App() {
   const locale = useLocale();
-  const meta = useNoosaltMeta();
+  const meta = useSpaceKernelMeta();
   const dict = createMemo(() => getFilesDict(locale()));
 
   const [mounts, setMounts] = createSignal<VfsMountInfo[]>([]);
@@ -458,7 +458,7 @@ export function App() {
           chunk.map(async (item) => {
             const full = joinPath(dirPath, item.name);
             try {
-              const tips = await noosalt.vfs.readTips(full);
+              const tips = await spacekernel.vfs.readTips(full);
               if (tips.length > 1) {
                 next.set(full, tips.length);
                 batchChanged = true;
@@ -488,8 +488,8 @@ export function App() {
     }
     try {
       const [list, st] = await Promise.all([
-        noosalt.vfs.readdir(target),
-        noosalt.vfs.stat(target).catch(() => null),
+        spacekernel.vfs.readdir(target),
+        spacekernel.vfs.stat(target).catch(() => null),
       ]);
       if (gen !== refreshDirGen) return;
       setEntries(list);
@@ -508,8 +508,8 @@ export function App() {
       setCwd(root);
       try {
         const [list, st] = await Promise.all([
-          noosalt.vfs.readdir(root),
-          noosalt.vfs.stat(root).catch(() => null),
+          spacekernel.vfs.readdir(root),
+          spacekernel.vfs.stat(root).catch(() => null),
         ]);
         if (gen !== refreshDirGen) return;
         setEntries(list);
@@ -527,9 +527,9 @@ export function App() {
 
   async function refreshVolumesAndPlaces() {
     const [liveMounts, liveSpaces, reconciledPlaces] = await Promise.all([
-      noosalt.vfs.mounts().catch(() => (mounts().length > 0 ? mounts() : meta().mounts || [])),
-      noosalt.spaces.list().catch(() => spaces()),
-      loadAndReconcilePlaces(noosalt.vfs).catch(() => placesDoc()),
+      spacekernel.vfs.mounts().catch(() => (mounts().length > 0 ? mounts() : meta().mounts || [])),
+      spacekernel.spaces.list().catch(() => spaces()),
+      loadAndReconcilePlaces(spacekernel.vfs).catch(() => placesDoc()),
     ]);
     setMounts(liveMounts);
     setSpaces(liveSpaces);
@@ -599,7 +599,7 @@ export function App() {
     if (!parsed) return;
     try {
       const pinned = isPinnedFolder(fullPath);
-      const updated = await mutatePlacesDocument(noosalt.vfs, (cur) =>
+      const updated = await mutatePlacesDocument(spacekernel.vfs, (cur) =>
         pinned
           ? removePinnedPlace(cur, parsed.spaceHex, parsed.relativePath)
           : upsertPinnedPlace(cur, {
@@ -616,7 +616,7 @@ export function App() {
 
   async function unpinPlace(pin: PinnedPlaceEntry) {
     try {
-      const updated = await mutatePlacesDocument(noosalt.vfs, (cur) =>
+      const updated = await mutatePlacesDocument(spacekernel.vfs, (cur) =>
         removePinnedPlace(cur, pin.spaceHex, pin.relativePath),
       );
       setPlacesDoc(updated);
@@ -642,7 +642,7 @@ export function App() {
       ? liveSpaces.find((s) => s.spaceHex.toLowerCase() === dstVol.spaceHex) ?? null
       : null;
     if (!sameVolume && (!srcSummary || !dstSummary)) {
-      liveSpaces = await noosalt.spaces.list().catch(() => liveSpaces);
+      liveSpaces = await spacekernel.spaces.list().catch(() => liveSpaces);
       setSpaces(liveSpaces);
       srcSummary = srcVol
         ? liveSpaces.find((s) => s.spaceHex.toLowerCase() === srcVol.spaceHex) ?? null
@@ -671,7 +671,7 @@ export function App() {
     const destPath = joinPath(targetDir, clip.name);
     let overwrite = false;
     try {
-      await noosalt.vfs.stat(destPath);
+      await spacekernel.vfs.stat(destPath);
       const ok = await showConfirm({
         title: dict().overwriteTitle(clip.name),
         body: dict().overwriteBody,
@@ -689,7 +689,7 @@ export function App() {
     setTransferStatus(dict().transferringTitle(clip.name));
     try {
       await transferCrossSpaceEntry({
-        vfs: noosalt.vfs,
+        vfs: spacekernel.vfs,
         mode: clip.mode,
         sourcePath: clip.sourcePath,
         targetDir,
@@ -718,7 +718,7 @@ export function App() {
 
   async function openWithSystem(fullPath: string, forceChooser = false) {
     try {
-      const res = await noosalt.sys.open(fullPath, {
+      const res = await spacekernel.sys.open(fullPath, {
         action: canWrite() ? "edit" : "view",
         forceChooser: !!forceChooser,
       });
@@ -736,7 +736,7 @@ export function App() {
 
   async function setFileAsWallpaper(fullPath: string) {
     try {
-      const res = await noosalt.sys.setWallpaper(fullPath);
+      const res = await spacekernel.sys.setWallpaper(fullPath);
       if (res.status === "applied") {
         setTransferStatus(dict().wallpaperUpdated);
         window.setTimeout(() => {
@@ -758,7 +758,7 @@ export function App() {
     if (!(await confirmOverwriteIfNeeded(name))) return;
     const fullPath = joinPath(cwd(), name);
     try {
-      await noosalt.vfs.writeText(fullPath, "");
+      await spacekernel.vfs.writeText(fullPath, "");
       await refreshDir();
     } catch (err) {
       await showError(err);
@@ -787,7 +787,7 @@ export function App() {
     }
     if (!name) return;
     try {
-      await noosalt.vfs.mkdir(joinPath(cwd(), name), {
+      await spacekernel.vfs.mkdir(joinPath(cwd(), name), {
         writePolicy: newFolderPolicy(),
       });
       await refreshDir();
@@ -806,7 +806,7 @@ export function App() {
     });
     if (!newName || newName === currentName) return;
     try {
-      await noosalt.vfs.rename(
+      await spacekernel.vfs.rename(
         fullPath,
         joinPath(parentPath(fullPath, spaceRoot()), newName),
       );
@@ -825,7 +825,7 @@ export function App() {
     });
     if (!ok) return;
     try {
-      await noosalt.vfs.remove(fullPath);
+      await spacekernel.vfs.remove(fullPath);
       await refreshDir();
     } catch (err) {
       await showError(err);
@@ -921,7 +921,7 @@ export function App() {
   async function importViaHost() {
     if (!canWrite()) return;
     try {
-      const picked = await noosalt.sys.pickFiles();
+      const picked = await spacekernel.sys.pickFiles();
       if (!Array.isArray(picked) || picked.length === 0) return;
       const targetDir = cwd();
       const targetLabel = labelForDir(targetDir);
@@ -1177,14 +1177,14 @@ export function App() {
     window.addEventListener("blur", resetDragState);
     document.addEventListener("visibilitychange", onVisibilityChange);
 
-    const offSpace = noosalt.onSpaceChange(() => {
+    const offSpace = spacekernel.onSpaceChange(() => {
       void refreshVolumesAndPlaces().then(() => refreshDir());
     });
-    const offSpacesList = noosalt.spaces.subscribe((nextSpaces) => {
+    const offSpacesList = spacekernel.spaces.subscribe((nextSpaces) => {
       setSpaces(nextSpaces);
       void refreshVolumesAndPlaces().then(() => refreshDir());
     });
-    const offHost = noosalt.onHostUpdate((nextMeta) => {
+    const offHost = spacekernel.onHostUpdate((nextMeta) => {
       if (mounts().length === 0 && Array.isArray(nextMeta.mounts) && nextMeta.mounts.length > 0) {
         setMounts(nextMeta.mounts);
       }
@@ -1207,7 +1207,7 @@ export function App() {
       prefsSaver.dispose();
     });
 
-    noosalt.ready().then(async (readyMeta) => {
+    spacekernel.ready().then(async (readyMeta) => {
       if (Array.isArray(readyMeta?.mounts)) {
         setMounts(readyMeta.mounts);
       }
@@ -1259,13 +1259,13 @@ export function App() {
             void unpinPlace(pin);
           }}
           onCreateSpace={() => {
-            void noosalt.host.openSecurityAction("create_space").catch(() => {});
+            void spacekernel.host.openSecurityAction("create_space").catch(() => {});
           }}
           onJoinSpace={() => {
-            void noosalt.host.openSecurityAction("join_space").catch(() => {});
+            void spacekernel.host.openSecurityAction("join_space").catch(() => {});
           }}
           onRemoveSpace={(vol) => {
-            void noosalt.host
+            void spacekernel.host
               .openSecurityAction("remove_space", { spaceHex: vol.spaceHex })
               .catch(() => {});
           }}

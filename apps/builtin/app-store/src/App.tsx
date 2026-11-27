@@ -10,14 +10,14 @@ import {
   CONTRACT_SURFACE_WORKBENCH,
   PKG_WORKBENCH,
   allLocalizedTextValues,
-  noosalt,
+  spacekernel,
   resolveLocalizedText,
   type BindingEntry,
   type PackageSummary,
   type SpaceStatusSummary,
   type VfsDirEntry,
-} from "@noosalt/sdk";
-import { useLocale } from "@noosalt/sdk-solid";
+} from "@spacekernel/sdk";
+import { useLocale } from "@spacekernel/sdk-solid";
 import {
   DownloadIcon,
   EmptyState,
@@ -33,7 +33,7 @@ import {
   XIcon,
   cn,
   matchFuzzyFields,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import {
   AppDetailModal,
   type WritableSpaceOption,
@@ -219,7 +219,7 @@ export function App() {
     discovered: PackageSummary[];
     writableHexes: string[];
   }> {
-    const mounts = await noosalt.vfs.mounts();
+    const mounts = await spacekernel.vfs.mounts();
     const spaceMounts = (mounts || []).filter((m) =>
       m.mountPoint.startsWith("/spaces/"),
     );
@@ -233,14 +233,14 @@ export function App() {
       }
       let entries: VfsDirEntry[] = [];
       try {
-        entries = await noosalt.vfs.readdir(mount.mountPoint);
+        entries = await spacekernel.vfs.readdir(mount.mountPoint);
       } catch {
         continue;
       }
       for (const entry of entries) {
         if (entry.kind !== "Directory") continue;
         try {
-          const summary = await noosalt.pkg.inspectSource(entry.name, {
+          const summary = await spacekernel.pkg.inspectSource(entry.name, {
             sourceSpaceHex,
           });
           discovered.push(summary);
@@ -256,10 +256,10 @@ export function App() {
     const gen = ++refreshGen;
     try {
       const [installed, scan, bd, spaceList] = await Promise.all([
-        noosalt.pkg.listInstalled(),
+        spacekernel.pkg.listInstalled(),
         discoverSourcePackages(),
-        noosalt.bindings.list(),
-        noosalt.spaces.list().catch(() => [] as SpaceStatusSummary[]),
+        spacekernel.bindings.list(),
+        spacekernel.spaces.list().catch(() => [] as SpaceStatusSummary[]),
       ]);
       if (gen !== refreshGen) return;
       if (spaceList.length > 0) {
@@ -281,7 +281,7 @@ export function App() {
       // Reconcile self-hosted /data/store-sync.json across devices without silent auto-installs
       // and strictly excluding privileged surface contracts.
       try {
-        const syncRes = await loadAndReconcileStoreSync(noosalt.vfs);
+        const syncRes = await loadAndReconcileStoreSync(spacekernel.vfs);
         if (gen !== refreshGen) return;
         const recon = computeCrossDeviceReconciliation({
           localInstalled: installed || [],
@@ -290,7 +290,7 @@ export function App() {
         });
         setRemoteOnlyKeys(recon.remoteOnlyKeys);
         if (recon.localBindingsToExport.length > 0) {
-          await mutateStoreSyncDocument(noosalt.vfs, (doc) => {
+          await mutateStoreSyncDocument(spacekernel.vfs, (doc) => {
             let next = doc;
             for (const b of recon.localBindingsToExport) {
               next = recordDefaultBindingInDoc(next, {
@@ -313,7 +313,7 @@ export function App() {
             let changed = false;
             for (const b of recon.bindingsToApply) {
               try {
-                await noosalt.bindings.set({
+                await spacekernel.bindings.set({
                   scope: "Global",
                   matchKind: b.matchKind,
                   key: b.matchKey,
@@ -328,14 +328,14 @@ export function App() {
             }
             for (const b of recon.bindingsToClear) {
               try {
-                await noosalt.bindings.clear("Global", b.matchKind, b.key);
+                await spacekernel.bindings.clear("Global", b.matchKind, b.key);
                 changed = true;
               } catch {
                 // Ignore already-cleared bindings.
               }
             }
             if (changed && gen === refreshGen) {
-              const updatedBindings = await noosalt.bindings.list();
+              const updatedBindings = await spacekernel.bindings.list();
               if (gen === refreshGen) {
                 setBindings(updatedBindings || []);
               }
@@ -374,7 +374,7 @@ export function App() {
     if (pending.length === 0 || busy()) return;
     await runAction(async () => {
       for (const pkg of pending) {
-        await noosalt.pkg.updateIfNotExpanded(
+        await spacekernel.pkg.updateIfNotExpanded(
           pkg.appId,
           pkg.sourceSpaceHex ? { sourceSpaceHex: pkg.sourceSpaceHex } : undefined,
         );
@@ -383,14 +383,14 @@ export function App() {
   }
 
   onMount(() => {
-    const offSpace = noosalt.onSpaceChange(() => {
+    const offSpace = spacekernel.onSpaceChange(() => {
       refreshAll().catch(() => {});
     });
-    const offSpaces = noosalt.spaces.subscribe((next) => {
+    const offSpaces = spacekernel.spaces.subscribe((next) => {
       setSpaces(next);
       refreshAll().catch(() => {});
     });
-    const offPkg = noosalt.onPackagesChange(() => {
+    const offPkg = spacekernel.onPackagesChange(() => {
       refreshAll().catch(() => {});
     });
 
@@ -419,7 +419,7 @@ export function App() {
       offPkg();
     });
 
-    noosalt.ready().then(() => {
+    spacekernel.ready().then(() => {
       refreshAll().catch(() => {});
     });
   });
@@ -433,7 +433,7 @@ export function App() {
     const dirName = segments[segments.length - 1] || pkg.appId;
     await runAction(async () => {
       setNoticeMsg(null);
-      await publishPackageBetweenSpaces(noosalt.vfs, {
+      await publishPackageBetweenSpaces(spacekernel.vfs, {
         sourceSpaceHex: pkg.sourceSpaceHex!,
         sourceDirName: dirName,
         targetSpaceHex,
@@ -457,11 +457,11 @@ export function App() {
         const pkg = catalog().find(
           (p) => p.appId === id && (p.sourceSpaceHex ?? null) === sourceSpaceHex,
         );
-        await noosalt.pkg.installFromSource(
+        await spacekernel.pkg.installFromSource(
           id,
           sourceSpaceHex ? { sourceSpaceHex } : undefined,
         );
-        await mutateStoreSyncDocument(noosalt.vfs, (doc) =>
+        await mutateStoreSyncDocument(spacekernel.vfs, (doc) =>
           recordInstalledInDoc(doc, {
             appId: id,
             sourceSpaceHex,
@@ -475,7 +475,7 @@ export function App() {
     },
     onUpdate: (id: string, sourceSpaceHex: string | null) => {
       void runAction(() =>
-        noosalt.pkg.updateIfNotExpanded(
+        spacekernel.pkg.updateIfNotExpanded(
           id,
           sourceSpaceHex ? { sourceSpaceHex } : undefined,
         ),
@@ -483,11 +483,11 @@ export function App() {
     },
     onUninstall: (id: string, sourceSpaceHex: string | null) => {
       void runAction(async () => {
-        await noosalt.pkg.uninstall(
+        await spacekernel.pkg.uninstall(
           id,
           sourceSpaceHex ? { sourceSpaceHex } : undefined,
         );
-        await mutateStoreSyncDocument(noosalt.vfs, (doc) =>
+        await mutateStoreSyncDocument(spacekernel.vfs, (doc) =>
           recordUninstalledInDoc(doc, id, sourceSpaceHex),
         ).catch(() => {});
       });
@@ -828,9 +828,9 @@ export function App() {
           onClear={(scope, matchKind, key) => {
             if (isPrivilegedContractBinding(matchKind, key)) return;
             void runAction(async () => {
-              await noosalt.bindings.clear(scope, matchKind, key);
+              await spacekernel.bindings.clear(scope, matchKind, key);
               if (scope === "Global") {
-                await mutateStoreSyncDocument(noosalt.vfs, (doc) =>
+                await mutateStoreSyncDocument(spacekernel.vfs, (doc) =>
                   recordDefaultClearedInDoc(doc, matchKind, key),
                 ).catch(() => {});
               }

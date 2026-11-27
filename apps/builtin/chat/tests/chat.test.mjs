@@ -383,7 +383,7 @@ test("pure user-space chatStore manages Space channels, child-domain DMs/groups,
   let childSeq = 1;
 
   const domainsConn = {
-    serviceId: "com.noosalt.domains@1",
+    serviceId: "sys.domains@1",
     connectionId: "dom-1",
     onEvent: () => () => {},
     close: async () => {},
@@ -602,7 +602,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
     async writeChunk(sessionId, offset, data, opts) {
       if (opts?.signal?.aborted) {
         const err = new Error("operation cancelled");
-        err.name = "NoosaltError";
+        err.name = "SpaceKernelError";
         err.code = "Cancelled";
         throw err;
       }
@@ -668,7 +668,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
     async writeSaveAsChunk(sessionId, offset, data, opts) {
       if (opts?.signal?.aborted) {
         const err = new Error("operation cancelled");
-        err.name = "NoosaltError";
+        err.name = "SpaceKernelError";
         err.code = "Cancelled";
         throw err;
       }
@@ -819,7 +819,7 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
   vfs.dirs.add(childMount);
 
   const domainsConn = {
-    serviceId: "com.noosalt.domains@1",
+    serviceId: "sys.domains@1",
     connectionId: "dom-sec",
     onEvent: () => () => {},
     close: async () => {},
@@ -831,7 +831,7 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
               domainHex: childHex,
               parentDomainHex: spaceHex,
               label: "Sec DM",
-              appTag: "com.noosalt.chat",
+              appTag: "sys.chat",
               members: [
                 { userHex: alice, role: "owner" },
                 { userHex: bob, role: "editor" },
@@ -1090,7 +1090,7 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
     JSON.stringify({ schema_version: 1, conversationId: `priv:${dmHex}`, kind: "PrivateGroup", title: "DM", createdAtMs: 10 }),
   );
   const domainsConn = {
-    serviceId: "com.noosalt.domains@1",
+    serviceId: "sys.domains@1",
     connectionId: "dom-w4d",
     onEvent: () => () => {},
     close: async () => {},
@@ -1103,7 +1103,7 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
               parentDomainHex: spaceHex,
               ownerHex: alice,
               label: "Team",
-              appTag: "com.noosalt.chat",
+              appTag: "sys.chat",
               members: [
                 { userHex: alice, role: "owner" },
                 { userHex: bob, role: "editor" },
@@ -1115,7 +1115,7 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
               parentDomainHex: spaceHex,
               ownerHex: alice,
               label: "Direct Message",
-              appTag: "com.noosalt.chat",
+              appTag: "sys.chat",
               members: [
                 { userHex: alice, role: "owner" },
                 { userHex: bob, role: "editor" },
@@ -1492,7 +1492,7 @@ test("lazy default channel materialization uses localized title once and never o
   const spaceHex = "22".repeat(32);
   const vfs = createMemoryChatVfs(alice);
   const domainsConn = {
-    serviceId: "com.noosalt.domains@1",
+    serviceId: "sys.domains@1",
     connectionId: "dom-locale",
     onEvent: () => () => {},
     close: async () => {},

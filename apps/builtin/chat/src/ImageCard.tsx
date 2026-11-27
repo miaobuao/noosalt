@@ -1,5 +1,5 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { DownloadIcon, ImageIcon, RefreshCwIcon, XIcon } from "@noosalt/ui";
+import { DownloadIcon, ImageIcon, RefreshCwIcon, XIcon } from "@spacekernel/ui";
 import {
   MAX_INLINE_IMAGE_BYTES,
   computeBubbleImageBox,
@@ -9,8 +9,8 @@ import {
   parseImageDimensionsFromBytes,
   toBlobBuffer,
   type ImageMeta,
-} from "@noosalt/media-viewer";
-import { LivePhotoGlyph } from "@noosalt/media-viewer/solid";
+} from "@spacekernel/media-viewer";
+import { LivePhotoGlyph } from "@spacekernel/media-viewer/solid";
 import { formatByteSize } from "./chatModel";
 
 export interface ImageCardLabels {

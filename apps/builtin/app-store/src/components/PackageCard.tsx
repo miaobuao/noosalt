@@ -3,15 +3,15 @@ import {
   CONTRACT_SURFACE_WORKBENCH,
   resolveLocalizedText,
   type PackageSummary,
-} from "@noosalt/sdk";
-import { useLocale } from "@noosalt/sdk-solid";
+} from "@spacekernel/sdk";
+import { useLocale } from "@spacekernel/sdk-solid";
 import {
   AppIcon,
   NsButton,
   NsIconButton,
   TrashIcon,
   buildHighlightSegments,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type { StoreDict } from "../locales";
 
 export interface PackageCardProps {

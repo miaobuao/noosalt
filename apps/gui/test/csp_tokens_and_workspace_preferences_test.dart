@@ -171,7 +171,7 @@ class _RegressionFakeGateway implements ClientGateway {
     return LaunchedProcessDto(
       pid: pid,
       kind: ProcessKindDto.gui,
-      appId: 'com.noosalt.workbench',
+      appId: 'sys.workbench',
       name: {'en': 'Workbench'},
       scope: DomainKindDto.home,
       uiKit: true,
@@ -182,7 +182,7 @@ class _RegressionFakeGateway implements ClientGateway {
       entryHtml: '<html></html>',
       appFiles: const [],
       mounts: const [],
-      capabilities: const ['com.noosalt.wm@1', 'com.noosalt.compositor@1'],
+      capabilities: const ['sys.wm@1', 'sys.compositor@1'],
       httpHosts: const [],
     );
   }
@@ -382,7 +382,7 @@ void main() {
         expect(resp.headers[HttpHeaders.setCookieHeader], isNull);
 
         // Minimal bootstrap tags precede malicious content via single-use stage-2 SDK secret.
-        final sdkIdx = body.indexOf('/s/${server.sdkBootSecret}/noosalt.js');
+        final sdkIdx = body.indexOf('/s/${server.sdkBootSecret}/spacekernel.js');
         final pwnIdx = body.indexOf('window.pwned');
         expect(sdkIdx, greaterThan(-1));
         expect(sdkIdx, lessThan(pwnIdx));

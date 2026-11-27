@@ -1,12 +1,12 @@
 import { Show, createMemo, createSignal } from "solid-js";
-import { XIcon } from "@noosalt/ui";
+import { XIcon } from "@spacekernel/ui";
 import {
   formatAspectRatioLabel,
   formatMediaBytes,
   getFileFormatLabel,
   type ExifMetadata,
   type ImageHistogram,
-} from "@noosalt/media-viewer";
+} from "@spacekernel/media-viewer";
 import type { MediaViewerDict } from "./locales";
 
 type HistogramChannel = "rgb" | "luma" | "r" | "g" | "b";

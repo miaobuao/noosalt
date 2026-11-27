@@ -774,7 +774,7 @@ impl KeyPort for InMemoryKey {
                 } => {
                     let next_epoch = epoch.saturating_add(1);
                     let rotated = Zeroizing::new(domain_separated_hash(
-                        b"noosalt/in-memory-key-rotated/v1",
+                        b"spacekernel/in-memory-key-rotated/v1",
                         &[seed_commitment, &next_epoch.to_be_bytes()],
                     ));
                     (
@@ -802,14 +802,14 @@ impl KeyPort for InMemoryKey {
             let next = match &*guard {
                 InMemoryKeyState::Initial(seed) => InMemoryKeyState::Wiped {
                     seed_commitment: domain_separated_hash(
-                        b"noosalt/in-memory-key-wipe/v1",
+                        b"spacekernel/in-memory-key-wipe/v1",
                         &[&**seed],
                     ),
                     epoch: 0,
                 },
                 InMemoryKeyState::Active { key, epoch } => InMemoryKeyState::Wiped {
                     seed_commitment: domain_separated_hash(
-                        b"noosalt/in-memory-key-wipe/v1",
+                        b"spacekernel/in-memory-key-wipe/v1",
                         &[&**key],
                     ),
                     epoch: *epoch,

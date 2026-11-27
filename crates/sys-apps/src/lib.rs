@@ -153,24 +153,24 @@ mod tests {
     #[test]
     fn bundles_sdk_and_eleven_multifile_system_apps() {
         let index = system_asset_index();
-        assert!(index.iter().any(|m| m.path == "/sdk/noosalt.js"));
+        assert!(index.iter().any(|m| m.path == "/sdk/spacekernel.js"));
         assert!(index.iter().any(|m| m.path == "/sdk/loader.js"));
         assert!(index.iter().any(|m| m.path == "/sdk/ui.css"));
 
         let app_index = system_app_index();
         assert_eq!(app_index.len(), 11);
         for app in [
-            "com.noosalt.workbench",
-            "com.noosalt.files",
-            "com.noosalt.chat",
-            "com.noosalt.markdown",
-            "com.noosalt.text-editor",
-            "com.noosalt.media-viewer",
-            "com.noosalt.members",
-            "com.noosalt.app-store",
-            "com.noosalt.terminal",
-            "com.noosalt.agent",
-            "com.noosalt.settings",
+            "sys.workbench",
+            "sys.files",
+            "sys.chat",
+            "sys.markdown",
+            "sys.text-editor",
+            "sys.media-viewer",
+            "sys.members",
+            "sys.app-store",
+            "sys.terminal",
+            "sys.agent",
+            "sys.settings",
         ] {
             let tree_hash = system_app_tree_hash(app).expect("precomputed tree hash");
             assert_eq!(tree_hash.len(), 64, "invalid tree hash len for {app}");
@@ -184,22 +184,21 @@ mod tests {
             );
         }
         assert!(
-            read_system_asset("/sys/apps/com.noosalt.agent/skills/noosalt-architecture/SKILL.md")
+            read_system_asset("/sys/apps/sys.agent/skills/spacekernel-architecture/SKILL.md")
                 .is_some(),
-            "missing bundled agent skill noosalt-architecture"
+            "missing bundled agent skill spacekernel-architecture"
         );
         assert!(
-            read_system_asset("/sys/apps/com.noosalt.agent/skills/agent-extensions/SKILL.md")
-                .is_some(),
+            read_system_asset("/sys/apps/sys.agent/skills/agent-extensions/SKILL.md").is_some(),
             "missing bundled agent skill agent-extensions"
         );
         assert!(
-            read_system_asset("/sys/apps/com.noosalt.agent/skills/mcp-usage/SKILL.md").is_some(),
+            read_system_asset("/sys/apps/sys.agent/skills/mcp-usage/SKILL.md").is_some(),
             "missing bundled agent skill mcp-usage"
         );
         assert!(
             !index.iter().any(|m| m.path.starts_with("/skills/")),
-            "skills must live under /apps/com.noosalt.agent/skills, not global /sys/skills"
+            "skills must live under /apps/sys.agent/skills, not global /sys/skills"
         );
     }
 }

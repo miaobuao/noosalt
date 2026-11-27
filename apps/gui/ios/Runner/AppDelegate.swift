@@ -15,14 +15,14 @@ private func parseStrictLocalhostPort(_ url: URL) -> Int? {
   return port
 }
 
-final class NoosaltWebViewPlugin: NSObject, WKNavigationDelegate {
+final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
   private let channel: FlutterMethodChannel
   private var views: [String: WKWebView] = [:]
   private var stagePorts: [String: Int] = [:]
   private var childPorts: [String: Set<Int>] = [:]
 
   init(messenger: FlutterBinaryMessenger) {
-    self.channel = FlutterMethodChannel(name: "noosalt_webview", binaryMessenger: messenger)
+    self.channel = FlutterMethodChannel(name: "spacekernel_webview", binaryMessenger: messenger)
     super.init()
     self.channel.setMethodCallHandler { [weak self] call, result in
       self?.handle(call, result: result)
@@ -203,7 +203,7 @@ final class NoosaltWebViewPlugin: NSObject, WKNavigationDelegate {
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
-  private var webViewPlugin: NoosaltWebViewPlugin?
+  private var webViewPlugin: SpaceWebViewPlugin?
 
   override func application(
     _ application: UIApplication,
@@ -214,8 +214,8 @@ final class NoosaltWebViewPlugin: NSObject, WKNavigationDelegate {
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
-    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "NoosaltWebViewPlugin") {
-      self.webViewPlugin = NoosaltWebViewPlugin(messenger: registrar.messenger())
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "SpaceWebViewPlugin") {
+      self.webViewPlugin = SpaceWebViewPlugin(messenger: registrar.messenger())
     }
   }
 }

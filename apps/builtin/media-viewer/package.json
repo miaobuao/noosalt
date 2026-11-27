@@ -1,10 +1,10 @@
 {
-  "name": "com.noosalt.media-viewer",
+  "name": "sys.media-viewer",
   "version": "0.1.0",
   "description": "Least-privilege image and video viewer with gesture zoom, rotation, flip, and studio backdrops",
   "private": true,
   "type": "module",
-  "noosalt": {
+  "spaceApp": {
     "schemaVersion": 1,
     "displayName": {
       "en": "Media Viewer",
@@ -25,10 +25,10 @@
         "launchType": "specified",
         "capabilities": [
           {
-            "id": "com.noosalt.intent@1:save_as"
+            "id": "sys.intent@1:save_as"
           },
           {
-            "id": "com.noosalt.intent@1:set_wallpaper"
+            "id": "sys.intent@1:set_wallpaper"
           }
         ],
         "triggers": [
@@ -68,10 +68,10 @@
     ]
   },
   "dependencies": {
-    "@noosalt/media-viewer": "workspace:*",
-    "@noosalt/sdk": "workspace:*",
-    "@noosalt/sdk-solid": "workspace:*",
-    "@noosalt/ui": "workspace:*",
+    "@spacekernel/media-viewer": "workspace:*",
+    "@spacekernel/sdk": "workspace:*",
+    "@spacekernel/sdk-solid": "workspace:*",
+    "@spacekernel/ui": "workspace:*",
     "solid-js": "1.9.20"
   },
   "scripts": {

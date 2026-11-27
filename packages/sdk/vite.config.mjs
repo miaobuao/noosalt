@@ -13,7 +13,7 @@ export default ({ mode }) => {
       ? []
       : [
           {
-            name: "noosalt-sdk-ui-css",
+            name: "spacekernel-sdk-ui-css",
             closeBundle() {
               fs.copyFileSync(
                 path.join(__dirname, "src/ui.css"),
@@ -29,9 +29,9 @@ export default ({ mode }) => {
       minify: true,
       lib: {
         entry: path.join(__dirname, isLoader ? "src/loader.ts" : "src/runtime.ts"),
-        name: isLoader ? "NoosaltBundleLoader" : "NoosaltSdk",
+        name: isLoader ? "SpaceKernelBundleLoader" : "SpaceKernelSdk",
         formats: ["iife"],
-        fileName: () => (isLoader ? "loader.js" : "noosalt.js"),
+        fileName: () => (isLoader ? "loader.js" : "spacekernel.js"),
       },
     },
   };

@@ -139,7 +139,7 @@ mod native {
             static SEQ: AtomicU64 = AtomicU64::new(1);
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "noosalt-perf-bench-{tag}-{}-{n}",
+                "spacekernel-perf-bench-{tag}-{}-{n}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&path);
@@ -175,7 +175,7 @@ mod native {
     }
 
     fn make_compressible_buf(len: usize) -> Vec<u8> {
-        let line = b"noosalt structured telemetry record payload alpha=42 beta=99 status=ok\n";
+        let line = b"spacekernel structured telemetry record payload alpha=42 beta=99 status=ok\n";
         let mut out = Vec::with_capacity(len);
         while out.len() < len {
             let rem = len - out.len();
@@ -187,7 +187,7 @@ mod native {
     fn bench_crypto_and_blob(rows: &mut Vec<BenchRow>) {
         // 1. Ed25519 sign throughput
         let signer = SigningKeyPair::from_seed([7; 32]);
-        let msg = b"noosalt-benchmark-payload-message-32b";
+        let msg = b"spacekernel-benchmark-payload-message-32b";
         let sign_iters = 2_000u64;
         let t0 = Instant::now();
         for _ in 0..sign_iters {

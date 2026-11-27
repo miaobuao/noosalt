@@ -1,4 +1,4 @@
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import type { SessionStorageMode } from "./domain/types.ts";
 import { createKernel, type Kernel } from "./kernel/kernel.ts";
 import { agentLoopPlugin } from "./plugins/core/agentLoopPlugin.ts";
@@ -30,7 +30,7 @@ import { createShellToolsPlugin } from "./plugins/tools/workspace/shell/shellToo
 import { createLiveStreamPlugin } from "./runtime/liveStreamHub.ts";
 
 export interface BootstrapAgentOptions {
-  api: Pick<NoosaltApi, "vfs" | "http" | "shell">;
+  api: Pick<SpaceKernelApi, "vfs" | "http" | "shell">;
   initialStorageMode?: SessionStorageMode;
   initialCodemodeMode?: CodemodeMode;
   maxConcurrentBackground?: number;

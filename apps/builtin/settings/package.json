@@ -1,16 +1,16 @@
 {
-  "name": "com.noosalt.settings",
+  "name": "sys.settings",
   "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "System preferences, appearance, devices, spaces, and storage overview",
   "dependencies": {
-    "@noosalt/sdk": "workspace:*",
-    "@noosalt/sdk-solid": "workspace:*",
-    "@noosalt/ui": "workspace:*",
+    "@spacekernel/sdk": "workspace:*",
+    "@spacekernel/sdk-solid": "workspace:*",
+    "@spacekernel/ui": "workspace:*",
     "solid-js": "1.9.20"
   },
-  "noosalt": {
+  "spaceApp": {
     "schemaVersion": 1,
     "displayName": {
       "en": "Settings",
@@ -32,42 +32,42 @@
         "exported": true,
         "capabilities": [
           {
-            "id": "com.noosalt.host.preferences@1:read",
+            "id": "sys.host.preferences@1:read",
             "reason": {
               "en": "Display client appearance, language, display scale, and wallpaper preferences",
               "zh": "展示客户端外观、语言、缩放与壁纸偏好"
             }
           },
           {
-            "id": "com.noosalt.host.preferences@1:write",
+            "id": "sys.host.preferences@1:write",
             "reason": {
               "en": "Update client appearance, language, display scale, and wallpaper preferences",
               "zh": "更新客户端外观、语言、缩放与壁纸偏好"
             }
           },
           {
-            "id": "com.noosalt.host.node@1:read",
+            "id": "sys.host.node@1:read",
             "reason": {
               "en": "Display account overview, paired devices, and local node details",
               "zh": "展示账号概览、已配对设备与本地节点信息"
             }
           },
           {
-            "id": "com.noosalt.host.security@1:invoke",
+            "id": "sys.host.security@1:invoke",
             "reason": {
               "en": "Open trusted host dialogs for pairing, spaces, and account management",
               "zh": "打开受信任宿主弹窗以管理设备配对、空间与账号"
             }
           },
           {
-            "id": "com.noosalt.spaces@1:read",
+            "id": "sys.spaces@1:read",
             "reason": {
               "en": "Display joined Spaces and trust boundaries",
               "zh": "展示已加入的空间及其信任边界"
             }
           },
           {
-            "id": "com.noosalt.intent@1:pick_files"
+            "id": "sys.intent@1:pick_files"
           }
         ]
       }

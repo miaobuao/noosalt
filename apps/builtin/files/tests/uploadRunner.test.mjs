@@ -19,7 +19,7 @@ function createMemoryStreamingVfs({ maxChunkBytes = 4, chunkBytesHint = 3, failA
     async mkdir(path) {
       if (dirs.has(path)) {
         const err = new Error("AlreadyExists");
-        err.name = "NoosaltError";
+        err.name = "SpaceKernelError";
         err.code = "AlreadyExists";
         throw err;
       }
@@ -54,7 +54,7 @@ function createMemoryStreamingVfs({ maxChunkBytes = 4, chunkBytesHint = 3, failA
     async writeChunk(sessionId, offset, data, opts) {
       if (opts?.signal?.aborted) {
         const err = new Error("operation cancelled");
-        err.name = "NoosaltError";
+        err.name = "SpaceKernelError";
         err.code = "Cancelled";
         throw err;
       }

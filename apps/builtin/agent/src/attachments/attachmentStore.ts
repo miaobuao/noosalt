@@ -1,6 +1,6 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import mime from "mime/lite";
 import type { SessionStorageMode } from "../domain/types.ts";
 
@@ -247,7 +247,7 @@ export async function normalizeImageBytesIfNeeded(
 }
 
 export async function stageAttachmentToVfs(
-  vfs: Pick<NoosaltApi["vfs"], "mkdir" | "writeBytes">,
+  vfs: Pick<SpaceKernelApi["vfs"], "mkdir" | "writeBytes">,
   opts: {
     storageMode: SessionStorageMode;
     sessionId: string;

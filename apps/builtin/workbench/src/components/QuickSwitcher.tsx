@@ -5,9 +5,9 @@ import {
   type InstanceRecord,
   type PackageSummary,
   type SpaceStatusSummary,
-} from "@noosalt/sdk";
-import { useLocale } from "@noosalt/sdk-solid";
-import { AppIcon, SearchIcon, matchFuzzyFields, cn } from "@noosalt/ui";
+} from "@spacekernel/sdk";
+import { useLocale } from "@spacekernel/sdk-solid";
+import { AppIcon, SearchIcon, matchFuzzyFields, cn } from "@spacekernel/ui";
 import type { WorkbenchDict } from "../locales";
 
 export interface QuickSwitcherProps {
@@ -112,9 +112,9 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
       const seen = new Set<string>();
       for (const app of props.spaceAppsByDomain[space.spaceHex] ?? []) {
         if (
-          app.appId === "com.noosalt.workbench" ||
+          app.appId === "sys.workbench" ||
           app.scope === "home" ||
-          (space.isPersonal && app.appId === "com.noosalt.members") ||
+          (space.isPersonal && app.appId === "sys.members") ||
           seen.has(app.appId)
         ) {
           continue;

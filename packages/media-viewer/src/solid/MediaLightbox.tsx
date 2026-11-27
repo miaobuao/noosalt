@@ -11,7 +11,7 @@ import {
   XIcon,
   ZoomInIcon,
   ZoomOutIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import {
   computeViewerZoomPlan,
   formatMediaBytes,

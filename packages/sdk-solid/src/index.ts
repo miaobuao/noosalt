@@ -1,8 +1,8 @@
 import { createSignal, onCleanup, type Accessor } from "solid-js";
-import { getNoosalt, type AppEnv, type SessionMeta } from "@noosalt/sdk";
+import { getSpaceKernel, type AppEnv, type SessionMeta } from "@spacekernel/sdk";
 
-export function useNoosaltMeta(): Accessor<SessionMeta> {
-  const api = getNoosalt();
+export function useSpaceKernelMeta(): Accessor<SessionMeta> {
+  const api = getSpaceKernel();
   const [meta, setMeta] = createSignal<SessionMeta>(api.info());
   const off = api.onEnvChange((next) => {
     setMeta(next);
@@ -11,12 +11,12 @@ export function useNoosaltMeta(): Accessor<SessionMeta> {
   return meta;
 }
 
-export function useNoosaltEnv(): Accessor<AppEnv> {
-  const meta = useNoosaltMeta();
+export function useSpaceKernelEnv(): Accessor<AppEnv> {
+  const meta = useSpaceKernelMeta();
   return () => meta().env;
 }
 
 export function useLocale(): Accessor<"zh" | "en"> {
-  const env = useNoosaltEnv();
+  const env = useSpaceKernelEnv();
   return () => (String(env().locale || "en").startsWith("zh") ? "zh" : "en");
 }

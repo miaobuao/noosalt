@@ -1,6 +1,6 @@
 import { For, createMemo } from "solid-js";
-import type { VfsDirEntry } from "@noosalt/sdk";
-import { resolveMediaSpec } from "@noosalt/media-viewer";
+import type { VfsDirEntry } from "@spacekernel/sdk";
+import { resolveMediaSpec } from "@spacekernel/media-viewer";
 import {
   NsDropdownMenu,
   NsDropdownMenuContent,
@@ -8,7 +8,7 @@ import {
   NsDropdownMenuSeparator,
   NsDropdownMenuTrigger,
   cn,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type { FilesDict } from "../locales";
 import type { TransferMode } from "../transfer/crossSpaceTransfer";
 

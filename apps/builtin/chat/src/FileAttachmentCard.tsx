@@ -1,10 +1,10 @@
 import { Show, createMemo } from "solid-js";
-import { DownloadIcon, EyeIcon, FileTypeIcon, XIcon } from "@noosalt/ui";
+import { DownloadIcon, EyeIcon, FileTypeIcon, XIcon } from "@spacekernel/ui";
 import {
   classifyFileCategory,
   getFileFormatLabel,
   isInlinePreviewableFile,
-} from "@noosalt/media-viewer";
+} from "@spacekernel/media-viewer";
 import { formatByteSize } from "./chatModel";
 
 export interface FileAttachmentCardLabels {

@@ -1,5 +1,5 @@
 import { Show } from "solid-js";
-import { UploadIcon } from "@noosalt/ui";
+import { UploadIcon } from "@spacekernel/ui";
 import type { FilesDict } from "../locales";
 
 export interface DropOverlayProps {

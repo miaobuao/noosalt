@@ -11,8 +11,8 @@ use zeroize::Zeroizing;
 
 use crate::error::KernelError;
 
-const PURPOSE_USER_CONTROL: &[u8] = b"noosalt/user-control/v1";
-const PURPOSE_PEER_HANDSHAKE: &[u8] = b"noosalt/peer-handshake/v1";
+const PURPOSE_USER_CONTROL: &[u8] = b"spacekernel/user-control/v1";
+const PURPOSE_PEER_HANDSHAKE: &[u8] = b"spacekernel/peer-handshake/v1";
 
 #[derive(Clone, Debug)]
 pub struct UserIdentity {
@@ -49,7 +49,7 @@ impl DeviceIdentity {
         let signing_key = SigningKeyPair::from_seed(seed);
         let device_id = DeviceId::from_bytes(signing_key.verifying_bytes());
         let hpke_seed = Zeroizing::new(domain_separated_hash(
-            b"noosalt/device-hpke-seed/v1",
+            b"spacekernel/device-hpke-seed/v1",
             &[&seed],
         ));
         let hpke_key = HpkeKeyPair::from_seed(*hpke_seed);

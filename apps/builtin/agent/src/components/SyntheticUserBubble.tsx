@@ -11,7 +11,7 @@ import {
   NsCollapsibleContent,
   NsCollapsibleTrigger,
   SparklesIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type { AgentMessages } from "../locales";
 import type { PresentedUserItem } from "../threads/syntheticBlocks";
 import { MarkdownView } from "./MarkdownView";

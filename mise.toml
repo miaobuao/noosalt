@@ -17,6 +17,10 @@ java = "temurin-21.0.13+9.0.LTS"
 "npm:oxlint" = "1.94.0"
 "cargo:kani-verifier" = "0.68.0"
 
+[tasks.sync-brand]
+description = "Sync commercial brand metadata from brand.json into generated host shell & platform metadata"
+run = "node tool/sync_brand.mjs"
+
 [tasks.gen-icons]
 description = "Generate all platform icons from apps/gui/assets/brand/logo.svg"
 run = "node apps/gui/tool/generate_icons.mjs"

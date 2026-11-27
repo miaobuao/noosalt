@@ -204,7 +204,7 @@ fn capability_mutual_exclusion_exhaustive_subset_matrix() {
         CAP_SPACES_MOUNT_FILES,
         CAP_SPACES_MOUNT_APPS,
         CAP_SPACES_MOUNT_OWN_DATA,
-        "com.noosalt.wm@1",
+        "sys.wm@1",
     ];
     for mask in 0u8..(1u8 << all_caps.len()) {
         let mut set = BTreeSet::new();

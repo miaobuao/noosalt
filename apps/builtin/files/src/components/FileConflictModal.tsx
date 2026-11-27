@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import { noosalt } from "@noosalt/sdk";
+import { spacekernel } from "@spacekernel/sdk";
 import {
   AlertTriangleIcon,
   CheckCircleIcon,
@@ -9,7 +9,7 @@ import {
   NsIconButton,
   XIcon,
   cn,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import {
   computeLineDiff,
   loadConflictTips,
@@ -71,7 +71,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
     setTab("diff");
     setMergeDirty(false);
 
-    loadConflictTips(noosalt.vfs, t.fullPath)
+    loadConflictTips(spacekernel.vfs, t.fullPath)
       .then((loaded) => {
         if (cancelled) return;
         setTips(loaded);
@@ -348,7 +348,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
                           const chosen = leftTip();
                           if (!chosen) return;
                           void runResolution(() =>
-                            resolveKeepVersion(noosalt.vfs, t().fullPath, allHexes(), chosen.versionHex),
+                            resolveKeepVersion(spacekernel.vfs, t().fullPath, allHexes(), chosen.versionHex),
                           );
                         }}
                       >
@@ -362,7 +362,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
                           const chosen = rightTip();
                           if (!chosen) return;
                           void runResolution(() =>
-                            resolveKeepVersion(noosalt.vfs, t().fullPath, allHexes(), chosen.versionHex),
+                            resolveKeepVersion(spacekernel.vfs, t().fullPath, allHexes(), chosen.versionHex),
                           );
                         }}
                       >
@@ -378,7 +378,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
                           if (!primary || !secondary || primary.versionHex === secondary.versionHex) return;
                           void runResolution(() =>
                             resolveSaveBoth(
-                              noosalt.vfs,
+                              spacekernel.vfs,
                               t().fullPath,
                               allHexes(),
                               primary.versionHex,
@@ -402,7 +402,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
                             return;
                           }
                           void runResolution(() =>
-                            resolveManualMergeText(noosalt.vfs, t().fullPath, allHexes(), mergedText()),
+                            resolveManualMergeText(spacekernel.vfs, t().fullPath, allHexes(), mergedText()),
                           );
                         }}
                       >

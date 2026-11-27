@@ -210,7 +210,7 @@ fn make_object_with_blob(
 ) -> SignedRecordV1 {
     let payload = RecordPayloadV1::External(blob.clone());
     let genesis = ObjectGenesisV1 {
-        type_id: TypeId::new("com.noosalt.blobtest").expect("type id"),
+        type_id: TypeId::new("sys.blobtest").expect("type id"),
         creator_user: dev.user_id(),
         dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dag"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
@@ -533,7 +533,7 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
         let tree_blob = BlobRef::from_tree(dom, root_ref.clone()).expect("tree blob");
         let no_comp_payload = RecordPayloadV1::External(tree_blob.clone());
         let no_comp_genesis = ObjectGenesisV1 {
-            type_id: TypeId::new("com.noosalt.blobtest").expect("type id"),
+            type_id: TypeId::new("sys.blobtest").expect("type id"),
             creator_user: dev.user_id(),
             dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dag"),
             write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),

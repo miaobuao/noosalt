@@ -25,7 +25,7 @@ use node_substrate::hal::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
-const APPLICATION_ID: u32 = 0x4E53_4C55; // "NSLU" (Noosalt Substrate v1)
+const APPLICATION_ID: u32 = 0x5350_4B4E; // "SPKN" (Space Kernel Substrate v1)
 const SCHEMA_USER_VERSION: u32 = 1;
 
 fn ns_parts(ns: KvNamespace) -> (u8, u8) {
@@ -1044,7 +1044,7 @@ mod tests {
 
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let dir = std::env::temp_dir().join(format!(
-            "noosalt-sqlite-perms-{}-{}",
+            "spacekernel-sqlite-perms-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));

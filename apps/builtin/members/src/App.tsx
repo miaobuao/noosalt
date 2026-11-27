@@ -2,22 +2,22 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
   CAP_MEMBERS_MANAGE,
-  noosalt,
+  spacekernel,
   type GrantAudienceInput,
   type GrantableRole,
   type MemberInfo,
   type MemberRole,
   type SpaceGrantInfo,
   type SpaceStatusSummary,
-} from "@noosalt/sdk";
-import { useLocale, useNoosaltMeta } from "@noosalt/sdk-solid";
+} from "@spacekernel/sdk";
+import { useLocale, useSpaceKernelMeta } from "@spacekernel/sdk-solid";
 import {
   EmptyState,
   NsButton,
   NsDialog,
   NsIconButton,
   RefreshCwIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import {
   InviteCard,
   type InviteAudienceDraft,
@@ -110,7 +110,7 @@ const VIRTUAL_OVERSCAN = 6;
 
 export function App() {
   const locale = useLocale();
-  const meta = useNoosaltMeta();
+  const meta = useSpaceKernelMeta();
   const dict = createMemo(() => getMembersDict(locale()));
 
   const [spaces, setSpaces] = createSignal<SpaceStatusSummary[]>([]);
@@ -256,11 +256,11 @@ export function App() {
       return;
     }
     try {
-      const list = await noosalt.members.list({ spaceHex: spHex });
+      const list = await spacekernel.members.list({ spaceHex: spHex });
       if (seq !== refreshSeq) return;
       setMembers(Array.isArray(list) ? list : []);
       if (canManage()) {
-        const g = await noosalt.members.listGrants({ spaceHex: spHex });
+        const g = await spacekernel.members.listGrants({ spaceHex: spHex });
         if (seq !== refreshSeq) return;
         setGrants(Array.isArray(g) ? g : []);
       } else {
@@ -328,7 +328,7 @@ export function App() {
     setBusy(true);
     setErrorMsg(null);
     try {
-      const res = await noosalt.members.createInvite({
+      const res = await spacekernel.members.createInvite({
         role: selectedRole(),
         audience,
         expiresAtUnixSecs: resolveExpiresAtUnixSecs(expiryDraft()),
@@ -351,7 +351,7 @@ export function App() {
     setRevokingId(grantIdHex);
     setErrorMsg(null);
     try {
-      await noosalt.members.revokeGrant(grantIdHex, { spaceHex: spHex });
+      await spacekernel.members.revokeGrant(grantIdHex, { spaceHex: spHex });
       await refreshMembers(spHex);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : dict().revokeFailed);
@@ -368,7 +368,7 @@ export function App() {
     setErrorMsg(null);
     try {
       const trimmed = value === null ? null : value.trim() || null;
-      await noosalt.members.setSpaceProfile(trimmed, { spaceHex: spHex });
+      await spacekernel.members.setSpaceProfile(trimmed, { spaceHex: spHex });
       setEditModal({ kind: "none" });
       await refreshMembers(spHex);
     } catch (err) {
@@ -385,7 +385,7 @@ export function App() {
     setErrorMsg(null);
     try {
       const trimmed = value === null ? null : value.trim() || null;
-      await noosalt.members.setAlias(cur.targetUserHex, trimmed);
+      await spacekernel.members.setAlias(cur.targetUserHex, trimmed);
       setEditModal({ kind: "none" });
       await refreshMembers(spHex);
     } catch (err) {
@@ -428,10 +428,10 @@ export function App() {
     const onResize = () => syncListOffset();
     window.addEventListener("resize", onResize);
 
-    const offSpace = noosalt.onSpaceChange(() => {
+    const offSpace = spacekernel.onSpaceChange(() => {
       refreshMembers().catch(() => {});
     });
-    const offSpacesList = noosalt.spaces.subscribe((nextSpaces) => {
+    const offSpacesList = spacekernel.spaces.subscribe((nextSpaces) => {
       applySpaceList(nextSpaces);
     });
     onCleanup(() => {
@@ -441,8 +441,8 @@ export function App() {
       offSpace();
       offSpacesList();
     });
-    noosalt.ready().then(async () => {
-      const list = await noosalt.spaces.list().catch(() => [] as SpaceStatusSummary[]);
+    spacekernel.ready().then(async () => {
+      const list = await spacekernel.spaces.list().catch(() => [] as SpaceStatusSummary[]);
       applySpaceList(Array.isArray(list) ? list : []);
     });
   });

@@ -1,5 +1,5 @@
 import { For, createMemo } from "solid-js";
-import { cn } from "@noosalt/ui";
+import { cn } from "@spacekernel/ui";
 
 export interface BreadcrumbsProps {
   spaceRoot: string;

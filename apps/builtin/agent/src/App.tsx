@@ -1,5 +1,5 @@
 import { Show } from "solid-js";
-import { Dialog, UndoIcon } from "@noosalt/ui";
+import { Dialog, UndoIcon } from "@spacekernel/ui";
 import type { ApprovalRequestRecord } from "./domain/types";
 import { AgentSettingsView } from "./components/AgentSettingsView";
 import { AgentToolbar } from "./components/AgentToolbar";

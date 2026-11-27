@@ -1,10 +1,10 @@
 {
-  "name": "com.noosalt.app-store",
+  "name": "sys.app-store",
   "version": "0.1.0",
   "description": "Manage installed Space applications and default contract/file bindings",
   "private": true,
   "type": "module",
-  "noosalt": {
+  "spaceApp": {
     "schemaVersion": 1,
     "displayName": {
       "en": "App Store",
@@ -34,28 +34,28 @@
         },
         "capabilities": [
           {
-            "id": "com.noosalt.spaces@1:mount_apps",
+            "id": "sys.spaces@1:mount_apps",
             "reason": {
               "en": "Scan joined Space apps/ directories to discover and publish applications",
               "zh": "扫描已加入空间的应用目录以发现和发布应用"
             }
           },
           {
-            "id": "com.noosalt.spaces@1:read",
+            "id": "sys.spaces@1:read",
             "reason": {
               "en": "Display source Space names alongside discoverable applications",
               "zh": "在应用列表中展示来源空间名称"
             }
           },
           {
-            "id": "com.noosalt.pkg@1:manage",
+            "id": "sys.pkg@1:manage",
             "reason": {
               "en": "Install, update, and uninstall Space applications",
               "zh": "安装、更新与卸载空间应用"
             }
           },
           {
-            "id": "com.noosalt.bindings@1",
+            "id": "sys.bindings@1",
             "reason": {
               "en": "Configure default file and contract handlers",
               "zh": "配置默认文件与契约处理程序"
@@ -66,9 +66,9 @@
     ]
   },
   "dependencies": {
-    "@noosalt/sdk": "workspace:*",
-    "@noosalt/sdk-solid": "workspace:*",
-    "@noosalt/ui": "workspace:*",
+    "@spacekernel/sdk": "workspace:*",
+    "@spacekernel/sdk-solid": "workspace:*",
+    "@spacekernel/ui": "workspace:*",
     "solid-js": "1.9.20"
   },
   "scripts": {

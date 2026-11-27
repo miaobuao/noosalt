@@ -1,11 +1,11 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { noosalt } from "@noosalt/sdk";
-import { FileTypeIcon } from "@noosalt/ui";
+import { spacekernel } from "@spacekernel/sdk";
+import { FileTypeIcon } from "@spacekernel/ui";
 import {
   getImageMimeType,
   isMotionPhotoBytes,
   toBlobBuffer,
-} from "@noosalt/media-viewer";
+} from "@spacekernel/media-viewer";
 
 export interface FileThumbnailProps {
   name: string;
@@ -134,12 +134,12 @@ async function readImageBytesBounded(
   fullPath: string,
   signal: AbortSignal,
 ): Promise<Uint8Array | null> {
-  const handleId = await noosalt.vfs.open(fullPath, { signal });
+  const handleId = await spacekernel.vfs.open(fullPath, { signal });
   try {
     const chunks: Uint8Array[] = [];
     let offset = 0;
     while (!signal.aborted) {
-      const chunk = await noosalt.vfs.readRange(
+      const chunk = await spacekernel.vfs.readRange(
         handleId,
         offset,
         READ_CHUNK_SIZE,
@@ -165,7 +165,7 @@ async function readImageBytesBounded(
     }
     return merged;
   } finally {
-    noosalt.vfs.close(handleId).catch(() => {});
+    spacekernel.vfs.close(handleId).catch(() => {});
   }
 }
 

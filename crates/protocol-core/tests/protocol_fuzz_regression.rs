@@ -64,7 +64,7 @@ fn fastcdc_and_zstd_roundtrip_and_adversarial_decompression_fuzz() {
             0 => {} // all zeros (extreme compression ratio)
             1 => {
                 // structured periodic compressible payload
-                let pattern = b"noosalt-fastcdc-zstd-fuzz-line-0123456789\n";
+                let pattern = b"spacekernel-fastcdc-zstd-fuzz-line-0123456789\n";
                 for (i, b) in data.iter_mut().enumerate() {
                     *b = pattern[i % pattern.len()];
                 }

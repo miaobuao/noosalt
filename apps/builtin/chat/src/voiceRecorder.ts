@@ -1,4 +1,4 @@
-import { noosalt, type PickedFilePayload } from "@noosalt/sdk";
+import { spacekernel, type PickedFilePayload } from "@spacekernel/sdk";
 import {
   DEFAULT_WAVEFORM_BARS,
   parseWavMeta,
@@ -32,7 +32,7 @@ export class VoiceRecorderController {
     if (this.active) return;
     this.liveLevels = Array.from({ length: LIVE_METER_HISTORY }, () => 0.18);
     this.unsubscribeLevel?.();
-    this.unsubscribeLevel = noosalt.media.onAudioCaptureLevel((ev) => {
+    this.unsubscribeLevel = spacekernel.media.onAudioCaptureLevel((ev) => {
       if (!this.active) return;
       const shaped = Math.max(0.16, Math.min(1, ev.level));
       this.liveLevels.push(shaped);
@@ -43,7 +43,7 @@ export class VoiceRecorderController {
     });
 
     try {
-      await noosalt.media.startAudioCapture();
+      await spacekernel.media.startAudioCapture();
       this.active = true;
       callbacks.onTick(0, [...this.liveLevels]);
     } catch (err) {
@@ -60,7 +60,7 @@ export class VoiceRecorderController {
     this.unsubscribeLevel?.();
     this.unsubscribeLevel = null;
     if (wasActive) {
-      noosalt.media.cancelAudioCapture().catch(() => {});
+      spacekernel.media.cancelAudioCapture().catch(() => {});
     }
   }
 
@@ -70,7 +70,7 @@ export class VoiceRecorderController {
     this.unsubscribeLevel?.();
     this.unsubscribeLevel = null;
 
-    const captured = await noosalt.media.stopAudioCapture();
+    const captured = await spacekernel.media.stopAudioCapture();
     if (!captured || captured.bytes.byteLength <= 44) {
       return null;
     }

@@ -1,5 +1,5 @@
 import { obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import type { McpServerProfile } from "../../../domain/types.ts";
 import type { Plugin } from "../../../kernel/kernel.ts";
 import { TOKENS } from "../../../kernel/tokens.ts";
@@ -76,7 +76,7 @@ function findServer(servers: McpServerProfile[], ref: string): McpServerProfile 
   );
 }
 
-export function createMcpPlugin(http: NoosaltApi["http"]): Plugin {
+export function createMcpPlugin(http: SpaceKernelApi["http"]): Plugin {
   return {
     id: "feature:mcp",
     name: "Remote HTTP MCP Catalog & Bridge Plugin",

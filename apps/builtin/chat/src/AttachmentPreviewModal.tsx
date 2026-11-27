@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { Dialog, DownloadIcon, FileTypeIcon, NsButton, NsIconButton, XIcon } from "@noosalt/ui";
+import { Dialog, DownloadIcon, FileTypeIcon, NsButton, NsIconButton, XIcon } from "@spacekernel/ui";
 import {
   MAX_INLINE_IMAGE_BYTES,
   MAX_INLINE_TEXT_BYTES,
@@ -14,13 +14,13 @@ import {
   looksTextualBytes,
   parseImageDimensionsFromBytes,
   toBlobBuffer,
-} from "@noosalt/media-viewer";
+} from "@spacekernel/media-viewer";
 import {
   MediaLightbox,
   type LightboxCustomAction,
   type LightboxImageItem,
   type MediaLightboxLabels,
-} from "@noosalt/media-viewer/solid";
+} from "@spacekernel/media-viewer/solid";
 import "./attachmentPreview.css";
 
 export interface PreviewAttachmentItem {

@@ -1,4 +1,4 @@
-import { createJsonPrefsStore, noosalt } from "@noosalt/sdk";
+import { createJsonPrefsStore, spacekernel } from "@spacekernel/sdk";
 
 const TEXT_EDITOR_PREFS_PATH = "/var/text-editor-prefs.json";
 
@@ -71,13 +71,13 @@ const textEditorPrefsStore = createJsonPrefsStore<TextEditorPrefs>({
 });
 
 export async function loadTextEditorPrefs(): Promise<TextEditorPrefs> {
-  return textEditorPrefsStore.load(noosalt);
+  return textEditorPrefsStore.load(spacekernel);
 }
 
 export function createTextEditorPrefsSaver() {
   return {
     schedule(next: TextEditorPrefs) {
-      textEditorPrefsStore.scheduleSave(noosalt, next);
+      textEditorPrefsStore.scheduleSave(spacekernel, next);
     },
     dispose() {
       textEditorPrefsStore.dispose();

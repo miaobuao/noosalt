@@ -1,6 +1,6 @@
 import { Editor } from "@tiptap/core";
 import { TextSelection } from "@tiptap/pm/state";
-import { FileIcon } from "@noosalt/ui";
+import { FileIcon } from "@spacekernel/ui";
 import { createEffect, onCleanup, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { LARGE_TEXT_PASTE_BYTES } from "../attachments/attachmentStore";

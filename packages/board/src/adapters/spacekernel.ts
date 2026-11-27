@@ -3,7 +3,7 @@ import {
   type CrdtBundleHandle,
   type CrdtBundleVfs,
   type PubsubServiceConnection,
-} from "@noosalt/sdk";
+} from "@spacekernel/sdk";
 import type {
   BoardRemotePresenceEvent,
   BoardSyncAdapter,
@@ -18,7 +18,7 @@ import {
   type BoardPresencePacket,
 } from "../core/model.ts";
 
-export interface NoosaltBoardAdapterOptions {
+export interface SpaceKernelBoardAdapterOptions {
   vfs: CrdtBundleVfs;
   bundleDir: string;
   pubsub?: PubsubServiceConnection | null;
@@ -30,15 +30,15 @@ export interface NoosaltBoardAdapterOptions {
 }
 
 /**
- * Noosalt backend adapter bridging `@noosalt/board` onto `@noosalt/sdk`'s
+ * Space Kernel backend adapter bridging `@spacekernel/board` onto `@spacekernel/sdk`'s
  * user-space CRDT Bundle (`AppendLog` WAL + CAS `snapshot` + `pubsub` ephemeral gossip).
  *
  * Updates local state optimistically on every `applyDelta` and awaits the initial
  * bundle open promise before persisting, guaranteeing zero dropped strokes even
  * when a user begins drawing immediately after opening a board.
  */
-export function createNoosaltBoardAdapter(
-  options: NoosaltBoardAdapterOptions,
+export function createSpaceKernelBoardAdapter(
+  options: SpaceKernelBoardAdapterOptions,
 ): BoardSyncAdapter {
   const selfAuthorId = options.selfUserHex.trim().toLowerCase();
   const canWrite = options.canWrite;

@@ -138,7 +138,7 @@ impl SpaceOs {
         })
     }
 
-    /// `com.noosalt.domains@1::createChild` — creates a managed child `AccessDomain` anchored
+    /// `sys.domains@1::createChild` — creates a managed child `AccessDomain` anchored
     /// to `parent_domain`, initializes its root `core.dir@1`, and mounts it at `mount_point`.
     pub async fn create_child_domain(
         &self,

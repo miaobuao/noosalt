@@ -25,7 +25,7 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
-  webview_plugin_ = std::make_unique<NoosaltWebViewPlugin>(
+  webview_plugin_ = std::make_unique<SpaceWebViewPlugin>(
       flutter_controller_->engine()->messenger(), GetHandle());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 

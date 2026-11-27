@@ -133,7 +133,7 @@ impl ReconcileAccumulator {
     /// Finalizes the accumulator into a domain-separated 128-bit BLAKE3 `RangeFingerprint`.
     pub fn finalize(&self) -> RangeFingerprint {
         let mut h = blake3::Hasher::new();
-        h.update(b"noosalt/rbsr-fp/v1");
+        h.update(b"spacekernel/rbsr-fp/v1");
         for limb in self.sum {
             h.update(&limb.to_le_bytes());
         }

@@ -76,9 +76,9 @@ const DEFAULT_SYNC_PIN_TTL_MS: NonZeroU64 = match NonZeroU64::new(3_600_000) {
     None => unreachable!(),
 };
 
-const PURPOSE_SYNC_PHASE_SECRET_INFO: &[u8] = b"noosalt/sync-phase-secret-info/v1";
-const PURPOSE_SYNC_PHASE_SECRET_AAD: &[u8] = b"noosalt/sync-phase-secret-aad/v1";
-const PURPOSE_SYNC_PIN_ID: &[u8] = b"noosalt/sync-retention-pin/v1";
+const PURPOSE_SYNC_PHASE_SECRET_INFO: &[u8] = b"spacekernel/sync-phase-secret-info/v1";
+const PURPOSE_SYNC_PHASE_SECRET_AAD: &[u8] = b"spacekernel/sync-phase-secret-aad/v1";
+const PURPOSE_SYNC_PIN_ID: &[u8] = b"spacekernel/sync-retention-pin/v1";
 const MAX_CONCURRENT_INBOUND_STREAMS: usize = 64;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_CONCURRENT_CEREMONY_STREAMS: usize = 16;

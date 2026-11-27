@@ -3,8 +3,8 @@ import {
   CONTRACT_SURFACE_WORKBENCH,
   resolveLocalizedText,
   type PackageSummary,
-} from "@noosalt/sdk";
-import { useLocale } from "@noosalt/sdk-solid";
+} from "@spacekernel/sdk";
+import { useLocale } from "@spacekernel/sdk-solid";
 import {
   AppIcon,
   Dialog,
@@ -16,7 +16,7 @@ import {
   ShieldIcon,
   XIcon,
   cn,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type { StoreDict } from "../locales";
 
 export interface WritableSpaceOption {

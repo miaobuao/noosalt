@@ -18,19 +18,19 @@ use crate::domain::{DomainControlRecordV1, GrantableRole, Role};
 use crate::error::KernelError;
 use crate::identity::{DeviceIdentity, UserControlRecordV1};
 
-pub const PAIRING_ALPN: &[u8] = b"noosalt/pairing/1";
-pub const INVITATION_ALPN: &[u8] = b"noosalt/invitation/1";
-pub const RECOVERY_ALPN: &[u8] = b"noosalt/recovery/1";
-pub const PUBLIC_READ_ALPN: &[u8] = b"noosalt/public-read/1";
+pub const PAIRING_ALPN: &[u8] = b"spacekernel/pairing/1";
+pub const INVITATION_ALPN: &[u8] = b"spacekernel/invitation/1";
+pub const RECOVERY_ALPN: &[u8] = b"spacekernel/recovery/1";
+pub const PUBLIC_READ_ALPN: &[u8] = b"spacekernel/public-read/1";
 
-const PURPOSE_PAIRING_OFFER: &[u8] = b"noosalt/pairing-offer/v1";
-const PURPOSE_PAIRING_JOIN: &[u8] = b"noosalt/pairing-join/v1";
-const PURPOSE_PAIRING_POLL: &[u8] = b"noosalt/pairing-poll/v1";
-const PURPOSE_PAIRING_BOOTSTRAP_INFO: &[u8] = b"noosalt/pairing-bootstrap-info/v1";
-const PURPOSE_PAIRING_BOOTSTRAP_AAD: &[u8] = b"noosalt/pairing-bootstrap-aad/v1";
-const PURPOSE_DOMAIN_INVITATION: &[u8] = b"noosalt/domain-invitation/v1";
-const PURPOSE_RECOVERY_ASSIST: &[u8] = b"noosalt-recovery-assist-v1";
-const PURPOSE_RECOVERY_CHALLENGE: &[u8] = b"noosalt/recovery-challenge/v1";
+const PURPOSE_PAIRING_OFFER: &[u8] = b"spacekernel/pairing-offer/v1";
+const PURPOSE_PAIRING_JOIN: &[u8] = b"spacekernel/pairing-join/v1";
+const PURPOSE_PAIRING_POLL: &[u8] = b"spacekernel/pairing-poll/v1";
+const PURPOSE_PAIRING_BOOTSTRAP_INFO: &[u8] = b"spacekernel/pairing-bootstrap-info/v1";
+const PURPOSE_PAIRING_BOOTSTRAP_AAD: &[u8] = b"spacekernel/pairing-bootstrap-aad/v1";
+const PURPOSE_DOMAIN_INVITATION: &[u8] = b"spacekernel/domain-invitation/v1";
+const PURPOSE_RECOVERY_ASSIST: &[u8] = b"spacekernel/recovery-assist/v1";
+const PURPOSE_RECOVERY_CHALLENGE: &[u8] = b"spacekernel/recovery-challenge/v1";
 
 /// 32-byte ceremony shared secret (pairing / invitation / recovery assist):
 /// zeroized on drop, redacted in `Debug`, and constant-time equality compared.
@@ -1009,7 +1009,7 @@ impl WireValue for PairingWireResp {
     }
 }
 
-const PURPOSE_INVITATION_CLAIM: &[u8] = b"noosalt.invitation.claim.v1";
+const PURPOSE_INVITATION_CLAIM: &[u8] = b"spacekernel/invitation-claim/v1";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InvitationWireReq {

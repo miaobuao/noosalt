@@ -6,8 +6,8 @@ import {
   type InstanceRecord,
   type PackageSummary,
   type SpaceStatusSummary,
-} from "@noosalt/sdk";
-import { useLocale } from "@noosalt/sdk-solid";
+} from "@spacekernel/sdk";
+import { useLocale } from "@spacekernel/sdk-solid";
 import {
   AppIcon,
   ChevronDownIcon,
@@ -21,7 +21,7 @@ import {
   XIcon,
   cn,
   matchFuzzyFields,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type { WorkbenchDict } from "../locales";
 import { dockPinKey, type DockPinSpec } from "../storage/workbenchPrefs";
 import { resolveInstanceTitle } from "../layout/instanceTitle";
@@ -58,9 +58,9 @@ function spaceMonogram(name: string): string {
 }
 
 function isLaunchableSpaceApp(pkg: PackageSummary, space: SpaceStatusSummary): boolean {
-  if (pkg.appId === "com.noosalt.workbench") return false;
+  if (pkg.appId === "sys.workbench") return false;
   if (pkg.scope === "home") return false;
-  if (space.isPersonal && pkg.appId === "com.noosalt.members") return false;
+  if (space.isPersonal && pkg.appId === "sys.members") return false;
   return true;
 }
 

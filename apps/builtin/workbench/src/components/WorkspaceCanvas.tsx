@@ -2,8 +2,8 @@ import { For, Show, createMemo, createSignal, onCleanup } from "solid-js";
 import {
   type InstanceRecord,
   type SpaceStatusSummary,
-} from "@noosalt/sdk";
-import { useLocale } from "@noosalt/sdk-solid";
+} from "@spacekernel/sdk";
+import { useLocale } from "@spacekernel/sdk-solid";
 import {
   AppIcon,
   ArrowLeftIcon,
@@ -11,7 +11,7 @@ import {
   PinIcon,
   XIcon,
   cn,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import {
   DROP_PLACEHOLDER_SURFACE_ID,
   collectLeaves,
@@ -362,7 +362,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
             {(sid) => (
               <div class="inline-flex items-center gap-2 rounded-xl border border-[var(--ui-primary)]/35 bg-[var(--ui-surface)]/90 px-3 py-1.5 shadow-sm">
                 <AppIcon
-                  appId={draggedInst()?.appId ?? "com.noosalt.workbench"}
+                  appId={draggedInst()?.appId ?? "sys.workbench"}
                   iconDataUrl={draggedInst()?.iconDataUrl}
                   size={16}
                 />
@@ -409,7 +409,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
                         {(sid) => (
                           <>
                             <AppIcon
-                              appId={draggedInst()?.appId ?? "com.noosalt.workbench"}
+                              appId={draggedInst()?.appId ?? "sys.workbench"}
                               iconDataUrl={draggedInst()?.iconDataUrl}
                               size={14}
                             />
@@ -456,7 +456,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
                     )}
                   >
                     <AppIcon
-                      appId={inst()?.appId ?? "com.noosalt.workbench"}
+                      appId={inst()?.appId ?? "sys.workbench"}
                       iconDataUrl={inst()?.iconDataUrl}
                       size={14}
                     />
@@ -813,7 +813,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
                       class="pointer-events-none fixed z-50 flex h-[28px] max-w-[220px] items-center gap-1.5 rounded-[9px] border border-[var(--ui-primary)]/45 bg-[var(--ui-surface)]/95 px-2.5 text-xs font-medium text-[var(--ui-ink)] shadow-lg backdrop-blur-sm"
                     >
                       <AppIcon
-                        appId={inst()?.appId ?? "com.noosalt.workbench"}
+                        appId={inst()?.appId ?? "sys.workbench"}
                         iconDataUrl={inst()?.iconDataUrl}
                         size={14}
                       />

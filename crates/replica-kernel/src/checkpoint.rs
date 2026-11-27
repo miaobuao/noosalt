@@ -14,7 +14,7 @@ use crate::causal::{
 use crate::domain::DomainControlRecordV1;
 use crate::identity::UserControlRecordV1;
 
-const PURPOSE_COLD_RECORD_DIGEST: &[u8] = b"noosalt/cold-record-digest/v1";
+const PURPOSE_COLD_RECORD_DIGEST: &[u8] = b"spacekernel/cold-record-digest/v1";
 
 pub const MAX_CHECKPOINT_USER_CONTROLS: usize = 65_536;
 pub const MAX_CHECKPOINT_DOMAIN_CONTROLS: usize = 65_536;

@@ -333,7 +333,7 @@ class _RpcTestGateway implements ClientGateway {
   LaunchedProcessDto makeDesktopProc() => LaunchedProcessDto(
     pid: BigInt.from(1),
     kind: ProcessKindDto.gui,
-    appId: 'com.noosalt.workbench',
+    appId: 'sys.workbench',
     name: {'en': 'Workbench'},
     scope: DomainKindDto.space,
     uiKit: true,
@@ -785,7 +785,7 @@ class _RpcTestGateway implements ClientGateway {
     required bool forceChooser,
   }) async => OpenResolutionDto(
     decision: OpenDecisionDto.autoLaunch,
-    autoTarget: const PackageTargetDto(appId: 'com.noosalt.text-editor'),
+    autoTarget: const PackageTargetDto(appId: 'sys.text-editor'),
     candidates: const [],
     path: path,
     fileName: path.split('/').last,
@@ -1021,14 +1021,14 @@ _postRpcRaw({
 }) async {
   final req = await client.openUrl(
     method,
-    Uri.parse('${server.origin}/_noosalt/rpc'),
+    Uri.parse('${server.origin}/_spacekernel/rpc'),
   );
   if (hostOverride != null) {
     req.headers.set(HttpHeaders.hostHeader, hostOverride);
   }
   req.headers.set('Origin', originOverride ?? server.origin);
   if (!omitToken) {
-    req.headers.set('X-Noosalt-Token', tokenOverride ?? server.rpcToken);
+    req.headers.set('X-SpaceKernel-Token', tokenOverride ?? server.rpcToken);
   }
   req.headers.set(HttpHeaders.contentTypeHeader, contentType);
   req.add(body);
@@ -1113,7 +1113,7 @@ void main() {
       await bootResp2.drain<void>();
 
       // Relative assets in entry HTML (e.g. `./assets/main.js`) must resolve to origin root
-      // during preload scanning before `noosalt.js` runs `history.replaceState(..., "/")`.
+      // during preload scanning before `spacekernel.js` runs `history.replaceState(..., "/")`.
       final relAssetUri = Uri.parse(desktopServer.launchUrl).resolve('./assets/main.js');
       expect(relAssetUri.path, '/assets/main.js');
       final relAssetReq = await client.getUrl(relAssetUri);
@@ -1139,7 +1139,7 @@ void main() {
           utf8.encode(
             jsonEncode({
               'method': 'proc.spawn',
-              'params': {'appId': 'com.noosalt.files'},
+              'params': {'appId': 'sys.files'},
             }),
           ),
         ),
@@ -1166,14 +1166,14 @@ void main() {
 
       // Stage-2 SDK bootstrap URL rejects pre-boot fetches, wrong secrets, legacy path, and replays.
       final unbootedSdkReq = await client.getUrl(
-        Uri.parse('${filesServer.origin}/s/${filesServer.sdkBootSecret}/noosalt.js'),
+        Uri.parse('${filesServer.origin}/s/${filesServer.sdkBootSecret}/spacekernel.js'),
       );
       final unbootedSdkResp = await unbootedSdkReq.close();
       expect(unbootedSdkResp.statusCode, HttpStatus.forbidden);
       await unbootedSdkResp.drain<void>();
 
       final legacySdkReq = await client.getUrl(
-        Uri.parse('${filesServer.origin}/_noosalt/noosalt.js'),
+        Uri.parse('${filesServer.origin}/_spacekernel/spacekernel.js'),
       );
       final legacySdkResp = await legacySdkReq.close();
       expect(legacySdkResp.statusCode, HttpStatus.notFound);
@@ -1185,21 +1185,21 @@ void main() {
       expect(filesBootResp.statusCode, HttpStatus.ok);
       expect(
         filesBootHtml,
-        contains('/s/${filesServer.sdkBootSecret}/noosalt.js'),
+        contains('/s/${filesServer.sdkBootSecret}/spacekernel.js'),
       );
 
-      // /s/<sdkBootSecret>/noosalt.js wraps rpcToken in private IIFE parameter (never window global).
+      // /s/<sdkBootSecret>/spacekernel.js wraps rpcToken in private IIFE parameter (never window global).
       final sdkReq = await client.getUrl(
-        Uri.parse('${filesServer.origin}/s/${filesServer.sdkBootSecret}/noosalt.js'),
+        Uri.parse('${filesServer.origin}/s/${filesServer.sdkBootSecret}/spacekernel.js'),
       );
       final sdkResp = await sdkReq.close();
       final sdkBody = await utf8.decodeStream(sdkResp);
       expect(sdkResp.statusCode, HttpStatus.ok);
-      expect(sdkBody, contains('(function(__NOOSALT_BOOT__){'));
+      expect(sdkBody, contains('(function(__SPACEKERNEL_BOOT__){'));
       expect(sdkBody, contains(filesServer.rpcToken));
 
       final sdkReplayReq = await client.getUrl(
-        Uri.parse('${filesServer.origin}/s/${filesServer.sdkBootSecret}/noosalt.js'),
+        Uri.parse('${filesServer.origin}/s/${filesServer.sdkBootSecret}/spacekernel.js'),
       );
       final sdkReplayResp = await sdkReplayReq.close();
       expect(sdkReplayResp.statusCode, HttpStatus.forbidden);
@@ -1269,15 +1269,15 @@ void main() {
         expect(decoded['errorCode'], 'PermissionDenied');
       }
 
-      // 5. Direct binary framing (application/x-noosalt-frame, ZERO Base64) for all binary RPCs.
+      // 5. Direct binary framing (application/x-spacekernel-frame, ZERO Base64) for all binary RPCs.
       final rawBytes = Uint8List.fromList(List<int>.generate(256, (i) => i));
 
       // 5a. vfs.write (binary request)
       final writeResp = await _postRpcRaw(
         client: client,
         server: filesServer,
-        contentType: noosaltFrameMime,
-        body: encodeNoosaltFrame({
+        contentType: spaceKernelFrameMime,
+        body: encodeSpaceKernelFrame({
           'method': 'vfs.write',
           'params': {'path': '/space/raw.bin'},
           'binaryKey': 'bytes',
@@ -1300,8 +1300,8 @@ void main() {
           ),
         ),
       );
-      expect(readResp.contentType, startsWith(noosaltFrameMime));
-      final readFrame = decodeNoosaltFrame(readResp.body);
+      expect(readResp.contentType, startsWith(spaceKernelFrameMime));
+      final readFrame = decodeSpaceKernelFrame(readResp.body);
       expect(readFrame.header['ok'], isTrue);
       expect(readFrame.header['binaryKey'], 'bytes');
       expect(readFrame.payload, rawBytes);
@@ -1320,8 +1320,8 @@ void main() {
           ),
         ),
       );
-      expect(rangeResp.contentType, startsWith(noosaltFrameMime));
-      final rangeFrame = decodeNoosaltFrame(rangeResp.body);
+      expect(rangeResp.contentType, startsWith(spaceKernelFrameMime));
+      final rangeFrame = decodeSpaceKernelFrame(rangeResp.body);
       expect(rangeFrame.header['binaryKey'], 'data');
       expect((rangeFrame.header['result'] as Map)['totalSize'], 256);
       expect(rangeFrame.payload, rawBytes.sublist(10, 30));
@@ -1331,8 +1331,8 @@ void main() {
       final casResp = await _postRpcRaw(
         client: client,
         server: filesServer,
-        contentType: noosaltFrameMime,
-        body: encodeNoosaltFrame({
+        contentType: spaceKernelFrameMime,
+        body: encodeSpaceKernelFrame({
           'method': 'vfs.writeCas',
           'params': {'path': '/space/cas.bin', 'expectedVersionHex': null},
           'binaryKey': 'bytes',
@@ -1345,8 +1345,8 @@ void main() {
       final mergeResp = await _postRpcRaw(
         client: client,
         server: filesServer,
-        contentType: noosaltFrameMime,
-        body: encodeNoosaltFrame({
+        contentType: spaceKernelFrameMime,
+        body: encodeSpaceKernelFrame({
           'method': 'vfs.mergeWrite',
           'params': {
             'path': '/space/merge.bin',
@@ -1366,8 +1366,8 @@ void main() {
       final saveResp = await _postRpcRaw(
         client: client,
         server: filesServer,
-        contentType: noosaltFrameMime,
-        body: encodeNoosaltFrame({
+        contentType: spaceKernelFrameMime,
+        body: encodeSpaceKernelFrame({
           'method': 'sys.saveAs',
           'params': {'suggestedName': 'saved.bin'},
           'binaryKey': 'bytes',
@@ -1397,8 +1397,8 @@ void main() {
       await _postRpcRaw(
         client: client,
         server: filesServer,
-        contentType: noosaltFrameMime,
-        body: encodeNoosaltFrame({
+        contentType: spaceKernelFrameMime,
+        body: encodeSpaceKernelFrame({
           'method': 'vfs.writeChunk',
           'params': {'sessionId': vfsSessId, 'offset': 0},
           'binaryKey': 'data',
@@ -1407,8 +1407,8 @@ void main() {
       await _postRpcRaw(
         client: client,
         server: filesServer,
-        contentType: noosaltFrameMime,
-        body: encodeNoosaltFrame({
+        contentType: spaceKernelFrameMime,
+        body: encodeSpaceKernelFrame({
           'method': 'vfs.writeChunk',
           'params': {'sessionId': vfsSessId, 'offset': 3},
           'binaryKey': 'bytes',
@@ -1543,8 +1543,8 @@ void main() {
       final badBinaryKeyResp = await _postRpcRaw(
         client: client,
         server: filesServer,
-        contentType: noosaltFrameMime,
-        body: encodeNoosaltFrame({
+        contentType: spaceKernelFrameMime,
+        body: encodeSpaceKernelFrame({
           'method': 'vfs.writeChunk',
           'params': {'sessionId': 's1', 'offset': 0},
           'binaryKey': '__connectionId',
@@ -1597,8 +1597,8 @@ void main() {
       await _postRpcRaw(
         client: client,
         server: filesServer,
-        contentType: noosaltFrameMime,
-        body: encodeNoosaltFrame({
+        contentType: spaceKernelFrameMime,
+        body: encodeSpaceKernelFrame({
           'method': 'sys.writeSaveAsChunk',
           'params': {'sessionId': saveSessId, 'offset': 0},
           'binaryKey': 'data',
@@ -1692,8 +1692,8 @@ void main() {
           ),
         ),
       );
-      expect(pickResp.contentType, startsWith(noosaltFrameMime));
-      final pickFrame = decodeNoosaltFrame(pickResp.body);
+      expect(pickResp.contentType, startsWith(spaceKernelFrameMime));
+      final pickFrame = decodeSpaceKernelFrame(pickResp.body);
       expect(pickFrame.header['binaryMode'], 'files');
       final pickMetas = pickFrame.header['files'] as List;
       expect(pickMetas, hasLength(2));
@@ -1713,8 +1713,8 @@ void main() {
           ),
         ),
       );
-      expect(ptyOpenResp.contentType, startsWith(noosaltFrameMime));
-      final ptyOpenFrame = decodeNoosaltFrame(ptyOpenResp.body);
+      expect(ptyOpenResp.contentType, startsWith(spaceKernelFrameMime));
+      final ptyOpenFrame = decodeSpaceKernelFrame(ptyOpenResp.body);
       expect(ptyOpenFrame.header['binaryKey'], 'output');
       final ptyOpenResult = ptyOpenFrame.header['result'] as Map;
       expect(ptyOpenResult['ptyId'], 7);
@@ -1725,25 +1725,25 @@ void main() {
       final ptyWriteResp = await _postRpcRaw(
         client: client,
         server: filesServer,
-        contentType: noosaltFrameMime,
-        body: encodeNoosaltFrame({
+        contentType: spaceKernelFrameMime,
+        body: encodeSpaceKernelFrame({
           'method': 'shell.ptyWrite',
           'params': {'ptyId': 7},
           'binaryKey': 'input',
         }, Uint8List.fromList([108, 115, 10])),
       );
-      expect(ptyWriteResp.contentType, startsWith(noosaltFrameMime));
-      final ptyWriteFrame = decodeNoosaltFrame(ptyWriteResp.body);
+      expect(ptyWriteResp.contentType, startsWith(spaceKernelFrameMime));
+      final ptyWriteFrame = decodeSpaceKernelFrame(ptyWriteResp.body);
       expect(ptyWriteFrame.header['binaryKey'], 'output');
       expect(ptyWriteFrame.payload, [108, 115, 10, 0xFF, 0x00]);
 
-      // 6. Authenticated WebSocket /_noosalt/events + rejection of unauthenticated/cross-origin WS + wm-event flow.
+      // 6. Authenticated WebSocket /_spacekernel/events + rejection of unauthenticated/cross-origin WS + wm-event flow.
       await expectLater(
         WebSocket.connect(
-          'ws://localhost:${desktopServer.port}/_noosalt/events',
+          'ws://localhost:${desktopServer.port}/_spacekernel/events',
           headers: {
             'Origin': filesServer.origin,
-            'X-Noosalt-Token': desktopServer.rpcToken,
+            'X-SpaceKernel-Token': desktopServer.rpcToken,
           },
         ),
         throwsA(isA<WebSocketException>()),
@@ -1751,7 +1751,7 @@ void main() {
 
       // Unauthenticated WS sending wrong first-frame token gets closed with 4403!
       final badWs = await WebSocket.connect(
-        'ws://localhost:${desktopServer.port}/_noosalt/events',
+        'ws://localhost:${desktopServer.port}/_spacekernel/events',
         headers: {'Origin': desktopServer.origin},
       );
       addTearDown(badWs.close);
@@ -1765,7 +1765,7 @@ void main() {
 
       // Authenticated desktop WS receives wm-event on sys.open and space-changed broadcast.
       final desktopWs = await WebSocket.connect(
-        'ws://localhost:${desktopServer.port}/_noosalt/events',
+        'ws://localhost:${desktopServer.port}/_spacekernel/events',
         headers: {'Origin': desktopServer.origin},
       );
       addTearDown(desktopWs.close);
@@ -1849,7 +1849,7 @@ void main() {
       );
       final openedPayload = wmOpened['payload'] as Map<String, dynamic>;
       final openedProc = openedPayload['process'] as Map<String, dynamic>;
-      expect(openedProc['appId'], 'com.noosalt.text-editor');
+      expect(openedProc['appId'], 'sys.text-editor');
       expect(openedProc['launchUrl'], isA<String>());
       expect(openedProc.containsKey('entryHtml'), isFalse);
       expect(openedProc.containsKey('appFiles'), isFalse);
@@ -1900,7 +1900,7 @@ void main() {
 
       final filesRaw =
           await dispatcher.dispatch(desktopProc.pid, 'proc.spawn', {
-                'appId': 'com.noosalt.files',
+                'appId': 'sys.files',
               })
               as Map<String, dynamic>;
       final filesPid = BigInt.from(filesRaw['pid'] as int);
@@ -2044,7 +2044,7 @@ void main() {
         controller.dispose();
       });
 
-      // 1. Malformed binary frames over POST /_noosalt/rpc must fail closed with InvalidInput.
+      // 1. Malformed binary frames over POST /_spacekernel/rpc must fail closed with InvalidInput.
       final malformedFrames = <Uint8List>[
         Uint8List(0),
         Uint8List.fromList([0x00, 0x01]),
@@ -2061,7 +2061,7 @@ void main() {
         final resp = await _postRpcRaw(
           client: client,
           server: desktopServer,
-          contentType: noosaltFrameMime,
+          contentType: spaceKernelFrameMime,
           body: badFrame,
         );
         expect(resp.status, HttpStatus.ok);
@@ -2081,13 +2081,13 @@ void main() {
 
       final optReq = await client.openUrl(
         'OPTIONS',
-        Uri.parse('${desktopServer.origin}/_noosalt/rpc'),
+        Uri.parse('${desktopServer.origin}/_spacekernel/rpc'),
       );
       final optRes = await optReq.close();
       expect(optRes.statusCode, HttpStatus.forbidden);
 
       final getRpcReq = await client.getUrl(
-        Uri.parse('${desktopServer.origin}/_noosalt/rpc'),
+        Uri.parse('${desktopServer.origin}/_spacekernel/rpc'),
       );
       final getRpcRes = await getRpcReq.close();
       expect(getRpcRes.statusCode, HttpStatus.methodNotAllowed);
@@ -2101,7 +2101,7 @@ void main() {
       expect(badCt.status, HttpStatus.unsupportedMediaType);
 
       final nonUpgradeWs = await client.getUrl(
-        Uri.parse('${desktopServer.origin}/_noosalt/events'),
+        Uri.parse('${desktopServer.origin}/_spacekernel/events'),
       );
       nonUpgradeWs.headers.set('Origin', desktopServer.origin);
       final nonUpgradeRes = await nonUpgradeWs.close();
@@ -2110,7 +2110,7 @@ void main() {
       for (final badPath in [
         '/../etc/passwd',
         '/%2e%2e/secret',
-        '/_noosalt/unknown',
+        '/_spacekernel/unknown',
       ]) {
         final r = await client.getUrl(
           Uri.parse('${desktopServer.origin}$badPath'),
@@ -2119,9 +2119,9 @@ void main() {
         expect(res.statusCode, HttpStatus.notFound);
       }
 
-      // 3. Binary first frame on /_noosalt/events WS must be closed with 4403 immediately.
+      // 3. Binary first frame on /_spacekernel/events WS must be closed with 4403 immediately.
       final binWs = await WebSocket.connect(
-        'ws://localhost:${desktopServer.port}/_noosalt/events',
+        'ws://localhost:${desktopServer.port}/_spacekernel/events',
         headers: {'Origin': desktopServer.origin},
       );
       try {
@@ -2139,7 +2139,7 @@ void main() {
       // 4. Concurrent binary RPC burst (24 simultaneous writes + reads) with zero corruption.
       final writes = List.generate(24, (i) async {
         final payload = Uint8List.fromList(utf8.encode('burst-payload-$i'));
-        final frame = encodeNoosaltFrame(<String, Object?>{
+        final frame = encodeSpaceKernelFrame(<String, Object?>{
           'method': 'vfs.write',
           'params': {'path': '/space/burst-$i.bin'},
           'binaryKey': 'bytes',
@@ -2147,7 +2147,7 @@ void main() {
         final resp = await _postRpcRaw(
           client: client,
           server: desktopServer,
-          contentType: noosaltFrameMime,
+          contentType: spaceKernelFrameMime,
           body: frame,
         );
         expect(resp.status, HttpStatus.ok);
@@ -2218,7 +2218,7 @@ void main() {
 
       final spawned =
           await dispatcher.dispatch(desktopProc.pid, 'proc.spawn', {
-                'appId': 'com.noosalt.chat',
+                'appId': 'sys.chat',
               })
               as Map<String, Object?>;
       final chatPid = BigInt.from(spawned['pid']! as int);
@@ -2234,7 +2234,7 @@ void main() {
             jsonEncode({
               'method': 'sys.connect',
               'params': {
-                'serviceId': 'com.noosalt.domains@1',
+                'serviceId': 'sys.domains@1',
                 'versionRange': '^1',
               },
             }),
@@ -2250,8 +2250,8 @@ void main() {
               as String;
       expect(connId, 'conn_1');
 
-      // 2. Binary request via application/x-noosalt-frame with connectionId in header
-      final sendFrame = encodeNoosaltFrame(<String, Object?>{
+      // 2. Binary request via application/x-spacekernel-frame with connectionId in header
+      final sendFrame = encodeSpaceKernelFrame(<String, Object?>{
         'method': 'sendMessage',
         'connectionId': connId,
         'params': {
@@ -2265,7 +2265,7 @@ void main() {
       final sendResp = await _postRpcRaw(
         client: client,
         server: chatServer,
-        contentType: noosaltFrameMime,
+        contentType: spaceKernelFrameMime,
         body: sendFrame,
       );
       expect(sendResp.status, HttpStatus.ok);
@@ -2280,7 +2280,7 @@ void main() {
       expect(gateway.srvCalls.last.connectionId, connId);
       expect(gateway.srvCalls.last.binaryPayload, [1, 2, 3, 4]);
 
-      // 3. Streaming conversation attachment upload + range read via application/x-noosalt-frame (ZERO Base64)
+      // 3. Streaming conversation attachment upload + range read via application/x-spacekernel-frame (ZERO Base64)
       final attBeginResp = await _postRpcRaw(
         client: client,
         server: chatServer,
@@ -2309,8 +2309,8 @@ void main() {
       final attChunk1Resp = await _postRpcRaw(
         client: client,
         server: chatServer,
-        contentType: noosaltFrameMime,
-        body: encodeNoosaltFrame({
+        contentType: spaceKernelFrameMime,
+        body: encodeSpaceKernelFrame({
           'method': 'uploadAttachmentChunk',
           'connectionId': connId,
           'params': {'uploadId': attUploadId, 'offset': 0},
@@ -2463,8 +2463,8 @@ void main() {
         ),
       );
       expect(rangeAttResp.status, HttpStatus.ok);
-      expect(rangeAttResp.contentType, startsWith(noosaltFrameMime));
-      final rangeAttFrame = decodeNoosaltFrame(rangeAttResp.body);
+      expect(rangeAttResp.contentType, startsWith(spaceKernelFrameMime));
+      final rangeAttFrame = decodeSpaceKernelFrame(rangeAttResp.body);
       expect(rangeAttFrame.header['binaryKey'], 'data');
       expect((rangeAttFrame.header['result'] as Map)['totalSize'], 5);
       expect((rangeAttFrame.header['result'] as Map)['eof'], isFalse);
@@ -2529,7 +2529,7 @@ void main() {
           ),
         ),
       );
-      final zeroRangeFrame = decodeNoosaltFrame(zeroRangeResp.body);
+      final zeroRangeFrame = decodeSpaceKernelFrame(zeroRangeResp.body);
       expect(zeroRangeFrame.header['binaryKey'], 'data');
       expect((zeroRangeFrame.header['result'] as Map)['totalSize'], 0);
       expect((zeroRangeFrame.header['result'] as Map)['eof'], isTrue);
@@ -2537,7 +2537,7 @@ void main() {
 
       // 4. WebSocket srv-event delivery without triggering listSpaces refresh
       final ws = await WebSocket.connect(
-        'ws://localhost:${chatServer.port}/_noosalt/events',
+        'ws://localhost:${chatServer.port}/_spacekernel/events',
         headers: {'Origin': chatServer.origin},
       );
       addTearDown(ws.close);
@@ -2566,9 +2566,9 @@ void main() {
             ServiceEventDto(
               pid: chatPid,
               connectionId: connId,
-              serviceId: 'com.noosalt.pubsub@1',
+              serviceId: 'sys.pubsub@1',
               eventJson: jsonEncode({
-                'appId': 'com.noosalt.chat',
+                'appId': 'sys.chat',
                 'channel': 'chat.typing',
                 'senderUserHex': 'bb' * 32,
                 'senderDeviceHex': 'cc' * 32,
@@ -2583,7 +2583,7 @@ void main() {
 
       final pushed = await gotEvent.future.timeout(const Duration(seconds: 3));
       expect(pushed['connectionId'], connId);
-      expect(pushed['serviceId'], 'com.noosalt.pubsub@1');
+      expect(pushed['serviceId'], 'sys.pubsub@1');
       expect((pushed['data'] as Map<String, dynamic>)['channel'], 'chat.typing');
       expect(
         base64Decode(pushed['payloadBase64'] as String),
@@ -2644,7 +2644,7 @@ void main() {
       final desktopProc = LaunchedProcessDto(
         pid: BigInt.from(1),
         kind: ProcessKindDto.gui,
-        appId: 'com.noosalt.workbench',
+        appId: 'sys.workbench',
         name: {'en': 'Workbench'},
         scope: DomainKindDto.home,
         uiKit: true,
@@ -2669,7 +2669,7 @@ void main() {
 
       final spawned =
           await dispatcher.dispatch(desktopProc.pid, 'proc.spawn', {
-                'appId': 'com.noosalt.files',
+                'appId': 'sys.files',
               })
               as Map<String, Object?>;
       final filesPid = BigInt.from(spawned['pid']! as int);
@@ -2708,7 +2708,7 @@ void main() {
       // 3. Workbench server serves HTTP 206 Partial Content Range streaming for wallpaper.
       final rev = controller.wallpaperInfo!.revision;
       final wpUri = Uri.parse(
-        'http://localhost:${desktopServer.port}/_noosalt/wallpaper/$rev',
+        'http://localhost:${desktopServer.port}/_spacekernel/wallpaper/$rev',
       );
       final req = await client.getUrl(wpUri);
       req.headers.set(HttpHeaders.rangeHeader, 'bytes=100-199');
@@ -2725,7 +2725,7 @@ void main() {
 
       // 4. Unauthorized child process (without CAP_COMPOSITOR / CAP_HOST_PREFERENCES_READ) gets 403.
       final deniedReq = await client.getUrl(
-        Uri.parse('http://localhost:${filesServer.port}/_noosalt/wallpaper/$rev'),
+        Uri.parse('http://localhost:${filesServer.port}/_spacekernel/wallpaper/$rev'),
       );
       final deniedResp = await deniedReq.close();
       expect(deniedResp.statusCode, HttpStatus.forbidden);

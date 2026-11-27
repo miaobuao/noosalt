@@ -1,5 +1,5 @@
 import { Show, createEffect, createSignal } from "solid-js";
-import { Dialog, NsButton, NsSwitch } from "@noosalt/ui";
+import { Dialog, NsButton, NsSwitch } from "@spacekernel/ui";
 import type { FilesDict } from "../locales";
 import type {
   ConflictResolution,

@@ -1,5 +1,5 @@
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import type { ThreadEvent, ThreadState } from "../domain/types.ts";
 import {
   formatSize,
@@ -61,7 +61,7 @@ function splitTextAndImages(
  * conversation transcript.
  */
 export async function applyToolOutputSpillPolicy(opts: {
-  vfs?: Pick<NoosaltApi["vfs"], "mkdir" | "writeText">;
+  vfs?: Pick<SpaceKernelApi["vfs"], "mkdir" | "writeText">;
   threadId: string;
   toolCallId: string;
   toolName: string;

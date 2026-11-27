@@ -24,7 +24,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{generate_master_key, random_staging_suffix};
 
-const ENTROPY_DOMAIN: &[u8] = b"noosalt-dpapi-master-key-v1";
+const ENTROPY_DOMAIN: &[u8] = b"spacekernel-dpapi-master-key-v1";
 const MAX_DPAPI_BLOB_BYTES: u64 = 16 * 1024;
 const KEY_FILE_NAME: &str = "master.key.dpapi";
 
@@ -228,7 +228,7 @@ impl KeyPort for WindowsDpapiKeyPort {
             let key = generate_master_key()?;
             let sealed = dpapi_protect(&*key)?;
             let staging = self.dir.join(format!(
-                ".noosalt-dpapi-master-key-v1.pending.{}",
+                ".spacekernel-dpapi-master-key-v1.pending.{}",
                 random_staging_suffix()?
             ));
             let mut staged = OpenOptions::new()

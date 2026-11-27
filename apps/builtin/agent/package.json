@@ -1,10 +1,10 @@
 {
-  "name": "com.noosalt.agent",
+  "name": "sys.agent",
   "version": "0.1.0",
   "description": "Cross-Space AI workspace companion with E2EE Personal Home sync",
   "private": true,
   "type": "module",
-  "noosalt": {
+  "spaceApp": {
     "schemaVersion": 1,
     "displayName": {
       "en": "Agent",
@@ -34,7 +34,7 @@
         },
         "capabilities": [
           {
-            "id": "com.noosalt.net@1:http",
+            "id": "sys.net@1:http",
             "hosts": [
               "*"
             ],
@@ -44,7 +44,7 @@
             }
           },
           {
-            "id": "com.noosalt.shell@1",
+            "id": "sys.shell@1",
             "reason": {
               "en": "Run sandboxed shell commands on mounted Space folders",
               "zh": "在已挂载的空间目录中执行沙箱命令"
@@ -59,9 +59,9 @@
     "@earendil-works/pi-ai": "1.6.0",
     "@earendil-works/pi-schema": "1.6.0",
     "@modelcontextprotocol/client": "^2.4.0",
-    "@noosalt/sdk": "workspace:*",
-    "@noosalt/sdk-solid": "workspace:*",
-    "@noosalt/ui": "workspace:*",
+    "@spacekernel/sdk": "workspace:*",
+    "@spacekernel/sdk-solid": "workspace:*",
+    "@spacekernel/ui": "workspace:*",
     "@opencode-ai/models": "^0.0.143",
     "@shikijs/core": "^4.6.0",
     "@shikijs/engine-javascript": "^4.6.0",

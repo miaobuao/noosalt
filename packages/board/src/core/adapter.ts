@@ -13,7 +13,7 @@ export interface BoardRemotePresenceEvent {
  * Backend-agnostic synchronization port for collaborative whiteboards.
  *
  * Implementations bridge any underlying persistence/transport layer
- * (Noosalt CRDT Bundles, single-file Markdown blocks, IndexedDB, in-memory hubs,
+ * (Space Kernel CRDT Bundles, single-file Markdown blocks, IndexedDB, in-memory hubs,
  * WebRTC, etc.) without coupling canvas rendering or UI shells to a specific backend.
  */
 export interface BoardSyncAdapter {

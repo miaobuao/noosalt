@@ -345,7 +345,7 @@ class _RecordingClientGateway implements ClientGateway {
     return LaunchedProcessDto(
       pid: pid,
       kind: ProcessKindDto.gui,
-      appId: 'com.noosalt.workbench',
+      appId: 'sys.workbench',
       name: {'en': 'Workbench'},
       scope: DomainKindDto.home,
       uiKit: true,
@@ -358,12 +358,12 @@ class _RecordingClientGateway implements ClientGateway {
       appFiles: const [],
       mounts: const [],
       capabilities: const [
-        'com.noosalt.wm@1',
-        'com.noosalt.compositor@1',
-        'com.noosalt.spaces@1:read',
-        'com.noosalt.pkg@1:read',
-        'com.noosalt.intent@1:open',
-        'com.noosalt.bindings@1',
+        'sys.wm@1',
+        'sys.compositor@1',
+        'sys.spaces@1:read',
+        'sys.pkg@1:read',
+        'sys.intent@1:open',
+        'sys.bindings@1',
       ],
       httpHosts: const [],
     );
@@ -395,7 +395,7 @@ class _RecordingClientGateway implements ClientGateway {
       ppid: desktopPid,
       kind: ProcessKindDto.gui,
       appId: appId,
-      name: {'en': appId == 'com.noosalt.members' ? 'Members' : 'Files'},
+      name: {'en': appId == 'sys.members' ? 'Members' : 'Files'},
       scope: DomainKindDto.space,
       uiKit: true,
       launchType: LaunchTypeDto.singleton,
@@ -406,11 +406,11 @@ class _RecordingClientGateway implements ClientGateway {
           '<!doctype html><html><head></head><body>SECRET_CHILD_HTML</body></html>',
       appFiles: const [],
       mounts: const [],
-      capabilities: appId == 'com.noosalt.members'
-          ? const ['com.noosalt.members@1:read', 'com.noosalt.members@1:manage']
+      capabilities: appId == 'sys.members'
+          ? const ['sys.members@1:read', 'sys.members@1:manage']
           : const [
-              'com.noosalt.intent@1:pick_files',
-              'com.noosalt.intent@1:open',
+              'sys.intent@1:pick_files',
+              'sys.intent@1:open',
             ],
       httpHosts: const [],
     );
@@ -570,7 +570,7 @@ void main() {
       // 2. Workbench spawns Members via HostRpcDispatcher -> zero entryHtml/appFiles leaked.
       final spawned = await tester.runAsync(
         () => dispatcher.dispatch(workbenchPid, 'proc.spawn', {
-          'appId': 'com.noosalt.members',
+          'appId': 'sys.members',
         }),
       );
       final spawnedMap = spawned! as Map<String, Object?>;
@@ -705,7 +705,7 @@ void main() {
 
       final spawned = (await tester.runAsync(
         () => dispatcher.dispatch(workbenchPid, 'proc.spawn', {
-          'appId': 'com.noosalt.members',
+          'appId': 'sys.members',
         }),
       ))! as Map<String, Object?>;
       final membersPid = BigInt.from(spawned['pid']! as int);

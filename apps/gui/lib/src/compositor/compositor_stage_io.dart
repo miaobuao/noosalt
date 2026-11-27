@@ -12,7 +12,7 @@ import 'stage_server_io.dart';
 const bool kCompositorUsesWebShell = false;
 
 /// Native Flat Compositor Stage:
-/// - Strictly 1 native WebView (`noosalt-stage`) loading `StageOriginServer`
+/// - Strictly 1 native WebView (`spacekernel-stage`) loading `StageOriginServer`
 /// - Per-PID loopback `LocalOriginServer` (`1 pid = 1 origin = 1 iframe`)
 /// - Enforces native `setAllowedLoopbackPorts`, `setInterceptedKeys`, and `clearOriginData`
 /// - Zero `rust/` or `host/` UI widget imports
@@ -40,7 +40,7 @@ class _CompositorStageIoState extends State<CompositorStage>
     implements CompositorStageBackend {
   static int _stageViewCounter = 1;
 
-  late final String _viewId = 'noosalt-stage-${_stageViewCounter++}';
+  late final String _viewId = 'spacekernel-stage-${_stageViewCounter++}';
   late final AppWebSurfaceDriver _driver =
       widget.driver ?? AppWebSurfaceDriver.createDefault();
   final GlobalKey _stageKey = GlobalKey();
@@ -158,7 +158,7 @@ class _CompositorStageIoState extends State<CompositorStage>
   }
 
   Future<void> _bootStage() async {
-    _sdkJsBytes = await widget.gateway.readSysAsset('/sys/sdk/noosalt.js');
+    _sdkJsBytes = await widget.gateway.readSysAsset('/sys/sdk/spacekernel.js');
     try {
       _uiKitCssBytes = await widget.gateway.readSysAsset('/sys/sdk/ui.css');
     } catch (_) {

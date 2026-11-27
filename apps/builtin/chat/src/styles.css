@@ -1,5 +1,5 @@
-@import "@noosalt/ui/tailwind.css";
-@import "@noosalt/board/board.css";
+@import "@spacekernel/ui/tailwind.css";
+@import "@spacekernel/board/board.css";
 
 @layer base {
   body {

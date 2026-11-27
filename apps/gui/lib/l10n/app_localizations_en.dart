@@ -667,7 +667,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get pasteRecoveryCardText =>
-      'Or paste encrypted recovery text (noosalt-recovery-v1:...)';
+      'Or paste encrypted recovery text (space-recovery-v1:...)';
 
   @override
   String recoveryCardLoaded(String name) {
@@ -1106,7 +1106,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get defaultUntitledFileName => 'untitled.txt';
 
   @override
-  String get recoveryCardFileTypeLabel => 'Noosalt Recovery Card';
+  String get recoveryCardFileTypeLabel => 'Space Recovery Card';
 
   @override
   String get serviceTriggerManual => 'manual';

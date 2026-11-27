@@ -1,4 +1,4 @@
-#include "noosalt_webview_plugin.h"
+#include "spacekernel_webview_plugin.h"
 
 #include <objbase.h>
 #include <unknwn.h>
@@ -229,7 +229,7 @@ std::string LookupString(const flutter::EncodableMap& map, const char* key) {
 
 }  // namespace
 
-struct NoosaltWebViewPlugin::ViewEntry {
+struct SpaceWebViewPlugin::ViewEntry {
   HWND host_hwnd = nullptr;
   ICoreWebView2Controller* controller = nullptr;
   ICoreWebView2* webview = nullptr;
@@ -289,7 +289,7 @@ bool ParseStrictLocalhostPortWide(const std::wstring& uri, int* out_port) {
   return true;
 }
 
-bool IsAllowedNavigationForEntry(const NoosaltWebViewPlugin::ViewEntry* entry,
+bool IsAllowedNavigationForEntry(const SpaceWebViewPlugin::ViewEntry* entry,
                                  const std::wstring& uri,
                                  bool is_main_frame) {
   if (entry == nullptr || entry->disposed) return false;
@@ -308,7 +308,7 @@ bool IsAllowedNavigationForEntry(const NoosaltWebViewPlugin::ViewEntry* entry,
 class NavigationGuardHandler final
     : public ICoreWebView2NavigationStartingEventHandler {
  public:
-  NavigationGuardHandler(NoosaltWebViewPlugin::ViewEntry* entry,
+  NavigationGuardHandler(SpaceWebViewPlugin::ViewEntry* entry,
                          bool is_main_frame)
       : entry_(entry), is_main_frame_(is_main_frame) {}
 
@@ -351,7 +351,7 @@ class NavigationGuardHandler final
 
  private:
   volatile LONG ref_count_ = 1;
-  NoosaltWebViewPlugin::ViewEntry* entry_;
+  SpaceWebViewPlugin::ViewEntry* entry_;
   bool is_main_frame_;
 };
 
@@ -394,7 +394,7 @@ class BlockNewWindowHandler final
 class ControllerCompletedHandler final
     : public ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
  public:
-  explicit ControllerCompletedHandler(NoosaltWebViewPlugin::ViewEntry* entry)
+  explicit ControllerCompletedHandler(SpaceWebViewPlugin::ViewEntry* entry)
       : entry_(entry) {}
 
   ULONG STDMETHODCALLTYPE AddRef() override {
@@ -455,13 +455,13 @@ class ControllerCompletedHandler final
 
  private:
   volatile LONG ref_count_ = 1;
-  NoosaltWebViewPlugin::ViewEntry* entry_;
+  SpaceWebViewPlugin::ViewEntry* entry_;
 };
 
 class EnvironmentCompletedHandler final
     : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
  public:
-  explicit EnvironmentCompletedHandler(NoosaltWebViewPlugin::ViewEntry* entry)
+  explicit EnvironmentCompletedHandler(SpaceWebViewPlugin::ViewEntry* entry)
       : entry_(entry) {}
 
   ULONG STDMETHODCALLTYPE AddRef() override {
@@ -503,17 +503,17 @@ class EnvironmentCompletedHandler final
 
  private:
   volatile LONG ref_count_ = 1;
-  NoosaltWebViewPlugin::ViewEntry* entry_;
+  SpaceWebViewPlugin::ViewEntry* entry_;
 };
 
 }  // namespace
 
-NoosaltWebViewPlugin::NoosaltWebViewPlugin(flutter::BinaryMessenger* messenger,
+SpaceWebViewPlugin::SpaceWebViewPlugin(flutter::BinaryMessenger* messenger,
                                            HWND parent_hwnd)
     : parent_hwnd_(parent_hwnd) {
   webview2_loader_ = LoadLibraryW(L"WebView2Loader.dll");
   channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
-      messenger, "noosalt_webview",
+      messenger, "spacekernel_webview",
       &flutter::StandardMethodCodec::GetInstance());
   channel_->SetMethodCallHandler(
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
@@ -521,9 +521,9 @@ NoosaltWebViewPlugin::NoosaltWebViewPlugin(flutter::BinaryMessenger* messenger,
                  result) { HandleMethodCall(call, std::move(result)); });
 }
 
-NoosaltWebViewPlugin::~NoosaltWebViewPlugin() { DisposeAll(); }
+SpaceWebViewPlugin::~SpaceWebViewPlugin() { DisposeAll(); }
 
-void NoosaltWebViewPlugin::DisposeAll() {
+void SpaceWebViewPlugin::DisposeAll() {
   views_.clear();
   if (channel_) {
     channel_->SetMethodCallHandler(nullptr);
@@ -535,7 +535,7 @@ void NoosaltWebViewPlugin::DisposeAll() {
   }
 }
 
-bool NoosaltWebViewPlugin::IsLoopbackHttpUrl(const std::string& url) {
+bool SpaceWebViewPlugin::IsLoopbackHttpUrl(const std::string& url) {
   if (url == "about:blank") return true;
   static constexpr const char* kPrefix = "http://localhost:";
   const size_t prefix_len = std::strlen(kPrefix);
@@ -552,7 +552,7 @@ bool NoosaltWebViewPlugin::IsLoopbackHttpUrl(const std::string& url) {
          url[pos] == '#';
 }
 
-std::wstring NoosaltWebViewPlugin::Utf8ToWide(const std::string& utf8) {
+std::wstring SpaceWebViewPlugin::Utf8ToWide(const std::string& utf8) {
   if (utf8.empty()) return std::wstring();
   int len = MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
                                 static_cast<int>(utf8.size()), nullptr, 0);
@@ -563,7 +563,7 @@ std::wstring NoosaltWebViewPlugin::Utf8ToWide(const std::string& utf8) {
   return out;
 }
 
-RECT NoosaltWebViewPlugin::ComputeScaledRect(double x,
+RECT SpaceWebViewPlugin::ComputeScaledRect(double x,
                                              double y,
                                              double width,
                                              double height) const {
@@ -577,7 +577,7 @@ RECT NoosaltWebViewPlugin::ComputeScaledRect(double x,
   return rect;
 }
 
-void NoosaltWebViewPlugin::HandleMethodCall(
+void SpaceWebViewPlugin::HandleMethodCall(
     const flutter::MethodCall<flutter::EncodableValue>& method_call,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   const auto* args =

@@ -1,0 +1,17 @@
+{
+  "name": "Noosalt",
+  "shortName": "Noosalt",
+  "slug": "noosalt",
+  "organization": "com.noosalt",
+  "description": {
+    "en": "End-to-end encrypted collaborative Space.",
+    "zh": "去中心化、端到端加密的可塑性协作空间。"
+  },
+  "bundleId": {
+    "android": "com.noosalt.app",
+    "ios": "com.noosalt.app",
+    "macos": "com.noosalt.app",
+    "linux": "com.noosalt.app",
+    "windows": "com.noosalt.app"
+  }
+}

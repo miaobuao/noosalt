@@ -20,8 +20,8 @@ use crate::error::KernelError;
 use crate::identity::{DeviceIdentity, UserControlState};
 use crate::key_distribution::KeyDistributionPayloadV1;
 
-const PURPOSE_DOMAIN_CONTROL: &[u8] = b"noosalt/domain-control/v1";
-const PURPOSE_HISTORY_SEAL_ROOT: &[u8] = b"noosalt/history-seal-root/v1";
+const PURPOSE_DOMAIN_CONTROL: &[u8] = b"spacekernel/domain-control/v1";
+const PURPOSE_HISTORY_SEAL_ROOT: &[u8] = b"spacekernel/history-seal-root/v1";
 
 /// Maximum `RecordId` entries encoded inline in a single `DomainControlRecordV1` or
 /// `SealHistoryChunk` frame (matches `CanonicalSet` decode bound so no persisted control
@@ -518,7 +518,7 @@ pub enum DomainControlOp {
         grant_id: InvitationId,
         user: UserId,
     },
-    /// Sets optional human label and app tag on a domain (used by `com.noosalt.domains@1`).
+    /// Sets optional human label and app tag on a domain (used by `sys.domains@1`).
     SetDomainMeta {
         label: Option<String>,
         app_tag: Option<String>,

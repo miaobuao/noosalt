@@ -10,7 +10,7 @@ import {
   MessageSquareIcon,
   StopIcon,
   XIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type {
   ApprovalRequestRecord,
   RuntimeRequestResolution,

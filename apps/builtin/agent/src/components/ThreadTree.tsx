@@ -9,7 +9,7 @@ import {
   LayersIcon,
   PinIcon,
   TrashIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type { ThreadSearchMatch, ThreadShell } from "../domain/types";
 import type { AgentMessages } from "../locales";
 import {

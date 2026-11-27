@@ -66,7 +66,7 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
     let workbench_manifest = serde_json::json!({
         "name": PKG_WORKBENCH,
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "scope": "home",
             "displayName": { "en": "Workbench" },
@@ -290,7 +290,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
         &serde_json::json!({
             "name": app_id,
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "DomApp" },
                 "icon": "assets/icon.svg",
@@ -328,7 +328,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
         &serde_json::json!({
             "name": other_app_id,
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "OtherDom" },
                 "icon": "assets/icon.svg",
@@ -487,7 +487,7 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
     let manifest_v1 = serde_json::json!({
         "name": app_existing,
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Existing App" },
             "icon": "assets/icon.svg",
@@ -579,7 +579,7 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
     let manifest_v3 = serde_json::json!({
         "name": app_existing,
         "version": "1.1.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Existing App" },
             "icon": "assets/icon.svg",
@@ -654,7 +654,7 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
         &serde_json::json!({
             "name": app_id,
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "MultiUnit" },
                 "icon": "assets/icon.svg",
@@ -1018,7 +1018,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     let manifest_v1 = serde_json::json!({
         "name": app_id,
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "AtomicPkg" },
             "icon": "assets/icon.svg",
@@ -1108,7 +1108,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     let broken_manifest = serde_json::json!({
         "name": app_id,
         "version": "2.0.0-broken",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "AtomicPkg" },
             "icon": "assets/icon.svg",
@@ -1155,7 +1155,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     let manifest_v2 = serde_json::json!({
         "name": app_id,
         "version": "2.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "AtomicPkg" },
             "icon": "assets/icon.svg",
@@ -1379,7 +1379,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
     let manifest = serde_json::json!({
         "name": app_id,
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "ScopeTest" },
             "icon": "assets/icon.svg",
@@ -1428,7 +1428,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
     let caller_manifest = serde_json::json!({
         "name": caller_app_id,
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "BindingsClient" },
             "icon": "assets/icon.svg",
@@ -1597,7 +1597,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
     let conflicting_manifest = serde_json::json!({
         "name": "org.example.conflict",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Conflict" },
             "icon": "assets/icon.svg",
@@ -1635,7 +1635,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
     let multi_manifest = serde_json::json!({
         "name": "org.example.multi",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Multi" },
             "icon": "assets/icon.svg",
@@ -1812,7 +1812,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     let exfil_manifest = serde_json::json!({
         "name": "org.example.exfilfiles",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "ExfilFiles" },
             "icon": "assets/icon.svg",
@@ -1836,7 +1836,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     let dual_mount_manifest = serde_json::json!({
         "name": "org.example.dualmount",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "DualMount" },
             "icon": "assets/icon.svg",
@@ -1862,7 +1862,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     let split_exfil_manifest = serde_json::json!({
         "name": "org.example.splitexfil",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "SplitExfil" },
             "icon": "assets/icon.svg",
@@ -1937,7 +1937,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     let own_data_exfil_manifest = serde_json::json!({
         "name": "org.example.exfilchat",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "ExfilChat" },
             "icon": "assets/icon.svg",
@@ -1958,12 +1958,12 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "manifest combining spaces@1:mount_own_data and net@1:http MUST be rejected"
     );
 
-    // `com.noosalt.media@1:microphone` is Tier-2 (requires non-empty reason) and surface-only
+    // `sys.media@1:microphone` is Tier-2 (requires non-empty reason) and surface-only
     // (strictly disallowed on headless service/oneshot units).
     let mic_no_reason = serde_json::json!({
         "name": "org.example.micnoreason",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "MicNoReason" },
             "icon": "assets/icon.svg",
@@ -1985,7 +1985,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     let mic_bg_service = serde_json::json!({
         "name": "org.example.micbg",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "MicBg" },
             "icon": "assets/icon.svg",
@@ -2109,7 +2109,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         &serde_json::json!({
             "name": files_app_id,
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "CrossFiles" },
                 "icon": "assets/icon.svg",
@@ -2132,7 +2132,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         &serde_json::json!({
             "name": store_app_id,
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "CrossStore" },
                 "icon": "assets/icon.svg",
@@ -2154,7 +2154,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         &serde_json::json!({
             "name": editor_app_id,
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "MdEditor" },
                 "icon": "assets/icon.svg",
@@ -2181,7 +2181,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         &serde_json::json!({
             "name": members_app_id,
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "Members" },
                 "icon": "assets/icon.svg",
@@ -2202,7 +2202,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         &serde_json::json!({
             "name": global_members_app_id,
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "GlobalMembers" },
                 "icon": "assets/icon.svg",
@@ -2225,7 +2225,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         &serde_json::json!({
             "name": chat_app_id,
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "CrossChat" },
                 "icon": "assets/icon.svg",
@@ -2697,7 +2697,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     let untrusted_manifest = serde_json::json!({
         "name": "org.test.untrusted",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "scope": "space",
             "displayName": { "en": "Untrusted" },
@@ -2715,7 +2715,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     let node_only_manifest = serde_json::json!({
         "name": "org.test.nodeonly",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "scope": "space",
             "displayName": { "en": "NodeOnly" },
@@ -2734,7 +2734,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     let gallery_manifest = serde_json::json!({
         "name": "org.test.gallery",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "scope": "space",
             "displayName": { "en": "Gallery" },
@@ -2753,7 +2753,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     let settings_manifest = serde_json::json!({
         "name": "org.test.settings",
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "scope": "space",
             "displayName": { "en": "Settings" },
@@ -3115,7 +3115,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
     let custom_wb_manifest = serde_json::json!({
         "name": custom_wb_id,
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Custom Workbench" },
             "icon": "assets/icon.svg",
@@ -3157,7 +3157,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
     let ordinary_manifest = serde_json::json!({
         "name": ordinary_id,
         "version": "1.0.0",
-        "noosalt": {
+        "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Ordinary App" },
             "icon": "assets/icon.svg",

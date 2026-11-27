@@ -1,6 +1,6 @@
 import type {
   CallOptions,
-  NoosaltApi,
+  SpaceKernelApi,
   PubsubServiceConnection,
   PubsubServiceEvent,
   VfsLogEvent,
@@ -8,7 +8,7 @@ import type {
 
 /**
  * Pure user-space CRDT Bundle over generic VFS primitives (`AppendLog` + `File` snapshot)
- * and `com.noosalt.pubsub@1` ephemeral gossip.
+ * and `sys.pubsub@1` ephemeral gossip.
  *
  * Directory layout at `<bundleDir>`:
  * - `<bundleDir>/ops`      — `AppendLog` (`core.log@1`) Delta WAL
@@ -40,7 +40,7 @@ export interface CrdtCodec<TState, TDelta, TSnapshot = TState> {
 }
 
 export type CrdtBundleVfs = Pick<
-  NoosaltApi["vfs"],
+  SpaceKernelApi["vfs"],
   "mkdir" | "readText" | "writeCas" | "stat" | "createLog" | "appendLog" | "readLog"
 >;
 

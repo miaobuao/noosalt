@@ -2,7 +2,7 @@ import 'dart:typed_data';
 
 import '../rust/api/dto.dart';
 
-const String noosaltFrameMime = 'application/x-noosalt-frame';
+const String spaceKernelFrameMime = 'application/x-spacekernel-frame';
 
 typedef LocalOriginRpcHandler = Future<Object?> Function(
   BigInt pid,

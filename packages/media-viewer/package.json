@@ -1,5 +1,5 @@
 {
-  "name": "@noosalt/media-viewer",
+  "name": "@spacekernel/media-viewer",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -11,7 +11,7 @@
     "./media-viewer.css": "./src/media-viewer.css"
   },
   "dependencies": {
-    "@noosalt/ui": "workspace:*",
+    "@spacekernel/ui": "workspace:*",
     "photoswipe": "5.4.4",
     "solid-js": "1.9.20"
   }

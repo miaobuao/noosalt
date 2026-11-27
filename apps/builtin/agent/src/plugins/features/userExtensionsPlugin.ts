@@ -1,5 +1,5 @@
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import type {
   ContextLayer,
   ToolEffect,
@@ -358,7 +358,7 @@ function normalizeToolExposure(raw: unknown): ToolExposure {
 }
 
 export function createUserExtensionsPlugin(
-  vfs: Pick<NoosaltApi["vfs"], "readdir" | "readText">,
+  vfs: Pick<SpaceKernelApi["vfs"], "readdir" | "readText">,
   opts?: {
     onUpdate?: () => void;
     workerFactory?: WorkerFactory;

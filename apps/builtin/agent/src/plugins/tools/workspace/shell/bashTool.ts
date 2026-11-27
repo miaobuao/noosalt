@@ -1,6 +1,6 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
@@ -9,7 +9,7 @@ import {
 } from "../../../../utils/truncate.ts";
 import { normalizeCtxPath } from "../pathPolicy.ts";
 
-export type BashToolShell = Pick<NoosaltApi["shell"], "exec">;
+export type BashToolShell = Pick<SpaceKernelApi["shell"], "exec">;
 
 export interface BashToolOptions {
   readOnly?: boolean;

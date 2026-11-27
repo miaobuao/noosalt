@@ -269,7 +269,7 @@ async function createIdentity(
   await copyBtn.click();
   const armor = await waitForClipboardMatch(
     page,
-    /^noosalt-recovery-v1:/,
+    /^space-recovery-v1:/,
     "encrypted recovery armor",
     15000,
   );
@@ -381,7 +381,7 @@ async function getWorkbenchAndFilesFrames(page, spaceName, { timeout = 25000 } =
   const { appIframeEl: filesIframeEl, appFrame: filesFrame } = await launchApp(
     page,
     workbenchFrame,
-    "com.noosalt.files",
+    "sys.files",
     { timeout },
   );
   await filesFrame.locator('[data-testid="toggle-places-btn"]').waitFor({ state: "visible", timeout });
@@ -425,7 +425,7 @@ async function createSpaceAndSaveFile(page, spaceName, fileName, content) {
   await filesFrame.locator(".ns-modal").getByRole("button", { name: "Create", exact: true }).click();
 
   const editorFrame = page
-    .frameLocator('iframe[data-role="window"][data-app-id="com.noosalt.text-editor"]:not([inert])')
+    .frameLocator('iframe[data-role="window"][data-app-id="sys.text-editor"]:not([inert])')
     .first();
   await fillCodeEditor(page, editorFrame, content);
   const saveBtn = editorFrame.locator("#saveBtn");
@@ -451,7 +451,7 @@ async function openSpaceAndFile(page, spaceName, fileName, { timeout = 30000 } =
   await entryBtn.waitFor({ timeout });
   await entryBtn.click();
   const editorFrame = page
-    .frameLocator('iframe[data-role="window"][data-app-id="com.noosalt.text-editor"]:not([inert])')
+    .frameLocator('iframe[data-role="window"][data-app-id="sys.text-editor"]:not([inert])')
     .first();
   await editorFrame.locator("#editor .cm-content").waitFor({ state: "visible", timeout });
   return editorFrame;
@@ -462,7 +462,7 @@ async function openDevicesInTrustedSettings(page) {
   const { appFrame: settingsFrame } = await launchApp(
     page,
     workbenchFrame,
-    "com.noosalt.settings",
+    "sys.settings",
   );
   await settingsFrame.locator('[data-testid="settings-nav-devices"]').click();
   await settingsFrame.locator('[data-testid="settings-open-pairing-btn"]').click();
@@ -519,7 +519,7 @@ async function testCrossTabIdbBlocked(browser, baseUrl) {
     await tab1.goto(blankUrl);
     await tab2.goto(blankUrl);
 
-    const dbName = "noosalt-keyhost-v1:pw-real-blocked";
+    const dbName = "spacekernel-keyhost-v1:pw-real-blocked";
     await tab1.evaluate(
       (name) =>
         new Promise((resolve, reject) => {
@@ -787,8 +787,8 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       `Expected workbench iframe sandbox="allow-scripts", got ${JSON.stringify(await workbenchIframeEl.getAttribute("sandbox"))}`,
     );
     assert(
-      (await workbenchIframeEl.getAttribute("data-app-id")) === "com.noosalt.workbench",
-      `Expected workbench data-app-id=com.noosalt.workbench, got ${JSON.stringify(await workbenchIframeEl.getAttribute("data-app-id"))}`,
+      (await workbenchIframeEl.getAttribute("data-app-id")) === "sys.workbench",
+      `Expected workbench data-app-id=sys.workbench, got ${JSON.stringify(await workbenchIframeEl.getAttribute("data-app-id"))}`,
     );
     assert(
       (await workbenchFrame.locator("iframe").count()) === 0,
@@ -810,12 +810,12 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
 
     // Verify lazy loading of non-booted system apps.
     for (const lazyApp of [
-      "com.noosalt.chat",
-      "com.noosalt.terminal",
-      "com.noosalt.members",
-      "com.noosalt.markdown",
-      "com.noosalt.text-editor",
-      "com.noosalt.settings",
+      "sys.chat",
+      "sys.terminal",
+      "sys.members",
+      "sys.markdown",
+      "sys.text-editor",
+      "sys.settings",
     ]) {
       assert(
         !sysAppRequests.some((u) => u.includes(`/sys-apps/apps/${lazyApp}/`)),
@@ -844,7 +844,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     const { appIframeEl: membersIframeEl, appFrame: membersFrame } = await launchApp(
       page,
       workbenchFrame,
-      "com.noosalt.members",
+      "sys.members",
     );
     await membersFrame
       .locator("#membersTitle")
@@ -855,7 +855,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       "Members app iframe must stay sandboxed with allow-scripts only",
     );
     const filesInertWhileHidden = await page
-      .locator('iframe[data-role="window"][data-app-id="com.noosalt.files"]')
+      .locator('iframe[data-role="window"][data-app-id="sys.files"]')
       .first()
       .evaluate((el) => Boolean(el.inert));
     assert(
@@ -883,7 +883,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     );
 
     // 3. Create notes.md in Files -> auto-opens Markdown via sys.open in a horizontal BSP split -> save & verify history.
-    await launchApp(page, workbenchFrame, "com.noosalt.files");
+    await launchApp(page, workbenchFrame, "sys.files");
     await filesFrame.locator("#newFileBtn").click();
     const fileModalInput = filesFrame.locator('.ns-modal input[type="text"]');
     await fileModalInput.waitFor({ timeout: 15000 });
@@ -891,11 +891,11 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await filesFrame.locator(".ns-modal").getByRole("button", { name: "Create", exact: true }).click();
 
     const notesEditor = page
-      .frameLocator('iframe[data-role="window"][data-app-id="com.noosalt.markdown"]:not([inert])')
+      .frameLocator('iframe[data-role="window"][data-app-id="sys.markdown"]:not([inert])')
       .first();
     await fillCodeEditor(page, notesEditor, "hello-os-kernel");
     assert(
-      sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.markdown/assets/main.js")),
+      sysAppRequests.some((u) => u.includes("/sys-apps/apps/sys.markdown/assets/main.js")),
       `Expected Markdown main.js to be lazily fetched when opening notes.md, saw: ${JSON.stringify(sysAppRequests)}`,
     );
     await notesEditor.locator("#saveBtn").click();
@@ -906,11 +906,11 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await filesFrame.locator('[data-testid="files-places-sidebar"]').waitFor({ state: "visible", timeout: 10000 });
     await filesFrame.locator('[data-testid="active-volume-trust-pill"]').waitFor({ state: "visible", timeout: 10000 });
     const desktopFilesBox = await page
-      .locator('iframe[data-role="window"][data-app-id="com.noosalt.files"]:not([inert])')
+      .locator('iframe[data-role="window"][data-app-id="sys.files"]:not([inert])')
       .first()
       .boundingBox();
     const desktopMdBox = await page
-      .locator('iframe[data-role="window"][data-app-id="com.noosalt.markdown"]:not([inert])')
+      .locator('iframe[data-role="window"][data-app-id="sys.markdown"]:not([inert])')
       .first()
       .boundingBox();
     assert(
@@ -935,10 +935,10 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     const { appFrame: scratchEditor } = await launchApp(
       page,
       workbenchFrame,
-      "com.noosalt.text-editor",
+      "sys.text-editor",
     );
     assert(
-      sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.text-editor/assets/main.js")),
+      sysAppRequests.some((u) => u.includes("/sys-apps/apps/sys.text-editor/assets/main.js")),
       `Expected Text Editor main.js to be lazily fetched on launch, saw: ${JSON.stringify(sysAppRequests)}`,
     );
     await fillCodeEditor(page, scratchEditor, "scratch-saved-via-host");
@@ -949,12 +949,12 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await scratchEditor.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
 
-    await launchApp(page, workbenchFrame, "com.noosalt.files");
+    await launchApp(page, workbenchFrame, "sys.files");
     await filesFrame.locator("#entries").getByRole("button", { name: "scratch.txt", exact: true }).waitFor({ timeout: 15000 });
 
     // 5. Open Quick Switcher -> fuzzy search -> launch Terminal lazily.
     assert(
-      !sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.terminal/")),
+      !sysAppRequests.some((u) => u.includes("/sys-apps/apps/sys.terminal/")),
       `Terminal assets must stay unfetched until opened, saw: ${JSON.stringify(sysAppRequests)}`,
     );
     await workbenchFrame.locator('[data-testid="open-quick-switcher"]').click();
@@ -962,11 +962,11 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await workbenchFrame.locator('[data-testid="quick-switcher-overlay"] input').fill("term");
     await workbenchFrame.locator('[data-testid="quick-switcher-overlay"] input').press("Enter");
     const termFrame = page
-      .frameLocator('iframe[data-role="window"][data-app-id="com.noosalt.terminal"]:not([inert])')
+      .frameLocator('iframe[data-role="window"][data-app-id="sys.terminal"]:not([inert])')
       .first();
     await termFrame.locator("#terminalStage").waitFor({ state: "visible", timeout: 20000 });
     assert(
-      sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.terminal/assets/main.js")),
+      sysAppRequests.some((u) => u.includes("/sys-apps/apps/sys.terminal/assets/main.js")),
       `Expected Terminal main.js to be lazily fetched on launch, saw: ${JSON.stringify(sysAppRequests)}`,
     );
 
@@ -974,14 +974,14 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     const { appIframeEl: settingsIframeEl, appFrame: settingsFrame } = await launchApp(
       page,
       workbenchFrame,
-      "com.noosalt.settings",
+      "sys.settings",
     );
     assert(
       (await settingsIframeEl.getAttribute("sandbox")) === "allow-scripts",
       "Settings sys-app iframe must stay sandboxed with allow-scripts only",
     );
     assert(
-      sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.settings/assets/main.js")),
+      sysAppRequests.some((u) => u.includes("/sys-apps/apps/sys.settings/assets/main.js")),
       `Expected Settings main.js to be lazily fetched on launch, saw: ${JSON.stringify(sysAppRequests)}`,
     );
     await settingsFrame.locator('[data-testid="settings-app-root"]').waitFor({ state: "visible", timeout: 15000 });
@@ -1010,7 +1010,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     const { appIframeEl: chatIframeEl, appFrame: chatFrame } = await launchApp(
       page,
       workbenchFrame,
-      "com.noosalt.chat",
+      "sys.chat",
     );
     assert(
       (await chatIframeEl.getAttribute("sandbox")) === "allow-scripts",
@@ -1021,7 +1021,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       `All sandboxed guest iframes must deny direct microphone access (host-mediated only), got: ${await chatIframeEl.getAttribute("allow")}`,
     );
     const filesAllowAttr = await page
-      .locator('iframe[data-role="window"][data-app-id="com.noosalt.files"]')
+      .locator('iframe[data-role="window"][data-app-id="sys.files"]')
       .first()
       .getAttribute("allow");
     assert(
@@ -1029,7 +1029,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       `Files sys-app iframe without media@1:microphone must deny microphone, got: ${filesAllowAttr}`,
     );
     assert(
-      sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.chat/assets/main.js")),
+      sysAppRequests.some((u) => u.includes("/sys-apps/apps/sys.chat/assets/main.js")),
       `Expected Chat main.js to be lazily fetched on launch, saw: ${JSON.stringify(sysAppRequests)}`,
     );
     await chatFrame.locator('[data-testid="chat-space-rail"]').waitFor({ state: "visible", timeout: 15000 });
@@ -1250,7 +1250,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       };
       ch.port1.start();
       window.postMessage(
-        { type: "noosalt:stage-attach", attachNonce: "0000000000000000" },
+        { type: "spacekernel:stage-attach", attachNonce: "0000000000000000" },
         "*",
         [ch.port2],
       );
@@ -1276,14 +1276,14 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       } catch {
         result.storageBlocked = true;
       }
-      if (globalThis.noosalt && typeof globalThis.noosalt.call === "function") {
+      if (globalThis.spacekernel && typeof globalThis.spacekernel.call === "function") {
         try {
-          await globalThis.noosalt.call("proc.spawn", { appId: "com.noosalt.files" });
+          await globalThis.spacekernel.call("proc.spawn", { appId: "sys.files" });
         } catch {
           result.procSpawnDenied = true;
         }
         try {
-          await globalThis.noosalt.call("members.list", {});
+          await globalThis.spacekernel.call("members.list", {});
         } catch {
           result.membersDenied = true;
         }
@@ -1309,7 +1309,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       document.body.appendChild(f);
     });
     await page
-      .locator('iframe[data-role="window"][data-app-id="com.noosalt.terminal"]')
+      .locator('iframe[data-role="window"][data-app-id="sys.terminal"]')
       .waitFor({ state: "detached", timeout: 5000 });
 
     // 7. Portrait Tablet (768x980) form factor check: single Dock rail + real vertical BSP split!
@@ -1328,17 +1328,17 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       }
     }
     await page
-      .locator('iframe[data-role="window"][data-app-id="com.noosalt.markdown"]')
+      .locator('iframe[data-role="window"][data-app-id="sys.markdown"]')
       .waitFor({ state: "detached", timeout: 10000 });
-    await launchApp(page, workbenchFrame, "com.noosalt.files");
+    await launchApp(page, workbenchFrame, "sys.files");
     await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).first().click();
     await workbenchFrame.locator('[data-testid="bsp-split-vertical"]').waitFor({ state: "visible", timeout: 15000 });
     const tabletFilesBox = await page
-      .locator('iframe[data-role="window"][data-app-id="com.noosalt.files"]:not([inert])')
+      .locator('iframe[data-role="window"][data-app-id="sys.files"]:not([inert])')
       .first()
       .boundingBox();
     const tabletMdBox = await page
-      .locator('iframe[data-role="window"][data-app-id="com.noosalt.markdown"]:not([inert])')
+      .locator('iframe[data-role="window"][data-app-id="sys.markdown"]:not([inert])')
       .first()
       .boundingBox();
     assert(
@@ -1368,9 +1368,9 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     if (screenshotsDir) {
       await page.screenshot({ path: path.join(screenshotsDir, "mobile-390x844.png") });
     }
-    await workbenchFrame.locator('[data-testid="drawer-app-com.noosalt.files"]').click();
+    await workbenchFrame.locator('[data-testid="drawer-app-sys.files"]').click();
     await page
-      .locator('iframe[data-role="window"][data-app-id="com.noosalt.files"]:not([inert])')
+      .locator('iframe[data-role="window"][data-app-id="sys.files"]:not([inert])')
       .first()
       .waitFor({ state: "visible", timeout: 15000 });
     console.log("  -> Scenario 5 passed (flat Stage, container_violation proof & 3 form factors).");
@@ -1657,15 +1657,15 @@ async function testWebHttpEgressAndRedirectGuards(browser, baseUrl) {
       document.cookie = "noosalt_host_cookie=must_not_leak; path=/";
     });
 
-    // Launch the built-in Agent via Workbench Dock (holds com.noosalt.net@1:http).
+    // Launch the built-in Agent via Workbench Dock (holds sys.net@1:http).
     const { workbenchFrame } = await getWorkbenchFrame(page);
-    await launchApp(page, workbenchFrame, "com.noosalt.agent");
-    const agentIframe = page.locator('iframe[data-role="window"][data-app-id="com.noosalt.agent"]').first();
+    await launchApp(page, workbenchFrame, "sys.agent");
+    const agentIframe = page.locator('iframe[data-role="window"][data-app-id="sys.agent"]').first();
     await agentIframe.waitFor({ state: "attached", timeout: 25000 });
     const agentFrameHandle = await agentIframe.elementHandle();
     const agentFrame = await agentFrameHandle.contentFrame();
-    assert(agentFrame, "Expected com.noosalt.agent contentFrame");
-    await agentFrame.waitForFunction(() => Boolean(window.noosalt?.http?.fetch), { timeout: 20000 });
+    assert(agentFrame, "Expected sys.agent contentFrame");
+    await agentFrame.waitForFunction(() => Boolean(window.spacekernel?.http?.fetch), { timeout: 20000 });
 
     const basePort = new URL(baseUrl).port;
 
@@ -1677,7 +1677,7 @@ async function testWebHttpEgressAndRedirectGuards(browser, baseUrl) {
     ]) {
       const res = await agentFrame.evaluate(async (url) => {
         try {
-          await window.noosalt.http.fetch({ url, method: "GET" });
+          await window.spacekernel.http.fetch({ url, method: "GET" });
           return { ok: true };
         } catch (err) {
           return { ok: false, message: String(err && err.message ? err.message : err) };
@@ -1693,7 +1693,7 @@ async function testWebHttpEgressAndRedirectGuards(browser, baseUrl) {
     //    (must require trusted host approval, and even if user cancels/denies it fails closed with zero fetch).
     const octalPrivPromise = agentFrame.evaluate(async () => {
       try {
-        await window.noosalt.http.fetch({ url: "https://012.0.0.1/", method: "GET" });
+        await window.spacekernel.http.fetch({ url: "https://012.0.0.1/", method: "GET" });
         return { ok: true };
       } catch (err) {
         return { ok: false, message: String(err && err.message ? err.message : err) };
@@ -1711,7 +1711,7 @@ async function testWebHttpEgressAndRedirectGuards(browser, baseUrl) {
     // Helper to trigger a fetch that pops the trusted host HTTP approval modal and approve it.
     const approveAndFetch = async (url) => {
       const fetchPromise = agentFrame.evaluate(async (targetUrl) => {
-        const resp = await window.noosalt.http.fetch({ url: targetUrl, method: "GET" });
+        const resp = await window.spacekernel.http.fetch({ url: targetUrl, method: "GET" });
         const text = await resp.text();
         return { status: resp.status, text };
       }, url);
@@ -1740,7 +1740,7 @@ async function testWebHttpEgressAndRedirectGuards(browser, baseUrl) {
     ]) {
       const redirOutcome = await agentFrame.evaluate(async (url) => {
         try {
-          await window.noosalt.http.fetch({ url, method: "GET" });
+          await window.spacekernel.http.fetch({ url, method: "GET" });
           return { ok: true };
         } catch (err) {
           return { ok: false, message: String(err && err.message ? err.message : err) };

@@ -1,4 +1,4 @@
-@layer theme, base, noosalt.base, components, utilities;
+@layer theme, base, spacekernel.base, components, utilities;
 @import "tailwindcss";
 @source "../src";
 @source "../../editor-core/src";

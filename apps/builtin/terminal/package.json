@@ -1,10 +1,10 @@
 {
-  "name": "com.noosalt.terminal",
+  "name": "sys.terminal",
   "version": "0.1.0",
   "description": "Sandboxed bashkit shell terminal bound to Space VFS mounts",
   "private": true,
   "type": "module",
-  "noosalt": {
+  "spaceApp": {
     "schemaVersion": 1,
     "displayName": {
       "en": "Terminal",
@@ -25,21 +25,21 @@
         "launchType": "multiton",
         "capabilities": [
           {
-            "id": "com.noosalt.shell@1",
+            "id": "sys.shell@1",
             "reason": {
               "en": "Execute interactive sandboxed shell commands across mounted Space volumes",
               "zh": "在已挂载的空间卷中执行交互式沙箱命令"
             }
           },
           {
-            "id": "com.noosalt.spaces@1:read",
+            "id": "sys.spaces@1:read",
             "reason": {
               "en": "List joined Spaces for quick volume navigation",
               "zh": "列出已加入的空间以快速切换目录"
             }
           },
           {
-            "id": "com.noosalt.spaces@1:mount_files",
+            "id": "sys.spaces@1:mount_files",
             "reason": {
               "en": "Mount joined Space file volumes under /spaces/<spaceHex>",
               "zh": "将已加入空间的文件卷挂载到 /spaces/<spaceHex>"
@@ -50,9 +50,9 @@
     ]
   },
   "dependencies": {
-    "@noosalt/sdk": "workspace:*",
-    "@noosalt/sdk-solid": "workspace:*",
-    "@noosalt/ui": "workspace:*",
+    "@spacekernel/sdk": "workspace:*",
+    "@spacekernel/sdk-solid": "workspace:*",
+    "@spacekernel/ui": "workspace:*",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
     "solid-js": "1.9.20"

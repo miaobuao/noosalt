@@ -1,8 +1,8 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
   CONTRACT_SURFACE_WORKBENCH,
-  getNoosalt,
-  isNoosaltError,
+  getSpaceKernel,
+  isSpaceKernelError,
   resolveWallpaperMedia,
   type CompositorEvent,
   type CompositorFrameCommit,
@@ -17,8 +17,8 @@ import {
   type ResolvedWallpaperMedia,
   type SpaceStatusSummary,
   type SurfaceFrameSpec,
-} from "@noosalt/sdk";
-import { useLocale, useNoosaltEnv } from "@noosalt/sdk-solid";
+} from "@spacekernel/sdk";
+import { useLocale, useSpaceKernelEnv } from "@spacekernel/sdk-solid";
 import { AppDock } from "./components/AppDock";
 import { AppDrawer } from "./components/AppDrawer";
 import { PinnedPane } from "./components/PinnedPane";
@@ -101,14 +101,14 @@ function defaultViewport(): CompositorViewportInfo {
 
 function isLaunchableApp(pkg: PackageSummary): boolean {
   return (
-    pkg.appId !== "com.noosalt.workbench" &&
+    pkg.appId !== "sys.workbench" &&
     !pkg.provides.includes(CONTRACT_SURFACE_WORKBENCH)
   );
 }
 
 export default function App() {
-  const api = getNoosalt();
-  const env = useNoosaltEnv();
+  const api = getSpaceKernel();
+  const env = useSpaceKernelEnv();
   const locale = useLocale();
   const dict = createMemo(() => getWorkbenchDict(locale()));
 
@@ -505,7 +505,7 @@ export default function App() {
       if (overlaySession) {
         activeOverlaySession = null;
       }
-      if (isNoosaltError(err, "StaleFocusGrant") || isNoosaltError(err, "InvalidInput")) {
+      if (isSpaceKernelError(err, "StaleFocusGrant") || isSpaceKernelError(err, "InvalidInput")) {
         if (overlaySession) {
           setQuickSwitcherOpen(false);
           setAppDrawerOpen(false);

@@ -1,5 +1,5 @@
 [package]
-name = "noosalt-fuzz"
+name = "spacekernel-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"

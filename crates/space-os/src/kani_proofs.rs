@@ -9,9 +9,9 @@ use crate::runtime_services::process::{
 
 /// Proves `is_non_public_ipv4` across the ENTIRE $2^{32}$ IPv4 address space:
 /// every non-public IANA special-purpose block (`0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`,
-/// `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.2.0/24`, `192.168.0.0/16`,
-/// `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`, `240.0.0.0/4`)
-/// is guaranteed to return `true`, while routable public addresses return `false`.
+/// `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`,
+/// `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`,
+/// `240.0.0.0/4`) is guaranteed to return `true`, while routable public addresses return `false`.
 #[kani::proof]
 fn non_public_ipv4_full_32bit_domain() {
     let raw: u32 = kani::any();
@@ -24,6 +24,7 @@ fn non_public_ipv4_full_32bit_domain() {
         || a == 127
         || (a == 169 && b == 254)
         || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
         || (a == 192 && b == 0 && c == 2)
         || (a == 192 && b == 168)
         || (a == 198 && (b == 18 || b == 19))

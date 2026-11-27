@@ -1,4 +1,4 @@
-import { createJsonPrefsStore, noosalt } from "@noosalt/sdk";
+import { createJsonPrefsStore, spacekernel } from "@spacekernel/sdk";
 
 const FILES_PREFS_PATH = "/var/files-prefs.json";
 
@@ -39,13 +39,13 @@ const filesStore = createJsonPrefsStore<FilesLocalPrefs>({
 });
 
 export async function loadFilesPrefs(): Promise<FilesLocalPrefs> {
-  return filesStore.load(noosalt);
+  return filesStore.load(spacekernel);
 }
 
 export function createFilesPrefsSaver() {
   return {
     schedule(next: FilesLocalPrefs) {
-      filesStore.scheduleSave(noosalt, next);
+      filesStore.scheduleSave(spacekernel, next);
     },
     dispose() {
       filesStore.dispose();

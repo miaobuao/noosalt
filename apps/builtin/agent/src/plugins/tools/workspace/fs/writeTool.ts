@@ -1,6 +1,6 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { obj, str } from "@earendil-works/pi-schema";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import { utf8ByteLength } from "../../../../utils/truncate.ts";
 import {
   generateUnifiedDiff,
@@ -11,7 +11,7 @@ import { normalizeWritablePath } from "../pathPolicy.ts";
 import type { FsObservationTracker } from "./observationTracker.ts";
 import { ensureParentDirs } from "./vfsTraversal.ts";
 
-export type WriteToolVfs = Pick<NoosaltApi["vfs"], "readText" | "writeText" | "mkdir">;
+export type WriteToolVfs = Pick<SpaceKernelApi["vfs"], "readText" | "writeText" | "mkdir">;
 
 export interface WriteToolOptions {
   threadId?: string;
@@ -27,7 +27,7 @@ export const WRITE_TOOL_PARAMETERS = obj({
 });
 
 export async function previewWriteDiff(
-  vfs: Pick<NoosaltApi["vfs"], "readText">,
+  vfs: Pick<SpaceKernelApi["vfs"], "readText">,
   args: Record<string, unknown>,
 ): Promise<UnifiedDiffResult | undefined> {
   try {

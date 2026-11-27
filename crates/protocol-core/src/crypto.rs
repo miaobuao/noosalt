@@ -152,7 +152,7 @@ impl DomainIndexKey {
     /// keeping the BLAKE3 keyed-MAC index key strictly separated from the XChaCha20-Poly1305 AEAD key.
     pub fn derive_from_phase_secret(domain: AccessDomainId, phase_secret: &PhaseSecret) -> Self {
         let mut h = blake3::Hasher::new();
-        h.update(b"noosalt/domain-index-key/v1");
+        h.update(b"spacekernel/domain-index-key/v1");
         h.update(domain.as_bytes());
         h.update(phase_secret.expose_secret());
         let derived = Zeroizing::new(*h.finalize().as_bytes());
@@ -478,7 +478,7 @@ pub fn domain_separated_hash(purpose: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 
 pub fn derive_object_id(domain: AccessDomainId, canonical_genesis_cbor: &[u8]) -> ObjectId {
     let mut h = blake3::Hasher::new();
-    h.update(b"noosalt/object-id/v1");
+    h.update(b"spacekernel/object-id/v1");
     h.update(domain.as_bytes());
     h.update(canonical_genesis_cbor);
     ObjectId::from_bytes(*h.finalize().as_bytes())
@@ -492,7 +492,7 @@ pub fn derive_object_id_wire(domain: AccessDomainId, genesis: &impl WireValue) -
 
 pub fn derive_record_aad(context_cbor: &[u8]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"noosalt/record-aad/v1");
+    h.update(b"spacekernel/record-aad/v1");
     h.update(context_cbor);
     *h.finalize().as_bytes()
 }
@@ -505,7 +505,7 @@ pub fn derive_record_aad_wire(context: &impl WireValue) -> [u8; 32] {
 
 pub fn derive_record_sig_msg(context_cbor: &[u8], ciphertext_cbor: &[u8]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"noosalt/record-sig/v1");
+    h.update(b"spacekernel/record-sig/v1");
     h.update(context_cbor);
     h.update(ciphertext_cbor);
     *h.finalize().as_bytes()
@@ -516,7 +516,7 @@ pub fn derive_record_sig_msg_wire(
     ciphertext: &impl WireValue,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"noosalt/record-sig/v1");
+    h.update(b"spacekernel/record-sig/v1");
     let mut enc = Encoder::with_capacity(256);
     context.encode(&mut enc);
     ciphertext.encode(&mut enc);
@@ -526,7 +526,7 @@ pub fn derive_record_sig_msg_wire(
 
 pub fn derive_record_id(signed_record_cbor: &[u8]) -> RecordId {
     let mut h = blake3::Hasher::new();
-    h.update(b"noosalt/record-id/v1");
+    h.update(b"spacekernel/record-id/v1");
     h.update(signed_record_cbor);
     RecordId::from_bytes(*h.finalize().as_bytes())
 }
@@ -544,7 +544,7 @@ pub fn derive_subkey_id(
     nonce: &[u8; 32],
 ) -> SubkeyId {
     let mut h = blake3::Hasher::new();
-    h.update(b"noosalt/subkey/v1");
+    h.update(b"spacekernel/subkey/v1");
     h.update(domain.as_bytes());
     h.update(object.as_bytes());
     h.update(owner_user.as_bytes());
@@ -554,7 +554,7 @@ pub fn derive_subkey_id(
 
 pub fn derive_content_hash(payload_bytes: &[u8]) -> ContentHash {
     let mut h = blake3::Hasher::new();
-    h.update(b"noosalt/content-root/v1");
+    h.update(b"spacekernel/content-root/v1");
     h.update(payload_bytes);
     ContentHash::from_bytes(*h.finalize().as_bytes())
 }
@@ -569,7 +569,7 @@ pub fn derive_content_hash_wire(value: &impl WireValue) -> ContentHash {
 /// for large `CipherObjectV1` chunks while producing the exact same digest as `derive_content_hash`).
 pub fn derive_content_hash_parts(parts: &[&[u8]]) -> ContentHash {
     let mut h = blake3::Hasher::new();
-    h.update(b"noosalt/content-root/v1");
+    h.update(b"spacekernel/content-root/v1");
     for part in parts {
         h.update(part);
     }
@@ -582,7 +582,7 @@ fn derive_chunk_fingerprint(
     uncompressed_plaintext: &[u8],
 ) -> ChunkFingerprint {
     let mut h = blake3::Hasher::new_keyed(index_key.expose_secret());
-    h.update(b"noosalt/chunk-fingerprint/v1");
+    h.update(b"spacekernel/chunk-fingerprint/v1");
     h.update(domain.as_bytes());
     h.update(&(uncompressed_plaintext.len() as u64).to_be_bytes());
     h.update(uncompressed_plaintext);
@@ -594,7 +594,7 @@ pub fn derive_phase_secret_commit(
     phase_secret: &PhaseSecret,
 ) -> ContentHash {
     let mut h = blake3::Hasher::new();
-    h.update(b"noosalt/phase-secret-commit/v1");
+    h.update(b"spacekernel/phase-secret-commit/v1");
     h.update(domain.as_bytes());
     h.update(phase_secret.expose_secret());
     ContentHash::from_bytes(*h.finalize().as_bytes())
@@ -607,9 +607,9 @@ pub fn derive_topic_keys(
     let hk = Hkdf::<Sha256>::new(Some(domain.as_bytes()), phase_secret.expose_secret());
     let mut topic_bytes = [0u8; 32];
     let mut key_bytes = Zeroizing::new([0u8; 32]);
-    hk.expand(b"noosalt/gossip-topic-id/v1", &mut topic_bytes)
+    hk.expand(b"spacekernel/gossip-topic-id/v1", &mut topic_bytes)
         .map_err(|_| CoreError::InvalidKeyMaterial)?;
-    hk.expand(b"noosalt/gossip-topic-aead/v1", &mut *key_bytes)
+    hk.expand(b"spacekernel/gossip-topic-aead/v1", &mut *key_bytes)
         .map_err(|_| CoreError::InvalidKeyMaterial)?;
     Ok((
         TopicId::from_bytes(topic_bytes),
