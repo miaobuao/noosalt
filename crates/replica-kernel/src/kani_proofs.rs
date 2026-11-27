@@ -1368,6 +1368,7 @@ fn symbolic_open_manifest_branch(
         return Err(KernelError::InvalidBlobRange);
     };
     let p1 = DomainControlId::from_bytes([1; 32]);
+    let p2 = DomainControlId::from_bytes([2; 32]);
     let d1 = ChunkDescriptor::new(
         BlobChunkId::from_bytes([0x11; 32]),
         expected_domain,
@@ -1382,20 +1383,213 @@ fn symbolic_open_manifest_branch(
         ChunkEncoding::None { logical_length: cl },
         ChunkKey::from_bytes([2; 32]),
         ChunkFingerprint::from_bytes([2; 32]),
-        p1,
+        p2,
     );
     Ok(ManifestBranchNodeV1::Leaf(vec![d1, d2]))
 }
 
-/// Proves REAL production `read_blob_range` on a `BlobManifestV1::Tree` manifest over the
-/// ENTIRE $2^{64} \times 2^{64}$ `(offset, len)` space: zero panic/overflow, fail-closed OOB
-/// rejection before touching store, and exact output length `== len` for all valid ranges.
+/// Proves `ManifestBranchNodeV1::Leaf::summarize` exact height (`1`), cross-domain rejection,
+/// logical/physical length conservation, and inductive `all_uncompressed` propagation.
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(6)]
+fn manifest_branch_leaf_summary_conservation() {
+    let expected_dom = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
+    let dom1 = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
+    let dom2 = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
+    let phase = DomainControlId::from_bytes([1; 32]);
+
+    let raw_l1: u32 = kani::any();
+    let raw_l2: u32 = kani::any();
+    let (Ok(cl1), Ok(cl2)) = (
+        ChunkLogicalLen::try_from_u32(raw_l1),
+        ChunkLogicalLen::try_from_u32(raw_l2),
+    ) else {
+        return;
+    };
+    let z1: bool = kani::any();
+    let z2: bool = kani::any();
+    let enc1 = if z1 {
+        let e1: u64 = kani::any();
+        let Ok(c) = ChunkEncoding::compressed(cl1, e1) else {
+            return;
+        };
+        c
+    } else {
+        ChunkEncoding::None {
+            logical_length: cl1,
+        }
+    };
+    let enc2 = if z2 {
+        let e2: u64 = kani::any();
+        let Ok(c) = ChunkEncoding::compressed(cl2, e2) else {
+            return;
+        };
+        c
+    } else {
+        ChunkEncoding::None {
+            logical_length: cl2,
+        }
+    };
+    let c1 = ChunkDescriptor::new(
+        BlobChunkId::from_bytes([1; 32]),
+        dom1,
+        enc1,
+        ChunkKey::from_bytes([2; 32]),
+        ChunkFingerprint::from_bytes([3; 32]),
+        phase,
+    );
+    let c2 = ChunkDescriptor::new(
+        BlobChunkId::from_bytes([4; 32]),
+        dom2,
+        enc2,
+        ChunkKey::from_bytes([5; 32]),
+        ChunkFingerprint::from_bytes([6; 32]),
+        phase,
+    );
+    let expected_log = c1.logical_length() + c2.logical_length();
+    let expected_phys = c1.physical_length() + c2.physical_length();
+    let node = ManifestBranchNodeV1::Leaf(vec![c1, c2]);
+    match node.summarize(expected_dom) {
+        Ok((h, log, phys, all_uncomp)) => {
+            assert_eq!(dom1, expected_dom);
+            assert_eq!(dom2, expected_dom);
+            assert_eq!(h, 1);
+            assert_eq!(log, expected_log);
+            assert_eq!(phys, expected_phys);
+            assert_eq!(all_uncomp, !z1 && !z2);
+        }
+        Err(_) => {
+            assert!(dom1 != expected_dom || dom2 != expected_dom);
+        }
+    }
+}
+
+/// Proves REAL production `read_blob_range` on a `BlobManifestV1::Tree` rejects EVERY
+/// out-of-bounds or overflowing `(offset, len)` in $2^{64} \times 2^{64}$ before touching store.
+#[kani::proof]
+#[kani::unwind(2)]
+fn read_blob_range_tree_oob_fail_closed() {
+    let dom = AccessDomainId::from_bytes([7; 32]);
+    let Ok(root_ref) = ManifestBranchRef::new(
+        BlobChunkId::from_bytes([0x99; 32]),
+        dom,
+        2,
+        16,
+        2,
+        34,
+        true,
+        ChunkKey::from_bytes([9; 32]),
+    ) else {
+        return;
+    };
+    let Ok(blob) = BlobRef::from_tree(dom, root_ref) else {
+        return;
+    };
+    let offset: u64 = kani::any();
+    let len: u64 = kani::any();
+    kani::assume(
+        offset
+            .checked_add(len)
+            .is_none_or(|e| e > blob.total_logical_length()),
+    );
+    let res = read_blob_range(
+        &blob,
+        offset,
+        len,
+        |_phase| unreachable!("OOB tree read must fail before phase lookup"),
+        |_cid| unreachable!("OOB tree read must fail before chunk fetch"),
+    );
+    assert_eq!(res, Err(KernelError::InvalidBlobRange));
+}
+
+/// Proves `plan_internal_branch_children_reverse` (production `Internal` traversal core of
+/// `read_blob_range`) over the ENTIRE 64-bit `(node_start, len1, len2, offset, end)` domain:
+/// 1. Any 64-bit cursor overflow fails closed with `InvalidBlobRange`;
+/// 2. Overlap pruning retains ONLY children intersecting `[offset, end)`;
+/// 3. Output is strictly reversed so LIFO `stack.pop()` visits overlapping children left-to-right!
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::solver(cadical)]
+fn plan_internal_branch_children_reverse_order_and_pruning() {
+    let dom = AccessDomainId::from_bytes([7; 32]);
+    let node_start: u64 = kani::any();
+    let len1: u64 = kani::any();
+    let len2: u64 = kani::any();
+    let offset: u64 = kani::any();
+    let end: u64 = kani::any();
+    kani::assume(len1 > 0 && len2 > 0);
+    kani::assume(offset <= end);
+
+    let Ok(c1) = ManifestBranchRef::new(
+        BlobChunkId::from_bytes([0xA1; 32]),
+        dom,
+        1,
+        16,
+        len1,
+        16,
+        true,
+        ChunkKey::from_bytes([1; 32]),
+    ) else {
+        return;
+    };
+    let Ok(c2) = ManifestBranchRef::new(
+        BlobChunkId::from_bytes([0xA2; 32]),
+        dom,
+        1,
+        16,
+        len2,
+        16,
+        true,
+        ChunkKey::from_bytes([2; 32]),
+    ) else {
+        return;
+    };
+
+    let c1_end = node_start.checked_add(len1);
+    let c2_end = c1_end.and_then(|s2| s2.checked_add(len2));
+    let children = [c1, c2];
+    let res =
+        crate::blob::plan_internal_branch_children_reverse(node_start, offset, end, &children);
+    match (c1_end, c2_end) {
+        (Some(e1), Some(e2)) => {
+            let Ok(mut stack) = res else {
+                panic!("non-overflowing internal branch planning must succeed");
+            };
+            let hit1 = node_start < end && e1 > offset;
+            let hit2 = e1 < end && e2 > offset;
+            let expected_len = usize::from(hit1) + usize::from(hit2);
+            assert_eq!(stack.len(), expected_len);
+            // Simulate LIFO `stack.pop()` order -> MUST visit child 0 before child 1!
+            if hit1 {
+                let (s, idx) = stack.pop().expect("c1 popped first");
+                assert_eq!(s, node_start);
+                assert_eq!(idx, 0);
+            }
+            if hit2 {
+                let (s, idx) = stack.pop().expect("c2 popped second");
+                assert_eq!(s, e1);
+                assert_eq!(idx, 1);
+            }
+            assert!(stack.is_empty());
+        }
+        _ => {
+            assert_eq!(res, Err(KernelError::InvalidBlobRange));
+        }
+    }
+}
+
+/// Proves REAL production `read_blob_range` on a `BlobManifestV1::Tree` manifest spanning two
+/// distinct phases (`p1`, `p2`): exact byte order preservation (`[0x11, 0x11, 0x22, 0x22]`),
+/// exact output length `== len`, and exact per-chunk phase routing.
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::solver(cadical)]
 #[kani::stub(crate::blob::open_manifest_branch, symbolic_open_manifest_branch)]
 #[kani::stub(crate::blob::open_chunk, symbolic_open_chunk)]
 fn read_blob_range_tree_manifest_conservation_and_bounds() {
     let dom = AccessDomainId::from_bytes([7; 32]);
+    let p1 = DomainControlId::from_bytes([1; 32]);
+    let p2 = DomainControlId::from_bytes([2; 32]);
     let Ok(root_ref) = ManifestBranchRef::new(
         BlobChunkId::from_bytes([0x99; 32]),
         dom,
@@ -1423,22 +1617,6 @@ fn read_blob_range_tree_manifest_conservation_and_bounds() {
         return;
     };
 
-    let oob_offset: u64 = kani::any();
-    let oob_len: u64 = kani::any();
-    if oob_offset
-        .checked_add(oob_len)
-        .is_none_or(|e| e > blob.total_logical_length())
-    {
-        let res = read_blob_range(
-            &blob,
-            oob_offset,
-            oob_len,
-            |_phase| unreachable!("OOB tree read must fail before phase lookup"),
-            |_cid| unreachable!("OOB tree read must fail before chunk fetch"),
-        );
-        assert_eq!(res, Err(KernelError::InvalidBlobRange));
-    }
-
     let offset: u64 = kani::any();
     let len: u64 = kani::any();
     kani::assume(offset <= 4 && len <= 4 - offset);
@@ -1446,10 +1624,285 @@ fn read_blob_range_tree_manifest_conservation_and_bounds() {
         &blob,
         offset,
         len,
-        |_phase| Some(DomainIndexKey::from_raw_for_kani(dom, [1; 32])),
+        |phase| {
+            assert!(phase == p1 || phase == p2);
+            Some(DomainIndexKey::from_raw_for_kani(
+                dom,
+                [phase.as_bytes()[0]; 32],
+            ))
+        },
         |_cid| Some(dummy_obj.clone()),
     );
+    let expected_full = [0x11u8, 0x11, 0x22, 0x22];
     if let Ok(out) = res {
         assert_eq!(out.len() as u64, len);
+        if !out.is_empty() {
+            let k: usize = kani::any();
+            kani::assume(k < out.len());
+            assert_eq!(out[k], expected_full[offset as usize + k]);
+        }
+    }
+}
+
+static KEY_SHARD_VERIFY_OK: AtomicBool = AtomicBool::new(false);
+static KEY_SHARD_HPKE_REACHED: AtomicBool = AtomicBool::new(false);
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during Kani verification"
+)]
+fn symbolic_verify_shard(
+    _proof: &crate::key_distribution::KeyShardInclusionProofV1,
+    _expected_root: protocol_core::ContentHash,
+    _shard: &crate::key_distribution::KeyShardV1,
+) -> Result<(), KernelError> {
+    if kani::any::<bool>() {
+        KEY_SHARD_VERIFY_OK.store(true, Ordering::SeqCst);
+        Ok(())
+    } else {
+        KEY_SHARD_VERIFY_OK.store(false, Ordering::SeqCst);
+        Err(KernelError::ContentRootMismatch)
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during Kani verification"
+)]
+fn symbolic_phase_secret_commit(
+    _domain: AccessDomainId,
+    secret: &protocol_core::PhaseSecret,
+) -> protocol_core::ContentHash {
+    protocol_core::ContentHash::from_bytes([secret.expose_secret()[0]; 32])
+}
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during compositional Kani verification (combine_range_merkle_children is independently proven in key_shard_range_disjointness_and_proof_bounds)"
+)]
+fn symbolic_combine_range_merkle_children(
+    height: u8,
+    children: &[crate::key_distribution::RangeNodeDigest],
+) -> Result<crate::key_distribution::RangeNodeDigest, protocol_core::DecodeError> {
+    use crate::key_distribution::{KEY_SHARD_MERKLE_FANOUT, RangeNodeDigest};
+    use protocol_core::{ContentHash, DecodeError};
+
+    if children.is_empty() || children.len() > KEY_SHARD_MERKLE_FANOUT {
+        return Err(DecodeError::InvalidValue);
+    }
+    for i in 0..children.len() {
+        let lo = children[i].first_user.as_bytes()[0];
+        let hi = children[i].last_user.as_bytes()[0];
+        if lo > hi {
+            return Err(DecodeError::InvalidValue);
+        }
+        if i > 0 && lo <= children[i - 1].last_user.as_bytes()[0] {
+            return Err(DecodeError::InvalidValue);
+        }
+    }
+    let mut hash = [0u8; 32];
+    hash[0] = height;
+    hash[1] = children.len() as u8;
+    hash[2] = children[0].first_user.as_bytes()[0];
+    hash[3] = children[children.len() - 1].last_user.as_bytes()[0];
+    Ok(RangeNodeDigest {
+        first_user: children[0].first_user,
+        last_user: children[children.len() - 1].last_user,
+        hash: ContentHash::from_bytes(hash),
+    })
+}
+
+/// Compositional proof of `KeyShardInclusionProofV1::verify_leaf_digest`:
+/// With 2 ordered siblings `[s0, s1]` and symbolic `pos ∈ {0, 1, 2}` (left, middle clamped by
+/// BOTH neighbors, and right), proves `verify_leaf_digest` splices `leaf` at `pos`, enforces
+/// strict ascending disjointness against BOTH left and right sibling ranges, and rejects any root
+/// hash mismatch. (`combine_range_merkle_children` is independently proven in
+/// `key_shard_range_disjointness_and_proof_bounds`.)
+#[kani::proof]
+#[kani::unwind(4)]
+#[kani::solver(minisat)]
+#[kani::stub(
+    crate::key_distribution::combine_range_merkle_children,
+    symbolic_combine_range_merkle_children
+)]
+fn key_shard_inclusion_verify_and_external_payload_bounds() {
+    use crate::key_distribution::{
+        KeyShardInclusionProofV1, KeyShardProofLevelV1, RangeNodeDigest,
+    };
+    use protocol_core::{ContentHash, UserId};
+
+    let s0_lo: u8 = kani::any();
+    let s0_hi: u8 = kani::any();
+    let s1_lo: u8 = kani::any();
+    let s1_hi: u8 = kani::any();
+    let l_lo: u8 = kani::any();
+    let l_hi: u8 = kani::any();
+    let pos: u8 = kani::any();
+    kani::assume(s0_lo <= s0_hi && s1_lo <= s1_hi && s0_hi < s1_lo);
+    kani::assume(pos <= 2);
+
+    let s0 = RangeNodeDigest {
+        first_user: UserId::from_bytes([s0_lo; 32]),
+        last_user: UserId::from_bytes([s0_hi; 32]),
+        hash: ContentHash::from_bytes([1; 32]),
+    };
+    let s1 = RangeNodeDigest {
+        first_user: UserId::from_bytes([s1_lo; 32]),
+        last_user: UserId::from_bytes([s1_hi; 32]),
+        hash: ContentHash::from_bytes([2; 32]),
+    };
+    let leaf = RangeNodeDigest {
+        first_user: UserId::from_bytes([l_lo; 32]),
+        last_user: UserId::from_bytes([l_hi; 32]),
+        hash: ContentHash::from_bytes([3; 32]),
+    };
+    let lvl = KeyShardProofLevelV1 {
+        position: pos,
+        siblings: vec![s0, s1],
+    };
+    let Ok(proof) = KeyShardInclusionProofV1::new(vec![lvl]) else {
+        panic!("1-level proof must construct");
+    };
+
+    let expected_first = if pos == 0 { l_lo } else { s0_lo };
+    let expected_last = if pos == 2 { l_hi } else { s1_hi };
+    let mut root_bytes = [0u8; 32];
+    let want_match: bool = kani::any();
+    root_bytes[0] = if want_match { 1 } else { 9 };
+    root_bytes[1] = 3;
+    root_bytes[2] = expected_first;
+    root_bytes[3] = expected_last;
+    let expected_root = ContentHash::from_bytes(root_bytes);
+
+    let order_valid = l_lo <= l_hi
+        && match pos {
+            0 => l_hi < s0_lo,
+            1 => s0_hi < l_lo && l_hi < s1_lo,
+            _ => s1_hi < l_lo,
+        };
+    let res = proof.verify_leaf_digest(expected_root, leaf);
+    assert_eq!(res.is_ok(), order_valid && want_match);
+}
+
+/// Proves `KeyDistributionPayloadV1::new_external` count invariants (`1 <= sc <= MAX_KEY_SHARDS`,
+/// `sc <= rc <= sc * MAX_RECIPIENTS_PER_KEY_SHARD`) over the ENTIRE $2^{32} \times 2^{32}$ domain.
+#[kani::proof]
+#[kani::unwind(2)]
+fn key_distribution_external_payload_count_bounds() {
+    use crate::key_distribution::{
+        KeyDistributionPayloadV1, MAX_KEY_SHARDS, MAX_RECIPIENTS_PER_KEY_SHARD,
+    };
+    use protocol_core::ContentHash;
+
+    let sc: u32 = kani::any();
+    let rc: u32 = kani::any();
+    let res = KeyDistributionPayloadV1::new_external(
+        ContentHash::from_bytes([0x11; 32]),
+        ContentHash::from_bytes([0x22; 32]),
+        sc,
+        rc,
+    );
+    let max_recips = u64::from(sc).saturating_mul(MAX_RECIPIENTS_PER_KEY_SHARD as u64);
+    let expected_valid = sc >= 1 && sc <= MAX_KEY_SHARDS && rc >= sc && u64::from(rc) <= max_recips;
+    assert_eq!(res.is_ok(), expected_valid);
+}
+
+/// Dolev-Yao proof over REAL `open_key_distribution_shard_with_opener`:
+/// Proves HPKE decryption is MATHEMATICALLY UNREACHABLE unless `shard.contains_user`,
+/// `proof.verify_shard`, AND `shard.find_entry` ALL succeed; and `Ok(secret)` guarantees
+/// `derive_phase_secret_commit(domain, &secret) == phase_secret_commit`.
+#[kani::proof]
+#[kani::unwind(4)]
+#[kani::stub(
+    crate::key_distribution::KeyShardInclusionProofV1::verify_shard,
+    symbolic_verify_shard
+)]
+#[kani::stub(protocol_core::domain_separated_hash, symbolic_domain_separated_hash)]
+#[kani::stub(
+    protocol_core::derive_phase_secret_commit,
+    symbolic_phase_secret_commit
+)]
+fn open_key_distribution_shard_dolev_yao_fail_closed() {
+    use crate::key_distribution::{
+        KeyShardEntryV1, KeyShardInclusionProofV1, KeyShardV1,
+        open_key_distribution_shard_with_opener,
+    };
+    use protocol_core::{ContentHash, DeviceId, DeviceRef, HpkeBox, UserId};
+
+    KEY_SHARD_VERIFY_OK.store(false, Ordering::SeqCst);
+    KEY_SHARD_HPKE_REACHED.store(false, Ordering::SeqCst);
+
+    let u1_b: u8 = kani::any();
+    let u1 = UserId::from_bytes([u1_b; 32]);
+    let d1 = DeviceId::from_bytes([1; 32]);
+    let Ok(hpke_box) = HpkeBox::from_parts([0xAA; 32], vec![0xBB; 16]) else {
+        return;
+    };
+    let Ok(shard) = KeyShardV1::new(
+        0,
+        u1,
+        u1,
+        vec![KeyShardEntryV1 {
+            recipient: DeviceRef {
+                user: u1,
+                device: d1,
+            },
+            envelope: hpke_box,
+        }],
+    ) else {
+        return;
+    };
+    let Ok(proof) = KeyShardInclusionProofV1::new(Vec::new()) else {
+        return;
+    };
+
+    let req_user_b: u8 = kani::any();
+    let req_dev_b: u8 = kani::any();
+    let req_user = UserId::from_bytes([req_user_b; 32]);
+    let req_dev = DeviceId::from_bytes([req_dev_b; 32]);
+    let recipient = DeviceRef {
+        user: req_user,
+        device: req_dev,
+    };
+    let dom = AccessDomainId::from_bytes([7; 32]);
+    let expected_commit_b: u8 = kani::any();
+    let expected_commit = ContentHash::from_bytes([expected_commit_b; 32]);
+    let opened_secret_b: u8 = kani::any();
+
+    let res = open_key_distribution_shard_with_opener(
+        recipient,
+        dom,
+        1,
+        0,
+        expected_commit,
+        ContentHash::from_bytes([0x11; 32]),
+        ContentHash::from_bytes([0x22; 32]),
+        &shard,
+        &proof,
+        |_env, _info, _aad| {
+            KEY_SHARD_HPKE_REACHED.store(true, Ordering::SeqCst);
+            if kani::any::<bool>() {
+                Ok([opened_secret_b; 32])
+            } else {
+                Err(KernelError::Core(CoreError::AeadDecryptFailed))
+            }
+        },
+    );
+
+    let matches_entry = req_user_b == u1_b && req_dev_b == 1;
+    match res {
+        Ok(secret) => {
+            assert!(matches_entry);
+            assert!(KEY_SHARD_VERIFY_OK.load(Ordering::SeqCst));
+            assert!(KEY_SHARD_HPKE_REACHED.load(Ordering::SeqCst));
+            assert_eq!(secret.expose_secret()[0], expected_commit_b);
+        }
+        Err(_) => {
+            // Core security law: if Merkle verification did NOT succeed or recipient is absent,
+            // HPKE decryption MUST NEVER have been reached!
+            if !KEY_SHARD_VERIFY_OK.load(Ordering::SeqCst) || !matches_entry {
+                assert!(!KEY_SHARD_HPKE_REACHED.load(Ordering::SeqCst));
+            }
+        }
     }
 }

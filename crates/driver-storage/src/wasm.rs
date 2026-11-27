@@ -1341,4 +1341,80 @@ mod tests {
             None
         );
     }
+
+    #[wasm_bindgen_test]
+    async fn wasm_idb_raw_store_delete_range_bounds_isolation_and_reopen() {
+        if !has_browser_indexed_db() {
+            return;
+        }
+        let ns_name = "driver-storage-delete-range-test-v1";
+        let store1 = WasmIdbRawStore::open(ns_name).await.expect("open 1");
+        let ns_wal = KvNamespace::Kernel(1);
+        let ns_cold = KvNamespace::Kernel(5);
+        let k1 = 1u64.to_be_bytes().to_vec();
+        let k2 = 2u64.to_be_bytes().to_vec();
+        let k3 = 3u64.to_be_bytes().to_vec();
+        let k4 = 4u64.to_be_bytes().to_vec();
+        store1
+            .commit_batch(vec![
+                KvWriteOp::Put {
+                    ns: ns_wal,
+                    key: k1.clone(),
+                    value: Bytes::from_static(b"wal-1"),
+                },
+                KvWriteOp::Put {
+                    ns: ns_wal,
+                    key: k2.clone(),
+                    value: Bytes::from_static(b"wal-2"),
+                },
+                KvWriteOp::Put {
+                    ns: ns_wal,
+                    key: k3.clone(),
+                    value: Bytes::from_static(b"wal-3"),
+                },
+                KvWriteOp::Put {
+                    ns: ns_wal,
+                    key: k4.clone(),
+                    value: Bytes::from_static(b"wal-4"),
+                },
+                KvWriteOp::Put {
+                    ns: ns_cold,
+                    key: k2.clone(),
+                    value: Bytes::from_static(b"cold-2"),
+                },
+            ])
+            .await
+            .expect("seed");
+        // Inverted range is a 0-delete no-op.
+        assert_eq!(
+            store1
+                .delete_range(ns_wal, k3.clone(), k2.clone())
+                .await
+                .expect("inverted"),
+            0
+        );
+        // Inclusive range [k1..=k3] deletes exactly 3 WAL rows without touching k4 or ns_cold.
+        assert_eq!(
+            store1
+                .delete_range(ns_wal, k1.clone(), k3.clone())
+                .await
+                .expect("range"),
+            3
+        );
+        store1.flush_durable().await.expect("flush");
+        drop(store1);
+
+        let store2 = WasmIdbRawStore::open(ns_name).await.expect("reopen");
+        assert_eq!(store2.get(ns_wal, &k1).await.expect("g1"), None);
+        assert_eq!(store2.get(ns_wal, &k2).await.expect("g2"), None);
+        assert_eq!(store2.get(ns_wal, &k3).await.expect("g3"), None);
+        assert_eq!(
+            store2.get(ns_wal, &k4).await.expect("g4"),
+            Some(Bytes::from_static(b"wal-4"))
+        );
+        assert_eq!(
+            store2.get(ns_cold, &k2).await.expect("cold"),
+            Some(Bytes::from_static(b"cold-2"))
+        );
+    }
 }

@@ -381,32 +381,98 @@ fn reconcile_bound_monotonicity_and_idlist_rejection() {
 }
 
 /// Proves canonical CBOR anti-malleability bijection (`decode(s) == Ok(v) => encode(v) == s`)
-/// for `ReconcileBound` and `RangeFingerprint` (including non-canonical prefix rejection).
+/// for `ReconcileBound` (both `Infinity` and 36-byte `Finite(RecordId)`) and `RangeFingerprint`
+/// (including non-canonical prefix rejection).
 #[kani::proof]
 #[kani::unwind(6)]
 fn reconcile_wire_primitives_canonical_bijection() {
+    use crate::ids::RecordId;
     use crate::reconcile::{RangeFingerprint, ReconcileBound};
 
+    // 1. Short arbitrary wire slices covering `ReconcileBound::Infinity`.
     let buf: [u8; 4] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= buf.len());
     let slice = &buf[..len];
 
     if let Ok(bound) = ReconcileBound::from_canonical_bytes(slice) {
-        assert_eq!(bound.to_canonical_bytes().as_slice(), slice);
+        let re = bound.to_canonical_bytes();
+        assert_eq!(re.len(), slice.len());
+        if !slice.is_empty() {
+            let k: usize = kani::any();
+            kani::assume(k < slice.len());
+            assert_eq!(re[k], slice[k]);
+        }
     }
 
-    // Structured canonical roundtrip for fixed-byte `RangeFingerprint` (16B) and
-    // non-canonical CBOR length-prefix rejection.
-    let fp_b: u8 = kani::any();
-    let fp = RangeFingerprint::from_bytes([fp_b; 16]);
+    // 2. Full 36-byte `ReconcileBound::Finite(RecordId)` canonical roundtrip + arbitrary 4-byte
+    //    header prefix malleability check (`[h0, h1, h2, h3, id[0..32]]`).
+    let id_bytes: [u8; 32] = kani::any();
+    let finite = ReconcileBound::Finite(RecordId::from_bytes(id_bytes));
+    let finite_wire = finite.to_canonical_bytes();
+    assert_eq!(finite_wire.len(), 36);
+    let Ok(ReconcileBound::Finite(dec_id)) = ReconcileBound::from_canonical_bytes(&finite_wire)
+    else {
+        panic!("canonical Finite ReconcileBound must decode");
+    };
+    let idx32: usize = kani::any();
+    kani::assume(idx32 < 32);
+    assert_eq!(dec_id.as_bytes()[idx32], id_bytes[idx32]);
+
+    let hdr4: [u8; 4] = kani::any();
+    let mut full_bound = [0u8; 36];
+    full_bound[..4].copy_from_slice(&hdr4);
+    full_bound[4..].copy_from_slice(&id_bytes);
+    if let Ok(decoded_bound) = ReconcileBound::from_canonical_bytes(&full_bound) {
+        let re = decoded_bound.to_canonical_bytes();
+        assert_eq!(re.len(), full_bound.len());
+        let idx36: usize = kani::any();
+        kani::assume(idx36 < 36);
+        assert_eq!(re[idx36], full_bound[idx36]);
+    }
+
+    // 3. Structured `RangeFingerprint` roundtrip + non-canonical length-prefix rejection.
+    let fp_bytes: [u8; 16] = kani::any();
+    let fp = RangeFingerprint::from_bytes(fp_bytes);
     let fp_wire = fp.to_canonical_bytes();
-    let Ok(decoded_fp) = RangeFingerprint::from_canonical_bytes(&fp_wire) else {
+    let Ok(dec_fp) = RangeFingerprint::from_canonical_bytes(&fp_wire) else {
         panic!("canonical RangeFingerprint must decode");
     };
-    assert_eq!(decoded_fp.as_bytes()[0], fp_b);
-    assert_eq!(decoded_fp.as_bytes()[15], fp_b);
+    let idx16: usize = kani::any();
+    kani::assume(idx16 < 16);
+    assert_eq!(dec_fp.as_bytes()[idx16], fp_bytes[idx16]);
     let mut bad_fp = fp_wire;
     bad_fp[0] = 0x58; // non-canonical 1-byte length prefix for 16 bytes
     assert!(RangeFingerprint::from_canonical_bytes(&bad_fp).is_err());
+}
+
+/// Proves canonical CBOR bijection for `ReconcileRangePayload::{Skip, Fingerprint}` and empty
+/// `IdList` over symbolic header prefixes without triggering unbounded `IdList` allocations.
+#[kani::proof]
+#[kani::unwind(3)]
+fn reconcile_range_payload_skip_and_fingerprint_bijection() {
+    use crate::reconcile::ReconcileRangePayload;
+
+    let hdr3: [u8; 3] = kani::any();
+    let fp_b: u8 = kani::any();
+    let mut full_fp = [0u8; 19];
+    full_fp[..3].copy_from_slice(&hdr3);
+    full_fp[3..].copy_from_slice(&[fp_b; 16]);
+    let slice: &[u8] = if kani::any() {
+        let len: usize = kani::any();
+        kani::assume(len <= 3);
+        &full_fp[..len]
+    } else {
+        &full_fp[..]
+    };
+
+    if let Ok(decoded) = ReconcileRangePayload::from_canonical_bytes(slice) {
+        let re = decoded.to_canonical_bytes();
+        assert_eq!(re.len(), slice.len());
+        if !slice.is_empty() {
+            let idx: usize = kani::any();
+            kani::assume(idx < slice.len());
+            assert_eq!(re[idx], slice[idx]);
+        }
+    }
 }

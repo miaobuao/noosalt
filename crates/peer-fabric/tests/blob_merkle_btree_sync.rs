@@ -79,7 +79,7 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
 
     let (alice_u, alice_d, alice_ep, alice_store, alice_node, alice_fab, alice_tasks) =
         boot_peer(&hub, &env, [1; 32], [11; 32], [101; 32], [201; 32]).await;
-    let (bob_u, bob_d, _bob_ep, bob_store, bob_node, bob_fab, bob_tasks) =
+    let (bob_u, bob_d, bob_ep, bob_store, bob_node, bob_fab, bob_tasks) =
         boot_peer(&hub, &env, [2; 32], [22; 32], [102; 32], [202; 32]).await;
 
     // Cross-register user controls so PeerLink handshake authenticates both peers.
@@ -284,18 +284,130 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
         12
     );
 
-    // 5. Honest DurableAckV1 full-closure pin survival under GC after causal supersession!
-    //    After Bob synced the height-3 tree blob, `FinalizeSync` pinned the FULL tree closure
-    //    (root + internal + leaf branches + all 8 leaf data chunks). Now supersede the object
-    //    record so causal retention drops ALL references to `tree_blob`, run conservative GC on
-    //    Bob, and prove EVERY single one of the 12 tree chunks SURVIVES under the active Sync pin!
+    // 5. REAL responder `FinalizeSync` full-closure pin survival under GC after causal supersession!
+    //    Have Alice initiate `sync_with_peer(bob_ep, dom)` so `FinalizeSync` runs on BOB and pins
+    //    ALL 12 chunks (4 branches + 8 leaf data chunks) via Bob's real production `FinalizeSync`
+    //    handler (NO manual `pin_retention`!).
+    alice_fab
+        .sync_with_peer(bob_ep, dom)
+        .await
+        .expect("alice sync with bob so bob FinalizeSync pins all 12 chunks");
     let bob_chunks_before_gc = bob_store
         .list_blob_chunk_ids()
         .await
         .expect("ids before gc");
     assert_eq!(bob_chunks_before_gc.len(), 12);
+    let bob_pin_before = bob_node
+        .domain_live_blob_closure_async(dom, None)
+        .await
+        .expect("closure")
+        .expect("complete closure");
+    assert_eq!(
+        bob_pin_before.len(),
+        12,
+        "domain_live_blob_closure_async MUST cover all 12 chunks (4 branches + 8 leaves)"
+    );
 
-    // Supersede the object with an inline record (zero retained refs!) on Alice and sync to Bob.
+    // Before superseding, test partial-closure honesty via REAL `FinalizeSync` RPC:
+    // Drop `l1_ref` on Bob while `tree_blob` IS STILL LIVE -> Bob's `domain_live_blob_closure_async`
+    // MUST return `Ok(None)`, `missing_blob_chunks_for_domain` MUST contain `l1_ref`, AND a raw
+    // `PeerLinkReq::FinalizeSync` to Bob MUST honestly downgrade `durable_ack` to `RecordsOnly`!
+    let l1_raw = bob_store
+        .get_blob_chunk(l1_ref.chunk_id())
+        .await
+        .expect("get l1")
+        .expect("l1 present on bob");
+    bob_store
+        .delete_blob_chunks(&[l1_ref.chunk_id()])
+        .await
+        .expect("drop l1 on bob");
+    let bob_missing_after_drop = bob_node
+        .missing_blob_chunks_for_domain(dom, None)
+        .await
+        .expect("bob missing after drop");
+    assert!(
+        bob_missing_after_drop.contains(&l1_ref.chunk_id()),
+        "missing live ManifestBranch MUST be reported by missing_blob_chunks_for_domain"
+    );
+    assert!(
+        bob_node
+            .domain_live_blob_closure_async(dom, None)
+            .await
+            .expect("closure")
+            .is_none(),
+        "domain_live_blob_closure_async MUST return None when a live ManifestBranch is missing"
+    );
+
+    // Send raw authenticated `PeerLinkReq::FinalizeSync` from Alice to Bob while `l1_ref` is missing!
+    let alpn =
+        node_substrate::hal::AlpnId::try_from_bytes(peer_fabric::PEER_LINK_ALPN).expect("alpn");
+    let stream = alice_node
+        .raw_net()
+        .open_raw_stream(bob_ep, alpn)
+        .await
+        .expect("open stream");
+    let caps = PeerCaps::new(
+        StorageClass::Durable,
+        NonZeroU32::new(256 * 1024).expect("nz"),
+        ProtocolFlags::V1,
+    );
+    let (init, hello) = alice_node
+        .start_handshake(caps.to_canonical_bytes())
+        .expect("hello");
+    stream
+        .send_frame(Bytes::from(hello.to_canonical_bytes()))
+        .await
+        .expect("send hello");
+    let resp_bytes = stream.recv_frame().await.expect("recv").expect("auth");
+    let resp_auth =
+        node_substrate::HandshakeAuth::from_canonical_bytes(&resp_bytes).expect("decode auth");
+    let (_, client_sig) = alice_node
+        .finish_initiator_handshake(init, &resp_auth)
+        .expect("finish");
+    stream
+        .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
+        .await
+        .expect("send sig");
+    let fin_req = peer_fabric::PeerLinkReq::FinalizeSync {
+        domain: dom,
+        aoi: peer_fabric::ObjectScope::All,
+    };
+    stream
+        .send_frame(Bytes::from(fin_req.to_canonical_bytes()))
+        .await
+        .expect("send finalize");
+    let fin_bytes = stream.recv_frame().await.expect("recv").expect("reply");
+    stream.close().await;
+    match peer_fabric::PeerLinkResp::from_canonical_bytes(&fin_bytes).expect("decode finalize") {
+        peer_fabric::PeerLinkResp::FinalizeSync(payload) => {
+            let ack = payload
+                .durable_ack
+                .expect("durable peer must still return a DurableAckV1");
+            assert_eq!(
+                ack.scope(),
+                peer_fabric::AckScope::Domain {
+                    domain: dom,
+                    coverage: peer_fabric::AckCoverageKind::RecordsOnly,
+                },
+                "FinalizeSync with missing live ManifestBranch MUST downgrade DurableAckV1 to RecordsOnly!"
+            );
+        }
+        other => panic!("expected FinalizeSync response, got {other:?}"),
+    }
+
+    // Restore `l1_ref` on Bob, run `alice_fab.sync_with_peer(bob_ep, dom)` again so Bob's real
+    // `FinalizeSync` issues a fresh `FullClosureWithBlobs` RetentionPin over all 12 chunks!
+    bob_store
+        .put_blob_chunk(l1_ref.chunk_id(), l1_raw)
+        .await
+        .expect("restore l1 on bob");
+    alice_fab
+        .sync_with_peer(bob_ep, dom)
+        .await
+        .expect("alice sync bob restores FullClosureWithBlobs pin");
+
+    // Supersede the object with an inline record (zero retained refs!) and admit directly on Bob
+    // (so causal retention drops ALL references to `tree_blob` while the real `FinalizeSync` pin is active!).
     let mut supersede_nonce = [0x99u8; 24];
     supersede_nonce[0] = 0x77;
     let supersede_pt = RecordPlaintextV1::append(
@@ -325,54 +437,24 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
         &alice_d,
     )
     .expect("seal supersede");
-    alice_node
+    bob_node
         .admit_record_with_fabric_ops(
             supersede_rec,
-            node_substrate::AdmissionOrigin::Local,
+            node_substrate::AdmissionOrigin::Remote,
             Vec::new(),
         )
         .await
-        .expect("admit supersede");
+        .expect("bob admit supersede");
 
-    // Verify Bob STILL holds the active Sync RetentionPin protecting ALL 12 chunks of the
-    // height-3 tree even if we run GC right after Bob's causal reference is dropped locally
-    // (before the old Sync pin expires/releases)!
-    let bob_pin_before = bob_node
-        .domain_live_blob_closure_async(dom, None)
-        .await
-        .expect("closure")
-        .expect("complete closure");
-    assert_eq!(
-        bob_pin_before.len(),
-        12,
-        "domain_live_blob_closure_async MUST cover all 12 chunks (4 branches + 8 leaves)"
-    );
-    // Explicitly pin the full closure (mirroring FinalizeSync) then admit supersede on Bob and GC!
-    let test_pin_id = node_substrate::RecordId::from_bytes([0xA5u8; 32]);
-    bob_node
-        .pin_retention(
-            node_substrate::RetentionPinRequest {
-                pin_id: test_pin_id,
-                protected_chunks: bob_pin_before.clone(),
-                ttl_ms: std::num::NonZeroU64::new(60_000).expect("nz"),
-            },
-            Vec::new(),
-        )
-        .await
-        .expect("pin full closure");
-    bob_fab
-        .sync_with_peer(alice_ep, dom)
-        .await
-        .expect("bob sync supersede");
     let gc_under_pin = bob_node
         .step_conservative_gc(64)
         .await
-        .expect("gc under pin");
+        .expect("gc under real FinalizeSync pin");
     assert!(
         matches!(gc_under_pin, node_substrate::GcStepOutcome::Complete { .. }),
-        "GC under active full-closure pin must complete cleanly"
+        "GC under active real FinalizeSync full-closure pin must complete cleanly"
     );
-    // Every single internal branch, leaf branch, and leaf data chunk MUST survive while pinned!
+    // Every single internal branch, leaf branch, and leaf data chunk MUST survive under the real FinalizeSync pin!
     for &cid in &bob_pin_before {
         assert!(
             bob_store
@@ -380,7 +462,7 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
                 .await
                 .expect("get pinned")
                 .is_some(),
-            "DurableAckV1 full-closure pin MUST protect tree chunk {cid:?} from GC after supersession!"
+            "Real FinalizeSync DurableAckV1 full-closure pin MUST protect tree chunk {cid:?} from GC after supersession!"
         );
     }
 
@@ -398,26 +480,6 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
             .domain_owns_blob_chunk_async(other_dom, l1_ref.chunk_id())
             .await
             .expect("other dom l1")
-    );
-
-    // Partial-closure honesty: if 1 leaf branch is missing on Bob, `missing_blob_chunks_for_domain`
-    // MUST report it (preventing honest DurableAckV1 from claiming FullClosureWithBlobs).
-    bob_store
-        .delete_blob_chunks(&[l1_ref.chunk_id()])
-        .await
-        .expect("drop l1 on bob");
-    let bob_missing_after_drop = bob_node
-        .missing_blob_chunks_for_domain(dom, None)
-        .await
-        .expect("bob missing after drop");
-    assert!(
-        bob_missing_after_drop.contains(&l1_ref.chunk_id())
-            || bob_node
-                .domain_live_blob_closure_async(dom, None)
-                .await
-                .expect("closure")
-                .is_some(),
-        "missing internal/leaf ManifestBranch MUST be detected by closure check"
     );
 
     for t in alice_tasks.into_iter().chain(bob_tasks) {

@@ -1780,3 +1780,443 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
         t.abort();
     }
 }
+
+#[tokio::test]
+async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(0x88, 1_700_000_000_000));
+    let (alice_u, alice_d, alice_ep, alice_store, _a_net, alice_node, alice_fab, alice_tasks) =
+        boot_peer(&hub, &env, [81; 32], [181; 32], [241; 32], [61; 32]).await;
+    let (bob_u, bob_d, bob_ep, _b_st, _b_net, bob_node, bob_fab, bob_tasks) =
+        boot_peer(&hub, &env, [82; 32], [182; 32], [242; 32], [62; 32]).await;
+    let (carol_u, carol_d, _carol_ep, _c_st, _c_net, carol_node, carol_fab, carol_tasks) =
+        boot_peer(&hub, &env, [83; 32], [183; 32], [243; 32], [63; 32]).await;
+    let (dave_u, dave_d, _dave_ep, _d_st, _d_net, dave_node, _dave_fab, dave_tasks) =
+        boot_peer(&hub, &env, [84; 32], [184; 32], [244; 32], [64; 32]).await;
+    let (erin_u, erin_d, _erin_ep, _e_st, _e_net, erin_node, _erin_fab, erin_tasks) =
+        boot_peer(&hub, &env, [85; 32], [185; 32], [245; 32], [65; 32]).await;
+
+    for (u, n) in [
+        (alice_u.user_id(), &alice_node),
+        (bob_u.user_id(), &bob_node),
+        (carol_u.user_id(), &carol_node),
+        (dave_u.user_id(), &dave_node),
+        (erin_u.user_id(), &erin_node),
+    ] {
+        for uc in n.user_control_records(u).expect("uc") {
+            for target in [&alice_node, &bob_node, &carol_node, &dave_node, &erin_node] {
+                let _ = target.apply_user_control(uc.clone()).await;
+            }
+        }
+    }
+
+    // Build a 70+ member domain so RotatePhase emits `KeyDistributionPayloadV1::External`.
+    let mut members = BTreeMap::new();
+    members.insert(bob_u.user_id(), GrantableRole::Manager);
+    members.insert(carol_u.user_id(), GrantableRole::Editor);
+    members.insert(dave_u.user_id(), GrantableRole::Viewer);
+    members.insert(erin_u.user_id(), GrantableRole::Manager);
+    for i in 0u64..70 {
+        let u = UserIdentity::from_seed(seed32(0xAA, i));
+        let d = DeviceIdentity::from_seed(u.user_id(), seed32(0xAB, i));
+        let uc = UserControlRecordV1::sign(
+            &u,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: d.device_id(),
+                hpke_pubkey: d.hpke_public_key(),
+            },
+        );
+        alice_node.apply_user_control(uc).await.expect("passive uc");
+        members.insert(u.user_id(), GrantableRole::Viewer);
+    }
+
+    let dom = AccessDomainId::from_bytes([0x9A; 32]);
+    alice_fab
+        .create_domain(DomainGenesisSpec {
+            domain: dom,
+            visibility: DomainVisibility::PrivateEncrypted,
+            parent_domain: None,
+            initial_members: members,
+        })
+        .await
+        .expect("create dom");
+    // Sync genesis to Bob & Carol before rotation.
+    bob_fab
+        .sync_with_peer(alice_ep, dom)
+        .await
+        .expect("bob init sync");
+    carol_fab
+        .sync_with_peer(alice_ep, dom)
+        .await
+        .expect("carol init sync");
+
+    // Rotate phase -> creates External sharded tree on Alice ONLY (NS_KEY_SHARDS lives on Alice).
+    let rot_phase = alice_fab
+        .apply_domain_control(dom, DomainControlOp::RotatePhase)
+        .await
+        .expect("rotate phase");
+    let post_rot_payload = RecordPayloadV1::Inline(
+        InlinePayload::from_slice(b"owner-offline-member-relay-secret").expect("in"),
+    );
+    let (_obj_id, post_rot_rid) = alice_fab
+        .create_object(
+            dom,
+            ObjectGenesisV1 {
+                type_id: TypeId::new("com.noosalt.relay").expect("type"),
+                creator_user: alice_u.user_id(),
+                dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dag"),
+                write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+                flags: ObjectFlags::default(),
+                initial_content_root: Some(post_rot_payload.content_root()),
+                creation_nonce: [0x9B; 32],
+            },
+            Some(post_rot_payload),
+            BoundedCanonicalSet::default(),
+        )
+        .await
+        .expect("create post rot");
+
+    // 1. GrantPhaseAccess RBAC & Wire Invariants:
+    //    - Root Manager (Bob) MAY issue GrantPhaseAccess for an existing member's active device;
+    //    - Editor (Carol) & Viewer (Dave) MUST be rejected with Unauthorized;
+    //    - Unknown target_phase MUST be rejected with InvalidControlChain;
+    //    - key_distribution: Some with phase_secret_commit: None MUST be rejected with InvalidControlChain;
+    //    - Inline shard containing a never-authorized device MUST be rejected with DeviceRetired!
+    let rot_secret = alice_node
+        .domain_phase_secret(dom, rot_phase)
+        .expect("sec")
+        .expect("rot secret");
+    let st = alice_node.domain_state(dom).expect("st").expect("some");
+    let env_for_carol = seal_grant_phase_access_envelope(
+        dom,
+        rot_phase,
+        carol_d.device_ref(),
+        &carol_d.hpke_public_key(),
+        &rot_secret,
+        [0x11; 32],
+    )
+    .expect("seal");
+
+    // 1a. Editor (Carol) & Viewer (Dave) attempting GrantPhaseAccess -> Unauthorized!
+    for (label, signer) in [("Editor", &carol_d), ("Viewer", &dave_d)] {
+        let bad_rbac_dc = DomainControlRecordV1::sign(
+            dom,
+            Some(st.head()),
+            st.control_count() as u64,
+            st.owner_epoch(),
+            None,
+            DomainControlOp::GrantPhaseAccess {
+                target_phase: rot_phase,
+                recipient: carol_d.device_ref(),
+                envelope: env_for_carol.clone(),
+            },
+            signer,
+        );
+        let err = alice_node
+            .apply_domain_control(bad_rbac_dc)
+            .await
+            .expect_err("non-manager GrantPhaseAccess MUST fail");
+        assert!(
+            matches!(
+                err,
+                node_substrate::NodeError::Kernel(KernelError::Unauthorized)
+            ),
+            "{label} GrantPhaseAccess must fail Unauthorized, got {err:?}"
+        );
+    }
+
+    // 1b. Unknown target_phase -> InvalidControlChain!
+    let bogus_phase = node_substrate::DomainControlId::from_bytes([0xFE; 32]);
+    let bad_phase_dc = DomainControlRecordV1::sign(
+        dom,
+        Some(st.head()),
+        st.control_count() as u64,
+        st.owner_epoch(),
+        None,
+        DomainControlOp::GrantPhaseAccess {
+            target_phase: bogus_phase,
+            recipient: carol_d.device_ref(),
+            envelope: env_for_carol.clone(),
+        },
+        &alice_d,
+    );
+    let err = alice_node
+        .apply_domain_control(bad_phase_dc)
+        .await
+        .expect_err("unknown target_phase MUST fail");
+    assert!(matches!(
+        err,
+        node_substrate::NodeError::Kernel(KernelError::InvalidControlChain)
+    ));
+
+    // 1c. key_distribution: Some with phase_secret_commit: None -> InvalidControlChain!
+    let dummy_inline = seal_sharded_key_distribution(
+        dom,
+        st.control_count() as u64,
+        st.owner_epoch(),
+        &rot_secret,
+        derive_phase_secret_commit(dom, &rot_secret),
+        &[(alice_d.device_ref(), alice_d.hpke_public_key())],
+        || [0x22; 32],
+    )
+    .expect("seal inline")
+    .payload;
+    let missing_commit_dc = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+        dom,
+        Some(st.head()),
+        st.control_count() as u64,
+        st.owner_epoch(),
+        None,
+        DomainControlOp::SetDomainMeta {
+            label: Some("bad".into()),
+            app_tag: None,
+        },
+        None,
+        None, // <-- missing phase_secret_commit while key_distribution is Some!
+        Some(dummy_inline),
+        &alice_d,
+    );
+    let err = alice_node
+        .apply_domain_control(missing_commit_dc)
+        .await
+        .expect_err("key_distribution without phase_secret_commit MUST fail");
+    assert!(matches!(
+        err,
+        node_substrate::NodeError::Kernel(KernelError::InvalidControlChain)
+    ));
+
+    // 1d. Inline shard containing a never-authorized device -> DeviceRetired!
+    let rogue_dev = DeviceRef {
+        user: carol_u.user_id(),
+        device: DeviceId::from_bytes([0xDD; 32]),
+    };
+    let rogue_inline = seal_sharded_key_distribution(
+        dom,
+        st.control_count() as u64,
+        st.owner_epoch(),
+        &rot_secret,
+        derive_phase_secret_commit(dom, &rot_secret),
+        &[(rogue_dev, carol_d.hpke_public_key())],
+        || [0x23; 32],
+    )
+    .expect("seal rogue inline")
+    .payload;
+    let rogue_inline_dc = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+        dom,
+        Some(st.head()),
+        st.control_count() as u64,
+        st.owner_epoch(),
+        None,
+        DomainControlOp::SetDomainMeta {
+            label: Some("rogue".into()),
+            app_tag: None,
+        },
+        None,
+        Some(derive_phase_secret_commit(dom, &rot_secret)),
+        Some(rogue_inline),
+        &alice_d,
+    );
+    let err = alice_node
+        .apply_domain_control(rogue_inline_dc)
+        .await
+        .expect_err("Inline shard targeting unauthorized device MUST fail DeviceRetired");
+    assert!(matches!(
+        err,
+        node_substrate::NodeError::Kernel(KernelError::DeviceRetired)
+    ));
+
+    // 1e. Root Manager (Bob) IS allowed to sign GrantPhaseAccess for an existing member's active device!
+    let mgr_grant_dc = DomainControlRecordV1::sign(
+        dom,
+        Some(st.head()),
+        st.control_count() as u64,
+        st.owner_epoch(),
+        None,
+        DomainControlOp::GrantPhaseAccess {
+            target_phase: rot_phase,
+            recipient: alice_d.device_ref(),
+            envelope: seal_grant_phase_access_envelope(
+                dom,
+                rot_phase,
+                alice_d.device_ref(),
+                &alice_d.hpke_public_key(),
+                &rot_secret,
+                [0x24; 32],
+            )
+            .expect("seal"),
+        },
+        &bob_d,
+    );
+    alice_node
+        .apply_domain_control(mgr_grant_dc)
+        .await
+        .expect("Root Manager GrantPhaseAccess MUST succeed");
+
+    // 2. Owner-offline member-to-member `External` phase secret relay:
+    //    Bob syncs from Alice (recovering `rot_phase` secret + `post_rot_rid`, WITHOUT holding
+    //    `NS_KEY_SHARDS` for Carol). Then Alice goes COMPLETELY OFFLINE. Carol syncs from Bob!
+    bob_fab
+        .sync_with_peer(alice_ep, dom)
+        .await
+        .expect("bob sync from alice");
+    assert!(
+        bob_fab
+            .get_record(dom, post_rot_rid)
+            .await
+            .expect("bob get")
+            .is_some()
+    );
+    assert!(
+        !bob_node
+            .has_key_shards_for_phase(dom, rot_phase)
+            .await
+            .expect("bob has shards"),
+        "Bob must NOT hold local NS_KEY_SHARDS for External phase"
+    );
+    assert!(
+        alice_node
+            .has_key_shards_for_phase(dom, rot_phase)
+            .await
+            .expect("alice has shards"),
+        "Alice (owner) MUST hold local NS_KEY_SHARDS for External phase"
+    );
+
+    // 3. Managed child `FreezeEpoch` + `AuthorizeChildTakeover` lazy bootstrap includes successors!
+    let child_dom = AccessDomainId::from_bytes([0x9C; 32]);
+    let mut child_m = BTreeMap::new();
+    child_m.insert(dave_u.user_id(), GrantableRole::Manager);
+    child_m.insert(erin_u.user_id(), GrantableRole::Manager);
+    alice_fab
+        .create_domain(DomainGenesisSpec {
+            domain: child_dom,
+            visibility: DomainVisibility::PrivateEncrypted,
+            parent_domain: Some(dom),
+            initial_members: child_m,
+        })
+        .await
+        .expect("create child");
+    let freeze_head = alice_fab
+        .apply_domain_control(
+            child_dom,
+            DomainControlOp::FreezeEpoch {
+                designated_successor: Some(dave_d.device_ref()),
+            },
+        )
+        .await
+        .expect("freeze child");
+    alice_fab
+        .apply_domain_control(
+            dom,
+            DomainControlOp::AuthorizeChildTakeover {
+                child_domain: child_dom,
+                target_owner_epoch: std::num::NonZeroU64::new(1).expect("nz"),
+                base_control: freeze_head,
+                successor: erin_d.device_ref(),
+            },
+        )
+        .await
+        .expect("authorize child takeover");
+    let child_essential = alice_node
+        .domain_essential_bootstrap_user_controls(child_dom, &[])
+        .expect("child essential");
+    assert!(
+        child_essential.iter().any(|uc| uc.user == dave_u.user_id()),
+        "FreezeEpoch designated_successor Dave MUST be in essential bootstrap UCRs"
+    );
+    assert!(
+        child_essential.iter().any(|uc| uc.user == erin_u.user_id()),
+        "Parent AuthorizeChildTakeover successor Erin MUST be in essential bootstrap UCRs"
+    );
+
+    // Shut down Owner (Alice) completely!
+    for t in alice_tasks {
+        t.abort();
+    }
+    drop(alice_fab);
+    drop(alice_node);
+
+    // Carol (who does NOT have `rot_phase` secret yet!) syncs from Bob while Owner is OFFLINE!
+    assert!(
+        carol_node
+            .domain_phase_secret(dom, rot_phase)
+            .expect("check")
+            .is_none()
+    );
+    carol_fab
+        .sync_with_peer(bob_ep, dom)
+        .await
+        .expect("Carol sync from Bob while Owner is offline MUST succeed");
+    assert!(
+        carol_node
+            .domain_phase_secret(dom, rot_phase)
+            .expect("check")
+            .is_some(),
+        "Bob MUST relay External phase secret via HPKE envelope when Bob lacks local NS_KEY_SHARDS!"
+    );
+    assert!(
+        carol_fab
+            .get_record(dom, post_rot_rid)
+            .await
+            .expect("carol get")
+            .is_some(),
+        "Carol MUST decrypt post-rotation record after Owner-offline member relay!"
+    );
+
+    // 4. Corrupt `NS_KEY_SHARDS` row fail-closed on cold reboot:
+    let shard_ns = node_substrate::hal::KvNamespace::Kernel(6);
+    let page = alice_store
+        .scan_range(
+            shard_ns,
+            node_substrate::hal::KeyRange::default(),
+            None,
+            NonZeroU32::new(16).expect("nz"),
+        )
+        .await
+        .expect("scan shards");
+    assert!(
+        !page.entries().is_empty(),
+        "owner store must have key shards"
+    );
+    let corrupt_key = page.entries()[0].0.clone();
+    alice_store
+        .commit_batch(vec![node_substrate::hal::KvWriteOp::Put {
+            ns: shard_ns,
+            key: corrupt_key,
+            value: Bytes::from_static(b"corrupt-key-shard-cbor"),
+        }])
+        .await
+        .expect("corrupt shard");
+    alice_store.flush_durable().await.expect("flush");
+    let alice_reboot = LocalNode::boot_from_store(
+        alice_d,
+        hub.register_endpoint(alice_ep),
+        Arc::clone(&alice_store) as Arc<dyn RawStorePort>,
+        Arc::new(InMemoryKey::from_seed([61; 32])),
+        Arc::clone(&env) as Arc<dyn node_substrate::EnvPort>,
+    )
+    .await
+    .expect("reboot alice");
+    let corrupt_err = alice_reboot
+        .find_key_shard_for_user(dom, rot_phase, bob_u.user_id())
+        .await
+        .expect_err(
+            "corrupt NS_KEY_SHARDS row MUST fail closed instead of silently returning None",
+        );
+    assert!(
+        matches!(
+            corrupt_err,
+            node_substrate::NodeError::Kernel(KernelError::Decode(_))
+        ),
+        "expected structured Decode error on corrupt key shard, got: {corrupt_err:?}"
+    );
+
+    for t in bob_tasks
+        .into_iter()
+        .chain(carol_tasks)
+        .chain(dave_tasks)
+        .chain(erin_tasks)
+    {
+        t.abort();
+    }
+}

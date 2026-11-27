@@ -6,13 +6,17 @@ use peer_fabric::{
     PeerLinkResp,
 };
 use protocol_core::{
-    BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1, ChunkLogicalLen, WireValue,
-    compress_blob_chunk, decompress_blob_chunk_exact, split_fastcdc,
+    BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1, ChunkLogicalLen,
+    RangeFingerprint, ReconcileBound, ReconcileMessageV1, ReconcileRangePayload, ReconcileRangeV1,
+    WireValue, compress_blob_chunk, decompress_blob_chunk_exact, split_fastcdc,
 };
 use replica_kernel::{
-    CipherObjectV1, DomainControlRecordV1, DomainInvitationV1, EncryptedRecoveryCard,
-    InvitationWireReq, InvitationWireResp, PairingWireReq, PairingWireResp, RecoveryWireReq,
-    RecoveryWireResp, SignedRecordV1, UserControlRecordV1,
+    BlobRef, CipherObjectV1, ColdRecordMeta, DomainControlRecordV1, DomainInvitationV1,
+    EncryptedRecoveryCard, InvitationWireReq, InvitationWireResp, KernelCheckpointV1,
+    KeyDistributionPayloadV1, KeyShardEntryV1, KeyShardInclusionProofV1, KeyShardProofLevelV1,
+    KeyShardV1, LocalWorkEntry, ManifestBranchNodeV1, ManifestBranchRef, ObjectCheckpointV1,
+    PairingWireReq, PairingWireResp, RangeNodeDigest, RecoveryWireReq, RecoveryWireResp, RefScope,
+    SignedRecordV1, UserControlRecordV1,
 };
 
 fn check_canonical<T: WireValue>(data: &[u8]) {
@@ -48,6 +52,25 @@ fuzz_target!(|data: &[u8]| {
     check_canonical::<DropStreamFrame>(data);
     check_canonical::<DropEnvelopeV1>(data);
     check_canonical::<DropUserEnvelopeV1>(data);
+    check_canonical::<ReconcileBound>(data);
+    check_canonical::<RangeFingerprint>(data);
+    check_canonical::<ReconcileRangePayload>(data);
+    check_canonical::<ReconcileRangeV1>(data);
+    check_canonical::<ReconcileMessageV1>(data);
+    check_canonical::<ManifestBranchRef>(data);
+    check_canonical::<ManifestBranchNodeV1>(data);
+    check_canonical::<BlobRef>(data);
+    check_canonical::<KeyShardEntryV1>(data);
+    check_canonical::<KeyShardV1>(data);
+    check_canonical::<RangeNodeDigest>(data);
+    check_canonical::<KeyShardProofLevelV1>(data);
+    check_canonical::<KeyShardInclusionProofV1>(data);
+    check_canonical::<KeyDistributionPayloadV1>(data);
+    check_canonical::<RefScope>(data);
+    check_canonical::<LocalWorkEntry>(data);
+    check_canonical::<ColdRecordMeta>(data);
+    check_canonical::<ObjectCheckpointV1>(data);
+    check_canonical::<KernelCheckpointV1>(data);
 
     // Encrypted recovery card binary/armor parsing must never panic and must roundtrip canonically.
     if let Ok(card) = EncryptedRecoveryCard::from_bytes_or_armor(data) {
