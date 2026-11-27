@@ -672,3 +672,89 @@ export function moveSurfaceToDropZone(
   };
 }
 
+export const DROP_PLACEHOLDER_SURFACE_ID: SurfaceId = "__wb_drop_placeholder__";
+
+/**
+ * Computes a live preview BSP layout while dragging `draggedSurfaceId` over `(targetLeafId, zone)`:
+ * existing panes displace in real time and `DROP_PLACEHOLDER_SURFACE_ID` occupies the exact target slot.
+ * Returns `null` when the drop would be a no-op (e.g. dragging the sole tab onto its own pane).
+ */
+export function previewMoveSurfaceToDropZone(
+  state: SpaceWorkspaceState,
+  draggedSurfaceId: SurfaceId,
+  targetLeafId: LeafId,
+  zone: DropZone,
+  netWorkspaceRect: Rect,
+): SpaceWorkspaceState | null {
+  const srcLeaf = findLeafContainingSurface(state.root, draggedSurfaceId);
+  const targetLeaf = findLeafById(state.root, targetLeafId);
+  if (!srcLeaf || !targetLeaf) return null;
+  if (srcLeaf.id === targetLeaf.id && srcLeaf.tabs.length === 1) {
+    return null;
+  }
+
+  const rectMap = computeLeafRects(state.root, netWorkspaceRect);
+  const targetRect = rectMap.get(targetLeaf.id) ?? netWorkspaceRect;
+  let effectiveZone: DropZone = zone;
+  if (
+    (zone === "left" || zone === "right") &&
+    targetRect.width < MANUAL_SPLIT_MIN_WIDTH * 2
+  ) {
+    effectiveZone = "center";
+  }
+  if (
+    (zone === "top" || zone === "bottom") &&
+    targetRect.height < MANUAL_SPLIT_MIN_HEIGHT * 2
+  ) {
+    effectiveZone = "center";
+  }
+
+  if (srcLeaf.id === targetLeaf.id && effectiveZone === "center") {
+    return null;
+  }
+
+  const prunedRoot = removeSurfaceFromTree(state.root, draggedSurfaceId);
+  if (!prunedRoot) return null;
+
+  const placeholderLeafId: LeafId = "__wb_drop_placeholder_leaf__";
+  const placeholderSplitId: SplitId = "__wb_drop_placeholder_split__";
+  let nextRoot: LayoutNode | null;
+  if (effectiveZone === "center") {
+    nextRoot = mapTree(prunedRoot, (leaf) =>
+      leaf.id === targetLeafId
+        ? {
+            ...leaf,
+            tabs: [...leaf.tabs, DROP_PLACEHOLDER_SURFACE_ID],
+          }
+        : leaf,
+    );
+  } else {
+    const axis: SplitAxis =
+      effectiveZone === "left" || effectiveZone === "right" ? "horizontal" : "vertical";
+    const placeFirst = effectiveZone === "left" || effectiveZone === "top";
+    nextRoot = mapTree(prunedRoot, (leaf) => {
+      if (leaf.id !== targetLeafId) return leaf;
+      const inserted: LeafNode = {
+        kind: "leaf",
+        id: placeholderLeafId,
+        tabs: [DROP_PLACEHOLDER_SURFACE_ID],
+        activeTab: DROP_PLACEHOLDER_SURFACE_ID,
+      };
+      return {
+        kind: "split",
+        id: placeholderSplitId,
+        axis,
+        ratio: 0.5,
+        first: placeFirst ? inserted : leaf,
+        second: placeFirst ? leaf : inserted,
+      };
+    });
+  }
+
+  const cleaned = cleanStaleLinkedTargets(nextRoot);
+  return {
+    ...state,
+    root: cleaned,
+    leafMru: pruneLeafMru(cleaned, state.leafMru),
+  };
+}

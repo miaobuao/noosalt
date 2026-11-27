@@ -216,13 +216,9 @@ test("workbenchPrefs syncs customizable dockPins with defaults, Space shortcuts,
 
   let devA = pinToDockInPrefs(empty, { appId: "sys.chat", spaceHex: TEAM_A }, 2000);
   devA = moveDockPinInPrefs(devA, { appId: "sys.chat", spaceHex: TEAM_A }, -1, 2001);
-  assert.deepEqual(resolveEffectiveDockPins(devA), [
-    { appId: "sys.files", spaceHex: null },
-    { appId: "sys.app-store", spaceHex: null },
-    { appId: "sys.agent", spaceHex: null },
-    { appId: "sys.chat", spaceHex: TEAM_A },
-    { appId: "sys.settings", spaceHex: null },
-  ]);
+  const expectedDevA = [...DEFAULT_DOCK_PINS];
+  expectedDevA.splice(expectedDevA.length - 1, 0, { appId: "sys.chat", spaceHex: TEAM_A });
+  assert.deepEqual(resolveEffectiveDockPins(devA), expectedDevA);
 
   let devB = unpinFromDockInPrefs(empty, { appId: "sys.agent", spaceHex: null }, 2010);
   devB = pinToDockInPrefs(devB, { appId: "sys.members", spaceHex: TEAM_B }, 2011);
@@ -232,12 +228,11 @@ test("workbenchPrefs syncs customizable dockPins with defaults, Space shortcuts,
     mergeWorkbenchPrefsDocuments([devB, devA]),
   );
   const merged = mergeWorkbenchPrefsDocuments([devA, devB]);
-  assert.deepEqual(resolveEffectiveDockPins(merged), [
-    { appId: "sys.files", spaceHex: null },
-    { appId: "sys.app-store", spaceHex: null },
-    { appId: "sys.settings", spaceHex: null },
+  const expectedMerged = [
+    ...DEFAULT_DOCK_PINS.filter((p) => p.appId !== "sys.agent"),
     { appId: "sys.members", spaceHex: TEAM_B },
-  ]);
+  ];
+  assert.deepEqual(resolveEffectiveDockPins(merged), expectedMerged);
 
   // Explicit empty dock customization persists instead of reverting to defaults.
   let cleared = empty;

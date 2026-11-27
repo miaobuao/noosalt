@@ -104,3 +104,29 @@ export function StopIcon(props: { size?: number }) {
     />
   );
 }
+
+export function EjectIcon(props: {
+  size?: number;
+  strokeWidth?: number;
+  class?: string;
+}) {
+  const size = () => props.size ?? 16;
+  const strokeWidth = () => props.strokeWidth ?? 2;
+  return (
+    <svg
+      width={size()}
+      height={size()}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width={strokeWidth()}
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={props.class}
+      aria-hidden="true"
+    >
+      <path d="M5 18h14" />
+      <path d="m12 5 7 9H5l7-9Z" />
+    </svg>
+  );
+}

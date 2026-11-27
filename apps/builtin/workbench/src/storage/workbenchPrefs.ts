@@ -30,8 +30,14 @@ export interface DockPinsPref {
 
 export const DEFAULT_DOCK_PINS: readonly DockPinSpec[] = [
   { appId: "sys.files", spaceHex: null },
-  { appId: "sys.app-store", spaceHex: null },
+  { appId: "sys.chat", spaceHex: null },
   { appId: "sys.agent", spaceHex: null },
+  { appId: "sys.members", spaceHex: null },
+  { appId: "sys.markdown", spaceHex: null },
+  { appId: "sys.text-editor", spaceHex: null },
+  { appId: "sys.media-viewer", spaceHex: null },
+  { appId: "sys.terminal", spaceHex: null },
+  { appId: "sys.app-store", spaceHex: null },
   { appId: "sys.settings", spaceHex: null },
 ];
 

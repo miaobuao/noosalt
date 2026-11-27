@@ -88,7 +88,6 @@ class _CompositorStageIoState extends State<CompositorStage>
   }
 
   @override
-  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (_driverActive) {
@@ -96,6 +95,7 @@ class _CompositorStageIoState extends State<CompositorStage>
     }
   }
 
+  @override
   void didUpdateWidget(covariant CompositorStage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.safeMode != widget.safeMode) {
@@ -343,6 +343,7 @@ class _CompositorStageIoState extends State<CompositorStage>
       'pid': process.pid,
       'role': isWorkbench ? 'workbench' : 'window',
       'launchUrl': server.launchUrl,
+      'colorScheme': widget.gateway.isDark ? 'dark' : 'light',
     });
   }
 
@@ -407,6 +408,10 @@ class _CompositorStageIoState extends State<CompositorStage>
     Map<String, String> tokens, {
     required bool isDark,
   }) {
+    _stageServer?.sendControl(<String, Object?>{
+      'type': 'update_color_scheme',
+      'isDark': isDark,
+    });
     for (final s in _processServers.values) {
       s.updateTokens(tokens, isDark: isDark);
     }
