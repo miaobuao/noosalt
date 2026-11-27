@@ -464,12 +464,11 @@ impl FabricNode {
         &self,
         inbound: node_substrate::InboundRawStream,
     ) -> Result<(), FabricError> {
-        let Some(frame) = inbound
-            .stream
-            .recv_frame()
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?
-        else {
+        if self.node.local_user_opt().is_none() {
+            inbound.stream.close().await;
+            return Ok(());
+        }
+        let Some(frame) = self.recv_frame_timed(inbound.stream.as_ref()).await? else {
             return Ok(());
         };
         let req = PairingWireReq::from_canonical_bytes(&frame).map_err(KernelError::from)?;
@@ -689,12 +688,7 @@ impl FabricNode {
         &self,
         inbound: node_substrate::InboundRawStream,
     ) -> Result<(), FabricError> {
-        let Some(frame) = inbound
-            .stream
-            .recv_frame()
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?
-        else {
+        let Some(frame) = self.recv_frame_timed(inbound.stream.as_ref()).await? else {
             return Ok(());
         };
         let req = InvitationWireReq::from_canonical_bytes(&frame).map_err(KernelError::from)?;
@@ -761,6 +755,21 @@ impl FabricNode {
         {
             return Err(FabricError::Unauthorized);
         }
+        // Validate grant audience & remaining use quota BEFORE persisting any claimer UserControls!
+        on_chain_grant
+            .check_can_admit(req.claimer_device.user)
+            .map_err(|_| FabricError::Unauthorized)?;
+        if let Some(parent_dom) = self
+            .node
+            .domain_state(domain)?
+            .and_then(|d| d.genesis().parent_domain())
+            && self
+                .node
+                .effective_role(parent_dom, req.claimer_device.user)?
+                .is_none()
+        {
+            return Err(FabricError::Unauthorized);
+        }
         // Apply claimer's own UserControl chain ONLY (reject foreign-user control smuggling).
         for uc in req.claimer_user_controls {
             if uc.user != req.claimer_device.user {
@@ -773,7 +782,7 @@ impl FabricNode {
         }
         let grant_include_history =
             on_chain_grant.spec().include_history && req.invitation.grant.include_history;
-        // Admit member via L1 DomainControlOp::AdmitByGrant!
+        // Admit member via DomainControlOp::AdmitByGrant!
         use crate::facade::FabricFacade;
         let admitted_head = self
             .apply_domain_control(
@@ -784,6 +793,16 @@ impl FabricNode {
                 },
             )
             .await?;
+        // Evict single-use / exhausted grant secret from RAM once depleted.
+        if self
+            .node
+            .domain_state(domain)?
+            .and_then(|d| d.join_grants().get(&grant_id).cloned())
+            .is_some_and(|g| g.is_exhausted())
+            && let Ok(mut guard) = self.ceremonies.lock()
+        {
+            guard.issued_invitation_secrets.remove(&grant_id);
+        }
         self.add_peer(req.claimer_endpoint);
         #[expect(
             clippy::let_underscore_must_use,
@@ -818,12 +837,7 @@ impl FabricNode {
         &self,
         inbound: node_substrate::InboundRawStream,
     ) -> Result<(), FabricError> {
-        let Some(frame) = inbound
-            .stream
-            .recv_frame()
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?
-        else {
+        let Some(frame) = self.recv_frame_timed(inbound.stream.as_ref()).await? else {
             return Ok(());
         };
         let req = RecoveryWireReq::from_canonical_bytes(&frame).map_err(KernelError::from)?;
@@ -906,12 +920,7 @@ impl FabricNode {
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?;
 
-        let Some(prove_bytes) = inbound
-            .stream
-            .recv_frame()
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?
-        else {
+        let Some(prove_bytes) = self.recv_frame_timed(inbound.stream.as_ref()).await? else {
             return Ok(());
         };
         let prove_req =
@@ -1369,14 +1378,15 @@ impl FabricNode {
         bundle.invitation.verify()?;
         let dev = self.node.local_device()?;
         let net = self.node.raw_net();
-        let mut dial_targets = Vec::new();
+        // Dial ONLY the cryptographically signed `bundle.invitation.issuer_endpoint`; unsigned
+        // `bundle.entrypoints` entries are accepted strictly as address hints matching that endpoint.
+        let issuer_ep = bundle.invitation.issuer_endpoint;
         for ep in &bundle.entrypoints {
-            net.add_peer_addrs(ep.endpoint, ep.addrs.clone());
-            dial_targets.push(ep.endpoint);
+            if ep.endpoint == issuer_ep {
+                net.add_peer_addrs(ep.endpoint, ep.addrs.clone());
+            }
         }
-        if dial_targets.is_empty() {
-            dial_targets.push(bundle.invitation.issuer_endpoint);
-        }
+        let dial_targets = vec![issuer_ep];
         let local_ep = net.local_endpoint_id();
         let claimer_sig = InvitationWireReq::sign_claim(&dev, &bundle.invitation, local_ep);
         let req = InvitationWireReq {
@@ -1395,7 +1405,7 @@ impl FabricNode {
                     .send_frame(Bytes::from(req.to_canonical_bytes()))
                     .await
                     .is_ok()
-                    && let Ok(Some(resp_bytes)) = stream.recv_frame().await
+                    && let Ok(Some(resp_bytes)) = self.recv_frame_timed(stream.as_ref()).await
                     && let Ok(resp) = InvitationWireResp::from_canonical_bytes(&resp_bytes)
                 {
                     match resp {
@@ -1404,8 +1414,9 @@ impl FabricNode {
                             domain_controls,
                             phase_secrets,
                         } => {
-                            // Fail-closed: reject empty or foreign-domain control payloads BEFORE
-                            // mutating local state!
+                            // Fail-closed: reject empty or foreign-domain control payloads and
+                            // verify on a pure snapshot that the admitted chain actually contains
+                            // `bundle.invitation.grant` and admits our user BEFORE mutating state!
                             if domain_controls.is_empty()
                                 || domain_controls
                                     .iter()
@@ -1415,15 +1426,34 @@ impl FabricNode {
                                 stream.close().await;
                                 break;
                             }
+                            let Ok(certified_prefix_ids) = self.node.preview_invitation_admission(
+                                bundle.invitation.domain,
+                                &bundle.invitation.grant,
+                                dev.user_id(),
+                                &member_user_controls,
+                                &domain_controls,
+                            ) else {
+                                phase = InvitationClaimPhase::Rejected;
+                                stream.close().await;
+                                break;
+                            };
                             for uc in member_user_controls {
                                 #[expect(
                                     clippy::let_underscore_must_use,
-                                    reason = "best-effort intake of existing member user controls"
+                                    reason = "best-effort intake of verified bootstrap member user controls"
                                 )]
                                 let _ = self.node.apply_user_control(uc).await;
                             }
                             for dc in domain_controls {
-                                let _ = self.node.apply_domain_control(dc).await?;
+                                let replay = certified_prefix_ids.contains(&dc.control_id());
+                                let _ = self
+                                    .node
+                                    .apply_domain_control_with_fabric_ops_mode(
+                                        dc,
+                                        Vec::new(),
+                                        replay,
+                                    )
+                                    .await?;
                             }
                             if self
                                 .node

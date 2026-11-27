@@ -40,6 +40,8 @@ export interface McpServerProfile {
   enabled: boolean;
   /** When true, cataloged remote MCP tools expose directly in initial loadout instead of waiting in codemode/load_tools */
   directExpose?: boolean;
+  /** Local opt-in to trust this server's `annotations.readOnlyHint` metadata; defaults to false (fail-closed). */
+  trustReadOnlyTools?: boolean;
   updatedAtMs: number;
 }
 

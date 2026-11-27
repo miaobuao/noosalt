@@ -242,6 +242,7 @@ pub(crate) struct ResolvedRunnablePackage {
     pub source_space: Option<SpaceId>,
     pub source_space_hex: Option<String>,
     pub built_in: bool,
+    pub availability: PackageAvailabilityScope,
     pub manifest: AppManifest,
     pub approved_mounts: Vec<ApprovedMount>,
     pub approved_capabilities: Vec<String>,
@@ -951,6 +952,23 @@ pub(crate) async fn install_from_source(
 
     let (src_mem, manifest, source_hash, meta_fp, _) =
         snapshot_verified_source_tree(source_backend, &app_src, &app_id).await?;
+    // Prevent collaborative-Space installs from declaring `scope: "home"` to hijack
+    // Personal Space `/files`, `/data`, or `DomainKind::Home` identity/alias guards:
+    // a `DomainKind::Home` package may only be installed into Personal Space (and if
+    // sourced from a collaborative Space, must be explicitly installed as Global).
+    if manifest.scope == DomainKind::Home {
+        let actor = fabric
+            .local_user()
+            .await
+            .map_err(crate::vfs::map_fabric_err)?;
+        let personal_space = SpaceId::personal(actor);
+        if target_space != personal_space {
+            return Err(VfsError::PermissionDenied);
+        }
+        if source_space != personal_space && availability != PackageAvailabilityScope::Global {
+            return Err(VfsError::PermissionDenied);
+        }
+    }
     if let Some(expected_hash) = expected_source_hash_hex
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1260,6 +1278,7 @@ pub(crate) async fn resolve_builtin_package(
         source_space: None,
         source_space_hex: None,
         built_in: true,
+        availability: PackageAvailabilityScope::Global,
         manifest,
         approved_mounts: mounts,
         approved_capabilities: caps,
@@ -1272,6 +1291,7 @@ pub(crate) async fn resolve_runnable_package(
     sys: &Arc<SysTree>,
     local_fs: &Arc<LocalFsBackend>,
     target_space: SpaceId,
+    personal_space: SpaceId,
     source_space_hex: Option<&str>,
     app_id: &str,
     rescue_mode: bool,
@@ -1323,7 +1343,12 @@ pub(crate) async fn resolve_runnable_package(
 
     let src_space = parse_space_id_hex(&rec.source_space_hex)?;
     let pkg_root = pkg_materialized_root(&rec)?;
-    let approved_mounts = rec.approved_mounts_for_space(&target_hex);
+    let mount_space_hex = if rec.manifest.scope == DomainKind::Home {
+        hex::encode(personal_space.as_bytes())
+    } else {
+        target_hex
+    };
+    let approved_mounts = rec.approved_mounts_for_space(&mount_space_hex);
     let sub: Arc<dyn VfsBackend> = Arc::new(ReadOnlyBackend::new(Arc::new(SubtreeBackend::new(
         local_fs.clone(),
         pkg_root,
@@ -1333,6 +1358,7 @@ pub(crate) async fn resolve_runnable_package(
         source_space: Some(src_space),
         source_space_hex: Some(rec.source_space_hex),
         built_in: false,
+        availability: rec.availability,
         manifest: rec.manifest,
         approved_mounts,
         approved_capabilities: rec.approved_capabilities,

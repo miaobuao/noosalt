@@ -540,7 +540,7 @@
       }
     }
   },
-  "httpHostApprovalAllowOnce": "Allow once",
+  "httpHostApprovalAllowOnce": "Allow for session",
   "httpHostApprovalAlwaysAllow": "Always allow",
   "httpHostApprovalDeny": "Deny",
   "standaloneContextCount": "{count, plural, =0{Context} =1{1 Space} other{{count} Spaces}}",

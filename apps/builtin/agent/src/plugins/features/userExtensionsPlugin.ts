@@ -716,6 +716,34 @@ export function createUserExtensionsPlugin(
                 USER_EXT_RPC_TIMEOUT_MS,
                 payload.threadId,
               );
+              if (
+                hookName === "before_agent_start" &&
+                res &&
+                typeof res === "object" &&
+                "systemSectionPatches" in res &&
+                res.systemSectionPatches &&
+                typeof res.systemSectionPatches === "object"
+              ) {
+                const rawPatches = res.systemSectionPatches as Record<string, unknown>;
+                const scopedPatches: Record<string, string | null> = Object.create(null);
+                for (const [rawKey, rawVal] of Object.entries(rawPatches)) {
+                  if (
+                    rawKey === "__proto__" ||
+                    rawKey === "constructor" ||
+                    rawKey === "prototype"
+                  ) {
+                    continue;
+                  }
+                  const scopedKey = sanitizeExtKey(spec.name, rawKey);
+                  if (rawVal === null || typeof rawVal === "string") {
+                    scopedPatches[scopedKey] = rawVal;
+                  }
+                }
+                return {
+                  ...(res as Record<string, unknown>),
+                  systemSectionPatches: scopedPatches,
+                } as Awaited<ReturnType<HookMap[K]>>;
+              }
               return res as Awaited<ReturnType<HookMap[K]>>;
             }) as HookMap[K]),
           );

@@ -1791,7 +1791,18 @@ impl AppManifest {
                 || !inc_unit.storage.files_mounts.is_empty()
                 || !inc_unit.storage.context_mounts.is_empty();
             let Some(old_unit) = prev_units.get(inc_unit.id.as_str()) else {
-                if inc_has_any_grant {
+                // Any newly introduced background Service/Oneshot unit, exported service provider,
+                // non-Intent trigger, or grant-bearing unit requires explicit user re-approval.
+                let inc_has_non_intent_trigger = inc_unit
+                    .triggers
+                    .iter()
+                    .any(|t| !matches!(t, UnitTrigger::Intent { .. }));
+                if inc_has_any_grant
+                    || inc_unit.kind != UnitKind::Surface
+                    || inc_unit.exported
+                    || !inc_unit.provides.is_empty()
+                    || inc_has_non_intent_trigger
+                {
                     return true;
                 }
                 continue;
@@ -1799,7 +1810,18 @@ impl AppManifest {
             if old_unit.kind != inc_unit.kind {
                 return true;
             }
-            if !old_unit.exported && inc_unit.exported && inc_has_any_grant {
+            if !old_unit.exported
+                && inc_unit.exported
+                && (inc_has_any_grant || !inc_unit.provides.is_empty())
+            {
+                return true;
+            }
+            if inc_unit.exported
+                && inc_unit
+                    .provides
+                    .iter()
+                    .any(|p| !old_unit.provides.contains(p))
+            {
                 return true;
             }
             for inc_trig in &inc_unit.triggers {

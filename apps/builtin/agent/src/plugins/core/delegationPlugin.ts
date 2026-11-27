@@ -936,8 +936,11 @@ export function createDelegationPlugin(
         async createThread(opts, authority) {
           const caller =
             authority.kind === "agent" ? await threads.get(authority.threadId) : null;
+          if (caller && caller.origin.kind === "subagent") {
+            throw new Error("Subagent threads cannot create top-level peer threads.");
+          }
           const policy = caller
-            ? assertPeerCreatePolicy(caller.policy, {
+            ? assertChildPolicy(caller.policy, {
                 runtimeMode: opts.runtimeMode,
                 interactionMode: opts.interactionMode,
                 maxDelegationDepth: opts.maxDelegationDepth,
@@ -947,6 +950,16 @@ export function createDelegationPlugin(
                 interactionMode: opts.interactionMode ?? ("default" as InteractionMode),
                 maxDelegationDepth: opts.maxDelegationDepth ?? 2,
               };
+          if (caller && opts.message?.trim()) {
+            const runningOthers = agentLoop
+              .getRunningThreadIds()
+              .filter((id) => id !== caller.id).length;
+            if (Math.max(activeBackgroundCount(), runningOthers) >= maxConcurrentBackground) {
+              throw new Error(
+                `Maximum concurrent background threads (${maxConcurrentBackground}) reached.`,
+              );
+            }
+          }
           const resolved = config.resolveTargetModel({
             providerId: opts.providerId ?? caller?.providerId ?? undefined,
             model: opts.model ?? caller?.modelId ?? undefined,

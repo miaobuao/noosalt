@@ -133,29 +133,87 @@ class CompositorController {
     if (_disposed) return;
     final rawEnv = gateway.currentEnv;
     final tokens = gateway.currentTokens;
-    for (final pid in _processesByPid.keys) {
+    for (final entry in _processesByPid.entries) {
+      final pid = entry.key;
+      final proc = entry.value;
       final surfaceId = _surfaceIdByPid[pid];
       backend.pushProcessEvent(pid, 'host-update', <String, Object?>{
         'meta': <String, Object?>{
           'tokens': tokens,
-          'env': _envForSurface(surfaceId, rawEnv),
+          'env': _envForSurface(surfaceId, rawEnv, proc: proc),
         },
       });
     }
   }
 
+  static Set<String> _mountedSpaceHexes(HostLaunchedProcess? proc) {
+    if (proc == null) return const <String>{};
+    final out = <String>{};
+    for (final m in proc.mounts) {
+      final src = m['source']?.toString() ?? '';
+      if (src.startsWith('space:')) {
+        final rest = src.substring('space:'.length);
+        final sep = rest.indexOf(':');
+        final hex = (sep == -1 ? rest : rest.substring(0, sep)).toLowerCase();
+        if (hex.isNotEmpty) out.add(hex);
+      }
+    }
+    return out;
+  }
+
   Map<String, Object?> _envForSurface(
     String? surfaceId,
-    Map<String, Object?> baseEnv,
-  ) {
+    Map<String, Object?> baseEnv, {
+    HostLaunchedProcess? proc,
+  }) {
+    final hasSpacesRead = proc != null && proc.capabilities.contains(_capSpacesRead);
+    final mountedSpaces = _mountedSpaceHexes(proc);
     final domainId = surfaceId != null ? _domainIdBySurfaceId[surfaceId] : null;
-    if (domainId == null || domainId.isEmpty) {
-      return baseEnv;
-    }
-    final lowerDomain = domainId.toLowerCase();
+    final lowerDomain = domainId?.toLowerCase();
     final next = Map<String, Object?>.of(baseEnv);
+
+    // Enforce `com.noosalt.spaces@1:read` capability boundary on `env.availableSpaces`:
+    // processes lacking the capability may only see summaries for spaces already mounted
+    // in their VFS namespace (or their own bound context domain), never unrelated Spaces.
+    if (!hasSpacesRead) {
+      final rawSpaces = baseEnv['availableSpaces'];
+      if (rawSpaces is List) {
+        next['availableSpaces'] = <Object?>[
+          for (final item in rawSpaces)
+            if (item is Map &&
+                (mountedSpaces.contains(
+                      item['spaceHex']?.toString().toLowerCase() ?? '',
+                    ) ||
+                    (lowerDomain != null &&
+                        lowerDomain.isNotEmpty &&
+                        item['spaceHex']?.toString().toLowerCase() ==
+                            lowerDomain)))
+              item,
+        ];
+      } else {
+        next['availableSpaces'] = const <Object?>[];
+      }
+    }
+
+    if (domainId == null || domainId.isEmpty) {
+      if (!hasSpacesRead && !(proc?.builtIn ?? false)) {
+        final active = next['activeSpace'];
+        final activeHex = active is Map
+            ? (active['spaceHex']?.toString().toLowerCase() ?? '')
+            : '';
+        if (activeHex.isNotEmpty && !mountedSpaces.contains(activeHex)) {
+          next['activeSpace'] = null;
+          next['spaceHex'] = '';
+          next['spaceName'] = '';
+          next['spaceRole'] = 'Viewer';
+          next['canWriteSpace'] = false;
+          next['isPersonalSpace'] = false;
+        }
+      }
+      return next;
+    }
     next['spaceHex'] = domainId;
-    final knownSpace = _spacesByHex[lowerDomain];
+    final knownSpace = _spacesByHex[lowerDomain!];
     if (knownSpace != null) {
       final encoded = <String, Object?>{
         'spaceHex': knownSpace.spaceHex,
@@ -223,7 +281,7 @@ class CompositorController {
       'mounts': proc.mounts,
       'capabilities': proc.capabilities,
       'launchTarget': ?target,
-      'env': _envForSurface(surfaceId, gateway.currentEnv),
+      'env': _envForSurface(surfaceId, gateway.currentEnv, proc: proc),
       'tokens': gateway.currentTokens,
     };
   }
@@ -1158,6 +1216,7 @@ class CompositorController {
         if (domainId.isNotEmpty) {
           _domainIdBySurfaceId[surfaceId] = domainId;
         }
+        final mountedProc = parsedPid != null ? _processesByPid[parsedPid] : null;
         normalized.add(<String, Object?>{
           'instanceId': instanceId,
           'surfaceId': surfaceId,
@@ -1166,8 +1225,8 @@ class CompositorController {
           'appId': m['appId']?.toString() ?? '',
           'sourceSpaceHex': m['sourceSpaceHex']?.toString(),
           'unitId': m['unitId']?.toString() ?? 'main',
-          'name': m['title']?.toString() ?? m['name']?.toString() ?? '',
-          'iconDataUrl': m['iconDataUrl']?.toString(),
+          'name': mountedProc?.name ?? m['title'] ?? m['name'] ?? '',
+          'iconDataUrl': mountedProc?.iconDataUrl ?? m['iconDataUrl']?.toString(),
           'launchType': m['launchType']?.toString() ?? 'singleton',
           'role': 'window',
           'lifecycle': lifecycle,

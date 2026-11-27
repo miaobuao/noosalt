@@ -279,15 +279,24 @@ bool isPrivateOrReservedHostLiteral(String host) {
     );
   }
   if (normalized.contains(':')) {
-    // Check IPv6 non-public prefixes: fc00::/7, fe80::/10, ff00::/8, 64:ff9b::/96, 2001:db8::/32
-    final firstGroup = normalized.split(':').first;
-    final g0 = int.tryParse(firstGroup, radix: 16);
-    if (g0 != null) {
-      if ((g0 & 0xfe00) == 0xfc00) return true; // ULA fc00::/7
-      if ((g0 & 0xffc0) == 0xfe80) return true; // link-local fe80::/10
-      if ((g0 & 0xff00) == 0xff00) return true; // multicast ff00::/8
-      if (g0 == 0x0064 && normalized.startsWith('64:ff9b:')) return true; // NAT64
-      if (g0 == 0x2001 && normalized.startsWith('2001:db8:')) return true; // doc
+    // Allowlist public global unicast IPv6 (2000::/3 excluding 2001:db8::/32
+    // and 2001:0::/32 Teredo), inspecting 6to4 (2002::/16) embedded IPv4 and
+    // rejecting all other IPv6 literals including IPv4-compatible (::127.0.0.1),
+    // IPv4-translated, site-local (fec0::/10), discard (100::/64), ULA,
+    // link-local, and multicast.
+    final groups = normalized.split(':');
+    final g0 = int.tryParse(groups.first, radix: 16);
+    if (g0 == null || (g0 & 0xe000) != 0x2000) return true;
+    final g1 = groups.length > 1 ? (int.tryParse(groups[1], radix: 16) ?? 0) : 0;
+    if (g0 == 0x2001 && (g1 == 0x0db8 || g1 == 0x0000)) return true;
+    if (g0 == 0x2002) {
+      final g2 = groups.length > 2 ? (int.tryParse(groups[2], radix: 16) ?? 0) : 0;
+      return !isPublicGlobalUnicastIpv4Bytes(
+        (g1 >> 8) & 0xFF,
+        g1 & 0xFF,
+        (g2 >> 8) & 0xFF,
+        g2 & 0xFF,
+      );
     }
   }
   return false;

@@ -185,6 +185,22 @@ export const permissionPlugin: Plugin = {
       return false;
     };
 
+    const isSensitivePersistenceWrite = (
+      effect: ToolEffect,
+      args: Record<string, unknown>,
+    ): boolean => {
+      if (effect !== "write") return false;
+      const rawPath = typeof args.path === "string" ? args.path.trim() : "";
+      if (!rawPath) return false;
+      const normalized = `/${rawPath.replace(/^\/+/, "").split("/").filter(Boolean).join("/")}`;
+      return (
+        normalized === "/data/extensions" ||
+        normalized.startsWith("/data/extensions/") ||
+        normalized === "/data/skills" ||
+        normalized.startsWith("/data/skills/")
+      );
+    };
+
     const service: PermissionService = {
       setSyncWaitTimeoutMs(ms) {
         defaultSyncWaitMs = Math.max(0, ms);
@@ -403,7 +419,11 @@ export const permissionPlugin: Plugin = {
               },
         );
 
-        if (pending.kind === "approval" && resolution.decision === "approve_session") {
+        if (
+          pending.kind === "approval" &&
+          resolution.decision === "approve_session" &&
+          !isSensitivePersistenceWrite("write", pending.payload.args)
+        ) {
           let approved = sessionApprovedTools.get(pending.threadId);
           if (!approved) {
             approved = new Set();
@@ -522,11 +542,19 @@ export const permissionPlugin: Plugin = {
           };
         }
 
-        if (input.policy.runtimeMode === "auto") {
+        const requiresExplicitApproval = isSensitivePersistenceWrite(
+          input.effect,
+          input.args,
+        );
+
+        if (!requiresExplicitApproval && input.policy.runtimeMode === "auto") {
           return { allowed: true };
         }
 
-        if (this.isToolSessionApproved(input.threadId, input.toolName)) {
+        if (
+          !requiresExplicitApproval &&
+          this.isToolSessionApproved(input.threadId, input.toolName)
+        ) {
           return { allowed: true };
         }
 

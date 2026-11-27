@@ -142,17 +142,39 @@ impl FileKeyPort {
     #[cfg(not(unix))]
     fn read_existing(&self) -> Result<Option<Zeroizing<[u8; 32]>>, HalError> {
         let full = self.parent_path.join(&self.file_name);
-        let meta = match std::fs::symlink_metadata(&full) {
-            Ok(m) => m,
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): never follow symlinks/junctions atomically on open.
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = match opts.open(&full) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(HalError::Key(format!("stat key file: {e}"))),
+            Err(e) => return Err(HalError::Key(format!("open key file: {e}"))),
         };
+        let meta = file
+            .metadata()
+            .map_err(|e| HalError::Key(format!("stat open key file: {e}")))?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // FILE_ATTRIBUTE_REPARSE_POINT (0x0400)
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(HalError::Key(
+                    "refusing symlink or reparse point key file".into(),
+                ));
+            }
+        }
         if !meta.is_file() || meta.len() > MAX_KEY_FILE_BYTES {
             return Err(HalError::Key(
                 "refusing symlink or invalid key file metadata".into(),
             ));
         }
-        let file = File::open(&full).map_err(|e| HalError::Key(format!("open key file: {e}")))?;
         let mut raw = Zeroizing::new(Vec::new());
         file.take(MAX_KEY_FILE_BYTES.saturating_add(1))
             .read_to_end(&mut raw)
@@ -256,9 +278,17 @@ impl FileKeyPort {
         let staging = self.parent_path.join(&staging_name);
         let target = self.parent_path.join(&self.file_name);
         let encoded = Zeroizing::new(hex::encode(key));
-        let mut staged = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            // Exclusive sharing (0) prevents concurrent non-owner reads during staging.
+            opts.share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut staged = opts
             .open(&staging)
             .map_err(|e| HalError::Key(format!("create staging key file: {e}")))?;
         let write_res = staged
@@ -273,26 +303,75 @@ impl FileKeyPort {
             let _ = std::fs::remove_file(&staging);
             return Err(HalError::Key(format!("write/fsync staging key file: {e}")));
         }
-        if std::fs::symlink_metadata(&target).is_ok() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort cleanup of staging file when target already exists"
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Foundation::{
+                ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GetLastError,
+            };
+            use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+            let src_w: Vec<u16> = staging
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let dst_w: Vec<u16> = target
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            #[allow(
+                unsafe_code,
+                reason = "MoveFileExW(MOVEFILE_WRITE_THROUGH) atomic write-through no-replace publish"
             )]
-            let _ = std::fs::remove_file(&staging);
-            return Ok(PublishOutcome::AlreadyExists);
+            // SAFETY: Both pointers are NUL-terminated UTF-16 slices live for the call.
+            let moved =
+                unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+            if moved == 0 {
+                #[allow(
+                    unsafe_code,
+                    reason = "GetLastError reads thread-local Win32 error immediately after MoveFileExW"
+                )]
+                // SAFETY: GetLastError has no pointer arguments or preconditions.
+                let err_code = unsafe { GetLastError() };
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup of staging file after failed no-replace publish"
+                )]
+                let _ = std::fs::remove_file(&staging);
+                if err_code == ERROR_ALREADY_EXISTS || err_code == ERROR_FILE_EXISTS {
+                    return Ok(PublishOutcome::AlreadyExists);
+                }
+                return Err(HalError::Key(format!(
+                    "atomic no-replace key file publish failed (win32 error {err_code})"
+                )));
+            }
+            return Ok(PublishOutcome::Published);
         }
-        if let Err(e) = std::fs::rename(&staging, &target) {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort cleanup of staging file after rename failure"
-            )]
-            let _ = std::fs::remove_file(&staging);
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
+        #[cfg(not(windows))]
+        {
+            if std::fs::symlink_metadata(&target).is_ok() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup of staging file when target already exists"
+                )]
+                let _ = std::fs::remove_file(&staging);
                 return Ok(PublishOutcome::AlreadyExists);
             }
-            return Err(HalError::Key(format!("publish key file: {e}")));
+            if let Err(e) = std::fs::rename(&staging, &target) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup of staging file after rename failure"
+                )]
+                let _ = std::fs::remove_file(&staging);
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Ok(PublishOutcome::AlreadyExists);
+                }
+                return Err(HalError::Key(format!("publish key file: {e}")));
+            }
+            Ok(PublishOutcome::Published)
         }
-        Ok(PublishOutcome::Published)
     }
 
     #[cfg(test)]

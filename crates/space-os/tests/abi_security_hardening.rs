@@ -2717,7 +2717,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "scope": "home",
+            "scope": "space",
             "displayName": { "en": "NodeOnly" },
             "icon": "assets/icon.svg",
             "units": [{

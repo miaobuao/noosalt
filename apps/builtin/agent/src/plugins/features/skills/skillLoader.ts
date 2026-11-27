@@ -101,6 +101,20 @@ async function scanSkillsDir(
   return found;
 }
 
+const SKILL_TIER_RANK: Record<SkillSourceTier, number> = {
+  builtin: 3,
+  home: 2,
+  workspace: 1,
+};
+
+function escapeXmlText(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 export async function discoverAllSkills(
   vfs: SkillVfsReader,
   opts: {
@@ -111,6 +125,11 @@ export async function discoverAllSkills(
   const byName = new Map<string, DiscoveredSkill>();
   const ingest = (items: DiscoveredSkill[]) => {
     for (const item of items) {
+      const existing = byName.get(item.name);
+      // Higher-trust tiers (builtin > home > workspace) can never be shadowed by lower-trust tiers.
+      if (existing && SKILL_TIER_RANK[existing.source] > SKILL_TIER_RANK[item.source]) {
+        continue;
+      }
       byName.set(item.name, item);
     }
   };
@@ -144,7 +163,9 @@ export function formatSkillsContextXml(skills: DiscoveredSkill[]): string {
     "Use read(path) to load a skill's full SKILL.md when the task matches its description.",
   ];
   for (const s of visible) {
-    lines.push(`- ${s.name} [${s.source}] (${s.path}): ${s.description}`);
+    lines.push(
+      `- ${escapeXmlText(s.name)} [${s.source}] (${escapeXmlText(s.path)}): ${escapeXmlText(s.description)}`,
+    );
   }
   lines.push("</available_skills>");
   return lines.join("\n");

@@ -402,6 +402,14 @@ export const agentLoopPlugin: Plugin = {
         );
         if (opts?.extraInstructionPatches) {
           for (const [k, v] of Object.entries(opts.extraInstructionPatches)) {
+            if (
+              !k.startsWith("ext.") ||
+              k === "__proto__" ||
+              k === "constructor" ||
+              k === "prototype"
+            ) {
+              continue;
+            }
             if (v === null) delete snap.baseline.sections[k];
             else snap.baseline.sections[k] = v;
           }
@@ -428,6 +436,14 @@ export const agentLoopPlugin: Plugin = {
         });
         if (opts?.extraInstructionPatches) {
           for (const [k, v] of Object.entries(opts.extraInstructionPatches)) {
+            if (
+              !k.startsWith("ext.") ||
+              k === "__proto__" ||
+              k === "constructor" ||
+              k === "prototype"
+            ) {
+              continue;
+            }
             if (v === null) delete resolved.instruction[k];
             else resolved.instruction[k] = v;
           }

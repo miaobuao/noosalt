@@ -309,9 +309,33 @@ async fn retire_device_preserves_historical_domain_control_replay_and_rejects_un
     ));
     node.apply_user_control(uc2_retire_dev1).await.expect("uc2");
 
-    // Replaying historical DomainControl records signed by now-retired dev1 MUST succeed!
-    node.apply_domain_control(dc0).await.expect("replay dc0");
-    node.apply_domain_control(dc1).await.expect("replay dc1");
+    // Uncertified lone control records signed by a retired device MUST be rejected on live intake!
+    assert!(matches!(
+        node.apply_domain_control(dc0.clone()).await,
+        Err(NodeError::Kernel(KernelError::DeviceRetired))
+    ));
+    // Once certified by a subsequent control record signed by an active device (`dev2`),
+    // the hash-chained historical prefix `[dc0, dc1]` becomes replayable under certified batch sync!
+    let dc2 = DomainControlRecordV1::sign(
+        dom,
+        Some(dc1.control_id()),
+        2,
+        0,
+        None,
+        DomainControlOp::SetDomainMeta {
+            label: Some("Rotated on Active Dev2".into()),
+            app_tag: None,
+        },
+        &dev2,
+    );
+    let batch = [dc0, dc1, dc2];
+    let certified = node.certified_replay_prefix_ids(&batch).expect("certified");
+    for dc in batch {
+        let replay = certified.contains(&dc.control_id());
+        node.apply_domain_control_with_fabric_ops_mode(dc, Vec::new(), replay)
+            .await
+            .expect("certified historical replay");
+    }
 }
 
 #[tokio::test]

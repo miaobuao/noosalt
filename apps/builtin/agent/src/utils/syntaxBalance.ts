@@ -44,6 +44,10 @@ function canStartRegex(
   return false;
 }
 
+function isJsLineTerminator(ch: string): boolean {
+  return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
+}
+
 /**
  * Lexical delimiter balance guard ensuring user source cannot prematurely close
  * an async function / IIFE wrapper inside a sandbox Worker script.
@@ -62,7 +66,7 @@ export function validateJsSyntaxBalance(code: string): void {
     const next = code[i + 1] ?? "";
 
     if (state === "line") {
-      if (ch === "\n") state = "code";
+      if (isJsLineTerminator(ch)) state = "code";
       i += 1;
       continue;
     }
@@ -103,7 +107,7 @@ export function validateJsSyntaxBalance(code: string): void {
         i += 1;
         continue;
       }
-      if (ch === "/" || ch === "\n") state = "code";
+      if (ch === "/" || isJsLineTerminator(ch)) state = "code";
       i += 1;
       continue;
     }
@@ -113,7 +117,7 @@ export function validateJsSyntaxBalance(code: string): void {
         continue;
       }
       if (ch === "]") state = "regex";
-      else if (ch === "\n") state = "code";
+      else if (isJsLineTerminator(ch)) state = "code";
       i += 1;
       continue;
     }
@@ -139,6 +143,14 @@ export function validateJsSyntaxBalance(code: string): void {
     }
 
     // Normal code state
+    // Reject Annex B HTML-like comments (`<!--` / `-->`) which cause parser differentials
+    // between classic scripts and strict lexical scanners.
+    if (
+      (ch === "<" && code.startsWith("<!--", i)) ||
+      (ch === "-" && code.startsWith("-->", i))
+    ) {
+      throw new SyntaxError("HTML-like comments are not allowed in sandboxed scripts");
+    }
     if (ch === "/" && next === "/") {
       state = "line";
       i += 2;

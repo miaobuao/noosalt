@@ -222,12 +222,19 @@ async fn ensure_space_apps_ancestors(ns: &Arc<Namespace>, dst_vfs: &VfsPath) -> 
 fn copy_dir_recursive_managers_only<'a>(
     fs: &'a dyn FileSystem,
     ns: &'a Arc<Namespace>,
+    hook: Option<&'a Arc<dyn FsPermissionHook>>,
     src: &'a Path,
     dst: &'a Path,
     dst_vfs: &'a VfsPath,
     mkdir_root: bool,
 ) -> CopyFuture<'a> {
     Box::pin(async move {
+        if let Some(h) = hook {
+            h.check(FsOperation::Read, src)
+                .map_err(|r| std::io::Error::new(std::io::ErrorKind::PermissionDenied, r))?;
+            h.check(FsOperation::Write, dst)
+                .map_err(|r| std::io::Error::new(std::io::ErrorKind::PermissionDenied, r))?;
+        }
         let meta = fs.stat(src).await?;
         if meta.file_type.is_dir() {
             if dst == src || dst.starts_with(src) {
@@ -250,6 +257,7 @@ fn copy_dir_recursive_managers_only<'a>(
                     copy_dir_recursive_managers_only(
                         fs,
                         ns,
+                        hook,
                         &s_child,
                         &d_child,
                         &d_child_vfs,
@@ -257,6 +265,14 @@ fn copy_dir_recursive_managers_only<'a>(
                     )
                     .await?;
                 } else {
+                    if let Some(h) = hook {
+                        h.check(FsOperation::Read, &s_child).map_err(|r| {
+                            std::io::Error::new(std::io::ErrorKind::PermissionDenied, r)
+                        })?;
+                        h.check(FsOperation::Write, &d_child).map_err(|r| {
+                            std::io::Error::new(std::io::ErrorKind::PermissionDenied, r)
+                        })?;
+                    }
                     let bytes = fs.read_file(&s_child).await?;
                     ns_write_managers_only(ns, &d_child_vfs, bytes).await?;
                 }
@@ -423,9 +439,16 @@ impl Builtin for AppCopyBuiltin {
 
         let space_apps_dst = dst_space_apps_vfs_path(&dst);
         if let Some(ref dst_vfs) = space_apps_dst {
-            if let Err(e) =
-                copy_dir_recursive_managers_only(&*ctx.fs, &self.ns, &src, &dst, dst_vfs, true)
-                    .await
+            if let Err(e) = copy_dir_recursive_managers_only(
+                &*ctx.fs,
+                &self.ns,
+                self.hook.as_ref(),
+                &src,
+                &dst,
+                dst_vfs,
+                true,
+            )
+            .await
             {
                 return Ok(ExecResult::err(format!("app-copy: {e}\n"), 1));
             }

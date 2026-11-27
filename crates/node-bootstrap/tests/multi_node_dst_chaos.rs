@@ -649,15 +649,15 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
 
 #[tokio::test]
 async fn dst_5_node_chaos_convergence_and_bit_identical_determinism() {
-    let run1 = run_dst_chaos_scenario(0x5EED_0015_2026).await;
-    let run2 = run_dst_chaos_scenario(0x5EED_0015_2026).await;
+    let run1 = Box::pin(run_dst_chaos_scenario(0x5EED_0015_2026)).await;
+    let run2 = Box::pin(run_dst_chaos_scenario(0x5EED_0015_2026)).await;
     assert_eq!(
         run1, run2,
         "Deterministic DST: identical seed + schedule MUST produce bit-identical state!"
     );
 
     // Sanity check a second distinct seed also converges cleanly and produces distinct history!
-    let run3 = run_dst_chaos_scenario(0x5EED_0015_9999).await;
+    let run3 = Box::pin(run_dst_chaos_scenario(0x5EED_0015_9999)).await;
     assert_ne!(run1, run3);
 }
 

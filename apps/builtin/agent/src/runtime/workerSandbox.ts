@@ -148,6 +148,7 @@ const BASE_BLOCKED_GLOBALS = [
   "fetch",
   "XMLHttpRequest",
   "WebSocket",
+  "WebTransport",
   "EventSource",
   "importScripts",
   "navigator",
@@ -163,11 +164,14 @@ const BASE_BLOCKED_GLOBALS = [
   "postMessage",
   "onmessage",
   "onmessageerror",
+  "onerror",
+  "onunhandledrejection",
   "addEventListener",
   "removeEventListener",
   "dispatchEvent",
   "close",
   "queueMicrotask",
+  "scheduler",
   "requestAnimationFrame",
   "cancelAnimationFrame",
   "FileReader",
@@ -218,6 +222,20 @@ export function buildWorkerLockdownPrelude(opts: WorkerLockdownOptions): string 
       } catch {}
     }
   }
+  ${
+    opts.blockTimers
+      ? `try {
+    if (typeof globalThis.AbortSignal === "function" && "timeout" in globalThis.AbortSignal) {
+      Object.defineProperty(globalThis.AbortSignal, "timeout", {
+        value: undefined,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+  } catch {}`
+      : ""
+  }
 
   (function lockdown() {
     const OVERRIDABLE = new Set(["constructor", "name", "message", "toString", "toLocaleString", "valueOf", "toJSON"]);
@@ -252,9 +270,11 @@ export function buildWorkerLockdownPrelude(opts: WorkerLockdownOptions): string 
         add(desc.set);
       } catch {}
     }
-    for (const root of [Object, Array, Function, Promise, Error, TypeError, RangeError, Map, Set, RegExp, Date, JSON, Math, String, Number, Boolean, Symbol]) {
-      add(root);
-      if (root && root.prototype) add(root.prototype);
+    for (const root of [Object, Array, Function, Promise, Error, TypeError, RangeError, Map, Set, RegExp, Date, JSON, Math, String, Number, Boolean, Symbol, globalThis.AbortSignal, globalThis.AbortController]) {
+      if (root) {
+        add(root);
+        if (root.prototype) add(root.prototype);
+      }
     }
     while (queue.length > 0) {
       const obj = queue.pop();

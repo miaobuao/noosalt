@@ -479,19 +479,36 @@ impl RawNetPort for IrohNetDriver {
     }
 
     fn add_peer_addrs(&self, peer: EndpointId, addrs: Vec<String>) {
+        const MAX_ADDRS_PER_PEER_HINT: usize = 16;
         let Ok(pk) = PublicKey::from_bytes(peer.as_bytes()) else {
             return;
         };
         let mut ep_addr = EndpointAddr::new(pk);
+        let mut added = 0usize;
         for raw in addrs {
+            if added >= MAX_ADDRS_PER_PEER_HINT {
+                break;
+            }
             let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > 256 {
+                continue;
+            }
             if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+                if sock.port() == 0 || is_forbidden_peer_socket_ip(sock.ip()) {
+                    continue;
+                }
                 ep_addr = ep_addr.with_ip_addr(sock);
-            } else if let Ok(url) = trimmed.parse::<iroh::RelayUrl>() {
+                added += 1;
+            } else if is_safe_peer_relay_url(trimmed)
+                && let Ok(url) = trimmed.parse::<iroh::RelayUrl>()
+            {
                 ep_addr = ep_addr.with_relay_url(url);
+                added += 1;
             }
         }
-        self.memory_lookup.add_endpoint_info(ep_addr);
+        if added > 0 {
+            self.memory_lookup.add_endpoint_info(ep_addr);
+        }
     }
 
     fn join_topic(
@@ -842,11 +859,28 @@ async fn run_accept_loop(
                         conn.close(VarInt::from_u32(0), b"invalid-alpn");
                         return;
                     };
-                    while let Ok((send, recv)) = conn.accept_bi().await {
+                    const MAX_CONCURRENT_STREAMS_PER_CONN: usize = 16;
+                    let conn_stream_sem =
+                        Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS_PER_CONN));
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let Ok(stream_permit) = Arc::clone(&conn_stream_sem).try_acquire_owned()
+                        else {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort reset when per-connection stream cap is saturated"
+                            )]
+                            let _ = send.reset(VarInt::from_u32(0));
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort stop when per-connection stream cap is saturated"
+                            )]
+                            let _ = recv.stop(VarInt::from_u32(0));
+                            continue;
+                        };
                         let inbound = InboundRawStream {
                             peer,
                             alpn: alpn_id.clone(),
-                            stream: Box::new(IrohByteStream::new(send, recv)),
+                            stream: Box::new(IrohByteStream::with_permit(send, recv, stream_permit)),
                         };
                         if inbound_tx.send(inbound).await.is_err() {
                             break;
@@ -856,6 +890,75 @@ async fn run_accept_loop(
             }
         }
     }
+}
+
+/// Rejects link-local, unspecified, multicast, and broadcast IPs in untrusted peer socket hints
+/// while preserving loopback/LAN direct addresses for local P2P hole-punching and tests.
+fn is_forbidden_peer_socket_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_unspecified()
+                || o[0] == 0
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_forbidden_peer_socket_ip(std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// Validates untrusted peer relay URL hints strictly against SSRF:
+/// requires `https://`, forbids userinfo/query/fragment, and rejects loopback/private/link-local hosts.
+fn is_safe_peer_relay_url(raw: &str) -> bool {
+    if raw.contains('?') || raw.contains('#') {
+        return false;
+    }
+    let Ok(url) = raw.parse::<iroh::RelayUrl>() else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") {
+        return false;
+    }
+    let stripped = lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                !(v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || o[0] == 0
+                    || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                    || (o[0] == 192 && o[1] == 0 && o[2] == 0))
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg = v6.segments();
+                // Allow only public global unicast (2000::/3 excluding 2001:db8::/32, 2002::/16, 2001::/32)
+                (seg[0] & 0xe000) == 0x2000
+                    && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
+                    && seg[0] != 0x2002
+                    && !(seg[0] == 0x2001 && seg[1] == 0x0000)
+            }
+        };
+    }
+    true
 }
 
 /// Phase-carrying send-half state: transitions to `Poisoned` and resets the stream on any partial
@@ -877,6 +980,7 @@ enum RecvHalfState {
 struct IrohByteStream {
     send: AsyncMutex<SendHalfState>,
     recv: AsyncMutex<RecvHalfState>,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl Drop for IrohByteStream {
@@ -903,6 +1007,19 @@ impl IrohByteStream {
         Self {
             send: AsyncMutex::new(SendHalfState::Open(send)),
             recv: AsyncMutex::new(RecvHalfState::Open(recv)),
+            _permit: None,
+        }
+    }
+
+    fn with_permit(
+        send: SendStream,
+        recv: RecvStream,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Self {
+        Self {
+            send: AsyncMutex::new(SendHalfState::Open(send)),
+            recv: AsyncMutex::new(RecvHalfState::Open(recv)),
+            _permit: Some(permit),
         }
     }
 }

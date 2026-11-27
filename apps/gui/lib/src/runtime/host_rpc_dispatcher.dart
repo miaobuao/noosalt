@@ -977,6 +977,26 @@ class HostRpcDispatcher {
     return resolveLocalizedTextTag(localizedName, localeTag, fallback: appId);
   }
 
+  void _assertCanOpenHostModal(
+    BigInt pid,
+    BigInt deskPid, {
+    required String actionDescription,
+  }) {
+    if (controller.rootModalDepth.value > 0) {
+      throw const HostRpcException(
+        ClientErrorCodeDto.permissionDenied,
+        'permission denied: another host modal is already active',
+      );
+    }
+    final focusedPid = activeWindowPid;
+    if (pid != deskPid && (focusedPid == null || pid != focusedPid)) {
+      throw HostRpcException(
+        ClientErrorCodeDto.permissionDenied,
+        'permission denied: background window cannot $actionDescription',
+      );
+    }
+  }
+
   Future<HostHttpTargetDecision> _authorizeHttpTarget(
     BigInt pid,
     LaunchedProcessDto targetApp,
@@ -1004,6 +1024,16 @@ class HostRpcDispatcher {
         if (isRedirect) {
           return HostHttpTargetDecision.deny(
             'Refused redirect to unapproved target "${uri.host}:$port"',
+          );
+        }
+        final deskPid = _desktopProc?.pid;
+        final focusedPid = activeWindowPid;
+        if (controller.rootModalDepth.value > 0 ||
+            (deskPid != null &&
+                pid != deskPid &&
+                (focusedPid == null || pid != focusedPid))) {
+          return const HostHttpTargetDecision.deny(
+            'Denied HTTP approval prompt: caller is not foreground or another modal is active',
           );
         }
         final reqHost = decision.host ?? uri.host;
@@ -1360,6 +1390,11 @@ class HostRpcDispatcher {
 
       case 'pkg.installFromSource':
         _requireCapability(targetApp, capPkgManage);
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'open package approval dialog',
+        );
         final sourcePath = params['sourcePath']?.toString() ?? '';
         final sourceSpaceHex = _optionalTrimmedString(params['sourceSpaceHex']);
         final summary = await controller.pkgInspectSource(
@@ -1421,6 +1456,11 @@ class HostRpcDispatcher {
                 updateOutcome.killedPids.map((k) => k.toInt()).toList(),
           };
         }
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'open package reapproval dialog',
+        );
         final approval = await uiDelegate.showPackageApproval(
           updateOutcome.summary,
           isUpdate: true,
@@ -1524,13 +1564,11 @@ class HostRpcDispatcher {
             'permission denied: $capIntentOpen required',
           );
         }
-        final focusedPid = activeWindowPid;
-        if (pid != desk.pid && focusedPid != null && pid != focusedPid) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.permissionDenied,
-            'permission denied: background window cannot steal focus',
-          );
-        }
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'steal focus via sys.open',
+        );
         final path = params['path']?.toString() ?? '';
         final action = params['action']?.toString() ?? 'edit';
         final forceChooser = params['forceChooser'] == true;
@@ -1618,6 +1656,11 @@ class HostRpcDispatcher {
 
       case 'sys.saveAs':
         _requireCapability(targetApp, capIntentSaveAs);
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'open Save As portal',
+        );
         final rawSuggested = params['suggestedName']?.toString().trim();
         final picked = await uiDelegate.showSaveAs(suggestedName: rawSuggested);
         if (picked == null) {
@@ -1636,6 +1679,11 @@ class HostRpcDispatcher {
 
       case 'sys.beginSaveAs':
         _requireCapability(targetApp, capIntentSaveAs);
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'open Save As portal',
+        );
         final rawSuggested = params['suggestedName']?.toString().trim();
         final picked = await uiDelegate.showSaveAs(suggestedName: rawSuggested);
         if (picked == null) {
@@ -1706,13 +1754,11 @@ class HostRpcDispatcher {
             'permission denied: $capIntentSetWallpaper required',
           );
         }
-        final wpFocusedPid = activeWindowPid;
-        if (pid != desk.pid && wpFocusedPid != null && pid != wpFocusedPid) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.permissionDenied,
-            'permission denied: background window cannot trigger wallpaper portal',
-          );
-        }
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'trigger wallpaper portal',
+        );
         final wpPath = _requireNonEmptyString(params, 'path');
         final wpSource = await controller.sysInspectWallpaperSource(
           callerPid: pid,
@@ -1737,6 +1783,11 @@ class HostRpcDispatcher {
         };
 
       case 'sys.requestMount':
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'open mount permission dialog',
+        );
         final mp = params['mountPoint']?.toString() ?? '/space/shared';
         final sub = params['spaceSubpath']?.toString() ?? '/';
         final writable = params['writable'] == true;
@@ -1864,6 +1915,11 @@ class HostRpcDispatcher {
 
       case 'sys.pickFiles':
         _requireCapability(targetApp, capIntentPickFiles);
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'open file picker dialog',
+        );
         final picked = await uiDelegate.pickFiles();
         return picked
             .map(
@@ -2595,6 +2651,11 @@ class HostRpcDispatcher {
 
       case 'members.createInvite':
         _requireCapability(targetApp, capMembersManage);
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'open invitation approval dialog',
+        );
         final rawInviteSpaceHex = params['spaceHex']?.toString().trim();
         final requestedSpaceHex =
             (rawInviteSpaceHex != null && rawInviteSpaceHex.isNotEmpty)
@@ -3051,19 +3112,11 @@ class HostRpcDispatcher {
 
       case 'host.openSecurityAction':
         _requireCapability(targetApp, capHostSecurityAction);
-        if (controller.rootModalDepth.value > 0) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.permissionDenied,
-            'permission denied: another host modal is already active',
-          );
-        }
-        final focusedPid = activeWindowPid;
-        if (pid != desk.pid && focusedPid != null && pid != focusedPid) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.permissionDenied,
-            'permission denied: background window cannot trigger host security action',
-          );
-        }
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'trigger host security action',
+        );
         final secAction = params['action']?.toString().trim() ?? '';
         const allowedActions = <String>{
           'create_space',

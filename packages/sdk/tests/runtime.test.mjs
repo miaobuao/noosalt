@@ -11,7 +11,13 @@ import { formatMemberDisplayParts } from "../src/memberDisplay.ts";
 import { collectTransferables } from "../src/transferables.ts";
 
 function createMockRuntimeHarness(extraOpts = {}) {
-  const parentWindow = { tag: "parent", postMessageCalls: [] };
+  const parentWindow = {
+    tag: "parent",
+    postMessageCalls: [],
+    postMessage(data, targetOrigin, transferables) {
+      this.postMessageCalls.push({ data, targetOrigin, transferables });
+    },
+  };
   const topWindow = {
     tag: "top",
     postMessageCalls: [],
@@ -321,20 +327,21 @@ test("collects deduplicated transferable ArrayBuffers for full views and skips s
   await partialP;
 });
 
-test("attaches directly to window.top with one-shot webAttachNonce", async () => {
+test("attaches strictly to window.parent via one-shot stageAttachNonce", async () => {
   const port1 = createMockPort("child-p1");
   const port2 = { tag: "child-p2" };
-  const { api, topWindow } = createMockRuntimeHarness({
-    webAttachNonce: "nonce-256-bit",
+  const { api, parentWindow, topWindow } = createMockRuntimeHarness({
+    stageAttachNonce: "stage-nonce-256-bit",
     messageChannelFactory: () => ({ port1, port2 }),
   });
 
-  assert.equal(topWindow.postMessageCalls.length, 1);
-  assert.deepEqual(topWindow.postMessageCalls[0].data, {
-    type: "noosalt:attach",
-    attachNonce: "nonce-256-bit",
+  assert.equal(topWindow.postMessageCalls.length, 0);
+  assert.equal(parentWindow.postMessageCalls.length, 1);
+  assert.deepEqual(parentWindow.postMessageCalls[0].data, {
+    type: "noosalt:stage-attach",
+    attachNonce: "stage-nonce-256-bit",
   });
-  assert.deepEqual(topWindow.postMessageCalls[0].transferables, [port2]);
+  assert.deepEqual(parentWindow.postMessageCalls[0].transferables, [port2]);
 
   port1.respond({
     type: "noosalt:init",

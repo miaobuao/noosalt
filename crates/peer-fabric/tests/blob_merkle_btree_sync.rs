@@ -352,7 +352,7 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
         ProtocolFlags::V1,
     );
     let (init, hello) = alice_node
-        .start_handshake(caps.to_canonical_bytes())
+        .start_handshake(bob_ep, caps.to_canonical_bytes())
         .expect("hello");
     stream
         .send_frame(Bytes::from(hello.to_canonical_bytes()))

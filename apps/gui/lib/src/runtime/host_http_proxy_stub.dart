@@ -285,7 +285,20 @@ Future<HttpClientResponse> sendSafeIoHttpRequest({
     if (location == null || location.trim().isEmpty) {
       return res;
     }
-    await res.drain<void>();
+    // Bound redirect response draining so a hostile upstream cannot stall or OOM the proxy
+    // with an infinite 302 body; abort the socket if the body exceeds 64 KiB or 3 seconds.
+    const maxRedirectDrainBytes = 64 * 1024;
+    var drainedBytes = 0;
+    try {
+      await for (final chunk in res.timeout(const Duration(seconds: 3))) {
+        drainedBytes += chunk.length;
+        if (drainedBytes > maxRedirectDrainBytes) {
+          break;
+        }
+      }
+    } catch (_) {
+      // Timed out or aborted drain — proceed to follow redirect on a fresh socket if valid.
+    }
 
     if (redirects >= maxRedirects) {
       throw HostHttpProxyBlockedException(

@@ -201,6 +201,7 @@ class _CompositorStageWebState extends State<CompositorStage>
     style['height'] = '100%'.toJS;
     style['overflow'] = 'hidden'.toJS;
     style['background'] = 'transparent'.toJS;
+    style['colorScheme'] = (widget.gateway.isDark ? 'dark' : 'light').toJS;
     _stageRoot = div;
     ui_web.platformViewRegistry.registerViewFactory(_viewType, (int viewId) {
       return div;
@@ -445,10 +446,19 @@ class _CompositorStageWebState extends State<CompositorStage>
     if (!entry.visible) return false;
     final inert = (entry.iframe['inert'] as JSBoolean?)?.toDart ?? false;
     if (inert) return false;
+    // Require exact DOM focus on `entry.iframe` for guest surfaces; do NOT trust shared
+    // parent `navigator.userActivation.isActive`, which turns true on ANY sibling iframe click.
     if (_isSurfaceDomFocused(entry)) return true;
-    final nav = globalContext['navigator'] as JSObject?;
-    final ua = nav?['userActivation'] as JSObject?;
-    return (ua?['isActive'] as JSBoolean?)?.toDart ?? false;
+    // Secondary-button clicks (right-click contextmenu) inside the trusted workbench
+    // iframe do not always move activeElement in Firefox/Chrome; promote DOM focus to
+    // workbench when it is visible and non-inert (and not behind a host modal).
+    if (entry.surfaceId == 'workbench' && !_controller.state.hostModalActive) {
+      try {
+        entry.iframe.callMethod<JSAny?>('focus'.toJS);
+      } catch (_) {}
+      return true;
+    }
+    return false;
   }
 
   void _observePortSurfaceInteraction(int callerPid) {
@@ -626,6 +636,9 @@ class _CompositorStageWebState extends State<CompositorStage>
     style['margin'] = '0'.toJS;
     style['padding'] = '0'.toJS;
     style['background'] = 'transparent'.toJS;
+    // Match inner document `:root { color-scheme }` so Chromium/WebKit keep the
+    // iframe backdrop transparent instead of painting an opaque canvas on overlay.
+    style['colorScheme'] = (widget.gateway.isDark ? 'dark' : 'light').toJS;
     if (isWorkbench) {
       style['left'] = '0px'.toJS;
       style['top'] = '0px'.toJS;
@@ -822,7 +835,16 @@ class _CompositorStageWebState extends State<CompositorStage>
   void updateDesignTokens(
     Map<String, String> tokens, {
     required bool isDark,
-  }) {}
+  }) {
+    final scheme = (isDark ? 'dark' : 'light').toJS;
+    final root = _stageRoot;
+    if (root != null) {
+      (root['style'] as JSObject)['colorScheme'] = scheme;
+    }
+    for (final entry in _surfacesById.values) {
+      (entry.iframe['style'] as JSObject)['colorScheme'] = scheme;
+    }
+  }
 
   @override
   void registerInterceptedShortcuts(List<Map<String, Object?>> shortcuts) {

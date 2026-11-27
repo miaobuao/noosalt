@@ -80,41 +80,65 @@ class StageOriginServer {
     _v6Server?.listen(_handleRequest, onError: (_) {});
   }
 
+  static bool _isIpv6UnsupportedBindError(Object err) {
+    if (err is! SocketException) return false;
+    final code = err.osError?.errorCode;
+    if (code == 97 ||
+        code == 99 ||
+        code == 47 ||
+        code == 49 ||
+        code == 10047 ||
+        code == 10049) {
+      return true;
+    }
+    final msg = (err.osError?.message ?? err.message).toLowerCase();
+    return msg.contains('address family not supported') ||
+        msg.contains('cannot assign requested address') ||
+        msg.contains('protocol not supported');
+  }
+
   static Future<StageOriginServer> start({
     required void Function(Map<String, dynamic> msg) onStageMessage,
   }) async {
     HttpServer? boundV4;
-    for (var attempt = 0; attempt < 16; attempt++) {
+    HttpServer? v6;
+    for (var attempt = 0; attempt < 24; attempt++) {
       final candidate = await HttpServer.bind(
         InternetAddress.loopbackIPv4,
         0,
         shared: false,
       );
-      if (!LocalOriginServer.isPortPreviouslyUsed(candidate.port) &&
-          !LocalOriginServer.isActiveServerPort(candidate.port)) {
-        boundV4 = candidate;
-        break;
+      if (LocalOriginServer.isPortPreviouslyUsed(candidate.port) ||
+          LocalOriginServer.isActiveServerPort(candidate.port)) {
+        await candidate.close(force: true);
+        continue;
       }
-      await candidate.close(force: true);
+      try {
+        final candidateV6 = await HttpServer.bind(
+          InternetAddress.loopbackIPv6,
+          candidate.port,
+          shared: false,
+        );
+        candidateV6.idleTimeout = null;
+        boundV4 = candidate;
+        v6 = candidateV6;
+        break;
+      } catch (err) {
+        if (_isIpv6UnsupportedBindError(err)) {
+          boundV4 = candidate;
+          v6 = null;
+          break;
+        }
+        await candidate.close(force: true);
+      }
     }
-    boundV4 ??= await HttpServer.bind(
-      InternetAddress.loopbackIPv4,
-      0,
-      shared: false,
-    );
+    if (boundV4 == null) {
+      throw const SocketException(
+        'Failed to allocate an exclusive dual-stack localhost port for StageOriginServer',
+      );
+    }
     boundV4.idleTimeout = null;
     final port = boundV4.port;
-    HttpServer? v6;
-    try {
-      v6 = await HttpServer.bind(
-        InternetAddress.loopbackIPv6,
-        port,
-        shared: false,
-      );
-      v6.idleTimeout = null;
-    } catch (_) {
-      v6 = null;
-    }
 
     return StageOriginServer._(
       boundV4,
