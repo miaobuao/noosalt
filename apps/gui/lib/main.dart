@@ -10,6 +10,7 @@ import 'src/ui/navigation/workspace_route.dart';
 import 'src/ui/screens/file_import.dart';
 import 'src/ui/screens/modals.dart';
 import 'src/ui/theme/app_theme.dart';
+import 'src/ui/theme/design_tokens.dart';
 import 'src/ui/widgets/workspace_primitives.dart';
 
 final ThemeData _lightTheme = buildExpressiveTheme(Brightness.light);
@@ -286,6 +287,24 @@ class _ClientGuiAppState extends State<ClientGuiApp> {
     super.dispose();
   }
 
+  Widget _applyUiScale(BuildContext ctx, Widget? child) {
+    if (child == null) return const SizedBox.shrink();
+    final mq = MediaQuery.of(ctx);
+    final ctrl = widget.controller;
+    final scale = resolveEffectiveUiScale(
+      mode: ctrl.uiScaleMode,
+      manualPct: ctrl.uiScalePct,
+      viewportSize: mq.size,
+    );
+    if ((scale - 1.0).abs() < 0.005) {
+      return child;
+    }
+    return MediaQuery(
+      data: mq.copyWith(textScaler: TextScaler.linear(scale)),
+      child: child,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
@@ -309,6 +328,7 @@ class _ClientGuiAppState extends State<ClientGuiApp> {
             theme: _lightTheme,
             darkTheme: _darkTheme,
             themeMode: ctrl.themeMode,
+            builder: _applyUiScale,
             home: Builder(
               builder: (ctx) {
                 final cs = Theme.of(ctx).colorScheme;
@@ -418,6 +438,7 @@ class _ClientGuiAppState extends State<ClientGuiApp> {
           theme: _lightTheme,
           darkTheme: _darkTheme,
           themeMode: ctrl.themeMode,
+          builder: _applyUiScale,
           routeInformationParser: _routeParser,
           routeInformationProvider: _routeProvider,
           routerDelegate: _routerDelegate,

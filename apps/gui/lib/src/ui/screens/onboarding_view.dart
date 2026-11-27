@@ -401,51 +401,55 @@ class _OnboardingViewState extends State<OnboardingView>
                     horizontal: 24,
                     vertical: 16,
                   ),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 36),
-                    child: Row(
-                      children: [
-                        if (ctrl.hasOtherAccounts)
-                          FilledButton.tonalIcon(
-                            key: const ValueKey(
-                              'onboarding_switch_account_button',
-                            ),
-                            style: FilledButton.styleFrom(
-                              minimumSize: const Size(0, 36),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        maxWidth: 720,
+                        minHeight: 36,
+                      ),
+                      child: Row(
+                        children: [
+                          if (ctrl.hasOtherAccounts)
+                            FilledButton.tonalIcon(
+                              key: const ValueKey(
+                                'onboarding_switch_account_button',
                               ),
-                              shape: const StadiumBorder(),
+                              style: FilledButton.styleFrom(
+                                minimumSize: const Size(0, 36),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                ),
+                              ),
+                              onPressed: () => unawaited(
+                                showAccountSwitcherModal(context, ctrl),
+                              ),
+                              icon: const Icon(
+                                Icons.switch_account_rounded,
+                                size: 18,
+                              ),
+                              label: Text(l10n.switchAccount),
                             ),
-                            onPressed: () => unawaited(
-                              showAccountSwitcherModal(context, ctrl),
+                          const Spacer(),
+                          if (pairing != null) ...[
+                            SyncBreathDot(
+                              active: ctrl.busy || ctrl.syncingPulse,
+                              online: ctrl.nodeId != null,
+                              tooltip: (ctrl.busy || ctrl.syncingPulse)
+                                  ? l10n.syncingStatus
+                                  : (ctrl.nodeId != null
+                                      ? l10n.onlineStatus
+                                      : l10n.offlineStatus),
                             ),
-                            icon: const Icon(
-                              Icons.switch_account_rounded,
-                              size: 18,
+                            const SizedBox(width: 8),
+                            StatusPill(
+                              label: isRejected
+                                  ? l10n.rejected
+                                  : l10n.awaitingApproval,
+                              color: isRejected ? cs.error : cs.primary,
                             ),
-                            label: Text(l10n.switchAccount),
-                          ),
-                        const Spacer(),
-                        if (pairing != null) ...[
-                          SyncBreathDot(
-                            active: ctrl.busy || ctrl.syncingPulse,
-                            online: ctrl.nodeId != null,
-                            tooltip: (ctrl.busy || ctrl.syncingPulse)
-                                ? l10n.syncingStatus
-                                : (ctrl.nodeId != null
-                                    ? l10n.onlineStatus
-                                    : l10n.offlineStatus),
-                          ),
-                          const SizedBox(width: 8),
-                          StatusPill(
-                            label: isRejected
-                                ? l10n.rejected
-                                : l10n.awaitingApproval,
-                            color: isRejected ? cs.error : cs.primary,
-                          ),
+                          ],
                         ],
-                      ],
+                      ),
                     ),
                   ),
                 ),
@@ -955,7 +959,7 @@ class _OnboardingViewState extends State<OnboardingView>
                                                         controller:
                                                             _recoveryArmorController,
                                                         enabled: !ctrl.busy,
-                                                        minLines: 2,
+                                                        minLines: 1,
                                                         maxLines: 3,
                                                         decoration:
                                                             InputDecoration(
@@ -963,10 +967,17 @@ class _OnboardingViewState extends State<OnboardingView>
                                                               .pasteRecoveryCardText,
                                                           errorText:
                                                               cardErrorText,
+                                                          contentPadding:
+                                                              const EdgeInsets
+                                                                  .symmetric(
+                                                            horizontal: 16,
+                                                            vertical: 14,
+                                                          ),
                                                         ),
                                                         style: TextStyle(
                                                           color: cs.onSurface,
-                                                          fontSize: 12.5,
+                                                          fontSize: 14,
+                                                          height: 1.35,
                                                           fontFamily:
                                                               kMonoFontFallback
                                                                   .first,
@@ -1084,10 +1095,26 @@ class _OnboardingViewState extends State<OnboardingView>
                                                           AutofillHints
                                                               .password,
                                                         ],
+                                                        style: TextStyle(
+                                                          color: cs.onSurface,
+                                                          fontSize: 14,
+                                                          height: 1.35,
+                                                        ),
                                                         decoration:
                                                             InputDecoration(
                                                           labelText: l10n
                                                               .recoveryPasswordLabel,
+                                                          contentPadding:
+                                                              const EdgeInsets
+                                                                  .symmetric(
+                                                            horizontal: 16,
+                                                            vertical: 14,
+                                                          ),
+                                                          suffixIconConstraints:
+                                                              const BoxConstraints(
+                                                            minWidth: 44,
+                                                            maxHeight: 40,
+                                                          ),
                                                           suffixIcon:
                                                               IconButton(
                                                             onPressed: () =>
@@ -1115,7 +1142,7 @@ class _OnboardingViewState extends State<OnboardingView>
                                                         controller:
                                                             _recoveryAssistController,
                                                         enabled: !ctrl.busy,
-                                                        minLines: 2,
+                                                        minLines: 1,
                                                         maxLines: 3,
                                                         decoration:
                                                             InputDecoration(
@@ -1123,6 +1150,13 @@ class _OnboardingViewState extends State<OnboardingView>
                                                               .recoveryAssistCodeLabel,
                                                           hintText: l10n
                                                               .pasteRecoveryAssistBundle,
+                                                          hintMaxLines: 1,
+                                                          contentPadding:
+                                                              const EdgeInsets
+                                                                  .symmetric(
+                                                            horizontal: 16,
+                                                            vertical: 14,
+                                                          ),
                                                           helperText:
                                                               assistErrorText ==
                                                                       null
@@ -1134,7 +1168,8 @@ class _OnboardingViewState extends State<OnboardingView>
                                                         ),
                                                         style: TextStyle(
                                                           color: cs.onSurface,
-                                                          fontSize: 12.5,
+                                                          fontSize: 14,
+                                                          height: 1.35,
                                                           fontFamily:
                                                               kMonoFontFallback
                                                                   .first,

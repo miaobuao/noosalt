@@ -8,6 +8,7 @@ import '../state/workspace_controller.dart';
 import '../ui/localized_text.dart';
 import '../ui/screens/app_modals.dart';
 import '../ui/screens/file_import.dart';
+import '../ui/theme/design_tokens.dart';
 import 'host_http_proxy.dart';
 
 const String capWm = 'com.noosalt.wm@1';
@@ -164,7 +165,7 @@ abstract interface class HostUiDelegate {
     required int port,
   });
 
-  Future<void> openSecurityAction(String action);
+  Future<void> openSecurityAction(String action, {String? spaceHex});
 }
 
 abstract interface class HostProcessTransportDelegate {
@@ -2623,9 +2624,24 @@ class HostRpcDispatcher {
           ClientLocaleDto.enUs => 'en_US',
           ClientLocaleDto.zhCn => 'zh_CN',
         };
+        final uiScaleModeWire = switch (prefs.uiScaleMode) {
+          ClientUiScaleModeDto.auto => 'auto',
+          ClientUiScaleModeDto.manual => 'manual',
+        };
+        final effectiveUiScale = (_env['uiScale'] as num?)?.toDouble() ??
+            (prefs.uiScaleMode == ClientUiScaleModeDto.manual
+                ? prefs.uiScalePct.clamp(kMinUiScalePct, kMaxUiScalePct) / 100.0
+                : 1.0);
+        final viewportWidth = (_env['viewportWidth'] as num?)?.toInt();
+        final viewportHeight = (_env['viewportHeight'] as num?)?.toInt();
         return <String, Object?>{
           'themeMode': themeWire,
           'locale': localeWire,
+          'uiScaleMode': uiScaleModeWire,
+          'uiScalePct': prefs.uiScalePct.clamp(kMinUiScalePct, kMaxUiScalePct),
+          'effectiveUiScale': effectiveUiScale,
+          'viewportWidth': viewportWidth,
+          'viewportHeight': viewportHeight,
           'accountLabel': activeAcct?.label,
           'userHex': status?.userHex ?? activeAcct?.effectiveUserHex,
           'localAccountCount': controller.accounts.length,
@@ -2670,10 +2686,46 @@ class HostRpcDispatcher {
             final other => throw ArgumentError('invalid locale: $other'),
           };
         }
-        if (nextTheme != null || nextLocale != null) {
+        ClientUiScaleModeDto? nextUiScaleMode;
+        if (params.containsKey('uiScaleMode') &&
+            params['uiScaleMode'] != null) {
+          nextUiScaleMode = switch (params['uiScaleMode'].toString()) {
+            'auto' => ClientUiScaleModeDto.auto,
+            'manual' => ClientUiScaleModeDto.manual,
+            final other => throw ArgumentError('invalid uiScaleMode: $other'),
+          };
+        }
+        int? nextUiScalePct;
+        if (params.containsKey('uiScalePct') && params['uiScalePct'] != null) {
+          final rawPct = params['uiScalePct'];
+          final int? parsedPct;
+          if (rawPct is int) {
+            parsedPct = rawPct;
+          } else if (rawPct is num && rawPct.isFinite && rawPct == rawPct.truncateToDouble()) {
+            parsedPct = rawPct.toInt();
+          } else if (rawPct is String) {
+            parsedPct = int.tryParse(rawPct.trim());
+          } else {
+            parsedPct = null;
+          }
+          if (parsedPct == null ||
+              parsedPct < kMinUiScalePct ||
+              parsedPct > kMaxUiScalePct) {
+            throw ArgumentError(
+              'uiScalePct must be an integer between $kMinUiScalePct and $kMaxUiScalePct',
+            );
+          }
+          nextUiScalePct = parsedPct;
+        }
+        if (nextTheme != null ||
+            nextLocale != null ||
+            nextUiScaleMode != null ||
+            nextUiScalePct != null) {
           await controller.updateClientPreferences(
             themeMode: nextTheme,
             locale: nextLocale,
+            uiScaleMode: nextUiScaleMode,
+            uiScalePct: nextUiScalePct,
           );
         }
         final updated = controller.preferences;
@@ -2688,6 +2740,14 @@ class HostRpcDispatcher {
             ClientLocaleDto.enUs => 'en_US',
             ClientLocaleDto.zhCn => 'zh_CN',
           },
+          'uiScaleMode': switch (updated.uiScaleMode) {
+            ClientUiScaleModeDto.auto => 'auto',
+            ClientUiScaleModeDto.manual => 'manual',
+          },
+          'uiScalePct': updated.uiScalePct.clamp(
+            kMinUiScalePct,
+            kMaxUiScalePct,
+          ),
         };
 
       case 'host.openSecurityAction':
@@ -2709,6 +2769,7 @@ class HostRpcDispatcher {
         const allowedActions = <String>{
           'create_space',
           'join_space',
+          'remove_space',
           'accounts',
           'devices_pairing',
           'rename_account',
@@ -2718,7 +2779,12 @@ class HostRpcDispatcher {
         if (!allowedActions.contains(secAction)) {
           throw ArgumentError('unsupported security action: $secAction');
         }
-        await uiDelegate.openSecurityAction(secAction);
+        final spaceHex = params['spaceHex']?.toString().trim().toLowerCase();
+        if (secAction == 'remove_space' &&
+            (spaceHex == null || spaceHex.isEmpty)) {
+          throw ArgumentError('spaceHex is required for remove_space');
+        }
+        await uiDelegate.openSecurityAction(secAction, spaceHex: spaceHex);
         return null;
 
       default:

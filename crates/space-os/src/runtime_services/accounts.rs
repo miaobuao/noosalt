@@ -22,7 +22,7 @@ use super::error::{ClientError, ClientErrorCode};
 use super::host;
 use super::model::{
     AccountIdentityInfo, AccountNodeState, AccountSessionInfo, AccountsWorkspace, ClientLocale,
-    ClientPreferences, ClientThemeMode,
+    ClientPreferences, ClientThemeMode, ClientUiScaleMode, MAX_UI_SCALE_PCT, MIN_UI_SCALE_PCT,
 };
 
 const ACCOUNT_ID_BYTES: usize = 16;
@@ -119,18 +119,49 @@ impl WireValue for ClientLocale {
     }
 }
 
-impl WireValue for ClientPreferences {
+impl WireValue for ClientUiScaleMode {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(2);
-        self.theme_mode.encode(encoder);
-        self.locale.encode(encoder);
+        let code = match self {
+            Self::Auto => 0_u64,
+            Self::Manual => 1_u64,
+        };
+        encoder.unsigned(code);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(2)?;
+        match decoder.unsigned()? {
+            0 => Ok(Self::Auto),
+            1 => Ok(Self::Manual),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+impl WireValue for ClientPreferences {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        self.theme_mode.encode(encoder);
+        self.locale.encode(encoder);
+        self.ui_scale_mode.encode(encoder);
+        encoder.unsigned(u64::from(self.ui_scale_pct));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(4)?;
         let theme_mode = ClientThemeMode::decode(decoder)?;
         let locale = ClientLocale::decode(decoder)?;
-        Ok(Self { theme_mode, locale })
+        let ui_scale_mode = ClientUiScaleMode::decode(decoder)?;
+        let raw_pct = decoder.unsigned()?;
+        let ui_scale_pct = u16::try_from(raw_pct).map_err(|_| DecodeError::InvalidValue)?;
+        if !(MIN_UI_SCALE_PCT..=MAX_UI_SCALE_PCT).contains(&ui_scale_pct) {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self {
+            theme_mode,
+            locale,
+            ui_scale_mode,
+            ui_scale_pct,
+        })
     }
 }
 
@@ -1180,6 +1211,11 @@ pub async fn update_client_preferences(
     root_dir: String,
     preferences: ClientPreferences,
 ) -> Result<ClientPreferences, ClientError> {
+    if !(MIN_UI_SCALE_PCT..=MAX_UI_SCALE_PCT).contains(&preferences.ui_scale_pct) {
+        return Err(ClientError::invalid_input(format!(
+            "ui_scale_pct must be between {MIN_UI_SCALE_PCT} and {MAX_UI_SCALE_PCT}"
+        )));
+    }
     host::run_on_runtime(async move {
         let root = resolve_root(&root_dir)?;
         let root_key = root.key.clone();
@@ -1344,6 +1380,8 @@ mod tests {
             preferences: ClientPreferences {
                 theme_mode: ClientThemeMode::Dark,
                 locale: ClientLocale::ZhCn,
+                ui_scale_mode: ClientUiScaleMode::Manual,
+                ui_scale_pct: 125,
             },
         };
         let bytes = reg.to_canonical_bytes();

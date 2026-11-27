@@ -38,10 +38,16 @@ class SessionRoot extends StatefulWidget {
 }
 
 class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
+  static const Duration _resizeSyncDelay = Duration(milliseconds: 60);
+
   HostGatewayImpl? _gateway;
   CompositorController? _compositor;
   bool _safeMode = false;
   BigInt? _boundNodeId;
+  Size? _lastViewportSize;
+  Brightness? _lastBrightness;
+  Locale? _lastLocale;
+  Timer? _resizeSyncDebounce;
 
   @visibleForTesting
   HostGatewayImpl? get hostGateway => _gateway;
@@ -70,7 +76,24 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _syncDesignState();
+    final viewportSize = MediaQuery.sizeOf(context);
+    final brightness = Theme.of(context).brightness;
+    final locale = Localizations.maybeLocaleOf(context);
+    final isPureResize =
+        _lastViewportSize != null &&
+        _lastViewportSize != viewportSize &&
+        _lastBrightness == brightness &&
+        _lastLocale == locale;
+    _lastViewportSize = viewportSize;
+    _lastBrightness = brightness;
+    _lastLocale = locale;
+    if (isPureResize) {
+      _scheduleResizeDesignSync();
+    } else {
+      _resizeSyncDebounce?.cancel();
+      _resizeSyncDebounce = null;
+      _syncDesignState();
+    }
   }
 
   @override
@@ -85,11 +108,15 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
       _gateway = null;
       _bindGatewayIfReady();
     }
+    _resizeSyncDebounce?.cancel();
+    _resizeSyncDebounce = null;
     _syncDesignState();
   }
 
   @override
   void dispose() {
+    _resizeSyncDebounce?.cancel();
+    _resizeSyncDebounce = null;
     widget.controller.removeListener(_onControllerChanged);
     final gw = _gateway;
     _gateway = null;
@@ -99,8 +126,20 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
     }
   }
 
+  void _scheduleResizeDesignSync() {
+    _resizeSyncDebounce?.cancel();
+    _resizeSyncDebounce = Timer(_resizeSyncDelay, () {
+      _resizeSyncDebounce = null;
+      if (mounted) {
+        _syncDesignState();
+      }
+    });
+  }
+
   void _onControllerChanged() {
     if (!mounted) return;
+    _resizeSyncDebounce?.cancel();
+    _resizeSyncDebounce = null;
     _syncDesignState();
   }
 
@@ -120,7 +159,15 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
     final gw = _gateway;
     if (gw == null || !mounted) return;
     final theme = Theme.of(context);
-    final tokens = buildDesignTokens(context);
+    final viewportSize = MediaQuery.sizeOf(context);
+    final uiScaleMode = widget.controller.uiScaleMode;
+    final uiScalePct = widget.controller.uiScalePct;
+    final effectiveUiScale = resolveEffectiveUiScale(
+      mode: uiScaleMode,
+      manualPct: uiScalePct,
+      viewportSize: viewportSize,
+    );
+    final tokens = buildDesignTokens(context, uiScale: effectiveUiScale);
     final space = widget.controller.selectedSpace ??
         (widget.controller.spaces.isNotEmpty
             ? widget.controller.spaces.first
@@ -130,6 +177,9 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
       activeSpace: space,
       availableSpaces: widget.controller.spaces,
       userHex: widget.controller.status?.userHex,
+      uiScaleMode: uiScaleMode,
+      uiScalePct: uiScalePct,
+      effectiveUiScale: effectiveUiScale,
     );
     gw.updateDesignState(
       tokens: tokens,
@@ -151,9 +201,10 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
   }
 
   @override
-  Future<void> openSecurityAction(String action) => _handleSecurityAction(action);
+  Future<void> openSecurityAction(String action, {String? spaceHex}) =>
+      _handleSecurityAction(action, spaceHex: spaceHex);
 
-  Future<void> _handleSecurityAction(String action) async {
+  Future<void> _handleSecurityAction(String action, {String? spaceHex}) async {
     if (!mounted) return;
     final l10n = AppLocalizations.of(context)!;
     switch (action) {
@@ -173,6 +224,30 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
         await _runHostModal(
           () => showJoinSpaceModal(context, widget.controller),
         );
+      case 'remove_space':
+        final normalizedHex = spaceHex?.trim().toLowerCase() ?? '';
+        if (normalizedHex.isEmpty) return;
+        SpaceSummaryDto? target;
+        for (final sp in widget.controller.spaces) {
+          if (sp.spaceHex.toLowerCase() == normalizedHex) {
+            target = sp;
+            break;
+          }
+        }
+        if (target == null || target.isPersonal) return;
+        final confirmed = await _runHostModal(
+          () => showConfirmDialog(
+            context,
+            title: l10n.removeSpaceConfirmTitle(target!.name),
+            message: l10n.removeSpaceConfirmBody,
+            confirmLabel: l10n.removeSpaceAction,
+            destructive: true,
+            icon: Icons.eject_rounded,
+          ),
+        );
+        if (confirmed == true && mounted) {
+          await widget.controller.removeSpace(target.spaceHex);
+        }
       case 'accounts':
         await _runHostModal(
           () => showAccountSwitcherModal(context, widget.controller),

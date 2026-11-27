@@ -184,6 +184,9 @@ abstract class GuiBridgeLibApiImplPlatform
   ClientThemeModeDto dco_decode_client_theme_mode_dto(dynamic raw);
 
   @protected
+  ClientUiScaleModeDto dco_decode_client_ui_scale_mode_dto(dynamic raw);
+
+  @protected
   CommittedOpenDto dco_decode_committed_open_dto(dynamic raw);
 
   @protected
@@ -847,6 +850,11 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   ClientThemeModeDto sse_decode_client_theme_mode_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ClientUiScaleModeDto sse_decode_client_ui_scale_mode_dto(
     SseDeserializer deserializer,
   );
 
@@ -1704,6 +1712,12 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_client_theme_mode_dto(
     ClientThemeModeDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_client_ui_scale_mode_dto(
+    ClientUiScaleModeDto self,
     SseSerializer serializer,
   );
 

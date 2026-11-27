@@ -264,9 +264,47 @@ impl From<ClientLocaleDto> for model::ClientLocale {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ClientUiScaleModeDto {
+    #[default]
+    Auto,
+    Manual,
+}
+
+impl From<model::ClientUiScaleMode> for ClientUiScaleModeDto {
+    fn from(v: model::ClientUiScaleMode) -> Self {
+        match v {
+            model::ClientUiScaleMode::Auto => Self::Auto,
+            model::ClientUiScaleMode::Manual => Self::Manual,
+        }
+    }
+}
+
+impl From<ClientUiScaleModeDto> for model::ClientUiScaleMode {
+    fn from(v: ClientUiScaleModeDto) -> Self {
+        match v {
+            ClientUiScaleModeDto::Auto => Self::Auto,
+            ClientUiScaleModeDto::Manual => Self::Manual,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClientPreferencesDto {
     pub theme_mode: ClientThemeModeDto,
     pub locale: ClientLocaleDto,
+    pub ui_scale_mode: ClientUiScaleModeDto,
+    pub ui_scale_pct: u16,
+}
+
+impl Default for ClientPreferencesDto {
+    fn default() -> Self {
+        Self {
+            theme_mode: ClientThemeModeDto::default(),
+            locale: ClientLocaleDto::default(),
+            ui_scale_mode: ClientUiScaleModeDto::Auto,
+            ui_scale_pct: model::DEFAULT_UI_SCALE_PCT,
+        }
+    }
 }
 
 impl From<model::ClientPreferences> for ClientPreferencesDto {
@@ -274,6 +312,8 @@ impl From<model::ClientPreferences> for ClientPreferencesDto {
         Self {
             theme_mode: v.theme_mode.into(),
             locale: v.locale.into(),
+            ui_scale_mode: v.ui_scale_mode.into(),
+            ui_scale_pct: v.ui_scale_pct,
         }
     }
 }
@@ -283,6 +323,8 @@ impl From<ClientPreferencesDto> for model::ClientPreferences {
         Self {
             theme_mode: v.theme_mode.into(),
             locale: v.locale.into(),
+            ui_scale_mode: v.ui_scale_mode.into(),
+            ui_scale_pct: v.ui_scale_pct,
         }
     }
 }

@@ -174,6 +174,8 @@ class _RecordingClientGateway implements ClientGateway {
     preferences: const ClientPreferencesDto(
       themeMode: ClientThemeModeDto.system,
       locale: ClientLocaleDto.system,
+      uiScaleMode: ClientUiScaleModeDto.auto,
+      uiScalePct: 100,
     ),
   );
 

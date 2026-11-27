@@ -117,7 +117,7 @@ class _FakeHostGateway implements TrustedHostGateway {
   void emitLocked() => _locked.add(null);
 
   @override
-  Map<String, String> get currentTokens => const {'--ns-bg': '#ffffff'};
+  Map<String, String> get currentTokens => const {'--ui-bg': '#ffffff'};
   @override
   Map<String, Object?> get currentEnv => const {'locale': 'en', 'isDark': false};
   @override

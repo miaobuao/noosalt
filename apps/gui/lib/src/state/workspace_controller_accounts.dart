@@ -70,10 +70,15 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
   Future<void> updateClientPreferences({
     ClientThemeModeDto? themeMode,
     ClientLocaleDto? locale,
+    ClientUiScaleModeDto? uiScaleMode,
+    int? uiScalePct,
   }) async {
+    final nextPct = (uiScalePct ?? _preferences.uiScalePct).clamp(75, 160);
     final next = ClientPreferencesDto(
       themeMode: themeMode ?? _preferences.themeMode,
       locale: locale ?? _preferences.locale,
+      uiScaleMode: uiScaleMode ?? _preferences.uiScaleMode,
+      uiScalePct: nextPct,
     );
     if (_disposed || next == _preferences) {
       return;

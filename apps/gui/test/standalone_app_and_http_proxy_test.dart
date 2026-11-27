@@ -86,7 +86,7 @@ class _NoopUiDelegate implements HostUiDelegate {
   }) async => null;
 
   @override
-  Future<void> openSecurityAction(String action) async {}
+  Future<void> openSecurityAction(String action, {String? spaceHex}) async {}
 }
 
 class _StandaloneTestGateway implements ClientGateway {
@@ -168,6 +168,8 @@ class _StandaloneTestGateway implements ClientGateway {
     preferences: const ClientPreferencesDto(
       themeMode: ClientThemeModeDto.system,
       locale: ClientLocaleDto.system,
+      uiScaleMode: ClientUiScaleModeDto.auto,
+      uiScalePct: 100,
     ),
   );
 
