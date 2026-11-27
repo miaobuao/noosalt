@@ -20,6 +20,25 @@ allow = [
   "CDLA-Permissive-2.0",
   "bzip2-1.0.6",
 ]
+# Keep all third-party dependencies strictly permissive so dual-licensing stays intact;
+# allow AGPL-3.0-only exclusively for first-party workspace crates.
+exceptions = [
+  { allow = ["AGPL-3.0-only"], crate = "protocol-core" },
+  { allow = ["AGPL-3.0-only"], crate = "replica-kernel" },
+  { allow = ["AGPL-3.0-only"], crate = "node-substrate" },
+  { allow = ["AGPL-3.0-only"], crate = "driver-iroh" },
+  { allow = ["AGPL-3.0-only"], crate = "driver-storage" },
+  { allow = ["AGPL-3.0-only"], crate = "driver-keyhost" },
+  { allow = ["AGPL-3.0-only"], crate = "peer-fabric" },
+  { allow = ["AGPL-3.0-only"], crate = "space-vfs" },
+  { allow = ["AGPL-3.0-only"], crate = "space-shell" },
+  { allow = ["AGPL-3.0-only"], crate = "space-shell-wasm" },
+  { allow = ["AGPL-3.0-only"], crate = "space-os" },
+  { allow = ["AGPL-3.0-only"], crate = "sys-apps" },
+  { allow = ["AGPL-3.0-only"], crate = "node-bootstrap" },
+  { allow = ["AGPL-3.0-only"], crate = "gui-bridge" },
+  { allow = ["AGPL-3.0-only"], crate = "test-harness" },
+]
 confidence-threshold = 0.8
 
 [[licenses.clarify]]
