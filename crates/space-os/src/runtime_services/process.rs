@@ -32,7 +32,7 @@ use super::manifest::{
     CAP_NET_HTTP, CAP_PKG_MANAGE, CAP_PKG_READ, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH,
     CAP_SERVICE_BACKGROUND, CAP_SHELL_EXEC, CAP_SPACES_MOUNT_APPS, CAP_SPACES_MOUNT_FILES,
     CAP_SPACES_MOUNT_OWN_DATA, CAP_SPACES_READ, CAP_WM, CONTRACT_SURFACE_WORKBENCH, ContextDomain, DomainKind, LaunchType,
-    PKG_AGENT, PKG_WORKBENCH, PackageRef, RequestedMount, UnitActivation, UnitKind, UnitSpec,
+    PKG_WORKBENCH, PackageRef, RequestedMount, UnitActivation, UnitKind, UnitSpec,
     UnitSubject, UnitTrigger, collect_tree_entries, guess_bundle_mime, http_host_matches_pattern,
     is_reserved_system_package, load_safe_icon_data_url, topic_pattern_matches,
     validate_app_mount_point, validate_capability_mutual_exclusion, validate_event_topic,
@@ -2416,7 +2416,7 @@ impl ProcessManager {
         app_id: &str,
     ) -> Result<LaunchedProcess, VfsError> {
         validate_package_id(app_id)?;
-        if app_id == PKG_WORKBENCH || app_id == PKG_AGENT {
+        if app_id == PKG_WORKBENCH {
             return Err(VfsError::PermissionDenied);
         }
         let desktop = self.ensure_wm(desktop_pid)?;

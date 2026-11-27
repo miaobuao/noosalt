@@ -32,7 +32,10 @@
           {
             "kind": "intent",
             "id": "markdown-edit",
-            "actions": ["view", "edit"],
+            "actions": [
+              "view",
+              "edit"
+            ],
             "mimeTypes": [
               "text/markdown",
               "text/x-markdown"
@@ -63,5 +66,8 @@
     "@noosalt/sdk-solid": "workspace:*",
     "@noosalt/ui": "workspace:*",
     "solid-js": "1.9.20"
+  },
+  "scripts": {
+    "build": "vite build"
   }
 }

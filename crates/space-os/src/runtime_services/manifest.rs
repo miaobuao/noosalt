@@ -21,7 +21,6 @@ pub const PKG_TEXT_EDITOR: &str = "com.noosalt.text-editor";
 pub const PKG_MEMBERS: &str = "com.noosalt.members";
 pub const PKG_APP_STORE: &str = "com.noosalt.app-store";
 pub const PKG_TERMINAL: &str = "com.noosalt.terminal";
-pub const PKG_AGENT: &str = "com.noosalt.agent";
 pub const PKG_CHAT: &str = "com.noosalt.chat";
 pub const PKG_SETTINGS: &str = "com.noosalt.settings";
 

@@ -182,5 +182,23 @@ mod tests {
                 "missing assets/icon.svg for {app}"
             );
         }
+        assert!(
+            read_system_asset("/sys/apps/com.noosalt.agent/skills/noosalt-architecture/SKILL.md")
+                .is_some(),
+            "missing bundled agent skill noosalt-architecture"
+        );
+        assert!(
+            read_system_asset("/sys/apps/com.noosalt.agent/skills/agent-extensions/SKILL.md")
+                .is_some(),
+            "missing bundled agent skill agent-extensions"
+        );
+        assert!(
+            read_system_asset("/sys/apps/com.noosalt.agent/skills/mcp-usage/SKILL.md").is_some(),
+            "missing bundled agent skill mcp-usage"
+        );
+        assert!(
+            !index.iter().any(|m| m.path.starts_with("/skills/")),
+            "skills must live under /apps/com.noosalt.agent/skills, not global /sys/skills"
+        );
     }
 }

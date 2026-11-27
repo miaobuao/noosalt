@@ -101,7 +101,7 @@ export const zh: AgentMessages = {
   slashExtensionsDesc: "查看已加载的智能体扩展插件与自动发现目录",
   slashReloadDesc: "热重载 /data 与 .pi/ 下的用户扩展与 Skill",
   slashSpeedDesc: "查看当前会话 Token 生成速率（tok/s）与首字延迟",
-  slashSkillsDesc: "查看已发现的内置与自定义 Skill（/sys/skills、/data/skills）",
+  slashSkillsDesc: "查看已发现的内置与自定义 Skill（/app/skills、/data/skills）",
   slashMcpDesc: "查看已启用的远程 HTTP MCP 服务",
   slashHelpDesc: "查看可用斜杠命令与已挂载上下文",
   truncatedTag: "已截断",

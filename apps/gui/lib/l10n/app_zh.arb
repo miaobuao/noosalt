@@ -483,8 +483,6 @@
     }
   },
   "openWithCrossSpaceWarning": "此应用来自其他空间，仅可访问当前打开的这一个文件。",
-  "appNameAgent": "智能体",
-  "toggleAgentDrawer": "展开/收起智能体 (Ctrl+J)",
   "standaloneExpandDrawer": "全屏展开{app}",
   "@standaloneExpandDrawer": {
     "placeholders": {

@@ -1,8 +1,8 @@
 /**
  * Skill discovery & frontmatter loader for `com.noosalt.agent`.
  *
- * Mirrors Codex / Pi Agent skill layering:
- * 1. Client built-in embedded memory FS: `/sys/skills/<name>/SKILL.md`
+ * Layered skill discovery:
+ * 1. App-bundled read-only skills: `/app/skills/<name>/SKILL.md`
  * 2. User E2EE Personal Space global skills: `/data/skills/<name>/SKILL.md`
  * 3. Mounted workspace skills: `/ctx/<mount>/.pi/skills/<name>/SKILL.md`
  *    and `/ctx/<mount>/.agents/skills/<name>/SKILL.md`
@@ -17,7 +17,7 @@ export interface SkillVfsReader {
   readText(path: string): Promise<string>;
 }
 
-export type SkillSourceTier = "sys" | "home" | "workspace";
+export type SkillSourceTier = "builtin" | "home" | "workspace";
 
 export interface DiscoveredSkill {
   name: string;
@@ -115,8 +115,8 @@ export async function discoverAllSkills(
     }
   };
 
-  // Tier 1: Built-in client memory FS (/sys/skills/*)
-  ingest(await scanSkillsDir(vfs, "/sys/skills", "sys"));
+  // Tier 1: App-bundled read-only skills (/app/skills/*)
+  ingest(await scanSkillsDir(vfs, "/app/skills", "builtin"));
 
   // Tier 2: User E2EE Personal Space global skills (/data/skills/*)
   if (opts.hasHomeMount) {

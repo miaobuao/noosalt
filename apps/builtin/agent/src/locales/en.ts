@@ -102,7 +102,7 @@ export const en = {
   slashExtensionsDesc: "List active Agent extensions & discovery folders",
   slashReloadDesc: "Hot-reload user extensions & skills from /data and .pi/",
   slashSpeedDesc: "Show session token speed (tok/s) and TTFT summary",
-  slashSkillsDesc: "List discovered Skills (/sys/skills, /data/skills, .pi/skills)",
+  slashSkillsDesc: "List discovered Skills (/app/skills, /data/skills, .pi/skills)",
   slashMcpDesc: "List active Remote HTTP MCP servers",
   slashHelpDesc: "Show available commands & mounted context summary",
   truncatedTag: "truncated",

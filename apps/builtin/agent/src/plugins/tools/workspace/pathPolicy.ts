@@ -1,6 +1,6 @@
 const READABLE_ROOTS = [
   "/ctx",
-  "/sys/skills",
+  "/app/skills",
   "/data/skills",
   "/data/extensions",
   "/data/attachments",
@@ -51,7 +51,7 @@ export function normalizeCtxFilePath(rawPath: string): string {
 }
 
 /**
- * Allows read-only inspection of built-in skills (`/sys/skills/*`), user global
+ * Allows read-only inspection of app-bundled skills (`/app/skills/*`), user global
  * skills (`/data/skills/*`), and user extensions (`/data/extensions/*`) in addition
  * to `/ctx/*`, while keeping `/data/config/*` and `/data/sessions/*` strictly jailed.
  */
@@ -61,7 +61,7 @@ export function normalizeReadablePath(rawPath: string): string {
     return clean;
   }
   throw new Error(
-    `Access denied: read path "${clean}" is outside allowed /ctx/*, /sys/skills/*, /data/(skills|extensions|attachments|plans)/*, and /var/(attachments|plans|spill)/* roots.`,
+    `Access denied: read path "${clean}" is outside allowed /ctx/*, /app/skills/*, /data/(skills|extensions|attachments|plans)/*, and /var/(attachments|plans|spill)/* roots.`,
   );
 }
 

@@ -32,7 +32,10 @@
           {
             "kind": "intent",
             "id": "text-edit",
-            "actions": ["view", "edit"],
+            "actions": [
+              "view",
+              "edit"
+            ],
             "mimeTypes": [
               "text/*",
               "application/json",
@@ -42,12 +45,50 @@
               "application/yaml"
             ],
             "extensions": [
-              ".txt", ".json", ".toml", ".yaml", ".yml", ".xml",
-              ".csv", ".tsv", ".log", ".ini", ".cfg", ".conf", ".env", ".sh", ".bash",
-              ".zsh", ".rs", ".dart", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
-              ".html", ".htm", ".css", ".scss", ".svg", ".sql", ".py", ".go", ".c",
-              ".h", ".cpp", ".hpp", ".java", ".kt", ".swift", ".rb", ".php", ".lua",
-              ".gitignore", ".dockerfile"
+              ".txt",
+              ".json",
+              ".toml",
+              ".yaml",
+              ".yml",
+              ".xml",
+              ".csv",
+              ".tsv",
+              ".log",
+              ".ini",
+              ".cfg",
+              ".conf",
+              ".env",
+              ".sh",
+              ".bash",
+              ".zsh",
+              ".rs",
+              ".dart",
+              ".js",
+              ".mjs",
+              ".cjs",
+              ".ts",
+              ".tsx",
+              ".jsx",
+              ".html",
+              ".htm",
+              ".css",
+              ".scss",
+              ".svg",
+              ".sql",
+              ".py",
+              ".go",
+              ".c",
+              ".h",
+              ".cpp",
+              ".hpp",
+              ".java",
+              ".kt",
+              ".swift",
+              ".rb",
+              ".php",
+              ".lua",
+              ".gitignore",
+              ".dockerfile"
             ]
           }
         ]
@@ -67,5 +108,8 @@
     "@noosalt/ui": "workspace:*",
     "@tanstack/solid-virtual": "3.13.55",
     "solid-js": "1.9.20"
+  },
+  "scripts": {
+    "build": "vite build"
   }
 }

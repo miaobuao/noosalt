@@ -1,8 +1,6 @@
 packages:
   - "packages/*"
   - "apps/builtin/*"
-  - "!apps/builtin/scripts"
-  - "!apps/builtin/skills"
 minimumReleaseAgeExclude:
   - solid-js@1.9.20
   - "@tanstack/solid-virtual@3.13.55"
