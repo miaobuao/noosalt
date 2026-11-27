@@ -15,6 +15,7 @@ use space_os::runtime_services::manifest::{
 use space_os::runtime_services::model::{
     ClientLocale, ClientPreferences, ClientThemeMode, ClientUiScaleMode, WallpaperFit,
 };
+use space_os::runtime_services::process::is_loopback_or_private_literal;
 use space_os::runtime_services::space_meta::{
     SpaceManifest, validate_and_encode_icon, validate_safe_svg,
 };
@@ -300,5 +301,87 @@ proptest! {
         }
         let _ = SpaceManifest::parse_validated(&icon_bytes);
         let _ = AppManifest::parse_validated(&icon_bytes, "org.example.prop", false);
+    }
+
+    #[test]
+    fn proptest_ssrf_literal_classifier_never_panics_and_catches_non_public_encodings(
+        raw in "[0-9a-fA-FxXoO.:\\[\\]%_ \\-a-zA-Z]{0,64}",
+        oct1 in any::<u8>(),
+        oct2 in any::<u8>(),
+        oct3 in any::<u8>(),
+    ) {
+        let _ = is_loopback_or_private_literal(&raw);
+
+        // Alternate WHATWG encodings of 127.x.y.z, 10.x.y.z, 0.x.y.z, and 169.254.x.y MUST all block.
+        let v4_127 = u32::from_be_bytes([127, oct1, oct2, oct3]);
+        let v4_10 = u32::from_be_bytes([10, oct1, oct2, oct3]);
+        let v4_0 = u32::from_be_bytes([0, oct1, oct2, oct3]);
+        let v4_link = u32::from_be_bytes([169, 254, oct2, oct3]);
+        for ip_int in [v4_127, v4_10, v4_0, v4_link] {
+            let dec = ip_int.to_string();
+            let hex = format!("0x{ip_int:08x}");
+            let oct = format!("0{ip_int:o}");
+            prop_assert!(is_loopback_or_private_literal(&dec), "missed decimal {dec}");
+            prop_assert!(is_loopback_or_private_literal(&hex), "missed hex {hex}");
+            prop_assert!(is_loopback_or_private_literal(&oct), "missed octal {oct}");
+        }
+
+        // IPv6-embedded non-public IPv4 forms (mapped, deprecated compat, SIIT translated, 6to4).
+        let mapped = format!("[::ffff:127.{oct1}.{oct2}.{oct3}]");
+        let compat = format!("::127.{oct1}.{oct2}.{oct3}");
+        let translated = format!("::ffff:0:10.{oct1}.{oct2}.{oct3}");
+        let six_to_four = format!("2002:7f{oct1:02x}:{oct2:02x}{oct3:02x}::1");
+        for host in [mapped, compat, translated, six_to_four] {
+            prop_assert!(is_loopback_or_private_literal(&host), "missed IPv6 SSRF {host}");
+        }
+    }
+}
+
+#[test]
+fn ssrf_special_ipv4_and_ipv6_edge_cases() {
+    for blocked in [
+        "localhost",
+        "sub.localhost.",
+        "0.0.0.0",
+        "0.1.2.3",
+        "127.0.0.1",
+        "127.1",
+        "0177.0.0.1",
+        "0x7f000001",
+        "2130706433",
+        "100.64.0.1",
+        "169.254.169.254",
+        "::",
+        "::1",
+        "[::1]",
+        "[fe80::1%eth0]",
+        "fc00::1",
+        "fec0::1",
+        "100::1",
+        "64:ff9b::10.0.0.1",
+        "64:ff9b:1::1",
+        "2001:db8::1",
+        "::ffff:127.0.0.1",
+        "::127.0.0.1",
+        "::ffff:0:169.254.169.254",
+        "2002:a9fe:a9fe::1",
+    ] {
+        assert!(
+            is_loopback_or_private_literal(blocked),
+            "expected non-public host to be blocked: {blocked}"
+        );
+    }
+
+    for public in [
+        "1.1.1.1",
+        "8.8.8.8",
+        "api.example.com",
+        "2606:4700:4700::1111",
+        "2002:0101:0101::1",
+    ] {
+        assert!(
+            !is_loopback_or_private_literal(public),
+            "expected public host to remain allowed: {public}"
+        );
     }
 }

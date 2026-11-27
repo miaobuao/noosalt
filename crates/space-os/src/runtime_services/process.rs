@@ -1194,39 +1194,47 @@ fn parse_whatwg_ipv4_number(raw: &str) -> Option<u32> {
     raw.parse::<u32>().ok()
 }
 
-fn parse_whatwg_ipv4_literal(host: &str) -> Option<std::net::Ipv4Addr> {
-    let parts: Vec<&str> = host.split('.').collect();
+pub(crate) fn assemble_whatwg_ipv4_parts(parts: &[u32]) -> Option<std::net::Ipv4Addr> {
     if parts.is_empty() || parts.len() > 4 {
         return None;
     }
-    let mut nums = Vec::with_capacity(parts.len());
-    for part in &parts {
-        nums.push(parse_whatwg_ipv4_number(part)?);
-    }
-    let last_idx = nums.len() - 1;
-    for &n in &nums[..last_idx] {
+    let last_idx = parts.len() - 1;
+    for &n in &parts[..last_idx] {
         if n > 255 {
             return None;
         }
     }
-    let last_limit: u64 = 1u64 << (8 * (5 - nums.len()));
-    let last_val = u64::from(nums[last_idx]);
+    let last_limit: u64 = 1u64 << (8 * (5 - parts.len()));
+    let last_val = u64::from(parts[last_idx]);
     if last_val >= last_limit {
         return None;
     }
-    let mut ipv4: u32 = nums[last_idx];
-    for (idx, &n) in nums[..last_idx].iter().enumerate() {
+    let mut ipv4: u32 = parts[last_idx];
+    for (idx, &n) in parts[..last_idx].iter().enumerate() {
         ipv4 |= n << (8 * (3 - idx));
     }
     Some(std::net::Ipv4Addr::from(ipv4))
 }
 
-fn is_non_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
+pub(crate) fn parse_whatwg_ipv4_literal(host: &str) -> Option<std::net::Ipv4Addr> {
+    let mut nums = [0u32; 4];
+    let mut count = 0usize;
+    for part in host.split('.') {
+        if count >= nums.len() {
+            return None;
+        }
+        nums[count] = parse_whatwg_ipv4_number(part)?;
+        count += 1;
+    }
+    assemble_whatwg_ipv4_parts(&nums[..count])
+}
+
+pub(crate) fn is_non_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
     let o = v4.octets();
-    v4.is_loopback()
+    o[0] == 0 // "this network" 0.0.0.0/8 (includes 0.0.0.0)
+        || v4.is_loopback()
         || v4.is_private()
         || v4.is_link_local()
-        || v4.is_unspecified()
         || v4.is_broadcast()
         || v4.is_multicast()
         || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
@@ -1237,25 +1245,54 @@ fn is_non_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
         || o[0] >= 240 // reserved 240.0.0.0/4
 }
 
-fn is_loopback_or_private_literal(host: &str) -> bool {
-    let norm = host.trim().to_ascii_lowercase();
+pub(crate) fn is_non_public_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    let s = v6.segments();
+    let ipv4_translated =
+        (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0).then(
+            || {
+                let [a, b] = s[6].to_be_bytes();
+                let [c, d] = s[7].to_be_bytes();
+                std::net::Ipv4Addr::new(a, b, c, d)
+            },
+        );
+    let six_to_four = (s[0] == 0x2002).then(|| {
+        let [a, b] = s[1].to_be_bytes();
+        let [c, d] = s[2].to_be_bytes();
+        std::net::Ipv4Addr::new(a, b, c, d)
+    });
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (s[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+        || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+        || (s[0] & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // discard-only 100::/64
+        || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 64:ff9b::/32 (RFC 6052 + RFC 8215)
+        || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
+        || v6.to_ipv4_mapped().is_some_and(is_non_public_ipv4)
+        || v6.to_ipv4().is_some_and(is_non_public_ipv4) // deprecated IPv4-compatible ::w.x.y.z
+        || ipv4_translated.is_some_and(is_non_public_ipv4) // SIIT IPv4-translated ::ffff:0:w.x.y.z
+        || six_to_four.is_some_and(is_non_public_ipv4) // 6to4 2002:wwxx:yyzz::/48
+}
+
+pub fn is_loopback_or_private_literal(host: &str) -> bool {
+    let mut norm = host.trim().to_ascii_lowercase();
+    if norm.starts_with('[') && norm.ends_with(']') {
+        norm = norm[1..norm.len() - 1].to_owned();
+    }
+    if let Some((before_zone, _)) = norm.split_once('%') {
+        norm = before_zone.to_owned();
+    }
+    while norm.ends_with('.') {
+        norm.pop();
+    }
     if norm == "localhost" || norm.ends_with(".localhost") {
         return true;
     }
     if let Ok(ip) = norm.parse::<std::net::IpAddr>() {
         return match ip {
             std::net::IpAddr::V4(v4) => is_non_public_ipv4(v4),
-            std::net::IpAddr::V6(v6) => {
-                let s = v6.segments();
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (s[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-                    || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-                    || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 64:ff9b::/96
-                    || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
-                    || v6.to_ipv4_mapped().is_some_and(is_non_public_ipv4)
-            }
+            std::net::IpAddr::V6(v6) => is_non_public_ipv6(v6),
         };
     }
     if let Some(v4) = parse_whatwg_ipv4_literal(&norm) {

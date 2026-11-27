@@ -167,6 +167,7 @@ run = [
   "cargo kani -p peer-fabric -j --output-format=terse",
   "cargo kani -p space-vfs -j --output-format=terse",
   "cargo kani -p space-shell -j --output-format=terse",
+  "cargo kani -p space-os -j --output-format=terse",
 ]
 
 [tasks.check-code-mutations]

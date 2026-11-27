@@ -18,6 +18,9 @@ pub mod projectors;
 pub mod runtime_services;
 pub mod vfs;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 pub use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BlobCompressionPreset,
     BlobCompressionV1, BlobRef, BoundedCanonicalSet, CanonicalSet, ChildTakeoverGrant, DagPolicy,
