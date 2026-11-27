@@ -5,17 +5,28 @@ import type {
   NoosaltApi,
   VfsLogEvent,
 } from "@noosalt/sdk";
+import { sanitizeAudioMeta } from "./audioCodec.ts";
 import {
   clampMessageLimit,
+  findOwnReactionEvent,
+  formatReactionMonthBucket,
+  reactionShardDir,
+  reactionShardPath,
+  reactionTokenKey,
+  sanitizeReactionShardMessageId,
+  sanitizeReactionToken,
   slugifyChannelName,
   sortMessagesChronologically,
   type ConversationAttachmentRef,
   type ConversationKind,
   type ConversationMessage,
+  type ConversationReactionEvent,
   type ConversationReceiptWatermark,
   type ConversationReceiptsResult,
   type ConversationSummary,
   type PrivateConversationSummary,
+  type ReactionOp,
+  type ReactionToken,
   type SpaceChannelSummary,
 } from "./chatModel.ts";
 
@@ -73,7 +84,14 @@ export function isSafeConversationAttachmentPath(
 
 export type ChatVfs = Pick<
   NoosaltApi["vfs"],
-  "mkdir" | "readdir" | "readText" | "writeText" | "createLog" | "appendLog" | "readLog"
+  | "mkdir"
+  | "readdir"
+  | "readText"
+  | "writeText"
+  | "createLog"
+  | "appendLog"
+  | "mutateLog"
+  | "readLog"
 >;
 
 interface ChannelMetaV1 {
@@ -90,6 +108,14 @@ interface MessagePayloadV1 {
   body: string;
   sentAtMs: number;
   attachments?: ConversationAttachmentRef[];
+}
+
+interface ReactionPayloadV1 {
+  schema_version: 1;
+  targetMessageId: string;
+  reaction: ReactionToken;
+  op: ReactionOp;
+  sentAtMs: number;
 }
 
 interface ReceiptFileV1 {
@@ -146,11 +172,15 @@ function parseLogEventToMessage(
               typeof a.path === "string" &&
               isSafeConversationAttachmentPath(a.path, conversationRootPath),
           )
-          .map((a) => ({
-            name: a.name,
-            path: a.path,
-            size: Number(a.size) || 0,
-          }))
+          .map((a) => {
+            const audioMeta = sanitizeAudioMeta(a.audioMeta);
+            return {
+              name: a.name,
+              path: a.path,
+              size: Number(a.size) || 0,
+              ...(audioMeta ? { audioMeta } : {}),
+            };
+          })
       : [];
     const cleanSelf = (selfUserHex ?? "").trim().toLowerCase();
     const isSelfAuthor =
@@ -498,9 +528,17 @@ export async function appendConversationMessage(
   const messagesPath = `${conv.rootPath}/messages`;
   await ensureLog(vfs, messagesPath);
   const sentAtMs = Date.now();
-  const safeAttachments = (input.attachments ?? []).filter((a) =>
-    isSafeConversationAttachmentPath(a.path, conv.rootPath),
-  );
+  const safeAttachments = (input.attachments ?? [])
+    .filter((a) => isSafeConversationAttachmentPath(a.path, conv.rootPath))
+    .map((a) => {
+      const audioMeta = sanitizeAudioMeta(a.audioMeta);
+      return {
+        name: a.name,
+        path: a.path,
+        size: Number(a.size) || 0,
+        ...(audioMeta ? { audioMeta } : {}),
+      };
+    });
   const payload: MessagePayloadV1 = {
     schema_version: 1,
     messageId: input.clientMessageId,
@@ -581,4 +619,265 @@ export async function writeConversationReadReceipt(
     updatedAtMs: Date.now(),
   };
   await vfs.writeText(`${receiptsDir}/${cleanSelf}.json`, JSON.stringify(record));
+}
+
+function parseLogEventToReaction(
+  ev: VfsLogEvent,
+  expectedMessageId?: string,
+  nowMs = Date.now(),
+): ConversationReactionEvent | null {
+  if (ev.redacted || ev.body.byteLength === 0) return null;
+  try {
+    const parsed = JSON.parse(textDecoder.decode(ev.body)) as Partial<ReactionPayloadV1>;
+    if (!parsed || parsed.schema_version !== 1) return null;
+    if (typeof parsed.targetMessageId !== "string" || !parsed.targetMessageId.trim()) {
+      return null;
+    }
+    const targetMessageId = parsed.targetMessageId.trim();
+    if (expectedMessageId && targetMessageId !== expectedMessageId) {
+      return null;
+    }
+    const reaction = sanitizeReactionToken(parsed.reaction);
+    if (!reaction) return null;
+    if (parsed.op !== "add" && parsed.op !== "remove") return null;
+    const authorUserHex = String(ev.authorUserHex || "").trim().toLowerCase();
+    if (!authorUserHex) return null;
+    return {
+      recordHex: ev.latestRecordHex,
+      targetMessageId,
+      reaction,
+      reactionKey: reactionTokenKey(reaction),
+      op: parsed.op,
+      authorUserHex,
+      sentAtMs: clampSentAtMs(parsed.sentAtMs, nowMs),
+      subkeyOwnerHex: String(ev.subkeyOwnerHex || "").trim().toLowerCase(),
+      subkeyNonceHex: String(ev.subkeyNonceHex || "").trim().toLowerCase(),
+      activeRecordHexes: Array.isArray(ev.activeRecordHexes)
+        ? ev.activeRecordHexes.map((h) => String(h))
+        : ev.latestRecordHex
+          ? [ev.latestRecordHex]
+          : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isConflictError(err: unknown): boolean {
+  if (!err) return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === "Conflict") return true;
+  return String(err).includes("Conflict");
+}
+
+export async function readMessageReactions(
+  vfs: ChatVfs,
+  conv: ConversationSummary,
+  message: Pick<ConversationMessage, "messageId" | "sentAtMs">,
+  limit = 500,
+): Promise<ConversationReactionEvent[]> {
+  const shardPath = reactionShardPath(conv.rootPath, message.sentAtMs, message.messageId);
+  if (!shardPath) return [];
+  const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+  try {
+    const page = await vfs.readLog(shardPath, {
+      limit: safeLimit,
+      direction: "Backward",
+    });
+    const out: ConversationReactionEvent[] = [];
+    for (const ev of page.events || []) {
+      const parsed = parseLogEventToReaction(ev, message.messageId);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  } catch (err) {
+    if (isNotFoundError(err)) {
+      return [];
+    }
+    throw err;
+  }
+}
+
+/**
+ * Loads reactions strictly for the visible page of messages using two-level sharding
+ * (`${conv.rootPath}/reactions/<YYYY-MM>/<messageId>`):
+ * 1. One `readdir` per distinct month bucket present in `messages` identifies which
+ *    messages actually have reaction shards (zero `NotFound` fan-out for unreacted messages).
+ * 2. Reads only those existing per-message reaction logs in parallel, completely isolating
+ *    old messages from high-volume reactions on newer messages.
+ */
+export async function listReactionsForMessages(
+  vfs: ChatVfs,
+  conv: ConversationSummary,
+  messages: ReadonlyArray<Pick<ConversationMessage, "messageId" | "sentAtMs">>,
+  perMessageLimit = 500,
+): Promise<ConversationReactionEvent[]> {
+  if (messages.length === 0) return [];
+  const byBucket = new Map<
+    string,
+    Array<Pick<ConversationMessage, "messageId" | "sentAtMs">>
+  >();
+  for (const msg of messages) {
+    if (!sanitizeReactionShardMessageId(msg.messageId)) continue;
+    const bucket = formatReactionMonthBucket(msg.sentAtMs);
+    let list = byBucket.get(bucket);
+    if (!list) {
+      list = [];
+      byBucket.set(bucket, list);
+    }
+    list.push(msg);
+  }
+
+  const root = conv.rootPath.trim().replace(/\/+$/, "");
+  const targetsToRead: Array<Pick<ConversationMessage, "messageId" | "sentAtMs">> = [];
+  await Promise.all(
+    Array.from(byBucket.entries()).map(async ([bucket, bucketMsgs]) => {
+      try {
+        const entries = await vfs.readdir(`${root}/reactions/${bucket}`);
+        const existingNames = new Set(entries.map((e) => e.name));
+        for (const msg of bucketMsgs) {
+          const safeId = sanitizeReactionShardMessageId(msg.messageId);
+          if (safeId && existingNames.has(safeId)) {
+            targetsToRead.push(msg);
+          }
+        }
+      } catch (err) {
+        if (!isNotFoundError(err)) {
+          throw err;
+        }
+      }
+    }),
+  );
+
+  if (targetsToRead.length === 0) return [];
+  const perMsgResults = await Promise.all(
+    targetsToRead.map((msg) =>
+      readMessageReactions(vfs, conv, msg, perMessageLimit).catch(
+        () => [] as ConversationReactionEvent[],
+      ),
+    ),
+  );
+  const combined: ConversationReactionEvent[] = [];
+  for (const list of perMsgResults) {
+    for (const ev of list) {
+      combined.push(ev);
+    }
+  }
+  return combined;
+}
+
+/**
+ * Upserts the caller's reaction state inside the target message's shard
+ * (`${conv.rootPath}/reactions/<YYYY-MM>/<messageId>`):
+ * - First reaction for `(author, targetMessage, reactionKey)` lazily creates the shard and
+ *   appends a single subkey entry.
+ * - Subsequent toggles (`add` <-> `remove`) mutate that exact subkey in place via
+ *   `vfs.mutateLog(..., { kind: "Edit" })`, preventing unbounded log growth on repeated toggles.
+ */
+export async function upsertConversationReaction(
+  vfs: ChatVfs,
+  conv: ConversationSummary,
+  input: {
+    targetMessage: Pick<ConversationMessage, "messageId" | "sentAtMs">;
+    reaction: ReactionToken;
+    op: ReactionOp;
+    selfUserHex: string;
+    existingEvent?: ConversationReactionEvent | null;
+  },
+  opts?: CallOptions,
+): Promise<ConversationReactionEvent> {
+  const reaction = sanitizeReactionToken(input.reaction);
+  const targetMessageId = input.targetMessage.messageId.trim();
+  const shardPath = reactionShardPath(
+    conv.rootPath,
+    input.targetMessage.sentAtMs,
+    targetMessageId,
+  );
+  if (!reaction || !targetMessageId || !shardPath) {
+    throw new Error("Invalid reaction target or token");
+  }
+  const rKey = reactionTokenKey(reaction);
+  const sentAtMs = Date.now();
+  const payload: ReactionPayloadV1 = {
+    schema_version: 1,
+    targetMessageId,
+    reaction,
+    op: input.op,
+    sentAtMs,
+  };
+  const bodyJson = JSON.stringify(payload);
+  const self = input.selfUserHex.trim().toLowerCase();
+
+  const tryMutateExisting = async (
+    existing: ConversationReactionEvent,
+  ): Promise<ConversationReactionEvent> => {
+    const newRecordHex = await vfs.mutateLog(
+      shardPath,
+      existing.subkeyOwnerHex!,
+      existing.subkeyNonceHex!,
+      existing.activeRecordHexes!,
+      { kind: "Edit", body: bodyJson },
+      opts,
+    );
+    return {
+      recordHex: newRecordHex,
+      targetMessageId,
+      reaction,
+      reactionKey: rKey,
+      op: input.op,
+      authorUserHex: existing.authorUserHex,
+      sentAtMs,
+      subkeyOwnerHex: existing.subkeyOwnerHex,
+      subkeyNonceHex: existing.subkeyNonceHex,
+      activeRecordHexes: [newRecordHex],
+    };
+  };
+
+  const canMutate = (ev: ConversationReactionEvent | null | undefined): ev is ConversationReactionEvent =>
+    Boolean(
+      ev &&
+        ev.subkeyOwnerHex &&
+        ev.subkeyNonceHex &&
+        Array.isArray(ev.activeRecordHexes) &&
+        ev.activeRecordHexes.length > 0 &&
+        (!self || ev.authorUserHex.trim().toLowerCase() === self),
+    );
+
+  if (canMutate(input.existingEvent)) {
+    try {
+      return await tryMutateExisting(input.existingEvent);
+    } catch (err) {
+      if (!isConflictError(err)) {
+        throw err;
+      }
+      // Refresh this single message's shard once to merge any concurrent multi-device tip.
+      const fresh = await readMessageReactions(vfs, conv, input.targetMessage);
+      const latest = findOwnReactionEvent(fresh, targetMessageId, rKey, self);
+      if (canMutate(latest)) {
+        return await tryMutateExisting(latest);
+      }
+    }
+  }
+
+  const root = conv.rootPath.trim().replace(/\/+$/, "");
+  await ensureDir(vfs, `${root}/reactions`);
+  await ensureDir(vfs, reactionShardDir(conv.rootPath, input.targetMessage.sentAtMs));
+  await ensureLog(vfs, shardPath);
+  const ev = await vfs.appendLog(shardPath, bodyJson, opts);
+  return {
+    recordHex: ev.latestRecordHex,
+    targetMessageId,
+    reaction,
+    reactionKey: rKey,
+    op: input.op,
+    authorUserHex: String(ev.authorUserHex || "").trim().toLowerCase(),
+    sentAtMs,
+    subkeyOwnerHex: String(ev.subkeyOwnerHex || "").trim().toLowerCase(),
+    subkeyNonceHex: String(ev.subkeyNonceHex || "").trim().toLowerCase(),
+    activeRecordHexes: Array.isArray(ev.activeRecordHexes)
+      ? ev.activeRecordHexes.map((h) => String(h))
+      : ev.latestRecordHex
+        ? [ev.latestRecordHex]
+        : [],
+  };
 }

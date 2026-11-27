@@ -22,10 +22,13 @@ import { EmptyState, PromptModal } from "@noosalt/ui";
 import {
   DEFAULT_MESSAGE_PAGE_LIMIT,
   MAX_MESSAGE_PAGE_LIMIT,
+  PICKER_REACTION_TOKENS,
+  QUICK_REACTION_TOKENS,
   clampMessageLimit,
   conversationDomainHex,
   findExistingUnblockedDm,
   findLatestPeerMessage,
+  findOwnReactionEvent,
   formatByteSize,
   formatMessageTime,
   generateClientMessageId,
@@ -33,15 +36,21 @@ import {
   isConversationBlocked,
   mergeConversationMessage,
   pruneExpiredTyping,
+  reactionDisplayLabel,
+  reactionTokenKey,
+  reduceMessageReactions,
   resolveConversationDisplayTitle,
   resolveEffectiveDeliveryStatus,
   shortHex,
   sortMessagesChronologically,
+  type AggregatedReaction,
   type ConversationAttachmentRef,
   type ConversationMessage,
+  type ConversationReactionEvent,
   type ConversationReceiptsResult,
   type ConversationSummary,
   type EffectiveMessageDeliveryStatus,
+  type ReactionToken,
 } from "./chatModel";
 import {
   appendConversationMessage,
@@ -49,10 +58,23 @@ import {
   createSpaceChannel,
   listAllConversations,
   listConversationMessages,
+  listReactionsForMessages,
   readConversationReceipts,
+  upsertConversationReaction,
   writeConversationReadReceipt,
 } from "./chatStore";
-import { streamSaveAttachment, streamUploadAttachment } from "./chatTransfer";
+import {
+  streamReadAttachmentBytes,
+  streamSaveAttachment,
+  streamUploadAttachment,
+} from "./chatTransfer";
+import { AudioCard, type AudioCardLabels } from "./AudioCard";
+import {
+  formatAudioDuration,
+  isAudioFileName,
+  isVoiceMessageFileName,
+} from "./audioCodec";
+import { VoiceRecorderController } from "./voiceRecorder";
 import { getChatDict } from "./locales";
 import {
   EMPTY_CONVERSATION_DRAFT,
@@ -91,6 +113,37 @@ export function App() {
   const [messagesByConv, setMessagesByConv] = createSignal<
     Record<string, ConversationMessage[]>
   >({});
+  const [reactionsByConv, setReactionsByConv] = createSignal<
+    Record<string, ConversationReactionEvent[]>
+  >({});
+  const [openPickerMsgId, setOpenPickerMsgId] = createSignal<string | null>(null);
+  const [recording, setRecording] = createSignal(false);
+  const [recordingElapsedMs, setRecordingElapsedMs] = createSignal(0);
+  const [recordingLevels, setRecordingLevels] = createSignal<number[]>([]);
+  const [liveBarSlots, setLiveBarSlots] = createSignal<number>(24);
+  const visibleRecordingLevels = createMemo(() => {
+    const all = recordingLevels();
+    const count = Math.max(6, Math.min(64, liveBarSlots()));
+    if (all.length >= count) return all.slice(all.length - count);
+    return [
+      ...Array.from({ length: count - all.length }, () => 0.18),
+      ...all,
+    ];
+  });
+  let liveBarsRo: ResizeObserver | null = null;
+  function attachLiveBarsObserver(el: HTMLDivElement) {
+    liveBarsRo?.disconnect();
+    const update = (w: number) => {
+      if (w > 0) setLiveBarSlots(Math.max(6, Math.min(64, Math.floor(w / 5.5))));
+    };
+    update(el.clientWidth || 132);
+    if (typeof ResizeObserver !== "undefined") {
+      liveBarsRo = new ResizeObserver((entries) => {
+        update(entries[0]?.contentRect?.width ?? el.clientWidth);
+      });
+      liveBarsRo.observe(el);
+    }
+  }
   const [receiptsByConv, setReceiptsByConv] = createSignal<
     Record<string, ConversationReceiptsResult>
   >({});
@@ -127,6 +180,7 @@ export function App() {
   const locallyTouchedDrafts = new Set<string>();
   const locallyTouchedFailedIds = new Set<string>();
   const lifecycleAbort = new AbortController();
+  const voiceRecorder = new VoiceRecorderController();
   let vfsReady = false;
   let disposed = false;
 
@@ -183,6 +237,26 @@ export function App() {
     const id = activeId();
     if (!id) return [];
     return messagesByConv()[id] || [];
+  });
+  const activeReactionsByMsg = createMemo<Record<string, AggregatedReaction[]>>(() => {
+    const id = activeId();
+    if (!id) return {};
+    return reduceMessageReactions(reactionsByConv()[id] || [], selfHex());
+  });
+  const audioLabels = createMemo<AudioCardLabels>(() => {
+    const d = dict();
+    return {
+      play: d.audioPlay,
+      pause: d.audioPause,
+      rewind: d.audioRewind,
+      forward: d.audioForward,
+      speed: d.audioSpeed,
+      save: d.downloadAttachment,
+      discard: d.audioDiscard,
+      loading: d.audioLoading,
+      loadError: d.audioLoadError,
+      sliderLabel: d.audioSeekSlider,
+    };
   });
   const activeMessageLimit = createMemo(() => {
     const id = activeId();
@@ -400,9 +474,19 @@ export function App() {
     ]);
     if (disposed) return;
     const items = sortMessagesChronologically(Array.isArray(list) ? list : []);
+    const reactionEvents = await listReactionsForMessages(
+      noosalt.vfs,
+      conv,
+      items,
+    ).catch(() => [] as ConversationReactionEvent[]);
+    if (disposed) return;
     setMessagesByConv((prev) => ({
       ...prev,
       [conversationId]: items,
+    }));
+    setReactionsByConv((prev) => ({
+      ...prev,
+      [conversationId]: Array.isArray(reactionEvents) ? reactionEvents : [],
     }));
     const self = selfHex();
     const committedOwnIds = new Set(
@@ -653,7 +737,9 @@ export function App() {
     const prevId = activeId();
     if (prevId && prevId !== convId) {
       flushComposerDraft(prevId);
+      cancelVoiceRecording();
     }
+    setOpenPickerMsgId(null);
     setActiveId(convId);
     setMobilePane("thread");
     try {
@@ -810,6 +896,146 @@ export function App() {
       }),
       true,
     );
+  }
+
+  async function startVoiceRecording() {
+    const conv = activeConv();
+    if (!conv || !canSendInActive() || sending() || recording()) return;
+    setErrorMsg(null);
+    try {
+      await voiceRecorder.start({
+        onTick: (elapsedMs, levels) => {
+          if (disposed) return;
+          setRecordingElapsedMs(elapsedMs);
+          setRecordingLevels(levels);
+        },
+      });
+      if (!disposed) {
+        setRecording(true);
+      }
+    } catch (err) {
+      voiceRecorder.cancel();
+      if (!disposed) {
+        setRecording(false);
+        setErrorMsg(errText(err, dict().micUnavailable));
+      }
+    }
+  }
+
+  function cancelVoiceRecording() {
+    if (!recording() && !voiceRecorder.isRecording()) return;
+    voiceRecorder.cancel();
+    setRecording(false);
+    setRecordingElapsedMs(0);
+    setRecordingLevels([]);
+  }
+
+  async function stopVoiceRecording() {
+    const conv = activeConv();
+    let recorded = null;
+    try {
+      recorded = await voiceRecorder.stop();
+    } catch (err) {
+      if (!disposed) {
+        setErrorMsg(errText(err, dict().micUnavailable));
+      }
+    } finally {
+      if (!disposed) {
+        setRecording(false);
+        setRecordingElapsedMs(0);
+        setRecordingLevels([]);
+      }
+    }
+    if (disposed || !conv || !recorded) return;
+    setConversationDraft(
+      conv.conversationId,
+      (prev) => ({
+        ...prev,
+        attachment: { kind: "ready", file: recorded.file },
+      }),
+      true,
+    );
+    setErrorMsg(null);
+  }
+
+  async function toggleReaction(
+    conv: ConversationSummary,
+    targetMessage: Pick<ConversationMessage, "messageId" | "sentAtMs">,
+    reaction: ReactionToken,
+  ) {
+    if (!canSendInActive()) return;
+    setOpenPickerMsgId(null);
+    const targetMessageId = targetMessage.messageId;
+    const key = reactionTokenKey(reaction);
+    const currentConvEvents = reactionsByConv()[conv.conversationId] || [];
+    const existingOwn = findOwnReactionEvent(
+      currentConvEvents,
+      targetMessageId,
+      key,
+      selfHex(),
+    );
+    const currentList = activeReactionsByMsg()[targetMessageId] || [];
+    const existingAgg = currentList.find((r) => r.key === key);
+    const op = existingAgg?.reactedBySelf ? "remove" : "add";
+    const tempRecordHex = `optimistic_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const optimisticEvent: ConversationReactionEvent = {
+      recordHex: tempRecordHex,
+      targetMessageId,
+      reaction,
+      reactionKey: key,
+      op,
+      authorUserHex: selfHex(),
+      sentAtMs: Date.now(),
+    };
+
+    setReactionsByConv((prev) => ({
+      ...prev,
+      [conv.conversationId]: [
+        ...(prev[conv.conversationId] || []),
+        optimisticEvent,
+      ],
+    }));
+
+    try {
+      const committed = await upsertConversationReaction(
+        noosalt.vfs,
+        conv,
+        {
+          targetMessage,
+          reaction,
+          op,
+          selfUserHex: selfHex(),
+          existingEvent: existingOwn,
+        },
+        { signal: lifecycleAbort.signal },
+      );
+      if (disposed) return;
+      setReactionsByConv((prev) => ({
+        ...prev,
+        [conv.conversationId]: (prev[conv.conversationId] || [])
+          .filter(
+            (ev) =>
+              ev.recordHex !== tempRecordHex &&
+              !(
+                committed.subkeyOwnerHex &&
+                committed.subkeyNonceHex &&
+                ev.subkeyOwnerHex === committed.subkeyOwnerHex &&
+                ev.subkeyNonceHex === committed.subkeyNonceHex &&
+                ev.targetMessageId === committed.targetMessageId
+              ),
+          )
+          .concat(committed),
+      }));
+    } catch (err) {
+      if (disposed) return;
+      setReactionsByConv((prev) => ({
+        ...prev,
+        [conv.conversationId]: (prev[conv.conversationId] || []).filter(
+          (ev) => ev.recordHex !== tempRecordHex,
+        ),
+      }));
+      setErrorMsg(errText(err, dict().actionFailed));
+    }
   }
 
   async function executeSend(
@@ -1044,7 +1270,26 @@ export function App() {
     const handlePageHide = () => {
       flushAllPendingComposerDrafts();
     };
+    const handleDocumentClick = (e: MouseEvent) => {
+      if (!openPickerMsgId()) return;
+      const target = e.target;
+      if (
+        target instanceof Element &&
+        (target.closest(".emoji-popover") ||
+          target.closest("[data-reaction-picker-trigger]"))
+      ) {
+        return;
+      }
+      setOpenPickerMsgId(null);
+    };
+    const handleDocumentKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && openPickerMsgId()) {
+        setOpenPickerMsgId(null);
+      }
+    };
     window.addEventListener("pagehide", handlePageHide);
+    document.addEventListener("click", handleDocumentClick);
+    document.addEventListener("keydown", handleDocumentKeyDown);
 
     noosalt
       .ready()
@@ -1106,9 +1351,14 @@ export function App() {
 
     onCleanup(() => {
       flushAllPendingComposerDrafts();
+      voiceRecorder.cancel();
+      liveBarsRo?.disconnect();
+      liveBarsRo = null;
       disposed = true;
       lifecycleAbort.abort();
       window.removeEventListener("pagehide", handlePageHide);
+      document.removeEventListener("click", handleDocumentClick);
+      document.removeEventListener("keydown", handleDocumentKeyDown);
       if (refreshTimer) clearTimeout(refreshTimer);
       if (typingCleanupTimer) clearInterval(typingCleanupTimer);
       offSpace();
@@ -1123,6 +1373,8 @@ export function App() {
 
   function switchChatSpace(spaceHex: string) {
     if (spaceHex.toLowerCase() === activeSpaceHex().toLowerCase()) return;
+    cancelVoiceRecording();
+    setOpenPickerMsgId(null);
     setSelectedSpaceHex(spaceHex);
     setActiveId(null);
     setConversations([]);
@@ -1499,9 +1751,13 @@ export function App() {
                           Math.abs(next.sentAtMs - msg.sentAtMs) >= 120_000
                         );
                       };
+                      const msgReactions = () =>
+                        activeReactionsByMsg()[msg.messageId] || [];
+                      const isPickerOpen = () =>
+                        openPickerMsgId() === msg.messageId;
                       return (
                         <div
-                          class={`msg-row${isOwn() ? " own" : ""}${isGrouped() ? " grouped" : ""}`}
+                          class={`msg-row${isOwn() ? " own" : ""}${isGrouped() ? " grouped" : ""}${isPickerOpen() ? " picker-open" : ""}`}
                           data-message-id={msg.messageId}
                         >
                           <Show when={!isGrouped()}>
@@ -1514,37 +1770,231 @@ export function App() {
                               <span>{formatMessageTime(msg.sentAtMs)}</span>
                             </div>
                           </Show>
-                          <div class="msg-bubble">
-                            <Show when={msg.body.length > 0}>
-                              <div>{msg.body}</div>
-                            </Show>
-                            <Show when={msg.attachments.length > 0}>
-                              <div class="msg-attachments">
-                                <For each={msg.attachments}>
-                                  {(att) => (
+                          <div class="msg-bubble-wrap">
+                            <Show when={canSendInActive()}>
+                              <div
+                                class="quick-reaction-bar"
+                                role="toolbar"
+                                aria-label={dict().addReaction}
+                              >
+                                <For each={QUICK_REACTION_TOKENS}>
+                                  {(token) => (
                                     <button
                                       type="button"
-                                      class="att-chip"
-                                      title={dict().downloadAttachment}
+                                      class="quick-emoji-btn"
+                                      data-testid={`quick-react-${token.value}`}
+                                      title={token.value}
+                                      aria-label={token.value}
                                       onClick={() => {
-                                        saveAttachment(
-                                          att.path,
-                                          att.name,
-                                          att.size,
+                                        toggleReaction(
+                                          conv(),
+                                          msg,
+                                          token,
                                         ).catch(() => {});
                                       }}
                                     >
-                                      <span class="att-name">{att.name}</span>
-                                      <span class="att-size">
-                                        {formatByteSize(att.size)} ·{" "}
-                                        {dict().downloadAttachment}
-                                      </span>
+                                      {token.value}
                                     </button>
                                   )}
                                 </For>
+                                <span class="quick-divider" aria-hidden="true" />
+                                <button
+                                  type="button"
+                                  class="quick-emoji-btn"
+                                  data-reaction-picker-trigger="true"
+                                  data-testid="open-reaction-picker-btn"
+                                  title={dict().moreReactions}
+                                  aria-label={dict().moreReactions}
+                                  aria-expanded={isPickerOpen()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setOpenPickerMsgId((cur) =>
+                                      cur === msg.messageId ? null : msg.messageId,
+                                    );
+                                  }}
+                                >
+                                  <svg
+                                    width="14"
+                                    height="14"
+                                    viewBox="0 0 24 24"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    stroke-width="2.1"
+                                    stroke-linecap="round"
+                                    stroke-linejoin="round"
+                                  >
+                                    <circle cx="12" cy="12" r="9" />
+                                    <path d="M8 14s1.5 2 4 2 4-2 4-2" />
+                                    <line x1="9" y1="9" x2="9.01" y2="9" />
+                                    <line x1="15" y1="9" x2="15.01" y2="9" />
+                                  </svg>
+                                </button>
                               </div>
+                              <Show when={isPickerOpen()}>
+                                <div
+                                  class="emoji-popover"
+                                  data-testid="reaction-emoji-popover"
+                                  role="dialog"
+                                  aria-label={dict().chooseReaction}
+                                >
+                                  <div class="emoji-popover-label">
+                                    {dict().chooseReaction}
+                                  </div>
+                                  <div class="emoji-grid">
+                                    <For each={PICKER_REACTION_TOKENS}>
+                                      {(token) => (
+                                        <button
+                                          type="button"
+                                          class="emoji-cell"
+                                          data-testid={`picker-react-${token.value}`}
+                                          onClick={() => {
+                                            toggleReaction(
+                                              conv(),
+                                              msg,
+                                              token,
+                                            ).catch(() => {});
+                                          }}
+                                        >
+                                          {token.value}
+                                        </button>
+                                      )}
+                                    </For>
+                                  </div>
+                                </div>
+                              </Show>
                             </Show>
+
+                            <div
+                              class={`msg-bubble${msg.attachments.some((a) => isAudioFileName(a.name)) ? " has-audio" : ""}`}
+                            >
+                              <Show when={msg.body.length > 0}>
+                                <div>{msg.body}</div>
+                              </Show>
+                              <Show when={msg.attachments.length > 0}>
+                                <div class="msg-attachments">
+                                  <For each={msg.attachments}>
+                                    {(att) => (
+                                      <Show
+                                        when={isAudioFileName(att.name)}
+                                        fallback={
+                                          <button
+                                            type="button"
+                                            class="att-chip"
+                                            title={dict().downloadAttachment}
+                                            onClick={() => {
+                                              saveAttachment(
+                                                att.path,
+                                                att.name,
+                                                att.size,
+                                              ).catch(() => {});
+                                            }}
+                                          >
+                                            <span class="att-name">{att.name}</span>
+                                            <span class="att-size">
+                                              {formatByteSize(att.size)} ·{" "}
+                                              {dict().downloadAttachment}
+                                            </span>
+                                          </button>
+                                        }
+                                      >
+                                        <AudioCard
+                                          fileName={att.name}
+                                          sizeBytes={att.size}
+                                          initialMeta={att.audioMeta}
+                                          loadBytes={() =>
+                                            streamReadAttachmentBytes(
+                                              noosalt.vfs,
+                                              {
+                                                path: att.path,
+                                                conversationRootPath: conv().rootPath,
+                                              },
+                                              { signal: lifecycleAbort.signal },
+                                            )
+                                          }
+                                          onSave={() => {
+                                            saveAttachment(
+                                              att.path,
+                                              att.name,
+                                              att.size,
+                                            ).catch(() => {});
+                                          }}
+                                          labels={audioLabels()}
+                                        />
+                                      </Show>
+                                    )}
+                                  </For>
+                                </div>
+                              </Show>
+                            </div>
                           </div>
+
+                          <Show when={msgReactions().length > 0}>
+                            <div
+                              class="reactions-row"
+                              data-testid="message-reactions-row"
+                            >
+                              <For each={msgReactions()}>
+                                {(item) => {
+                                  const label = () =>
+                                    reactionDisplayLabel(item.reaction);
+                                  return (
+                                    <button
+                                      type="button"
+                                      class={`reaction-pill${item.reactedBySelf ? " reacted" : ""}`}
+                                      data-testid={`reaction-pill-${label()}`}
+                                      aria-pressed={item.reactedBySelf}
+                                      disabled={!canSendInActive()}
+                                      title={
+                                        item.reactedBySelf
+                                          ? dict().reactionReactedHint
+                                          : dict().reactionAddHint
+                                      }
+                                      onClick={() => {
+                                        toggleReaction(
+                                          conv(),
+                                          msg,
+                                          item.reaction,
+                                        ).catch(() => {});
+                                      }}
+                                    >
+                                      <span>{label()}</span>
+                                      <span class="reaction-count">
+                                        {item.count}
+                                      </span>
+                                    </button>
+                                  );
+                                }}
+                              </For>
+                              <Show when={canSendInActive()}>
+                                <button
+                                  type="button"
+                                  class="reaction-add-pill"
+                                  data-reaction-picker-trigger="true"
+                                  title={dict().addReaction}
+                                  aria-label={dict().addReaction}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setOpenPickerMsgId((cur) =>
+                                      cur === msg.messageId ? null : msg.messageId,
+                                    );
+                                  }}
+                                >
+                                  <svg
+                                    width="12"
+                                    height="12"
+                                    viewBox="0 0 24 24"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    stroke-width="2.4"
+                                    stroke-linecap="round"
+                                  >
+                                    <line x1="12" y1="5" x2="12" y2="19" />
+                                    <line x1="5" y1="12" x2="19" y2="12" />
+                                  </svg>
+                                </button>
+                              </Show>
+                            </div>
+                          </Show>
                           <Show when={isOwn() && isLastInGroup()}>
                             {(() => {
                               const status = () =>
@@ -1666,91 +2116,217 @@ export function App() {
                 </Show>
                 <Show when={pendingAttachment()}>
                   {(att) => (
-                    <div class="pending-att-bar">
-                      <span class="ns-pill ns-pill-primary">
-                        {att().name} · {formatByteSize(att().bytes.byteLength)}
-                      </span>
-                      <button
-                        type="button"
-                        class="ns-btn ns-btn-text"
-                        onClick={clearActivePendingAttachment}
-                      >
-                        {dict().removeAttachment}
-                      </button>
-                    </div>
+                    <Show
+                      when={isAudioFileName(att().name)}
+                      fallback={
+                        <div class="pending-att-bar">
+                          <span class="ns-pill ns-pill-primary">
+                            {att().name} · {formatByteSize(att().bytes.byteLength)}
+                          </span>
+                          <button
+                            type="button"
+                            class="ns-btn ns-btn-text"
+                            onClick={clearActivePendingAttachment}
+                          >
+                            {dict().removeAttachment}
+                          </button>
+                        </div>
+                      }
+                    >
+                      <div class="voice-preview-tray" data-testid="voice-preview-tray">
+                        <div class="voice-preview-label">
+                          <span>
+                            {isVoiceMessageFileName(att().name)
+                              ? dict().voicePreviewLabel
+                              : dict().audioPreviewLabel}
+                          </span>
+                          <Show when={att().name.toLowerCase().endsWith(".wav")}>
+                            <span class="ns-mono">{dict().voiceFormatTag}</span>
+                          </Show>
+                        </div>
+                        <AudioCard
+                          fileName={att().name}
+                          sizeBytes={att().bytes.byteLength}
+                          inlineBytes={att().bytes}
+                          previewMode={true}
+                          onDiscard={clearActivePendingAttachment}
+                          labels={audioLabels()}
+                        />
+                      </div>
+                    </Show>
                   )}
                 </Show>
-                <div class="composer-bar">
-                  <button
-                    type="button"
-                    class="ns-icon-btn"
-                    id="attachBtn"
-                    title={dict().attachFile}
-                    aria-label={dict().attachFile}
-                    disabled={!canSendInActive() || sending()}
-                    onClick={() => {
-                      pickAttachment().catch(() => {});
-                    }}
+                <Show
+                  when={recording()}
+                  fallback={
+                    <div class="composer-bar">
+                      <button
+                        type="button"
+                        class="ns-icon-btn"
+                        id="attachBtn"
+                        title={dict().attachFile}
+                        aria-label={dict().attachFile}
+                        disabled={!canSendInActive() || sending()}
+                        onClick={() => {
+                          pickAttachment().catch(() => {});
+                        }}
+                      >
+                        <svg
+                          width="18"
+                          height="18"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        >
+                          <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                        </svg>
+                      </button>
+                      <textarea
+                        id="composerInput"
+                        class="composer-input"
+                        rows={1}
+                        placeholder={dict().composerPlaceholder}
+                        disabled={!canSendInActive() || sending()}
+                        value={composerText()}
+                        onInput={(e) => handleComposerInput(e.currentTarget.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.shiftKey) {
+                            e.preventDefault();
+                            submitComposer().catch(() => {});
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        class="ns-icon-btn composer-mic-btn"
+                        id="recordVoiceBtn"
+                        data-testid="record-voice-btn"
+                        title={dict().recordVoice}
+                        aria-label={dict().recordVoice}
+                        disabled={!canSendInActive() || sending()}
+                        onClick={() => {
+                          startVoiceRecording().catch(() => {});
+                        }}
+                      >
+                        <svg
+                          width="17"
+                          height="17"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        >
+                          <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                          <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                          <line x1="12" x2="12" y1="19" y2="22" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        class="composer-send-btn"
+                        id="sendBtn"
+                        title={sending() ? dict().sending : dict().send}
+                        aria-label={sending() ? dict().sending : dict().send}
+                        disabled={
+                          !canSendInActive() ||
+                          sending() ||
+                          (!composerText().trim() && !pendingAttachment())
+                        }
+                        onClick={() => {
+                          submitComposer().catch(() => {});
+                        }}
+                      >
+                        <svg
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2.3"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="M12 19V5" />
+                          <path d="m5 12 7-7 7 7" />
+                        </svg>
+                      </button>
+                    </div>
+                  }
+                >
+                  <div
+                    class="composer-bar recording"
+                    data-testid="voice-recording-bar"
                   >
-                    <svg
-                      width="18"
-                      height="18"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
+                    <button
+                      type="button"
+                      class="ns-icon-btn"
+                      data-testid="cancel-recording-btn"
+                      title={dict().cancelRecording}
+                      aria-label={dict().cancelRecording}
+                      onClick={cancelVoiceRecording}
                     >
-                      <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-                    </svg>
-                  </button>
-                  <textarea
-                    id="composerInput"
-                    class="composer-input"
-                    rows={1}
-                    placeholder={dict().composerPlaceholder}
-                    disabled={!canSendInActive() || sending()}
-                    value={composerText()}
-                    onInput={(e) => handleComposerInput(e.currentTarget.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey) {
-                        e.preventDefault();
-                        submitComposer().catch(() => {});
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    class="composer-send-btn"
-                    id="sendBtn"
-                    title={sending() ? dict().sending : dict().send}
-                    aria-label={sending() ? dict().sending : dict().send}
-                    disabled={
-                      !canSendInActive() ||
-                      sending() ||
-                      (!composerText().trim() && !pendingAttachment())
-                    }
-                    onClick={() => {
-                      submitComposer().catch(() => {});
-                    }}
-                  >
-                    <svg
-                      width="16"
-                      height="16"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2.3"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      aria-hidden="true"
+                      <svg
+                        width="17"
+                        height="17"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2.2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <line x1="18" y1="6" x2="6" y2="18" />
+                        <line x1="6" y1="6" x2="18" y2="18" />
+                      </svg>
+                    </button>
+                    <div class="rec-live-wrap">
+                      <span class="rec-dot" aria-hidden="true" />
+                      <span class="rec-timer" data-testid="recording-timer">
+                        {formatAudioDuration(recordingElapsedMs() / 1000)}
+                      </span>
+                      <div
+                        class="rec-live-bars"
+                        ref={attachLiveBarsObserver}
+                        aria-hidden="true"
+                      >
+                        <For each={visibleRecordingLevels()}>
+                          {(lvl) => (
+                            <div
+                              class="rec-live-bar"
+                              style={{ height: `${Math.round(lvl * 100)}%` }}
+                            />
+                          )}
+                        </For>
+                      </div>
+                      <span class="rec-format-tag">{dict().voiceFormatTag}</span>
+                    </div>
+                    <button
+                      type="button"
+                      class="composer-stop-btn"
+                      data-testid="stop-recording-btn"
+                      title={dict().stopRecording}
+                      aria-label={dict().stopRecording}
+                      onClick={() => {
+                        stopVoiceRecording().catch(() => {});
+                      }}
                     >
-                      <path d="M12 19V5" />
-                      <path d="m5 12 7-7 7 7" />
-                    </svg>
-                  </button>
-                </div>
+                      <svg
+                        width="13"
+                        height="13"
+                        viewBox="0 0 24 24"
+                        fill="currentColor"
+                      >
+                        <rect x="5" y="5" width="14" height="14" rx="2.5" />
+                      </svg>
+                    </button>
+                  </div>
+                </Show>
               </div>
             </>
           )}

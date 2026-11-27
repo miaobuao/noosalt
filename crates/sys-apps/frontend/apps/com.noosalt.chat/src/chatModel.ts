@@ -1,6 +1,74 @@
+import type { ConversationAudioMeta } from "./audioCodec.ts";
+
 export type ConversationKind = "SpaceChannel" | "Dm" | "PrivateGroup";
 export type ConversationDeliveryStatus = "Pending" | "CustodianStored" | "Delivered";
 export type EffectiveMessageDeliveryStatus = ConversationDeliveryStatus | "Read";
+
+export type ReactionOp = "add" | "remove";
+
+export interface UnicodeReactionToken {
+  kind: "unicode";
+  value: string;
+}
+
+export interface CustomReactionToken {
+  kind: "custom";
+  id: string;
+  label?: string;
+  assetPath?: string;
+}
+
+/**
+ * Extensible discriminated union for message reactions:
+ * - `unicode`: standard Unicode emoji glyph
+ * - `custom`: Space-scoped custom emoji / sticker asset referenced by stable id
+ */
+export type ReactionToken = UnicodeReactionToken | CustomReactionToken;
+
+export interface ConversationReactionEvent {
+  recordHex: string;
+  targetMessageId: string;
+  reaction: ReactionToken;
+  reactionKey: string;
+  op: ReactionOp;
+  authorUserHex: string;
+  sentAtMs: number;
+  subkeyOwnerHex?: string;
+  subkeyNonceHex?: string;
+  activeRecordHexes?: string[];
+}
+
+export interface AggregatedReaction {
+  key: string;
+  reaction: ReactionToken;
+  count: number;
+  reactedBySelf: boolean;
+  authors: string[];
+  firstOrder: number;
+}
+
+export const QUICK_REACTION_TOKENS: readonly UnicodeReactionToken[] = [
+  { kind: "unicode", value: "👍" },
+  { kind: "unicode", value: "❤️" },
+  { kind: "unicode", value: "🔥" },
+  { kind: "unicode", value: "😂" },
+  { kind: "unicode", value: "👀" },
+];
+
+export const PICKER_REACTION_TOKENS: readonly UnicodeReactionToken[] = [
+  { kind: "unicode", value: "👍" },
+  { kind: "unicode", value: "❤️" },
+  { kind: "unicode", value: "🔥" },
+  { kind: "unicode", value: "🎉" },
+  { kind: "unicode", value: "🚀" },
+  { kind: "unicode", value: "✨" },
+  { kind: "unicode", value: "😂" },
+  { kind: "unicode", value: "😮" },
+  { kind: "unicode", value: "🤔" },
+  { kind: "unicode", value: "👀" },
+  { kind: "unicode", value: "✅" },
+  { kind: "unicode", value: "🎵" },
+];
 
 export interface ConversationReceiptWatermark {
   userHex: string;
@@ -17,6 +85,7 @@ export interface ConversationAttachmentRef {
   name: string;
   path: string;
   size: number;
+  audioMeta?: ConversationAudioMeta;
 }
 
 interface ConversationSummaryBase {
@@ -305,4 +374,228 @@ export function findLatestPeerMessage(
     }
   }
   return latest;
+}
+
+const CUSTOM_REACTION_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
+const SHARD_MESSAGE_ID_RE = /^[a-zA-Z0-9._-]{1,96}$/;
+
+export function formatReactionMonthBucket(sentAtMs: number): string {
+  if (!Number.isFinite(sentAtMs) || sentAtMs <= 0) {
+    return "0000-00";
+  }
+  const d = new Date(sentAtMs);
+  const year = d.getUTCFullYear();
+  const month = d.getUTCMonth() + 1;
+  if (!Number.isFinite(year) || year < 1970 || year > 9999) {
+    return "0000-00";
+  }
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}`;
+}
+
+export function sanitizeReactionShardMessageId(messageId: string): string | null {
+  const clean = String(messageId || "").trim();
+  if (!clean || clean === "." || clean === "..") return null;
+  if (!SHARD_MESSAGE_ID_RE.test(clean)) return null;
+  return clean;
+}
+
+export function reactionShardDir(
+  conversationRootPath: string,
+  sentAtMs: number,
+): string {
+  const root = conversationRootPath.trim().replace(/\/+$/, "");
+  return `${root}/reactions/${formatReactionMonthBucket(sentAtMs)}`;
+}
+
+export function reactionShardPath(
+  conversationRootPath: string,
+  sentAtMs: number,
+  messageId: string,
+): string | null {
+  const safeId = sanitizeReactionShardMessageId(messageId);
+  if (!safeId) return null;
+  return `${reactionShardDir(conversationRootPath, sentAtMs)}/${safeId}`;
+}
+
+export function findOwnReactionEvent(
+  events: ConversationReactionEvent[],
+  targetMessageId: string,
+  reactionKey: string,
+  selfUserHex: string,
+): ConversationReactionEvent | null {
+  const self = selfUserHex.trim().toLowerCase();
+  if (!self || !targetMessageId || !reactionKey) return null;
+  let best: ConversationReactionEvent | null = null;
+  for (const ev of events) {
+    if (
+      ev.targetMessageId !== targetMessageId ||
+      ev.reactionKey !== reactionKey ||
+      ev.authorUserHex.trim().toLowerCase() !== self ||
+      !ev.subkeyOwnerHex ||
+      !ev.subkeyNonceHex ||
+      !Array.isArray(ev.activeRecordHexes) ||
+      ev.activeRecordHexes.length === 0
+    ) {
+      continue;
+    }
+    if (
+      !best ||
+      ev.sentAtMs > best.sentAtMs ||
+      (ev.sentAtMs === best.sentAtMs && ev.recordHex > best.recordHex)
+    ) {
+      best = ev;
+    }
+  }
+  return best;
+}
+
+export function sanitizeUnicodeReactionValue(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 32) return null;
+  if (/[\s\r\n\t\0]/.test(trimmed)) return null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return null;
+  }
+  return trimmed;
+}
+
+function isSafeCustomReactionAssetPath(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (
+    !trimmed.startsWith("/") ||
+    trimmed.length > 256 ||
+    trimmed.includes("\\") ||
+    trimmed.includes("\0") ||
+    trimmed.includes("//")
+  ) {
+    return false;
+  }
+  return !trimmed.split("/").some((seg) => seg === "." || seg === "..");
+}
+
+export function sanitizeReactionToken(raw: unknown): ReactionToken | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.kind === "unicode") {
+    const value = sanitizeUnicodeReactionValue(obj.value);
+    return value ? { kind: "unicode", value } : null;
+  }
+  if (obj.kind === "custom") {
+    const id = typeof obj.id === "string" ? obj.id.trim() : "";
+    if (!CUSTOM_REACTION_ID_RE.test(id)) return null;
+    const rawLabel = typeof obj.label === "string" ? obj.label.trim() : "";
+    const label =
+      rawLabel.length > 0 && rawLabel.length <= 48 && !/[\r\n\0]/.test(rawLabel)
+        ? rawLabel
+        : undefined;
+    const assetPath = isSafeCustomReactionAssetPath(obj.assetPath)
+      ? obj.assetPath.trim()
+      : undefined;
+    return {
+      kind: "custom",
+      id,
+      ...(label ? { label } : {}),
+      ...(assetPath ? { assetPath } : {}),
+    };
+  }
+  return null;
+}
+
+export function reactionTokenKey(token: ReactionToken): string {
+  return token.kind === "unicode" ? `u:${token.value}` : `c:${token.id}`;
+}
+
+export function reactionDisplayLabel(token: ReactionToken): string {
+  if (token.kind === "unicode") return token.value;
+  return token.label || `:${token.id}:`;
+}
+
+/**
+ * Deterministic LWW reducer for append-only reaction events, keyed strictly by
+ * `(targetMessageId, signedAuthorUserHex, reactionKey)` so out-of-order decentralized
+ * sync always converges to the exact same reaction counts and user state across
+ * both Unicode and custom reactions.
+ */
+export function reduceMessageReactions(
+  events: ConversationReactionEvent[],
+  selfUserHex: string,
+): Record<string, AggregatedReaction[]> {
+  const self = selfUserHex.trim().toLowerCase();
+  const latestByTriple = new Map<string, ConversationReactionEvent>();
+
+  for (const ev of events) {
+    if (!ev || typeof ev.targetMessageId !== "string" || !ev.targetMessageId) continue;
+    const reaction = sanitizeReactionToken(ev.reaction);
+    const author = String(ev.authorUserHex || "").trim().toLowerCase();
+    if (!reaction || !author || (ev.op !== "add" && ev.op !== "remove")) continue;
+
+    const rKey = reactionTokenKey(reaction);
+    const key = `${ev.targetMessageId}\u0000${author}\u0000${rKey}`;
+    const prev = latestByTriple.get(key);
+    if (
+      !prev ||
+      ev.sentAtMs > prev.sentAtMs ||
+      (ev.sentAtMs === prev.sentAtMs && ev.recordHex > prev.recordHex)
+    ) {
+      latestByTriple.set(key, {
+        ...ev,
+        reaction,
+        reactionKey: rKey,
+        authorUserHex: author,
+      });
+    }
+  }
+
+  const byMsg = new Map<
+    string,
+    Map<string, { reaction: ReactionToken; authors: Set<string>; firstOrder: number }>
+  >();
+
+  for (const ev of latestByTriple.values()) {
+    if (ev.op !== "add") continue;
+    let tokenMap = byMsg.get(ev.targetMessageId);
+    if (!tokenMap) {
+      tokenMap = new Map();
+      byMsg.set(ev.targetMessageId, tokenMap);
+    }
+    let bucket = tokenMap.get(ev.reactionKey);
+    if (!bucket) {
+      bucket = {
+        reaction: ev.reaction,
+        authors: new Set(),
+        firstOrder: ev.sentAtMs,
+      };
+      tokenMap.set(ev.reactionKey, bucket);
+    } else if (ev.sentAtMs < bucket.firstOrder) {
+      bucket.firstOrder = ev.sentAtMs;
+      bucket.reaction = ev.reaction;
+    }
+    bucket.authors.add(ev.authorUserHex);
+  }
+
+  const out: Record<string, AggregatedReaction[]> = {};
+  for (const [msgId, tokenMap] of byMsg.entries()) {
+    const items: AggregatedReaction[] = [];
+    for (const [rKey, bucket] of tokenMap.entries()) {
+      const authors = Array.from(bucket.authors).sort();
+      items.push({
+        key: rKey,
+        reaction: bucket.reaction,
+        count: authors.length,
+        reactedBySelf: Boolean(self) && bucket.authors.has(self),
+        authors,
+        firstOrder: bucket.firstOrder,
+      });
+    }
+    items.sort(
+      (a, b) =>
+        a.firstOrder - b.firstOrder ||
+        (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+    );
+    out[msgId] = items;
+  }
+  return out;
 }

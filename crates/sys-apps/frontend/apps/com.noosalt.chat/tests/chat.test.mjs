@@ -7,13 +7,19 @@ import {
   clampMessageLimit,
   findExistingUnblockedDm,
   findLatestPeerMessage,
+  findOwnReactionEvent,
   formatByteSize,
+  formatReactionMonthBucket,
   generateClientMessageId,
   groupConversations,
   mergeConversationMessage,
   pruneExpiredTyping,
+  reactionShardPath,
+  reduceMessageReactions,
+  reactionTokenKey,
   resolveConversationDisplayTitle,
   resolveEffectiveDeliveryStatus,
+  sanitizeReactionToken,
   shortHex,
   slugifyChannelName,
   sortMessagesChronologically,
@@ -24,10 +30,28 @@ import {
   createSpaceChannel,
   listAllConversations,
   listConversationMessages,
+  listReactionsForMessages,
   readConversationReceipts,
+  upsertConversationReaction,
   writeConversationReadReceipt,
 } from "../src/chatStore.ts";
-import { streamSaveAttachment, streamUploadAttachment } from "../src/chatTransfer.ts";
+import {
+  streamReadAttachmentBytes,
+  streamSaveAttachment,
+  streamUploadAttachment,
+} from "../src/chatTransfer.ts";
+import {
+  audioMimeTypeForName,
+  downsamplePcm,
+  encodePcm16Wav,
+  formatAudioDuration,
+  formatVoiceFileName,
+  isAudioFileName,
+  isVoiceMessageFileName,
+  parseWavMeta,
+  sanitizeAudioMeta,
+  synthesizeToneWav,
+} from "../src/audioCodec.ts";
 import {
   DRAFTS_DIR,
   commitOutgoingSendIntent,
@@ -304,6 +328,43 @@ function createMemoryChatVfs(authorUserHex = "aa".repeat(32)) {
       };
       list.push(ev);
       return ev;
+    },
+    async mutateLog(path, ownerHex, nonceHex, parentRecordHexes, op) {
+      const list = logs.get(path);
+      if (!list) throw new Error(`NotFound: ${path}`);
+      const idx = list.findIndex(
+        (e) => e.subkeyOwnerHex === ownerHex && e.subkeyNonceHex === nonceHex,
+      );
+      if (idx === -1) throw new Error(`NotFound: subkey ${ownerHex}/${nonceHex}`);
+      const existing = list[idx];
+      const expectedParents = new Set(existing.activeRecordHexes);
+      const stale =
+        parentRecordHexes.length !== expectedParents.size ||
+        parentRecordHexes.some((p) => !expectedParents.has(p));
+      if (stale) {
+        const err = new Error("Conflict: stale parent tips");
+        err.code = "Conflict";
+        throw err;
+      }
+      const newRecordHex = String(++seq).padStart(64, "b");
+      if (op.kind === "Redact") {
+        list[idx] = {
+          ...existing,
+          latestRecordHex: newRecordHex,
+          activeRecordHexes: [newRecordHex],
+          body: new Uint8Array(0),
+          redacted: true,
+        };
+      } else {
+        list[idx] = {
+          ...existing,
+          latestRecordHex: newRecordHex,
+          activeRecordHexes: [newRecordHex],
+          body: typeof op.body === "string" ? encoder.encode(op.body) : new Uint8Array(op.body),
+          redacted: false,
+        };
+      }
+      return newRecordHex;
     },
     async readLog(path, opts = {}) {
       const list = logs.get(path) ?? [];
@@ -1043,4 +1104,264 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
   });
   assert.equal(convs.find((c) => c.domainHex === groupHex)?.kind, "PrivateGroup");
   assert.equal(convs.find((c) => c.domainHex === dmHex)?.kind, "Dm");
+});
+
+test("audioCodec encodes valid PCM16 WAV, downsamples cleanly, and parses duration & waveform peaks", () => {
+  assert.equal(isAudioFileName("voice-20261127-111200.wav"), true);
+  assert.equal(isAudioFileName("track.MP3"), true);
+  assert.equal(isAudioFileName("clip.ogg"), true);
+  assert.equal(isAudioFileName("notes.md"), false);
+  assert.equal(isVoiceMessageFileName("voice-20261127-111200.wav"), true);
+  assert.equal(isVoiceMessageFileName("music.wav"), false);
+  assert.equal(audioMimeTypeForName("clip.wav"), "audio/wav");
+  assert.equal(audioMimeTypeForName("clip.mp3"), "audio/mpeg");
+  assert.equal(formatAudioDuration(0), "0:00");
+  assert.equal(formatAudioDuration(65.8), "1:05");
+  assert.match(formatVoiceFileName(new Date(2026, 10, 27, 11, 16, 5)), /^voice-20261127-111605\.wav$/);
+
+  // Downsample 48kHz -> 16kHz preserves length ratio and bounds
+  const hiRate = new Float32Array(4800);
+  for (let i = 0; i < hiRate.length; i += 1) {
+    hiRate[i] = Math.sin((2 * Math.PI * 440 * i) / 48000) * 0.6;
+  }
+  const loRate = downsamplePcm(hiRate, 48000, 16000);
+  assert.equal(loRate.length, 1600);
+
+  const wavBytes = synthesizeToneWav(1.5, 16000, 440);
+  assert.equal(wavBytes.byteLength, 44 + 24000 * 2);
+  const parsed = parseWavMeta(wavBytes, 48);
+  assert.ok(parsed);
+  assert.equal(parsed.sampleRate, 16000);
+  assert.equal(parsed.channels, 1);
+  assert.equal(parsed.bitsPerSample, 16);
+  assert.equal(parsed.durationMs, 1500);
+  assert.equal(parsed.peaks.length, 48);
+  assert.ok(parsed.peaks.every((p) => p >= 0.18 && p <= 1));
+  assert.ok(Math.max(...parsed.peaks) > 0.7);
+
+  // Reject malformed / non-WAV buffers cleanly
+  assert.equal(parseWavMeta(new Uint8Array([1, 2, 3, 4])), null);
+  assert.equal(parseWavMeta(new Uint8Array(64)), null);
+  assert.equal(sanitizeAudioMeta({ durationMs: -1, peaks: [0.5] }), undefined);
+  assert.deepEqual(sanitizeAudioMeta({ durationMs: 2500.4, peaks: [0.1, 0.9, 2] }), {
+    durationMs: 2500,
+    peaks: [0.15, 0.9, 1],
+  });
+
+  // Empty WAV encodes cleanly with valid 44-byte header
+  const emptyWav = encodePcm16Wav(new Float32Array(0), 16000);
+  assert.equal(emptyWav.byteLength, 44);
+  assert.equal(parseWavMeta(emptyWav)?.durationMs, 0);
+});
+
+test("sharded reactions AppendLog uses two-level month/message shards, mutateLog in-place upsert, and LWW convergence", async () => {
+  const alice = "aa".repeat(32);
+  const bob = "bb".repeat(32);
+  const vfs = createMemoryChatVfs(alice);
+  const conv = {
+    conversationId: "channel:general",
+    kind: "SpaceChannel",
+    parentSpaceHex: "11".repeat(32),
+    rootPath: "/data/channels/general",
+    title: "#general",
+    participantUserHexes: [alice, bob],
+    createdAtMs: 1,
+  };
+  await vfs.mkdir("/data/channels/general");
+
+  const oldMsg = { messageId: "m_old_2023", sentAtMs: Date.UTC(2023, 4, 15, 10, 0, 0) };
+  const newMsg = { messageId: "m_new_2026", sentAtMs: Date.UTC(2026, 10, 27, 4, 0, 0) };
+  assert.equal(formatReactionMonthBucket(oldMsg.sentAtMs), "2023-05");
+  assert.equal(
+    reactionShardPath(conv.rootPath, oldMsg.sentAtMs, oldMsg.messageId),
+    "/data/channels/general/reactions/2023-05/m_old_2023",
+  );
+  assert.equal(reactionShardPath(conv.rootPath, oldMsg.sentAtMs, "../escape"), null);
+
+  // Missing reactions shards return empty array without creating dirs
+  assert.deepEqual(await listReactionsForMessages(vfs, conv, [oldMsg, newMsg]), []);
+
+  // Upsert unicode and custom reactions on separate month shards
+  const thumbsUp = { kind: "unicode", value: "👍" };
+  const fire = { kind: "unicode", value: "🔥" };
+  const customParrot = {
+    kind: "custom",
+    id: "party-parrot",
+    label: ":party-parrot:",
+    assetPath: "/spaces/1111/emojis/party-parrot.webp",
+  };
+  const r1 = await upsertConversationReaction(vfs, conv, {
+    targetMessage: oldMsg,
+    reaction: thumbsUp,
+    op: "add",
+    selfUserHex: alice,
+  });
+  const r2 = await upsertConversationReaction(vfs, conv, {
+    targetMessage: oldMsg,
+    reaction: customParrot,
+    op: "add",
+    selfUserHex: alice,
+  });
+  assert.equal(r1.authorUserHex, alice);
+  assert.equal(r1.reactionKey, "u:👍");
+  assert.equal(r2.reactionKey, "c:party-parrot");
+  assert.deepEqual(r2.reaction, customParrot);
+
+  // Repeatedly toggling Alice's 👍 on oldMsg mutates the EXACT same subkey in-place (zero log bloat!)
+  const r1Removed = await upsertConversationReaction(vfs, conv, {
+    targetMessage: oldMsg,
+    reaction: thumbsUp,
+    op: "remove",
+    selfUserHex: alice,
+    existingEvent: r1,
+  });
+  assert.equal(r1Removed.subkeyNonceHex, r1.subkeyNonceHex);
+  const r1ReAdded = await upsertConversationReaction(vfs, conv, {
+    targetMessage: oldMsg,
+    reaction: thumbsUp,
+    op: "add",
+    selfUserHex: alice,
+    existingEvent: r1Removed,
+  });
+  assert.equal(r1ReAdded.subkeyNonceHex, r1.subkeyNonceHex);
+
+  // Even a stale-parent Conflict on mutateLog auto-refreshes and retries cleanly in-place!
+  const r1Recovered = await upsertConversationReaction(vfs, conv, {
+    targetMessage: oldMsg,
+    reaction: thumbsUp,
+    op: "add",
+    selfUserHex: alice,
+    existingEvent: { ...r1, activeRecordHexes: ["stale_parent_hex"] },
+  });
+  assert.equal(r1Recovered.subkeyNonceHex, r1.subkeyNonceHex);
+
+  const oldShardLog = vfs.logs.get("/data/channels/general/reactions/2023-05/m_old_2023");
+  assert.equal(
+    oldShardLog?.length,
+    2,
+    "Repeated toggles must mutate in place so only 2 subkeys (👍 + custom) exist in shard",
+  );
+
+  // High-volume reactions on newMsg (2026-11) NEVER evict oldMsg (2023-05) reactions!
+  await upsertConversationReaction(vfs, conv, {
+    targetMessage: newMsg,
+    reaction: fire,
+    op: "add",
+    selfUserHex: alice,
+  });
+  const oldLoaded = await listReactionsForMessages(vfs, conv, [oldMsg]);
+  assert.equal(oldLoaded.length, 2);
+  assert.ok(findOwnReactionEvent(oldLoaded, oldMsg.messageId, "u:👍", alice));
+
+  const bothLoaded = await listReactionsForMessages(vfs, conv, [oldMsg, newMsg]);
+  assert.equal(bothLoaded.length, 3);
+
+  // Out-of-order LWW convergence & tie-break across unicode + custom tokens
+  const events = [
+    { recordHex: "02", targetMessageId: "m1", reaction: thumbsUp, reactionKey: reactionTokenKey(thumbsUp), op: "remove", authorUserHex: alice, sentAtMs: 200 },
+    { recordHex: "01", targetMessageId: "m1", reaction: thumbsUp, reactionKey: reactionTokenKey(thumbsUp), op: "add", authorUserHex: alice, sentAtMs: 100 },
+    { recordHex: "03", targetMessageId: "m1", reaction: thumbsUp, reactionKey: reactionTokenKey(thumbsUp), op: "add", authorUserHex: bob, sentAtMs: 150 },
+    { recordHex: "04", targetMessageId: "m1", reaction: thumbsUp, reactionKey: reactionTokenKey(thumbsUp), op: "add", authorUserHex: alice, sentAtMs: 300 },
+    { recordHex: "05", targetMessageId: "m1", reaction: fire, reactionKey: reactionTokenKey(fire), op: "add", authorUserHex: bob, sentAtMs: 120 },
+    { recordHex: "06", targetMessageId: "m1", reaction: fire, reactionKey: reactionTokenKey(fire), op: "remove", authorUserHex: bob, sentAtMs: 130 },
+    { recordHex: "07", targetMessageId: "m1", reaction: customParrot, reactionKey: reactionTokenKey(customParrot), op: "add", authorUserHex: bob, sentAtMs: 250 },
+  ];
+  const reducedA = reduceMessageReactions(events, alice);
+  const reducedB = reduceMessageReactions([...events].reverse(), alice);
+  assert.deepEqual(reducedA, reducedB);
+  assert.equal(reducedA.m1?.length, 2);
+  assert.equal(reducedA.m1?.[0]?.key, "u:👍");
+  assert.equal(reducedA.m1?.[0]?.count, 2);
+  assert.equal(reducedA.m1?.[0]?.reactedBySelf, true);
+  assert.deepEqual(reducedA.m1?.[0]?.authors, [alice, bob]);
+  assert.equal(reducedA.m1?.[1]?.key, "c:party-parrot");
+  assert.equal(reducedA.m1?.[1]?.count, 1);
+  assert.equal(reducedA.m1?.[1]?.reactedBySelf, false);
+
+  assert.deepEqual(sanitizeReactionToken({ kind: "unicode", value: "  👍  " }), { kind: "unicode", value: "👍" });
+  assert.equal(sanitizeReactionToken({ kind: "unicode", value: "bad emoji" }), null);
+  assert.equal(sanitizeReactionToken({ kind: "custom", id: "../escape" }), null);
+  assert.deepEqual(
+    sanitizeReactionToken({ kind: "custom", id: "shipit", assetPath: "/../bad.png" }),
+    { kind: "custom", id: "shipit" },
+  );
+});
+
+test("streamUploadAttachment populates WAV audioMeta and streamReadAttachmentBytes enforces path and size guards", async () => {
+  const files = new Map();
+  const writeSessions = new Map();
+  const handles = new Map();
+  let seq = 1;
+  const vfs = {
+    async mkdir() {},
+    async beginWrite(path) {
+      const sessionId = `w_${seq++}`;
+      writeSessions.set(sessionId, { path, chunks: [], total: 0 });
+      return { sessionId, maxChunkBytes: 4096, chunkBytesHint: 4096 };
+    },
+    async writeChunk(sessionId, _offset, data) {
+      const sess = writeSessions.get(sessionId);
+      sess.chunks.push(new Uint8Array(data));
+      sess.total += data.byteLength;
+      return { sessionId, receivedBytes: sess.total };
+    },
+    async commitWrite(sessionId) {
+      const sess = writeSessions.get(sessionId);
+      const out = new Uint8Array(sess.total);
+      let p = 0;
+      for (const c of sess.chunks) {
+        out.set(c, p);
+        p += c.byteLength;
+      }
+      files.set(sess.path, out);
+      return "v1";
+    },
+    async abortWrite(sessionId) {
+      writeSessions.delete(sessionId);
+    },
+    async open(path) {
+      const id = seq++;
+      handles.set(id, files.get(path) ?? new Uint8Array(0));
+      return id;
+    },
+    async readRange(handleId, offset, len) {
+      const bytes = handles.get(handleId);
+      const end = Math.min(bytes.byteLength, offset + len);
+      return { data: bytes.slice(offset, end), totalSize: bytes.byteLength, eof: end >= bytes.byteLength };
+    },
+    async close(handleId) {
+      handles.delete(handleId);
+    },
+  };
+
+  const wavBytes = synthesizeToneWav(0.5, 16000, 440);
+  const uploaded = await streamUploadAttachment(vfs, "/data/channels/general", "m_wav", {
+    name: "voice-20261127-111605.wav",
+    bytes: wavBytes,
+  });
+  assert.ok(uploaded.audioMeta);
+  assert.equal(uploaded.audioMeta.durationMs, 500);
+  assert.equal(uploaded.audioMeta.peaks.length, 48);
+
+  const readBack = await streamReadAttachmentBytes(vfs, {
+    path: uploaded.path,
+    conversationRootPath: "/data/channels/general",
+  });
+  assert.deepEqual(Array.from(readBack), Array.from(wavBytes));
+
+  await assert.rejects(
+    streamReadAttachmentBytes(vfs, {
+      path: uploaded.path,
+      conversationRootPath: "/data/channels/general",
+      maxBytes: 100,
+    }),
+    (err) => err.code === "InvalidInput",
+  );
+  await assert.rejects(
+    streamReadAttachmentBytes(vfs, {
+      path: "/space/secret.wav",
+      conversationRootPath: "/data/channels/general",
+    }),
+    (err) => err.code === "PermissionDenied",
+  );
 });
