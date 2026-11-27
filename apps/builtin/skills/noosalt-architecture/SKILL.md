@@ -44,7 +44,7 @@ Every running app process gets an isolated virtual filesystem namespace exposing
 - `crates/node-bootstrap` & `crates/gui-bridge` — L5 thin composition root and Flutter Rust Bridge FFI/WASM boundary (`mise run frb-gen`).
 - `crates/sys-apps` — Embedded `/sys` assets crate (`build.rs` embeds `dist/**` into the client binary/WASM).
 - `packages/` — Shared TypeScript/JS workspace packages (`@noosalt/sdk`, `@noosalt/sdk-solid`, `@noosalt/ui`, `@noosalt/editor-core`, `@noosalt/board`).
-- `apps/builtin/com.noosalt.*` — Built-in system micro-frontends (`workbench`, `files`, `text-editor`, `markdown`, `members`, `app-store`, `terminal`, `agent`, `chat`, `settings`) and `apps/builtin/skills/` embedded at `/sys/skills/`.
+- `apps/builtin/<slug>` — Built-in system micro-frontends (`workbench`, `files`, `text-editor`, `markdown`, `members`, `app-store`, `terminal`, `agent`, `chat`, `settings`, each declaring its runtime package ID via `package.json#name`) and `apps/builtin/skills/` embedded at `/sys/skills/`.
 - `apps/gui` — Flutter Desktop/Mobile/Web Host shell, theme tokens (`--ns-*`), generic Host HTTP proxy (`com.noosalt.net@1:http`), standalone app container, and trusted mount grant dialogs.
 
 ## 5. Creating or Packaging a Noosalt App

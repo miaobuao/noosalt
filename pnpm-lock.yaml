@@ -27,7 +27,7 @@ importers:
         specifier: 2.11.17
         version: 2.11.17(solid-js@1.9.20)(vite@8.3.8(@types/node@26.6.6)(jiti@2.7.0)(yaml@2.9.1))
 
-  apps/builtin/com.noosalt.agent:
+  apps/builtin/agent:
     dependencies:
       '@earendil-works/pi-agent-core':
         specifier: 1.6.0
@@ -120,7 +120,7 @@ importers:
         specifier: ^2.9.1
         version: 2.9.1
 
-  apps/builtin/com.noosalt.app-store:
+  apps/builtin/app-store:
     dependencies:
       '@noosalt/sdk':
         specifier: workspace:*
@@ -135,7 +135,7 @@ importers:
         specifier: 1.9.20
         version: 1.9.20
 
-  apps/builtin/com.noosalt.chat:
+  apps/builtin/chat:
     dependencies:
       '@noosalt/sdk':
         specifier: workspace:*
@@ -150,7 +150,7 @@ importers:
         specifier: 1.9.20
         version: 1.9.20
 
-  apps/builtin/com.noosalt.files:
+  apps/builtin/files:
     dependencies:
       '@noosalt/sdk':
         specifier: workspace:*
@@ -168,7 +168,7 @@ importers:
         specifier: 1.9.20
         version: 1.9.20
 
-  apps/builtin/com.noosalt.markdown:
+  apps/builtin/markdown:
     dependencies:
       '@codemirror/autocomplete':
         specifier: 6.20.4
@@ -213,7 +213,7 @@ importers:
         specifier: 1.9.20
         version: 1.9.20
 
-  apps/builtin/com.noosalt.members:
+  apps/builtin/members:
     dependencies:
       '@noosalt/sdk':
         specifier: workspace:*
@@ -231,7 +231,7 @@ importers:
         specifier: 1.9.20
         version: 1.9.20
 
-  apps/builtin/com.noosalt.settings:
+  apps/builtin/settings:
     dependencies:
       '@noosalt/sdk':
         specifier: workspace:*
@@ -246,7 +246,7 @@ importers:
         specifier: 1.9.20
         version: 1.9.20
 
-  apps/builtin/com.noosalt.terminal:
+  apps/builtin/terminal:
     dependencies:
       '@noosalt/sdk':
         specifier: workspace:*
@@ -267,7 +267,7 @@ importers:
         specifier: 1.9.20
         version: 1.9.20
 
-  apps/builtin/com.noosalt.text-editor:
+  apps/builtin/text-editor:
     dependencies:
       '@codemirror/autocomplete':
         specifier: 6.20.4
@@ -306,7 +306,7 @@ importers:
         specifier: 1.9.20
         version: 1.9.20
 
-  apps/builtin/com.noosalt.workbench:
+  apps/builtin/workbench:
     dependencies:
       '@noosalt/sdk':
         specifier: workspace:*

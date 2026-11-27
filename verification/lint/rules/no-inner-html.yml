@@ -3,7 +3,7 @@ language: TypeScript
 severity: error
 message: Avoid direct innerHTML assignment in TypeScript; use DOM APIs like replaceChildren() or textContent.
 files:
-  - apps/builtin/com.noosalt.*/**
+  - apps/builtin/*/src/**
   - packages/**
 rule:
   pattern: $EL.innerHTML = $VAL
@@ -13,7 +13,7 @@ language: Tsx
 severity: error
 message: Avoid innerHTML / dangerouslySetInnerHTML in SolidJS/TSX; use structured JSX or textContent.
 files:
-  - apps/builtin/com.noosalt.*/**
+  - apps/builtin/*/src/**
   - packages/**
 rule:
   any:

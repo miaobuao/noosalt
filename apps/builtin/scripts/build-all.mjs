@@ -10,18 +10,21 @@ const builtinRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(builtinRoot, "..", "..");
 const distRoot = path.join(repoRoot, "crates", "sys-apps", "dist");
 
-const SYSTEM_APPS = [
-  "com.noosalt.workbench",
-  "com.noosalt.files",
-  "com.noosalt.chat",
-  "com.noosalt.markdown",
-  "com.noosalt.text-editor",
-  "com.noosalt.members",
-  "com.noosalt.app-store",
-  "com.noosalt.terminal",
-  "com.noosalt.agent",
-  "com.noosalt.settings",
-];
+function discoverBuiltinApps() {
+  return fs
+    .readdirSync(builtinRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => {
+      const appRoot = path.join(builtinRoot, entry.name);
+      const pkgPath = path.join(appRoot, "package.json");
+      if (!fs.existsSync(pkgPath)) return null;
+      const rawPkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+      if (!rawPkg.noosalt) return null;
+      return { slug: entry.name, appRoot, rawPkg };
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.rawPkg.name.localeCompare(b.rawPkg.name));
+}
 
 function collectFilesRecursively(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -79,8 +82,11 @@ async function buildSdk() {
   );
 }
 
-async function buildApp(appId) {
-  const appRoot = path.join(builtinRoot, appId);
+async function buildApp({ slug, appRoot, rawPkg }) {
+  const appId = String(rawPkg.name || "").trim();
+  if (!appId) {
+    throw new Error(`${slug}: package.json missing non-empty name`);
+  }
   const appOutDir = path.join(distRoot, "apps", appId);
   fs.mkdirSync(appOutDir, { recursive: true });
 
@@ -126,14 +132,6 @@ async function buildApp(appId) {
     },
   });
 
-  const rawPkg = JSON.parse(
-    fs.readFileSync(path.join(appRoot, "package.json"), "utf8"),
-  );
-  if (rawPkg.name !== appId) {
-    throw new Error(
-      `${appId}: package.json name "${rawPkg.name}" does not match directory "${appId}"`,
-    );
-  }
   if (!rawPkg.noosalt || rawPkg.noosalt.schemaVersion !== 1) {
     throw new Error(`${appId}: package.json missing noosalt.schemaVersion === 1`);
   }
@@ -195,11 +193,12 @@ async function main() {
   fs.mkdirSync(distRoot, { recursive: true });
   await buildSdk();
   copySkills();
-  for (const appId of SYSTEM_APPS) {
-    await buildApp(appId);
+  const apps = discoverBuiltinApps();
+  for (const app of apps) {
+    await buildApp(app);
   }
   console.log(
-    `Built sys-apps SDK, skills, and ${SYSTEM_APPS.length} system applications into ${distRoot}`,
+    `Built sys-apps SDK, skills, and ${apps.length} system applications into ${distRoot}`,
   );
 }
 
