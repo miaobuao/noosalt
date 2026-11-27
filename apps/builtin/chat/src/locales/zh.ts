@@ -2,6 +2,7 @@ import type { ChatDict } from "./en";
 
 export const chatZh: ChatDict = {
   title: "聊天",
+  defaultChannelTitle: "#综合",
   channelsSection: "空间频道",
   dmsSection: "私聊",
   groupsSection: "私密群聊",

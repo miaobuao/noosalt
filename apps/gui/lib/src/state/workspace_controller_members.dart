@@ -38,7 +38,7 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
             .where((p) => p.domainHex != claimed.domainHex)
             .toList(growable: false);
         session.pendingAutoSelectDomainHex = null;
-        session.selectedSpace = joined;
+        session.spaceEventSeq++;
       } else {
         session.pendingAutoSelectDomainHex = claimed.domainHex;
         _triggerPulse(session);
@@ -72,6 +72,88 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
         pid: pid,
         spaceHex: spaceHex,
       );
+
+  Future<SelfProfileDto> membersGetSelfProfile(
+    BigInt pid, {
+    String? spaceHex,
+    BigInt? nodeId,
+  }) =>
+      gateway.membersGetSelfProfile(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        spaceHex: spaceHex,
+      );
+
+  Future<SelfProfileDto> membersSetSelfProfile(
+    BigInt pid, {
+    String? displayName,
+    BigInt? nodeId,
+  }) async {
+    final targetNodeId = nodeId ?? _requireActiveNodeId();
+    final updated = await gateway.membersSetSelfProfile(
+      nodeId: targetNodeId,
+      pid: pid,
+      displayName: displayName,
+    );
+    final session = sessionForNode(targetNodeId);
+    if (session != null) {
+      if (session.label != updated.defaultDisplayName) {
+        try {
+          final normalized = await gateway.renameAccount(
+            rootDir: dataDir,
+            accountId: session.accountId,
+            label: updated.defaultDisplayName,
+          );
+          session.label = normalized;
+        } catch (_) {}
+      }
+      session.spaceEventSeq++;
+      _safeNotify();
+    }
+    return updated;
+  }
+
+  Future<SelfProfileDto> membersSetSpaceProfile(
+    BigInt pid, {
+    String? spaceHex,
+    String? displayName,
+    BigInt? nodeId,
+  }) async {
+    final targetNodeId = nodeId ?? _requireActiveNodeId();
+    final updated = await gateway.membersSetSpaceProfile(
+      nodeId: targetNodeId,
+      pid: pid,
+      spaceHex: spaceHex,
+      displayName: displayName,
+    );
+    final session = sessionForNode(targetNodeId);
+    if (session != null) {
+      session.spaceEventSeq++;
+      _safeNotify();
+    }
+    return updated;
+  }
+
+  Future<String?> membersSetAlias(
+    BigInt pid, {
+    required String targetUserHex,
+    String? alias,
+    BigInt? nodeId,
+  }) async {
+    final targetNodeId = nodeId ?? _requireActiveNodeId();
+    final saved = await gateway.membersSetAlias(
+      nodeId: targetNodeId,
+      pid: pid,
+      targetUserHex: targetUserHex,
+      alias: alias,
+    );
+    final session = sessionForNode(targetNodeId);
+    if (session != null) {
+      session.spaceEventSeq++;
+      _safeNotify();
+    }
+    return saved;
+  }
 
   Future<InvitationCreatedDto> membersCreateInvitation({
     required BigInt pid,

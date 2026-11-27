@@ -9,13 +9,14 @@ use std::sync::Arc;
 
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DomainControlOp, FabricFacade,
-    InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId, RecordId,
-    RecordPayloadV1, Role, SubkeyId, TypeId, UserId, WireValue, WritePolicy,
+    InlinePayload, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId,
+    RecordId, RecordPayloadV1, Role, SubkeyId, TypeId, UserId, WireValue, WritePolicy,
 };
 use space_vfs::{VfsBackend, VfsError, VfsPath, VfsWritePolicy};
 
 use crate::projectors::{
-    DirEntryName, DirEntryView, DirOpV1, NodeFlags, NodeKind, SpaceName, TYPE_CORE_DIR, project_dir,
+    DirEntryName, DirEntryView, DirOpV1, NodeFlags, NodeKind, SpaceName, TYPE_CORE_DIR,
+    TYPE_CORE_LOG, project_dir,
 };
 use crate::vfs::{SpaceVfsBackend, map_fabric_err};
 
@@ -24,6 +25,7 @@ pub const PARTITION_DATA: &str = "data";
 pub const PARTITION_APPS: &str = "apps";
 pub const PARTITION_ETC: &str = "etc";
 pub const PARTITION_SHARE: &str = "share";
+pub const MEMBER_PROFILES_LOG_NAME: &str = "member_profiles";
 
 pub const DOMAIN_PARTITIONS: [(&str, VfsWritePolicy); 5] = [
     (PARTITION_FILES, VfsWritePolicy::DomainEditors),
@@ -250,6 +252,15 @@ pub async fn ensure_domain_five_partitions(
         owner,
     )
     .await?;
+    let _ = ensure_child_log_object(
+        &backend,
+        domain,
+        etc_dir,
+        MEMBER_PROFILES_LOG_NAME,
+        BaseWritePolicy::DomainEditors,
+        owner,
+    )
+    .await?;
     let share_dir = ensure_child_dir_object(
         &backend,
         domain,
@@ -268,6 +279,138 @@ pub async fn ensure_domain_five_partitions(
         etc_dir,
         share_dir,
     })
+}
+
+async fn resolve_child_log_id(
+    fabric: &Arc<dyn FabricFacade>,
+    domain: AccessDomainId,
+    parent_dir: ObjectId,
+    name: &str,
+) -> Result<Option<ObjectId>, VfsError> {
+    let recs = fabric
+        .list_object_records(domain, parent_dir)
+        .await
+        .map_err(map_fabric_err)?;
+    let proj = project_dir(domain, parent_dir, &recs);
+    let mut matches: Vec<DirEntryView> = proj
+        .entries
+        .into_iter()
+        .filter(|e| e.name == name && e.kind == NodeKind::AppendLog && e.target_domain == domain)
+        .collect();
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    matches.sort_by_key(deterministic_partition_sort_key);
+    Ok(Some(matches[0].target_object))
+}
+
+async fn ensure_child_log_object(
+    backend: &SpaceVfsBackend,
+    domain: AccessDomainId,
+    parent_dir: ObjectId,
+    name: &str,
+    base_policy: BaseWritePolicy,
+    creator_user: UserId,
+) -> Result<ObjectId, VfsError> {
+    if let Some(existing) = resolve_child_log_id(backend.fabric(), domain, parent_dir, name).await?
+    {
+        return Ok(existing);
+    }
+    let entry_name = DirEntryName::parse(name).map_err(|_| VfsError::InvalidPath)?;
+    let mut nonce = [0u8; 32];
+    backend.fabric().fill_random(&mut nonce);
+    let log_type = TypeId::new(TYPE_CORE_LOG).map_err(|e| VfsError::Backend(e.to_string()))?;
+    let dag_policy =
+        DagPolicy::author_chained(MAX_LOG_PARENTS).map_err(|e| VfsError::Backend(e.to_string()))?;
+    let spec = ObjectGenesisV1 {
+        type_id: log_type,
+        write_policy: WritePolicy::SubkeyAuthorOnly { base: base_policy },
+        dag_policy,
+        flags: ObjectFlags::NONE,
+        creator_user,
+        creation_nonce: nonce,
+        initial_content_root: None,
+    };
+    let (log_obj, _) = backend
+        .fabric()
+        .create_object(domain, spec, None, BoundedCanonicalSet::empty())
+        .await
+        .map_err(map_fabric_err)?;
+    backend
+        .link_child_in_dir(
+            domain,
+            parent_dir,
+            entry_name,
+            domain,
+            log_obj,
+            NodeKind::AppendLog,
+            NodeFlags::NONE,
+        )
+        .await?;
+    Ok(log_obj)
+}
+
+/// Resolves the `etc/member_profiles` `AppendLog` object for `domain` if initialized.
+pub async fn resolve_member_profiles_log(
+    fabric: &Arc<dyn FabricFacade>,
+    domain: AccessDomainId,
+) -> Result<Option<ObjectId>, VfsError> {
+    let Some(info) = fabric.domain_info(domain).await.map_err(map_fabric_err)? else {
+        return Ok(None);
+    };
+    let Some(domain_root) = info.domain_roots.first().copied() else {
+        return Ok(None);
+    };
+    let Some(etc_dir) =
+        resolve_partition_dir_id(fabric, domain, domain_root, PARTITION_ETC).await?
+    else {
+        return Ok(None);
+    };
+    resolve_child_log_id(fabric, domain, etc_dir, MEMBER_PROFILES_LOG_NAME).await
+}
+
+/// Ensures `etc/member_profiles` (`SubkeyAuthorOnly { base: DomainEditors }`) exists inside the
+/// `ManagersOnly` `etc/` partition. Creates it lazily when missing and local user is `Owner | Manager`.
+pub async fn ensure_member_profiles_log(
+    fabric: &Arc<dyn FabricFacade>,
+    domain: AccessDomainId,
+) -> Result<ObjectId, VfsError> {
+    if let Some(existing) = resolve_member_profiles_log(fabric, domain).await? {
+        return Ok(existing);
+    }
+    let info = fabric
+        .domain_info(domain)
+        .await
+        .map_err(map_fabric_err)?
+        .ok_or(VfsError::NotFound)?;
+    if !matches!(info.local_role, Some(Role::Owner | Role::Manager)) {
+        return Err(VfsError::PermissionDenied);
+    }
+    let domain_root = info
+        .domain_roots
+        .first()
+        .copied()
+        .ok_or(VfsError::NotFound)?;
+    let local_user = fabric.local_user().await.map_err(map_fabric_err)?;
+    let backend = SpaceVfsBackend::new(Arc::clone(fabric), domain, domain_root);
+    let etc_dir = ensure_child_dir_object(
+        &backend,
+        domain,
+        domain_root,
+        PARTITION_ETC,
+        BaseWritePolicy::ManagersOnly,
+        local_user,
+    )
+    .await?;
+    ensure_child_log_object(
+        &backend,
+        domain,
+        etc_dir,
+        MEMBER_PROFILES_LOG_NAME,
+        BaseWritePolicy::DomainEditors,
+        local_user,
+    )
+    .await
 }
 
 /// Resolves the `data/` partition directory `ObjectId` for `domain`.

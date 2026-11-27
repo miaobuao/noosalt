@@ -33,6 +33,8 @@ pub const PASSWORD_CARD_TYPE: &str = "password-argon2id-xchacha20poly1305";
 pub const ENCRYPTED_CARD_ARMOR_PREFIX: &str = "noosalt-recovery-v1:";
 pub const MIN_RECOVERY_PASSWORD_CHARS: usize = 8;
 pub const MAX_RECOVERY_HINT_BYTES: usize = 256;
+pub const MAX_RECOVERY_DISPLAY_NAME_BYTES: usize = 128;
+pub const MAX_RECOVERY_DISPLAY_NAME_CHARS: usize = 64;
 
 /// Canonical client identity profile identifier (Schema v1).
 pub const CLIENT_IDENTITY_PROFILE: IdentityProfileId = IdentityProfileId::from_bytes([
@@ -56,6 +58,7 @@ pub enum RecoveryError {
     UnsupportedRecoveryCardType,
     WeakRecoveryPassword,
     HintTooLong,
+    DisplayNameTooLong,
     WrongRecoveryPassword,
 }
 
@@ -70,6 +73,7 @@ impl fmt::Display for RecoveryError {
             Self::UnsupportedRecoveryCardType => "unsupported recovery card type",
             Self::WeakRecoveryPassword => "recovery password is too short",
             Self::HintTooLong => "recovery hint exceeds maximum length",
+            Self::DisplayNameTooLong => "display name exceeds maximum length",
             Self::WrongRecoveryPassword => "incorrect recovery password",
         })
     }
@@ -173,6 +177,7 @@ pub struct RecoveryCard {
     operation: OperationId,
     binding: RecoveryMaterialBinding,
     phrase: RecoveryPhrase,
+    display_name: Option<String>,
 }
 
 impl RecoveryCard {
@@ -181,6 +186,16 @@ impl RecoveryCard {
         profile: IdentityProfileId,
         entropy_32: [u8; 32],
     ) -> Result<Self, RecoveryError> {
+        Self::generate_with_display_name(operation, profile, entropy_32, None)
+    }
+
+    pub fn generate_with_display_name(
+        operation: OperationId,
+        profile: IdentityProfileId,
+        entropy_32: [u8; 32],
+        display_name: Option<&str>,
+    ) -> Result<Self, RecoveryError> {
+        let normalized_name = normalize_display_name(display_name)?;
         let phrase = RecoveryPhrase::from_entropy(entropy_32)?;
         Ok(Self {
             operation,
@@ -190,6 +205,7 @@ impl RecoveryCard {
                 public_key: phrase.recovery_public_key(),
             },
             phrase,
+            display_name: normalized_name,
         })
     }
 
@@ -200,7 +216,7 @@ impl RecoveryCard {
         }
         let parsed = || -> Result<_, DecodeError> {
             let mut decoder = Decoder::new(bytes);
-            decoder.array(7)?;
+            decoder.array(8)?;
             SchemaVersion::decode(&mut decoder)?;
             if decoder.bytes()? != CARD_PURPOSE {
                 return Err(DecodeError::UnsupportedProfile);
@@ -210,6 +226,7 @@ impl RecoveryCard {
             let user = UserId::decode(&mut decoder)?;
             let public_key = RecoveryPublicKey::decode(&mut decoder)?;
             let words = decoder.text(512)?;
+            let raw_display_name = decoder.optional_text(MAX_RECOVERY_DISPLAY_NAME_BYTES)?;
             decoder.finish()?;
             Ok((
                 operation,
@@ -219,9 +236,14 @@ impl RecoveryCard {
                     public_key,
                 },
                 words,
+                raw_display_name,
             ))
         };
-        let (operation, binding, words) = parsed().map_err(|_| invalid())?;
+        let (operation, binding, words, raw_display_name) = parsed().map_err(|_| invalid())?;
+        let display_name = match raw_display_name {
+            Some(ref text) => Some(parse_strict_display_name(text)?),
+            None => None,
+        };
         let phrase = RecoveryPhrase::import(&words, "").map_err(|_| invalid())?;
         if phrase.expose_words().as_str() != words
             || phrase.user_id() != binding.user
@@ -233,6 +255,7 @@ impl RecoveryCard {
             operation,
             binding,
             phrase,
+            display_name,
         })
     }
 
@@ -246,6 +269,10 @@ impl RecoveryCard {
 
     pub const fn phrase(&self) -> &RecoveryPhrase {
         &self.phrase
+    }
+
+    pub fn display_name(&self) -> Option<&str> {
+        self.display_name.as_deref()
     }
 
     pub fn user_identity(&self) -> UserIdentity {
@@ -262,6 +289,7 @@ impl RecoveryCard {
             self.operation,
             self.binding,
             words.as_str(),
+            self.display_name.as_deref(),
         )))
     }
 
@@ -273,6 +301,7 @@ impl RecoveryCard {
             .max()
             .unwrap_or(0);
         let words = "a".repeat(24 * longest + 23);
+        let max_name = "a".repeat(MAX_RECOVERY_DISPLAY_NAME_BYTES);
         encode_card(
             OperationId::from_bytes([0; 32]),
             RecoveryMaterialBinding {
@@ -281,14 +310,63 @@ impl RecoveryCard {
                 public_key: RecoveryPublicKey::from_bytes([0; 32]),
             },
             &words,
+            Some(&max_name),
         )
         .len()
     }
 }
 
-fn encode_card(operation: OperationId, binding: RecoveryMaterialBinding, words: &str) -> Vec<u8> {
+fn is_forbidden_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+fn normalize_display_name(raw: Option<&str>) -> Result<Option<String>, RecoveryError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_RECOVERY_DISPLAY_NAME_BYTES
+        || trimmed.chars().count() > MAX_RECOVERY_DISPLAY_NAME_CHARS
+    {
+        return Err(RecoveryError::DisplayNameTooLong);
+    }
+    if trimmed.chars().any(is_forbidden_display_char) {
+        return Err(RecoveryError::InvalidRecoveryCard);
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn parse_strict_display_name(raw: &str) -> Result<String, RecoveryError> {
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.len() > MAX_RECOVERY_DISPLAY_NAME_BYTES
+        || raw.chars().count() > MAX_RECOVERY_DISPLAY_NAME_CHARS
+        || raw.chars().any(is_forbidden_display_char)
+    {
+        return Err(RecoveryError::InvalidRecoveryCard);
+    }
+    Ok(raw.to_owned())
+}
+
+fn encode_card(
+    operation: OperationId,
+    binding: RecoveryMaterialBinding,
+    words: &str,
+    display_name: Option<&str>,
+) -> Vec<u8> {
     let mut encoder = Encoder::default();
-    encoder.array(7);
+    encoder.array(8);
     SchemaVersion.encode(&mut encoder);
     encoder.bytes(CARD_PURPOSE);
     operation.encode(&mut encoder);
@@ -296,6 +374,10 @@ fn encode_card(operation: OperationId, binding: RecoveryMaterialBinding, words: 
     binding.user.encode(&mut encoder);
     binding.public_key.encode(&mut encoder);
     encoder.text(words);
+    match display_name {
+        Some(name) => encoder.text(name),
+        None => encoder.null(),
+    }
     encoder.into_bytes()
 }
 
@@ -821,6 +903,64 @@ mod tests {
         assert_eq!(
             parsed.open("wrong-password-123").err(),
             Some(RecoveryError::WrongRecoveryPassword)
+        );
+    }
+
+    #[test]
+    fn encrypted_recovery_card_keeps_display_name_confidential_and_roundtrips() {
+        let op = OperationId::from_bytes([0x55; 32]);
+        let secret_name = "Alice-Confidential-Name";
+        let card = RecoveryCard::generate_with_display_name(
+            op,
+            CLIENT_IDENTITY_PROFILE,
+            [0x66; 32],
+            Some(&format!("  {secret_name}  ")),
+        )
+        .unwrap();
+        assert_eq!(card.display_name(), Some(secret_name));
+        let params =
+            Argon2idParams::new(Argon2idParams::MIN_M_KIB, Argon2idParams::MIN_T_COST, 1).unwrap();
+        let sealed = EncryptedRecoveryCard::seal_with_params(
+            &card,
+            "correct-horse-battery",
+            Some("public hint"),
+            params,
+            [0x77; 16],
+            [0x88; 24],
+        )
+        .unwrap();
+        let raw = sealed.to_bytes();
+        assert!(
+            !raw.windows(secret_name.len())
+                .any(|w| w == secret_name.as_bytes()),
+            "display name must be encrypted inside ciphertext, never in plaintext header"
+        );
+        let opened = EncryptedRecoveryCard::from_bytes(&raw)
+            .unwrap()
+            .open("correct-horse-battery")
+            .unwrap();
+        assert_eq!(opened.display_name(), Some(secret_name));
+
+        // Bidi override and >64 char display names must be rejected at L1
+        assert_eq!(
+            RecoveryCard::generate_with_display_name(
+                op,
+                CLIENT_IDENTITY_PROFILE,
+                [0x66; 32],
+                Some("Admin\u{202E}spoof"),
+            )
+            .err(),
+            Some(RecoveryError::InvalidRecoveryCard)
+        );
+        assert_eq!(
+            RecoveryCard::generate_with_display_name(
+                op,
+                CLIENT_IDENTITY_PROFILE,
+                [0x66; 32],
+                Some(&"a".repeat(65)),
+            )
+            .err(),
+            Some(RecoveryError::DisplayNameTooLong)
         );
     }
 }

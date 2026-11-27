@@ -246,6 +246,7 @@ export function resolveConversationDisplayTitle(
   selfUserHex: string,
   fallbackDmLabel: string,
   fallbackGroupLabel: string,
+  formatPeerLabel?: (userHex: string) => string,
 ): string {
   if (conv.kind === "SpaceChannel") {
     return conv.title || conv.conversationId;
@@ -257,7 +258,7 @@ export function resolveConversationDisplayTitle(
     );
     const trimmed = (conv.title || "").trim();
     if (!trimmed || trimmed === "Direct Message") {
-      return peer ? shortHex(peer) : fallbackDmLabel;
+      return peer ? (formatPeerLabel ? formatPeerLabel(peer) : shortHex(peer)) : fallbackDmLabel;
     }
     return trimmed;
   }

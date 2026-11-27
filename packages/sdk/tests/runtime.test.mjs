@@ -7,6 +7,7 @@ import {
   extractRequestBinaryParam,
   installNoosaltRuntime,
 } from "../src/runtime.ts";
+import { formatMemberDisplayParts } from "../src/memberDisplay.ts";
 import { collectTransferables } from "../src/transferables.ts";
 
 function createMockRuntimeHarness(extraOpts = {}) {
@@ -1201,4 +1202,67 @@ test("stageAttachNonce posts upward MessageChannel to window.parent and wires co
   assert.deepEqual(port1.sent[3].payload.params, { action: "create_space" });
   port1.respond({ id: port1.sent[3].payload.id, ok: true, result: null });
   await secP;
+});
+
+test("formatMemberDisplayParts always appends short fingerprint and members profile RPCs strip AbortSignal", async () => {
+  const bobHex = "b1c2d3" + "00".repeat(26) + "f9e8d7";
+  assert.deepEqual(
+    formatMemberDisplayParts(bobHex, {
+      displayName: "Bob Ops",
+      profileName: "Bob Ops",
+      localAlias: null,
+    }),
+    {
+      name: "Bob Ops",
+      fingerprint: "b1c2d3",
+      fullLabel: "Bob Ops · b1c2d3",
+    },
+  );
+  assert.deepEqual(formatMemberDisplayParts(bobHex, null), {
+    name: null,
+    fingerprint: "b1c2d3…f9e8d7",
+    fullLabel: "b1c2d3…f9e8d7",
+  });
+
+  const { api, win, parentWindow } = createMockRuntimeHarness();
+  const port = createMockPort("members-prof");
+  win.dispatch("message", {
+    source: parentWindow,
+    data: { type: "noosalt:init", meta: { appId: "com.noosalt.members" } },
+    ports: [port],
+  });
+  await api.ready();
+
+  const ac = new AbortController();
+  const setSpaceP = api.members.setSpaceProfile("Alice Ops", {
+    spaceHex: "11".repeat(32),
+    signal: ac.signal,
+  });
+  await Promise.resolve();
+  assert.equal(port.sent[0].payload.method, "members.setSpaceProfile");
+  assert.deepEqual(port.sent[0].payload.params, {
+    displayName: "Alice Ops",
+    spaceHex: "11".repeat(32),
+  });
+  port.respond({
+    id: port.sent[0].payload.id,
+    ok: true,
+    result: {
+      defaultDisplayName: "Alice",
+      spaceDisplayName: "Alice Ops",
+      hasSpaceOverride: true,
+    },
+  });
+  const prof = await setSpaceP;
+  assert.equal(prof.hasSpaceOverride, true);
+
+  const aliasP = api.members.setAlias(bobHex, "Bobby");
+  await Promise.resolve();
+  assert.equal(port.sent[1].payload.method, "members.setAlias");
+  assert.deepEqual(port.sent[1].payload.params, {
+    targetUserHex: bobHex,
+    alias: "Bobby",
+  });
+  port.respond({ id: port.sent[1].payload.id, ok: true, result: { alias: "Bobby" } });
+  assert.deepEqual(await aliasP, { alias: "Bobby" });
 });

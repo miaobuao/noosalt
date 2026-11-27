@@ -14,6 +14,7 @@ import { useLocale, useNoosaltMeta } from "@noosalt/sdk-solid";
 import {
   EmptyState,
   NsButton,
+  NsDialog,
   NsIconButton,
   RefreshCwIcon,
 } from "@noosalt/ui";
@@ -131,6 +132,22 @@ export function App() {
   const [lastInviteShortId, setLastInviteShortId] = createSignal<string | null>(null);
   const [copiedUserHex, setCopiedUserHex] = createSignal<string | null>(null);
   const [listOffsetTop, setListOffsetTop] = createSignal(0);
+  const [editModal, setEditModal] = createSignal<
+    | { kind: "none" }
+    | {
+        kind: "spaceNickname";
+        draft: string;
+        hasOverride: boolean;
+        saving: boolean;
+      }
+    | {
+        kind: "alias";
+        targetUserHex: string;
+        draft: string;
+        hasExistingAlias: boolean;
+        saving: boolean;
+      }
+  >({ kind: "none" });
 
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollBodyEl: HTMLDivElement | undefined;
@@ -191,7 +208,16 @@ export function App() {
     return sorted.filter((m) => {
       const id = String(m.userHex || "").toLowerCase();
       const roleText = (d.roles[m.role] || m.role).toLowerCase();
-      return id.includes(query) || roleText.includes(query);
+      const display = String(m.displayName || "").toLowerCase();
+      const profile = String(m.profileName || "").toLowerCase();
+      const alias = String(m.localAlias || "").toLowerCase();
+      return (
+        id.includes(query) ||
+        roleText.includes(query) ||
+        display.includes(query) ||
+        profile.includes(query) ||
+        alias.includes(query)
+      );
     });
   });
 
@@ -331,6 +357,40 @@ export function App() {
       setErrorMsg(err instanceof Error ? err.message : dict().revokeFailed);
     } finally {
       setRevokingId(null);
+    }
+  }
+
+  async function saveSpaceNickname(value: string | null) {
+    const spHex = activeSpace()?.spaceHex;
+    const cur = editModal();
+    if (!spHex || cur.kind !== "spaceNickname" || cur.saving) return;
+    setEditModal({ ...cur, saving: true });
+    setErrorMsg(null);
+    try {
+      const trimmed = value === null ? null : value.trim() || null;
+      await noosalt.members.setSpaceProfile(trimmed, { spaceHex: spHex });
+      setEditModal({ kind: "none" });
+      await refreshMembers(spHex);
+    } catch (err) {
+      setEditModal({ ...cur, saving: false });
+      setErrorMsg(err instanceof Error ? err.message : dict().saveFailed);
+    }
+  }
+
+  async function saveMemberAlias(value: string | null) {
+    const spHex = activeSpace()?.spaceHex;
+    const cur = editModal();
+    if (cur.kind !== "alias" || cur.saving) return;
+    setEditModal({ ...cur, saving: true });
+    setErrorMsg(null);
+    try {
+      const trimmed = value === null ? null : value.trim() || null;
+      await noosalt.members.setAlias(cur.targetUserHex, trimmed);
+      setEditModal({ kind: "none" });
+      await refreshMembers(spHex);
+    } catch (err) {
+      setEditModal({ ...cur, saving: false });
+      setErrorMsg(err instanceof Error ? err.message : dict().saveFailed);
     }
   }
 
@@ -617,10 +677,28 @@ export function App() {
                                 !!selfHex() &&
                                 String(member().userHex || "").toLowerCase() === selfHex()
                               }
+                              canEditIdentity={canManage()}
                               copied={copiedUserHex() === member().userHex}
                               dict={dict()}
                               onCopy={(id) => {
                                 copyPublicId(id).catch(() => {});
+                              }}
+                              onEditSpaceNickname={(m) => {
+                                setEditModal({
+                                  kind: "spaceNickname",
+                                  draft: m.profileName || m.displayName || "",
+                                  hasOverride: Boolean(m.hasSpaceOverride),
+                                  saving: false,
+                                });
+                              }}
+                              onEditAlias={(m) => {
+                                setEditModal({
+                                  kind: "alias",
+                                  targetUserHex: m.userHex,
+                                  draft: m.localAlias || "",
+                                  hasExistingAlias: Boolean(m.localAlias),
+                                  saving: false,
+                                });
                               }}
                             />
                           </div>
@@ -637,6 +715,126 @@ export function App() {
         </div>
         </div>
       </main>
+
+      <NsDialog
+        open={editModal().kind !== "none"}
+        onOpenChange={(open) => {
+          if (!open) setEditModal({ kind: "none" });
+        }}
+        size="sm"
+        title={
+          editModal().kind === "spaceNickname"
+            ? dict().editSpaceNickname
+            : dict().editAlias
+        }
+        description={
+          editModal().kind === "spaceNickname"
+            ? dict().editSpaceNicknameDesc
+            : dict().editAliasDesc
+        }
+        footer={
+          <div class="flex w-full items-center justify-between gap-2">
+            <div>
+              <Show
+                when={
+                  editModal().kind === "spaceNickname" &&
+                  (editModal() as { hasOverride?: boolean }).hasOverride
+                }
+              >
+                <NsButton
+                  variant="text"
+                  disabled={
+                    editModal().kind === "spaceNickname" &&
+                    (editModal() as { saving: boolean }).saving
+                  }
+                  onClick={() => {
+                    saveSpaceNickname(null).catch(() => {});
+                  }}
+                >
+                  {dict().resetToDefault}
+                </NsButton>
+              </Show>
+              <Show
+                when={
+                  editModal().kind === "alias" &&
+                  (editModal() as { hasExistingAlias?: boolean }).hasExistingAlias
+                }
+              >
+                <NsButton
+                  variant="text"
+                  disabled={
+                    editModal().kind === "alias" &&
+                    (editModal() as { saving: boolean }).saving
+                  }
+                  onClick={() => {
+                    saveMemberAlias(null).catch(() => {});
+                  }}
+                >
+                  {dict().clearAlias}
+                </NsButton>
+              </Show>
+            </div>
+            <div class="flex items-center gap-2">
+              <NsButton
+                variant="text"
+                onClick={() => setEditModal({ kind: "none" })}
+              >
+                {dict().cancel}
+              </NsButton>
+              <NsButton
+                variant="primary"
+                disabled={
+                  editModal().kind !== "none" &&
+                  (editModal() as { saving: boolean }).saving
+                }
+                onClick={() => {
+                  const cur = editModal();
+                  if (cur.kind === "spaceNickname") {
+                    saveSpaceNickname(cur.draft).catch(() => {});
+                  } else if (cur.kind === "alias") {
+                    saveMemberAlias(cur.draft).catch(() => {});
+                  }
+                }}
+              >
+                {dict().save}
+              </NsButton>
+            </div>
+          </div>
+        }
+      >
+        <input
+          type="text"
+          class="ns-input w-full"
+          maxLength={64}
+          placeholder={
+            editModal().kind === "spaceNickname"
+              ? dict().spaceNicknamePlaceholder
+              : dict().aliasPlaceholder
+          }
+          value={
+            editModal().kind !== "none"
+              ? (editModal() as { draft: string }).draft
+              : ""
+          }
+          onInput={(e) => {
+            const val = e.currentTarget.value;
+            setEditModal((cur) =>
+              cur.kind === "none" ? cur : { ...cur, draft: val },
+            );
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              const cur = editModal();
+              if (cur.kind === "spaceNickname") {
+                saveSpaceNickname(cur.draft).catch(() => {});
+              } else if (cur.kind === "alias") {
+                saveMemberAlias(cur.draft).catch(() => {});
+              }
+            }
+          }}
+        />
+      </NsDialog>
     </div>
   );
 }

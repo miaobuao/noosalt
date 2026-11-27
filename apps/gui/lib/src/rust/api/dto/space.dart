@@ -8,7 +8,7 @@ import 'common.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
 
 class ApproverPairingDto {
   final String ceremonyHex;
@@ -159,11 +159,28 @@ enum InvitationPhaseDto { admitted, pendingHost, rejected }
 class MemberDto {
   final String userHex;
   final MemberRoleDto role;
+  final String? displayName;
+  final String? profileName;
+  final String? localAlias;
+  final bool hasSpaceOverride;
 
-  const MemberDto({required this.userHex, required this.role});
+  const MemberDto({
+    required this.userHex,
+    required this.role,
+    this.displayName,
+    this.profileName,
+    this.localAlias,
+    required this.hasSpaceOverride,
+  });
 
   @override
-  int get hashCode => userHex.hashCode ^ role.hashCode;
+  int get hashCode =>
+      userHex.hashCode ^
+      role.hashCode ^
+      displayName.hashCode ^
+      profileName.hashCode ^
+      localAlias.hashCode ^
+      hasSpaceOverride.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -171,7 +188,11 @@ class MemberDto {
       other is MemberDto &&
           runtimeType == other.runtimeType &&
           userHex == other.userHex &&
-          role == other.role;
+          role == other.role &&
+          displayName == other.displayName &&
+          profileName == other.profileName &&
+          localAlias == other.localAlias &&
+          hasSpaceOverride == other.hasSpaceOverride;
 }
 
 class PairingCandidateDto {
@@ -259,6 +280,33 @@ class PendingInvitationDto {
           phase == other.phase &&
           expiresAtUnixSecs == other.expiresAtUnixSecs &&
           inviterHex == other.inviterHex;
+}
+
+class SelfProfileDto {
+  final String? defaultDisplayName;
+  final String? spaceDisplayName;
+  final bool hasSpaceOverride;
+
+  const SelfProfileDto({
+    this.defaultDisplayName,
+    this.spaceDisplayName,
+    required this.hasSpaceOverride,
+  });
+
+  @override
+  int get hashCode =>
+      defaultDisplayName.hashCode ^
+      spaceDisplayName.hashCode ^
+      hasSpaceOverride.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SelfProfileDto &&
+          runtimeType == other.runtimeType &&
+          defaultDisplayName == other.defaultDisplayName &&
+          spaceDisplayName == other.spaceDisplayName &&
+          hasSpaceOverride == other.hasSpaceOverride;
 }
 
 class SpaceGrantDto {

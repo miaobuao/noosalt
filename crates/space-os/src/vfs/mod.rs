@@ -12,10 +12,11 @@ pub use backends::{
 };
 pub use local_fs::LocalFsBackend;
 pub use partitions::{
-    AppDataDirResolution, AppDataMergeOutcome, DOMAIN_PARTITIONS, DomainPartitions, PARTITION_APPS,
-    PARTITION_DATA, PARTITION_ETC, PARTITION_FILES, PARTITION_SHARE, anchor_files_subpath,
-    ensure_app_data_dir, ensure_domain_five_partitions, ensure_managers_only_dir,
-    merge_app_data_conflicts, resolve_app_data_dir, resolve_data_partition_dir,
+    AppDataDirResolution, AppDataMergeOutcome, DOMAIN_PARTITIONS, DomainPartitions,
+    MEMBER_PROFILES_LOG_NAME, PARTITION_APPS, PARTITION_DATA, PARTITION_ETC, PARTITION_FILES,
+    PARTITION_SHARE, anchor_files_subpath, ensure_app_data_dir, ensure_domain_five_partitions,
+    ensure_managers_only_dir, ensure_member_profiles_log, merge_app_data_conflicts,
+    resolve_app_data_dir, resolve_data_partition_dir, resolve_member_profiles_log,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
