@@ -160,7 +160,7 @@ export function App() {
       <Show when={!s.effectiveSidebarOpen() ? s.undoToast() : null}>
         {(toast) => (
           <div
-            class="fixed bottom-[22px] left-1/2 z-[65] inline-flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2.5 rounded-full border border-ag-rim-strong bg-ag-floating py-[7px] pr-2.5 pl-3.5 text-[12px] text-ui-ink shadow-[var(--ag-shadow-lg)]"
+            class="fixed bottom-[22px] left-1/2 z-[65] inline-flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2.5 rounded-full border border-ag-rim-strong bg-ag-floating py-[7px] pr-2.5 pl-3.5 text-[0.75rem] text-ui-ink shadow-[var(--ag-shadow-lg)]"
             data-testid="thread-undo-toast"
           >
             <span>
@@ -170,7 +170,7 @@ export function App() {
             </span>
             <button
               type="button"
-              class="inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ui-primary/35 bg-ui-primary/12 px-2 font-[inherit] text-[11px] font-semibold text-ui-primary transition hover:bg-ui-primary/18"
+              class="inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ui-primary/35 bg-ui-primary/12 px-2 font-[inherit] text-[0.6875rem] font-semibold text-ui-primary transition hover:bg-ui-primary/18"
               data-testid="thread-undo-btn"
               onClick={() => void s.triggerUndo()}
             >

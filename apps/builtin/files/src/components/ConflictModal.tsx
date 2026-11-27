@@ -46,13 +46,13 @@ export function ConflictModal(props: ConflictModalProps) {
                   requestAnimationFrame(() => replaceBtnRef?.focus());
                 }}
               >
-                <Dialog.Title class="m-0 text-[18px] font-semibold text-ui-ink">
+                <Dialog.Title class="m-0 text-[1.125rem] font-semibold text-ui-ink">
                   {props.dict.overwriteTitle(c().fileName)}
                 </Dialog.Title>
-                <Dialog.Description class="text-[12.5px] leading-normal text-ui-muted">
+                <Dialog.Description class="text-[0.7813rem] leading-normal text-ui-muted">
                   <div>{props.dict.overwriteBody}</div>
                   <Show when={c().relativePath !== c().fileName}>
-                    <div class="ns-mono mt-2 rounded-ui-xs bg-ui-surface-container px-2.5 py-1.5 text-[12px] break-all text-ui-ink">
+                    <div class="ns-mono mt-2 rounded-ui-xs bg-ui-surface-container px-2.5 py-1.5 text-[0.75rem] break-all text-ui-ink">
                       {c().relativePath}
                     </div>
                   </Show>

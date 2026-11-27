@@ -1329,7 +1329,7 @@ export function App() {
                   <span
                     data-testid="active-volume-trust-pill"
                     class={cn(
-                      "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium whitespace-nowrap",
+                      "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[0.6563rem] font-medium whitespace-nowrap",
                       vol().isPersonal
                         ? "bg-ui-primary-container/70 text-ui-on-primary-container"
                         : "bg-amber-500/15 text-amber-700 dark:text-amber-300",
@@ -1349,7 +1349,7 @@ export function App() {
             <div class="flex shrink-0 items-center gap-2 @max-[600px]:w-full @max-[600px]:gap-1.5">
               <Show when={canWrite() ? clipboard() : null}>
                 {(clip) => (
-                  <div class="inline-flex shrink-0 items-center gap-1 rounded-[10px] border border-ui-primary/40 bg-ui-primary-container/50 px-2 py-1 text-[12px] text-ui-on-primary-container">
+                  <div class="inline-flex shrink-0 items-center gap-1 rounded-[10px] border border-ui-primary/40 bg-ui-primary-container/50 px-2 py-1 text-[0.75rem] text-ui-on-primary-container">
                     <button
                       type="button"
                       data-testid="paste-clipboard-btn"
@@ -1386,7 +1386,7 @@ export function App() {
                 <input
                   type="search"
                   id="fileSearchInput"
-                  class="h-8 w-[156px] rounded-[10px] border border-ui-border bg-ui-surface-low pr-3 pl-8 font-[inherit] text-[12.5px] text-ui-ink transition-[width,border-color] duration-140 outline-none placeholder:text-ui-muted focus:w-[200px] focus:border-ui-primary focus:bg-ui-surface @max-[600px]:w-full @max-[600px]:focus:w-full"
+                  class="h-8 w-[156px] rounded-[10px] border border-ui-border bg-ui-surface-low pr-3 pl-8 font-[inherit] text-[0.7813rem] text-ui-ink transition-[width,border-color] duration-140 outline-none placeholder:text-ui-muted focus:w-[200px] focus:border-ui-primary focus:bg-ui-surface @max-[600px]:w-full @max-[600px]:focus:w-full"
                   value={filterText()}
                   placeholder={dict().searchPlaceholder}
                   onInput={(e) => setFilterText(e.currentTarget.value)}
@@ -1694,7 +1694,7 @@ export function App() {
             }}
           />
 
-          <footer class="flex h-7 shrink-0 items-center justify-between border-t border-ui-border/60 bg-transparent px-3.5 text-[11.5px] text-ui-muted max-[540px]:hidden">
+          <footer class="flex h-7 shrink-0 items-center justify-between border-t border-ui-border/60 bg-transparent px-3.5 text-[0.7188rem] text-ui-muted max-[540px]:hidden">
             <span>{dict().itemsCount(sortedEntries().length)}</span>
             <Show when={transferStatus()}>
               {(msg) => <span class="font-medium text-ui-primary">{msg()}</span>}
@@ -1774,7 +1774,7 @@ export function App() {
               <Show when={showFolderPolicy()}>
                 <div class="mt-2.5 flex flex-col gap-1.5">
                   <label
-                    class="text-[12px] font-medium text-ui-muted"
+                    class="text-[0.75rem] font-medium text-ui-muted"
                     for="folderWritePolicySelect"
                   >
                     {dict().folderAccessLabel}
@@ -1785,7 +1785,7 @@ export function App() {
                     onChange={setNewFolderPolicy}
                     options={folderPolicyOptions()}
                     class="w-full"
-                    triggerClass="bg-ui-surface-low px-3.5 py-2 text-[13.5px]"
+                    triggerClass="bg-ui-surface-low px-3.5 py-2 text-[0.8438rem]"
                   />
                 </div>
               </Show>

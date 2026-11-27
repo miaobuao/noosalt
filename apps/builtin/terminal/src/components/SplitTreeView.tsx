@@ -128,16 +128,16 @@ function PaneLeafView(props: PaneLeafViewProps) {
             <span
               class={cn("h-1.5 w-1.5 shrink-0 rounded-full", statusDotClass())}
             />
-            <span class="ns-truncate text-[11px] font-semibold">
+            <span class="ns-truncate text-[0.6875rem] font-semibold">
               {props.session?.title() || props.dict.paneLabel(props.paneNumber)}
             </span>
             <Show when={props.isZoomed}>
-              <span class="rounded bg-ui-primary-container px-1.5 py-px text-[10px] font-bold text-ui-on-primary-container">
+              <span class="rounded bg-ui-primary-container px-1.5 py-px text-[0.625rem] font-bold text-ui-on-primary-container">
                 {props.dict.zoomedBadge}
               </span>
             </Show>
             <Show when={isStopped()}>
-              <span class="ns-truncate text-[11px] text-ui-error">
+              <span class="ns-truncate text-[0.6875rem] text-ui-error">
                 ·{" "}
                 {dictExitLabel(sessionStatus(), props.dict)}
               </span>
@@ -229,7 +229,7 @@ function PaneLeafView(props: PaneLeafViewProps) {
 
       <Show when={bannerError()}>
         {(msg) => (
-          <div class="border-b border-ui-border bg-ui-error-container/35 px-3 py-1.5 text-[12px] text-ui-error">
+          <div class="border-b border-ui-border bg-ui-error-container/35 px-3 py-1.5 text-[0.75rem] text-ui-error">
             {msg()}
           </div>
         )}

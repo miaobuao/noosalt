@@ -68,10 +68,10 @@ export function ChatFeed(props: { state: AgentStateContext }) {
           <div class="flex h-[46px] w-[46px] items-center justify-center rounded-[14px] bg-ui-primary-container text-ui-on-primary-container">
             <SparklesIcon size={22} />
           </div>
-          <h2 class="mt-0.5 mb-0 text-[17px] font-bold tracking-[-0.02em] text-ui-ink">
+          <h2 class="mt-0.5 mb-0 text-[1.0625rem] font-bold tracking-[-0.02em] text-ui-ink">
             {t().welcomeTitle}
           </h2>
-          <p class="m-0 max-w-[340px] text-[12.5px] leading-[1.5] text-ui-muted">
+          <p class="m-0 max-w-[340px] text-[0.7813rem] leading-[1.5] text-ui-muted">
             {t().welcomeSubtitle}
           </p>
 
@@ -91,7 +91,7 @@ export function ChatFeed(props: { state: AgentStateContext }) {
             {(activeSpace) => (
               <button
                 type="button"
-                class="mt-0.5 inline-flex cursor-pointer items-center gap-[5px] rounded-ui-pill border border-ui-primary/35 bg-ui-primary/10 px-3 py-[5px] font-[inherit] text-[12px] font-semibold text-ui-primary transition hover:bg-ui-primary/16"
+                class="mt-0.5 inline-flex cursor-pointer items-center gap-[5px] rounded-ui-pill border border-ui-primary/35 bg-ui-primary/10 px-3 py-[5px] font-[inherit] text-[0.75rem] font-semibold text-ui-primary transition hover:bg-ui-primary/16"
                 data-testid="welcome-attach-space-btn"
                 onClick={() => void s().handleAttachActiveSpace()}
               >
@@ -101,7 +101,7 @@ export function ChatFeed(props: { state: AgentStateContext }) {
             )}
           </Show>
 
-          <div class="mt-2 flex flex-wrap justify-center gap-1.5 text-[11px] text-ui-muted">
+          <div class="mt-2 flex flex-wrap justify-center gap-1.5 text-[0.6875rem] text-ui-muted">
             <button
               type="button"
               class="inline-flex cursor-pointer items-center gap-[5px] rounded-md border border-transparent bg-transparent px-1.5 py-0.5 font-[inherit] text-inherit transition hover:border-ag-rim hover:bg-ag-card hover:text-ui-ink"
@@ -110,7 +110,7 @@ export function ChatFeed(props: { state: AgentStateContext }) {
                 s().setPaletteOpen(true);
               }}
             >
-              <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[10px]">
+              <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[0.625rem]">
                 ⌘K
               </kbd>{" "}
               {t().shortcutsSearch}
@@ -120,7 +120,7 @@ export function ChatFeed(props: { state: AgentStateContext }) {
               class="inline-flex cursor-pointer items-center gap-[5px] rounded-md border border-transparent bg-transparent px-1.5 py-0.5 font-[inherit] text-inherit transition hover:border-ag-rim hover:bg-ag-card hover:text-ui-ink"
               onClick={s().toggleSidebar}
             >
-              <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[10px]">
+              <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[0.625rem]">
                 ⌘B
               </kbd>{" "}
               {t().shortcutsThreads}
@@ -130,7 +130,7 @@ export function ChatFeed(props: { state: AgentStateContext }) {
               class="inline-flex cursor-pointer items-center gap-[5px] rounded-md border border-transparent bg-transparent px-1.5 py-0.5 font-[inherit] text-inherit transition hover:border-ag-rim hover:bg-ag-card hover:text-ui-ink"
               onClick={() => s().prefillComposer("@")}
             >
-              <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[10px]">
+              <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[0.625rem]">
                 @
               </kbd>{" "}
               {t().shortcutsFiles}
@@ -140,7 +140,7 @@ export function ChatFeed(props: { state: AgentStateContext }) {
               class="inline-flex cursor-pointer items-center gap-[5px] rounded-md border border-transparent bg-transparent px-1.5 py-0.5 font-[inherit] text-inherit transition hover:border-ag-rim hover:bg-ag-card hover:text-ui-ink"
               onClick={() => s().prefillComposer("/")}
             >
-              <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[10px]">
+              <kbd class="rounded border border-ag-rim-strong bg-ag-card px-1 py-px font-mono text-[0.625rem]">
                 /
               </kbd>{" "}
               {t().shortcutsCommands}

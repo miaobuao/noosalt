@@ -38,17 +38,17 @@ export interface FindReplaceBarProps {
 const INPUT_WRAP_BASE =
   "flex h-[30px] min-w-[160px] max-w-[340px] flex-1 items-center gap-1.5 rounded-ui-xs border bg-ui-surface px-2 transition-colors duration-140 focus-within:border-ui-primary";
 const INPUT_BASE =
-  "min-w-0 flex-1 border-0 bg-transparent p-0 font-mono text-[12.5px] text-ui-ink outline-none placeholder:font-sans placeholder:text-ui-muted";
+  "min-w-0 flex-1 border-0 bg-transparent p-0 font-mono text-[0.7813rem] text-ui-ink outline-none placeholder:font-sans placeholder:text-ui-muted";
 const ICON_BTN_BASE =
-  "inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-ui-xs border font-mono text-[11.5px] font-semibold transition duration-140 disabled:cursor-not-allowed disabled:opacity-40";
+  "inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-ui-xs border font-mono text-[0.7188rem] font-semibold transition duration-140 disabled:cursor-not-allowed disabled:opacity-40";
 const FLAG_BTN_BASE =
-  "inline-flex h-7 cursor-pointer items-center justify-center rounded-ui-xs border px-[7px] font-mono text-[11.5px] font-semibold transition duration-140";
+  "inline-flex h-7 cursor-pointer items-center justify-center rounded-ui-xs border px-[7px] font-mono text-[0.7188rem] font-semibold transition duration-140";
 const ACTIVE_TONE =
   "border-ui-primary/35 bg-ui-primary-container text-ui-on-primary-container";
 const IDLE_TONE =
   "border-transparent bg-transparent text-ui-muted hover:not-disabled:bg-ui-surface-high hover:not-disabled:text-ui-ink";
 const ACTION_BTN_CLASS =
-  "inline-flex h-7 cursor-pointer items-center justify-center rounded-ui-xs border border-ui-border bg-ui-surface px-2.5 font-sans text-[12px] font-semibold text-ui-ink transition duration-140 hover:not-disabled:bg-ui-surface-high disabled:cursor-not-allowed disabled:opacity-40";
+  "inline-flex h-7 cursor-pointer items-center justify-center rounded-ui-xs border border-ui-border bg-ui-surface px-2.5 font-sans text-[0.75rem] font-semibold text-ui-ink transition duration-140 hover:not-disabled:bg-ui-surface-high disabled:cursor-not-allowed disabled:opacity-40";
 
 export function FindReplaceBar(props: FindReplaceBarProps) {
   let findInputEl: HTMLInputElement | undefined;
@@ -156,7 +156,7 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
             />
             <Show when={counterText()}>
               <span
-                class={`font-mono text-[11px] whitespace-nowrap tabular-nums ${
+                class={`font-mono text-[0.6875rem] whitespace-nowrap tabular-nums ${
                   isErrorTone()
                     ? "text-ui-error"
                     : "text-ui-muted"

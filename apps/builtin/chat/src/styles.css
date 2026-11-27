@@ -49,7 +49,7 @@
   border: 1px solid var(--ui-border);
   background: var(--ui-surface);
   color: var(--ui-ink);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 700;
   display: inline-flex;
   align-items: center;
@@ -92,7 +92,7 @@
 }
 
 .bar-title {
-  font-size: 15px;
+  font-size: 0.9375rem;
   font-weight: 700;
   color: var(--ui-ink);
   white-space: nowrap;
@@ -117,7 +117,7 @@
 }
 
 .chat-section-label {
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -185,7 +185,7 @@
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 700;
 }
 
@@ -301,7 +301,7 @@
   border-radius: 999px;
   background: transparent;
   color: var(--ui-ink);
-  font-size: 14px;
+  font-size: 0.875rem;
   line-height: 1;
   display: inline-flex;
   align-items: center;
@@ -344,7 +344,7 @@
 }
 
 .emoji-popover-label {
-  font-size: 10.5px;
+  font-size: 0.6563rem;
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -363,7 +363,7 @@
   border: 0;
   border-radius: 8px;
   background: transparent;
-  font-size: 16px;
+  font-size: 1rem;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -399,7 +399,7 @@
   background: var(--ui-surface-low);
   color: var(--ui-ink);
   font-family: inherit;
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
   cursor: pointer;
   transition:
@@ -429,7 +429,7 @@
 
 .reaction-count {
   font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
+  font-size: 0.7188rem;
 }
 
 .reaction-add-pill {
@@ -533,7 +533,7 @@
 }
 
 .audio-filename {
-  font-size: 12.5px;
+  font-size: 0.7813rem;
   font-weight: 600;
   color: var(--ui-ink);
   overflow: hidden;
@@ -542,7 +542,7 @@
 }
 
 .audio-meta-tag {
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--ui-muted);
   font-family: var(--ui-font-mono);
   flex-shrink: 0;
@@ -563,7 +563,7 @@
   background: var(--ui-surface-low);
   color: var(--ui-muted);
   font-family: var(--ui-font-mono);
-  font-size: 10.5px;
+  font-size: 0.6563rem;
   font-weight: 700;
   cursor: pointer;
   transition: color 120ms ease, border-color 120ms ease;
@@ -703,7 +703,7 @@
   border: 1px solid var(--ui-border);
   color: var(--ui-ink);
   font-family: var(--ui-font-mono);
-  font-size: 10.5px;
+  font-size: 0.6563rem;
   font-weight: 600;
   pointer-events: none;
   opacity: 0;
@@ -742,7 +742,7 @@
     height: 28px;
   }
   .audio-time {
-    font-size: 10.5px;
+    font-size: 0.6563rem;
   }
 }
 
@@ -801,7 +801,7 @@
 .audio-time {
   font-family: var(--ui-font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
+  font-size: 0.7188rem;
   color: var(--ui-muted);
   display: inline-flex;
   align-items: center;
@@ -842,7 +842,7 @@
   color: var(--ui-ink);
   border-radius: 16px 16px 16px 4px;
   padding: 9px 13px;
-  font-size: 13.5px;
+  font-size: 0.8438rem;
   line-height: 1.5;
   word-break: break-word;
   white-space: pre-wrap;
@@ -926,7 +926,7 @@
   background: transparent;
   color: var(--ui-ink);
   font-family: inherit;
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 550;
   text-align: left;
   cursor: pointer;
@@ -1132,7 +1132,7 @@
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   color: #f8fafc;
-  font-size: 10.5px;
+  font-size: 0.6563rem;
   font-weight: 600;
   letter-spacing: 0.02em;
   pointer-events: none;
@@ -1198,7 +1198,7 @@
   padding: 12px;
   text-align: center;
   color: var(--ui-muted);
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 
 .image-card-error-text {
@@ -1219,7 +1219,7 @@
   background: var(--ui-surface);
   color: var(--ui-ink);
   font: inherit;
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 600;
   display: inline-flex;
   align-items: center;
@@ -1282,7 +1282,7 @@
 }
 
 .composer-image-name {
-  font-size: 12.5px;
+  font-size: 0.7813rem;
   font-weight: 600;
   color: var(--ui-ink);
   white-space: nowrap;
@@ -1295,7 +1295,7 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--ui-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -1388,7 +1388,7 @@
 }
 
 .file-card-name {
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 600;
   color: var(--ui-ink);
   white-space: nowrap;
@@ -1400,7 +1400,7 @@
   display: flex;
   align-items: center;
   gap: 5px;
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--ui-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -1413,7 +1413,7 @@
   border-radius: 5px;
   background: var(--ui-surface-container);
   color: var(--ui-ink);
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 700;
   letter-spacing: 0.02em;
   flex-shrink: 0;
@@ -1466,7 +1466,7 @@
   align-items: center;
   gap: 6px;
   padding: 0 4px;
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--ui-muted);
 }
 
@@ -1529,7 +1529,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 600;
   color: var(--ui-muted);
   padding: 0 2px;
@@ -1615,7 +1615,7 @@
 .rec-timer {
   font-family: var(--ui-font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 700;
   color: var(--ui-error);
   flex-shrink: 0;
@@ -1645,7 +1645,7 @@
 
 .rec-format-tag {
   font-family: var(--ui-font-mono);
-  font-size: 10.5px;
+  font-size: 0.6563rem;
   color: var(--ui-muted);
   padding: 2px 7px;
   border-radius: 999px;
@@ -1798,7 +1798,7 @@
   }
   .msg-bubble {
     padding: 7px 9px;
-    font-size: 12.5px;
+    font-size: 0.7813rem;
   }
 }
 
@@ -1823,7 +1823,7 @@
     background: var(--ui-surface);
   }
   .chat-thread > .ns-bar .bar-title {
-    font-size: 13.5px;
+    font-size: 0.8438rem;
     font-weight: 600;
   }
   .chat-thread > .ns-bar .ns-pill {

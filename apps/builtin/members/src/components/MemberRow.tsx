@@ -30,7 +30,7 @@ export function MemberRow(props: MemberRowProps) {
       data-member-id={props.member.userHex}
     >
       <div
-        class="ns-mono ns-truncate min-w-0 flex-1 text-[12.5px] font-semibold break-all text-ui-ink"
+        class="ns-mono ns-truncate min-w-0 flex-1 text-[0.7813rem] font-semibold break-all text-ui-ink"
         title={props.member.userHex}
       >
         {formatHexGroups(props.member.userHex)}

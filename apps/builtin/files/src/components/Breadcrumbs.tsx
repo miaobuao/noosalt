@@ -56,12 +56,12 @@ export function Breadcrumbs(props: BreadcrumbsProps) {
         {(c, idx) => (
           <>
             {idx() > 0 && (
-              <span class="shrink-0 text-[12px] text-ui-muted opacity-60">›</span>
+              <span class="shrink-0 text-[0.75rem] text-ui-muted opacity-60">›</span>
             )}
             <button
               type="button"
               class={cn(
-                "shrink-0 rounded-ui-xs border-0 bg-transparent px-1.5 py-[5px] font-[inherit] text-[14px] whitespace-nowrap",
+                "shrink-0 rounded-ui-xs border-0 bg-transparent px-1.5 py-[5px] font-[inherit] text-[0.875rem] whitespace-nowrap",
                 c.current
                   ? "cursor-default font-semibold text-ui-ink"
                   : "cursor-pointer font-medium text-ui-muted hover:bg-ui-surface-container hover:text-ui-ink",

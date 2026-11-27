@@ -243,12 +243,12 @@ export function ThreadTree(props: ThreadTreeProps) {
               <span
                 class={`min-w-0 flex-1 truncate leading-none ${
                   isChild
-                    ? `text-[12px] ${
+                    ? `text-[0.75rem] ${
                         isActive()
                           ? "font-semibold text-ui-ink"
                           : "font-normal text-ui-ink/82 group-hover/row:text-ui-ink"
                       }`
-                    : `text-[12.5px] text-ui-ink ${
+                    : `text-[0.7813rem] text-ui-ink ${
                         isActive() ? "font-semibold" : "font-medium"
                       }`
                 }`}
@@ -265,7 +265,7 @@ export function ThreadTree(props: ThreadTreeProps) {
           >
             <input
               type="text"
-              class="thread-rename-input h-[22px] min-w-0 flex-1 rounded-[5px] border border-ui-primary bg-ag-card px-1.5 font-[inherit] text-[12px] text-ui-ink outline-none"
+              class="thread-rename-input h-[22px] min-w-0 flex-1 rounded-[5px] border border-ui-primary bg-ag-card px-1.5 font-[inherit] text-[0.75rem] text-ui-ink outline-none"
               value={props.draftTitle}
               ref={(el) =>
                 queueMicrotask(() => {
@@ -291,7 +291,7 @@ export function ThreadTree(props: ThreadTreeProps) {
 
           <Show when={hasChildren && !isExpandedBranch()}>
             <span
-              class="inline-flex h-[17px] min-w-[17px] shrink-0 items-center justify-center rounded-full bg-ui-ink/[0.08] px-1 font-mono text-[10px] leading-none font-semibold text-ui-muted"
+              class="inline-flex h-[17px] min-w-[17px] shrink-0 items-center justify-center rounded-full bg-ui-ink/[0.08] px-1 font-mono text-[0.625rem] leading-none font-semibold text-ui-muted"
               title={`${totalDescendants}`}
             >
               <span class="ag-cap-center">{totalDescendants}</span>
@@ -299,7 +299,7 @@ export function ThreadTree(props: ThreadTreeProps) {
           </Show>
 
           <Show when={session.origin.kind === "subagent"}>
-            <span class="inline-flex h-[18px] shrink-0 items-center justify-center rounded-[4px] bg-ui-ink/[0.07] px-1.5 text-[10px] leading-none font-medium text-ui-muted">
+            <span class="inline-flex h-[18px] shrink-0 items-center justify-center rounded-[4px] bg-ui-ink/[0.07] px-1.5 text-[0.625rem] leading-none font-medium text-ui-muted">
               <span class="ag-cap-center">
                 {session.policy.runtimeMode === "read-only"
                   ? props.t().runtimeModeReadOnly
@@ -310,7 +310,7 @@ export function ThreadTree(props: ThreadTreeProps) {
 
           <Show when={session.origin.kind === "side_chat"}>
             <span
-              class="inline-flex h-[18px] shrink-0 items-center justify-center rounded-[4px] bg-ui-primary/12 px-1.5 text-[10px] leading-none font-medium text-ui-primary"
+              class="inline-flex h-[18px] shrink-0 items-center justify-center rounded-[4px] bg-ui-primary/12 px-1.5 text-[0.625rem] leading-none font-medium text-ui-primary"
               data-testid={`agent-thread-badge-side-chat-${session.id}`}
             >
               <span class="ag-cap-center">{props.t().openSideChatAction}</span>
@@ -320,7 +320,7 @@ export function ThreadTree(props: ThreadTreeProps) {
           <div class="relative ml-auto inline-flex shrink-0 items-center">
             <Show when={relTime()}>
               <span
-                class="text-[10.5px] leading-none whitespace-nowrap text-ui-muted/75 tabular-nums group-focus-within/row:hidden group-hover/row:hidden"
+                class="text-[0.6563rem] leading-none whitespace-nowrap text-ui-muted/75 tabular-nums group-focus-within/row:hidden group-hover/row:hidden"
                 title={new Date(
                   session.searchMatch?.messageTs ?? session.updatedAt,
                 ).toLocaleString()}
@@ -398,7 +398,7 @@ export function ThreadTree(props: ThreadTreeProps) {
         <Show when={session.searchMatch}>
           {(match) => (
             <div
-              class="truncate text-[11px] leading-snug text-ui-muted"
+              class="truncate text-[0.6875rem] leading-snug text-ui-muted"
               data-testid="agent-thread-search-snippet"
             >
               <Show when={match().source === "message"}>

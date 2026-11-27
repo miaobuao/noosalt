@@ -266,9 +266,9 @@ export function CommandPalette(props: {
   };
 
   const roleTagCls =
-    "inline-flex shrink-0 items-center gap-[5px] rounded-[5px] bg-ui-ink/[0.07] px-[5px] py-px text-[10px] font-semibold text-ui-muted";
+    "inline-flex shrink-0 items-center gap-[5px] rounded-[5px] bg-ui-ink/[0.07] px-[5px] py-px text-[0.625rem] font-semibold text-ui-muted";
   const kbdCls =
-    "inline-flex items-center justify-center rounded-[5px] border border-ag-rim-strong bg-ag-card/88 px-[5px] py-0.5 font-mono text-[10px] leading-[1.1] text-ui-muted";
+    "inline-flex items-center justify-center rounded-[5px] border border-ag-rim-strong bg-ag-card/88 px-[5px] py-0.5 font-mono text-[0.625rem] leading-[1.1] text-ui-muted";
 
   return (
     <Dialog.Root
@@ -304,7 +304,7 @@ export function CommandPalette(props: {
               <input
                 ref={inputEl}
                 type="text"
-                class="min-w-0 flex-1 border-none bg-transparent font-[inherit] text-[13.5px] text-ui-ink outline-none"
+                class="min-w-0 flex-1 border-none bg-transparent font-[inherit] text-[0.8438rem] text-ui-ink outline-none"
                 role="combobox"
                 aria-expanded="true"
                 aria-activedescendant={flatItems()[selectedIdx()]?.itemId}
@@ -366,7 +366,7 @@ export function CommandPalette(props: {
             <div class="flex items-center gap-1.5 border-b border-ag-rim/70 px-3 py-1.5">
               <button
                 type="button"
-                class={`h-[22px] cursor-pointer rounded-full border px-2 font-[inherit] text-[11px] transition ${
+                class={`h-[22px] cursor-pointer rounded-full border px-2 font-[inherit] text-[0.6875rem] transition ${
                   includeSubagents()
                     ? "border-ui-primary/38 bg-ui-primary/14 font-semibold text-ui-primary"
                     : "border-ag-rim bg-transparent font-medium text-ui-muted hover:bg-ui-ink/5 hover:text-ui-ink"
@@ -379,7 +379,7 @@ export function CommandPalette(props: {
               </button>
               <button
                 type="button"
-                class={`h-[22px] cursor-pointer rounded-full border px-2 font-[inherit] text-[11px] transition ${
+                class={`h-[22px] cursor-pointer rounded-full border px-2 font-[inherit] text-[0.6875rem] transition ${
                   includeArchived()
                     ? "border-ui-primary/38 bg-ui-primary/14 font-semibold text-ui-primary"
                     : "border-ag-rim bg-transparent font-medium text-ui-muted hover:bg-ui-ink/5 hover:text-ui-ink"
@@ -396,7 +396,7 @@ export function CommandPalette(props: {
               <Show
                 when={sections().length > 0}
                 fallback={
-                  <div class="px-3 py-[18px] text-center text-[12px] text-ui-muted">
+                  <div class="px-3 py-[18px] text-center text-[0.75rem] text-ui-muted">
                     {props.t().noMatchingThreads}
                   </div>
                 }
@@ -404,7 +404,7 @@ export function CommandPalette(props: {
                 <For each={sections()}>
                   {(sec) => (
                     <div class="mb-1.5 flex flex-col gap-px">
-                      <div class="px-2 py-1 text-[10px] font-bold tracking-[0.04em] text-ui-muted uppercase">
+                      <div class="px-2 py-1 text-[0.625rem] font-bold tracking-[0.04em] text-ui-muted uppercase">
                         {sec.label}
                       </div>
                       <For each={sec.items}>
@@ -447,13 +447,13 @@ export function CommandPalette(props: {
                                     {renderActionIcon(item.action.id)}
                                   </span>
                                   <span class="flex min-w-0 flex-1 flex-col gap-0.5">
-                                    <span class="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium">
+                                    <span class="flex min-w-0 items-center gap-1.5 text-[0.7813rem] font-medium">
                                       <span class="truncate">
                                         {item.action.label}
                                       </span>
                                     </span>
                                     <Show when={item.action.subtitle}>
-                                      <span class="truncate text-[11px] text-ui-muted">
+                                      <span class="truncate text-[0.6875rem] text-ui-muted">
                                         {item.action.subtitle}
                                       </span>
                                     </Show>
@@ -480,7 +480,7 @@ export function CommandPalette(props: {
                                     </Show>
                                   </span>
                                   <span class="flex min-w-0 flex-1 flex-col gap-0.5">
-                                    <span class="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium">
+                                    <span class="flex min-w-0 items-center gap-1.5 text-[0.7813rem] font-medium">
                                       <Show when={item.thread.pinned}>
                                         <PinIcon size={11} />
                                       </Show>
@@ -508,7 +508,7 @@ export function CommandPalette(props: {
                                           item.thread.origin.kind === "side_chat"
                                         }
                                       >
-                                        <span class="inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-ui-primary/35 bg-ui-primary/10 px-[5px] py-px text-[10px] font-semibold text-ui-primary">
+                                        <span class="inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-ui-primary/35 bg-ui-primary/10 px-[5px] py-px text-[0.625rem] font-semibold text-ui-primary">
                                           {props.t().openSideChatAction}
                                         </span>
                                       </Show>
@@ -520,7 +520,7 @@ export function CommandPalette(props: {
                                     </span>
                                   </span>
                                   <Show when={item.thread.updatedAt > 0}>
-                                    <span class="shrink-0 text-[11px] text-ui-muted">
+                                    <span class="shrink-0 text-[0.6875rem] text-ui-muted">
                                       {formatRelativeTime(
                                         item.thread.updatedAt,
                                         props.isZh(),
@@ -535,7 +535,7 @@ export function CommandPalette(props: {
                                     <MessageSquareIcon size={13} />
                                   </span>
                                   <span class="flex min-w-0 flex-1 flex-col gap-0.5">
-                                    <span class="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium">
+                                    <span class="flex min-w-0 items-center gap-1.5 text-[0.7813rem] font-medium">
                                       <span class="truncate">
                                         {item.match.title ||
                                           props.t().untitledSession}
@@ -548,7 +548,7 @@ export function CommandPalette(props: {
                                     </span>
                                     <Show when={item.match.snippet}>
                                       {(snip) => (
-                                        <span class="truncate text-[11px] text-ui-muted">
+                                        <span class="truncate text-[0.6875rem] text-ui-muted">
                                           {renderHighlightedText(
                                             snip(),
                                             query(),
@@ -559,7 +559,7 @@ export function CommandPalette(props: {
                                   </span>
                                   <Show when={item.match.messageTs}>
                                     {(ts) => (
-                                      <span class="shrink-0 text-[11px] text-ui-muted">
+                                      <span class="shrink-0 text-[0.6875rem] text-ui-muted">
                                         {formatRelativeTime(
                                           ts(),
                                           props.isZh(),
@@ -580,7 +580,7 @@ export function CommandPalette(props: {
               </Show>
             </div>
 
-            <div class="flex items-center gap-3.5 border-t border-ag-rim bg-ag-canvas px-3 py-[7px] text-[11px] text-ui-muted">
+            <div class="flex items-center gap-3.5 border-t border-ag-rim bg-ag-canvas px-3 py-[7px] text-[0.6875rem] text-ui-muted">
               <span>
                 <kbd class={kbdCls}>↑↓</kbd> {props.t().paletteHintNavigate}
               </span>

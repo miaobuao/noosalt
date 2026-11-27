@@ -89,7 +89,7 @@ export function FileTile(props: FileTileProps) {
         <button
           type="button"
           data-testid={`conflict-badge-${props.item.name}`}
-          class="absolute top-1.5 left-1.5 z-10 inline-flex cursor-pointer items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 backdrop-blur-xs hover:bg-amber-500/25 dark:text-amber-300"
+          class="absolute top-1.5 left-1.5 z-10 inline-flex cursor-pointer items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[0.625rem] font-semibold text-amber-700 backdrop-blur-xs hover:bg-amber-500/25 dark:text-amber-300"
           title={props.dict.resolveConflict}
           onClick={(e) => {
             e.stopPropagation();
@@ -153,7 +153,7 @@ export function FileTile(props: FileTileProps) {
 
       <button
         type="button"
-        class="flex w-full min-w-0 flex-1 cursor-pointer flex-col items-center justify-center gap-2 border-0 bg-transparent p-0 text-center font-[inherit] text-[14px] font-medium text-inherit"
+        class="flex w-full min-w-0 flex-1 cursor-pointer flex-col items-center justify-center gap-2 border-0 bg-transparent p-0 text-center font-[inherit] text-[0.875rem] font-medium text-inherit"
         onFocus={() => props.onSelect(props.fullPath)}
         onClick={() => {
           props.onSelect(props.fullPath);
@@ -170,14 +170,14 @@ export function FileTile(props: FileTileProps) {
           versionKey={props.item.entryHex ?? props.item.resourceHex}
           variant="tile"
         />
-        <span class="line-clamp-2 max-w-full text-[13px] leading-[1.3] font-medium break-words">
+        <span class="line-clamp-2 max-w-full text-[0.8125rem] leading-[1.3] font-medium break-words">
           {props.item.name}
         </span>
       </button>
 
       <Show when={sublabel()}>
         <span
-          class="mt-0.5 text-[11px] whitespace-nowrap text-ui-muted"
+          class="mt-0.5 text-[0.6875rem] whitespace-nowrap text-ui-muted"
           title={
             typeof props.item.size === "number"
               ? props.dict.bytesExact(props.item.size)

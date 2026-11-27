@@ -503,7 +503,7 @@ export function App() {
   const renderShelfGrid = (
     items: Array<{ pkg: PackageSummary; highlightIndices?: number[] }>,
   ) => (
-    <div class="grid grid-cols-1 gap-x-5 gap-y-1 md:grid-cols-2 min-[1040px]:grid-cols-3">
+    <div class="grid grid-cols-1 gap-x-5 gap-y-1 md:grid-cols-2 xl:grid-cols-3">
       <For each={items}>
         {(entry) => (
           <PackageCard
@@ -557,7 +557,7 @@ export function App() {
             class="shrink-0"
           />
           <span
-            class="text-[15px] font-bold tracking-[-0.015em] text-ui-ink"
+            class="text-[0.9375rem] font-bold tracking-[-0.015em] text-ui-ink"
             id="storeTitle"
           >
             {dict().title}
@@ -581,7 +581,7 @@ export function App() {
                 setQuery(e.currentTarget.value);
                 if (activeTab() !== "packages") setActiveTab("packages");
               }}
-              class="min-w-0 flex-1 border-0 bg-transparent font-[inherit] text-[13px] text-ui-ink outline-none placeholder:text-ui-muted"
+              class="min-w-0 flex-1 border-0 bg-transparent font-[inherit] text-[0.8125rem] text-ui-ink outline-none placeholder:text-ui-muted"
             />
             <Show when={query().length > 0}>
               <button
@@ -606,14 +606,14 @@ export function App() {
             <NsTabsTrigger
               id="tabPackagesBtn"
               value="packages"
-              class="px-[11px] py-[3px] text-[12.5px]"
+              class="px-[11px] py-[3px] text-[0.7813rem]"
             >
               {dict().packagesTab}
             </NsTabsTrigger>
             <NsTabsTrigger
               id="tabDefaultsBtn"
               value="defaults"
-              class="px-[11px] py-[3px] text-[12.5px]"
+              class="px-[11px] py-[3px] text-[0.7813rem]"
             >
               {dict().defaultsTab}
             </NsTabsTrigger>
@@ -657,7 +657,7 @@ export function App() {
             fallback={
               <section class="flex flex-col gap-3">
                 <div class="flex items-center justify-between gap-3">
-                  <div class="text-[13px] font-semibold text-ui-muted">
+                  <div class="text-[0.8125rem] font-semibold text-ui-muted">
                     {dict().searchResults(searchResults().length, trimmedQuery())}
                   </div>
                   <NsButton
@@ -712,7 +712,7 @@ export function App() {
                         data-store-filter={chip.id}
                         onClick={() => setFilter(chip.id)}
                         class={cn(
-                          "inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border px-3.5 font-[inherit] text-[12.5px] font-semibold transition-colors duration-120",
+                          "inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border px-3.5 font-[inherit] text-[0.7813rem] font-semibold transition-colors duration-120",
                           active()
                             ? "border-transparent bg-ui-secondary-container text-ui-on-secondary-container"
                             : "border-ui-border bg-ui-surface text-ui-muted hover:bg-ui-surface-low hover:text-ui-ink",
@@ -720,7 +720,7 @@ export function App() {
                       >
                         <span>{chip.label}</span>
                         <Show when={chip.count !== undefined && chip.count > 0}>
-                          <span class="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-ui-primary px-1 text-[10px] font-bold text-ui-on-primary">
+                          <span class="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-ui-primary px-1 text-[0.625rem] font-bold text-ui-on-primary">
                             {chip.count}
                           </span>
                         </Show>
@@ -736,7 +736,7 @@ export function App() {
                   size="sm"
                   id="updateAllBtn"
                   disabled={busy()}
-                  class="min-h-[30px] rounded-full px-3.5 text-[12px] font-semibold"
+                  class="min-h-[30px] rounded-full px-3.5 text-[0.75rem] font-semibold"
                   onClick={() => void handleUpdateAll()}
                 >
                   <DownloadIcon size={13} strokeWidth={2.2} />
@@ -777,7 +777,7 @@ export function App() {
             >
               {/* Space Spotlight */}
               <section class="flex flex-col gap-3">
-                <h2 class="m-0 text-[18px] font-bold tracking-[-0.02em] text-ui-ink">
+                <h2 class="m-0 text-[1.125rem] font-bold tracking-[-0.02em] text-ui-ink">
                   {dict().featuredTitle}
                 </h2>
 
@@ -788,9 +788,9 @@ export function App() {
                       <span class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] bg-ui-primary-container text-ui-primary">
                         <PackageIcon size={18} />
                       </span>
-                      <div class="flex min-w-0 flex-wrap items-center gap-1.5 text-[13px] font-medium text-ui-ink">
+                      <div class="flex min-w-0 flex-wrap items-center gap-1.5 text-[0.8125rem] font-medium text-ui-ink">
                         <span>{dict().emptySpaceCtaTitle}</span>
-                        <code class="ns-mono rounded bg-ui-surface-container px-2 py-0.5 text-[12px] text-ui-muted">
+                        <code class="ns-mono rounded bg-ui-surface-container px-2 py-0.5 text-[0.75rem] text-ui-muted">
                           /space/apps
                         </code>
                       </div>
@@ -817,7 +817,7 @@ export function App() {
               {/* More Space Apps when > 2 */}
               <Show when={moreSpacePkgs().length > 0}>
                 <section class="flex flex-col gap-2.5">
-                  <h2 class="m-0 text-[16px] font-bold tracking-[-0.015em] text-ui-ink">
+                  <h2 class="m-0 text-[1rem] font-bold tracking-[-0.015em] text-ui-ink">
                     {dict().moreSpaceApps}
                   </h2>
                   {renderShelfGrid(moreSpacePkgs().map((pkg) => ({ pkg })))}
@@ -826,7 +826,7 @@ export function App() {
 
               {/* System Apps Shelf */}
               <section class="flex flex-col gap-2.5 border-t border-ui-border/80 pt-5">
-                <h2 class="m-0 text-[17px] font-bold tracking-[-0.015em] text-ui-ink">
+                <h2 class="m-0 text-[1.0625rem] font-bold tracking-[-0.015em] text-ui-ink">
                   {dict().systemPackages}
                 </h2>
                 {renderShelfGrid(sysPkgs().map((pkg) => ({ pkg })))}

@@ -222,7 +222,7 @@
 .cm-md-code-lang {
   display: inline-block;
   font-family: var(--ui-font-mono);
-  font-size: 10.5px;
+  font-size: 0.6563rem;
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;

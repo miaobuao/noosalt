@@ -51,7 +51,7 @@ interface TabEntry extends TerminalTab {
 }
 
 const kbdClass =
-  "rounded-[5px] border border-ui-border bg-ui-surface-container px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-ui-ink whitespace-nowrap";
+  "rounded-[5px] border border-ui-border bg-ui-surface-container px-1.5 py-0.5 font-mono text-[0.6563rem] font-semibold text-ui-ink whitespace-nowrap";
 
 export function App() {
   const locale = useLocale();
@@ -456,7 +456,7 @@ export function App() {
     <>
       <div class="ns-bar h-[46px] min-h-[46px] gap-1.5 bg-ui-surface-low/80 px-2.5">
         <span
-          class="inline-flex shrink-0 items-center gap-1.5 pr-1 pl-0.5 text-[13px] font-bold text-ui-ink"
+          class="inline-flex shrink-0 items-center gap-1.5 pr-1 pl-0.5 text-[0.8125rem] font-bold text-ui-ink"
           id="terminalTitle"
         >
           <TerminalIcon size={15} class="text-ui-primary" strokeWidth={2.1} />
@@ -493,7 +493,7 @@ export function App() {
                     }
                   }}
                   class={cn(
-                    "group inline-flex h-[30px] max-w-[184px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.5 text-[12px] transition-colors duration-100 select-none",
+                    "group inline-flex h-[30px] max-w-[184px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.5 text-[0.75rem] transition-colors duration-100 select-none",
                     isSelected()
                       ? "border-ui-border bg-ui-surface font-semibold text-ui-ink shadow-2xs"
                       : "border-transparent bg-transparent font-medium text-ui-muted hover:bg-ui-surface-high/65 hover:text-ui-ink",
@@ -506,7 +506,7 @@ export function App() {
                     {tabSession()?.title() || dict().tabLabel(tab.tabNumber)}
                   </span>
                   <Show when={tabPanes() > 1}>
-                    <span class="rounded bg-ui-primary-container px-1 py-px text-[10px] font-bold text-ui-on-primary-container">
+                    <span class="rounded bg-ui-primary-container px-1 py-px text-[0.625rem] font-bold text-ui-on-primary-container">
                       {tabPanes()}
                     </span>
                   </Show>
@@ -543,7 +543,7 @@ export function App() {
         <div class="flex shrink-0 items-center gap-1">
           <Show when={activeSession()?.status().kind === "connecting"}>
             <span
-              class="hidden px-1 text-[12px] text-ui-muted md:inline"
+              class="hidden px-1 text-[0.75rem] text-ui-muted md:inline"
               id="terminalStatus"
             >
               {dict().connecting}
@@ -558,7 +558,7 @@ export function App() {
             {(stopped) => (
               <>
                 <span
-                  class="hidden px-1 text-[12px] text-ui-muted md:inline"
+                  class="hidden px-1 text-[0.75rem] text-ui-muted md:inline"
                   id="terminalStatus"
                 >
                   {(() => {
@@ -654,16 +654,16 @@ export function App() {
             <NsPopoverContent
               id="shortcutsPopover"
               aria-label={dict().shortcutsTitle}
-              class="w-[min(316px,calc(100vw-16px))] p-3 text-[12px]"
+              class="w-[min(316px,calc(100vw-16px))] p-3 text-[0.75rem]"
             >
               <div class="mb-2.5 flex items-center justify-between gap-2">
-                <span class="text-[12.5px] font-bold text-ui-ink">
+                <span class="text-[0.7813rem] font-bold text-ui-ink">
                   {dict().shortcutsTitle}
                 </span>
                 <Show when={activePaneCount() > 1}>
                   <button
                     type="button"
-                    class="cursor-pointer rounded-md border border-ui-border bg-ui-surface-low px-2 py-0.5 font-[inherit] text-[11px] font-semibold text-ui-ink hover:bg-ui-surface-high"
+                    class="cursor-pointer rounded-md border border-ui-border bg-ui-surface-low px-2 py-0.5 font-[inherit] text-[0.6875rem] font-semibold text-ui-ink hover:bg-ui-surface-high"
                     onClick={() => equalizeActiveTabSplits()}
                   >
                     {dict().equalizeSplits}
@@ -672,7 +672,7 @@ export function App() {
               </div>
 
               <div class="mb-3 flex items-center justify-between gap-2 rounded-[10px] border border-ui-border bg-ui-surface-low px-2.5 py-2">
-                <span class="text-[12px] font-medium text-ui-ink">
+                <span class="text-[0.75rem] font-medium text-ui-ink">
                   {dict().fontSizeLabel}
                 </span>
                 <div class="flex items-center gap-1">
@@ -681,11 +681,11 @@ export function App() {
                     id="fontDecBtn"
                     aria-label={dict().fontDecrease}
                     onClick={() => applyFontSize(fontSize() - 1)}
-                    class="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-ui-border bg-ui-surface font-mono text-[13px] font-bold text-ui-ink hover:bg-ui-surface-high"
+                    class="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-ui-border bg-ui-surface font-mono text-[0.8125rem] font-bold text-ui-ink hover:bg-ui-surface-high"
                   >
                     −
                   </button>
-                  <span class="min-w-[44px] text-center font-mono text-[11.5px] font-semibold text-ui-ink">
+                  <span class="min-w-[44px] text-center font-mono text-[0.7188rem] font-semibold text-ui-ink">
                     {fontSize()}px
                   </span>
                   <button
@@ -693,7 +693,7 @@ export function App() {
                     id="fontIncBtn"
                     aria-label={dict().fontIncrease}
                     onClick={() => applyFontSize(fontSize() + 1)}
-                    class="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-ui-border bg-ui-surface font-mono text-[13px] font-bold text-ui-ink hover:bg-ui-surface-high"
+                    class="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-ui-border bg-ui-surface font-mono text-[0.8125rem] font-bold text-ui-ink hover:bg-ui-surface-high"
                   >
                     +
                   </button>
@@ -701,7 +701,7 @@ export function App() {
                     type="button"
                     id="fontResetBtn"
                     onClick={() => applyFontSize(DEFAULT_TERMINAL_FONT_SIZE)}
-                    class="ml-0.5 cursor-pointer rounded-md border-0 bg-transparent px-1.5 py-1 font-[inherit] text-[11px] font-semibold text-ui-primary hover:bg-ui-primary-container/50"
+                    class="ml-0.5 cursor-pointer rounded-md border-0 bg-transparent px-1.5 py-1 font-[inherit] text-[0.6875rem] font-semibold text-ui-primary hover:bg-ui-primary-container/50"
                   >
                     {dict().fontReset}
                   </button>
@@ -712,7 +712,7 @@ export function App() {
                 <For each={shortcutItems()}>
                   {(item) => (
                     <div class="flex items-center justify-between gap-3">
-                      <span class="ns-truncate text-[11.5px] text-ui-muted">
+                      <span class="ns-truncate text-[0.7188rem] text-ui-muted">
                         {item.label}
                       </span>
                       <kbd class={kbdClass}>{item.keys}</kbd>

@@ -87,7 +87,7 @@ export function PackageCard(props: PackageCardProps) {
         <NsButton
           variant="primary"
           size="sm"
-          class="min-h-[30px] rounded-full px-4 text-[12.5px] font-semibold shadow-2xs"
+          class="min-h-[30px] rounded-full px-4 text-[0.7813rem] font-semibold shadow-2xs"
           data-pkg-install={props.pkg.appId}
           disabled={props.busy}
           onClick={() => props.onInstall(props.pkg.appId, srcSpaceHex())}
@@ -100,7 +100,7 @@ export function PackageCard(props: PackageCardProps) {
         <NsButton
           variant="primary"
           size="sm"
-          class="min-h-[30px] rounded-full px-4 text-[12.5px] font-semibold shadow-2xs"
+          class="min-h-[30px] rounded-full px-4 text-[0.7813rem] font-semibold shadow-2xs"
           data-pkg-update={props.pkg.appId}
           disabled={props.busy}
           onClick={() => props.onUpdate(props.pkg.appId, srcSpaceHex())}
@@ -124,7 +124,7 @@ export function PackageCard(props: PackageCardProps) {
         <NsButton
           variant="outlined"
           size="sm"
-          class="min-h-[30px] rounded-full px-3.5 text-[12px] font-semibold"
+          class="min-h-[30px] rounded-full px-3.5 text-[0.75rem] font-semibold"
           data-pkg-uninstall={props.pkg.appId}
           disabled={props.busy}
           onClick={() => props.onUninstall(props.pkg.appId, srcSpaceHex())}
@@ -134,7 +134,7 @@ export function PackageCard(props: PackageCardProps) {
       </Show>
 
       <Show when={props.pkg.installStatus === "BuiltIn" && isActiveDesktop()}>
-        <span class="inline-flex h-[28px] items-center rounded-full bg-ui-primary-container px-3 text-[11.5px] font-semibold text-ui-on-primary-container">
+        <span class="inline-flex h-[28px] items-center rounded-full bg-ui-primary-container px-3 text-[0.7188rem] font-semibold text-ui-on-primary-container">
           {props.dict.activeDesktop}
         </span>
       </Show>
@@ -174,7 +174,7 @@ export function PackageCard(props: PackageCardProps) {
 
           <div class="flex min-w-0 flex-1 flex-col gap-0.5">
             <div class="flex min-w-0 items-center gap-2">
-              <span class="ns-truncate text-[14.5px] leading-snug font-semibold tracking-[-0.01em] text-ui-ink">
+              <span class="ns-truncate text-[0.9063rem] leading-snug font-semibold tracking-[-0.01em] text-ui-ink">
                 <HighlightedTitle
                   text={displayName()}
                   indices={props.highlightIndices}
@@ -191,7 +191,7 @@ export function PackageCard(props: PackageCardProps) {
               >
                 <span
                   data-testid="remote-installed-badge"
-                  class="shrink-0 rounded-full bg-ui-primary-container px-2 py-0.5 text-[10.5px] font-semibold text-ui-on-primary-container"
+                  class="shrink-0 rounded-full bg-ui-primary-container px-2 py-0.5 text-[0.6563rem] font-semibold text-ui-on-primary-container"
                 >
                   {props.dict.installedOnAnotherDevice}
                 </span>
@@ -199,7 +199,7 @@ export function PackageCard(props: PackageCardProps) {
             </div>
 
             <Show when={localizedDescription() || sourceSpaceLabel()}>
-              <div class="ns-truncate text-[12.5px] leading-[1.4] text-ui-muted">
+              <div class="ns-truncate text-[0.7813rem] leading-[1.4] text-ui-muted">
                 {[sourceSpaceLabel(), localizedDescription()]
                   .filter(Boolean)
                   .join(" · ")}
@@ -240,7 +240,7 @@ export function PackageCard(props: PackageCardProps) {
         <div class="flex min-w-0 flex-col gap-1">
           <div class="flex items-center gap-2">
             <div
-              class="ns-truncate text-[18px] leading-tight font-bold tracking-[-0.02em] text-ui-ink"
+              class="ns-truncate text-[1.125rem] leading-tight font-bold tracking-[-0.02em] text-ui-ink"
               data-pkg-title=""
             >
               {displayName()}
@@ -253,7 +253,7 @@ export function PackageCard(props: PackageCardProps) {
             >
               <span
                 data-testid="remote-installed-badge"
-                class="shrink-0 rounded-full bg-ui-primary-container px-2 py-0.5 text-[10.5px] font-semibold text-ui-on-primary-container"
+                class="shrink-0 rounded-full bg-ui-primary-container px-2 py-0.5 text-[0.6563rem] font-semibold text-ui-on-primary-container"
               >
                 {props.dict.installedOnAnotherDevice}
               </span>
@@ -261,14 +261,14 @@ export function PackageCard(props: PackageCardProps) {
           </div>
           <Show when={sourceSpaceLabel()}>
             {(label) => (
-              <div class="ns-truncate text-[11.5px] font-medium text-ui-primary">
+              <div class="ns-truncate text-[0.7188rem] font-medium text-ui-primary">
                 {label()}
               </div>
             )}
           </Show>
           <Show when={localizedDescription()}>
             {(desc) => (
-              <div class="line-clamp-2 text-[13px] leading-[1.48] text-ui-muted">
+              <div class="line-clamp-2 text-[0.8125rem] leading-[1.48] text-ui-muted">
                 {desc()}
               </div>
             )}

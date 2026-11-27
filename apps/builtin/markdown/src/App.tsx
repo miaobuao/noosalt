@@ -682,7 +682,7 @@ export function App() {
             />
           </span>
           <span
-            class="ns-truncate text-[14.5px] font-semibold text-ui-ink max-[560px]:hidden"
+            class="ns-truncate text-[0.9063rem] font-semibold text-ui-ink max-[560px]:hidden"
             id="activeFileTitle"
           >
             {target() ? target()!.name : dict().untitled}
@@ -789,7 +789,7 @@ export function App() {
             }
             class={
               canWrite()
-                ? "max-[560px]:!min-h-[30px] max-[560px]:!px-3 max-[560px]:!text-[12px]"
+                ? "max-[560px]:!min-h-[30px] max-[560px]:!px-3 max-[560px]:!text-[0.75rem]"
                 : "!hidden"
             }
             disabled={!canSave()}
@@ -974,13 +974,13 @@ export function App() {
             id="binaryView"
           >
             <div class="ns-card flex max-w-[360px] flex-col items-center gap-2.5 text-center">
-              <div class="ns-truncate text-[14.5px] font-bold text-ui-ink">
+              <div class="ns-truncate text-[0.9063rem] font-bold text-ui-ink">
                 {target()?.name || ""}
               </div>
               <div class="ns-muted">
                 {dict().binaryLabel(formatByteSize(byteLength()))}
               </div>
-              <div class="text-[12px] text-ui-muted">{dict().binaryHint}</div>
+              <div class="text-[0.75rem] text-ui-muted">{dict().binaryHint}</div>
             </div>
           </div>
 
@@ -1007,7 +1007,7 @@ export function App() {
                 })()}
               </div>
               <Show when={docState().kind === "too-large"}>
-                <div class="text-[12.5px] text-ui-muted">
+                <div class="text-[0.7813rem] text-ui-muted">
                   {dict().tooLargeHint(
                     formatByteSize(byteLength()),
                     formatByteSize(MAX_EDITABLE_BYTES),
@@ -1040,7 +1040,7 @@ export function App() {
 
       <Show when={isEditorVisible()}>
         <footer
-          class="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-ui-border bg-ui-surface-low px-2.5 text-[11.5px] text-ui-muted select-none"
+          class="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-ui-border bg-ui-surface-low px-2.5 text-[0.7188rem] text-ui-muted select-none"
           aria-label="Markdown status"
         >
           <div class="flex min-w-0 items-center gap-1">
@@ -1052,7 +1052,7 @@ export function App() {
             </span>
             <button
               type="button"
-              class="inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-[7px] font-mono text-[11.5px] font-medium whitespace-nowrap text-ui-muted tabular-nums transition duration-140 hover:bg-ui-surface-high hover:text-ui-ink max-[760px]:hidden"
+              class="inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-[7px] font-mono text-[0.7188rem] font-medium whitespace-nowrap text-ui-muted tabular-nums transition duration-140 hover:bg-ui-surface-high hover:text-ui-ink max-[760px]:hidden"
               title={dict().gotoTitle}
               onClick={() => openGotoBar()}
             >
@@ -1060,7 +1060,7 @@ export function App() {
             </button>
             <Show when={isLargeFile()}>
               <span
-                class="rounded-ui-pill bg-ui-error-container px-[7px] py-px text-[10.5px] font-semibold whitespace-nowrap text-ui-on-error-container"
+                class="rounded-ui-pill bg-ui-error-container px-[7px] py-px text-[0.6563rem] font-semibold whitespace-nowrap text-ui-on-error-container"
                 title={dict().largeFileTooltip}
               >
                 {dict().largeFileMode}
@@ -1071,7 +1071,7 @@ export function App() {
           <div class="flex min-w-0 items-center gap-1">
             <button
               type="button"
-              class="inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-[7px] text-[11.5px] font-semibold whitespace-nowrap text-ui-primary transition duration-140 hover:bg-ui-surface-high"
+              class="inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-[7px] text-[0.7188rem] font-semibold whitespace-nowrap text-ui-primary transition duration-140 hover:bg-ui-surface-high"
               title={dict().toggleModeHint}
               onClick={() => toggleLiveAndSource()}
             >
@@ -1079,7 +1079,7 @@ export function App() {
             </button>
             <button
               type="button"
-              class="inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-[7px] font-mono text-[11.5px] font-medium whitespace-nowrap text-ui-muted tabular-nums transition duration-140 hover:not-disabled:bg-ui-surface-high hover:not-disabled:text-ui-ink disabled:cursor-default disabled:opacity-65 max-[560px]:hidden"
+              class="inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-[7px] font-mono text-[0.7188rem] font-medium whitespace-nowrap text-ui-muted tabular-nums transition duration-140 hover:not-disabled:bg-ui-surface-high hover:not-disabled:text-ui-ink disabled:cursor-default disabled:opacity-65 max-[560px]:hidden"
               title={dict().eolLabel}
               disabled={!canWrite()}
               onClick={() => toggleEol()}

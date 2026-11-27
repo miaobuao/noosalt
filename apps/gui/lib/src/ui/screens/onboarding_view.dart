@@ -350,6 +350,7 @@ class _OnboardingViewState extends State<OnboardingView>
     final ctrl = widget.controller;
     final pairing = ctrl.enrolleePairing;
     final isRejected = pairing?.phase == EnrolleePairingPhaseDto.rejected;
+    final uiScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.6);
 
     return Scaffold(
       backgroundColor: cs.surfaceContainer,
@@ -403,9 +404,9 @@ class _OnboardingViewState extends State<OnboardingView>
                   ),
                   child: Center(
                     child: ConstrainedBox(
-                      constraints: const BoxConstraints(
-                        maxWidth: 720,
-                        minHeight: 36,
+                      constraints: BoxConstraints(
+                        maxWidth: 720 * uiScale,
+                        minHeight: 36 * uiScale,
                       ),
                       child: Row(
                         children: [
@@ -458,7 +459,7 @@ class _OnboardingViewState extends State<OnboardingView>
                     child: SingleChildScrollView(
                       padding: const EdgeInsets.fromLTRB(20, 0, 20, 32),
                       child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 460),
+                        constraints: BoxConstraints(maxWidth: 480 * uiScale),
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.stretch,

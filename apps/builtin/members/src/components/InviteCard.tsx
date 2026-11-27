@@ -37,7 +37,7 @@ export interface InviteCardProps {
 }
 
 const CHIP_BASE =
-  "inline-flex cursor-pointer items-center rounded-full border px-[11px] py-[5px] text-[12.5px] transition disabled:cursor-not-allowed disabled:opacity-50";
+  "inline-flex cursor-pointer items-center rounded-full border px-[11px] py-[5px] text-[0.7813rem] transition disabled:cursor-not-allowed disabled:opacity-50";
 const CHIP_ACTIVE =
   "border-ui-primary bg-ui-primary-container font-semibold text-ui-primary";
 const CHIP_IDLE =
@@ -54,7 +54,7 @@ export function InviteCard(props: InviteCardProps) {
       class={props.visible ? "ns-card flex flex-col gap-3" : "hidden"}
       id="inviteCard"
     >
-      <div class="text-[14px] font-bold text-ui-ink" id="inviteTitle">
+      <div class="text-[0.875rem] font-bold text-ui-ink" id="inviteTitle">
         {props.dict.inviteTitle}
       </div>
       <div class="flex flex-wrap items-center justify-between gap-2.5">
@@ -78,7 +78,7 @@ export function InviteCard(props: InviteCardProps) {
       </div>
 
       <div class="flex flex-col gap-2">
-        <span class="text-[11.5px] font-semibold text-ui-muted">
+        <span class="text-[0.7188rem] font-semibold text-ui-muted">
           {props.dict.audienceLabel}
         </span>
         <div class="flex flex-wrap items-center gap-1.5" role="radiogroup">
@@ -141,7 +141,7 @@ export function InviteCard(props: InviteCardProps) {
           <Match when={props.audience.kind === "open" ? props.audience : null}>
             {(openDraft) => (
               <>
-                <span class="text-[11.5px] font-semibold text-ui-muted">
+                <span class="text-[0.7188rem] font-semibold text-ui-muted">
                   {props.dict.maxUsesLabel}
                 </span>
                 <div class="flex flex-wrap items-center gap-1.5">
@@ -216,7 +216,7 @@ export function InviteCard(props: InviteCardProps) {
                       <input
                         type="number"
                         min="1"
-                        class="ns-input min-h-[30px] w-[84px] px-2.5 py-1 text-[12.5px]"
+                        class="ns-input min-h-[30px] w-[84px] px-2.5 py-1 text-[0.7813rem]"
                         id="customMaxUsesInput"
                         placeholder={props.dict.maxUsesPlaceholder}
                         value={custom().raw}
@@ -240,7 +240,7 @@ export function InviteCard(props: InviteCardProps) {
       </div>
 
       <div class="flex flex-col gap-2">
-        <span class="text-[11.5px] font-semibold text-ui-muted">
+        <span class="text-[0.7188rem] font-semibold text-ui-muted">
           {props.dict.expiryLabel}
         </span>
         <div class="flex flex-wrap items-center gap-1.5">
@@ -312,7 +312,7 @@ export function InviteCard(props: InviteCardProps) {
                 <input
                   type="number"
                   min="1"
-                  class="ns-input min-h-[30px] w-[84px] px-2.5 py-1 text-[12.5px]"
+                  class="ns-input min-h-[30px] w-[84px] px-2.5 py-1 text-[0.7813rem]"
                   id="customExpiryInput"
                   placeholder={props.dict.expiryPlaceholder}
                   value={custom().raw}
@@ -339,7 +339,7 @@ export function InviteCard(props: InviteCardProps) {
                     { value: "hours", label: props.dict.unitHours },
                     { value: "days", label: props.dict.unitDays },
                   ]}
-                  triggerClass="min-h-[30px] py-1 px-2.5 text-[12.5px]"
+                  triggerClass="min-h-[30px] py-1 px-2.5 text-[0.7813rem]"
                 />
               </>
             )}

@@ -125,19 +125,19 @@ export function SideThreadPane(props: {
             />
           </Show>
           <span
-            class="truncate text-[12px] font-semibold text-ui-ink"
+            class="truncate text-[0.75rem] font-semibold text-ui-ink"
             title={props.thread.title}
           >
             {props.thread.title || props.t().untitledSession}
           </span>
           <Show when={props.thread.origin.kind === "side_chat"}>
-            <span class="inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-ui-primary/35 bg-ui-primary/10 px-[5px] py-px text-[10px] font-semibold text-ui-primary">
+            <span class="inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-ui-primary/35 bg-ui-primary/10 px-[5px] py-px text-[0.625rem] font-semibold text-ui-primary">
               <Columns2Icon size={9} />
               <span>{props.t().openSideChatAction}</span>
             </span>
           </Show>
           <Show when={isReadOnly()}>
-            <span class="inline-flex shrink-0 items-center gap-[5px] rounded-[5px] bg-ui-ink/[0.07] px-[5px] py-px text-[10px] font-semibold text-ui-muted">
+            <span class="inline-flex shrink-0 items-center gap-[5px] rounded-[5px] bg-ui-ink/[0.07] px-[5px] py-px text-[0.625rem] font-semibold text-ui-muted">
               {props.t().runtimeModeReadOnly}
             </span>
           </Show>
@@ -232,7 +232,7 @@ export function SideThreadPane(props: {
           <div class="flex flex-col gap-1.5 rounded-[10px] border border-ag-rim-strong bg-ag-card px-2.5 py-2">
             <textarea
               ref={textareaEl}
-              class="side-mini-textarea w-full resize-none border-none bg-transparent font-[inherit] text-[12.5px] leading-[1.45] text-ui-ink outline-none"
+              class="side-mini-textarea w-full resize-none border-none bg-transparent font-[inherit] text-[0.7813rem] leading-[1.45] text-ui-ink outline-none"
               rows={2}
               placeholder={
                 props.isRunning
@@ -256,7 +256,7 @@ export function SideThreadPane(props: {
             />
             <div class="flex items-center justify-between gap-2">
               <Show when={isReadOnly()}>
-                <span class="inline-flex items-center gap-1 text-[11px] text-ui-muted">
+                <span class="inline-flex items-center gap-1 text-[0.6875rem] text-ui-muted">
                   <LockIcon size={10} />
                   <span>{props.t().readOnlyToolsHint}</span>
                 </span>
@@ -288,7 +288,7 @@ export function SideThreadPane(props: {
           class="flex min-h-7 items-center justify-between gap-2"
           data-testid="side-readonly-composer-bar"
         >
-          <div class="flex min-w-0 flex-1 items-center gap-1.5 text-[11.5px] text-ui-muted">
+          <div class="flex min-w-0 flex-1 items-center gap-1.5 text-[0.7188rem] text-ui-muted">
             <Show
               when={props.isRunning}
               fallback={<CheckCircleIcon size={12} />}
@@ -303,7 +303,7 @@ export function SideThreadPane(props: {
                   : props.t().toolDone}
             </span>
             <Show when={isReadOnly()}>
-              <span class="inline-flex h-[18px] shrink-0 items-center justify-center gap-1 rounded-[5px] bg-ui-ink/[0.07] px-[5px] text-[10px] leading-none font-semibold text-ui-muted">
+              <span class="inline-flex h-[18px] shrink-0 items-center justify-center gap-1 rounded-[5px] bg-ui-ink/[0.07] px-[5px] text-[0.625rem] leading-none font-semibold text-ui-muted">
                 <LockIcon size={9} />
                 <span class="ag-cap-center">{props.t().runtimeModeReadOnly}</span>
               </span>
@@ -328,7 +328,7 @@ export function SideThreadPane(props: {
             </Show>
             <button
               type="button"
-              class="inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-ui-pill border border-ui-border/80 bg-ui-surface-low px-[7px] text-[11px] font-semibold whitespace-nowrap text-ui-muted transition hover:bg-ui-surface-high hover:text-ui-ink"
+              class="inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-ui-pill border border-ui-border/80 bg-ui-surface-low px-[7px] text-[0.6875rem] font-semibold whitespace-nowrap text-ui-muted transition hover:bg-ui-surface-high hover:text-ui-ink"
               data-testid="side-steer-toggle-btn"
               onClick={() => {
                 setReplyOpen((v) => !v);

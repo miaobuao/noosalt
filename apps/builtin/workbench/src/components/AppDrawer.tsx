@@ -189,7 +189,7 @@ export function AppDrawer(props: AppDrawerProps) {
   function renderTrustPill(space: SpaceStatusSummary) {
     if (space.isPersonal) {
       return (
-        <span class="inline-flex items-center gap-1 rounded-full bg-[var(--ui-primary-container)]/70 px-1.5 py-0.5 text-[10px] font-medium text-[var(--ui-on-primary-container)]">
+        <span class="inline-flex items-center gap-1 rounded-full bg-[var(--ui-primary-container)]/70 px-1.5 py-0.5 text-[0.625rem] font-medium text-[var(--ui-on-primary-container)]">
           <LockIcon size={9} />
           <span>{props.dict.personalBadge}</span>
         </span>
@@ -197,14 +197,14 @@ export function AppDrawer(props: AppDrawerProps) {
     }
     if (!space.canWrite) {
       return (
-        <span class="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+        <span class="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-amber-700 dark:text-amber-300">
           <LockIcon size={9} />
           <span>{props.dict.readOnlyBadge}</span>
         </span>
       );
     }
     return (
-      <span class="inline-flex items-center gap-1 rounded-full bg-[var(--ui-surface-high)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ui-muted)]">
+      <span class="inline-flex items-center gap-1 rounded-full bg-[var(--ui-surface-high)] px-1.5 py-0.5 text-[0.625rem] font-medium text-[var(--ui-muted)]">
         <UsersIcon size={9} />
         <span>{props.dict.sharedBadge}</span>
       </span>
@@ -257,7 +257,7 @@ export function AppDrawer(props: AppDrawerProps) {
               />
             </Show>
           </span>
-          <span class="w-full truncate text-[11.5px] font-medium text-[var(--ui-ink)]">
+          <span class="w-full truncate text-[0.7188rem] font-medium text-[var(--ui-ink)]">
             {resolveLocalizedText(app.name, locale(), app.appId)}
           </span>
         </button>
@@ -303,7 +303,7 @@ export function AppDrawer(props: AppDrawerProps) {
             data-testid="drawer-search-input"
             value={query()}
             placeholder={props.dict.drawerSearchPlaceholder}
-            class="min-w-0 flex-1 bg-transparent text-[13px] text-[var(--ui-ink)] outline-none placeholder:text-[var(--ui-muted)]"
+            class="min-w-0 flex-1 bg-transparent text-[0.8125rem] text-[var(--ui-ink)] outline-none placeholder:text-[var(--ui-muted)]"
             onInput={(e) => setQuery(e.currentTarget.value)}
           />
           <Show when={query().length > 0}>
@@ -330,7 +330,7 @@ export function AppDrawer(props: AppDrawerProps) {
               aria-selected={contextFilter() === "all"}
               data-testid="drawer-filter-all"
               class={cn(
-                "shrink-0 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                "shrink-0 rounded-full px-2.5 py-1 text-[0.7188rem] font-medium transition-colors",
                 contextFilter() === "all"
                   ? "bg-[var(--ui-primary-container)] text-[var(--ui-on-primary-container)]"
                   : "bg-[var(--ui-surface-low)] text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]",
@@ -345,7 +345,7 @@ export function AppDrawer(props: AppDrawerProps) {
               aria-selected={contextFilter() === "global"}
               data-testid="drawer-filter-global"
               class={cn(
-                "shrink-0 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                "shrink-0 rounded-full px-2.5 py-1 text-[0.7188rem] font-medium transition-colors",
                 contextFilter() === "global"
                   ? "bg-[var(--ui-primary-container)] text-[var(--ui-on-primary-container)]"
                   : "bg-[var(--ui-surface-low)] text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]",
@@ -362,7 +362,7 @@ export function AppDrawer(props: AppDrawerProps) {
                   aria-selected={contextFilter() === space.spaceHex}
                   data-testid={`drawer-filter-space-${space.spaceHex.slice(0, 8)}`}
                   class={cn(
-                    "flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                    "flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[0.7188rem] font-medium transition-colors",
                     contextFilter() === space.spaceHex
                       ? "bg-[var(--ui-primary-container)] text-[var(--ui-on-primary-container)]"
                       : "bg-[var(--ui-surface-low)] text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]",
@@ -388,7 +388,7 @@ export function AppDrawer(props: AppDrawerProps) {
           }
         >
           <section class="space-y-1.5">
-            <div class="text-[10.5px] font-bold tracking-[0.06em] text-[var(--ui-muted)] uppercase">
+            <div class="text-[0.6563rem] font-bold tracking-[0.06em] text-[var(--ui-muted)] uppercase">
               {props.dict.runningTasks}
             </div>
             <div class="flex items-center gap-2 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -412,7 +412,7 @@ export function AppDrawer(props: AppDrawerProps) {
                         </span>
                         <Show when={sp()}>
                           {(s) => (
-                            <span class="max-w-[72px] truncate rounded bg-[var(--ui-surface-high)] px-1.5 py-0.5 text-[10px] text-[var(--ui-muted)]">
+                            <span class="max-w-[72px] truncate rounded bg-[var(--ui-surface-high)] px-1.5 py-0.5 text-[0.625rem] text-[var(--ui-muted)]">
                               {s().name}
                             </span>
                           )}
@@ -439,10 +439,10 @@ export function AppDrawer(props: AppDrawerProps) {
           <section data-testid="drawer-section-global" class="space-y-2">
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-2">
-                <span class="text-[11px] font-bold tracking-[0.06em] text-[var(--ui-muted)] uppercase">
+                <span class="text-[0.6875rem] font-bold tracking-[0.06em] text-[var(--ui-muted)] uppercase">
                   {props.dict.systemGlobalGroup}
                 </span>
-                <span class="rounded-full bg-[var(--ui-surface-high)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ui-muted)]">
+                <span class="rounded-full bg-[var(--ui-surface-high)] px-1.5 py-0.5 text-[0.625rem] font-medium text-[var(--ui-muted)]">
                   {props.dict.systemGlobalBadge}
                 </span>
               </div>
@@ -470,10 +470,10 @@ export function AppDrawer(props: AppDrawerProps) {
                     class="flex min-w-0 items-center gap-2 rounded-lg py-0.5 pr-1 text-left transition-colors hover:text-[var(--ui-ink)]"
                     onClick={() => toggleSection(section.space.spaceHex)}
                   >
-                    <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-[var(--ui-surface-high)] text-[10.5px] font-bold text-[var(--ui-ink)]">
+                    <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-[var(--ui-surface-high)] text-[0.6563rem] font-bold text-[var(--ui-ink)]">
                       {spaceMonogram(section.space.name)}
                     </span>
-                    <span class="truncate text-[12.5px] font-semibold text-[var(--ui-ink)]">
+                    <span class="truncate text-[0.7813rem] font-semibold text-[var(--ui-ink)]">
                       {section.space.name}
                     </span>
                     {renderTrustPill(section.space)}
@@ -489,7 +489,7 @@ export function AppDrawer(props: AppDrawerProps) {
                       <Show when={section.index > 0}>
                         <button
                           type="button"
-                          class="rounded-md px-1.5 py-0.5 text-[11px] text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
+                          class="rounded-md px-1.5 py-0.5 text-[0.6875rem] text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
                           title={props.dict.moveSpaceUp}
                           onClick={() => props.onMoveSpace(section.space.spaceHex, -1)}
                         >
@@ -499,7 +499,7 @@ export function AppDrawer(props: AppDrawerProps) {
                       <Show when={section.index < props.spaces.length - 1}>
                         <button
                           type="button"
-                          class="rounded-md px-1.5 py-0.5 text-[11px] text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
+                          class="rounded-md px-1.5 py-0.5 text-[0.6875rem] text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
                           title={props.dict.moveSpaceDown}
                           onClick={() => props.onMoveSpace(section.space.spaceHex, 1)}
                         >
@@ -508,7 +508,7 @@ export function AppDrawer(props: AppDrawerProps) {
                       </Show>
                       <button
                         type="button"
-                        class="rounded-md px-1.5 py-0.5 text-[11px] text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
+                        class="rounded-md px-1.5 py-0.5 text-[0.6875rem] text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
                         title={props.dict.renameSpaceAlias}
                         onClick={() => {
                           if (isEditing()) {
@@ -550,7 +550,7 @@ export function AppDrawer(props: AppDrawerProps) {
                     >
                       <button
                         type="button"
-                        class="rounded-lg px-2 py-1 text-[11px] text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)]"
+                        class="rounded-lg px-2 py-1 text-[0.6875rem] text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)]"
                         onClick={() => {
                           props.onSetSpaceAlias(section.space.spaceHex, null);
                           setEditingSpaceHex(null);
@@ -561,7 +561,7 @@ export function AppDrawer(props: AppDrawerProps) {
                     </Show>
                     <button
                       type="submit"
-                      class="rounded-lg bg-[var(--ui-primary)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ui-on-primary,#fff)]"
+                      class="rounded-lg bg-[var(--ui-primary)] px-2.5 py-1 text-[0.6875rem] font-semibold text-[var(--ui-on-primary,#fff)]"
                     >
                       {props.dict.save}
                     </button>
@@ -600,7 +600,7 @@ export function AppDrawer(props: AppDrawerProps) {
             class="wb-chrome flex h-full w-full flex-col overflow-hidden"
           >
             <header class="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--ui-border)] px-4">
-              <span class="text-[15px] font-semibold text-[var(--ui-ink)]">
+              <span class="text-[0.9375rem] font-semibold text-[var(--ui-ink)]">
                 {props.dict.apps}
               </span>
               <div class="flex shrink-0 items-center gap-0.5">

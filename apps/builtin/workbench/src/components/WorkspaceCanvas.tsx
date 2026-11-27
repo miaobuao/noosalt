@@ -373,7 +373,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
               </div>
             )}
           </Show>
-          <span class="text-[11px] font-medium text-[var(--ui-primary)]">
+          <span class="text-[0.6875rem] font-medium text-[var(--ui-primary)]">
             {zoneHintLabel(zone)}
           </span>
         </div>
@@ -624,7 +624,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
               }
             >
               {(spaceName) => (
-                <span class="max-w-[96px] shrink-0 truncate rounded-md bg-[var(--ui-surface-high)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ui-muted)]">
+                <span class="max-w-[96px] shrink-0 truncate rounded-md bg-[var(--ui-surface-high)] px-1.5 py-0.5 text-[0.6563rem] font-medium text-[var(--ui-muted)]">
                   {spaceName()}
                 </span>
               )}

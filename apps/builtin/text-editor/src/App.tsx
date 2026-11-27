@@ -592,7 +592,7 @@ export function App() {
             />
           </span>
           <span
-            class="ns-truncate text-[14.5px] font-bold text-ui-ink max-[560px]:hidden"
+            class="ns-truncate text-[0.9063rem] font-bold text-ui-ink max-[560px]:hidden"
             id="activeFileTitle"
           >
             {target() ? target()!.name : dict().untitled}
@@ -703,7 +703,7 @@ export function App() {
             }
             class={
               canWrite()
-                ? "max-[560px]:!min-h-[30px] max-[560px]:!px-3 max-[560px]:!text-[12px]"
+                ? "max-[560px]:!min-h-[30px] max-[560px]:!px-3 max-[560px]:!text-[0.75rem]"
                 : "!hidden"
             }
             disabled={!canSave()}
@@ -903,7 +903,7 @@ export function App() {
             <CodeIcon size={24} strokeWidth={1.9} />
           </div>
           <div
-            class="ns-truncate max-w-full text-[14.5px] font-bold text-ui-ink"
+            class="ns-truncate max-w-full text-[0.9063rem] font-bold text-ui-ink"
             id="binaryTitle"
           >
             {target()?.name || ""}
@@ -911,7 +911,7 @@ export function App() {
           <div class="ns-muted" id="binaryMeta">
             {dict().binaryLabel(formatByteSize(byteLength()))}
           </div>
-          <div class="text-[12px] text-ui-muted">
+          <div class="text-[0.75rem] text-ui-muted">
             {dict().binaryHint}
           </div>
         </div>
@@ -943,7 +943,7 @@ export function App() {
             })()}
           </div>
           <Show when={docState().kind === "too-large"}>
-            <div class="text-[12.5px] text-ui-muted">
+            <div class="text-[0.7813rem] text-ui-muted">
               {dict().tooLargeHint(
                 formatByteSize(byteLength()),
                 formatByteSize(MAX_EDITABLE_BYTES),
