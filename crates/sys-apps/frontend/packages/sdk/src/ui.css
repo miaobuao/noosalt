@@ -324,6 +324,8 @@ body {
   gap: var(--ns-space-2);
   height: var(--ns-bar-height);
   padding: 0 14px;
+  min-width: 0;
+  overflow: hidden;
   border-bottom: 1px solid var(--ns-border);
   background: var(--ns-surface);
   flex-shrink: 0;
@@ -469,7 +471,7 @@ body {
   font-size: var(--ns-text-md);
   font-weight: 600;
   color: var(--ns-ink);
-  max-width: 280px;
+  max-width: min(280px, 100%);
 }
 
 .ns-empty-actions {
@@ -511,17 +513,19 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: var(--ns-space-4);
+  padding: clamp(8px, 3vw, var(--ns-space-4));
   z-index: 999;
 }
 
 .ns-modal {
   width: 100%;
   max-width: 400px;
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
   background: var(--ns-surface-high);
   color: var(--ns-ink);
   border-radius: var(--ns-radius-xl);
-  padding: var(--ns-space-6);
+  padding: clamp(16px, 4vw, var(--ns-space-6));
   display: flex;
   flex-direction: column;
   gap: var(--ns-space-4);

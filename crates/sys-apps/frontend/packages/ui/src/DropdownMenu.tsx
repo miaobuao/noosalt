@@ -13,7 +13,7 @@ export function NsDropdownMenuContent(props: ComponentProps<typeof KobalteDropdo
     <KobalteDropdownMenu.Portal>
       <KobalteDropdownMenu.Content
         class={cn(
-          "z-960 min-w-[180px] rounded-ns-md border border-ns-border bg-ns-surface-high p-1 text-ns-ink shadow-[0_12px_32px_rgba(0,0,0,0.24)] outline-none",
+          "z-960 min-w-[min(180px,calc(100vw-16px))] max-w-[calc(100vw-16px)] max-h-[min(420px,calc(100dvh-24px))] overflow-y-auto rounded-ns-md border border-ns-border bg-ns-surface-high p-1 text-ns-ink shadow-[0_12px_32px_rgba(0,0,0,0.24)] outline-none",
           local.class,
         )}
         {...rest}

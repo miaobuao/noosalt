@@ -40,7 +40,7 @@ export function ConflictModal(props: ConflictModalProps) {
               }}
             >
               <Dialog.Content
-                class="flex w-full max-w-[400px] flex-col gap-4 rounded-ns-xl bg-ns-surface-high p-6 text-ns-ink shadow-[0_12px_36px_rgba(0,0,0,0.22)] outline-none"
+                class="flex max-h-[calc(100dvh-24px)] w-full max-w-[400px] flex-col gap-4 overflow-y-auto rounded-ns-xl bg-ns-surface-high p-[clamp(16px,4vw,24px)] text-ns-ink shadow-[0_12px_36px_rgba(0,0,0,0.22)] outline-none"
                 onOpenAutoFocus={(e) => {
                   e.preventDefault();
                   requestAnimationFrame(() => replaceBtnRef?.focus());

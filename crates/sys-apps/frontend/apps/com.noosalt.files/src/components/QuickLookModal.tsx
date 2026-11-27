@@ -289,7 +289,7 @@ export function QuickLookModal(props: QuickLookModalProps) {
                     if (c.kind === "image") {
                       return (
                         <img
-                          class="max-h-[420px] max-w-full rounded-ns-sm object-contain"
+                          class="max-h-[min(420px,60dvh)] max-w-full rounded-ns-sm object-contain"
                           src={c.url}
                           alt={t().item.name}
                         />

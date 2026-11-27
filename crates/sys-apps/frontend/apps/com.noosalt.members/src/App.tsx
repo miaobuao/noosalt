@@ -391,7 +391,7 @@ export function App() {
     <>
       <div class="ns-bar">
         <span
-          class="text-[15px] font-bold whitespace-nowrap text-ns-ink"
+          class="min-w-0 truncate text-[15px] font-bold text-ns-ink"
           id="membersTitle"
         >
           {activeSpace()?.name || dict().title}
@@ -402,7 +402,7 @@ export function App() {
         <span class="min-w-2 flex-1" />
         <input
           type="search"
-          class="ns-input min-h-8 w-[190px] max-w-[44vw] px-3 py-1 text-[12.5px] max-[600px]:w-[140px]"
+          class="ns-input min-h-8 w-[clamp(108px,32vw,190px)] min-w-0 px-3 py-1 text-[12.5px]"
           id="searchInput"
           placeholder={dict().searchPlaceholder}
           value={searchQuery()}

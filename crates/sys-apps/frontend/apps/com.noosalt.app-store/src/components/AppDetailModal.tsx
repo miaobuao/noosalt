@@ -120,7 +120,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
               }}
             >
               <Dialog.Content
-                class="flex max-h-[min(700px,88vh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[22px] border border-ns-border bg-ns-surface text-ns-ink shadow-[0_24px_64px_rgba(0,0,0,0.28)] outline-none"
+                class="flex max-h-[min(700px,88dvh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[22px] border border-ns-border bg-ns-surface text-ns-ink shadow-[0_24px_64px_rgba(0,0,0,0.28)] outline-none"
                 aria-label={item().name || item().appId}
               >
                 {/* Hero Header */}
@@ -219,7 +219,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
                 </div>
 
                 {/* Apple App Store 4-column Key Metrics Strip */}
-                <div class="grid shrink-0 grid-cols-4 divide-x divide-ns-border border-y border-ns-border bg-ns-surface-low/65 py-2.5 text-center">
+                <div class="grid shrink-0 grid-cols-2 gap-y-2 border-y border-ns-border bg-ns-surface-low/65 py-2.5 text-center min-[380px]:grid-cols-4 min-[380px]:gap-y-0 min-[380px]:divide-x min-[380px]:divide-ns-border">
                   <div class="px-2">
                     <div class="text-[10px] font-bold tracking-[0.05em] text-ns-muted uppercase">
                       {props.dict.detailVersion}
@@ -279,7 +279,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
                             <div class="flex flex-wrap gap-1.5">
                               <For each={item().requestedCapabilities}>
                                 {(cap) => (
-                                  <span class="ns-mono inline-flex items-center gap-1 rounded-full bg-ns-surface-container px-2.5 py-0.5 text-[11px] font-medium text-ns-ink">
+                                  <span class="ns-mono inline-flex max-w-full items-center gap-1 rounded-full bg-ns-surface-container px-2.5 py-0.5 text-[11px] font-medium text-ns-ink break-all">
                                     <ShieldIcon size={11} class="text-ns-primary" />
                                     {cap}
                                   </span>

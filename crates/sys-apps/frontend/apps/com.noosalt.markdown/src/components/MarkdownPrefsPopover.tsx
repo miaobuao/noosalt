@@ -51,7 +51,7 @@ export function MarkdownPrefsPopover(props: MarkdownPrefsPopoverProps) {
       </NsPopoverTrigger>
       <NsPopoverContent
         aria-label={props.dict.prefsTitle}
-        class="z-40 flex w-[248px] flex-col gap-2 rounded-ns-md border border-ns-border bg-ns-surface-high p-2.5 text-ns-ink shadow-[0_10px_28px_rgba(0,0,0,0.2)]"
+        class="z-40 flex w-[min(248px,calc(100vw-16px))] flex-col gap-2 rounded-ns-md border border-ns-border bg-ns-surface-high p-2.5 text-ns-ink shadow-[0_10px_28px_rgba(0,0,0,0.2)]"
       >
         <div class="flex min-h-7 items-center justify-between gap-2 px-1">
           <span class="text-[12.5px] font-medium text-ns-ink">

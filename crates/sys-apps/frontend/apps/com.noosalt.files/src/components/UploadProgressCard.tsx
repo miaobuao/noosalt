@@ -434,7 +434,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
           </Show>
 
           <Show when={props.expanded && pr().tasks.length > 0}>
-            <div class="mt-0.5 flex max-h-[260px] flex-col gap-1.5 overflow-y-auto pr-0.5">
+            <div class="mt-0.5 flex max-h-[min(260px,50dvh)] flex-col gap-1.5 overflow-y-auto pr-0.5">
               <For each={orderedTasks()}>
                 {(t) => (
                   <div

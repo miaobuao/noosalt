@@ -177,7 +177,7 @@ export function ContextMenu(props: ContextMenuProps) {
         }}
       />
       <NsDropdownMenuContent
-        class="flex min-w-[188px] flex-col gap-0.5 rounded-ns-md border border-ns-border bg-ns-surface-high/94 p-1.5 shadow-[0_12px_32px_rgba(15,23,42,0.22)] backdrop-blur-[16px]"
+        class="flex min-w-[min(188px,calc(100vw-16px))] max-w-[calc(100vw-16px)] flex-col gap-0.5 rounded-ns-md border border-ns-border bg-ns-surface-high/94 p-1.5 shadow-[0_12px_32px_rgba(15,23,42,0.22)] backdrop-blur-[16px]"
         onCloseAutoFocus={(e) => e.preventDefault()}
       >
         <For each={actions()}>

@@ -654,7 +654,7 @@ export function App() {
             <NsPopoverContent
               id="shortcutsPopover"
               aria-label={dict().shortcutsTitle}
-              class="w-[316px] p-3 text-[12px]"
+              class="w-[min(316px,calc(100vw-16px))] p-3 text-[12px]"
             >
               <div class="mb-2.5 flex items-center justify-between gap-2">
                 <span class="text-[12.5px] font-bold text-ns-ink">

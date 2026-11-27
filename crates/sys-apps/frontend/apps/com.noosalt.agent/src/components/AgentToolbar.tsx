@@ -148,7 +148,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
 
                 <Popover.Portal>
                   <Popover.Content
-                    class="ag-fade-up z-40 flex max-h-[396px] w-[316px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[13px] border border-[var(--ag-composer-glass-border)] bg-[var(--ag-popover-glass-bg)] shadow-[var(--ag-composer-glass-highlight),var(--ag-shadow-lg)] backdrop-blur-[14px] backdrop-saturate-130 outline-none"
+                    class="ag-fade-up z-40 flex max-h-[min(396px,72dvh)] w-[min(316px,calc(100vw-24px))] flex-col overflow-hidden rounded-[13px] border border-[var(--ag-composer-glass-border)] bg-[var(--ag-popover-glass-bg)] shadow-[var(--ag-composer-glass-highlight),var(--ag-shadow-lg)] backdrop-blur-[14px] backdrop-saturate-130 outline-none"
                     data-testid="agent-sessions-popover"
                   >
                     <ThreadList
@@ -266,7 +266,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
             >
               <EllipsisIcon size={14} />
             </NsDropdownMenuTrigger>
-            <NsDropdownMenuContent class="w-[232px] border-ag-rim-strong bg-[var(--ag-popover-glass-bg)] shadow-[var(--ag-composer-glass-highlight),var(--ag-shadow-lg)] backdrop-blur-md">
+            <NsDropdownMenuContent class="w-[min(232px,calc(100vw-16px))] border-ag-rim-strong bg-[var(--ag-popover-glass-bg)] shadow-[var(--ag-composer-glass-highlight),var(--ag-shadow-lg)] backdrop-blur-md">
               <NsDropdownMenuItem
                 class="justify-between gap-2 text-[12px]"
                 data-testid="agent-side-chat-btn"
@@ -378,7 +378,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
               <Show when={s().currentParentSummary()?.title}>
                 {(ptitle) => (
                   <span
-                    class="max-w-[220px] truncate text-[11.5px] text-ns-muted"
+                    class="max-w-[min(220px,45vw)] truncate text-[11.5px] text-ns-muted"
                     title={ptitle()}
                   >
                     {ptitle()}
