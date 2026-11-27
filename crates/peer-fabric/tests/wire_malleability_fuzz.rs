@@ -3,8 +3,14 @@
 //! inside standard `cargo nextest` so CI always exercises every wire decoder).
 
 use node_substrate::{
-    CipherObjectV1, InvitationWireReq, InvitationWireResp, PairingWireReq, PairingWireResp,
-    RecoveryWireReq, RecoveryWireResp,
+    AccessDomainId, BlobChunkId, BlobRef, ChunkDescriptor, ChunkEncoding, ChunkFingerprint,
+    ChunkKey, ChunkLogicalLen, CipherObjectV1, DeviceId, DeviceRef, DomainControlId, HpkeKeyPair,
+    InvitationWireReq, InvitationWireResp, KeyDistributionPayloadV1, KeyShardEntryV1,
+    KeyShardInclusionProofV1, KeyShardProofLevelV1, KeyShardV1, ManifestBranchNodeV1,
+    ManifestBranchRef, ObjectNonce, PairingWireReq, PairingWireResp, PhaseSecret, RangeFingerprint,
+    RangeNodeDigest, ReconcileBound, ReconcileMessageV1, ReconcileRangePayload, ReconcileRangeV1,
+    RecordId, RecoveryWireReq, RecoveryWireResp, UserId, derive_phase_secret_commit,
+    seal_manifest_branch, seal_sharded_key_distribution,
 };
 use peer_fabric::{
     AckCoverageKind, AckScope, DomainControlRecordV1, DomainInvitationV1, DropBucketWatermark,
@@ -86,6 +92,18 @@ fn check_all_wire_decoders(data: &[u8]) {
     assert_canonical_bijection::<DropStreamFrame>(data);
     assert_canonical_bijection::<DropEnvelopeV1>(data);
     assert_canonical_bijection::<DropUserEnvelopeV1>(data);
+    assert_canonical_bijection::<ReconcileBound>(data);
+    assert_canonical_bijection::<RangeFingerprint>(data);
+    assert_canonical_bijection::<ReconcileMessageV1>(data);
+    assert_canonical_bijection::<ManifestBranchRef>(data);
+    assert_canonical_bijection::<ManifestBranchNodeV1>(data);
+    assert_canonical_bijection::<BlobRef>(data);
+    assert_canonical_bijection::<KeyShardEntryV1>(data);
+    assert_canonical_bijection::<KeyShardV1>(data);
+    assert_canonical_bijection::<RangeNodeDigest>(data);
+    assert_canonical_bijection::<KeyShardProofLevelV1>(data);
+    assert_canonical_bijection::<KeyShardInclusionProofV1>(data);
+    assert_canonical_bijection::<KeyDistributionPayloadV1>(data);
 }
 
 #[test]
@@ -128,4 +146,183 @@ fn wire_decoders_fuzz_canonical_bijection_and_zero_panic() {
         }
         check_all_wire_decoders(&buf[..len]);
     }
+}
+
+fn mutate_and_check_canonical<T: WireValue>(valid: &T, rng: &mut SplitMix64) {
+    let base = valid.to_canonical_bytes();
+    assert_canonical_bijection::<T>(&base);
+
+    // 1. Every truncation MUST fail closed!
+    let step = (base.len() / 24).max(1);
+    let mut trunc = 0usize;
+    while trunc < base.len() {
+        assert!(
+            T::from_canonical_bytes(&base[..trunc]).is_err(),
+            "truncated {} at {trunc}/{} MUST fail decode",
+            std::any::type_name::<T>(),
+            base.len()
+        );
+        trunc += step;
+    }
+
+    // 2. Trailing garbage byte MUST fail closed!
+    let mut with_tail = base.clone();
+    with_tail.push(0x00);
+    assert!(
+        T::from_canonical_bytes(&with_tail).is_err(),
+        "trailing byte in {} MUST fail decode",
+        std::any::type_name::<T>()
+    );
+
+    // 3. Deterministic 1-bit flips across the entire valid wire payload + random multi-byte
+    //    splices MUST never panic and MUST preserve strict canonical bijection if accepted!
+    let flip_stride = (base.len() / 64).max(1);
+    let mut i = 0usize;
+    while i < base.len() {
+        for bit in [0x01u8, 0x80u8] {
+            let mut mutated = base.clone();
+            mutated[i] ^= bit;
+            assert_canonical_bijection::<T>(&mutated);
+        }
+        i += flip_stride;
+    }
+    for _ in 0..64 {
+        let mut mutated = base.clone();
+        let edits = 1 + rng.next_usize(4);
+        for _ in 0..edits {
+            let idx = rng.next_usize(mutated.len());
+            mutated[idx] ^= u8::try_from(rng.next_u64() & 0xFF).expect("u8");
+        }
+        assert_canonical_bijection::<T>(&mutated);
+    }
+}
+
+#[test]
+fn structure_aware_large_wire_envelope_mutation_fuzz() {
+    let mut rng = SplitMix64(0xCAFE_BEEF_9988_7766);
+    let dom = AccessDomainId::from_bytes([0x11; 32]);
+    let phase = DomainControlId::from_bytes([0x22; 32]);
+
+    // 1. Multi-range >100-byte ReconcileMessageV1 (Fingerprint + IdList + Skip)
+    let id_1 = RecordId::from_bytes([0x10; 32]);
+    let id_2 = RecordId::from_bytes([0x20; 32]);
+    let id_3 = RecordId::from_bytes([0x30; 32]);
+    let rec_msg = ReconcileMessageV1::new(vec![
+        ReconcileRangeV1 {
+            upper: ReconcileBound::Finite(id_1),
+            payload: ReconcileRangePayload::Fingerprint(RangeFingerprint::from_bytes([0xAB; 16])),
+        },
+        ReconcileRangeV1 {
+            upper: ReconcileBound::Finite(id_3),
+            payload: ReconcileRangePayload::IdList(vec![id_1, id_2]),
+        },
+        ReconcileRangeV1 {
+            upper: ReconcileBound::Infinity,
+            payload: ReconcileRangePayload::Skip,
+        },
+    ])
+    .expect("reconcile msg");
+    assert!(rec_msg.to_canonical_bytes().len() > 100);
+    mutate_and_check_canonical(&rec_msg, &mut rng);
+
+    // 2. Real ManifestBranchNodeV1 (Leaf + Internal) & Tree BlobRef (>300 bytes!)
+    let mut leaf_descs = Vec::new();
+    for i in 0u8..4 {
+        leaf_descs.push(ChunkDescriptor::new(
+            BlobChunkId::from_bytes([0x30 + i; 32]),
+            dom,
+            ChunkEncoding::none(ChunkLogicalLen::try_from_usize(4096).expect("len")),
+            ChunkKey::from_bytes([0x50 + i; 32]),
+            ChunkFingerprint::from_bytes([0x40 + i; 32]),
+            phase,
+        ));
+    }
+    let leaf_node = ManifestBranchNodeV1::Leaf(leaf_descs);
+    assert!(leaf_node.to_canonical_bytes().len() > 300);
+    mutate_and_check_canonical(&leaf_node, &mut rng);
+    let (_, leaf_ref) = seal_manifest_branch(
+        dom,
+        &leaf_node,
+        [0x61; 32],
+        ObjectNonce::from_bytes([0x71; 24]),
+    )
+    .expect("seal leaf");
+    let internal_node = ManifestBranchNodeV1::Internal(vec![leaf_ref.clone(), leaf_ref.clone()]);
+    assert!(internal_node.to_canonical_bytes().len() > 180);
+    mutate_and_check_canonical(&internal_node, &mut rng);
+    let (_, root_ref) = seal_manifest_branch(
+        dom,
+        &internal_node,
+        [0x62; 32],
+        ObjectNonce::from_bytes([0x72; 24]),
+    )
+    .expect("seal internal");
+    let tree_blob = BlobRef::from_tree(dom, root_ref).expect("tree blob");
+    assert!(tree_blob.to_canonical_bytes().len() > 100);
+    mutate_and_check_canonical(&tree_blob, &mut rng);
+
+    // 3. Real multi-shard KeyDistributionPayloadV1 (External + Inline), KeyShardV1, and
+    //    KeyShardInclusionProofV1 (>500 bytes!) + PeerLinkReq/PeerLinkResp wrappers!
+    let secret = PhaseSecret::from_bytes([0x88; 32]);
+    let commit = derive_phase_secret_commit(dom, &secret);
+    let mut recipients = Vec::with_capacity(80);
+    for i in 0u64..80 {
+        let mut ub = [0u8; 32];
+        ub[0] = 0xAA;
+        ub[1..9].copy_from_slice(&i.to_le_bytes());
+        let mut db = [0u8; 32];
+        db[0] = 0xBB;
+        db[1..9].copy_from_slice(&i.to_le_bytes());
+        let hpke = HpkeKeyPair::from_seed(db);
+        recipients.push((
+            DeviceRef {
+                user: UserId::from_bytes(ub),
+                device: DeviceId::from_bytes(db),
+            },
+            hpke.public_key(),
+        ));
+    }
+    let mut eph = 0u64;
+    let ext_sealed = seal_sharded_key_distribution(dom, 5, 1, &secret, commit, &recipients, || {
+        eph += 1;
+        let mut s = [0u8; 32];
+        s[0..8].copy_from_slice(&eph.to_le_bytes());
+        s
+    })
+    .expect("seal external");
+    mutate_and_check_canonical(&ext_sealed.payload, &mut rng);
+    let (ref shard0, ref proof0) = ext_sealed.shards[0];
+    assert!(shard0.to_canonical_bytes().len() > 1_000);
+    mutate_and_check_canonical(shard0, &mut rng);
+    mutate_and_check_canonical(proof0, &mut rng);
+
+    let inline_sealed =
+        seal_sharded_key_distribution(dom, 6, 1, &secret, commit, &recipients[..3], || [0xCC; 32])
+            .expect("seal inline");
+    assert!(inline_sealed.payload.to_canonical_bytes().len() > 300);
+    mutate_and_check_canonical(&inline_sealed.payload, &mut rng);
+
+    let req_reconcile = PeerLinkReq::Reconcile {
+        domain: dom,
+        aoi: ObjectScope::All,
+        message: rec_msg.clone(),
+    };
+    mutate_and_check_canonical(&req_reconcile, &mut rng);
+    let req_fetch_shard = PeerLinkReq::FetchKeyShard {
+        domain: dom,
+        phase,
+        user: recipients[0].0.user,
+    };
+    mutate_and_check_canonical(&req_fetch_shard, &mut rng);
+    let resp_key_shard = PeerLinkResp::KeyShard {
+        shard: Box::new(shard0.clone()),
+        proof: Box::new(proof0.clone()),
+    };
+    mutate_and_check_canonical(&resp_key_shard, &mut rng);
+    let resp_reconcile = PeerLinkResp::Reconcile {
+        message: Some(rec_msg),
+        request_ids: vec![id_1],
+        offer_ids: vec![id_2, id_3],
+    };
+    mutate_and_check_canonical(&resp_reconcile, &mut rng);
 }

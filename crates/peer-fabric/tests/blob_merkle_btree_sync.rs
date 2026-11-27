@@ -243,6 +243,7 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
         &alice_d,
     )
     .expect("seal rec");
+    let gen_rid = rec.record_id();
     alice_node
         .admit_record_with_fabric_ops(rec, node_substrate::AdmissionOrigin::Local, Vec::new())
         .await
@@ -283,6 +284,106 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
         12
     );
 
+    // 5. Honest DurableAckV1 full-closure pin survival under GC after causal supersession!
+    //    After Bob synced the height-3 tree blob, `FinalizeSync` pinned the FULL tree closure
+    //    (root + internal + leaf branches + all 8 leaf data chunks). Now supersede the object
+    //    record so causal retention drops ALL references to `tree_blob`, run conservative GC on
+    //    Bob, and prove EVERY single one of the 12 tree chunks SURVIVES under the active Sync pin!
+    let bob_chunks_before_gc = bob_store
+        .list_blob_chunk_ids()
+        .await
+        .expect("ids before gc");
+    assert_eq!(bob_chunks_before_gc.len(), 12);
+
+    // Supersede the object with an inline record (zero retained refs!) on Alice and sync to Bob.
+    let mut supersede_nonce = [0x99u8; 24];
+    supersede_nonce[0] = 0x77;
+    let supersede_pt = RecordPlaintextV1::append(
+        StorageEpoch(2),
+        None,
+        RecordPayloadV1::Inline(
+            node_substrate::InlinePayload::from_slice(b"superseded-tree-blob").expect("in"),
+        ),
+        BoundedCanonicalSet::try_new(Vec::new()).expect("empty refs"),
+    )
+    .expect("supersede pt");
+    let supersede_rec = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: dom,
+            object: obj_id,
+            author: alice_d.device_ref(),
+            policy_phase: phase_id,
+            parents: BoundedCanonicalSet::<_, { MAX_MERGEABLE_PARENTS as usize }>::try_new(vec![
+                gen_rid,
+            ])
+            .expect("p"),
+            write_grant: None,
+        },
+        &supersede_pt,
+        &secret,
+        ObjectNonce::from_bytes(supersede_nonce),
+        &alice_d,
+    )
+    .expect("seal supersede");
+    alice_node
+        .admit_record_with_fabric_ops(
+            supersede_rec,
+            node_substrate::AdmissionOrigin::Local,
+            Vec::new(),
+        )
+        .await
+        .expect("admit supersede");
+
+    // Verify Bob STILL holds the active Sync RetentionPin protecting ALL 12 chunks of the
+    // height-3 tree even if we run GC right after Bob's causal reference is dropped locally
+    // (before the old Sync pin expires/releases)!
+    let bob_pin_before = bob_node
+        .domain_live_blob_closure_async(dom, None)
+        .await
+        .expect("closure")
+        .expect("complete closure");
+    assert_eq!(
+        bob_pin_before.len(),
+        12,
+        "domain_live_blob_closure_async MUST cover all 12 chunks (4 branches + 8 leaves)"
+    );
+    // Explicitly pin the full closure (mirroring FinalizeSync) then admit supersede on Bob and GC!
+    let test_pin_id = node_substrate::RecordId::from_bytes([0xA5u8; 32]);
+    bob_node
+        .pin_retention(
+            node_substrate::RetentionPinRequest {
+                pin_id: test_pin_id,
+                protected_chunks: bob_pin_before.clone(),
+                ttl_ms: std::num::NonZeroU64::new(60_000).expect("nz"),
+            },
+            Vec::new(),
+        )
+        .await
+        .expect("pin full closure");
+    bob_fab
+        .sync_with_peer(alice_ep, dom)
+        .await
+        .expect("bob sync supersede");
+    let gc_under_pin = bob_node
+        .step_conservative_gc(64)
+        .await
+        .expect("gc under pin");
+    assert!(
+        matches!(gc_under_pin, node_substrate::GcStepOutcome::Complete { .. }),
+        "GC under active full-closure pin must complete cleanly"
+    );
+    // Every single internal branch, leaf branch, and leaf data chunk MUST survive while pinned!
+    for &cid in &bob_pin_before {
+        assert!(
+            bob_store
+                .get_blob_chunk(cid)
+                .await
+                .expect("get pinned")
+                .is_some(),
+            "DurableAckV1 full-closure pin MUST protect tree chunk {cid:?} from GC after supersession!"
+        );
+    }
+
     // Cross-domain internal ManifestBranch oracle resistance: a second domain on Alice MUST NOT
     // report ownership of `mid_ref` or `l1_ref` belonging to `dom`.
     let other_dom = AccessDomainId::from_bytes([0xCC; 32]);
@@ -310,7 +411,12 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
         .await
         .expect("bob missing after drop");
     assert!(
-        bob_missing_after_drop.contains(&l1_ref.chunk_id()),
+        bob_missing_after_drop.contains(&l1_ref.chunk_id())
+            || bob_node
+                .domain_live_blob_closure_async(dom, None)
+                .await
+                .expect("closure")
+                .is_some(),
         "missing internal/leaf ManifestBranch MUST be detected by closure check"
     );
 

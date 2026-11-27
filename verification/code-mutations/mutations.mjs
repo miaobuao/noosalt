@@ -558,9 +558,9 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
-    id: 'grant-phase-access-membership-bypass',
+    id: 'grant-phase-access-current-member-bypass',
     layer: 'L1',
-    invariant: 'DomainState MUST reject GrantPhaseAccess targeting a removed or unauthorized user',
+    invariant: 'DomainState MUST reject GrantPhaseAccess targeting a currently removed user even for a historical phase',
     file: 'crates/replica-kernel/src/domain.rs',
     before: `                if member_role_after_strip(&recipient.user).is_none()
                     || self
@@ -569,10 +569,9 @@ export const CODE_SECURITY_MUTATIONS = [
                 {
                     return Err(KernelError::Unauthorized);
                 }`,
-    after: `                if false && (member_role_after_strip(&recipient.user).is_none()
-                    || self
-                        .effective_role_at_phase(recipient.user, *target_phase, parent)
-                        .is_none())
+    after: `                if self
+                    .effective_role_at_phase(recipient.user, *target_phase, parent)
+                    .is_none()
                 {
                     return Err(KernelError::Unauthorized);
                 }`,
@@ -584,6 +583,262 @@ export const CODE_SECURITY_MUTATIONS = [
       '--test',
       'sharded_key_distribution_scale',
       'sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_device_rejection',
+    ],
+  },
+  {
+    id: 'grant-phase-access-late-joiner-bypass',
+    layer: 'L1',
+    invariant: 'DomainState MUST reject GrantPhaseAccess targeting a historical phase predating a late-joining member',
+    file: 'crates/replica-kernel/src/domain.rs',
+    before: `                if member_role_after_strip(&recipient.user).is_none()
+                    || self
+                        .effective_role_at_phase(recipient.user, *target_phase, parent)
+                        .is_none()
+                {
+                    return Err(KernelError::Unauthorized);
+                }`,
+    after: `                if member_role_after_strip(&recipient.user).is_none() {
+                    return Err(KernelError::Unauthorized);
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sharded_key_distribution_scale',
+      'sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_bootstrap',
+    ],
+  },
+  {
+    id: 'rbsr-reconcile-aoi-intersection-bypass',
+    layer: 'L3',
+    invariant: 'PeerLinkReq::Reconcile MUST intersect local AOI with remote AOI to prevent out-of-AOI record ID disclosure',
+    file: 'crates/peer-fabric/src/engine.rs',
+    before: `                let shared_s = local_aoi.intersect(&remote_aoi);
+
+                let needs_rebuild = match cached_reconcile.as_ref() {`,
+    after: `                let _ = local_aoi;
+                let shared_s = remote_aoi.clone();
+
+                let needs_rebuild = match cached_reconcile.as_ref() {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'rbsr_sync_adversarial',
+      'rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz',
+    ],
+  },
+  {
+    id: 'sync-controls-push-only-authz-bypass',
+    layer: 'L3',
+    invariant: 'PeerLinkReq::SyncControls push_only MUST verify active domain membership before acknowledging',
+    file: 'crates/peer-fabric/src/engine.rs',
+    before: `                // Check peer's effective authorization in \`domain\` BEFORE acknowledging push_only OR
+                // disclosing any local state!
+                if self.node.effective_role(domain, peer.user)?.is_none() {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }`,
+    after: `                if !push_only && self.node.effective_role(domain, peer.user)?.is_none() {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'rbsr_sync_adversarial',
+      'rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz',
+    ],
+  },
+  {
+    id: 'gc-manifest-branch-fail-closed-bypass',
+    layer: 'L2',
+    invariant: 'Conservative GC MUST fail closed when a live Merkle B-tree ManifestBranch chunk is missing or corrupt',
+    file: 'crates/node-substrate/src/engine.rs',
+    before: `            let Some(raw) = self.store.get_blob_chunk(branch_ref.chunk_id()).await? else {
+                return Ok(None);
+            };
+            let Ok(obj) = CipherObjectV1::from_canonical_bytes(&raw) else {
+                return Ok(None);
+            };
+            let Ok(node) = open_manifest_branch(branch_ref.domain_id(), &branch_ref, &obj) else {
+                return Ok(None);
+            };`,
+    after: `            let Some(raw) = self.store.get_blob_chunk(branch_ref.chunk_id()).await? else {
+                continue;
+            };
+            let Ok(obj) = CipherObjectV1::from_canonical_bytes(&raw) else {
+                continue;
+            };
+            let Ok(node) = open_manifest_branch(branch_ref.domain_id(), &branch_ref, &obj) else {
+                continue;
+            };`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'blob_merkle_btree_fuzz',
+      'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
+    ],
+  },
+  {
+    id: 'open-manifest-branch-chunk-id-bypass',
+    layer: 'L1',
+    invariant: 'open_manifest_branch MUST verify CipherObjectV1 content hash matches ManifestBranchRef::chunk_id',
+    file: 'crates/replica-kernel/src/blob.rs',
+    before: `    if object.id() != branch_ref.chunk_id() {
+        return Err(KernelError::Core(
+            protocol_core::CoreError::AeadDecryptFailed,
+        ));
+    }`,
+    after: `    if false && object.id() != branch_ref.chunk_id() {
+        return Err(KernelError::Core(
+            protocol_core::CoreError::AeadDecryptFailed,
+        ));
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'blob_merkle_btree_fuzz',
+      'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
+    ],
+  },
+  {
+    id: 'open-manifest-branch-summary-conservation-bypass',
+    layer: 'L1',
+    invariant: 'open_manifest_branch MUST enforce exact height and 64-bit subtree length conservation',
+    file: 'crates/replica-kernel/src/blob.rs',
+    before: `    if actual_height != branch_ref.height()
+        || sum_logical != branch_ref.subtree_logical_length()
+        || sum_physical != branch_ref.subtree_physical_length()
+    {
+        return Err(KernelError::InvalidBlobRange);
+    }`,
+    after: `    if false
+        && (actual_height != branch_ref.height()
+            || sum_logical != branch_ref.subtree_logical_length()
+            || sum_physical != branch_ref.subtree_physical_length())
+    {
+        return Err(KernelError::InvalidBlobRange);
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'blob_merkle_btree_fuzz',
+      'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
+    ],
+  },
+  {
+    id: 'checkpoint-slot-aad-binding-bypass',
+    layer: 'L2',
+    invariant: 'Checkpoint slot AEAD AAD MUST bind slot index to block active/inactive slot swap attacks',
+    file: 'crates/node-substrate/src/engine.rs',
+    before: `fn checkpoint_slot_aad(store_id: &[u8; 32], slot: u8, commit_seq: u64) -> [u8; 32] {
+    let slot_b = [slot];
+    let seq_b = commit_seq.to_be_bytes();
+    replica_kernel::domain_separated_hash(AAD_CHECKPOINT_SLOT, &[store_id, &slot_b, &seq_b])
+}`,
+    after: `fn checkpoint_slot_aad(store_id: &[u8; 32], _slot: u8, commit_seq: u64) -> [u8; 32] {
+    let seq_b = commit_seq.to_be_bytes();
+    replica_kernel::domain_separated_hash(AAD_CHECKPOINT_SLOT, &[store_id, &seq_b])
+}`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'checkpoint_cold_group_commit_fuzz',
+      'checkpoint_barriers_slot_swap_aad_lock_unlock_subkey_and_cold_tamper',
+    ],
+  },
+  {
+    id: 'cold-record-mac-verification-bypass',
+    layer: 'L2',
+    invariant: 'ColdRecordEntryV1 reads MUST verify constant-time MAC against master_key and store_id',
+    file: 'crates/node-substrate/src/engine.rs',
+    before: `        if !ct_eq_32(&self.auth_tag, &expected_tag) {
+            return Err(NodeError::Hal(HalError::Store(
+                "corrupt cold record mac mismatch".into(),
+            )));
+        }`,
+    after: `        if false && !ct_eq_32(&self.auth_tag, &expected_tag) {
+            return Err(NodeError::Hal(HalError::Store(
+                "corrupt cold record mac mismatch".into(),
+            )));
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'checkpoint_cold_group_commit_fuzz',
+      'checkpoint_barriers_slot_swap_aad_lock_unlock_subkey_and_cold_tamper',
+    ],
+  },
+  {
+    id: 'cold-record-digest-verification-bypass',
+    layer: 'L2',
+    invariant: 'object_records_async MUST verify cold_record_count and cold_records_digest to detect missing or injected cold rows',
+    file: 'crates/node-substrate/src/engine.rs',
+    before: `            if observed_cold_count != expected_cold_count
+                || !ct_eq_32(&observed_cold_digest, &expected_cold_digest)
+            {
+                return Err(NodeError::Hal(HalError::Store(
+                    "cold record set digest mismatch (missing or injected cold row)".into(),
+                )));
+            }`,
+    after: `            if false
+                && (observed_cold_count != expected_cold_count
+                    || !ct_eq_32(&observed_cold_digest, &expected_cold_digest))
+            {
+                return Err(NodeError::Hal(HalError::Store(
+                    "cold record set digest mismatch (missing or injected cold row)".into(),
+                )));
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'checkpoint_cold_group_commit_fuzz',
+      'checkpoint_barriers_slot_swap_aad_lock_unlock_subkey_and_cold_tamper',
+    ],
+  },
+  {
+    id: 'key-shard-commit-verification-bypass',
+    layer: 'L1',
+    invariant: 'open_key_distribution_shard MUST verify decrypted PhaseSecret matches signed phase_secret_commit',
+    file: 'crates/replica-kernel/src/key_distribution.rs',
+    before: `    if protocol_core::derive_phase_secret_commit(domain, &secret) != phase_secret_commit {
+        return Err(KernelError::ContentRootMismatch);
+    }`,
+    after: `    if false && protocol_core::derive_phase_secret_commit(domain, &secret) != phase_secret_commit {
+        return Err(KernelError::ContentRootMismatch);
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sharded_key_distribution_scale',
+      'sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_bootstrap',
     ],
   },
 ];

@@ -870,11 +870,19 @@ fn join_grant_state_machine_cap_audience_and_revocation_invariants() {
     }
 }
 
-/// Proves canonical bijection, zero malleability, and commutative/associative/self-inverse
-/// digest laws for `RefScope`, `ColdRecordMeta`, and `xor_digest_in_place`.
+/// Proves canonical bijection, zero malleability for `RefScope` and `CipherKind`, and
+/// commutative/associative/self-inverse digest laws for `xor_digest_in_place`.
 #[kani::proof]
 #[kani::unwind(40)]
 fn ref_scope_and_cold_digest_algebra_laws() {
+    let ck_buf: [u8; 4] = kani::any();
+    let ck_len: usize = kani::any();
+    kani::assume(ck_len <= ck_buf.len());
+    let ck_slice = &ck_buf[..ck_len];
+    if let Ok(kind) = CipherKind::from_canonical_bytes(ck_slice) {
+        assert_eq!(kind.to_canonical_bytes().as_slice(), ck_slice);
+    }
+
     let buf: [u8; 36] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= buf.len());
@@ -1076,12 +1084,12 @@ fn key_shard_range_disjointness_and_proof_bounds() {
         assert_eq!(parent.last_user, b2);
     }
 
-    // Proof level position & sibling range bounds:
+    // Proof level position, fanout, AND strict ascending sibling disjointness bounds:
     let pos: u8 = kani::any();
-    let lvl = KeyShardProofLevelV1::new(pos, vec![c1]);
+    let lvl = KeyShardProofLevelV1::new(pos, vec![c1, c2]);
     assert_eq!(
         lvl.is_ok(),
-        a1 <= a2 && usize::from(pos) <= 1 && 2 <= KEY_SHARD_MERKLE_FANOUT
+        a1 <= a2 && b1 <= b2 && a2 < b1 && usize::from(pos) <= 2 && 3 <= KEY_SHARD_MERKLE_FANOUT
     );
 
     // KeyShardV1 strict range & canonical ascending DeviceRef enforcement:
@@ -1195,5 +1203,253 @@ fn key_shard_user_boundary_non_splitting() {
     // 3. Any multi-user shard MUST stay <= target.
     if sorted[start].0.user != sorted[end - 1].0.user {
         assert!(end - start <= target);
+    }
+}
+
+static MANIFEST_AEAD_OK: AtomicBool = AtomicBool::new(false);
+static MANIFEST_DECODE_REACHED: AtomicBool = AtomicBool::new(false);
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during Kani verification"
+)]
+fn symbolic_manifest_aead_decrypt(
+    _key: &SymmetricKey,
+    _nonce: ObjectNonce,
+    ciphertext: &[u8],
+    _aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    if kani::any::<bool>() && ciphertext.len() >= 16 {
+        MANIFEST_AEAD_OK.store(true, Ordering::SeqCst);
+        Ok(Zeroizing::new(vec![0x01; 2]))
+    } else {
+        MANIFEST_AEAD_OK.store(false, Ordering::SeqCst);
+        Err(CoreError::AeadDecryptFailed)
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during Kani verification"
+)]
+fn symbolic_decode_manifest_branch_node(
+    _bytes: &[u8],
+) -> Result<ManifestBranchNodeV1, protocol_core::DecodeError> {
+    MANIFEST_DECODE_REACHED.store(true, Ordering::SeqCst);
+    let dom = AccessDomainId::from_bytes([7; 32]);
+    let Ok(cl) = ChunkLogicalLen::try_from_u32(2) else {
+        return Err(protocol_core::DecodeError::InvalidValue);
+    };
+    let enc = if kani::any::<bool>() {
+        ChunkEncoding::None { logical_length: cl }
+    } else {
+        let Ok(c) = ChunkEncoding::compressed(cl, 1) else {
+            return Err(protocol_core::DecodeError::InvalidValue);
+        };
+        c
+    };
+    let desc = ChunkDescriptor::new(
+        BlobChunkId::from_bytes([0x11; 32]),
+        dom,
+        enc,
+        ChunkKey::from_bytes([2; 32]),
+        ChunkFingerprint::from_bytes([3; 32]),
+        DomainControlId::from_bytes([4; 32]),
+    );
+    Ok(ManifestBranchNodeV1::Leaf(vec![desc]))
+}
+
+/// Dolev-Yao proof over REAL production `open_manifest_branch`:
+/// Proves that `ManifestBranchNodeV1::from_canonical_bytes` is MATHEMATICALLY UNREACHABLE unless
+/// header/kind/domain/chunk_id binding AND AEAD authentication BOTH succeed, and that `Ok(node)`
+/// strictly enforces `height`, `subtree_logical_length`, `subtree_physical_length`, and
+/// `all_uncompressed` conservation!
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(CipherObjectV1::id, symbolic_cipher_object_id)]
+#[kani::stub(crate::blob::cipher_header_aad, symbolic_cipher_header_aad)]
+#[kani::stub(protocol_core::aead_decrypt_detached, symbolic_manifest_aead_decrypt)]
+#[kani::stub(
+    crate::blob::decode_manifest_branch_node,
+    symbolic_decode_manifest_branch_node
+)]
+fn open_manifest_branch_dolev_yao_aead_before_decode() {
+    MANIFEST_AEAD_OK.store(false, Ordering::SeqCst);
+    MANIFEST_DECODE_REACHED.store(false, Ordering::SeqCst);
+    let expected_dom = AccessDomainId::from_bytes([7; 32]);
+    let ref_dom = if kani::any::<bool>() {
+        expected_dom
+    } else {
+        AccessDomainId::from_bytes([8; 32])
+    };
+    let hdr_dom = if kani::any::<bool>() {
+        expected_dom
+    } else {
+        AccessDomainId::from_bytes([9; 32])
+    };
+    let ref_cid_tag: u8 = kani::any();
+    let hdr_nonce_tag: u8 = kani::any();
+    let height: u8 = kani::any();
+    kani::assume((1..=2).contains(&height));
+    let sub_log: u64 = kani::any();
+    kani::assume((1..=4).contains(&sub_log));
+    let sub_phys: u64 = kani::any();
+    kani::assume((16..=20).contains(&sub_phys));
+    let all_uncomp: bool = kani::any();
+
+    let enc_len: u64 = 2;
+    let Ok(bref) = ManifestBranchRef::new(
+        BlobChunkId::from_bytes([ref_cid_tag; 32]),
+        ref_dom,
+        height,
+        enc_len,
+        sub_log,
+        sub_phys,
+        all_uncomp,
+        ChunkKey::from_bytes([2; 32]),
+    ) else {
+        return;
+    };
+    let hdr_kind = if kani::any::<bool>() {
+        CipherKind::ManifestBranch
+    } else {
+        CipherKind::DataChunk
+    };
+    let Ok(hdr) = CipherHeaderV1::new(
+        hdr_kind,
+        hdr_dom,
+        enc_len,
+        ObjectNonce::from_bytes([hdr_nonce_tag; 24]),
+    ) else {
+        return;
+    };
+    let Ok(obj) = CipherObjectV1::new(hdr, vec![0xCC; (enc_len as usize) + 16]) else {
+        return;
+    };
+
+    match crate::blob::open_manifest_branch(expected_dom, &bref, &obj) {
+        Ok(node) => {
+            assert_eq!(hdr_kind, CipherKind::ManifestBranch);
+            assert_eq!(ref_dom, expected_dom);
+            assert_eq!(hdr_dom, expected_dom);
+            assert_eq!(ref_cid_tag, hdr_nonce_tag);
+            assert!(MANIFEST_AEAD_OK.load(Ordering::SeqCst));
+            assert!(MANIFEST_DECODE_REACHED.load(Ordering::SeqCst));
+            assert_eq!(height, 1);
+            assert_eq!(sub_log, 2);
+            if let ManifestBranchNodeV1::Leaf(chunks) = node {
+                assert_eq!(chunks.len(), 1);
+                if all_uncomp {
+                    assert_eq!(chunks[0].compression(), BlobCompressionV1::None);
+                }
+            } else {
+                panic!("expected Leaf");
+            }
+        }
+        Err(_) => {
+            if !MANIFEST_AEAD_OK.load(Ordering::SeqCst) {
+                assert!(!MANIFEST_DECODE_REACHED.load(Ordering::SeqCst));
+            }
+        }
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during Kani verification"
+)]
+fn symbolic_open_manifest_branch(
+    expected_domain: AccessDomainId,
+    branch_ref: &ManifestBranchRef,
+    _object: &CipherObjectV1,
+) -> Result<ManifestBranchNodeV1, KernelError> {
+    assert_eq!(expected_domain, branch_ref.domain_id());
+    let Ok(cl) = ChunkLogicalLen::try_from_u32(2) else {
+        return Err(KernelError::InvalidBlobRange);
+    };
+    let p1 = DomainControlId::from_bytes([1; 32]);
+    let d1 = ChunkDescriptor::new(
+        BlobChunkId::from_bytes([0x11; 32]),
+        expected_domain,
+        ChunkEncoding::None { logical_length: cl },
+        ChunkKey::from_bytes([1; 32]),
+        ChunkFingerprint::from_bytes([1; 32]),
+        p1,
+    );
+    let d2 = ChunkDescriptor::new(
+        BlobChunkId::from_bytes([0x22; 32]),
+        expected_domain,
+        ChunkEncoding::None { logical_length: cl },
+        ChunkKey::from_bytes([2; 32]),
+        ChunkFingerprint::from_bytes([2; 32]),
+        p1,
+    );
+    Ok(ManifestBranchNodeV1::Leaf(vec![d1, d2]))
+}
+
+/// Proves REAL production `read_blob_range` on a `BlobManifestV1::Tree` manifest over the
+/// ENTIRE $2^{64} \times 2^{64}$ `(offset, len)` space: zero panic/overflow, fail-closed OOB
+/// rejection before touching store, and exact output length `== len` for all valid ranges.
+#[kani::proof]
+#[kani::unwind(4)]
+#[kani::stub(crate::blob::open_manifest_branch, symbolic_open_manifest_branch)]
+#[kani::stub(crate::blob::open_chunk, symbolic_open_chunk)]
+fn read_blob_range_tree_manifest_conservation_and_bounds() {
+    let dom = AccessDomainId::from_bytes([7; 32]);
+    let Ok(root_ref) = ManifestBranchRef::new(
+        BlobChunkId::from_bytes([0x99; 32]),
+        dom,
+        1,
+        16,
+        4,
+        36,
+        true,
+        ChunkKey::from_bytes([9; 32]),
+    ) else {
+        return;
+    };
+    let Ok(blob) = BlobRef::from_tree(dom, root_ref) else {
+        return;
+    };
+    let Ok(hdr) = CipherHeaderV1::new(
+        CipherKind::ManifestBranch,
+        dom,
+        1,
+        ObjectNonce::from_bytes([0; 24]),
+    ) else {
+        return;
+    };
+    let Ok(dummy_obj) = CipherObjectV1::new(hdr, vec![0; 17]) else {
+        return;
+    };
+
+    let oob_offset: u64 = kani::any();
+    let oob_len: u64 = kani::any();
+    if oob_offset
+        .checked_add(oob_len)
+        .is_none_or(|e| e > blob.total_logical_length())
+    {
+        let res = read_blob_range(
+            &blob,
+            oob_offset,
+            oob_len,
+            |_phase| unreachable!("OOB tree read must fail before phase lookup"),
+            |_cid| unreachable!("OOB tree read must fail before chunk fetch"),
+        );
+        assert_eq!(res, Err(KernelError::InvalidBlobRange));
+    }
+
+    let offset: u64 = kani::any();
+    let len: u64 = kani::any();
+    kani::assume(offset <= 4 && len <= 4 - offset);
+    let res = read_blob_range(
+        &blob,
+        offset,
+        len,
+        |_phase| Some(DomainIndexKey::from_raw_for_kani(dom, [1; 32])),
+        |_cid| Some(dummy_obj.clone()),
+    );
+    if let Ok(out) = res {
+        assert_eq!(out.len() as u64, len);
     }
 }

@@ -656,5 +656,119 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
             );
         }
         assert_eq!(MANIFEST_BRANCH_FANOUT, 128);
+
+        // Tamper vectors on `open_manifest_branch`:
+        // 1. Mismatched chunk_id MUST fail closed!
+        let bad_cid_ref = ManifestBranchRef::new(
+            BlobChunkId::from_bytes([0xDD; 32]),
+            dom,
+            leaf1_ref.height(),
+            leaf1_ref.encoded_length(),
+            leaf1_ref.subtree_logical_length(),
+            leaf1_ref.subtree_physical_length(),
+            leaf1_ref.all_uncompressed(),
+            leaf1_ref.key().clone(),
+        )
+        .expect("bad cid ref");
+        assert!(
+            open_manifest_branch(dom, &bad_cid_ref, &leaf1_obj).is_err(),
+            "mismatched chunk_id MUST be rejected by open_manifest_branch"
+        );
+
+        // 2. Forged subtree_logical_length / subtree_physical_length / height MUST fail closed!
+        let bad_log_ref = ManifestBranchRef::new(
+            leaf1_ref.chunk_id(),
+            dom,
+            leaf1_ref.height(),
+            leaf1_ref.encoded_length(),
+            leaf1_ref.subtree_logical_length() + 1,
+            leaf1_ref.subtree_physical_length(),
+            leaf1_ref.all_uncompressed(),
+            leaf1_ref.key().clone(),
+        )
+        .expect("bad log ref");
+        assert_eq!(
+            open_manifest_branch(dom, &bad_log_ref, &leaf1_obj),
+            Err(KernelError::InvalidBlobRange),
+            "forged subtree_logical_length MUST fail closed"
+        );
+        let bad_height_ref = ManifestBranchRef::new(
+            leaf1_ref.chunk_id(),
+            dom,
+            2, // actual is 1
+            leaf1_ref.encoded_length(),
+            leaf1_ref.subtree_logical_length(),
+            leaf1_ref.subtree_physical_length(),
+            leaf1_ref.all_uncompressed(),
+            leaf1_ref.key().clone(),
+        )
+        .expect("bad height ref");
+        assert_eq!(
+            open_manifest_branch(dom, &bad_height_ref, &leaf1_obj),
+            Err(KernelError::InvalidBlobRange),
+            "forged branch height MUST fail closed"
+        );
+
+        // 3. Corrupt ManifestBranch ciphertext in store MUST also fail-closed in GC!
+        store
+            .put_blob_chunk(leaf1_ref.chunk_id(), Bytes::from_static(b"corrupt-branch"))
+            .await
+            .expect("put corrupt branch");
+        assert_eq!(
+            node.step_conservative_gc(64).await.expect("gc corrupt"),
+            GcStepOutcome::ConservativeAbortPendingDeps,
+            "corrupt ManifestBranch ciphertext MUST fail closed and abort GC"
+        );
+
+        // 4. Merkle DAG exponential amplification DoS protection (4-chunk >64 MiB logical file):
+        //    Repeating `leaf1_ref` 128x in Internal(h=2) and repeating that 128x in Internal(h=3)
+        //    yields ~128^2 * 48 KiB (~768 MiB) logical size from 4 chunks; LocalNode::read_blob_range
+        //    MUST reject `len > 64 MiB` fail-closed WITHOUT OOM!
+        store
+            .put_blob_chunk(
+                leaf1_ref.chunk_id(),
+                Bytes::from(leaf1_obj.to_canonical_bytes()),
+            )
+            .await
+            .expect("restore leaf1");
+        let amp_h2_node = ManifestBranchNodeV1::Internal(vec![leaf1_ref.clone(); 128]);
+        let (amp_h2_obj, amp_h2_ref) = seal_manifest_branch(
+            dom,
+            &amp_h2_node,
+            [0xA1; 32],
+            ObjectNonce::from_bytes([0xA1; 24]),
+        )
+        .expect("seal amp h2");
+        store
+            .put_blob_chunk(
+                amp_h2_ref.chunk_id(),
+                Bytes::from(amp_h2_obj.to_canonical_bytes()),
+            )
+            .await
+            .expect("put amp h2");
+        let amp_h3_node = ManifestBranchNodeV1::Internal(vec![amp_h2_ref; 128]);
+        let (amp_h3_obj, amp_h3_ref) = seal_manifest_branch(
+            dom,
+            &amp_h3_node,
+            [0xA2; 32],
+            ObjectNonce::from_bytes([0xA2; 24]),
+        )
+        .expect("seal amp h3");
+        store
+            .put_blob_chunk(
+                amp_h3_ref.chunk_id(),
+                Bytes::from(amp_h3_obj.to_canonical_bytes()),
+            )
+            .await
+            .expect("put amp h3");
+        let amp_blob = BlobRef::from_tree(dom, amp_h3_ref).expect("amp blob");
+        assert!(amp_blob.total_logical_length() > 64 * 1024 * 1024);
+        let oom_res = node
+            .read_blob_range(&amp_blob, 0, amp_blob.total_logical_length())
+            .await;
+        assert!(
+            oom_res.is_err(),
+            "DAG-amplified >64 MiB read_blob_range MUST fail closed without OOM"
+        );
     });
 }
