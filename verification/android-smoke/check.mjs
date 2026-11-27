@@ -7,8 +7,11 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
-const PACKAGE_ID = "sys.app";
-const MAIN_ACTIVITY = `${PACKAGE_ID}/.MainActivity`;
+const brand = JSON.parse(
+  fs.readFileSync(path.join(repoRoot, "brand.json"), "utf8"),
+);
+const PACKAGE_ID = brand.bundleId.android;
+const MAIN_ACTIVITY = `${PACKAGE_ID}/spacekernel.host.MainActivity`;
 
 function resolveDefaultApkPath() {
   const outDir = path.join(repoRoot, "apps/gui/build/app/outputs/flutter-apk");

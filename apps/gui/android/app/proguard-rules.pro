@@ -1,1 +1,1 @@
--keep class sys.app.AndroidKeystoreHelper { *; }
+-keep class spacekernel.host.AndroidKeystoreHelper { *; }

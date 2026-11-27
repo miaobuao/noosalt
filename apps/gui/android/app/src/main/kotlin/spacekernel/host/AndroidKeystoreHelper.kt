@@ -1,4 +1,4 @@
-package sys.app
+package spacekernel.host
 
 import android.content.Context
 import android.os.Build

@@ -1,4 +1,4 @@
-package sys.app
+package spacekernel.host
 
 import android.app.Activity
 import android.graphics.Bitmap
