@@ -1153,9 +1153,10 @@ impl ObjectState {
 
     /// Deterministically rebuilds `tips`, `causal_height`, and `active_refs` from the remaining
     /// `admitted_records` in canonical topological order (used after evicting out-of-seal records).
+    /// Preserves prior `causal_height` for hot records whose parents live in cold storage.
     pub(crate) fn rebuild_derived_state(&mut self) {
         self.tips.clear();
-        self.causal_height.clear();
+        let prev_heights = std::mem::take(&mut self.causal_height);
         self.active_refs.clear();
 
         // Sort remaining records topologically via Kahn's algorithm in O((N + E) log N)
@@ -1230,10 +1231,13 @@ impl ObjectState {
                 }
             } else {
                 let mut max_parent_height = 0u64;
+                let mut has_cold_parent = false;
                 for &p in rec.context.parents.iter() {
                     self.tips.remove(&p);
                     if let Some(&h) = self.causal_height.get(&p) {
                         max_parent_height = max_parent_height.max(h);
+                    } else if self.cold_record_count > 0 {
+                        has_cold_parent = true;
                     }
                     if let Some((_, _, p_scope)) = self.admitted_records.get(&p)
                         && *p_scope == *scope
@@ -1251,8 +1255,11 @@ impl ObjectState {
                     self.active_refs.insert((*scope, rid), same_domain_refs);
                 }
                 self.tips.insert(rid);
-                self.causal_height
-                    .insert(rid, max_parent_height.saturating_add(1));
+                let mut height = max_parent_height.saturating_add(1);
+                if has_cold_parent && let Some(&prev_h) = prev_heights.get(&rid) {
+                    height = height.max(prev_h);
+                }
+                self.causal_height.insert(rid, height);
             }
         }
     }
@@ -1713,6 +1720,16 @@ fn adjust_domain_blob_refs(
     }
 }
 
+/// Lightweight descriptor of a cold-tiered record supplied by the storage host when a
+/// `DomainControlRecordV1` seals historical phases, enabling exact hot+cold retroactive eviction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ColdSealRecordMeta {
+    pub object: ObjectId,
+    pub record_id: RecordId,
+    pub policy_phase: DomainControlId,
+    pub parents: Vec<RecordId>,
+}
+
 /// 100% pure synchronous Security Kernel.
 #[derive(Clone, Default)]
 pub struct Kernel {
@@ -1725,6 +1742,9 @@ pub struct Kernel {
     /// Secondary refcount index of live blob chunks per domain for O(log C) ownership queries.
     domain_blob_refcounts: BTreeMap<(AccessDomainId, BlobChunkId), u64>,
     record_states: BTreeMap<RecordId, RecordAdmissionState>,
+    /// Evicted `(domain, object, record_id)` cold rows deferred for atomic purge at checkpoint Barrier 2
+    /// so WAL replay before compaction remains 100% crash-idempotent.
+    pending_cold_deletes: BTreeSet<(AccessDomainId, ObjectId, RecordId)>,
     /// Subset of `record_states` currently in `PendingDependency` for O(1) GC gate & fast seal prune.
     pending_records: BTreeMap<RecordId, (AccessDomainId, DomainControlId)>,
     /// Tracks missing parent dependencies for `PendingDependency` records so that rejecting
@@ -2036,11 +2056,12 @@ impl Kernel {
         Ok(())
     }
 
-    /// Read-only validation of a `DomainControlRecordV1` without cloning the entire `Kernel`.
-    pub fn validate_domain_control(
+    /// Read-only validation of a `DomainControlRecordV1` returning `(control_id, seals_phases)`
+    /// without cloning the entire `Kernel`.
+    pub fn preview_domain_control_seal_info(
         &self,
         record: &DomainControlRecordV1,
-    ) -> Result<DomainControlId, KernelError> {
+    ) -> Result<(DomainControlId, bool), KernelError> {
         let domain_id = record.domain;
         if let Some(existing) = self.domains.get(&domain_id) {
             let parent = existing
@@ -2048,7 +2069,9 @@ impl Kernel {
                 .parent_domain()
                 .and_then(|pid| self.domains.get(&pid));
             let mut preview = existing.clone();
-            preview.apply_control(record.clone(), &self.users, parent)
+            let (cid, seal_info) =
+                preview.apply_control_with_seal_info(record.clone(), &self.users, parent)?;
+            Ok((cid, seal_info.is_some()))
         } else {
             let parent_id = match &record.op {
                 crate::domain::DomainControlOp::Genesis { spec, .. } => spec.parent_domain(),
@@ -2056,13 +2079,42 @@ impl Kernel {
             };
             let parent = parent_id.and_then(|pid| self.domains.get(&pid));
             let state = DomainState::from_genesis(record.clone(), &self.users, parent)?;
-            Ok(state.head())
+            Ok((state.head(), false))
+        }
+    }
+
+    /// Read-only validation of a `DomainControlRecordV1` without cloning the entire `Kernel`.
+    pub fn validate_domain_control(
+        &self,
+        record: &DomainControlRecordV1,
+    ) -> Result<DomainControlId, KernelError> {
+        let (cid, _) = self.preview_domain_control_seal_info(record)?;
+        Ok(cid)
+    }
+
+    pub const fn pending_cold_deletes(&self) -> &BTreeSet<(AccessDomainId, ObjectId, RecordId)> {
+        &self.pending_cold_deletes
+    }
+
+    pub fn clear_pending_cold_deletes(&mut self, purged: &[(AccessDomainId, ObjectId, RecordId)]) {
+        for key in purged {
+            self.pending_cold_deletes.remove(key);
         }
     }
 
     pub fn apply_domain_control(
         &mut self,
         record: DomainControlRecordV1,
+    ) -> Result<DomainControlId, KernelError> {
+        self.apply_domain_control_with_cold(record, &[])
+    }
+
+    /// Applies `record` and runs order-independent `HistorySeal` reconciliation across BOTH
+    /// hot RAM records and `cold_records` (for objects with cold-tiered records on disk).
+    pub fn apply_domain_control_with_cold(
+        &mut self,
+        record: DomainControlRecordV1,
+        cold_records: &[ColdSealRecordMeta],
     ) -> Result<DomainControlId, KernelError> {
         let domain_id = record.domain;
         let cid = if let Some(mut existing) = self.domains.remove(&domain_id) {
@@ -2074,7 +2126,12 @@ impl Kernel {
             self.domains.insert(domain_id, existing);
             let (cid, seal_info) = res?;
             if let Some((newly_sealed, seal_set)) = seal_info {
-                self.reconcile_sealed_objects(domain_id, &newly_sealed, &seal_set);
+                self.reconcile_sealed_objects_with_cold(
+                    domain_id,
+                    &newly_sealed,
+                    &seal_set,
+                    cold_records,
+                );
             }
             self.refresh_child_freeze_states(domain_id);
             cid
@@ -2093,25 +2150,33 @@ impl Kernel {
         Ok(cid)
     }
 
-    /// Order-independent seal reconciliation: whenever a `DomainControlRecordV1` seals
-    /// one or more historical phases, evict any already-admitted records in those phases that
-    /// are NOT covered by the authoritative `HistorySeal` (plus their causal descendants) and
-    /// rebuild derived tips/heights/refs deterministically.
-    fn reconcile_sealed_objects(
+    /// Order-independent seal reconciliation across BOTH hot and cold records: whenever a
+    /// `DomainControlRecordV1` seals one or more historical phases, evict any already-admitted
+    /// hot or cold records in those phases that are NOT covered by the authoritative `HistorySeal`
+    /// (plus all hot/cold causal descendants), update `cold_record_count`/`cold_records_digest`,
+    /// queue atomic cold-row deletions for the next checkpoint Barrier 2, and rebuild derived state.
+    fn reconcile_sealed_objects_with_cold(
         &mut self,
         domain_id: AccessDomainId,
         newly_sealed: &[DomainControlId],
         seal_set: &BTreeSet<RecordId>,
+        cold_records: &[ColdSealRecordMeta],
     ) {
         if newly_sealed.is_empty() {
             return;
         }
         let newly_sealed_set: BTreeSet<DomainControlId> = newly_sealed.iter().copied().collect();
+        let mut cold_by_obj: BTreeMap<ObjectId, Vec<&ColdSealRecordMeta>> = BTreeMap::new();
+        for c in cold_records {
+            cold_by_obj.entry(c.object).or_default().push(c);
+        }
+
         let range_start = (domain_id, ObjectId::from_bytes([0u8; 32]));
         let range_end = (domain_id, ObjectId::from_bytes([0xFF; 32]));
         let mut empty_objects = Vec::new();
-        let mut all_evicted = Vec::new();
+        let mut all_evicted: Vec<(ObjectId, RecordId)> = Vec::new();
         for (&(d, obj_id), obj) in self.objects.range_mut(range_start..=range_end) {
+            let obj_cold = cold_by_obj.get(&obj_id).map_or(&[][..], Vec::as_slice);
             let mut evicted: BTreeSet<RecordId> = BTreeSet::new();
             for (&rid, (rec, _, _)) in &obj.admitted_records {
                 if newly_sealed_set.contains(&rec.context.policy_phase) && !seal_set.contains(&rid)
@@ -2119,14 +2184,24 @@ impl Kernel {
                     evicted.insert(rid);
                 }
             }
+            for c in obj_cold {
+                if newly_sealed_set.contains(&c.policy_phase) && !seal_set.contains(&c.record_id) {
+                    evicted.insert(c.record_id);
+                }
+            }
             if evicted.is_empty() {
                 continue;
             }
-            // Transitively evict any causal descendant depending on an evicted parent in O(N + E).
+            // Transitively evict any hot OR cold causal descendant depending on an evicted parent.
             let mut children: BTreeMap<RecordId, Vec<RecordId>> = BTreeMap::new();
             for (&rid, (rec, _, _)) in &obj.admitted_records {
                 for &p in rec.context.parents.iter() {
                     children.entry(p).or_default().push(rid);
+                }
+            }
+            for c in obj_cold {
+                for &p in &c.parents {
+                    children.entry(p).or_default().push(c.record_id);
                 }
             }
             let mut stack: Vec<RecordId> = evicted.iter().copied().collect();
@@ -2143,16 +2218,39 @@ impl Kernel {
             for refs in obj.active_refs.values() {
                 adjust_domain_blob_refs(&mut self.domain_blob_refcounts, d, refs, false);
             }
+            let cold_id_set: BTreeSet<RecordId> = obj_cold.iter().map(|c| c.record_id).collect();
+            let mut hot_changed = false;
             for rid in &evicted {
-                obj.admitted_records.remove(rid);
+                if obj.admitted_records.remove(rid).is_some() {
+                    hot_changed = true;
+                }
                 obj.genesis_record_ids.remove(rid);
                 self.record_index.remove(&(d, *rid));
-                all_evicted.push(*rid);
+                if cold_id_set.contains(rid) {
+                    obj.cold_record_count = obj.cold_record_count.saturating_sub(1);
+                    let fp = cold_record_fingerprint(*rid);
+                    xor_digest_in_place(&mut obj.cold_records_digest, &fp);
+                }
+                all_evicted.push((obj_id, *rid));
             }
-            if obj.genesis_record_ids.is_empty() || obj.admitted_records.is_empty() {
+            if obj.genesis_record_ids.is_empty()
+                || (obj.admitted_records.is_empty() && obj.cold_record_count == 0)
+            {
+                // Object is completely evicted: also mark & queue deletion for any remaining records.
+                for &rem_rid in obj.admitted_records.keys() {
+                    self.record_index.remove(&(d, rem_rid));
+                    all_evicted.push((obj_id, rem_rid));
+                }
+                for c in obj_cold {
+                    if !evicted.contains(&c.record_id) {
+                        all_evicted.push((obj_id, c.record_id));
+                    }
+                }
                 empty_objects.push((d, obj_id));
             } else {
-                obj.rebuild_derived_state();
+                if hot_changed {
+                    obj.rebuild_derived_state();
+                }
                 for refs in obj.active_refs.values() {
                     adjust_domain_blob_refs(&mut self.domain_blob_refcounts, d, refs, true);
                 }
@@ -2161,7 +2259,8 @@ impl Kernel {
         for key in empty_objects {
             self.objects.remove(&key);
         }
-        for rid in all_evicted {
+        for (obj_id, rid) in all_evicted {
+            self.pending_cold_deletes.insert((domain_id, obj_id, rid));
             self.mark_deterministically_rejected(rid);
         }
         // Prune stale `PendingDependency` entries whose phase is now sealed so they never

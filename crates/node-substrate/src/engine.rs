@@ -19,16 +19,17 @@ use bytes::Bytes;
 use replica_kernel::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BatchPrepareOutcome, BlobChunkId,
     BlobCompressionPolicy, BlobManifestV1, BlobRef, CanonicalSet, ChunkDescriptor,
-    ChunkFingerprint, CipherObjectV1, ColdLookupRequest, ColdRecordMeta, ContentHash, Decoder,
-    DeviceId, DeviceIdentity, DeviceRef, DeviceStatus, DomainControlId, DomainControlRecordV1,
-    DomainIndexKey, DomainState, Encoder, GcStepOutcome, HandshakeAuth, HandshakeHello,
-    HpkePublicKey, Kernel, KernelCheckpointV1, KernelError, KeyShardInclusionProofV1, KeyShardV1,
-    LeaseId, LocalWorkEntry, LocalWorkReason, MANIFEST_BRANCH_FANOUT, MAX_MANIFEST_DEPTH,
-    ManifestBranchNodeV1, ManifestBranchRef, ObjectId, ObjectLease, ObjectNonce,
-    PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret, RecordId, RecordPlaintextV1,
-    RefScope, RetentionPin, Role, SchemaVersion, SealedChunk, SignedRecordV1, UserControlRecordV1,
-    UserId, VerifiedPeerLink, WireValue, derive_content_hash, open_chunk, open_manifest_branch,
-    seal_chunk, seal_manifest_branch,
+    ChunkFingerprint, CipherObjectV1, ColdLookupRequest, ColdRecordMeta, ColdSealRecordMeta,
+    ContentHash, Decoder, DeviceId, DeviceIdentity, DeviceRef, DeviceStatus, DomainControlId,
+    DomainControlRecordV1, DomainIndexKey, DomainState, Encoder, GcStepOutcome, HandshakeAuth,
+    HandshakeHello, HpkePublicKey, Kernel, KernelCheckpointV1, KernelError,
+    KeyShardInclusionProofV1, KeyShardV1, LeaseId, LocalWorkEntry, LocalWorkReason,
+    MANIFEST_BRANCH_FANOUT, MAX_MANIFEST_DEPTH, MAX_READ_BLOB_BRANCH_VISITS,
+    MAX_READ_BLOB_PLAN_CHUNKS, MAX_READ_BLOB_RANGE_BYTES, ManifestBranchNodeV1, ManifestBranchRef,
+    ObjectId, ObjectLease, ObjectNonce, PeerHandshakeInitiator, PeerHandshakeResponder,
+    PhaseSecret, RecordId, RecordPlaintextV1, RefScope, RetentionPin, Role, SchemaVersion,
+    SealedChunk, SignedRecordV1, UserControlRecordV1, UserId, VerifiedPeerLink, WireValue,
+    derive_content_hash, open_chunk, open_manifest_branch, seal_chunk, seal_manifest_branch,
 };
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use zeroize::Zeroizing;
@@ -56,9 +57,6 @@ const AAD_CHECKPOINT_SLOT: &[u8] = b"noosalt/substrate/checkpoint-slot/v1";
 const MAC_COLD_RECORD: &[u8] = b"noosalt/substrate/cold-record-mac/v1";
 const MAX_COALESCED_ADMIT_BATCH: usize = 64;
 const MAX_CHECKPOINT_PHASE_SECRETS: usize = 65_536;
-const MAX_READ_BLOB_RANGE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_READ_BLOB_PLAN_CHUNKS: usize = 16_384;
-const MAX_READ_BLOB_BRANCH_VISITS: usize = 4_096;
 
 /// Policy controlling automatic WAL checkpoint compaction and per-object hot RAM eviction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1410,6 +1408,99 @@ impl LocalNode {
         }))
     }
 
+    /// Single unified authenticated cold-row reader for one `(domain, object)` prefix:
+    /// verifies CBOR decode, exact 96-byte key binding, constant-time MAC against `(master_key, store_id)`,
+    /// skips hot and `DeterministicallyRejected` rows, and enforces exact `(cold_record_count, cold_records_digest)`
+    /// parity so NO cold reader can silently drop, resurrect, or accept tampered/transplanted rows.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "authoritative cold-row verification requires exact store, key, object, and digest snapshot"
+    )]
+    async fn load_verified_cold_rows_for_object(
+        store: &Arc<dyn RawStorePort>,
+        store_id: &[u8; 32],
+        master_key: &[u8; 32],
+        domain: AccessDomainId,
+        object: ObjectId,
+        hot_ids: &BTreeSet<RecordId>,
+        rejected_ids: &BTreeSet<RecordId>,
+        expected_cold_count: u64,
+        expected_cold_digest: [u8; 32],
+    ) -> Result<Vec<ColdRecordEntryV1>, NodeError> {
+        let rows =
+            Self::scan_prefix_all(store, NS_COLD_RECORDS, cold_object_prefix(domain, object))
+                .await?;
+        let mut observed_cold_count: u64 = 0;
+        let mut observed_cold_digest = [0u8; 32];
+        let mut out = Vec::new();
+        for (key, raw) in rows {
+            let entry = ColdRecordEntryV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+            if key != cold_record_key(domain, object, entry.meta.record_id) {
+                return Err(NodeError::Hal(HalError::Store(
+                    "corrupt cold record key mismatch".into(),
+                )));
+            }
+            entry.verify_authenticated(
+                master_key,
+                store_id,
+                domain,
+                Some(object),
+                Some(entry.meta.record_id),
+            )?;
+            if hot_ids.contains(&entry.meta.record_id)
+                || rejected_ids.contains(&entry.meta.record_id)
+            {
+                continue;
+            }
+            observed_cold_count = observed_cold_count.saturating_add(1);
+            let fp = replica_kernel::cold_record_fingerprint(entry.meta.record_id);
+            replica_kernel::xor_digest_in_place(&mut observed_cold_digest, &fp);
+            out.push(entry);
+        }
+        if observed_cold_count != expected_cold_count
+            || !ct_eq_32(&observed_cold_digest, &expected_cold_digest)
+        {
+            return Err(NodeError::Hal(HalError::Store(
+                "cold record set digest mismatch (missing or injected cold row)".into(),
+            )));
+        }
+        Ok(out)
+    }
+
+    async fn load_cold_seal_metas_for_domain(
+        store: &Arc<dyn RawStorePort>,
+        store_id: &[u8; 32],
+        master_key: &[u8; 32],
+        domain: AccessDomainId,
+        cold_objects: &[(ObjectId, BTreeSet<RecordId>, u64, [u8; 32])],
+        rejected_ids: &BTreeSet<RecordId>,
+    ) -> Result<Vec<ColdSealRecordMeta>, NodeError> {
+        let mut metas = Vec::new();
+        for (obj_id, hot_ids, cold_count, cold_digest) in cold_objects {
+            let entries = Self::load_verified_cold_rows_for_object(
+                store,
+                store_id,
+                master_key,
+                domain,
+                *obj_id,
+                hot_ids,
+                rejected_ids,
+                *cold_count,
+                *cold_digest,
+            )
+            .await?;
+            for entry in entries {
+                metas.push(ColdSealRecordMeta {
+                    object: *obj_id,
+                    record_id: entry.meta.record_id,
+                    policy_phase: entry.meta.policy_phase,
+                    parents: entry.signed.context.parents.as_slice().to_vec(),
+                });
+            }
+        }
+        Ok(metas)
+    }
+
     async fn load_cold_meta_map_from_store(
         store: &Arc<dyn RawStorePort>,
         store_id: &[u8; 32],
@@ -1527,7 +1618,48 @@ impl LocalNode {
                     kernel.apply_user_control(r)?;
                 }
                 KernelLogEntryV1::DomainControl(r) => {
-                    let _ = kernel.apply_domain_control(r)?;
+                    let (_, seals_phases) = kernel.preview_domain_control_seal_info(&r)?;
+                    if unlock_objects && seals_phases {
+                        let dom = r.domain;
+                        let start = (dom, ObjectId::from_bytes([0u8; 32]));
+                        let end = (dom, ObjectId::from_bytes([0xFF; 32]));
+                        let cold_objects: Vec<(ObjectId, BTreeSet<RecordId>, u64, [u8; 32])> =
+                            kernel
+                                .objects()
+                                .range(start..=end)
+                                .filter(|(_, obj)| obj.has_cold_records())
+                                .map(|(&(_, obj_id), obj)| {
+                                    (
+                                        obj_id,
+                                        obj.admitted_records().keys().copied().collect(),
+                                        obj.cold_record_count(),
+                                        obj.cold_records_digest(),
+                                    )
+                                })
+                                .collect();
+                        if !cold_objects.is_empty() {
+                            let rejected_ids: BTreeSet<RecordId> = kernel
+                                .pending_cold_deletes()
+                                .iter()
+                                .filter(|(d, _, _)| *d == dom)
+                                .map(|(_, _, rid)| *rid)
+                                .collect();
+                            let cold_metas = Self::load_cold_seal_metas_for_domain(
+                                store,
+                                store_id,
+                                master_key,
+                                dom,
+                                &cold_objects,
+                                &rejected_ids,
+                            )
+                            .await?;
+                            let _ = kernel.apply_domain_control_with_cold(r, &cold_metas)?;
+                        } else {
+                            let _ = kernel.apply_domain_control(r)?;
+                        }
+                    } else {
+                        let _ = kernel.apply_domain_control(r)?;
+                    }
                 }
                 KernelLogEntryV1::PhaseSecret {
                     domain,
@@ -1623,6 +1755,28 @@ impl LocalNode {
         self.check_commit_healthy()?;
         if let Err(err) = self.store.flush_durable().await {
             return Err(self.latch_indeterminate(format!("flush_durable failed: {err}")));
+        }
+        Ok(())
+    }
+
+    async fn put_blob_chunks_guarded(
+        &self,
+        chunks: Vec<(BlobChunkId, Bytes)>,
+    ) -> Result<(), NodeError> {
+        self.check_commit_healthy()?;
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        if let Err(err) = self.store.put_blob_chunks(chunks).await {
+            return Err(self.latch_indeterminate(format!("put_blob_chunks failed: {err}")));
+        }
+        Ok(())
+    }
+
+    async fn put_blob_chunk_guarded(&self, id: BlobChunkId, bytes: Bytes) -> Result<(), NodeError> {
+        self.check_commit_healthy()?;
+        if let Err(err) = self.store.put_blob_chunk(id, bytes).await {
+            return Err(self.latch_indeterminate(format!("put_blob_chunk failed: {err}")));
         }
         Ok(())
     }
@@ -2496,14 +2650,67 @@ impl LocalNode {
     ) -> Result<DomainControlId, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        let seq = {
+        let (seq, cold_scan_ctx) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            let _ = guard.kernel.validate_domain_control(&record)?;
-            guard.next_commit_seq
+            let (_, seals_phases) = guard.kernel.preview_domain_control_seal_info(&record)?;
+            let scan_ctx = if seals_phases && let Ok(unlocked) = guard.unlocked() {
+                let dom = record.domain;
+                let start = (dom, ObjectId::from_bytes([0u8; 32]));
+                let end = (dom, ObjectId::from_bytes([0xFF; 32]));
+                let cold_objects: Vec<(ObjectId, BTreeSet<RecordId>, u64, [u8; 32])> = guard
+                    .kernel
+                    .objects()
+                    .range(start..=end)
+                    .filter(|(_, obj)| obj.has_cold_records())
+                    .map(|(&(_, obj_id), obj)| {
+                        (
+                            obj_id,
+                            obj.admitted_records().keys().copied().collect(),
+                            obj.cold_record_count(),
+                            obj.cold_records_digest(),
+                        )
+                    })
+                    .collect();
+                if cold_objects.is_empty() {
+                    None
+                } else {
+                    let rejected_ids: BTreeSet<RecordId> = guard
+                        .kernel
+                        .pending_cold_deletes()
+                        .iter()
+                        .filter(|(d, _, _)| *d == dom)
+                        .map(|(_, _, rid)| *rid)
+                        .collect();
+                    Some((
+                        guard.store_id,
+                        unlocked.master_key.clone(),
+                        cold_objects,
+                        rejected_ids,
+                    ))
+                }
+            } else {
+                None
+            };
+            (guard.next_commit_seq, scan_ctx)
         };
+
+        let cold_metas =
+            if let Some((store_id, master_key, cold_objects, rejected_ids)) = cold_scan_ctx {
+                Self::load_cold_seal_metas_for_domain(
+                    &self.store,
+                    &store_id,
+                    &master_key,
+                    record.domain,
+                    &cold_objects,
+                    &rejected_ids,
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
 
         let value = Bytes::from(KernelLogEntryV1::DomainControl(record.clone()).encode_bytes());
         let mut kv_ops: Vec<KvWriteOp> =
@@ -2519,7 +2726,9 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        let cid = guard.kernel.apply_domain_control(record)?;
+        let cid = guard
+            .kernel
+            .apply_domain_control_with_cold(record, &cold_metas)?;
         guard.next_commit_seq = seq.saturating_add(1);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(cid)
@@ -2646,7 +2855,7 @@ impl LocalNode {
 
     async fn compact_checkpoint_locked(&self) -> Result<bool, NodeError> {
         self.check_commit_healthy()?;
-        let (store_id, master_key, next_slot, commit_seq, checkpoint, phase_secrets) = {
+        let (store_id, master_key, next_slot, commit_seq, checkpoint, phase_secrets, cold_deletes) = {
             let mut guard = self
                 .inner
                 .lock()
@@ -2671,6 +2880,12 @@ impl LocalNode {
                 .iter()
                 .map(|(&(d, p), s)| (d, p, s.clone()))
                 .collect();
+            let cold_deletes: Vec<(AccessDomainId, ObjectId, RecordId)> = guard
+                .kernel
+                .pending_cold_deletes()
+                .iter()
+                .copied()
+                .collect();
             // Fail-safe: NEVER write an undecodable checkpoint or truncate the WAL if any
             // collection exceeds canonical decoder limits (`MAX_CHECKPOINT_*`).
             if !cp.fits_decode_limits() || secrets.len() > MAX_CHECKPOINT_PHASE_SECRETS {
@@ -2683,6 +2898,7 @@ impl LocalNode {
                 current_seq,
                 cp,
                 secrets,
+                cold_deletes,
             )
         };
 
@@ -2720,13 +2936,21 @@ impl LocalNode {
         }])
         .await?;
 
-        // Barrier 2: atomically advance pointer to the new slot and flush durably BEFORE WAL truncation.
-        self.persist_batch_durable(vec![KvWriteOp::Put {
+        // Barrier 2: atomically advance pointer to the new slot AND purge any HistorySeal-evicted
+        // `NS_COLD_RECORDS` rows in ONE atomic transaction + flush_durable BEFORE WAL truncation.
+        let mut barrier2_ops = Vec::with_capacity(1 + cold_deletes.len());
+        barrier2_ops.push(KvWriteOp::Put {
             ns: NS_META,
             key: META_KEY_CHECKPOINT_POINTER.to_vec(),
             value: ptr_bytes,
-        }])
-        .await?;
+        });
+        for &(dom, obj, rid) in &cold_deletes {
+            barrier2_ops.push(KvWriteOp::Delete {
+                ns: NS_COLD_RECORDS,
+                key: cold_record_key(dom, obj, rid),
+            });
+        }
+        self.persist_batch_durable(barrier2_ops).await?;
 
         // Barrier 3: truncate WAL entries strictly covered by the new durable checkpoint.
         if let Err(err) = self
@@ -2746,6 +2970,7 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        guard.kernel.clear_pending_cold_deletes(&cold_deletes);
         guard.active_checkpoint_slot = next_slot;
         guard.last_checkpoint_seq = commit_seq;
         Ok(true)
@@ -2838,28 +3063,15 @@ impl LocalNode {
                     batch_ops.push(item.fabric_ops_on_admit);
                     replies.push(item.reply);
                 }
-                let res = self
+                let outcomes = self
                     .admit_heterogeneous_batch_locked(batch_records, batch_origins, batch_ops)
                     .await;
-                match res {
-                    Ok(outcomes) => {
-                        for (reply, outcome) in replies.into_iter().zip(outcomes) {
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "caller future may have been cancelled while waiting for group commit"
-                            )]
-                            let _ = reply.send(Ok(outcome));
-                        }
-                    }
-                    Err(err) => {
-                        for reply in replies {
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "caller future may have been cancelled while waiting for group commit"
-                            )]
-                            let _ = reply.send(Err(err.clone()));
-                        }
-                    }
+                for (reply, item_res) in replies.into_iter().zip(outcomes) {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "caller future may have been cancelled while waiting for group commit"
+                    )]
+                    let _ = reply.send(item_res);
                 }
             }
             drop(gate);
@@ -2892,120 +3104,30 @@ impl LocalNode {
         records: Vec<SignedRecordV1>,
         origins: Vec<AdmissionOrigin>,
         per_record_fabric_ops: Vec<Vec<FabricKvOp>>,
-    ) -> Result<Vec<AcceptOutcome>, NodeError> {
-        self.check_commit_healthy()?;
+    ) -> Vec<Result<AcceptOutcome, NodeError>> {
+        let count = records.len();
+        if let Err(err) = self.check_commit_healthy() {
+            return vec![Err(err); count];
+        }
         // Fast path: all items share the same AdmissionOrigin (common case).
         if let Some(&first_origin) = origins.first()
             && origins.iter().all(|&o| o == first_origin)
         {
-            let mut cold_map: Option<BTreeMap<RecordId, Option<ColdRecordMeta>>> = None;
-            let (prepared_batch, start_seq, store_id, master_key) = loop {
-                let (outcome, store_id, master_key) = {
-                    let guard = self.inner.lock().map_err(|_| {
-                        NodeError::Hal(HalError::Store("node lock poisoned".into()))
-                    })?;
-                    let mk = guard.unlocked()?.master_key.clone();
-                    (
-                        (
-                            guard.kernel.prepare_accept_batch(
-                                records.clone(),
-                                first_origin,
-                                cold_map.as_ref(),
-                            ),
-                            guard.next_commit_seq,
-                        ),
-                        guard.store_id,
-                        mk,
-                    )
-                };
-                match outcome {
-                    (BatchPrepareOutcome::NeedsColdLookup(reqs), _) => {
-                        let loaded = Self::load_cold_meta_map_from_store(
-                            &self.store,
-                            &store_id,
-                            &master_key,
-                            &reqs,
-                            u64::MAX,
-                        )
-                        .await?;
-                        cold_map.get_or_insert_with(BTreeMap::new).extend(loaded);
-                    }
-                    (BatchPrepareOutcome::Ready(batch), seq) => {
-                        break (batch, seq, store_id, master_key);
-                    }
-                }
-            };
-
-            let mut kv_ops: Vec<KvWriteOp> = Vec::new();
-            let mut seq = start_seq;
-            for (item, item_fabric_ops) in prepared_batch.items().iter().zip(per_record_fabric_ops)
+            match self
+                .admit_homogeneous_coalesced_locked(records, first_origin, per_record_fabric_ops)
+                .await
             {
-                if item.is_admitted() {
-                    kv_ops.extend(item_fabric_ops.into_iter().map(FabricKvOp::into_kv_op));
-                }
-                if let Some(rec) = item.record_for_wal() {
-                    kv_ops.push(KvWriteOp::Put {
-                        ns: NS_KERNEL_LOG,
-                        key: seq.to_be_bytes().to_vec(),
-                        value: Bytes::from(
-                            KernelLogEntryV1::AdmittedRecord(rec.clone()).encode_bytes(),
-                        ),
-                    });
-                    if let Some((dom, obj, meta)) = item.admitted_cold_meta() {
-                        let cold_entry = ColdRecordEntryV1::new_authenticated(
-                            &master_key,
-                            &store_id,
-                            seq,
-                            rec.clone(),
-                            meta,
-                        );
-                        kv_ops.push(KvWriteOp::Put {
-                            ns: NS_COLD_RECORDS,
-                            key: cold_record_key(dom, obj, meta.record_id),
-                            value: Bytes::from(cold_entry.to_canonical_bytes()),
-                        });
-                    }
-                    seq = seq.saturating_add(1);
-                } else if let Some(entry) = item.local_work_entry() {
-                    kv_ops.push(KvWriteOp::Put {
-                        ns: NS_KERNEL_LOG,
-                        key: seq.to_be_bytes().to_vec(),
-                        value: Bytes::from(
-                            KernelLogEntryV1::LocalWork(entry.clone()).encode_bytes(),
-                        ),
-                    });
-                    seq = seq.saturating_add(1);
-                }
+                Ok(outcomes) => return outcomes.into_iter().map(Ok).collect(),
+                Err(err) => return vec![Err(err); count],
             }
-
-            if !kv_ops.is_empty() {
-                self.persist_batch_durable(kv_ops).await?;
-            }
-
-            let outcomes = {
-                let mut guard = self
-                    .inner
-                    .lock()
-                    .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-                let outcomes = guard.kernel.commit_prepared_batch(prepared_batch);
-                if seq != start_seq {
-                    guard.next_commit_seq = seq;
-                    guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
-                    let hot_cap = guard.compaction_policy.hot_record_cap;
-                    if hot_cap < usize::MAX {
-                        let _ = guard.kernel.evict_all_cold_records(hot_cap);
-                    }
-                }
-                outcomes
-            };
-            self.maybe_auto_compact_locked().await?;
-            return Ok(outcomes);
         }
 
-        // Mixed Local/Remote concurrent batch: preserve exact per-record origin semantics.
-        let mut out = Vec::with_capacity(records.len());
+        // Mixed Local/Remote concurrent batch: preserve exact per-record origin semantics AND
+        // per-item result isolation so an error on item K never reports a false failure to items 0..K
+        // that already committed durably!
+        let mut out = Vec::with_capacity(count);
         for ((rec, origin), fops) in records.into_iter().zip(origins).zip(per_record_fabric_ops) {
-            let outcome = self
+            let item_res = self
                 .admit_single_with_outcome_ops_locked(rec, origin, |o| {
                     if matches!(o, AcceptOutcome::Admitted { .. }) {
                         fops
@@ -3013,10 +3135,118 @@ impl LocalNode {
                         Vec::new()
                     }
                 })
-                .await?;
-            out.push(outcome);
+                .await;
+            out.push(item_res);
         }
-        Ok(out)
+        out
+    }
+
+    async fn admit_homogeneous_coalesced_locked(
+        &self,
+        records: Vec<SignedRecordV1>,
+        first_origin: AdmissionOrigin,
+        per_record_fabric_ops: Vec<Vec<FabricKvOp>>,
+    ) -> Result<Vec<AcceptOutcome>, NodeError> {
+        let mut cold_map: Option<BTreeMap<RecordId, Option<ColdRecordMeta>>> = None;
+        let (prepared_batch, start_seq, store_id, master_key) = loop {
+            let (outcome, store_id, master_key) = {
+                let guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+                let mk = guard.unlocked()?.master_key.clone();
+                (
+                    (
+                        guard.kernel.prepare_accept_batch(
+                            records.clone(),
+                            first_origin,
+                            cold_map.as_ref(),
+                        ),
+                        guard.next_commit_seq,
+                    ),
+                    guard.store_id,
+                    mk,
+                )
+            };
+            match outcome {
+                (BatchPrepareOutcome::NeedsColdLookup(reqs), _) => {
+                    let loaded = Self::load_cold_meta_map_from_store(
+                        &self.store,
+                        &store_id,
+                        &master_key,
+                        &reqs,
+                        u64::MAX,
+                    )
+                    .await?;
+                    cold_map.get_or_insert_with(BTreeMap::new).extend(loaded);
+                }
+                (BatchPrepareOutcome::Ready(batch), seq) => {
+                    break (batch, seq, store_id, master_key);
+                }
+            }
+        };
+
+        let mut kv_ops: Vec<KvWriteOp> = Vec::new();
+        let mut seq = start_seq;
+        for (item, item_fabric_ops) in prepared_batch.items().iter().zip(per_record_fabric_ops) {
+            if item.is_admitted() {
+                kv_ops.extend(item_fabric_ops.into_iter().map(FabricKvOp::into_kv_op));
+            }
+            if let Some(rec) = item.record_for_wal() {
+                kv_ops.push(KvWriteOp::Put {
+                    ns: NS_KERNEL_LOG,
+                    key: seq.to_be_bytes().to_vec(),
+                    value: Bytes::from(
+                        KernelLogEntryV1::AdmittedRecord(rec.clone()).encode_bytes(),
+                    ),
+                });
+                if let Some((dom, obj, meta)) = item.admitted_cold_meta() {
+                    let cold_entry = ColdRecordEntryV1::new_authenticated(
+                        &master_key,
+                        &store_id,
+                        seq,
+                        rec.clone(),
+                        meta,
+                    );
+                    kv_ops.push(KvWriteOp::Put {
+                        ns: NS_COLD_RECORDS,
+                        key: cold_record_key(dom, obj, meta.record_id),
+                        value: Bytes::from(cold_entry.to_canonical_bytes()),
+                    });
+                }
+                seq = seq.saturating_add(1);
+            } else if let Some(entry) = item.local_work_entry() {
+                kv_ops.push(KvWriteOp::Put {
+                    ns: NS_KERNEL_LOG,
+                    key: seq.to_be_bytes().to_vec(),
+                    value: Bytes::from(KernelLogEntryV1::LocalWork(entry.clone()).encode_bytes()),
+                });
+                seq = seq.saturating_add(1);
+            }
+        }
+
+        if !kv_ops.is_empty() {
+            self.persist_batch_durable(kv_ops).await?;
+        }
+
+        let outcomes = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let outcomes = guard.kernel.commit_prepared_batch(prepared_batch);
+            if seq != start_seq {
+                guard.next_commit_seq = seq;
+                guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+                let hot_cap = guard.compaction_policy.hot_record_cap;
+                if hot_cap < usize::MAX {
+                    let _ = guard.kernel.evict_all_cold_records(hot_cap);
+                }
+            }
+            outcomes
+        };
+        self.maybe_auto_compact_locked().await?;
+        Ok(outcomes)
     }
 
     async fn admit_record_batch_locked(
@@ -3715,6 +3945,7 @@ impl LocalNode {
         max_chunk_usize: usize,
     ) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
         let domain = {
             let guard = self
                 .inner
@@ -3857,7 +4088,7 @@ impl LocalNode {
                 .map(|(desc, raw)| (desc.chunk_id(), raw.clone()))
                 .collect();
             chunk_batch.extend(batch_branch_writes.iter().cloned());
-            self.store.put_blob_chunks(chunk_batch).await?;
+            self.put_blob_chunks_guarded(chunk_batch).await?;
         }
 
         let commit_err: Option<NodeError> = {
@@ -4070,7 +4301,7 @@ impl LocalNode {
                 .map(|(desc, raw)| (desc.chunk_id(), raw.clone()))
                 .collect();
             chunk_batch.extend(final_branch_writes.iter().cloned());
-            self.store.put_blob_chunks(chunk_batch).await?;
+            self.put_blob_chunks_guarded(chunk_batch).await?;
         }
         self.flush_durable_guarded().await?;
 
@@ -4209,20 +4440,12 @@ impl LocalNode {
                             plan_leaf(node_start, &chunks)?;
                         }
                         ManifestBranchNodeV1::Internal(children) => {
-                            let mut child_spans: Vec<(u64, ManifestBranchRef)> = Vec::new();
-                            let mut cursor = node_start;
-                            for child in children {
-                                let c_start = cursor;
-                                let c_end = c_start
-                                    .checked_add(child.subtree_logical_length())
-                                    .ok_or(KernelError::InvalidBlobRange)?;
-                                cursor = c_end;
-                                if c_start < end && c_end > offset {
-                                    child_spans.push((c_start, child));
-                                }
-                            }
-                            for span in child_spans.into_iter().rev() {
-                                stack.push(span);
+                            let rev_spans =
+                                replica_kernel::blob::plan_internal_branch_children_reverse(
+                                    node_start, offset, end, &children,
+                                )?;
+                            for (c_start, idx) in rev_spans {
+                                stack.push((c_start, children[idx].clone()));
                             }
                         }
                     }
@@ -4294,7 +4517,7 @@ impl LocalNode {
             }
             guard.quota.check_additional_bytes(added_physical)?;
         }
-        self.store.put_blob_chunk(id, bytes).await?;
+        self.put_blob_chunk_guarded(id, bytes).await?;
         self.flush_durable_guarded().await?;
         let mut guard = self
             .inner
@@ -4397,13 +4620,13 @@ impl LocalNode {
 
     /// Cold-tier-aware version of `admitted_records_in_unsealed_phases` so `HistorySealV1`
     /// covers every admitted record in unsealed phases even when older records were evicted to
-    /// `NS_COLD_RECORDS`.
+    /// `NS_COLD_RECORDS`, verified through the single authenticated cold-row reader.
     pub async fn admitted_records_in_unsealed_phases_async(
         &self,
         domain: AccessDomainId,
         up_to_control: Option<DomainControlId>,
     ) -> Result<Vec<RecordId>, NodeError> {
-        let (mut rids, has_cold, target_phases, store_id, master_key) = {
+        let (mut rids, cold_objects, target_phases, rejected_ids, store_id, master_key) = {
             let guard = self
                 .inner
                 .lock()
@@ -4416,12 +4639,21 @@ impl LocalNode {
                 .collect();
             let start = (domain, ObjectId::from_bytes([0u8; 32]));
             let end = (domain, ObjectId::from_bytes([0xFF; 32]));
-            let any_cold = guard
+            let cold_objs: Vec<(ObjectId, BTreeSet<RecordId>, u64, [u8; 32])> = guard
                 .kernel
                 .objects()
                 .range(start..=end)
-                .any(|(_, obj)| obj.has_cold_records());
-            if !any_cold {
+                .filter(|(_, obj)| obj.has_cold_records())
+                .map(|(&(_, obj_id), obj)| {
+                    (
+                        obj_id,
+                        obj.admitted_records().keys().copied().collect(),
+                        obj.cold_record_count(),
+                        obj.cold_records_digest(),
+                    )
+                })
+                .collect();
+            if cold_objs.is_empty() {
                 return Ok(hot_rids.into_iter().collect());
             }
             let Some(dom) = guard.kernel.domain(domain) else {
@@ -4436,41 +4668,56 @@ impl LocalNode {
                     break;
                 }
             }
-            (hot_rids, true, phases, guard.store_id, mk)
+            let rejected: BTreeSet<RecordId> = guard
+                .kernel
+                .pending_cold_deletes()
+                .iter()
+                .filter(|(d, _, _)| *d == domain)
+                .map(|(_, _, rid)| *rid)
+                .collect();
+            (hot_rids, cold_objs, phases, rejected, guard.store_id, mk)
         };
-        if has_cold && !target_phases.is_empty() {
-            let rows =
-                Self::scan_prefix_all(&self.store, NS_COLD_RECORDS, domain.as_bytes().to_vec())
-                    .await?;
-            for (_, raw) in rows {
-                let entry =
-                    ColdRecordEntryV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
-                entry.verify_authenticated(&master_key, &store_id, domain, None, None)?;
-                if target_phases.contains(&entry.meta.policy_phase) {
-                    rids.insert(entry.meta.record_id);
+        if !target_phases.is_empty() {
+            for (obj_id, hot_ids, cold_count, cold_digest) in cold_objects {
+                let entries = Self::load_verified_cold_rows_for_object(
+                    &self.store,
+                    &store_id,
+                    &master_key,
+                    domain,
+                    obj_id,
+                    &hot_ids,
+                    &rejected_ids,
+                    cold_count,
+                    cold_digest,
+                )
+                .await?;
+                for entry in entries {
+                    if target_phases.contains(&entry.meta.policy_phase) {
+                        rids.insert(entry.meta.record_id);
+                    }
                 }
             }
         }
         Ok(rids.into_iter().collect())
     }
 
-    /// Cold-tier-aware domain record ID enumeration scoped to an optional object subset.
-    /// Extracts `(object_id, record_id)` directly from 96-byte `NS_COLD_RECORDS` keys without
-    /// CBOR decoding.
+    /// Cold-tier-aware domain record ID enumeration scoped to an optional object subset,
+    /// verified through the single authenticated cold-row reader (key binding + MAC + digest +
+    /// `DeterministicallyRejected` exclusion + live-object scoping).
     pub async fn domain_record_ids_in_scope_async(
         &self,
         domain: AccessDomainId,
         scope_objects: Option<&CanonicalSet<ObjectId>>,
     ) -> Result<BTreeSet<RecordId>, NodeError> {
-        let (mut ids, has_cold) = {
+        let (mut ids, cold_objects, rejected_ids, store_id, master_key) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            let _ = guard.unlocked()?;
+            let mk = guard.unlocked()?.master_key.clone();
             let start = (domain, ObjectId::from_bytes([0u8; 32]));
             let end = (domain, ObjectId::from_bytes([0xFF; 32]));
-            let mut any_cold = false;
+            let mut cold_objs = Vec::new();
             let mut out = BTreeSet::new();
             for (&(_, obj_id), obj) in guard.kernel.objects().range(start..=end) {
                 if let Some(subset) = scope_objects
@@ -4478,33 +4725,43 @@ impl LocalNode {
                 {
                     continue;
                 }
-                if obj.has_cold_records() {
-                    any_cold = true;
-                }
-                for &rid in obj.admitted_records().keys() {
+                let hot_ids: BTreeSet<RecordId> = obj.admitted_records().keys().copied().collect();
+                for &rid in &hot_ids {
                     out.insert(rid);
                 }
-            }
-            (out, any_cold)
-        };
-        if has_cold {
-            let rows =
-                Self::scan_prefix_all(&self.store, NS_COLD_RECORDS, domain.as_bytes().to_vec())
-                    .await?;
-            for (key, _) in rows {
-                if key.len() == 96 {
-                    let mut obj_arr = [0u8; 32];
-                    obj_arr.copy_from_slice(&key[32..64]);
-                    let obj_id = ObjectId::from_bytes(obj_arr);
-                    if let Some(subset) = scope_objects
-                        && !subset.contains(&obj_id)
-                    {
-                        continue;
-                    }
-                    let mut rid_arr = [0u8; 32];
-                    rid_arr.copy_from_slice(&key[64..96]);
-                    ids.insert(RecordId::from_bytes(rid_arr));
+                if obj.has_cold_records() {
+                    cold_objs.push((
+                        obj_id,
+                        hot_ids,
+                        obj.cold_record_count(),
+                        obj.cold_records_digest(),
+                    ));
                 }
+            }
+            let rejected: BTreeSet<RecordId> = guard
+                .kernel
+                .pending_cold_deletes()
+                .iter()
+                .filter(|(d, _, _)| *d == domain)
+                .map(|(_, _, rid)| *rid)
+                .collect();
+            (out, cold_objs, rejected, guard.store_id, mk)
+        };
+        for (obj_id, hot_ids, cold_count, cold_digest) in cold_objects {
+            let entries = Self::load_verified_cold_rows_for_object(
+                &self.store,
+                &store_id,
+                &master_key,
+                domain,
+                obj_id,
+                &hot_ids,
+                &rejected_ids,
+                cold_count,
+                cold_digest,
+            )
+            .await?;
+            for entry in entries {
+                ids.insert(entry.meta.record_id);
             }
         }
         Ok(ids)
@@ -4830,8 +5087,37 @@ impl LocalNode {
         Ok(missing)
     }
 
-    /// Returns `UserControlRecordV1` chains strictly scoped to members of `domain` (plus the
-    /// local user) so cross-Space social-graph / endpoint metadata is never leaked in Sync.
+    /// Collects every `UserId` whose `UserControlRecordV1` chain is required to verify
+    /// `dom`'s control chain (founder, current owner, all control authors, takeover/designated
+    /// successors, and `GrantPhaseAccess` recipients).
+    fn collect_domain_control_chain_users(dom: &DomainState, out_users: &mut BTreeSet<UserId>) {
+        out_users.insert(dom.genesis().founder);
+        out_users.insert(dom.current_owner());
+        for rec in dom.control_records() {
+            out_users.insert(rec.author.user);
+            match &rec.op {
+                replica_kernel::DomainControlOp::AuthorizeChildTakeover { successor, .. } => {
+                    out_users.insert(successor.user);
+                }
+                replica_kernel::DomainControlOp::SetDesignatedSuccessor {
+                    successor: Some(dev),
+                }
+                | replica_kernel::DomainControlOp::FreezeEpoch {
+                    designated_successor: Some(dev),
+                } => {
+                    out_users.insert(dev.user);
+                }
+                replica_kernel::DomainControlOp::GrantPhaseAccess { recipient, .. } => {
+                    out_users.insert(recipient.user);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns `UserControlRecordV1` chains strictly scoped to members + control-chain essential
+    /// users of `domain` (and its parent anchor chain if managed child), plus the local user, so
+    /// cross-Space social-graph metadata is never leaked while every historical control replays cleanly.
     pub fn domain_member_user_controls(
         &self,
         domain: AccessDomainId,
@@ -4844,13 +5130,14 @@ impl LocalNode {
         let mut users = BTreeSet::new();
         users.insert(unlocked.local_device.user_id());
         if let Some(dom) = guard.kernel.domain(domain) {
-            users.insert(dom.genesis().founder);
-            users.insert(dom.current_owner());
+            Self::collect_domain_control_chain_users(dom, &mut users);
             for &u in dom.members().keys() {
                 users.insert(u);
             }
-            for rec in dom.control_records() {
-                users.insert(rec.author.user);
+            if let Some(pid) = dom.genesis().parent_domain()
+                && let Some(pdom) = guard.kernel.domain(pid)
+            {
+                Self::collect_domain_control_chain_users(pdom, &mut users);
             }
         }
         let mut out = Vec::new();
@@ -4881,35 +5168,12 @@ impl LocalNode {
         for &u in extra_users {
             users.insert(u);
         }
-        let collect_dom = |dom: &DomainState, out_users: &mut BTreeSet<UserId>| {
-            out_users.insert(dom.genesis().founder);
-            out_users.insert(dom.current_owner());
-            for rec in dom.control_records() {
-                out_users.insert(rec.author.user);
-                match &rec.op {
-                    replica_kernel::DomainControlOp::AuthorizeChildTakeover {
-                        successor, ..
-                    } => {
-                        out_users.insert(successor.user);
-                    }
-                    replica_kernel::DomainControlOp::SetDesignatedSuccessor {
-                        successor: Some(dev),
-                    }
-                    | replica_kernel::DomainControlOp::FreezeEpoch {
-                        designated_successor: Some(dev),
-                    } => {
-                        out_users.insert(dev.user);
-                    }
-                    _ => {}
-                }
-            }
-        };
         if let Some(dom) = guard.kernel.domain(domain) {
-            collect_dom(dom, &mut users);
+            Self::collect_domain_control_chain_users(dom, &mut users);
             if let Some(pid) = dom.genesis().parent_domain()
                 && let Some(pdom) = guard.kernel.domain(pid)
             {
-                collect_dom(pdom, &mut users);
+                Self::collect_domain_control_chain_users(pdom, &mut users);
             }
         }
         let mut out = Vec::new();
@@ -4964,8 +5228,8 @@ impl LocalNode {
     }
 
     /// Persists a batch of `(KeyShardV1, KeyShardInclusionProofV1)` bundles for `(domain, phase)`
-    /// into `NS_KEY_SHARDS` in a single atomic transaction and updates the O(log S) in-memory
-    /// user-range index.
+    /// into `NS_KEY_SHARDS` under `write_sweep_gate` with `IndeterminateCommit` durability latching
+    /// and updates the O(log S) in-memory user-range index.
     pub async fn store_key_distribution_shards(
         &self,
         domain: AccessDomainId,
@@ -4975,6 +5239,7 @@ impl LocalNode {
         if shards.is_empty() {
             return Ok(());
         }
+        let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
         let mut ops = Vec::with_capacity(shards.len());
         let mut ranges = Vec::with_capacity(shards.len());
@@ -4995,8 +5260,7 @@ impl LocalNode {
             });
             ranges.push((shard.first_user(), shard.last_user(), shard.shard_index()));
         }
-        self.store.commit_batch(ops).await?;
-        self.flush_durable_guarded().await?;
+        self.persist_batch_durable(ops).await?;
 
         ranges.sort_by_key(|(first, _, _)| *first);
         let mut guard = self
@@ -5009,109 +5273,94 @@ impl LocalNode {
         Ok(())
     }
 
+    fn decode_key_shard_bundle(
+        raw: &[u8],
+    ) -> Result<(KeyShardV1, KeyShardInclusionProofV1), NodeError> {
+        let mut dec = Decoder::new(raw);
+        dec.array(3).map_err(KernelError::from)?;
+        SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
+        let shard = KeyShardV1::decode(&mut dec).map_err(KernelError::from)?;
+        let proof = KeyShardInclusionProofV1::decode(&mut dec).map_err(KernelError::from)?;
+        dec.finish().map_err(KernelError::from)?;
+        Ok((shard, proof))
+    }
+
+    /// Rebuilds the in-memory `key_shard_ranges` cache for `(domain, phase)` from `NS_KEY_SHARDS`
+    /// fail-closed (returning `Err` on any corrupt stored shard row) and caches empty ranges too.
+    async fn ensure_key_shard_ranges_cached(
+        &self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+    ) -> Result<Vec<(UserId, UserId, u32)>, NodeError> {
+        {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let unlocked = guard.unlocked()?;
+            if let Some(ranges) = unlocked.key_shard_ranges.get(&(domain, phase)) {
+                return Ok(ranges.clone());
+            }
+        }
+        let mut prefix = Vec::with_capacity(64);
+        prefix.extend_from_slice(domain.as_bytes());
+        prefix.extend_from_slice(phase.as_bytes());
+        let rows = Self::scan_prefix_all(&self.store, NS_KEY_SHARDS, prefix).await?;
+        let mut rebuilt_ranges = Vec::with_capacity(rows.len());
+        for (_, raw) in rows {
+            let (shard, _proof) = Self::decode_key_shard_bundle(&raw)?;
+            rebuilt_ranges.push((shard.first_user(), shard.last_user(), shard.shard_index()));
+        }
+        rebuilt_ranges.sort_by_key(|(first, _, _)| *first);
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        if let Ok(unlocked) = guard.unlocked_mut() {
+            unlocked
+                .key_shard_ranges
+                .insert((domain, phase), rebuilt_ranges.clone());
+        }
+        Ok(rebuilt_ranges)
+    }
+
+    /// Returns `true` iff this node locally stores key distribution shards for `(domain, phase)`
+    /// (e.g. Owner or full-shard mirror), enabling non-owner peers to fall back to single-peer
+    /// HPKE envelopes when Owner is offline.
+    pub async fn has_key_shards_for_phase(
+        &self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+    ) -> Result<bool, NodeError> {
+        let ranges = self.ensure_key_shard_ranges_cached(domain, phase).await?;
+        Ok(!ranges.is_empty())
+    }
+
     /// Looks up the exact `(KeyShardV1, KeyShardInclusionProofV1)` covering `user` for
     /// `(domain, phase)` in O(log S) time using the in-memory range index, falling back to a
-    /// `NS_KEY_SHARDS` prefix scan after cold reboot so persisted shards remain servable.
+    /// fail-closed `NS_KEY_SHARDS` prefix scan after cold reboot so persisted shards remain servable.
     pub async fn find_key_shard_for_user(
         &self,
         domain: AccessDomainId,
         phase: DomainControlId,
         user: UserId,
     ) -> Result<Option<(KeyShardV1, KeyShardInclusionProofV1)>, NodeError> {
-        let cached_idx: Option<Option<u32>> = {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            let unlocked = guard.unlocked()?;
-            unlocked
-                .key_shard_ranges
-                .get(&(domain, phase))
-                .map(|ranges| {
-                    let pos = ranges.partition_point(|(_, last, _)| *last < user);
-                    ranges
-                        .get(pos)
-                        .filter(|(first, last, _)| *first <= user && user <= *last)
-                        .map(|(_, _, idx)| *idx)
-                })
+        let ranges = self.ensure_key_shard_ranges_cached(domain, phase).await?;
+        let pos = ranges.partition_point(|(_, last, _)| *last < user);
+        let Some(&(_, _, shard_idx)) = ranges
+            .get(pos)
+            .filter(|(first, last, _)| *first <= user && user <= *last)
+        else {
+            return Ok(None);
         };
-
-        let decode_bundle =
-            |raw: &[u8]| -> Result<(KeyShardV1, KeyShardInclusionProofV1), NodeError> {
-                let mut dec = Decoder::new(raw);
-                dec.array(3).map_err(KernelError::from)?;
-                SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
-                let shard = KeyShardV1::decode(&mut dec).map_err(KernelError::from)?;
-                let proof =
-                    KeyShardInclusionProofV1::decode(&mut dec).map_err(KernelError::from)?;
-                dec.finish().map_err(KernelError::from)?;
-                Ok((shard, proof))
-            };
-
-        if let Some(hit) = cached_idx {
-            let Some(shard_idx) = hit else {
-                return Ok(None);
-            };
-            let mut key = Vec::with_capacity(68);
-            key.extend_from_slice(domain.as_bytes());
-            key.extend_from_slice(phase.as_bytes());
-            key.extend_from_slice(&shard_idx.to_be_bytes());
-            let Some(raw) = self.store.get(NS_KEY_SHARDS, &key).await? else {
-                return Ok(None);
-            };
-            return Ok(Some(decode_bundle(&raw)?));
-        }
-
-        // Cold-reboot cache miss: scan `NS_KEY_SHARDS` prefix `[domain | phase]` once to rebuild index.
-        let mut prefix = Vec::with_capacity(64);
-        prefix.extend_from_slice(domain.as_bytes());
-        prefix.extend_from_slice(phase.as_bytes());
-        let mut cursor = None;
-        let mut rebuilt_ranges = Vec::new();
-        let mut found: Option<(KeyShardV1, KeyShardInclusionProofV1)> = None;
-        loop {
-            let page = self
-                .store
-                .scan_range(
-                    NS_KEY_SHARDS,
-                    KeyRange {
-                        prefix: prefix.clone(),
-                    },
-                    cursor,
-                    NonZeroU32::MIN.saturating_add(255),
-                )
-                .await?;
-            let (entries, next) = page.into_parts();
-            for (_, raw) in entries {
-                if let Ok((shard, proof)) = decode_bundle(&raw) {
-                    rebuilt_ranges.push((
-                        shard.first_user(),
-                        shard.last_user(),
-                        shard.shard_index(),
-                    ));
-                    if found.is_none() && shard.contains_user(user) {
-                        found = Some((shard, proof));
-                    }
-                }
-            }
-            match next {
-                Some(c) => cursor = Some(c),
-                None => break,
-            }
-        }
-        if !rebuilt_ranges.is_empty() {
-            rebuilt_ranges.sort_by_key(|(first, _, _)| *first);
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            if let Ok(unlocked) = guard.unlocked_mut() {
-                unlocked
-                    .key_shard_ranges
-                    .insert((domain, phase), rebuilt_ranges);
-            }
-        }
-        Ok(found)
+        let mut key = Vec::with_capacity(68);
+        key.extend_from_slice(domain.as_bytes());
+        key.extend_from_slice(phase.as_bytes());
+        key.extend_from_slice(&shard_idx.to_be_bytes());
+        let Some(raw) = self.store.get(NS_KEY_SHARDS, &key).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::decode_key_shard_bundle(&raw)?))
     }
 
     pub fn domain_live_blob_chunks(
@@ -5293,7 +5542,8 @@ impl LocalNode {
     }
 
     /// Cold-tier-aware object history reader: fast-path hot RAM when `cold_record_count == 0`,
-    /// otherwise merges hot records with `NS_COLD_RECORDS` prefix scan for `(domain, object)`.
+    /// otherwise merges hot records with verified `NS_COLD_RECORDS` rows via the single
+    /// authenticated cold-row reader.
     pub async fn object_records_async(
         &self,
         domain: AccessDomainId,
@@ -5302,6 +5552,8 @@ impl LocalNode {
         let (
             has_cold,
             mut by_id,
+            hot_ids,
+            rejected_ids,
             phase_secrets,
             store_id,
             master_key,
@@ -5317,8 +5569,10 @@ impl LocalNode {
                 return Ok(Vec::new());
             };
             let mut map = BTreeMap::new();
+            let mut hot = BTreeSet::new();
             for (&rid, (rec, pt, scope)) in obj.admitted_records() {
                 let h = obj.causal_height(rid).unwrap_or(0);
+                hot.insert(rid);
                 map.insert(
                     rid,
                     AdmittedObjectRecord {
@@ -5343,9 +5597,18 @@ impl LocalNode {
                 .range(start..=end)
                 .map(|(&(_, p), s)| (p, s.clone()))
                 .collect();
+            let rejected: BTreeSet<RecordId> = guard
+                .kernel
+                .pending_cold_deletes()
+                .iter()
+                .filter(|(d, o, _)| *d == domain && *o == object)
+                .map(|(_, _, rid)| *rid)
+                .collect();
             (
                 true,
                 map,
+                hot,
+                rejected,
                 secrets,
                 guard.store_id,
                 mk,
@@ -5354,45 +5617,19 @@ impl LocalNode {
             )
         };
         if has_cold {
-            let rows = Self::scan_prefix_all(
+            let entries = Self::load_verified_cold_rows_for_object(
                 &self.store,
-                NS_COLD_RECORDS,
-                cold_object_prefix(domain, object),
+                &store_id,
+                &master_key,
+                domain,
+                object,
+                &hot_ids,
+                &rejected_ids,
+                expected_cold_count,
+                expected_cold_digest,
             )
             .await?;
-            let mut observed_cold_count: u64 = 0;
-            let mut observed_cold_digest = [0u8; 32];
-            for (key, raw) in rows {
-                let entry =
-                    ColdRecordEntryV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
-                if key != cold_record_key(domain, object, entry.meta.record_id) {
-                    return Err(NodeError::Hal(HalError::Store(
-                        "corrupt cold record key mismatch".into(),
-                    )));
-                }
-                entry.verify_authenticated(
-                    &master_key,
-                    &store_id,
-                    domain,
-                    Some(object),
-                    Some(entry.meta.record_id),
-                )?;
-                if by_id.contains_key(&entry.meta.record_id) {
-                    continue;
-                }
-                let is_rejected = {
-                    let guard = self.inner.lock().map_err(|_| {
-                        NodeError::Hal(HalError::Store("node lock poisoned".into()))
-                    })?;
-                    guard.kernel.record_state(entry.meta.record_id)
-                        == Some(replica_kernel::RecordAdmissionState::DeterministicallyRejected)
-                };
-                if is_rejected {
-                    continue;
-                }
-                observed_cold_count = observed_cold_count.saturating_add(1);
-                let fp = replica_kernel::cold_record_fingerprint(entry.meta.record_id);
-                replica_kernel::xor_digest_in_place(&mut observed_cold_digest, &fp);
+            for entry in entries {
                 let secret = phase_secrets
                     .get(&entry.signed.context.policy_phase)
                     .ok_or(KernelError::MissingPhaseSecret)?;
@@ -5408,25 +5645,19 @@ impl LocalNode {
                     },
                 );
             }
-            if observed_cold_count != expected_cold_count
-                || !ct_eq_32(&observed_cold_digest, &expected_cold_digest)
-            {
-                return Err(NodeError::Hal(HalError::Store(
-                    "cold record set digest mismatch (missing or injected cold row)".into(),
-                )));
-            }
         }
         let mut out: Vec<AdmittedObjectRecord> = by_id.into_values().collect();
         out.sort_by_key(|r| (r.causal_height, r.record_id));
         Ok(out)
     }
 
-    /// Cold-tier-aware domain record enumeration (fast-path hot RAM when no object has cold records).
+    /// Cold-tier-aware domain record enumeration sorted identically to `domain_records`
+    /// (`(causal_height, record_id)`), verified through the single authenticated cold-row reader.
     pub async fn domain_records_async(
         &self,
         domain: AccessDomainId,
     ) -> Result<Vec<SignedRecordV1>, NodeError> {
-        let (has_cold, mut by_id, store_id, master_key) = {
+        let (mut recs, cold_objects, rejected_ids, store_id, master_key) = {
             let guard = self
                 .inner
                 .lock()
@@ -5434,51 +5665,51 @@ impl LocalNode {
             let mk = guard.unlocked()?.master_key.clone();
             let start = (domain, ObjectId::from_bytes([0u8; 32]));
             let end = (domain, ObjectId::from_bytes([0xFF; 32]));
-            let mut any_cold = false;
-            let mut map = BTreeMap::new();
-            for (_, obj) in guard.kernel.objects().range(start..=end) {
-                if obj.has_cold_records() {
-                    any_cold = true;
-                }
+            let mut cold_objs = Vec::new();
+            let mut list = Vec::new();
+            for (&(_, obj_id), obj) in guard.kernel.objects().range(start..=end) {
+                let hot_ids: BTreeSet<RecordId> = obj.admitted_records().keys().copied().collect();
                 for (&rid, (rec, _, _)) in obj.admitted_records() {
-                    map.insert(rid, rec.clone());
+                    let h = obj.causal_height(rid).unwrap_or(0);
+                    list.push((h, rid, rec.clone()));
+                }
+                if obj.has_cold_records() {
+                    cold_objs.push((
+                        obj_id,
+                        hot_ids,
+                        obj.cold_record_count(),
+                        obj.cold_records_digest(),
+                    ));
                 }
             }
-            (any_cold, map, guard.store_id, mk)
+            let rejected: BTreeSet<RecordId> = guard
+                .kernel
+                .pending_cold_deletes()
+                .iter()
+                .filter(|(d, _, _)| *d == domain)
+                .map(|(_, _, rid)| *rid)
+                .collect();
+            (list, cold_objs, rejected, guard.store_id, mk)
         };
-        if has_cold {
-            let rows =
-                Self::scan_prefix_all(&self.store, NS_COLD_RECORDS, domain.as_bytes().to_vec())
-                    .await?;
-            for (key, raw) in rows {
-                let entry =
-                    ColdRecordEntryV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
-                if key != cold_record_key(domain, entry.signed.context.object, entry.meta.record_id)
-                {
-                    return Err(NodeError::Hal(HalError::Store(
-                        "corrupt cold record key mismatch".into(),
-                    )));
-                }
-                entry.verify_authenticated(
-                    &master_key,
-                    &store_id,
-                    domain,
-                    Some(entry.signed.context.object),
-                    Some(entry.meta.record_id),
-                )?;
-                let is_rejected = {
-                    let guard = self.inner.lock().map_err(|_| {
-                        NodeError::Hal(HalError::Store("node lock poisoned".into()))
-                    })?;
-                    guard.kernel.record_state(entry.meta.record_id)
-                        == Some(replica_kernel::RecordAdmissionState::DeterministicallyRejected)
-                };
-                if !is_rejected {
-                    by_id.entry(entry.meta.record_id).or_insert(entry.signed);
-                }
+        for (obj_id, hot_ids, cold_count, cold_digest) in cold_objects {
+            let entries = Self::load_verified_cold_rows_for_object(
+                &self.store,
+                &store_id,
+                &master_key,
+                domain,
+                obj_id,
+                &hot_ids,
+                &rejected_ids,
+                cold_count,
+                cold_digest,
+            )
+            .await?;
+            for entry in entries {
+                recs.push((entry.meta.causal_height, entry.meta.record_id, entry.signed));
             }
         }
-        Ok(by_id.into_values().collect())
+        recs.sort_by_key(|(h, rid, _)| (*h, *rid));
+        Ok(recs.into_iter().map(|(_, _, r)| r).collect())
     }
 
     /// Bounded paginated `read_tips` (default 64 / hard cap 256 + `snapshot_rev`).
@@ -5730,18 +5961,21 @@ mod kani_proofs {
         assert_eq!(physical_bytes, 0);
     }
 
-    /// Proves `CheckpointPointerV1` slot bounds (`0 | 1`) and fail-closed tamper/rollback
-    /// rejection in `verify_checkpoint_pointer_match` across the entire $2^{64}$ sequence space.
-    /// (Canonical CBOR bijection for integers/bytes is symbolically proven in `protocol-core`.)
+    /// Proves `CheckpointPointerV1` slot bounds (`0 | 1`), `ct_eq_32` exact 256-bit equivalence,
+    /// and fail-closed tamper/rollback rejection in `verify_checkpoint_pointer_match` across the
+    /// entire $2^{256} \times 2^{256} \times 2^{64}$ state space.
     #[kani::proof]
     fn checkpoint_pointer_slot_bounds_and_tamper_rejection() {
         let slot: u8 = kani::any();
         let seq: u64 = kani::any();
-        let hash_byte: u8 = kani::any();
-        let hash_bytes = [hash_byte; 32];
-        let observed_byte: u8 = kani::any();
-        let observed_bytes = [observed_byte; 32];
+        let hash_bytes: [u8; 32] = kani::any();
+        let observed_bytes: [u8; 32] = kani::any();
         let decoded_seq: u64 = kani::any();
+
+        assert_eq!(
+            ct_eq_32(&hash_bytes, &observed_bytes),
+            hash_bytes == observed_bytes
+        );
 
         match CheckpointPointerV1::new(slot, seq, ContentHash::from_bytes(hash_bytes)) {
             Ok(ptr) => {

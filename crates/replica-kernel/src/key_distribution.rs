@@ -375,10 +375,18 @@ impl KeyShardInclusionProofV1 {
             if pos > lvl.siblings.len() {
                 return Err(KernelError::InvalidControlChain);
             }
-            let mut children = Vec::with_capacity(lvl.siblings.len().saturating_add(1));
-            children.extend_from_slice(&lvl.siblings[..pos]);
-            children.push(current);
-            children.extend_from_slice(&lvl.siblings[pos..]);
+            let total = lvl.siblings.len().saturating_add(1);
+            let mut children = Vec::with_capacity(total);
+            for out_idx in 0..total {
+                let item = if out_idx < pos {
+                    lvl.siblings[out_idx]
+                } else if out_idx == pos {
+                    current
+                } else {
+                    lvl.siblings[out_idx - 1]
+                };
+                children.push(item);
+            }
             current = combine_range_merkle_children(height, &children)
                 .map_err(|_| KernelError::InvalidControlChain)?;
         }
@@ -437,6 +445,32 @@ pub enum KeyDistributionPayloadV1 {
 }
 
 impl KeyDistributionPayloadV1 {
+    /// Constructs a validated `External` sharded key-distribution commitment, rejecting zero or
+    /// inconsistent `(shard_count, recipient_count)` bounds at construction time.
+    pub fn new_external(
+        plan_root: ContentHash,
+        shards_root: ContentHash,
+        shard_count: u32,
+        recipient_count: u32,
+    ) -> Result<Self, DecodeError> {
+        let sc = NonZeroU32::new(shard_count).ok_or(DecodeError::InvalidValue)?;
+        if sc.get() > MAX_KEY_SHARDS {
+            return Err(DecodeError::LimitExceeded);
+        }
+        let rc = NonZeroU32::new(recipient_count).ok_or(DecodeError::InvalidValue)?;
+        let max_recips = u64::from(sc.get())
+            .saturating_mul(u64::try_from(MAX_RECIPIENTS_PER_KEY_SHARD).unwrap_or(1_024));
+        if rc.get() < sc.get() || u64::from(rc.get()) > max_recips {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self::External {
+            plan_root,
+            shards_root,
+            shard_count: sc,
+            recipient_count: rc,
+        })
+    }
+
     pub const fn plan_root(&self) -> ContentHash {
         match self {
             Self::Inline { plan_root, .. } | Self::External { plan_root, .. } => *plan_root,
@@ -512,28 +546,11 @@ impl WireValue for KeyDistributionPayloadV1 {
             (1, 6) => {
                 let plan_root = ContentHash::decode(decoder)?;
                 let shards_root = ContentHash::decode(decoder)?;
-                let sc = u32::try_from(decoder.unsigned()?)
-                    .ok()
-                    .and_then(NonZeroU32::new)
-                    .ok_or(DecodeError::InvalidValue)?;
-                if sc.get() > MAX_KEY_SHARDS {
-                    return Err(DecodeError::LimitExceeded);
-                }
-                let rc = u32::try_from(decoder.unsigned()?)
-                    .ok()
-                    .and_then(NonZeroU32::new)
-                    .ok_or(DecodeError::InvalidValue)?;
-                let max_recips = u64::from(sc.get())
-                    .saturating_mul(u64::try_from(MAX_RECIPIENTS_PER_KEY_SHARD).unwrap_or(1_024));
-                if rc.get() < sc.get() || u64::from(rc.get()) > max_recips {
-                    return Err(DecodeError::InvalidValue);
-                }
-                Ok(Self::External {
-                    plan_root,
-                    shards_root,
-                    shard_count: sc,
-                    recipient_count: rc,
-                })
+                let sc =
+                    u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+                let rc =
+                    u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+                Self::new_external(plan_root, shards_root, sc, rc)
             }
             _ => Err(DecodeError::InvalidValue),
         }
@@ -912,7 +929,45 @@ pub fn open_key_distribution_shard(
     shard: &KeyShardV1,
     proof: &KeyShardInclusionProofV1,
 ) -> Result<PhaseSecret, KernelError> {
-    let recipient = device.device_ref();
+    open_key_distribution_shard_with_opener(
+        device.device_ref(),
+        domain,
+        control_seq,
+        owner_epoch,
+        phase_secret_commit,
+        plan_root,
+        expected_shards_root,
+        shard,
+        proof,
+        |envelope, info, aad| {
+            let plain = device.hpke_key().open(envelope, info, aad)?;
+            plain
+                .as_slice()
+                .try_into()
+                .map_err(|_| KernelError::Core(protocol_core::CoreError::AeadDecryptFailed))
+        },
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verification requires exact authenticated control header + proof + opener"
+)]
+pub(crate) fn open_key_distribution_shard_with_opener<F>(
+    recipient: DeviceRef,
+    domain: AccessDomainId,
+    control_seq: u64,
+    owner_epoch: u64,
+    phase_secret_commit: ContentHash,
+    plan_root: ContentHash,
+    expected_shards_root: ContentHash,
+    shard: &KeyShardV1,
+    proof: &KeyShardInclusionProofV1,
+    mut open_envelope: F,
+) -> Result<PhaseSecret, KernelError>
+where
+    F: FnMut(&HpkeBox, &[u8], &[u8]) -> Result<[u8; 32], KernelError>,
+{
     if !shard.contains_user(recipient.user) {
         return Err(KernelError::Unauthorized);
     }
@@ -929,13 +984,7 @@ pub fn open_key_distribution_shard(
         shard.shard_index(),
         recipient,
     );
-    let plain = device
-        .hpke_key()
-        .open(&entry.envelope, PURPOSE_KEY_DIST_HPKE_INFO, &aad)?;
-    let raw: [u8; 32] = plain
-        .as_slice()
-        .try_into()
-        .map_err(|_| KernelError::Core(protocol_core::CoreError::AeadDecryptFailed))?;
+    let raw = open_envelope(&entry.envelope, PURPOSE_KEY_DIST_HPKE_INFO, &aad)?;
     let secret = PhaseSecret::from_bytes(raw);
     if protocol_core::derive_phase_secret_commit(domain, &secret) != phase_secret_commit {
         return Err(KernelError::ContentRootMismatch);
