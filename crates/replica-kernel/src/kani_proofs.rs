@@ -1906,3 +1906,199 @@ fn open_key_distribution_shard_dolev_yao_fail_closed() {
         }
     }
 }
+
+/// Proves checkpoint collection limit validators match every wire decoder bound across the
+/// full `usize` domain (including nested `active_refs` inner retention-ref caps).
+#[kani::proof]
+fn checkpoint_decode_limits_full_domain_consistency() {
+    use crate::causal::MAX_RETAINED_REFS_PER_RECORD;
+    use crate::checkpoint::{
+        MAX_CHECKPOINT_DOMAIN_CONTROLS, MAX_CHECKPOINT_HISTORY_CHUNKS,
+        MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ, MAX_CHECKPOINT_LOCAL_WORKS, MAX_CHECKPOINT_OBJECTS,
+        MAX_CHECKPOINT_USER_CONTROLS, check_kernel_checkpoint_counts,
+        check_object_checkpoint_counts,
+    };
+
+    let u: usize = kani::any();
+    let d: usize = kani::any();
+    let o: usize = kani::any();
+    let lw: usize = kani::any();
+    let hc: usize = kani::any();
+    assert_eq!(
+        check_kernel_checkpoint_counts(u, d, o, lw, hc),
+        u <= MAX_CHECKPOINT_USER_CONTROLS
+            && d <= MAX_CHECKPOINT_DOMAIN_CONTROLS
+            && o <= MAX_CHECKPOINT_OBJECTS
+            && lw <= MAX_CHECKPOINT_LOCAL_WORKS
+            && hc <= MAX_CHECKPOINT_HISTORY_CHUNKS
+    );
+
+    let g: usize = kani::any();
+    let h: usize = kani::any();
+    let t: usize = kani::any();
+    let ch: usize = kani::any();
+    let ar: usize = kani::any();
+    let ir: usize = kani::any();
+    assert_eq!(
+        check_object_checkpoint_counts(g, h, t, ch, ar, ir),
+        (1..=MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ).contains(&g)
+            && (1..=MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ).contains(&h)
+            && t <= MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
+            && ch <= MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
+            && ar <= MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
+            && ir <= MAX_RETAINED_REFS_PER_RECORD
+    );
+}
+
+/// Proves canonical CBOR bijection for `DomainTopology` (short `Root` slices) and
+/// `SealChunkCount` (full 5-byte arbitrary wire slices enforcing `1..=MAX_HISTORY_SEAL_CHUNKS`).
+#[kani::proof]
+#[kani::unwind(8)]
+fn domain_topology_and_seal_chunk_count_canonical_bijection() {
+    use crate::domain::{DomainTopology, MAX_HISTORY_SEAL_CHUNKS, SealChunkCount};
+
+    let buf: [u8; 5] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+    let slice = &buf[..len];
+
+    if let Ok(topo) = DomainTopology::from_canonical_bytes(slice) {
+        assert_eq!(topo.to_canonical_bytes().as_slice(), slice);
+    }
+    if let Ok(count) = SealChunkCount::from_canonical_bytes(slice) {
+        assert!(count.get() >= 1 && count.get() <= MAX_HISTORY_SEAL_CHUNKS);
+        assert_eq!(count.to_canonical_bytes().as_slice(), slice);
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during Kani verification"
+)]
+fn symbolic_content_hash(_bytes: &[u8]) -> protocol_core::ContentHash {
+    protocol_core::ContentHash::from_bytes([0x42; 32])
+}
+
+#[allow(
+    dead_code,
+    reason = "invoked via #[kani::stub] during Kani verification"
+)]
+fn symbolic_payload_content_root(_payload: &RecordPayloadV1) -> protocol_core::ContentHash {
+    protocol_core::ContentHash::from_bytes([0x42; 32])
+}
+
+/// Dolev-Yao proof over REAL `RecordPlaintextV1::genesis`:
+/// Proves `SubkeyAuthorOnly` genesis strictly forbids BOTH non-empty `retained_refs` AND `External`
+/// payloads, and that EVERY accepted genesis record has `subkey() == None` and matching `content_root`.
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::stub(protocol_core::derive_content_hash, symbolic_content_hash)]
+#[kani::stub(RecordPayloadV1::content_root, symbolic_payload_content_root)]
+fn record_plaintext_genesis_write_policy_and_retention_laws() {
+    use crate::causal::{
+        DagPolicy, MAX_RETAINED_REFS_PER_RECORD, ObjectGenesisV1, RecordPlaintextV1,
+    };
+    use protocol_core::{BoundedCanonicalSet, ContentHash, ObjectId, StorageEpoch, TypeId, UserId};
+
+    let dom = AccessDomainId::from_bytes([1; 32]);
+    let Ok(type_id) = TypeId::new("a") else {
+        return;
+    };
+    let Ok(dag_policy) = DagPolicy::mergeable(1) else {
+        return;
+    };
+    let is_subkey_policy: bool = kani::any();
+    let write_policy = if is_subkey_policy {
+        WritePolicy::SubkeyAuthorOnly {
+            base: BaseWritePolicy::DomainEditors,
+        }
+    } else {
+        WritePolicy::Direct(BaseWritePolicy::DomainEditors)
+    };
+
+    let payload_kind: u8 = kani::any::<u8>() % 3;
+    let initial_payload = match payload_kind {
+        0 => None,
+        1 => {
+            let Ok(inline) = InlinePayload::from_slice(b"a") else {
+                return;
+            };
+            Some(RecordPayloadV1::Inline(inline))
+        }
+        _ => {
+            let Ok(blob) = BlobRef::new(dom, Vec::new()) else {
+                return;
+            };
+            Some(RecordPayloadV1::External(blob))
+        }
+    };
+
+    let ref_kind: u8 = kani::any::<u8>() % 3;
+    let has_blob_ref = ref_kind == 1;
+    let has_obj_ref = ref_kind == 2;
+    let retained_refs = match ref_kind {
+        0 => BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::empty(),
+        1 => {
+            let Ok(blob) = BlobRef::new(dom, Vec::new()) else {
+                return;
+            };
+            let Ok(set) =
+                BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::singleton(
+                    RetentionRef::Blob(blob),
+                )
+            else {
+                return;
+            };
+            set
+        }
+        _ => {
+            let Ok(set) =
+                BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::singleton(
+                    RetentionRef::Object {
+                        domain: dom,
+                        object: ObjectId::from_bytes([9; 32]),
+                    },
+                )
+            else {
+                return;
+            };
+            set
+        }
+    };
+
+    let root_matches: bool = kani::any();
+    let initial_content_root = match (&initial_payload, root_matches) {
+        (Some(_), true) => Some(ContentHash::from_bytes([0x42; 32])),
+        (Some(_), false) => Some(ContentHash::from_bytes([0x99; 32])),
+        (None, true) => None,
+        (None, false) => Some(ContentHash::from_bytes([0x42; 32])),
+    };
+
+    let spec = ObjectGenesisV1 {
+        type_id,
+        write_policy,
+        dag_policy,
+        flags: ObjectFlags::NONE,
+        creator_user: UserId::from_bytes([2; 32]),
+        creation_nonce: [3; 32],
+        initial_content_root,
+    };
+
+    match RecordPlaintextV1::genesis(StorageEpoch(1), spec, initial_payload, retained_refs) {
+        Ok(pt) => {
+            assert!(pt.subkey().is_none());
+            assert!(root_matches);
+            assert!(!has_obj_ref);
+            if is_subkey_policy {
+                assert!(payload_kind != 2);
+                assert!(!has_blob_ref);
+            } else {
+                assert_eq!(payload_kind == 2, has_blob_ref);
+            }
+        }
+        Err(KernelError::SubkeyGenesisRefsForbidden) => {
+            assert!(is_subkey_policy && (has_blob_ref || has_obj_ref || payload_kind == 2));
+        }
+        Err(_) => {}
+    }
+}

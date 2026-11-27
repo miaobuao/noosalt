@@ -221,28 +221,67 @@ pub struct KernelCheckpointV1 {
     pub history_retained_chunks: Vec<BlobChunkId>,
 }
 
+pub(crate) const fn check_kernel_checkpoint_counts(
+    users_len: usize,
+    domains_len: usize,
+    objects_len: usize,
+    local_works_len: usize,
+    history_chunks_len: usize,
+) -> bool {
+    users_len <= MAX_CHECKPOINT_USER_CONTROLS
+        && domains_len <= MAX_CHECKPOINT_DOMAIN_CONTROLS
+        && objects_len <= MAX_CHECKPOINT_OBJECTS
+        && local_works_len <= MAX_CHECKPOINT_LOCAL_WORKS
+        && history_chunks_len <= MAX_CHECKPOINT_HISTORY_CHUNKS
+}
+
+pub(crate) const fn check_object_checkpoint_counts(
+    genesis_ids_len: usize,
+    hot_records_len: usize,
+    tips_len: usize,
+    causal_heights_len: usize,
+    active_refs_len: usize,
+    max_inner_refs_len: usize,
+) -> bool {
+    genesis_ids_len >= 1
+        && genesis_ids_len <= MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
+        && hot_records_len >= 1
+        && hot_records_len <= MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
+        && tips_len <= MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
+        && causal_heights_len <= MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
+        && active_refs_len <= MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
+        && max_inner_refs_len <= MAX_RETAINED_REFS_PER_RECORD
+}
+
 impl KernelCheckpointV1 {
     /// Returns `true` iff every collection in this checkpoint fits strictly within its canonical
-    /// wire decoder limits (`MAX_CHECKPOINT_*`). Must be checked BEFORE sealing a checkpoint and
-    /// truncating the WAL so a node can never brick itself on reboot.
+    /// wire decoder limits (`MAX_CHECKPOINT_*` and `MAX_RETAINED_REFS_PER_RECORD`). Must be checked
+    /// BEFORE sealing a checkpoint and truncating the WAL so a node can never brick itself on reboot.
     pub fn fits_decode_limits(&self) -> bool {
-        if self.users.len() > MAX_CHECKPOINT_USER_CONTROLS
-            || self.domains.len() > MAX_CHECKPOINT_DOMAIN_CONTROLS
-            || self.objects.len() > MAX_CHECKPOINT_OBJECTS
-            || self.local_works.len() > MAX_CHECKPOINT_LOCAL_WORKS
-            || self.history_retained_chunks.len() > MAX_CHECKPOINT_HISTORY_CHUNKS
-        {
+        if !check_kernel_checkpoint_counts(
+            self.users.len(),
+            self.domains.len(),
+            self.objects.len(),
+            self.local_works.len(),
+            self.history_retained_chunks.len(),
+        ) {
             return false;
         }
         for obj in &self.objects {
-            if obj.genesis_record_ids.is_empty()
-                || obj.genesis_record_ids.len() > MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
-                || obj.hot_records.is_empty()
-                || obj.hot_records.len() > MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
-                || obj.tips.len() > MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
-                || obj.causal_heights.len() > MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
-                || obj.active_refs.len() > MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
-            {
+            let mut max_inner_refs = 0usize;
+            for (_, _, refs) in &obj.active_refs {
+                if refs.len() > max_inner_refs {
+                    max_inner_refs = refs.len();
+                }
+            }
+            if !check_object_checkpoint_counts(
+                obj.genesis_record_ids.len(),
+                obj.hot_records.len(),
+                obj.tips.len(),
+                obj.causal_heights.len(),
+                obj.active_refs.len(),
+                max_inner_refs,
+            ) {
                 return false;
             }
         }
