@@ -1,0 +1,785 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and release (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Optional compile-time custom Iroh relay overrides (falls back to default relays when unset)
+  CUSTOM_IROH_RELAY_URLS: ${{ vars.CUSTOM_IROH_RELAY_URLS }}
+  CUSTOM_IROH_RELAY_INCLUDE_DEFAULT: ${{ vars.CUSTOM_IROH_RELAY_INCLUDE_DEFAULT }}
+  CUSTOM_IROH_RELAY_AUTH_TOKEN: ${{ secrets.CUSTOM_IROH_RELAY_AUTH_TOKEN }}
+
+jobs:
+  prepare:
+    name: Prepare Metadata, Sys-Apps & Changelog
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      build_name: ${{ steps.meta.outputs.build_name }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      rust_version: ${{ steps.tools.outputs.rust }}
+      node_version: ${{ steps.tools.outputs.node }}
+      pnpm_version: ${{ steps.tools.outputs.pnpm }}
+      flutter_version: ${{ steps.tools.outputs.flutter }}
+      java_major: ${{ steps.tools.outputs.java_major }}
+      resvg_version: ${{ steps.tools.outputs.resvg }}
+      cargo_ndk_version: ${{ steps.tools.outputs.cargo_ndk }}
+      wasm_bindgen_version: ${{ steps.tools.outputs.wasm_bindgen }}
+      binaryen_version: ${{ steps.tools.outputs.binaryen }}
+      wrangler_version: ${{ steps.tools.outputs.wrangler }}
+    steps:
+      - name: Resolve release tag
+        id: resolve
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Validate tag & compute version metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.resolve.outputs.tag }}"
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '${TAG}' must follow semantic versioning (e.g. v0.1.0 or v0.1.0-rc.1)"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          BUILD_NAME="${BASH_REMATCH[1]}"
+          IS_PRERELEASE="false"
+          if [[ -n "${BASH_REMATCH[2]:-}" ]]; then
+            IS_PRERELEASE="true"
+          fi
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "build_name=${BUILD_NAME}"
+            echo "build_number=${GITHUB_RUN_NUMBER}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Parse pinned toolchain versions from mise.toml
+        id: tools
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re
+          import tomllib
+
+          with open("mise.toml", "rb") as f:
+              tools = tomllib.load(f)["tools"]
+
+          java_raw = str(tools["java"])
+          java_match = re.search(r"(\d+)", java_raw)
+          if not java_match:
+              raise SystemExit(f"Could not extract Java major version from {java_raw!r}")
+
+          mapping = {
+              "rust": tools["rust"],
+              "node": tools["node"],
+              "pnpm": tools["pnpm"],
+              "flutter": tools["flutter"],
+              "java_major": java_match.group(1),
+              "resvg": tools["cargo:resvg"],
+              "cargo_ndk": tools["cargo:cargo-ndk"],
+              "wasm_bindgen": tools["cargo:wasm-bindgen-cli"],
+              "binaryen": tools["aqua:WebAssembly/binaryen"],
+              "wrangler": tools["npm:wrangler"],
+          }
+          for key, value in mapping.items():
+              print(f"{key}={value}")
+          PY
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ steps.tools.outputs.pnpm }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.tools.outputs.node }}
+          cache: pnpm
+
+      - name: Setup Rust (for resvg fallback if needed)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.tools.outputs.rust }}
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install resvg
+        shell: bash
+        run: cargo binstall --no-confirm --locked "resvg@${{ steps.tools.outputs.resvg }}"
+
+      - name: Build embedded system apps
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --trust-lockfile
+          pnpm run typecheck
+          pnpm run build
+
+      - name: Generate platform brand icons
+        shell: bash
+        run: node apps/gui/tool/generate_icons.mjs
+
+      - name: Archive prepared assets for platform builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -cf prepared-assets.tar \
+            crates/sys-apps/dist \
+            apps/gui/.dart_tool/brand_icons.stamp \
+            apps/gui/android/app/src/main/res/mipmap-mdpi \
+            apps/gui/android/app/src/main/res/mipmap-hdpi \
+            apps/gui/android/app/src/main/res/mipmap-xhdpi \
+            apps/gui/android/app/src/main/res/mipmap-xxhdpi \
+            apps/gui/android/app/src/main/res/mipmap-xxxhdpi \
+            apps/gui/ios/Runner/Assets.xcassets/AppIcon.appiconset \
+            apps/gui/ios/Runner/Assets.xcassets/LaunchImage.imageset \
+            apps/gui/macos/Runner/Assets.xcassets/AppIcon.appiconset \
+            apps/gui/linux/runner/resources/app_icon.png \
+            apps/gui/windows/runner/resources/app_icon.ico \
+            apps/gui/web/favicon.png \
+            apps/gui/web/favicon.svg \
+            apps/gui/web/icons
+
+      - name: Upload prepared assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-assets
+          path: prepared-assets.tar
+          retention-days: 1
+
+      - name: Generate release notes with git-cliff
+        id: cliff_latest
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --latest --strip header
+
+      - name: Generate full CHANGELOG.md with git-cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --output CHANGELOG.md
+
+      - name: Assemble release notes file
+        shell: bash
+        env:
+          CLIFF_NOTES: ${{ steps.cliff_latest.outputs.content }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-notes
+          mv CHANGELOG.md release-notes/CHANGELOG.md
+          printf '%s\n' "$CLIFF_NOTES" > release-notes/release-notes.md
+
+          PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          if [ -n "$PREV_TAG" ]; then
+            printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' \
+              "${GITHUB_REPOSITORY}" "${PREV_TAG}" "${TAG}" >> release-notes/release-notes.md
+          fi
+
+      - name: Upload release notes and changelog
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes/
+          retention-days: 1
+
+  build-linux:
+    name: Build Linux (x86_64)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install Linux desktop build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev libwebkit2gtk-4.1-dev
+          pkg-config --exists webkit2gtk-4.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x86_64
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ needs.prepare.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Fetch Flutter dependencies
+        shell: bash
+        working-directory: apps/gui
+        run: flutter pub get
+
+      - name: Download and extract prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-assets
+
+      - name: Unpack prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Build Linux release bundle
+        shell: bash
+        working-directory: apps/gui
+        run: |
+          flutter build linux --release \
+            --build-name="${{ needs.prepare.outputs.build_name }}" \
+            --build-number="${{ needs.prepare.outputs.build_number }}"
+
+      - name: Package Linux archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/noosalt-${{ needs.prepare.outputs.tag }}-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp -a apps/gui/build/linux/x64/release/bundle/. "$STAGE/"
+          tar -C dist -czf "dist/noosalt-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz" \
+            "noosalt-${{ needs.prepare.outputs.tag }}-linux-x86_64"
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-linux-x86_64
+          path: dist/noosalt-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz
+          retention-days: 1
+
+  build-macos:
+    name: Build macOS (Universal)
+    needs: prepare
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Rust (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ needs.prepare.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Fetch Flutter dependencies
+        shell: bash
+        working-directory: apps/gui
+        run: flutter pub get
+
+      - name: Download and extract prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-assets
+
+      - name: Unpack prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Build macOS release app
+        shell: bash
+        working-directory: apps/gui
+        run: |
+          flutter build macos --release \
+            --build-name="${{ needs.prepare.outputs.build_name }}" \
+            --build-number="${{ needs.prepare.outputs.build_number }}"
+
+      - name: Package macOS DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist dmg-stage
+          cp -R "apps/gui/build/macos/Build/Products/Release/Noosalt.app" dmg-stage/
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create \
+            -volname "Noosalt" \
+            -srcfolder dmg-stage \
+            -ov -format UDZO \
+            "dist/noosalt-${{ needs.prepare.outputs.tag }}-macos-universal.dmg"
+
+      - name: Upload macOS package
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-macos-universal
+          path: dist/noosalt-${{ needs.prepare.outputs.tag }}-macos-universal.dmg
+          retention-days: 1
+
+  build-windows:
+    name: Build Windows (x86_64)
+    needs: prepare
+    runs-on: windows-2022
+    steps:
+      - name: Preserve LF line endings for icon stamp parity
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ needs.prepare.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Fetch Flutter dependencies
+        shell: bash
+        working-directory: apps/gui
+        run: flutter pub get
+
+      - name: Download and extract prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-assets
+
+      - name: Unpack prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Build Windows release bundle
+        shell: bash
+        working-directory: apps/gui
+        run: |
+          flutter build windows --release \
+            --build-name="${{ needs.prepare.outputs.build_name }}" \
+            --build-number="${{ needs.prepare.outputs.build_number }}"
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $stage = "dist/noosalt-${{ needs.prepare.outputs.tag }}-windows-x86_64"
+          Copy-Item -Recurse -Force "apps/gui/build/windows/x64/runner/Release" $stage
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/noosalt-${{ needs.prepare.outputs.tag }}-windows-x86_64.zip" -Force
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-windows-x86_64
+          path: dist/noosalt-${{ needs.prepare.outputs.tag }}-windows-x86_64.zip
+          retention-days: 1
+
+  build-android:
+    name: Build Android (Split APKs)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ needs.prepare.outputs.java_major }}
+
+      - name: Setup Rust (Android ABIs)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install cargo-ndk
+        shell: bash
+        run: cargo binstall --no-confirm --locked "cargo-ndk@${{ needs.prepare.outputs.cargo_ndk_version }}"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ needs.prepare.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Ensure matching Android NDK and tune CI Gradle heap
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          FLUTTER_HOME="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
+          NDK_VER="$(grep -m1 'val ndkVersion' "$FLUTTER_HOME/packages/flutter_tools/gradle/src/main/kotlin/FlutterExtension.kt" | sed -E 's/.*"([^"]+)".*/\1/')"
+          echo "Detected Flutter ndkVersion=${NDK_VER}"
+          if [ ! -d "${SDK}/ndk/${NDK_VER}" ]; then
+            (yes || true) | "${SDK}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VER}"
+          fi
+          echo "ANDROID_NDK_HOME=${SDK}/ndk/${NDK_VER}" >> "$GITHUB_ENV"
+
+          # Cap Gradle JVM heap on CI runners so Gradle + Rust thin-LTO stay within RAM limits.
+          mkdir -p "$HOME/.gradle"
+          cat <<'EOF' >> "$HOME/.gradle/gradle.properties"
+          org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=512m -XX:+HeapDumpOnOutOfMemoryError
+          org.gradle.daemon=false
+          EOF
+
+      - name: Fetch Flutter dependencies
+        shell: bash
+        working-directory: apps/gui
+        run: flutter pub get
+
+      - name: Download and extract prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-assets
+
+      - name: Unpack prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Decode Android release keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 secret is required for release builds"
+            exit 1
+          fi
+          KEYSTORE_FILE="${RUNNER_TEMP}/noosalt-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+
+      - name: Build Android per-ABI release APKs
+        shell: bash
+        working-directory: apps/gui
+        env:
+          ANDROID_REQUIRE_RELEASE_SIGNING: "true"
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          flutter build apk --release --split-per-abi \
+            --build-name="${{ needs.prepare.outputs.build_name }}" \
+            --build-number="${{ needs.prepare.outputs.build_number }}"
+
+      - name: Clean up Android release keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/noosalt-release.jks"
+
+      - name: Stage Android APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            cp "apps/gui/build/app/outputs/flutter-apk/app-${abi}-release.apk" \
+              "dist/noosalt-${{ needs.prepare.outputs.tag }}-android-${abi}.apk"
+          done
+
+      - name: Upload Android packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-android
+          path: dist/noosalt-${{ needs.prepare.outputs.tag }}-android-*.apk
+          retention-days: 1
+
+  build-web:
+    name: Build Web (WASM + Flutter)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Rust (wasm32)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32
+
+      - name: Install cargo-binstall & wasm-bindgen-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install wasm-bindgen-cli and binaryen (wasm-opt)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo binstall --no-confirm --locked "wasm-bindgen-cli@${{ needs.prepare.outputs.wasm_bindgen_version }}"
+          BIN_VER="${{ needs.prepare.outputs.binaryen_version }}"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_${BIN_VER}/binaryen-version_${BIN_VER}-x86_64-linux.tar.gz" \
+            | tar -xz -C /tmp
+          echo "/tmp/binaryen-version_${BIN_VER}/bin" >> "$GITHUB_PATH"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ needs.prepare.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Fetch Flutter dependencies
+        shell: bash
+        working-directory: apps/gui
+        run: flutter pub get
+
+      - name: Download and extract prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-assets
+
+      - name: Unpack prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Build WASM bridges and Flutter Web bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p gui-bridge --target wasm32-unknown-unknown --profile wasm-release --features web-lazy-sys-apps --locked
+          cargo build -p space-shell-wasm --target wasm32-unknown-unknown --profile wasm-release --locked
+          rm -rf apps/gui/web/sys-apps
+          cp -R crates/sys-apps/dist apps/gui/web/sys-apps
+
+          TARGET_DIR="$(cargo metadata --format-version=1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          mkdir -p apps/gui/web/pkg
+          wasm-bindgen --target no-modules --no-typescript --out-dir apps/gui/web/pkg --out-name gui_bridge \
+            "$TARGET_DIR/wasm32-unknown-unknown/wasm-release/gui_bridge.wasm"
+          wasm-bindgen --target web --no-typescript --out-dir apps/gui/web/pkg --out-name space_shell_wasm \
+            "$TARGET_DIR/wasm32-unknown-unknown/wasm-release/space_shell_wasm.wasm"
+
+          for wasm in apps/gui/web/pkg/gui_bridge_bg.wasm apps/gui/web/pkg/space_shell_wasm_bg.wasm; do
+            wasm-opt -Os \
+              --enable-bulk-memory \
+              --enable-sign-ext \
+              --enable-mutable-globals \
+              --enable-nontrapping-float-to-int \
+              --enable-reference-types \
+              -o "${wasm}.opt" "$wasm"
+            mv "${wasm}.opt" "$wasm"
+          done
+
+          (cd apps/gui && flutter build web --no-web-resources-cdn \
+            --build-name="${{ needs.prepare.outputs.build_name }}" \
+            --build-number="${{ needs.prepare.outputs.build_number }}")
+
+      - name: Package Web archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tar -C apps/gui/build -czf "dist/noosalt-${{ needs.prepare.outputs.tag }}-web.tar.gz" web
+
+      - name: Upload Web package
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-web
+          path: dist/noosalt-${{ needs.prepare.outputs.tag }}-web.tar.gz
+          retention-days: 1
+
+  release:
+    name: Publish GitHub Release
+    needs:
+      - prepare
+      - build-linux
+      - build-macos
+      - build-windows
+      - build-android
+      - build-web
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Download release notes and changelog
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes
+
+      - name: Collect changelog and compute SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp release-notes/CHANGELOG.md release-assets/CHANGELOG.md
+          (cd release-assets && sha256sum -- * | sort -k2 > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Noosalt ${{ needs.prepare.outputs.tag }}
+          body_path: release-notes/release-notes.md
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.is_prerelease == 'true' && 'false' || 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/*
+
+  deploy-web:
+    name: Deploy Web to Cloudflare Workers
+    needs:
+      - prepare
+      - build-web
+      - release
+    if: needs.prepare.outputs.is_prerelease != 'true'
+    runs-on: ubuntu-24.04
+    environment: prod
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Download built Web package
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-web
+          path: dist
+
+      - name: Extract Web bundle for Wrangler
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apps/gui/build
+          tar -xzf "dist/noosalt-${{ needs.prepare.outputs.tag }}-web.tar.gz" -C apps/gui/build
+
+      - name: Deploy to Cloudflare Workers
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_WORKER_DEPLOY_TOKEN }}
+          CF_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::CLOUDFLARE_WORKER_DEPLOY_TOKEN is not configured in the 'prod' environment"
+            exit 1
+          fi
+          if [ -n "$CF_ACCOUNT_ID" ]; then
+            export CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT_ID"
+          fi
+          npx --yes "wrangler@${{ needs.prepare.outputs.wrangler_version }}" deploy
