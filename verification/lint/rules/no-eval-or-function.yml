@@ -3,7 +3,7 @@ language: TypeScript
 severity: error
 message: Disallow dynamic code evaluation (eval / new Function) in sys-apps frontend.
 files:
-  - apps/builtin/com.noosalt.*/**
+  - apps/builtin/*/src/**
   - packages/**
 rule:
   any:
@@ -15,7 +15,7 @@ language: Tsx
 severity: error
 message: Disallow dynamic code evaluation (eval / new Function) in sys-apps frontend.
 files:
-  - apps/builtin/com.noosalt.*/**
+  - apps/builtin/*/src/**
   - packages/**
 rule:
   any:

@@ -1161,29 +1161,40 @@ export function runAllStaticLintChecks(repoRoot = root) {
 
   const appsRoot = join(repoRoot, 'apps/builtin');
   const appDirs = readdirSync(appsRoot, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && d.name.startsWith('com.noosalt.'))
+    .filter((d) => d.isDirectory() && existsSync(join(appsRoot, d.name, 'package.json')))
     .map((d) => d.name);
   const legacyManifestErrors = [];
-  const manifests = appDirs.map((id) => {
-    const legacy = join(appsRoot, id, 'manifest.json');
+  const manifests = appDirs.map((dirName) => {
+    const legacy = join(appsRoot, dirName, 'manifest.json');
     if (existsSync(legacy)) {
       legacyManifestErrors.push(`${relative(repoRoot, legacy).replaceAll('\\', '/')}: legacy manifest.json is forbidden; use unified package.json`);
     }
-    const full = join(appsRoot, id, 'package.json');
+    const full = join(appsRoot, dirName, 'package.json');
+    const text = readFileSync(full, 'utf8');
+    let pkgId = dirName;
+    try {
+      const parsed = JSON.parse(text);
+      if (typeof parsed?.name === 'string' && parsed.name.trim()) {
+        pkgId = parsed.name.trim();
+      }
+    } catch {
+      // Malformed JSON will be caught by schema validation below.
+    }
     return {
-      id,
+      id: pkgId,
+      dirName,
       relPath: relative(repoRoot, full).replaceAll('\\', '/'),
-      text: readFileSync(full, 'utf8'),
+      text,
     };
   });
 
   const enArbText = readFileSync(join(repoRoot, 'apps/gui/lib/l10n/app_en.arb'), 'utf8');
   const zhArbText = readFileSync(join(repoRoot, 'apps/gui/lib/l10n/app_zh.arb'), 'utf8');
-  const appLocales = appDirs.map((appId) => {
-    const enPath = join(appsRoot, appId, 'src/locales/en.ts');
-    const zhPath = join(appsRoot, appId, 'src/locales/zh.ts');
+  const appLocales = manifests.map((m) => {
+    const enPath = join(appsRoot, m.dirName, 'src/locales/en.ts');
+    const zhPath = join(appsRoot, m.dirName, 'src/locales/zh.ts');
     return {
-      appId,
+      appId: m.id,
       enText: existsSync(enPath) ? readFileSync(enPath, 'utf8') : null,
       zhText: existsSync(zhPath) ? readFileSync(zhPath, 'utf8') : null,
     };
@@ -1215,7 +1226,7 @@ export function runAllStaticLintChecks(repoRoot = root) {
   const miseTomlText = readFileSync(join(repoRoot, 'mise.toml'), 'utf8');
   const forbiddenLegacyFiles = [
     'crates/space-os/src/runtime_services/personal.rs',
-    'apps/builtin/com.noosalt.workbench/src/components/CompanionSlot.tsx',
+    'apps/builtin/workbench/src/components/CompanionSlot.tsx',
     'apps/gui/lib/src/ui/screens/settings_screen.dart',
   ].filter((rel) => existsSync(join(repoRoot, rel)));
 
