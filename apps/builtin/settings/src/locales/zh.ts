@@ -15,6 +15,17 @@ export const settingsZh: SettingsDict = {
   languageSystem: "跟随系统",
   languageEnglish: "English",
   languageChinese: "简体中文",
+  displayScaleLabel: "界面缩放",
+  displayScaleAdaptiveLabel: "自适应缩放",
+  displayScaleAdaptiveHint:
+    "根据当前窗口尺寸自动计算舒适的缩放比例，并在拖动调整窗口大小时实时适配。",
+  displayScaleManualLabel: "手动缩放比例",
+  displayScaleManualDisabledHint:
+    "关闭自适应缩放后，可通过下方滑块自定义界面缩放比例。",
+  displayScaleActiveAuto: (pct: number, w?: number | null, h?: number | null) =>
+    w && h ? `自动 · ${pct}%（${w} × ${h}）` : `自动 · ${pct}%`,
+  displayScaleActiveManual: (pct: number) => `手动 · ${pct}%`,
+  displayScaleReset: "重置 100%",
   unnamedAccount: "未命名账号",
   onlineStatus: "在线",
   syncingStatus: "同步中",
@@ -38,6 +49,7 @@ export const settingsZh: SettingsDict = {
   spacesTitle: "已加入空间",
   newSpace: "新建空间",
   joinSpace: "加入空间",
+  removeSpace: "移除空间",
   personalBadge: "私密",
   sharedBadge: "共享",
   readOnlyBadge: "只读",

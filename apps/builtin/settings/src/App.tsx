@@ -1,19 +1,22 @@
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
   getNoosalt,
-  type HostLocalePref,
+  type HostPreferencesPatch,
   type HostSecurityAction,
   type HostSettingsState,
   type HostThemeMode,
+  type HostUiScaleMode,
   type SpaceStatusSummary,
 } from "@noosalt/sdk";
 import { useLocale } from "@noosalt/sdk-solid";
 import {
   CheckIcon,
   CopyIcon,
+  EjectIcon,
   HardDriveIcon,
   LockIcon,
   NsButton,
+  NsSwitch,
   PlusIcon,
   ShieldPlusIcon,
   SlidersIcon,
@@ -50,7 +53,9 @@ export function App() {
   const [state, setState] = createSignal<HostSettingsState | null>(null);
   const [spaces, setSpaces] = createSignal<SpaceStatusSummary[]>([]);
   const [copiedKey, setCopiedKey] = createSignal<string | null>(null);
+  const [scaleDraftPct, setScaleDraftPct] = createSignal<number | null>(null);
   let copyResetTimer: number | null = null;
+  let scaleCommitTimer: number | null = null;
   let refreshSeq = 0;
 
   async function refreshState(refreshDevices = false): Promise<void> {
@@ -68,23 +73,57 @@ export function App() {
     }
   }
 
-  async function updatePrefs(patch: {
-    themeMode?: HostThemeMode;
-    locale?: HostLocalePref;
-  }): Promise<void> {
+  async function updatePrefs(patch: HostPreferencesPatch): Promise<void> {
     try {
       const res = await api.host.updatePreferences(patch);
       setState((prev) =>
-        prev ? { ...prev, themeMode: res.themeMode, locale: res.locale } : prev,
+        prev
+          ? {
+              ...prev,
+              themeMode: res.themeMode,
+              locale: res.locale,
+              uiScaleMode: res.uiScaleMode,
+              uiScalePct: res.uiScalePct,
+              effectiveUiScale:
+                res.uiScaleMode === "manual"
+                  ? res.uiScalePct / 100
+                  : prev.effectiveUiScale,
+            }
+          : prev,
       );
     } catch {
       // Ignore transient write failures.
     }
   }
 
-  async function invokeSecurityAction(action: HostSecurityAction): Promise<void> {
+  function scheduleManualScaleCommit(pct: number, immediate = false): void {
+    const clamped = Math.max(75, Math.min(160, Math.round(pct)));
+    setScaleDraftPct(clamped);
+    if (scaleCommitTimer !== null) {
+      window.clearTimeout(scaleCommitTimer);
+      scaleCommitTimer = null;
+    }
+    const commit = () => {
+      scaleCommitTimer = null;
+      void updatePrefs({ uiScaleMode: "manual", uiScalePct: clamped }).finally(() => {
+        if (scaleDraftPct() === clamped) {
+          setScaleDraftPct(null);
+        }
+      });
+    };
+    if (immediate) {
+      commit();
+    } else {
+      scaleCommitTimer = window.setTimeout(commit, 75);
+    }
+  }
+
+  async function invokeSecurityAction(
+    action: HostSecurityAction,
+    opts?: { spaceHex?: string },
+  ): Promise<void> {
     try {
-      await api.host.openSecurityAction(action);
+      await api.host.openSecurityAction(action, opts);
       await refreshState(action === "devices_pairing");
     } catch {
       // Host modal handles its own errors.
@@ -106,7 +145,22 @@ export function App() {
   }
 
   onMount(() => {
-    const offHost = api.onHostUpdate(() => {
+    const offHost = api.onHostUpdate((meta) => {
+      const env = meta.env;
+      setState((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          uiScaleMode: (env.uiScaleMode as HostUiScaleMode | undefined) ?? prev.uiScaleMode,
+          uiScalePct: typeof env.uiScalePct === "number" ? env.uiScalePct : prev.uiScalePct,
+          effectiveUiScale:
+            typeof env.uiScale === "number" ? env.uiScale : prev.effectiveUiScale,
+          viewportWidth:
+            typeof env.viewportWidth === "number" ? env.viewportWidth : prev.viewportWidth,
+          viewportHeight:
+            typeof env.viewportHeight === "number" ? env.viewportHeight : prev.viewportHeight,
+        };
+      });
       void refreshState(false);
     });
     const offSpace = api.onSpaceChange(() => {
@@ -126,6 +180,7 @@ export function App() {
       offSpaces();
       window.removeEventListener("focus", onFocus);
       if (copyResetTimer !== null) window.clearTimeout(copyResetTimer);
+      if (scaleCommitTimer !== null) window.clearTimeout(scaleCommitTimer);
     });
 
     void api.ready().then(() => refreshState(true));
@@ -190,13 +245,14 @@ export function App() {
   return (
     <div
       data-testid="settings-app-root"
-      class="flex h-full w-full flex-row overflow-hidden bg-ns-surface text-ns-ink max-[640px]:flex-col"
+      class="flex h-full w-full justify-center overflow-hidden bg-ui-surface-low/35 text-ui-ink"
     >
+      <div class="flex h-full w-full max-w-[66rem] flex-row overflow-hidden bg-ui-surface min-[1100px]:border-x min-[1100px]:border-ui-border/60 max-[640px]:flex-col">
       {/* Navigation Rail (left sidebar on desktop, scrollable pill strip on narrow/mobile) */}
-      <aside class="flex w-[clamp(168px,24vw,212px)] shrink-0 flex-col border-r border-ns-border bg-ns-surface-low/80 p-3 max-[640px]:w-full max-[640px]:border-r-0 max-[640px]:border-b max-[640px]:px-3 max-[640px]:py-2.5">
+      <aside class="flex w-[clamp(11.5rem,22vw,14.5rem)] shrink-0 flex-col border-r border-ui-border bg-ui-surface-low/80 p-3 max-[640px]:w-full max-[640px]:border-r-0 max-[640px]:border-b max-[640px]:px-3 max-[640px]:py-2.5">
         <div class="mb-3 flex items-center gap-2 px-2 max-[640px]:mb-2 max-[640px]:px-0">
-          <SlidersIcon size={17} class="text-ns-primary" />
-          <h1 class="text-[15px] font-semibold tracking-tight text-ns-ink">
+          <SlidersIcon size={17} class="text-ui-primary" />
+          <h1 class="text-[0.9375rem] font-semibold tracking-tight text-ui-ink">
             {dict().title}
           </h1>
         </div>
@@ -212,10 +268,10 @@ export function App() {
                   type="button"
                   data-testid={`settings-nav-${item.id}`}
                   class={cn(
-                    "flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition-colors max-[640px]:rounded-full max-[640px]:px-3 max-[640px]:py-1.5 max-[640px]:text-[12px]",
+                    "flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-ui-control px-3 py-2 text-left text-[0.8125rem] font-medium transition-colors max-[640px]:rounded-full max-[640px]:px-3 max-[640px]:py-1.5 max-[640px]:text-[0.75rem]",
                     active()
-                      ? "bg-ns-secondary-container text-ns-on-secondary-container"
-                      : "text-ns-muted hover:bg-ns-surface-high/70 hover:text-ns-ink",
+                      ? "bg-ui-secondary-container text-ui-on-secondary-container"
+                      : "text-ui-muted hover:bg-ui-surface-high/70 hover:text-ui-ink",
                   )}
                   onClick={() => {
                     setSection(item.id);
@@ -226,7 +282,7 @@ export function App() {
                 >
                   <span class="truncate">{item.label}</span>
                   <Show when={(item.badge ?? 0) > 0}>
-                    <span class="flex h-4 min-w-4 items-center justify-center rounded-full bg-ns-primary px-1 text-[10px] font-bold text-ns-on-primary">
+                    <span class="flex h-4 min-w-4 items-center justify-center rounded-full bg-ui-primary px-1 text-[0.625rem] font-bold text-ui-on-primary">
                       {item.badge}
                     </span>
                   </Show>
@@ -238,16 +294,16 @@ export function App() {
 
         <Show when={state()}>
           {(s) => (
-            <div class="mt-auto flex items-center gap-2.5 border-t border-ns-border/70 pt-3 max-[640px]:hidden">
-              <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ns-primary-container text-xs font-bold text-ns-on-primary-container">
+            <div class="mt-auto flex items-center gap-2.5 border-t border-ui-border/70 pt-3 max-[640px]:hidden">
+              <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ui-primary-container text-xs font-bold text-ui-on-primary-container">
                 {monogram(s().accountLabel, s().userHex)}
               </div>
               <div class="min-w-0 flex-1">
-                <div class="truncate text-[12.5px] font-semibold text-ns-ink">
+                <div class="truncate text-[0.8125rem] font-semibold text-ui-ink">
                   {s().accountLabel?.trim() ||
                     (s().userHex ? shortHex(s().userHex!) : dict().unnamedAccount)}
                 </div>
-                <div class="truncate text-[11px] text-ns-muted">
+                <div class="truncate text-[0.6875rem] text-ui-muted">
                   {connectionLabel()}
                 </div>
               </div>
@@ -257,12 +313,12 @@ export function App() {
       </aside>
 
       {/* Main Content */}
-      <main class="min-h-0 min-w-0 flex-1 overflow-y-auto px-6 py-5 max-[640px]:px-4 max-[640px]:py-4">
-        <div class="mx-auto max-w-[560px] space-y-5">
+      <main class="min-h-0 min-w-0 flex-1 overflow-y-auto px-7 py-6 max-[640px]:px-4 max-[640px]:py-4">
+        <div class="mx-auto max-w-[39rem] space-y-6">
           <Show
             when={state()}
             fallback={
-              <div class="py-12 text-center text-xs text-ns-muted">
+              <div class="py-12 text-center text-xs text-ui-muted">
                 {dict().loading}
               </div>
             }
@@ -273,7 +329,7 @@ export function App() {
                 <Show when={section() === "appearance"}>
                   <section class="space-y-5">
                     <div class="space-y-2.5">
-                      <h2 class="text-[12px] font-semibold tracking-wide text-ns-muted uppercase">
+                      <h2 class="text-[12px] font-semibold tracking-wide text-ui-muted uppercase">
                         {dict().themeLabel}
                       </h2>
                       <div class="grid grid-cols-1 gap-2.5 min-[300px]:grid-cols-3">
@@ -293,21 +349,21 @@ export function App() {
                               class={cn(
                                 "flex cursor-pointer flex-col overflow-hidden rounded-2xl border p-2 text-left transition-all",
                                 selected()
-                                  ? "border-ns-primary bg-ns-primary-container/25 ring-1 ring-ns-primary"
-                                  : "border-ns-border bg-ns-surface-low/60 hover:bg-ns-surface-high/60",
+                                  ? "border-ui-primary bg-ui-primary-container/25 ring-1 ring-ui-primary"
+                                  : "border-ui-border bg-ui-surface-low/60 hover:bg-ui-surface-high/60",
                               )}
                               onClick={() => void updatePrefs({ themeMode: opt.id })}
                             >
-                              <div class="overflow-hidden rounded-lg border border-ns-border/60">
+                              <div class="overflow-hidden rounded-lg border border-ui-border/60">
                                 {renderThemePreview(opt.id)}
                               </div>
                               <div class="mt-2 flex items-center justify-center gap-1 text-[12.5px] font-medium">
                                 <Show when={selected()}>
-                                  <CheckIcon size={13} class="text-ns-primary" />
+                                  <CheckIcon size={13} class="text-ui-primary" />
                                 </Show>
                                 <span
                                   class={
-                                    selected() ? "font-semibold text-ns-primary" : "text-ns-ink"
+                                    selected() ? "font-semibold text-ui-primary" : "text-ui-ink"
                                   }
                                 >
                                   {opt.label}
@@ -320,10 +376,10 @@ export function App() {
                     </div>
 
                     <div class="space-y-2.5">
-                      <h2 class="text-[12px] font-semibold tracking-wide text-ns-muted uppercase">
+                      <h2 class="text-[12px] font-semibold tracking-wide text-ui-muted uppercase">
                         {dict().languageLabel}
                       </h2>
-                      <div class="divide-y divide-ns-border/60 overflow-hidden rounded-2xl border border-ns-border bg-ns-surface-low/50">
+                      <div class="divide-y divide-ui-border/60 overflow-hidden rounded-2xl border border-ui-border bg-ui-surface-low/50">
                         {(
                           [
                             { id: "system" as const, label: dict().languageSystem },
@@ -337,39 +393,159 @@ export function App() {
                               type="button"
                               data-testid={`language-option-${opt.id}`}
                               aria-pressed={selected()}
-                              class="flex w-full cursor-pointer items-center justify-between px-4 py-3 text-left text-[13.5px] transition-colors hover:bg-ns-surface-high/60"
+                              class="flex w-full cursor-pointer items-center justify-between px-4 py-3 text-left text-[0.84375rem] transition-colors hover:bg-ui-surface-high/60"
                               onClick={() => void updatePrefs({ locale: opt.id })}
                             >
                               <span
                                 class={
                                   selected()
-                                    ? "font-semibold text-ns-primary"
-                                    : "font-medium text-ns-ink"
+                                    ? "font-semibold text-ui-primary"
+                                    : "font-medium text-ui-ink"
                                 }
                               >
                                 {opt.label}
                               </span>
                               <Show when={selected()}>
-                                <CheckIcon size={16} class="text-ns-primary" />
+                                <CheckIcon size={16} class="text-ui-primary" />
                               </Show>
                             </button>
                           );
                         })}
                       </div>
                     </div>
+
+                    {/* Display Scale: Adaptive switch + Manual Range Slider */}
+                    {(() => {
+                      const isAuto = () => s().uiScaleMode !== "manual";
+                      const sliderPct = () => scaleDraftPct() ?? s().uiScalePct ?? 100;
+                      const effectivePct = () =>
+                        isAuto()
+                          ? Math.round((s().effectiveUiScale ?? 1) * 100)
+                          : sliderPct();
+                      return (
+                        <div data-testid="display-scale-card" class="space-y-2.5">
+                          <div class="flex flex-wrap items-center justify-between gap-2">
+                            <h2 class="text-[0.75rem] font-semibold tracking-wide text-ui-muted uppercase">
+                              {dict().displayScaleLabel}
+                            </h2>
+                            <span
+                              data-testid="display-scale-readout"
+                              class="inline-flex items-center rounded-full bg-ui-primary-container/75 px-2.5 py-0.5 text-[0.75rem] font-semibold text-ui-on-primary-container"
+                            >
+                              {isAuto()
+                                ? dict().displayScaleActiveAuto(
+                                    effectivePct(),
+                                    s().viewportWidth,
+                                    s().viewportHeight,
+                                  )
+                                : dict().displayScaleActiveManual(effectivePct())}
+                            </span>
+                          </div>
+
+                          <div class="divide-y divide-ui-border/60 overflow-hidden rounded-2xl border border-ui-border bg-ui-surface-low/50">
+                            <div class="px-4 py-3.5">
+                              <NsSwitch
+                                class="w-full justify-between gap-4"
+                                checked={isAuto()}
+                                data-testid="display-scale-adaptive-switch"
+                                label={dict().displayScaleAdaptiveLabel}
+                                description={dict().displayScaleAdaptiveHint}
+                                onChange={(checked) => {
+                                  setScaleDraftPct(null);
+                                  if (scaleCommitTimer !== null) {
+                                    window.clearTimeout(scaleCommitTimer);
+                                    scaleCommitTimer = null;
+                                  }
+                                  void updatePrefs({
+                                    uiScaleMode: checked ? "auto" : "manual",
+                                  });
+                                }}
+                              />
+                            </div>
+
+                            <div
+                              class={cn(
+                                "space-y-3 px-4 py-3.5 transition-opacity",
+                                isAuto() && "opacity-55",
+                              )}
+                            >
+                              <div class="flex items-center justify-between gap-3">
+                                <div class="min-w-0 flex-1">
+                                  <div class="text-[0.8125rem] font-medium text-ui-ink">
+                                    {dict().displayScaleManualLabel}
+                                  </div>
+                                  <Show when={isAuto()}>
+                                    <div class="mt-0.5 text-[0.75rem] text-ui-muted">
+                                      {dict().displayScaleManualDisabledHint}
+                                    </div>
+                                  </Show>
+                                </div>
+                                <div class="flex shrink-0 items-center gap-2">
+                                  <span class="font-mono text-[0.8125rem] font-semibold text-ui-ink">
+                                    {sliderPct()}%
+                                  </span>
+                                  <Show when={!isAuto() && sliderPct() !== 100}>
+                                    <NsButton
+                                      size="xs"
+                                      variant="outlined"
+                                      data-testid="display-scale-reset-btn"
+                                      onClick={() => scheduleManualScaleCommit(100, true)}
+                                    >
+                                      {dict().displayScaleReset}
+                                    </NsButton>
+                                  </Show>
+                                </div>
+                              </div>
+
+                              <div class="space-y-1.5">
+                                <input
+                                  type="range"
+                                  data-testid="display-scale-range"
+                                  aria-label={dict().displayScaleManualLabel}
+                                  min={75}
+                                  max={160}
+                                  step={5}
+                                  disabled={isAuto()}
+                                  value={sliderPct()}
+                                  class="h-1.5 w-full cursor-pointer accent-ui-primary disabled:cursor-not-allowed"
+                                  onInput={(e) => {
+                                    const next = Number(e.currentTarget.value);
+                                    if (Number.isFinite(next)) {
+                                      scheduleManualScaleCommit(next, false);
+                                    }
+                                  }}
+                                  onChange={(e) => {
+                                    const next = Number(e.currentTarget.value);
+                                    if (Number.isFinite(next)) {
+                                      scheduleManualScaleCommit(next, true);
+                                    }
+                                  }}
+                                />
+                                <div class="flex items-center justify-between font-mono text-[0.6875rem] text-ui-muted">
+                                  <span>75%</span>
+                                  <span>100%</span>
+                                  <span>125%</span>
+                                  <span>160%</span>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </section>
                 </Show>
 
                 {/* 2. Account */}
                 <Show when={section() === "account"}>
                   <section class="space-y-4">
-                    <div class="flex items-center gap-4 rounded-2xl border border-ns-border bg-ns-surface-low/60 p-4">
-                      <div class="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-ns-primary-container text-base font-bold text-ns-on-primary-container">
+                    <div class="flex items-center gap-4 rounded-2xl border border-ui-border bg-ui-surface-low/60 p-4">
+                      <div class="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-ui-primary-container text-base font-bold text-ui-on-primary-container">
                         {monogram(s().accountLabel, s().userHex)}
                       </div>
                       <div class="min-w-0 flex-1">
                         <div class="flex items-center gap-2">
-                          <span class="truncate text-[16px] font-semibold text-ns-ink">
+                          <span class="truncate text-[16px] font-semibold text-ui-ink">
                             {s().accountLabel?.trim() || dict().unnamedAccount}
                           </span>
                           <NsButton
@@ -381,21 +557,21 @@ export function App() {
                             {dict().renameAccount}
                           </NsButton>
                         </div>
-                        <div class="text-xs font-medium text-ns-muted">
+                        <div class="text-xs font-medium text-ui-muted">
                           {connectionLabel()}
                         </div>
                       </div>
                     </div>
 
-                    <div class="divide-y divide-ns-border/60 rounded-2xl border border-ns-border bg-ns-surface-low/50">
+                    <div class="divide-y divide-ui-border/60 rounded-2xl border border-ui-border bg-ui-surface-low/50">
                       <Show when={s().userHex}>
                         {(hex) => (
                           <div class="flex items-start justify-between gap-3 px-4 py-3.5">
                             <div class="min-w-0 flex-1">
-                              <div class="text-[11.5px] font-semibold text-ns-muted">
+                              <div class="text-[11.5px] font-semibold text-ui-muted">
                                 {dict().identityIdLabel}
                               </div>
-                              <div class="mt-1 break-all font-mono text-[12px] text-ns-ink select-text">
+                              <div class="mt-1 break-all font-mono text-[12px] text-ui-ink select-text">
                                 {groupHex(hex())}
                               </div>
                             </div>
@@ -419,8 +595,8 @@ export function App() {
                       </Show>
 
                       <div class="flex items-center justify-between gap-3 px-4 py-3">
-                        <div class="flex items-center gap-2.5 text-[13.5px] font-medium text-ns-ink">
-                          <UserIcon size={16} class="text-ns-muted" />
+                        <div class="flex items-center gap-2.5 text-[13.5px] font-medium text-ui-ink">
+                          <UserIcon size={16} class="text-ui-muted" />
                           <span>{dict().localAccountsCount(s().localAccountCount)}</span>
                         </div>
                         <NsButton
@@ -434,7 +610,7 @@ export function App() {
                       </div>
                     </div>
 
-                    <div class="rounded-2xl border border-ns-border bg-ns-surface-low/50 p-3">
+                    <div class="rounded-2xl border border-ui-border bg-ui-surface-low/50 p-3">
                       <NsButton
                         variant="text"
                         data-testid="settings-remove-account-btn"
@@ -450,19 +626,19 @@ export function App() {
                 {/* 3. Devices & Pairing */}
                 <Show when={section() === "devices"}>
                   <section class="space-y-4">
-                    <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-ns-border bg-ns-surface-low/60 p-4">
+                    <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-ui-border bg-ui-surface-low/60 p-4">
                       <div class="min-w-0 flex-1 space-y-1">
                         <div class="flex items-center gap-2">
-                          <h2 class="text-[14.5px] font-semibold text-ns-ink">
+                          <h2 class="text-[14.5px] font-semibold text-ui-ink">
                             {dict().devicesTitle}
                           </h2>
                           <Show when={s().pendingPairingsCount > 0}>
-                            <span class="rounded-full bg-ns-primary px-2 py-0.5 text-[10.5px] font-semibold text-ns-on-primary">
+                            <span class="rounded-full bg-ui-primary px-2 py-0.5 text-[10.5px] font-semibold text-ui-on-primary">
                               {dict().pendingPairings(s().pendingPairingsCount)}
                             </span>
                           </Show>
                         </div>
-                        <p class="text-xs text-ns-muted">{dict().devicesHint}</p>
+                        <p class="text-xs text-ui-muted">{dict().devicesHint}</p>
                       </div>
                       <NsButton
                         variant="primary"
@@ -478,7 +654,7 @@ export function App() {
                       <Show
                         when={s().devices.length > 0}
                         fallback={
-                          <div class="rounded-2xl border border-ns-border bg-ns-surface-low/40 px-4 py-6 text-center text-xs text-ns-muted">
+                          <div class="rounded-2xl border border-ui-border bg-ui-surface-low/40 px-4 py-6 text-center text-xs text-ui-muted">
                             {dict().noDevices}
                           </div>
                         }
@@ -487,11 +663,11 @@ export function App() {
                           {(dev) => (
                             <div
                               data-testid="settings-device-row"
-                              class="flex flex-col gap-1.5 rounded-2xl border border-ns-border bg-ns-surface-low/50 px-4 py-3"
+                              class="flex flex-col gap-1.5 rounded-2xl border border-ui-border bg-ui-surface-low/50 px-4 py-3"
                             >
                               <div class="flex flex-wrap items-center gap-1.5">
                                 <Show when={dev.isLocal}>
-                                  <span class="rounded-full bg-ns-primary-container px-2 py-0.5 text-[10.5px] font-semibold text-ns-on-primary-container">
+                                  <span class="rounded-full bg-ui-primary-container px-2 py-0.5 text-[10.5px] font-semibold text-ui-on-primary-container">
                                     {dict().thisDeviceBadge}
                                   </span>
                                 </Show>
@@ -501,7 +677,7 @@ export function App() {
                                   </span>
                                 </Show>
                                 <Show when={dev.status === "active"}>
-                                  <span class="rounded-full bg-ns-surface-high px-2 py-0.5 text-[10.5px] font-medium text-ns-muted">
+                                  <span class="rounded-full bg-ui-surface-high px-2 py-0.5 text-[10.5px] font-medium text-ui-muted">
                                     {dict().activeBadge}
                                   </span>
                                 </Show>
@@ -511,7 +687,7 @@ export function App() {
                                   </span>
                                 </Show>
                               </div>
-                              <div class="break-all font-mono text-[12px] text-ns-ink select-text">
+                              <div class="break-all font-mono text-[12px] text-ui-ink select-text">
                                 {groupHex(dev.deviceHex)}
                               </div>
                             </div>
@@ -526,7 +702,7 @@ export function App() {
                 <Show when={section() === "spaces"}>
                   <section class="space-y-4">
                     <div class="flex flex-wrap items-center justify-between gap-2">
-                      <h2 class="text-[14.5px] font-semibold text-ns-ink">
+                      <h2 class="text-[14.5px] font-semibold text-ui-ink">
                         {dict().spacesTitle}
                       </h2>
                       <div class="flex items-center gap-1.5">
@@ -554,20 +730,20 @@ export function App() {
                     <Show
                       when={spaces().length > 0}
                       fallback={
-                        <div class="rounded-2xl border border-ns-border bg-ns-surface-low/40 px-4 py-6 text-center text-xs text-ns-muted">
+                        <div class="rounded-2xl border border-ui-border bg-ui-surface-low/40 px-4 py-6 text-center text-xs text-ui-muted">
                           {dict().noSpaces}
                         </div>
                       }
                     >
-                      <div class="divide-y divide-ns-border/60 overflow-hidden rounded-2xl border border-ns-border bg-ns-surface-low/50">
+                      <div class="divide-y divide-ui-border/60 overflow-hidden rounded-2xl border border-ui-border bg-ui-surface-low/50">
                         <For each={spaces()}>
                           {(sp) => (
                             <div class="flex items-center justify-between gap-3 px-4 py-3">
                               <div class="min-w-0 flex-1">
-                                <div class="truncate text-[13.5px] font-semibold text-ns-ink">
+                                <div class="truncate text-[13.5px] font-semibold text-ui-ink">
                                   {sp.name}
                                 </div>
-                                <div class="mt-0.5 flex items-center gap-1.5 text-[11px] text-ns-muted">
+                                <div class="mt-0.5 flex items-center gap-1.5 text-[11px] text-ui-muted">
                                   <span>
                                     {sp.isPersonal
                                       ? dict().personalBadge
@@ -578,27 +754,46 @@ export function App() {
                                   </Show>
                                 </div>
                               </div>
-                              <span
-                                class={cn(
-                                  "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium",
-                                  sp.isPersonal
-                                    ? "bg-ns-primary-container/70 text-ns-on-primary-container"
-                                    : !sp.canWrite
-                                      ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                                      : "bg-ns-surface-high text-ns-muted",
-                                )}
-                              >
-                                <Show when={sp.isPersonal || !sp.canWrite} fallback={<UsersIcon size={10} />}>
-                                  <LockIcon size={10} />
-                                </Show>
-                                <span>
-                                  {sp.isPersonal
-                                    ? dict().personalBadge
-                                    : !sp.canWrite
-                                      ? dict().readOnlyBadge
-                                      : dict().sharedBadge}
+                              <div class="flex shrink-0 items-center gap-2">
+                                <span
+                                  class={cn(
+                                    "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium",
+                                    sp.isPersonal
+                                      ? "bg-ui-primary-container/70 text-ui-on-primary-container"
+                                      : !sp.canWrite
+                                        ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                        : "bg-ui-surface-high text-ui-muted",
+                                  )}
+                                >
+                                  <Show when={sp.isPersonal || !sp.canWrite} fallback={<UsersIcon size={10} />}>
+                                    <LockIcon size={10} />
+                                  </Show>
+                                  <span>
+                                    {sp.isPersonal
+                                      ? dict().personalBadge
+                                      : !sp.canWrite
+                                        ? dict().readOnlyBadge
+                                        : dict().sharedBadge}
+                                  </span>
                                 </span>
-                              </span>
+                                <Show when={!sp.isPersonal}>
+                                  <NsButton
+                                    size="sm"
+                                    variant="text"
+                                    data-testid={`settings-remove-space-${sp.spaceHex.slice(0, 8)}`}
+                                    class="text-ui-muted hover:text-ui-error"
+                                    title={dict().removeSpace}
+                                    onClick={() =>
+                                      void invokeSecurityAction("remove_space", {
+                                        spaceHex: sp.spaceHex,
+                                      })
+                                    }
+                                  >
+                                    <EjectIcon size={13} />
+                                    <span>{dict().removeSpace}</span>
+                                  </NsButton>
+                                </Show>
+                              </div>
                             </div>
                           )}
                         </For>
@@ -610,13 +805,13 @@ export function App() {
                 {/* 5. Storage & Node */}
                 <Show when={section() === "storage"}>
                   <section class="space-y-4">
-                    <div class="divide-y divide-ns-border/60 rounded-2xl border border-ns-border bg-ns-surface-low/50">
+                    <div class="divide-y divide-ui-border/60 rounded-2xl border border-ui-border bg-ui-surface-low/50">
                       <div class="flex items-start justify-between gap-3 px-4 py-3">
                         <div class="min-w-0 flex-1">
-                          <div class="text-[11.5px] font-semibold text-ns-muted">
+                          <div class="text-[11.5px] font-semibold text-ui-muted">
                             {dict().workspaceStorageLabel}
                           </div>
-                          <div class="mt-1 break-all font-mono text-[12.5px] text-ns-ink select-text">
+                          <div class="mt-1 break-all font-mono text-[12.5px] text-ui-ink select-text">
                             {s().dataDir}
                           </div>
                         </div>
@@ -635,10 +830,10 @@ export function App() {
                       </div>
 
                       <div class="px-4 py-3">
-                        <div class="text-[11.5px] font-semibold text-ns-muted">
+                        <div class="text-[11.5px] font-semibold text-ui-muted">
                           {dict().accountsLabel}
                         </div>
-                        <div class="mt-1 text-[13px] text-ns-ink">
+                        <div class="mt-1 text-[13px] text-ui-ink">
                           {dict().localAccountsCount(s().localAccountCount)}
                         </div>
                       </div>
@@ -647,10 +842,10 @@ export function App() {
                         {(hex) => (
                           <div class="flex items-start justify-between gap-3 px-4 py-3">
                             <div class="min-w-0 flex-1">
-                              <div class="text-[11.5px] font-semibold text-ns-muted">
+                              <div class="text-[11.5px] font-semibold text-ui-muted">
                                 {dict().deviceIdLabel}
                               </div>
-                              <div class="mt-1 font-mono text-[12.5px] text-ns-ink select-text">
+                              <div class="mt-1 font-mono text-[12.5px] text-ui-ink select-text">
                                 {shortHex(hex())}
                               </div>
                             </div>
@@ -674,10 +869,10 @@ export function App() {
                         {(hex) => (
                           <div class="flex items-start justify-between gap-3 px-4 py-3">
                             <div class="min-w-0 flex-1">
-                              <div class="text-[11.5px] font-semibold text-ns-muted">
+                              <div class="text-[11.5px] font-semibold text-ui-muted">
                                 {dict().nodeEndpointLabel}
                               </div>
-                              <div class="mt-1 font-mono text-[12.5px] text-ns-ink select-text">
+                              <div class="mt-1 font-mono text-[12.5px] text-ui-ink select-text">
                                 {shortHex(hex())}
                               </div>
                             </div>
@@ -699,10 +894,10 @@ export function App() {
 
                       <Show when={s().addrs.length > 0}>
                         <div class="px-4 py-3">
-                          <div class="text-[11.5px] font-semibold text-ns-muted">
+                          <div class="text-[11.5px] font-semibold text-ui-muted">
                             {dict().listeningAddressesLabel}
                           </div>
-                          <div class="mt-1 whitespace-pre-wrap break-all font-mono text-[12px] text-ns-ink select-text">
+                          <div class="mt-1 whitespace-pre-wrap break-all font-mono text-[12px] text-ui-ink select-text">
                             {s().addrs.join("\n")}
                           </div>
                         </div>
@@ -710,14 +905,14 @@ export function App() {
                     </div>
 
                     <div class="flex items-center gap-3 px-1">
-                      <div class="flex h-8 w-8 items-center justify-center rounded-xl bg-ns-primary-container text-ns-on-primary-container">
+                      <div class="flex h-8 w-8 items-center justify-center rounded-xl bg-ui-primary-container text-ui-on-primary-container">
                         <HardDriveIcon size={16} />
                       </div>
                       <div>
-                        <div class="text-[13.5px] font-semibold text-ns-ink">
+                        <div class="text-[13.5px] font-semibold text-ui-ink">
                           {dict().aboutTitle}
                         </div>
-                        <div class="text-xs text-ns-muted">{dict().aboutSummary}</div>
+                        <div class="text-xs text-ui-muted">{dict().aboutSummary}</div>
                       </div>
                     </div>
                   </section>
@@ -727,6 +922,7 @@ export function App() {
           </Show>
         </div>
       </main>
+      </div>
     </div>
   );
 }

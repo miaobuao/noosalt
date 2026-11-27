@@ -385,6 +385,7 @@ export interface SpaceStatusSummary {
 export type HostSecurityAction =
   | "create_space"
   | "join_space"
+  | "remove_space"
   | "accounts"
   | "devices_pairing"
   | "rename_account"
@@ -393,6 +394,7 @@ export type HostSecurityAction =
 
 export type HostThemeMode = "system" | "light" | "dark";
 export type HostLocalePref = "system" | "en_US" | "zh_CN";
+export type HostUiScaleMode = "auto" | "manual";
 
 export interface HostDeviceSummary {
   deviceHex: string;
@@ -403,6 +405,11 @@ export interface HostDeviceSummary {
 export interface HostSettingsState {
   themeMode: HostThemeMode;
   locale: HostLocalePref;
+  uiScaleMode: HostUiScaleMode;
+  uiScalePct: number;
+  effectiveUiScale: number;
+  viewportWidth?: number | null;
+  viewportHeight?: number | null;
   accountLabel: string | null;
   userHex: string | null;
   localAccountCount: number;
@@ -419,6 +426,8 @@ export interface HostSettingsState {
 export interface HostPreferencesPatch {
   themeMode?: HostThemeMode;
   locale?: HostLocalePref;
+  uiScaleMode?: HostUiScaleMode;
+  uiScalePct?: number;
 }
 
 export interface CapturedAudioResult {
@@ -481,6 +490,11 @@ export interface AppEnv {
   isDark: boolean;
   pointer: "coarse" | "fine";
   compactHost?: boolean;
+  uiScale?: number;
+  uiScaleMode?: HostUiScaleMode;
+  uiScalePct?: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
   spaceHex: string;
   spaceName: string;
   spaceRole: MemberRole;
@@ -1302,7 +1316,7 @@ export interface NoosaltApi {
   host: {
     openSecurityAction: (
       action: HostSecurityAction,
-      opts?: CallOptions,
+      opts?: ({ spaceHex?: string } & CallOptions),
     ) => Promise<void>;
     getSettingsState: (
       opts?: { refreshDevices?: boolean } & CallOptions,
@@ -1310,7 +1324,12 @@ export interface NoosaltApi {
     updatePreferences: (
       patch: HostPreferencesPatch,
       opts?: CallOptions,
-    ) => Promise<{ themeMode: HostThemeMode; locale: HostLocalePref }>;
+    ) => Promise<{
+      themeMode: HostThemeMode;
+      locale: HostLocalePref;
+      uiScaleMode: HostUiScaleMode;
+      uiScalePct: number;
+    }>;
   };
   shell: {
     exec: (

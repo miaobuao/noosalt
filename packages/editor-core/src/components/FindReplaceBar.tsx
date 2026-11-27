@@ -36,19 +36,19 @@ export interface FindReplaceBarProps {
 }
 
 const INPUT_WRAP_BASE =
-  "flex h-[30px] min-w-[160px] max-w-[340px] flex-1 items-center gap-1.5 rounded-ns-xs border bg-ns-surface px-2 transition-colors duration-140 focus-within:border-ns-primary";
+  "flex h-[30px] min-w-[160px] max-w-[340px] flex-1 items-center gap-1.5 rounded-ui-xs border bg-ui-surface px-2 transition-colors duration-140 focus-within:border-ui-primary";
 const INPUT_BASE =
-  "min-w-0 flex-1 border-0 bg-transparent p-0 font-mono text-[12.5px] text-ns-ink outline-none placeholder:font-sans placeholder:text-ns-muted";
+  "min-w-0 flex-1 border-0 bg-transparent p-0 font-mono text-[12.5px] text-ui-ink outline-none placeholder:font-sans placeholder:text-ui-muted";
 const ICON_BTN_BASE =
-  "inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-ns-xs border font-mono text-[11.5px] font-semibold transition duration-140 disabled:cursor-not-allowed disabled:opacity-40";
+  "inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-ui-xs border font-mono text-[11.5px] font-semibold transition duration-140 disabled:cursor-not-allowed disabled:opacity-40";
 const FLAG_BTN_BASE =
-  "inline-flex h-7 cursor-pointer items-center justify-center rounded-ns-xs border px-[7px] font-mono text-[11.5px] font-semibold transition duration-140";
+  "inline-flex h-7 cursor-pointer items-center justify-center rounded-ui-xs border px-[7px] font-mono text-[11.5px] font-semibold transition duration-140";
 const ACTIVE_TONE =
-  "border-ns-primary/35 bg-ns-primary-container text-ns-on-primary-container";
+  "border-ui-primary/35 bg-ui-primary-container text-ui-on-primary-container";
 const IDLE_TONE =
-  "border-transparent bg-transparent text-ns-muted hover:not-disabled:bg-ns-surface-high hover:not-disabled:text-ns-ink";
+  "border-transparent bg-transparent text-ui-muted hover:not-disabled:bg-ui-surface-high hover:not-disabled:text-ui-ink";
 const ACTION_BTN_CLASS =
-  "inline-flex h-7 cursor-pointer items-center justify-center rounded-ns-xs border border-ns-border bg-ns-surface px-2.5 font-sans text-[12px] font-semibold text-ns-ink transition duration-140 hover:not-disabled:bg-ns-surface-high disabled:cursor-not-allowed disabled:opacity-40";
+  "inline-flex h-7 cursor-pointer items-center justify-center rounded-ui-xs border border-ui-border bg-ui-surface px-2.5 font-sans text-[12px] font-semibold text-ui-ink transition duration-140 hover:not-disabled:bg-ui-surface-high disabled:cursor-not-allowed disabled:opacity-40";
 
 export function FindReplaceBar(props: FindReplaceBarProps) {
   let findInputEl: HTMLInputElement | undefined;
@@ -100,7 +100,7 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
   return (
     <Show when={props.open}>
       <div
-        class="flex shrink-0 flex-col gap-1.5 border-b border-ns-border bg-ns-surface-low px-3.5 py-2"
+        class="flex shrink-0 flex-col gap-1.5 border-b border-ui-border bg-ui-surface-low px-3.5 py-2"
         role="search"
       >
         <div class="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -131,7 +131,7 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
 
           <div
             class={`${INPUT_WRAP_BASE} ${
-              isInvalidRegex() ? "border-ns-error" : "border-ns-border"
+              isInvalidRegex() ? "border-ui-error" : "border-ui-border"
             }`}
           >
             <input
@@ -158,8 +158,8 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
               <span
                 class={`font-mono text-[11px] whitespace-nowrap tabular-nums ${
                   isErrorTone()
-                    ? "text-ns-error"
-                    : "text-ns-muted"
+                    ? "text-ui-error"
+                    : "text-ui-muted"
                 }`}
               >
                 {counterText()}
@@ -275,7 +275,7 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
         <Show when={props.showReplace && !props.readOnly}>
           <div class="flex min-w-0 flex-wrap items-center gap-1.5">
             <span class="w-7 shrink-0" aria-hidden="true" />
-            <div class={`${INPUT_WRAP_BASE} border-ns-border`}>
+            <div class={`${INPUT_WRAP_BASE} border-ui-border`}>
               <input
                 type="text"
                 class={INPUT_BASE}

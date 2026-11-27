@@ -8,53 +8,53 @@ export function createEditorBaseTheme(fontSize: number): Extension {
     "&": {
       height: "100%",
       width: "100%",
-      backgroundColor: "var(--ns-surface)",
-      color: "var(--ns-ink)",
+      backgroundColor: "var(--ui-surface)",
+      color: "var(--ui-ink)",
       fontSize: `${fontSize}px`,
-      fontFamily: "var(--ns-font-mono)",
+      fontFamily: "var(--ui-font-mono)",
     },
     "&.cm-focused": {
       outline: "none",
     },
     ".cm-scroller": {
       overflow: "auto",
-      fontFamily: "var(--ns-font-mono)",
+      fontFamily: "var(--ui-font-mono)",
       lineHeight: "1.62",
       scrollbarWidth: "thin",
-      scrollbarColor: "var(--ns-outline-variant) transparent",
+      scrollbarColor: "var(--ui-outline-variant) transparent",
     },
     ".cm-content": {
       padding: "14px 0 36px 0",
-      caretColor: "var(--ns-primary)",
+      caretColor: "var(--ui-primary)",
     },
     ".cm-line": {
       padding: "0 20px 0 12px",
     },
     ".cm-cursor, .cm-dropCursor": {
-      borderLeftColor: "var(--ns-primary)",
+      borderLeftColor: "var(--ui-primary)",
       borderLeftWidth: "2px",
     },
     ".cm-selectionBackground": {
       backgroundColor:
-        "color-mix(in srgb, var(--ns-primary) 18%, transparent)",
+        "color-mix(in srgb, var(--ui-primary) 18%, transparent)",
     },
     "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground": {
       backgroundColor:
-        "color-mix(in srgb, var(--ns-primary) 26%, transparent)",
+        "color-mix(in srgb, var(--ui-primary) 26%, transparent)",
     },
     ".cm-selectionMatch": {
       backgroundColor:
-        "color-mix(in srgb, var(--ns-primary) 14%, transparent)",
+        "color-mix(in srgb, var(--ui-primary) 14%, transparent)",
       borderRadius: "2px",
     },
     ".cm-activeLine": {
       backgroundColor:
-        "color-mix(in srgb, var(--ns-ink) 3.5%, transparent)",
+        "color-mix(in srgb, var(--ui-ink) 3.5%, transparent)",
     },
     ".cm-gutters": {
-      backgroundColor: "var(--ns-surface-low)",
-      color: "var(--ns-muted)",
-      borderRight: "1px solid var(--ns-border)",
+      backgroundColor: "var(--ui-surface-low)",
+      color: "var(--ui-muted)",
+      borderRight: "1px solid var(--ui-border)",
       userSelect: "none",
       paddingLeft: "4px",
     },
@@ -67,8 +67,8 @@ export function createEditorBaseTheme(fontSize: number): Extension {
     },
     ".cm-activeLineGutter": {
       backgroundColor:
-        "color-mix(in srgb, var(--ns-ink) 5%, transparent)",
-      color: "var(--ns-ink)",
+        "color-mix(in srgb, var(--ui-ink) 5%, transparent)",
+      color: "var(--ui-ink)",
       fontWeight: "600",
     },
     ".cm-foldGutter .cm-gutterElement": {
@@ -83,12 +83,12 @@ export function createEditorBaseTheme(fontSize: number): Extension {
     },
     ".cm-foldGutter .cm-gutterElement:hover": {
       opacity: "1",
-      color: "var(--ns-primary)",
+      color: "var(--ui-primary)",
     },
     ".cm-foldPlaceholder": {
-      backgroundColor: "var(--ns-surface-container)",
-      border: "1px solid var(--ns-border)",
-      color: "var(--ns-muted)",
+      backgroundColor: "var(--ui-surface-container)",
+      border: "1px solid var(--ui-border)",
+      color: "var(--ui-muted)",
       borderRadius: "4px",
       padding: "0 5px",
       margin: "0 3px",
@@ -96,14 +96,14 @@ export function createEditorBaseTheme(fontSize: number): Extension {
     },
     ".cm-matchingBracket": {
       backgroundColor:
-        "color-mix(in srgb, var(--ns-primary) 20%, transparent)",
+        "color-mix(in srgb, var(--ui-primary) 20%, transparent)",
       outline:
-        "1px solid color-mix(in srgb, var(--ns-primary) 45%, transparent)",
+        "1px solid color-mix(in srgb, var(--ui-primary) 45%, transparent)",
       borderRadius: "2px",
     },
     ".cm-nonmatchingBracket": {
-      backgroundColor: "var(--ns-error-container)",
-      color: "var(--ns-on-error-container)",
+      backgroundColor: "var(--ui-error-container)",
+      color: "var(--ui-on-error-container)",
       borderRadius: "2px",
     },
     ".cm-searchMatch": {
@@ -116,20 +116,20 @@ export function createEditorBaseTheme(fontSize: number): Extension {
       outline: "1px solid rgba(217, 119, 6, 0.9)",
     },
     ".cm-placeholder": {
-      color: "var(--ns-muted)",
+      color: "var(--ui-muted)",
       fontStyle: "normal",
       opacity: "0.72",
     },
     ".cm-panels": {
-      backgroundColor: "var(--ns-surface-low)",
-      color: "var(--ns-ink)",
-      borderColor: "var(--ns-border)",
+      backgroundColor: "var(--ui-surface-low)",
+      color: "var(--ui-ink)",
+      borderColor: "var(--ui-border)",
     },
     ".cm-tooltip": {
-      backgroundColor: "var(--ns-surface-high)",
-      color: "var(--ns-ink)",
-      border: "1px solid var(--ns-border)",
-      borderRadius: "var(--ns-radius-xs)",
+      backgroundColor: "var(--ui-surface-high)",
+      color: "var(--ui-ink)",
+      border: "1px solid var(--ui-border)",
+      borderRadius: "var(--ui-radius-xs)",
       boxShadow: "0 8px 24px rgba(0, 0, 0, 0.16)",
     },
   });

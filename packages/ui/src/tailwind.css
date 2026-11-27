@@ -4,50 +4,54 @@
 @source "../../editor-core/src";
 
 @custom-variant dark {
-  &:where([data-ns-theme="dark"], [data-ns-theme="dark"] *, .dark, .dark *) {
+  &:where([data-theme="dark"], [data-theme="dark"] *, .dark, .dark *) {
     @slot;
   }
   @media (prefers-color-scheme: dark) {
-    :root:not([data-ns-theme="light"]) & {
+    :root:not([data-theme="light"]) & {
       @slot;
     }
   }
 }
 
 @theme inline {
-  --color-ns-bg: var(--ns-bg);
-  --color-ns-surface: var(--ns-surface);
-  --color-ns-surface-low: var(--ns-surface-low);
-  --color-ns-surface-container: var(--ns-surface-container);
-  --color-ns-surface-high: var(--ns-surface-high);
-  --color-ns-surface-highest: var(--ns-surface-highest);
-  --color-ns-ink: var(--ns-ink);
-  --color-ns-muted: var(--ns-muted);
-  --color-ns-primary: var(--ns-primary);
-  --color-ns-on-primary: var(--ns-on-primary);
-  --color-ns-primary-container: var(--ns-primary-container);
-  --color-ns-on-primary-container: var(--ns-on-primary-container);
-  --color-ns-secondary-container: var(--ns-secondary-container);
-  --color-ns-on-secondary-container: var(--ns-on-secondary-container);
-  --color-ns-tertiary-container: var(--ns-tertiary-container);
-  --color-ns-on-tertiary-container: var(--ns-on-tertiary-container);
-  --color-ns-error: var(--ns-error);
-  --color-ns-on-error: var(--ns-on-error);
-  --color-ns-error-container: var(--ns-error-container);
-  --color-ns-on-error-container: var(--ns-on-error-container);
-  --color-ns-success: var(--ns-success);
-  --color-ns-outline: var(--ns-outline);
-  --color-ns-outline-variant: var(--ns-outline-variant);
-  --color-ns-border: var(--ns-border);
-  --color-ns-scrim: var(--ns-scrim);
+  --color-ui-bg: var(--ui-bg);
+  --color-ui-surface: var(--ui-surface);
+  --color-ui-surface-low: var(--ui-surface-low);
+  --color-ui-surface-container: var(--ui-surface-container);
+  --color-ui-surface-high: var(--ui-surface-high);
+  --color-ui-surface-highest: var(--ui-surface-highest);
+  --color-ui-surface-recessed: var(--ui-surface-recessed);
+  --color-ui-surface-elevated: var(--ui-surface-elevated);
+  --color-ui-surface-floating: var(--ui-surface-floating);
+  --color-ui-ink: var(--ui-ink);
+  --color-ui-muted: var(--ui-muted);
+  --color-ui-primary: var(--ui-primary);
+  --color-ui-on-primary: var(--ui-on-primary);
+  --color-ui-primary-container: var(--ui-primary-container);
+  --color-ui-on-primary-container: var(--ui-on-primary-container);
+  --color-ui-secondary-container: var(--ui-secondary-container);
+  --color-ui-on-secondary-container: var(--ui-on-secondary-container);
+  --color-ui-tertiary-container: var(--ui-tertiary-container);
+  --color-ui-on-tertiary-container: var(--ui-on-tertiary-container);
+  --color-ui-error: var(--ui-error);
+  --color-ui-on-error: var(--ui-on-error);
+  --color-ui-error-container: var(--ui-error-container);
+  --color-ui-on-error-container: var(--ui-on-error-container);
+  --color-ui-success: var(--ui-success);
+  --color-ui-outline: var(--ui-outline);
+  --color-ui-outline-variant: var(--ui-outline-variant);
+  --color-ui-border: var(--ui-border);
+  --color-ui-scrim: var(--ui-scrim);
 
-  --radius-ns-xs: var(--ns-radius-xs);
-  --radius-ns-sm: var(--ns-radius-sm);
-  --radius-ns-md: var(--ns-radius-md);
-  --radius-ns-lg: var(--ns-radius-lg);
-  --radius-ns-xl: var(--ns-radius-xl);
-  --radius-ns-pill: var(--ns-radius-pill);
+  --radius-ui-xs: var(--ui-radius-xs);
+  --radius-ui-sm: var(--ui-radius-sm);
+  --radius-ui-md: var(--ui-radius-md);
+  --radius-ui-lg: var(--ui-radius-lg);
+  --radius-ui-xl: var(--ui-radius-xl);
+  --radius-ui-pill: var(--ui-radius-pill);
+  --radius-ui-control: var(--ui-control-radius);
 
-  --font-sans: var(--ns-font-sans);
-  --font-mono: var(--ns-font-mono);
+  --font-sans: var(--ui-font-sans);
+  --font-mono: var(--ui-font-mono);
 }

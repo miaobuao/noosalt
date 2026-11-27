@@ -549,7 +549,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   });
 
   function isSafeTokenKey(key: string): boolean {
-    return typeof key === "string" && /^--ns-[a-z0-9-]+$/.test(key);
+    return typeof key === "string" && /^--ui-[a-z0-9-]+$/.test(key);
   }
 
   function isSafeTokenValue(val: unknown): val is string {
@@ -563,6 +563,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     const lines: string[] = [];
     const isDark = env && typeof env.isDark === "boolean" ? env.isDark : false;
     lines.push(`color-scheme: ${isDark ? "dark" : "light"};`);
+    lines.push("font-size: calc(16px * var(--ui-scale, 1));");
     if (tokens && typeof tokens === "object") {
       for (const key of Object.keys(tokens)) {
         const val = tokens[key];
@@ -580,13 +581,12 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   ): void {
     const root = doc.documentElement;
     if (!root) return;
-    root.dataset.nsTheme = env.isDark ? "dark" : "light";
     root.dataset.theme = env.isDark ? "dark" : "light";
     if (env.locale) {
-      root.dataset.nsLocale = env.locale;
+      root.dataset.locale = env.locale;
       root.lang = env.locale.startsWith("zh") ? "zh-CN" : "en";
     }
-    root.dataset.nsPointer = env.pointer;
+    root.dataset.pointer = env.pointer;
 
     const css = tokensToCss(tokens, env);
     let styleEl = doc.getElementById("noosalt-tokens");
@@ -1056,6 +1056,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       }
     };
     win.addEventListener("pointerdown", notifySurfaceInteracted, true);
+    win.addEventListener("contextmenu", notifySurfaceInteracted, true);
     win.addEventListener("focus", notifySurfaceInteracted, true);
     finalizeSessionInit(meta);
   }
@@ -1651,7 +1652,13 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         ),
       remove: (path, opts) => call("vfs.remove", { path }, undefined, opts),
       rename: (from, to, opts) => call("vfs.rename", { from, to }, undefined, opts),
-      mounts: (opts) => call("vfs.mounts", {}, undefined, opts),
+      mounts: async (opts) => {
+        const list = await call<VfsMountInfo[]>("vfs.mounts", {}, undefined, opts);
+        if (Array.isArray(list)) {
+          sessionMeta.mounts = list;
+        }
+        return list;
+      },
       history: (path, opts) => call("vfs.history", { path }, undefined, opts),
       createLog: (path, opts) =>
         call(
@@ -1990,7 +1997,12 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     },
     host: {
       openSecurityAction: (action: HostSecurityAction, opts) =>
-        call<void>("host.openSecurityAction", { action }, undefined, opts),
+        call<void>(
+          "host.openSecurityAction",
+          opts?.spaceHex ? { action, spaceHex: opts.spaceHex } : { action },
+          undefined,
+          opts,
+        ),
       getSettingsState: (opts) =>
         call(
           "host.getSettingsState",
@@ -2004,6 +2016,8 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           {
             ...(patch.themeMode !== undefined ? { themeMode: patch.themeMode } : {}),
             ...(patch.locale !== undefined ? { locale: patch.locale } : {}),
+            ...(patch.uiScaleMode !== undefined ? { uiScaleMode: patch.uiScaleMode } : {}),
+            ...(patch.uiScalePct !== undefined ? { uiScalePct: patch.uiScalePct } : {}),
           },
           undefined,
           opts,

@@ -57,7 +57,7 @@ export function NsSelect<T extends string = string>(props: NsSelectProps<T>) {
       itemComponent={(itemProps) => (
         <KobalteSelect.Item
           item={itemProps.item}
-          class="flex cursor-pointer items-center justify-between gap-2 rounded-ns-xs px-2.5 py-1.5 text-[12.5px] font-medium text-ns-ink outline-none select-none data-[highlighted]:bg-ns-surface-highest data-[selected]:bg-ns-secondary-container data-[selected]:text-ns-on-secondary-container data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45"
+          class="flex cursor-pointer items-center justify-between gap-2 rounded-ui-xs px-2.5 py-1.5 text-[0.8125rem] font-medium text-ui-ink outline-none select-none data-[highlighted]:bg-ui-surface-highest data-[selected]:bg-ui-secondary-container data-[selected]:text-ui-on-secondary-container data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45"
         >
           <KobalteSelect.ItemLabel class="truncate">
             {itemProps.item.rawValue.label}
@@ -82,21 +82,21 @@ export function NsSelect<T extends string = string>(props: NsSelectProps<T>) {
         aria-label={props["aria-label"]}
         data-testid={props["data-testid"]}
         class={cn(
-          "inline-flex min-h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-ns-sm border border-ns-border bg-ns-surface-low px-2.5 py-1.5 text-left text-[12.5px] font-medium text-ns-ink transition hover:border-ns-outline focus-visible:outline-2 focus-visible:outline-ns-primary disabled:cursor-not-allowed disabled:opacity-45",
+          "inline-flex min-h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-ui-sm border border-ui-border bg-ui-surface-low px-2.5 py-1.5 text-left text-[0.8125rem] font-medium text-ui-ink transition hover:border-ui-outline focus-visible:outline-2 focus-visible:outline-ui-primary disabled:cursor-not-allowed disabled:opacity-45",
           props.triggerClass,
         )}
       >
         <KobalteSelect.Value<NsSelectOption<T>> class="truncate">
           {(state) => state.selectedOption()?.label ?? props.placeholder ?? ""}
         </KobalteSelect.Value>
-        <KobalteSelect.Icon class="shrink-0 text-ns-muted">
+        <KobalteSelect.Icon class="shrink-0 text-ui-muted">
           <ChevronDown size={14} aria-hidden="true" />
         </KobalteSelect.Icon>
       </KobalteSelect.Trigger>
       <KobalteSelect.Portal mount={portalMount()}>
         <KobalteSelect.Content
           class={cn(
-            "pointer-events-auto z-1020 max-h-72 min-w-[var(--kb-popper-anchor-width)] overflow-y-auto rounded-ns-md border border-ns-border bg-ns-surface-high p-1 text-ns-ink shadow-[0_12px_32px_rgba(0,0,0,0.24)] outline-none",
+            "pointer-events-auto z-1020 max-h-72 min-w-[var(--kb-popper-anchor-width)] overflow-y-auto rounded-ui-md border border-ui-border bg-ui-surface-floating p-1 text-ui-ink shadow-[var(--ui-shadow-md)] outline-none",
             props.contentClass,
           )}
         >

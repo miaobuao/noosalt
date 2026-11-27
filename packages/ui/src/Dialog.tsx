@@ -8,10 +8,10 @@ export { KobalteDialog as Dialog };
 export type NsDialogSize = "sm" | "md" | "lg" | "xl";
 
 const SIZE_CLASS: Record<NsDialogSize, string> = {
-  sm: "max-w-[400px]",
-  md: "max-w-[540px]",
-  lg: "max-w-[720px]",
-  xl: "max-w-[920px]",
+  sm: "max-w-[26rem]",
+  md: "max-w-[35rem]",
+  lg: "max-w-[46rem]",
+  xl: "max-w-[58rem]",
 };
 
 export interface NsDialogProps {
@@ -31,32 +31,32 @@ export function NsDialog(props: NsDialogProps) {
   return (
     <KobalteDialog.Root open={props.open} onOpenChange={props.onOpenChange}>
       <KobalteDialog.Portal>
-        <KobalteDialog.Overlay class="fixed inset-0 z-998 bg-ns-scrim backdrop-blur-[2px]" />
-        <div class="pointer-events-none fixed inset-0 z-999 flex items-center justify-center p-[clamp(8px,3vw,16px)]">
+        <KobalteDialog.Overlay class="fixed inset-0 z-998 bg-ui-scrim backdrop-blur-[2px]" />
+        <div class="pointer-events-none fixed inset-0 z-999 flex items-center justify-center p-[clamp(0.5rem,3vw,1rem)]">
           <KobalteDialog.Content
             class={cn(
-              "pointer-events-auto flex max-h-[min(88dvh,calc(100dvh-16px))] w-full flex-col overflow-hidden rounded-ns-xl border border-ns-border bg-ns-surface text-ns-ink shadow-[0_18px_48px_rgba(0,0,0,0.28)] outline-none",
+              "pointer-events-auto flex max-h-[min(88dvh,calc(100dvh-1rem))] w-full flex-col overflow-hidden rounded-ui-xl border border-ui-border bg-ui-surface-floating text-ui-ink shadow-[var(--ui-shadow-lg)] outline-none",
               SIZE_CLASS[props.size ?? "md"],
               props.class,
             )}
           >
             <Show when={props.title || !props.hideCloseButton}>
-              <div class="flex items-start justify-between gap-3 border-b border-ns-border px-5 py-4">
+              <div class="flex items-start justify-between gap-3 border-b border-ui-border px-5 py-4">
                 <div class="min-w-0 flex-1">
                   <Show when={props.title}>
-                    <KobalteDialog.Title class="m-0 text-[16px] font-semibold text-ns-ink">
+                    <KobalteDialog.Title class="m-0 text-[1rem] font-semibold text-ui-ink">
                       {props.title}
                     </KobalteDialog.Title>
                   </Show>
                   <Show when={props.description}>
-                    <KobalteDialog.Description class="mt-1 text-[12.5px] leading-relaxed text-ns-muted">
+                    <KobalteDialog.Description class="mt-1 text-[0.8125rem] leading-relaxed text-ui-muted">
                       {props.description}
                     </KobalteDialog.Description>
                   </Show>
                 </div>
                 <Show when={!props.hideCloseButton}>
                   <KobalteDialog.CloseButton
-                    class="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-ns-pill text-ns-muted transition hover:bg-ns-surface-high hover:text-ns-ink focus-visible:outline-2 focus-visible:outline-ns-primary"
+                    class="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-ui-control text-ui-muted transition hover:bg-ui-surface-high hover:text-ui-ink focus-visible:outline-2 focus-visible:outline-ui-primary"
                     aria-label={props.closeLabel ?? "Close"}
                   >
                     <X size={16} aria-hidden="true" />
@@ -66,7 +66,7 @@ export function NsDialog(props: NsDialogProps) {
             </Show>
             <div class="min-h-0 flex-1 overflow-y-auto px-5 py-4">{props.children}</div>
             <Show when={props.footer}>
-              <div class="flex items-center justify-end gap-2 border-t border-ns-border px-5 py-3">
+              <div class="flex items-center justify-end gap-2 border-t border-ui-border px-5 py-3">
                 {props.footer}
               </div>
             </Show>

@@ -13,7 +13,7 @@ export function NsDropdownMenuContent(props: ComponentProps<typeof KobalteDropdo
     <KobalteDropdownMenu.Portal>
       <KobalteDropdownMenu.Content
         class={cn(
-          "z-960 min-w-[min(180px,calc(100vw-16px))] max-w-[calc(100vw-16px)] max-h-[min(420px,calc(100dvh-24px))] overflow-y-auto rounded-ns-md border border-ns-border bg-ns-surface-high p-1 text-ns-ink shadow-[0_12px_32px_rgba(0,0,0,0.24)] outline-none",
+          "z-960 min-w-[min(11.25rem,calc(100vw-1rem))] max-w-[calc(100vw-1rem)] max-h-[min(26.25rem,calc(100dvh-1.5rem))] overflow-y-auto rounded-ui-md border border-ui-border bg-ui-surface-floating p-1 text-ui-ink shadow-[var(--ui-shadow-md)] outline-none",
           local.class,
         )}
         {...rest}
@@ -29,7 +29,7 @@ export function NsDropdownMenuItem(props: ComponentProps<typeof KobalteDropdownM
   return (
     <KobalteDropdownMenu.Item
       class={cn(
-        "flex w-full cursor-pointer items-center gap-2 rounded-ns-xs px-2.5 py-1.5 text-left text-[12.5px] font-medium text-ns-ink outline-none select-none data-[highlighted]:bg-ns-surface-highest data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45",
+        "flex w-full cursor-pointer items-center gap-2 rounded-ui-xs px-2.5 py-1.5 text-left text-[0.8125rem] font-medium text-ui-ink outline-none select-none data-[highlighted]:bg-ui-surface-highest data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45",
         local.class,
       )}
       {...rest}
@@ -42,7 +42,7 @@ export function NsDropdownMenuLabel(props: ComponentProps<typeof KobalteDropdown
   return (
     <KobalteDropdownMenu.GroupLabel
       class={cn(
-        "px-2.5 py-1 text-[11px] font-semibold tracking-wider text-ns-muted uppercase",
+        "px-2.5 py-1 text-[0.6875rem] font-semibold tracking-wider text-ui-muted uppercase",
         local.class,
       )}
       {...rest}
@@ -56,7 +56,7 @@ export function NsDropdownMenuSeparator(
   const [local, rest] = splitProps(props, ["class"]);
   return (
     <KobalteDropdownMenu.Separator
-      class={cn("my-1 border-t border-ns-border", local.class)}
+      class={cn("my-1 border-t border-ui-border", local.class)}
       {...rest}
     />
   );
