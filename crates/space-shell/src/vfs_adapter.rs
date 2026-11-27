@@ -24,8 +24,18 @@ pub(crate) fn drive<'a, F: std::future::Future + 'a>(
     send_wrapper::SendWrapper::new(Box::pin(fut))
 }
 
+pub(crate) fn is_tmp_path_bytes(norm: &[u8]) -> bool {
+    if norm.len() == 4 {
+        norm[0] == b'/' && norm[1] == b't' && norm[2] == b'm' && norm[3] == b'p'
+    } else if norm.len() >= 5 {
+        norm[0] == b'/' && norm[1] == b't' && norm[2] == b'm' && norm[3] == b'p' && norm[4] == b'/'
+    } else {
+        false
+    }
+}
+
 pub(crate) fn is_tmp_path(norm: &Path) -> bool {
-    norm == Path::new("/tmp") || norm.starts_with("/tmp")
+    is_tmp_path_bytes(norm.as_os_str().as_encoded_bytes())
 }
 
 fn to_vfs_path(path: &Path) -> BashResult<VfsPath> {

@@ -93,7 +93,7 @@ impl ShellFsPolicy {
         }
     }
 
-    const fn to_tag(self) -> u8 {
+    pub(crate) const fn to_tag(self) -> u8 {
         match self {
             Self::ReadOnly => Self::TAG_READ_ONLY,
             Self::ReadWrite => Self::TAG_READ_WRITE,
@@ -101,7 +101,7 @@ impl ShellFsPolicy {
         }
     }
 
-    const fn from_tag(tag: u8) -> Self {
+    pub(crate) const fn from_tag(tag: u8) -> Self {
         match tag {
             Self::TAG_READ_WRITE => Self::ReadWrite,
             Self::TAG_READ_ONLY_WITH_TMP => Self::ReadOnlyWithTmp,

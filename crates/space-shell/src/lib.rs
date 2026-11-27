@@ -11,6 +11,8 @@
 )]
 
 pub mod builtins;
+#[cfg(kani)]
+mod kani_proofs;
 pub mod permission_fs;
 pub mod session;
 pub mod vfs_adapter;
