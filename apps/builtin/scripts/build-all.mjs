@@ -151,7 +151,6 @@ async function buildApp({ slug, appRoot, rawPkg }) {
   const distPkg = {
     name: rawPkg.name,
     version: rawPkg.version,
-    ...(rawPkg.description ? { description: rawPkg.description } : {}),
     noosalt: rawPkg.noosalt,
   };
   fs.writeFileSync(

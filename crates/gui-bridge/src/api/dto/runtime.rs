@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use space_os::runtime_services::model;
 
 use super::vfs::VfsMountDto;
@@ -245,12 +247,12 @@ impl From<PackageAvailabilityDto> for model::PackageAvailabilityKind {
 pub struct PackageSummaryDto {
     pub app_id: String,
     pub source_space_hex: Option<String>,
-    pub name: String,
+    pub name: HashMap<String, String>,
     pub version: String,
     pub entry: String,
     pub icon_data_url: Option<String>,
     pub scope: DomainKindDto,
-    pub description: Option<String>,
+    pub description: Option<HashMap<String, String>>,
     pub ui_kit: bool,
     pub launch_type: LaunchTypeDto,
     pub built_in: bool,
@@ -263,8 +265,10 @@ pub struct PackageSummaryDto {
     pub http_hosts: Vec<String>,
     pub requested_mounts: Vec<AppMountSpecDto>,
     pub approved_mounts: Vec<AppMountSpecDto>,
+    pub mount_reasons: HashMap<String, HashMap<String, String>>,
     pub requested_capabilities: Vec<String>,
     pub approved_capabilities: Vec<String>,
+    pub capability_reasons: HashMap<String, HashMap<String, String>>,
     pub file_handlers: Vec<FileHandlerDto>,
     pub services: Vec<ServiceSpecDto>,
     pub provides: Vec<String>,
@@ -276,12 +280,12 @@ impl From<model::PackageSummaryInfo> for PackageSummaryDto {
         Self {
             app_id: v.app_id,
             source_space_hex: v.source_space_hex,
-            name: v.name,
+            name: v.name.into_iter().collect(),
             version: v.version,
             entry: v.entry,
             icon_data_url: v.icon_data_url,
             scope: v.scope.into(),
-            description: v.description,
+            description: v.description.map(|m| m.into_iter().collect()),
             ui_kit: v.ui_kit,
             launch_type: v.launch_type.into(),
             built_in: v.built_in,
@@ -294,8 +298,18 @@ impl From<model::PackageSummaryInfo> for PackageSummaryDto {
             http_hosts: v.http_hosts,
             requested_mounts: v.requested_mounts.into_iter().map(Into::into).collect(),
             approved_mounts: v.approved_mounts.into_iter().map(Into::into).collect(),
+            mount_reasons: v
+                .mount_reasons
+                .into_iter()
+                .map(|(k, m)| (k, m.into_iter().collect()))
+                .collect(),
             requested_capabilities: v.requested_capabilities,
             approved_capabilities: v.approved_capabilities,
+            capability_reasons: v
+                .capability_reasons
+                .into_iter()
+                .map(|(k, m)| (k, m.into_iter().collect()))
+                .collect(),
             file_handlers: v.file_handlers.into_iter().map(Into::into).collect(),
             services: v.services.into_iter().map(Into::into).collect(),
             provides: v.provides,
@@ -336,7 +350,7 @@ pub struct ProcessSummaryDto {
     pub kind: ProcessKindDto,
     pub app_id: String,
     pub source_space_hex: Option<String>,
-    pub name: String,
+    pub name: HashMap<String, String>,
     pub space_hex: String,
     pub built_in: bool,
     pub active_target: Option<OpenTargetDto>,
@@ -350,7 +364,7 @@ impl From<model::ProcessSummaryInfo> for ProcessSummaryDto {
             kind: v.kind.into(),
             app_id: v.app_id,
             source_space_hex: v.source_space_hex,
-            name: v.name,
+            name: v.name.into_iter().collect(),
             space_hex: v.space_hex,
             built_in: v.built_in,
             active_target: v.active_target.map(Into::into),
@@ -382,7 +396,7 @@ pub struct LaunchedProcessDto {
     pub kind: ProcessKindDto,
     pub app_id: String,
     pub source_space_hex: Option<String>,
-    pub name: String,
+    pub name: HashMap<String, String>,
     pub icon_data_url: Option<String>,
     pub scope: DomainKindDto,
     pub ui_kit: bool,
@@ -405,7 +419,7 @@ impl From<model::LaunchedProcessInfo> for LaunchedProcessDto {
             kind: v.kind.into(),
             app_id: v.app_id,
             source_space_hex: v.source_space_hex,
-            name: v.name,
+            name: v.name.into_iter().collect(),
             icon_data_url: v.icon_data_url,
             scope: v.scope.into(),
             ui_kit: v.ui_kit,
@@ -520,7 +534,7 @@ impl From<model::OpenHandlerMatchTierKind> for OpenHandlerMatchTierDto {
 pub struct OpenHandlerCandidateDto {
     pub app_id: String,
     pub source_space_hex: Option<String>,
-    pub name: String,
+    pub name: HashMap<String, String>,
     pub icon_data_url: Option<String>,
     pub built_in: bool,
     pub handler_id: String,
@@ -533,7 +547,7 @@ impl From<model::OpenHandlerCandidateInfo> for OpenHandlerCandidateDto {
         Self {
             app_id: v.app_id,
             source_space_hex: v.source_space_hex,
-            name: v.name,
+            name: v.name.into_iter().collect(),
             icon_data_url: v.icon_data_url,
             built_in: v.built_in,
             handler_id: v.handler_id,

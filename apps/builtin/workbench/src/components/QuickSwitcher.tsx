@@ -1,5 +1,12 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import type { InstanceRecord, PackageSummary, SpaceStatusSummary } from "@noosalt/sdk";
+import {
+  allLocalizedTextValues,
+  resolveLocalizedText,
+  type InstanceRecord,
+  type PackageSummary,
+  type SpaceStatusSummary,
+} from "@noosalt/sdk";
+import { useLocale } from "@noosalt/sdk-solid";
 import { AppIcon, SearchIcon, matchFuzzyFields, cn } from "@noosalt/ui";
 import type { WorkbenchDict } from "../locales";
 
@@ -20,6 +27,7 @@ type SwitcherItem =
       kind: "app";
       id: string;
       label: string;
+      searchNames: string[];
       subtitle: string;
       appId: string;
       spaceHex: string | null;
@@ -29,12 +37,14 @@ type SwitcherItem =
       kind: "instance";
       id: string;
       label: string;
+      searchNames: string[];
       subtitle: string;
       iconDataUrl?: string | null;
       instance: InstanceRecord;
     };
 
 export function QuickSwitcher(props: QuickSwitcherProps) {
+  const locale = useLocale();
   const [query, setQuery] = createSignal("");
   const [selectedIndex, setSelectedIndex] = createSignal(0);
   let inputRef: HTMLInputElement | undefined;
@@ -63,15 +73,22 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
 
   const items = createMemo<SwitcherItem[]>(() => {
     const all: SwitcherItem[] = [];
+    const loc = locale();
     for (const inst of props.instances) {
       const space =
         inst.domainKind === "space"
           ? spacesByHex().get(inst.domainId.toLowerCase())
           : undefined;
+      const resolvedName = resolveLocalizedText(inst.name, loc, inst.appId);
+      const searchNames = allLocalizedTextValues(inst.name);
+      if (inst.activeTarget?.name) searchNames.push(inst.activeTarget.name);
       all.push({
         kind: "instance",
         id: `inst:${inst.instanceId}`,
-        label: inst.activeTarget?.name ? `${inst.name} — ${inst.activeTarget.name}` : inst.name,
+        label: inst.activeTarget?.name
+          ? `${resolvedName} — ${inst.activeTarget.name}`
+          : resolvedName,
+        searchNames,
         subtitle: space ? `${props.dict.openWindows} · ${space.name}` : props.dict.openWindows,
         iconDataUrl: inst.iconDataUrl,
         instance: inst,
@@ -81,7 +98,8 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
       all.push({
         kind: "app",
         id: `global:${app.appId}`,
-        label: app.name,
+        label: resolveLocalizedText(app.name, loc, app.appId),
+        searchNames: allLocalizedTextValues(app.name),
         subtitle: props.dict.systemGlobalGroup,
         appId: app.appId,
         spaceHex: null,
@@ -103,7 +121,8 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
         all.push({
           kind: "app",
           id: `space:${space.spaceHex}:${app.appId}`,
-          label: app.name,
+          label: resolveLocalizedText(app.name, loc, app.appId),
+          searchNames: allLocalizedTextValues(app.name),
           subtitle: space.name,
           appId: app.appId,
           spaceHex: space.spaceHex,
@@ -119,6 +138,7 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
         item,
         match: matchFuzzyFields(q, [
           { text: item.label, weight: 20 },
+          ...item.searchNames.map((text) => ({ text, weight: 18 })),
           { text: item.subtitle, weight: 8 },
         ]),
       }))

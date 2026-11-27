@@ -1,5 +1,10 @@
 import { For, Show, createMemo, createSignal, onCleanup } from "solid-js";
-import type { InstanceRecord, SpaceStatusSummary } from "@noosalt/sdk";
+import {
+  resolveLocalizedText,
+  type InstanceRecord,
+  type SpaceStatusSummary,
+} from "@noosalt/sdk";
+import { useLocale } from "@noosalt/sdk-solid";
 import {
   AppIcon,
   ArrowLeftIcon,
@@ -54,6 +59,7 @@ const TAB_BAR_HEIGHT = 34;
  * carrying an explicit low-contrast Space context badge.
  */
 export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
+  const locale = useLocale();
   const [draggingSurface, setDraggingSurface] = createSignal<SurfaceId | null>(null);
   const [hoverDrop, setHoverDrop] = createSignal<{ leafId: LeafId; zone: DropZone } | null>(
     null,
@@ -72,7 +78,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
     const inst = props.instancesBySurface.get(surfaceId);
     if (!inst) return surfaceId;
     if (inst.activeTarget?.name) return `${inst.activeTarget.name}`;
-    return inst.name;
+    return resolveLocalizedText(inst.name, locale(), inst.appId);
   }
 
   function instanceSpaceBadge(surfaceId: SurfaceId): string | null {

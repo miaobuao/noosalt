@@ -1710,13 +1710,13 @@ mod tests {
                     "noosalt": {
                         "schemaVersion": 1,
                         "scope": "home",
-                        "displayName": "Workbench",
+                        "displayName": { "en": "Workbench" },
                         "icon": "assets/icon.svg",
                         "entry": "index.html",
                         "provides": [CONTRACT_SURFACE_WORKBENCH],
                         "capabilities": [
-                            { "id": CAP_WM, "reason": "Manage workbench surfaces" },
-                            { "id": CAP_COMPOSITOR, "reason": "Manage compositor layout" }
+                            { "id": CAP_WM, "reason": { "en": "Manage workbench surfaces" } },
+                            { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }
                         ]
                     }
                 })
@@ -1797,13 +1797,13 @@ mod tests {
                         "version": "1.0.0",
                         "noosalt": {
                             "schemaVersion": 1,
-                            "displayName": app_id,
+                            "displayName": { "en": app_id },
                             "icon": "assets/icon.svg",
                             "entry": "index.html",
                             "capabilities": cap_specs,
                             "storage": {
                                 "filesMounts": [
-                                    { "mountPoint": "/docs", "subpath": "/docs", "writable": false, "reason": "Read docs" }
+                                    { "mountPoint": "/docs", "subpath": "/docs", "writable": false, "reason": { "en": "Read docs" } }
                                 ]
                             }
                         }
@@ -2070,13 +2070,13 @@ mod tests {
                     "noosalt": {
                         "schemaVersion": 1,
                         "scope": "home",
-                        "displayName": "Workbench",
+                        "displayName": { "en": "Workbench" },
                         "icon": "assets/icon.svg",
                         "entry": "index.html",
                         "provides": [CONTRACT_SURFACE_WORKBENCH],
                         "capabilities": [
-                            { "id": CAP_WM, "reason": "Manage workbench surfaces" },
-                            { "id": CAP_COMPOSITOR, "reason": "Manage compositor layout" }
+                            { "id": CAP_WM, "reason": { "en": "Manage workbench surfaces" } },
+                            { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }
                         ]
                     }
                 })
@@ -2132,14 +2132,14 @@ mod tests {
             "version": "1.0.0",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "Wave4DEphem",
+                "displayName": { "en": "Wave4DEphem" },
                 "icon": "assets/icon.svg",
                 "entry": "index.html",
                 "capabilities": [{ "id": CAP_PUBSUB_EPHEMERAL }],
                 "storage": {
                     "filesMounts": [
-                        { "mountPoint": "/docs", "subpath": "/docs", "writable": true, "reason": "Edit docs" },
-                        { "mountPoint": "/extra", "subpath": "/extra", "writable": true, "reason": "Edit extra" }
+                        { "mountPoint": "/docs", "subpath": "/docs", "writable": true, "reason": { "en": "Edit docs" } },
+                        { "mountPoint": "/extra", "subpath": "/extra", "writable": true, "reason": { "en": "Edit extra" } }
                     ]
                 }
             }
@@ -2334,7 +2334,7 @@ mod tests {
                     "version": "1.0.0",
                     "noosalt": {
                         "schemaVersion": 1,
-                        "displayName": "WatchNoMount",
+                        "displayName": { "en": "WatchNoMount" },
                         "icon": "assets/icon.svg",
                         "entry": "index.html",
                         "capabilities": [{ "id": CAP_PUBSUB_WATCH }]
@@ -2516,7 +2516,7 @@ mod tests {
                 "noosalt": {
                     "schemaVersion": 1,
                     "scope": "home",
-                    "displayName": "Workbench",
+                    "displayName": { "en": "Workbench" },
                     "icon": "assets/icon.svg",
                     "units": [{
                         "id": "main",
@@ -2524,8 +2524,8 @@ mod tests {
                         "entry": "index.html",
                         "provides": [CONTRACT_SURFACE_WORKBENCH],
                         "capabilities": [
-                            { "id": CAP_WM, "reason": "Manage workspace windows" },
-                            { "id": CAP_COMPOSITOR, "reason": "Manage compositor layout" }
+                            { "id": CAP_WM, "reason": { "en": "Manage workspace windows" } },
+                            { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }
                         ]
                     }]
                 }
@@ -2576,7 +2576,7 @@ mod tests {
                 .expect("icon");
             let cap_objs: Vec<Value> = caps
                 .iter()
-                .map(|c| serde_json::json!({ "id": c, "reason": "Child domain access" }))
+                .map(|c| serde_json::json!({ "id": c, "reason": { "en": "Child domain access" } }))
                 .collect();
             backend
                 .write(
@@ -2586,7 +2586,7 @@ mod tests {
                         "version": "1.0.0",
                         "noosalt": {
                             "schemaVersion": 1,
-                            "displayName": app_id,
+                            "displayName": { "en": app_id },
                             "icon": "assets/icon.svg",
                             "entry": "index.html",
                             "capabilities": cap_objs

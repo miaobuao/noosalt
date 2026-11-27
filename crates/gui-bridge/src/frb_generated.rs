@@ -5110,6 +5110,23 @@ impl SseDecode for flutter_rust_bridge::for_generated::anyhow::Error {
     }
 }
 
+impl SseDecode for std::collections::HashMap<String, std::collections::HashMap<String, String>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner =
+            <Vec<(String, std::collections::HashMap<String, String>)>>::sse_decode(deserializer);
+        return inner.into_iter().collect();
+    }
+}
+
+impl SseDecode for std::collections::HashMap<String, String> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <Vec<(String, String)>>::sse_decode(deserializer);
+        return inner.into_iter().collect();
+    }
+}
+
 impl SseDecode
     for StreamSink<
         crate::api::dto::common::WatchBatchDto,
@@ -5803,7 +5820,7 @@ impl SseDecode for crate::api::dto::runtime::LaunchedProcessDto {
         let mut var_kind = <crate::api::dto::runtime::ProcessKindDto>::sse_decode(deserializer);
         let mut var_appId = <String>::sse_decode(deserializer);
         let mut var_sourceSpaceHex = <Option<String>>::sse_decode(deserializer);
-        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_name = <std::collections::HashMap<String, String>>::sse_decode(deserializer);
         let mut var_iconDataUrl = <Option<String>>::sse_decode(deserializer);
         let mut var_scope = <crate::api::dto::runtime::DomainKindDto>::sse_decode(deserializer);
         let mut var_uiKit = <bool>::sse_decode(deserializer);
@@ -6085,6 +6102,32 @@ impl SseDecode for Vec<crate::api::dto::runtime::ProcessSummaryDto> {
     }
 }
 
+impl SseDecode for Vec<(String, std::collections::HashMap<String, String>)> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(
+                <(String, std::collections::HashMap<String, String>)>::sse_decode(deserializer),
+            );
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<(String, String)> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<(String, String)>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::api::dto::services::ServiceEventDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -6345,7 +6388,7 @@ impl SseDecode for crate::api::dto::runtime::OpenHandlerCandidateDto {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_appId = <String>::sse_decode(deserializer);
         let mut var_sourceSpaceHex = <Option<String>>::sse_decode(deserializer);
-        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_name = <std::collections::HashMap<String, String>>::sse_decode(deserializer);
         let mut var_iconDataUrl = <Option<String>>::sse_decode(deserializer);
         let mut var_builtIn = <bool>::sse_decode(deserializer);
         let mut var_handlerId = <String>::sse_decode(deserializer);
@@ -6429,6 +6472,19 @@ impl SseDecode for crate::api::dto::runtime::OpenTargetDto {
             action: var_action,
             writable: var_writable,
         };
+    }
+}
+
+impl SseDecode for Option<std::collections::HashMap<String, String>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<std::collections::HashMap<String, String>>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
     }
 }
 
@@ -6709,12 +6765,13 @@ impl SseDecode for crate::api::dto::runtime::PackageSummaryDto {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_appId = <String>::sse_decode(deserializer);
         let mut var_sourceSpaceHex = <Option<String>>::sse_decode(deserializer);
-        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_name = <std::collections::HashMap<String, String>>::sse_decode(deserializer);
         let mut var_version = <String>::sse_decode(deserializer);
         let mut var_entry = <String>::sse_decode(deserializer);
         let mut var_iconDataUrl = <Option<String>>::sse_decode(deserializer);
         let mut var_scope = <crate::api::dto::runtime::DomainKindDto>::sse_decode(deserializer);
-        let mut var_description = <Option<String>>::sse_decode(deserializer);
+        let mut var_description =
+            <Option<std::collections::HashMap<String, String>>>::sse_decode(deserializer);
         let mut var_uiKit = <bool>::sse_decode(deserializer);
         let mut var_launchType =
             <crate::api::dto::runtime::LaunchTypeDto>::sse_decode(deserializer);
@@ -6732,8 +6789,16 @@ impl SseDecode for crate::api::dto::runtime::PackageSummaryDto {
             <Vec<crate::api::dto::runtime::AppMountSpecDto>>::sse_decode(deserializer);
         let mut var_approvedMounts =
             <Vec<crate::api::dto::runtime::AppMountSpecDto>>::sse_decode(deserializer);
+        let mut var_mountReasons = <std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, String>,
+        >>::sse_decode(deserializer);
         let mut var_requestedCapabilities = <Vec<String>>::sse_decode(deserializer);
         let mut var_approvedCapabilities = <Vec<String>>::sse_decode(deserializer);
+        let mut var_capabilityReasons = <std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, String>,
+        >>::sse_decode(deserializer);
         let mut var_fileHandlers =
             <Vec<crate::api::dto::runtime::FileHandlerDto>>::sse_decode(deserializer);
         let mut var_services =
@@ -6762,8 +6827,10 @@ impl SseDecode for crate::api::dto::runtime::PackageSummaryDto {
             http_hosts: var_httpHosts,
             requested_mounts: var_requestedMounts,
             approved_mounts: var_approvedMounts,
+            mount_reasons: var_mountReasons,
             requested_capabilities: var_requestedCapabilities,
             approved_capabilities: var_approvedCapabilities,
+            capability_reasons: var_capabilityReasons,
             file_handlers: var_fileHandlers,
             services: var_services,
             provides: var_provides,
@@ -6903,7 +6970,7 @@ impl SseDecode for crate::api::dto::runtime::ProcessSummaryDto {
         let mut var_kind = <crate::api::dto::runtime::ProcessKindDto>::sse_decode(deserializer);
         let mut var_appId = <String>::sse_decode(deserializer);
         let mut var_sourceSpaceHex = <Option<String>>::sse_decode(deserializer);
-        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_name = <std::collections::HashMap<String, String>>::sse_decode(deserializer);
         let mut var_spaceHex = <String>::sse_decode(deserializer);
         let mut var_builtIn = <bool>::sse_decode(deserializer);
         let mut var_activeTarget =
@@ -6919,6 +6986,24 @@ impl SseDecode for crate::api::dto::runtime::ProcessSummaryDto {
             built_in: var_builtIn,
             active_target: var_activeTarget,
         };
+    }
+}
+
+impl SseDecode for (String, std::collections::HashMap<String, String>) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_field0 = <String>::sse_decode(deserializer);
+        let mut var_field1 = <std::collections::HashMap<String, String>>::sse_decode(deserializer);
+        return (var_field0, var_field1);
+    }
+}
+
+impl SseDecode for (String, String) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_field0 = <String>::sse_decode(deserializer);
+        let mut var_field1 = <String>::sse_decode(deserializer);
+        return (var_field0, var_field1);
     }
 }
 
@@ -9089,8 +9174,10 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::PackageSummaryD
             self.http_hosts.into_into_dart().into_dart(),
             self.requested_mounts.into_into_dart().into_dart(),
             self.approved_mounts.into_into_dart().into_dart(),
+            self.mount_reasons.into_into_dart().into_dart(),
             self.requested_capabilities.into_into_dart().into_dart(),
             self.approved_capabilities.into_into_dart().into_dart(),
+            self.capability_reasons.into_into_dart().into_dart(),
             self.file_handlers.into_into_dart().into_dart(),
             self.services.into_into_dart().into_dart(),
             self.provides.into_into_dart().into_dart(),
@@ -10159,6 +10246,23 @@ impl SseEncode for flutter_rust_bridge::for_generated::anyhow::Error {
     }
 }
 
+impl SseEncode for std::collections::HashMap<String, std::collections::HashMap<String, String>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Vec<(String, std::collections::HashMap<String, String>)>>::sse_encode(
+            self.into_iter().collect(),
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for std::collections::HashMap<String, String> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Vec<(String, String)>>::sse_encode(self.into_iter().collect(), serializer);
+    }
+}
+
 impl SseEncode
     for StreamSink<
         crate::api::dto::common::WatchBatchDto,
@@ -10782,7 +10886,7 @@ impl SseEncode for crate::api::dto::runtime::LaunchedProcessDto {
         <crate::api::dto::runtime::ProcessKindDto>::sse_encode(self.kind, serializer);
         <String>::sse_encode(self.app_id, serializer);
         <Option<String>>::sse_encode(self.source_space_hex, serializer);
-        <String>::sse_encode(self.name, serializer);
+        <std::collections::HashMap<String, String>>::sse_encode(self.name, serializer);
         <Option<String>>::sse_encode(self.icon_data_url, serializer);
         <crate::api::dto::runtime::DomainKindDto>::sse_encode(self.scope, serializer);
         <bool>::sse_encode(self.ui_kit, serializer);
@@ -10974,6 +11078,26 @@ impl SseEncode for Vec<crate::api::dto::runtime::ProcessSummaryDto> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::dto::runtime::ProcessSummaryDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<(String, std::collections::HashMap<String, String>)> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <(String, std::collections::HashMap<String, String>)>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<(String, String)> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <(String, String)>::sse_encode(item, serializer);
         }
     }
 }
@@ -11186,7 +11310,7 @@ impl SseEncode for crate::api::dto::runtime::OpenHandlerCandidateDto {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.app_id, serializer);
         <Option<String>>::sse_encode(self.source_space_hex, serializer);
-        <String>::sse_encode(self.name, serializer);
+        <std::collections::HashMap<String, String>>::sse_encode(self.name, serializer);
         <Option<String>>::sse_encode(self.icon_data_url, serializer);
         <bool>::sse_encode(self.built_in, serializer);
         <String>::sse_encode(self.handler_id, serializer);
@@ -11247,6 +11371,16 @@ impl SseEncode for crate::api::dto::runtime::OpenTargetDto {
         <String>::sse_encode(self.mime, serializer);
         <String>::sse_encode(self.action, serializer);
         <bool>::sse_encode(self.writable, serializer);
+    }
+}
+
+impl SseEncode for Option<std::collections::HashMap<String, String>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <std::collections::HashMap<String, String>>::sse_encode(value, serializer);
+        }
     }
 }
 
@@ -11487,12 +11621,15 @@ impl SseEncode for crate::api::dto::runtime::PackageSummaryDto {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.app_id, serializer);
         <Option<String>>::sse_encode(self.source_space_hex, serializer);
-        <String>::sse_encode(self.name, serializer);
+        <std::collections::HashMap<String, String>>::sse_encode(self.name, serializer);
         <String>::sse_encode(self.version, serializer);
         <String>::sse_encode(self.entry, serializer);
         <Option<String>>::sse_encode(self.icon_data_url, serializer);
         <crate::api::dto::runtime::DomainKindDto>::sse_encode(self.scope, serializer);
-        <Option<String>>::sse_encode(self.description, serializer);
+        <Option<std::collections::HashMap<String, String>>>::sse_encode(
+            self.description,
+            serializer,
+        );
         <bool>::sse_encode(self.ui_kit, serializer);
         <crate::api::dto::runtime::LaunchTypeDto>::sse_encode(self.launch_type, serializer);
         <bool>::sse_encode(self.built_in, serializer);
@@ -11517,8 +11654,16 @@ impl SseEncode for crate::api::dto::runtime::PackageSummaryDto {
             self.approved_mounts,
             serializer,
         );
+        <std::collections::HashMap<String, std::collections::HashMap<String, String>>>::sse_encode(
+            self.mount_reasons,
+            serializer,
+        );
         <Vec<String>>::sse_encode(self.requested_capabilities, serializer);
         <Vec<String>>::sse_encode(self.approved_capabilities, serializer);
+        <std::collections::HashMap<String, std::collections::HashMap<String, String>>>::sse_encode(
+            self.capability_reasons,
+            serializer,
+        );
         <Vec<crate::api::dto::runtime::FileHandlerDto>>::sse_encode(self.file_handlers, serializer);
         <Vec<crate::api::dto::runtime::ServiceSpecDto>>::sse_encode(self.services, serializer);
         <Vec<String>>::sse_encode(self.provides, serializer);
@@ -11619,13 +11764,29 @@ impl SseEncode for crate::api::dto::runtime::ProcessSummaryDto {
         <crate::api::dto::runtime::ProcessKindDto>::sse_encode(self.kind, serializer);
         <String>::sse_encode(self.app_id, serializer);
         <Option<String>>::sse_encode(self.source_space_hex, serializer);
-        <String>::sse_encode(self.name, serializer);
+        <std::collections::HashMap<String, String>>::sse_encode(self.name, serializer);
         <String>::sse_encode(self.space_hex, serializer);
         <bool>::sse_encode(self.built_in, serializer);
         <Option<crate::api::dto::runtime::OpenTargetDto>>::sse_encode(
             self.active_target,
             serializer,
         );
+    }
+}
+
+impl SseEncode for (String, std::collections::HashMap<String, String>) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.0, serializer);
+        <std::collections::HashMap<String, String>>::sse_encode(self.1, serializer);
+    }
+}
+
+impl SseEncode for (String, String) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.0, serializer);
+        <String>::sse_encode(self.1, serializer);
     }
 }
 

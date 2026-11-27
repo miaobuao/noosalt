@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../../../l10n/app_localizations.dart';
 import '../../../rust/api/dto.dart';
+import '../../localized_text.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/workspace_primitives.dart';
 
@@ -199,7 +200,13 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;
+    final locale = Localizations.localeOf(context);
     final isUpdate = widget.isUpdate;
+    final resolvedPkgName = resolveLocalizedText(
+      widget.summary.name,
+      locale,
+      fallback: widget.summary.appId,
+    );
 
     return Dialog(
       key: const ValueKey('pkg_approval_dialog'),
@@ -267,7 +274,7 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            widget.summary.name,
+                            resolvedPkgName,
                             style: TextStyle(
                               fontWeight: FontWeight.w700,
                               fontSize: 16,
@@ -390,14 +397,26 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                                 color: cs.onSurface,
                               ),
                             ),
-                            subtitle: Text(
-                              widget.summary.requestedMounts[i].writable
-                                  ? l10n.writableMount
-                                  : l10n.readOnlyMount,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: cs.onSurfaceVariant,
-                              ),
+                            subtitle: Builder(
+                              builder: (_) {
+                                final m = widget.summary.requestedMounts[i];
+                                final accessLabel = m.writable
+                                    ? l10n.writableMount
+                                    : l10n.readOnlyMount;
+                                final reasonText = resolveLocalizedText(
+                                  widget.summary.mountReasons[m.mountPoint],
+                                  locale,
+                                );
+                                return Text(
+                                  reasonText.isNotEmpty
+                                      ? '$accessLabel · $reasonText'
+                                      : accessLabel,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                );
+                              },
                             ),
                           ),
                       ],
@@ -450,6 +469,22 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                                 color: cs.onSurface,
                               ),
                             ),
+                            subtitle: () {
+                              final capId =
+                                  widget.summary.requestedCapabilities[i];
+                              final reasonText = resolveLocalizedText(
+                                widget.summary.capabilityReasons[capId],
+                                locale,
+                              );
+                              if (reasonText.isEmpty) return null;
+                              return Text(
+                                reasonText,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              );
+                            }(),
                           ),
                       ],
                     ),

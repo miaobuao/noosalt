@@ -1,10 +1,12 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import type {
-  HostSecurityAction,
-  InstanceRecord,
-  PackageSummary,
-  SpaceStatusSummary,
+import {
+  resolveLocalizedText,
+  type HostSecurityAction,
+  type InstanceRecord,
+  type PackageSummary,
+  type SpaceStatusSummary,
 } from "@noosalt/sdk";
+import { useLocale } from "@noosalt/sdk-solid";
 import {
   AppIcon,
   LayoutGridIcon,
@@ -70,6 +72,7 @@ function instancePinSpec(inst: InstanceRecord): DockPinSpec {
  * Bottom: Global Pinned Pane toggle & Host Security actions.
  */
 export function AppDock(props: AppDockProps) {
+  const locale = useLocale();
   const [menuTarget, setMenuTarget] = createSignal<DockMenuTarget | null>(null);
   const [menuY, setMenuY] = createSignal(16);
 
@@ -159,7 +162,9 @@ export function AppDock(props: AppDockProps) {
 
   function labelForPin(pin: DockPinSpec): string {
     const pkg = packageLookup().get(pin.appId);
-    const appName = pkg?.name ?? pin.appId.split(".").pop() ?? pin.appId;
+    const appName = pkg
+      ? resolveLocalizedText(pkg.name, locale(), pin.appId)
+      : (pin.appId.split(".").pop() ?? pin.appId);
     if (!pin.spaceHex) return appName;
     const space = props.spacesByHex.get(pin.spaceHex);
     return space ? `${appName} · ${space.name}` : appName;
@@ -297,7 +302,9 @@ export function AppDock(props: AppDockProps) {
                   ? props.spacesByHex.get(inst.domainId.toLowerCase())
                   : undefined;
               const label = () => {
-                const base = inst.activeTarget?.name ?? inst.name;
+                const base =
+                  inst.activeTarget?.name ??
+                  resolveLocalizedText(inst.name, locale(), inst.appId);
                 const sp = space();
                 return sp ? `${base} · ${sp.name}` : base;
               };

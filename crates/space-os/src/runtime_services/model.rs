@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
 
 use super::error::ClientError;
@@ -542,12 +543,12 @@ pub enum PackageAvailabilityKind {
 pub struct PackageSummaryInfo {
     pub app_id: String,
     pub source_space_hex: Option<String>,
-    pub name: String,
+    pub name: BTreeMap<String, String>,
     pub version: String,
     pub entry: String,
     pub icon_data_url: Option<String>,
     pub scope: DomainKindInfo,
-    pub description: Option<String>,
+    pub description: Option<BTreeMap<String, String>>,
     pub ui_kit: bool,
     pub launch_type: LaunchTypeKind,
     pub built_in: bool,
@@ -560,8 +561,10 @@ pub struct PackageSummaryInfo {
     pub http_hosts: Vec<String>,
     pub requested_mounts: Vec<AppMountSpec>,
     pub approved_mounts: Vec<AppMountSpec>,
+    pub mount_reasons: BTreeMap<String, BTreeMap<String, String>>,
     pub requested_capabilities: Vec<String>,
     pub approved_capabilities: Vec<String>,
+    pub capability_reasons: BTreeMap<String, BTreeMap<String, String>>,
     pub file_handlers: Vec<FileHandlerInfo>,
     pub services: Vec<ServiceSpecInfo>,
     pub provides: Vec<String>,
@@ -586,7 +589,7 @@ pub struct ProcessSummaryInfo {
     pub kind: ProcessKindInfo,
     pub app_id: String,
     pub source_space_hex: Option<String>,
-    pub name: String,
+    pub name: BTreeMap<String, String>,
     pub space_hex: String,
     pub built_in: bool,
     pub active_target: Option<OpenTargetInfo>,
@@ -606,7 +609,7 @@ pub struct LaunchedProcessInfo {
     pub kind: ProcessKindInfo,
     pub app_id: String,
     pub source_space_hex: Option<String>,
-    pub name: String,
+    pub name: BTreeMap<String, String>,
     pub icon_data_url: Option<String>,
     pub scope: DomainKindInfo,
     pub ui_kit: bool,
@@ -662,7 +665,7 @@ pub enum OpenHandlerMatchTierKind {
 pub struct OpenHandlerCandidateInfo {
     pub app_id: String,
     pub source_space_hex: Option<String>,
-    pub name: String,
+    pub name: BTreeMap<String, String>,
     pub icon_data_url: Option<String>,
     pub built_in: bool,
     pub handler_id: String,

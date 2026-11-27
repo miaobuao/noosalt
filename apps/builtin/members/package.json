@@ -6,7 +6,14 @@
   "type": "module",
   "noosalt": {
     "schemaVersion": 1,
-    "displayName": "Members",
+    "displayName": {
+      "en": "Members",
+      "zh": "成员"
+    },
+    "description": {
+      "en": "View Space members and request one-time invitations via host confirmation",
+      "zh": "查看空间成员并通过宿主确认签发一次性邀请"
+    },
     "icon": "assets/icon.svg",
     "scope": "home",
     "units": [
@@ -19,14 +26,20 @@
         "capabilities": [
           {
             "id": "com.noosalt.spaces@1:read",
-            "reason": "List joined collaborative Spaces to manage members and invitations"
+            "reason": {
+              "en": "List joined collaborative Spaces to manage members and invitations",
+              "zh": "列出已加入的协作空间以管理成员和邀请"
+            }
           },
           {
             "id": "com.noosalt.members@1:read"
           },
           {
             "id": "com.noosalt.members@1:manage",
-            "reason": "Create invitations and revoke member access grants"
+            "reason": {
+              "en": "Create invitations and revoke member access grants",
+              "zh": "创建空间邀请并撤销成员访问授权"
+            }
           }
         ]
       }

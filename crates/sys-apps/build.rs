@@ -313,6 +313,51 @@ fn is_valid_reverse_dns_id(id: &str) -> bool {
     count >= 2
 }
 
+fn is_valid_bcp47_key(tag: &str) -> bool {
+    if tag.is_empty() || tag.len() > 35 || tag.trim() != tag {
+        return false;
+    }
+    let parts: Vec<&str> = tag.split('-').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return false;
+    }
+    let primary = parts[0];
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    parts[1..]
+        .iter()
+        .all(|sub| !sub.is_empty() && sub.len() <= 8 && sub.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn validate_localized_text(val: &JsonValue, field: &str, manifest_path: &Path) {
+    let map = match val {
+        JsonValue::Object(m) if !m.is_empty() => m,
+        other => panic!(
+            "invalid package.json {}: {field} must be a non-empty BCP-47 locale map object, got {:?}",
+            manifest_path.display(),
+            other
+        ),
+    };
+    for (k, v) in map {
+        if !is_valid_bcp47_key(k) {
+            panic!(
+                "invalid package.json {}: {field} has invalid BCP-47 key {:?}",
+                manifest_path.display(),
+                k
+            );
+        }
+        match v {
+            JsonValue::Str(s) if !s.trim().is_empty() => {}
+            other => panic!(
+                "invalid package.json {}: {field}.{k} must be a non-empty string, got {:?}",
+                manifest_path.display(),
+                other
+            ),
+        }
+    }
+}
+
 fn validate_safe_rel_entry(entry: &str, manifest_path: &Path) -> PathBuf {
     if entry.is_empty() || entry.starts_with('/') || entry.starts_with('\\') {
         panic!(
@@ -414,6 +459,17 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
         );
     }
 
+    match noosalt_obj.get("displayName") {
+        Some(v) => validate_localized_text(v, "noosalt.displayName", &manifest_path),
+        None => panic!(
+            "invalid package.json {}: missing required noosalt.displayName locale map",
+            manifest_path.display()
+        ),
+    }
+    if let Some(desc) = noosalt_obj.get("description") {
+        validate_localized_text(desc, "noosalt.description", &manifest_path);
+    }
+
     let icon_rel = match noosalt_obj.get("icon") {
         Some(JsonValue::Str(s)) => validate_safe_rel_entry(s, &manifest_path),
         other => panic!(
@@ -467,6 +523,68 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
                     manifest_path.display(),
                     other
                 ),
+            }
+            if let Some(JsonValue::Array(caps)) = unit_obj.get("capabilities") {
+                for (cidx, cap) in caps.iter().enumerate() {
+                    if let JsonValue::Object(cap_obj) = cap
+                        && let Some(reason) = cap_obj.get("reason")
+                    {
+                        validate_localized_text(
+                            reason,
+                            &format!("noosalt.units[{idx}].capabilities[{cidx}].reason"),
+                            &manifest_path,
+                        );
+                    }
+                }
+            }
+            if let Some(JsonValue::Object(storage)) = unit_obj.get("storage") {
+                for key in ["domainData", "sharedVar"] {
+                    if let Some(JsonValue::Object(spec)) = storage.get(key)
+                        && let Some(reason) = spec.get("reason")
+                    {
+                        validate_localized_text(
+                            reason,
+                            &format!("noosalt.units[{idx}].storage.{key}.reason"),
+                            &manifest_path,
+                        );
+                    }
+                }
+                for key in ["filesMounts", "contextMounts"] {
+                    if let Some(JsonValue::Array(arr)) = storage.get(key) {
+                        for (midx, m) in arr.iter().enumerate() {
+                            if let JsonValue::Object(m_obj) = m {
+                                match m_obj.get("reason") {
+                                    Some(r) => validate_localized_text(
+                                        r,
+                                        &format!("noosalt.units[{idx}].storage.{key}[{midx}].reason"),
+                                        &manifest_path,
+                                    ),
+                                    None => panic!(
+                                        "invalid package.json {}: missing noosalt.units[{idx}].storage.{key}[{midx}].reason",
+                                        manifest_path.display()
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(JsonValue::Array(actions)) = unit_obj.get("actions") {
+                for (aidx, act) in actions.iter().enumerate() {
+                    if let JsonValue::Object(act_obj) = act {
+                        match act_obj.get("description") {
+                            Some(d) => validate_localized_text(
+                                d,
+                                &format!("noosalt.units[{idx}].actions[{aidx}].description"),
+                                &manifest_path,
+                            ),
+                            None => panic!(
+                                "invalid package.json {}: missing noosalt.units[{idx}].actions[{aidx}].description",
+                                manifest_path.display()
+                            ),
+                        }
+                    }
+                }
             }
         }
     }

@@ -621,6 +621,21 @@ fn unmap_package_availability(a: PackageAvailabilityKind) -> PackageAvailability
 }
 
 fn map_package_summary(p: PackageSummary) -> PackageSummaryInfo {
+    let mut mount_reasons = BTreeMap::new();
+    let requested_mounts = p
+        .requested_mounts
+        .into_iter()
+        .map(|m| {
+            if let Some(reason) = m.reason {
+                mount_reasons.insert(m.mount_point.clone(), reason);
+            }
+            AppMountSpec {
+                mount_point: m.mount_point,
+                space_subpath: m.space_subpath,
+                writable: m.writable,
+            }
+        })
+        .collect();
     PackageSummaryInfo {
         app_id: p.app_id,
         source_space_hex: p.source_space_hex,
@@ -640,15 +655,7 @@ fn map_package_summary(p: PackageSummary) -> PackageSummaryInfo {
         source_hash_hex: p.source_hash_hex,
         permission_set_hash_hex: p.permission_set_hash_hex,
         http_hosts: p.http_hosts,
-        requested_mounts: p
-            .requested_mounts
-            .into_iter()
-            .map(|m| AppMountSpec {
-                mount_point: m.mount_point,
-                space_subpath: m.space_subpath,
-                writable: m.writable,
-            })
-            .collect(),
+        requested_mounts,
         approved_mounts: p
             .approved_mounts
             .into_iter()
@@ -658,8 +665,10 @@ fn map_package_summary(p: PackageSummary) -> PackageSummaryInfo {
                 writable: m.writable,
             })
             .collect(),
+        mount_reasons,
         requested_capabilities: p.requested_capabilities,
         approved_capabilities: p.approved_capabilities,
+        capability_reasons: p.capability_reasons,
         file_handlers: p
             .file_handlers
             .into_iter()

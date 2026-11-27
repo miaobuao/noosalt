@@ -6,7 +6,14 @@
   "type": "module",
   "noosalt": {
     "schemaVersion": 1,
-    "displayName": "Chat",
+    "displayName": {
+      "en": "Chat",
+      "zh": "聊天"
+    },
+    "description": {
+      "en": "Space channels, end-to-end encrypted private conversations, and real-time member presence",
+      "zh": "空间频道、端到端加密私密会话与实时协作白板"
+    },
     "icon": "assets/icon.svg",
     "scope": "home",
     "units": [
@@ -19,11 +26,17 @@
         "capabilities": [
           {
             "id": "com.noosalt.spaces@1:read",
-            "reason": "List joined Spaces in the unified Chat sidebar"
+            "reason": {
+              "en": "List joined Spaces in the unified Chat sidebar",
+              "zh": "在统一聊天侧边栏中列出已加入的空间"
+            }
           },
           {
             "id": "com.noosalt.spaces@1:mount_own_data",
-            "reason": "Access encrypted Chat channels and history across your joined Spaces"
+            "reason": {
+              "en": "Access encrypted Chat channels and history across your joined Spaces",
+              "zh": "访问已加入空间中的加密频道与消息历史"
+            }
           },
           {
             "id": "com.noosalt.domains@1:read",
@@ -32,7 +45,10 @@
           {
             "id": "com.noosalt.domains@1:manage",
             "scope": "app",
-            "reason": "Create and manage private encrypted chat channel subdomains"
+            "reason": {
+              "en": "Create and manage private encrypted chat channel subdomains",
+              "zh": "创建并管理端到端加密私聊与私密群组子域"
+            }
           },
           {
             "id": "com.noosalt.pubsub@1:watch"
@@ -51,7 +67,10 @@
           },
           {
             "id": "com.noosalt.media@1:microphone",
-            "reason": "Record voice messages saved as WAV attachments"
+            "reason": {
+              "en": "Record voice messages saved as WAV attachments",
+              "zh": "录制并发送 WAV 语音消息"
+            }
           }
         ]
       }

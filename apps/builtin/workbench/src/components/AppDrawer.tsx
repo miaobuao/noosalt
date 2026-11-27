@@ -1,10 +1,13 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import type {
-  HostSecurityAction,
-  InstanceRecord,
-  PackageSummary,
-  SpaceStatusSummary,
+import {
+  allLocalizedTextValues,
+  resolveLocalizedText,
+  type HostSecurityAction,
+  type InstanceRecord,
+  type PackageSummary,
+  type SpaceStatusSummary,
 } from "@noosalt/sdk";
+import { useLocale } from "@noosalt/sdk-solid";
 import {
   AppIcon,
   ChevronDownIcon,
@@ -67,6 +70,7 @@ function isLaunchableSpaceApp(pkg: PackageSummary, space: SpaceStatusSummary): b
  * Groups apps strictly by execution context: System & Global first, then one section per joined Space.
  */
 export function AppDrawer(props: AppDrawerProps) {
+  const locale = useLocale();
   const [query, setQuery] = createSignal("");
   const [contextFilter, setContextFilter] = createSignal<ContextFilter>("all");
   const [collapsedSpaces, setCollapsedSpaces] = createSignal<Set<string>>(new Set());
@@ -113,7 +117,7 @@ export function AppDrawer(props: AppDrawerProps) {
     return props.globalApps.filter(
       (app) =>
         matchFuzzyFields(q, [
-          { text: app.name, weight: 20 },
+          ...allLocalizedTextValues(app.name).map((text) => ({ text, weight: 20 })),
           { text: app.appId, weight: 5 },
           { text: props.dict.systemGlobalGroup, weight: 0 },
         ]) !== null,
@@ -149,7 +153,7 @@ export function AppDrawer(props: AppDrawerProps) {
         ? rawApps.filter(
             (app) =>
               matchFuzzyFields(q, [
-                { text: app.name, weight: 20 },
+                ...allLocalizedTextValues(app.name).map((text) => ({ text, weight: 20 })),
                 { text: space.name, weight: 12 },
                 { text: app.appId, weight: 4 },
               ]) !== null,
@@ -256,7 +260,7 @@ export function AppDrawer(props: AppDrawerProps) {
             </Show>
           </span>
           <span class="w-full truncate text-[11.5px] font-medium text-[var(--ns-ink)]">
-            {app.name}
+            {resolveLocalizedText(app.name, locale(), app.appId)}
           </span>
         </button>
 
@@ -405,7 +409,8 @@ export function AppDrawer(props: AppDrawerProps) {
                       >
                         <AppIcon appId={inst.appId} iconDataUrl={inst.iconDataUrl} size={15} />
                         <span class="max-w-[110px] truncate">
-                          {inst.activeTarget?.name ?? inst.name}
+                          {inst.activeTarget?.name ??
+                            resolveLocalizedText(inst.name, locale(), inst.appId)}
                         </span>
                         <Show when={sp()}>
                           {(s) => (

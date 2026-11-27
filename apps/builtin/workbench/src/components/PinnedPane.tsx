@@ -1,5 +1,10 @@
 import { For, Show, createSignal, onCleanup } from "solid-js";
-import type { InstanceRecord, SpaceStatusSummary } from "@noosalt/sdk";
+import {
+  resolveLocalizedText,
+  type InstanceRecord,
+  type SpaceStatusSummary,
+} from "@noosalt/sdk";
+import { useLocale } from "@noosalt/sdk-solid";
 import {
   AppIcon,
   PanelRightCloseIcon,
@@ -34,6 +39,7 @@ export interface PinnedPaneProps {
 const TAB_BAR_HEIGHT = 34;
 
 export function PinnedPane(props: PinnedPaneProps) {
+  const locale = useLocale();
   const [draggingDivider, setDraggingDivider] = createSignal(false);
   let activeCleanupDrag: (() => void) | null = null;
 
@@ -54,7 +60,10 @@ export function PinnedPane(props: PinnedPaneProps) {
   function labelFor(surfaceId: SurfaceId): string {
     const inst = props.instancesBySurface.get(surfaceId);
     if (!inst) return surfaceId;
-    return inst.activeTarget?.name ?? inst.name;
+    return (
+      inst.activeTarget?.name ??
+      resolveLocalizedText(inst.name, locale(), inst.appId)
+    );
   }
 
   function startResize(ev: PointerEvent) {

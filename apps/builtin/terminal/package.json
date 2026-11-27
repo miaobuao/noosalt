@@ -6,7 +6,14 @@
   "type": "module",
   "noosalt": {
     "schemaVersion": 1,
-    "displayName": "Terminal",
+    "displayName": {
+      "en": "Terminal",
+      "zh": "终端"
+    },
+    "description": {
+      "en": "Sandboxed shell terminal bound to Space VFS mounts",
+      "zh": "绑定空间文件系统挂载的沙箱命令行终端"
+    },
     "icon": "assets/icon.svg",
     "scope": "home",
     "units": [
@@ -19,15 +26,24 @@
         "capabilities": [
           {
             "id": "com.noosalt.shell@1",
-            "reason": "Execute interactive sandboxed shell commands across mounted Space volumes"
+            "reason": {
+              "en": "Execute interactive sandboxed shell commands across mounted Space volumes",
+              "zh": "在已挂载的空间卷中执行交互式沙箱命令"
+            }
           },
           {
             "id": "com.noosalt.spaces@1:read",
-            "reason": "List joined Spaces for quick volume navigation"
+            "reason": {
+              "en": "List joined Spaces for quick volume navigation",
+              "zh": "列出已加入的空间以快速切换目录"
+            }
           },
           {
             "id": "com.noosalt.spaces@1:mount_files",
-            "reason": "Mount joined Space file volumes under /spaces/<spaceHex>"
+            "reason": {
+              "en": "Mount joined Space file volumes under /spaces/<spaceHex>",
+              "zh": "将已加入空间的文件卷挂载到 /spaces/<spaceHex>"
+            }
           }
         ]
       }

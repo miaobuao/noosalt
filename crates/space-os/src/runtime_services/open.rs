@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use super::bindings::{BindingEntry, BindingMatchKind, BindingScope};
 use super::content_type::ContentTypeInfo;
-use super::manifest::{CONTRACT_SURFACE_WORKBENCH, FileHandlerSpec};
+use super::manifest::{
+    CONTRACT_SURFACE_WORKBENCH, FileHandlerSpec, LocalizedText, resolve_localized_text,
+};
 use super::package::PackageSummary;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -17,7 +19,7 @@ pub struct OpenHandlerCandidate {
     pub app_id: String,
     #[serde(default)]
     pub source_space_hex: Option<String>,
-    pub name: String,
+    pub name: LocalizedText,
     pub icon_data_url: Option<String>,
     pub built_in: bool,
     pub handler_id: String,
@@ -168,7 +170,9 @@ pub fn resolve_open_candidates(
     candidates.sort_by(|a, b| {
         a.tier
             .cmp(&b.tier)
-            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| {
+                resolve_localized_text(&a.name, "en").cmp(resolve_localized_text(&b.name, "en"))
+            })
             .then_with(|| a.app_id.cmp(&b.app_id))
             .then_with(|| a.source_space_hex.cmp(&b.source_space_hex))
     });

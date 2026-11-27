@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import '../bridge/web_shell_service.dart';
 import '../rust/api/dto.dart';
 import '../state/workspace_controller.dart';
+import '../ui/localized_text.dart';
 import '../ui/screens/app_modals.dart';
 import '../ui/screens/file_import.dart';
 import 'host_http_proxy.dart';
@@ -802,8 +803,10 @@ class HostRpcDispatcher {
     'httpHosts': p.httpHosts,
     'requestedMounts': p.requestedMounts.map(_mountSpecToMap).toList(),
     'approvedMounts': p.approvedMounts.map(_mountSpecToMap).toList(),
+    'mountReasons': p.mountReasons,
     'requestedCapabilities': p.requestedCapabilities,
     'approvedCapabilities': p.approvedCapabilities,
+    'capabilityReasons': p.capabilityReasons,
     'fileHandlers': p.fileHandlers
         .map(
           (h) => <String, Object?>{
@@ -960,6 +963,11 @@ class HostRpcDispatcher {
     return _authorizeHttpTarget(pid, targetApp, uri, isRedirect: isRedirect);
   }
 
+  String _resolveAppLabel(Map<String, String> localizedName, String appId) {
+    final localeTag = _env['locale']?.toString() ?? 'en';
+    return resolveLocalizedTextTag(localizedName, localeTag, fallback: appId);
+  }
+
   Future<HostHttpTargetDecision> _authorizeHttpTarget(
     BigInt pid,
     LaunchedProcessDto targetApp,
@@ -993,7 +1001,7 @@ class HostRpcDispatcher {
         final reqPort = decision.port ?? port;
         final reqScheme = decision.scheme ?? uri.scheme.toLowerCase();
         final choice = await uiDelegate.showHttpHostApproval(
-          appName: targetApp.name,
+          appName: _resolveAppLabel(targetApp.name, targetApp.appId),
           scheme: reqScheme,
           host: reqHost,
           port: reqPort,
@@ -1251,7 +1259,9 @@ class HostRpcDispatcher {
           _setFocus(_DesktopFocus(desk.pid));
         } else if (nextPid != null && _children.containsKey(nextPid)) {
           final child = _children[nextPid]!.process;
-          final title = _optionalTrimmedString(params['title']) ?? child.name;
+          final title =
+              _optionalTrimmedString(params['title']) ??
+              _resolveAppLabel(child.name, child.appId);
           final subtitle = _optionalTrimmedString(params['subtitle']);
           _setFocus(
             _ChildWindowFocus(
@@ -1282,7 +1292,7 @@ class HostRpcDispatcher {
         final spec = await uiDelegate.showDynamicMountGrant(
           appName: (appName != null && appName.isNotEmpty)
               ? appName
-              : child.name,
+              : _resolveAppLabel(child.name, child.appId),
           mountPoint: mp,
           spaceSubpath: sub,
           writable: writable,
@@ -1684,7 +1694,7 @@ class HostRpcDispatcher {
         final sub = params['spaceSubpath']?.toString() ?? '/';
         final writable = params['writable'] == true;
         final spec = await uiDelegate.showDynamicMountGrant(
-          appName: targetApp.name,
+          appName: _resolveAppLabel(targetApp.name, targetApp.appId),
           mountPoint: mp,
           spaceSubpath: sub,
           writable: writable,
@@ -1742,7 +1752,7 @@ class HostRpcDispatcher {
         final reqSub = params['spaceSubpath']?.toString().trim() ?? '/';
         final reqWritable = params['writable'] == true;
         final approved = await requester(
-          appName: targetApp.name,
+          appName: _resolveAppLabel(targetApp.name, targetApp.appId),
           spaceHex: reqSpaceHex,
           mountPoint: reqMp,
           spaceSubpath: reqSub.isEmpty ? '/' : reqSub,

@@ -68,6 +68,132 @@ pub const MAX_SERVICE_IDLE_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_SERVICE_IDLE_TIMEOUT_SECS: u64 = 60;
 pub const MAX_ONESHOT_DURATION_SECS: u64 = 120;
 
+/// Canonical locale map for all user-facing manifest strings (`Record<Bcp47Locale, string>`).
+/// Strictly non-empty with validated BCP-47 keys and non-empty trimmed values.
+pub type LocalizedText = BTreeMap<String, String>;
+
+const MAX_LOCALIZED_TEXT_LEN: usize = 512;
+const MAX_BCP47_TAG_LEN: usize = 35;
+
+/// Validates and canonically formats a BCP-47 locale tag (`en`, `zh`, `zh-CN`, `zh-Hans`, etc.).
+pub fn canonicalize_bcp47_tag(raw: &str) -> Result<String, VfsError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw || trimmed.len() > MAX_BCP47_TAG_LEN {
+        return Err(VfsError::InvalidInput(format!(
+            "invalid BCP-47 locale key '{raw}'"
+        )));
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return Err(VfsError::InvalidInput(format!(
+            "invalid BCP-47 locale key '{raw}'"
+        )));
+    }
+    let primary = parts[0];
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(VfsError::InvalidInput(format!(
+            "invalid BCP-47 primary language subtag '{primary}' in '{raw}'"
+        )));
+    }
+    let mut normalized = Vec::with_capacity(parts.len());
+    normalized.push(primary.to_ascii_lowercase());
+    for (idx, sub) in parts.iter().enumerate().skip(1) {
+        if sub.is_empty() || sub.len() > 8 || !sub.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(VfsError::InvalidInput(format!(
+                "invalid BCP-47 subtag '{sub}' in '{raw}'"
+            )));
+        }
+        if idx == 1 && sub.len() == 4 && sub.bytes().all(|b| b.is_ascii_alphabetic()) {
+            // ISO 15924 script subtag -> TitleCase (e.g. Hans, Hant)
+            let mut chars = sub.chars();
+            let mut title = String::with_capacity(4);
+            if let Some(first) = chars.next() {
+                title.push(first.to_ascii_uppercase());
+                for ch in chars {
+                    title.push(ch.to_ascii_lowercase());
+                }
+            }
+            normalized.push(title);
+        } else if sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()) {
+            // ISO 3166-1 region subtag -> UPPERCASE (e.g. CN, US)
+            normalized.push(sub.to_ascii_uppercase());
+        } else {
+            normalized.push(sub.to_ascii_lowercase());
+        }
+    }
+    Ok(normalized.join("-"))
+}
+
+pub fn validate_and_normalize_localized_text(
+    raw: LocalizedText,
+    field_name: &str,
+) -> Result<LocalizedText, VfsError> {
+    if raw.is_empty() {
+        return Err(VfsError::InvalidInput(format!(
+            "{field_name} must be a non-empty locale map"
+        )));
+    }
+    let mut normalized = LocalizedText::new();
+    for (raw_key, raw_val) in raw {
+        let key = canonicalize_bcp47_tag(&raw_key)?;
+        let val = raw_val.trim();
+        if val.is_empty() || val.len() > MAX_LOCALIZED_TEXT_LEN {
+            return Err(VfsError::InvalidInput(format!(
+                "{field_name}.{key} must be 1..={MAX_LOCALIZED_TEXT_LEN} non-empty characters"
+            )));
+        }
+        if val
+            .bytes()
+            .any(|b| (b < 0x20 && b != b'\n') || b == 0x7f)
+        {
+            return Err(VfsError::InvalidInput(format!(
+                "{field_name}.{key} contains disallowed control characters"
+            )));
+        }
+        if normalized.insert(key.clone(), val.to_owned()).is_some() {
+            return Err(VfsError::InvalidInput(format!(
+                "{field_name} contains duplicate locale key '{key}'"
+            )));
+        }
+    }
+    Ok(normalized)
+}
+
+/// Deterministically resolves a `LocalizedText` map for the requested BCP-47 locale:
+/// exact match -> progressively drop trailing subtags (`zh-Hans-CN` -> `zh-Hans` -> `zh`)
+/// -> `en` -> first `en-*` -> first sorted key.
+pub fn resolve_localized_text<'a>(map: &'a LocalizedText, locale: &str) -> &'a str {
+    let cleaned = locale.trim().replace('_', "-");
+    if !cleaned.is_empty() {
+        let mut candidate = canonicalize_bcp47_tag(&cleaned).unwrap_or(cleaned);
+        loop {
+            if let Some(val) = map.get(&candidate) {
+                return val.as_str();
+            }
+            if let Some((_, val)) = map
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&candidate))
+            {
+                return val.as_str();
+            }
+            match candidate.rsplit_once('-') {
+                Some((parent, _)) => candidate = parent.to_owned(),
+                None => break,
+            }
+        }
+    }
+    if let Some(val) = map.get("en") {
+        return val.as_str();
+    }
+    if let Some((_, val)) = map
+        .iter()
+        .find(|(k, _)| k.to_ascii_lowercase().starts_with("en-"))
+    {
+        return val.as_str();
+    }
+    map.values().next().map_or("", String::as_str)
+}
+
 const MAX_EVENT_TOPIC_LEN: usize = 128;
 const MAX_PACKAGE_ID_LEN: usize = 128;
 const RESERVED_APP_PREFIXES: &[&str] = &[
@@ -525,7 +651,7 @@ pub enum ActionEffect {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ActionSpec {
     pub id: String,
-    pub description: String,
+    pub description: LocalizedText,
     pub mode: ActionMode,
     #[serde(default)]
     pub effect: ActionEffect,
@@ -571,7 +697,7 @@ pub struct DomainDataStorageSpec {
     #[serde(default = "default_true")]
     pub writable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<LocalizedText>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -580,7 +706,7 @@ pub struct SharedVarStorageSpec {
     #[serde(default = "default_true")]
     pub writable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<LocalizedText>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -592,7 +718,7 @@ pub struct FilesMountRequest {
     pub subpath: String,
     #[serde(default)]
     pub writable: bool,
-    pub reason: String,
+    pub reason: LocalizedText,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -602,7 +728,7 @@ pub struct ContextMountRequest {
     pub subpath: String,
     #[serde(default)]
     pub writable: bool,
-    pub reason: String,
+    pub reason: LocalizedText,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -623,7 +749,7 @@ pub struct UnitStorageSpec {
 pub struct CapabilityGrantSpec {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<LocalizedText>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -636,7 +762,7 @@ pub struct RequestedMount {
     pub space_subpath: String,
     pub writable: bool,
     #[serde(default)]
-    pub reason: Option<String>,
+    pub reason: Option<LocalizedText>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -755,8 +881,6 @@ pub struct AppBuildSpec {
 struct RawPackageJson {
     name: String,
     version: String,
-    #[serde(default)]
-    description: Option<String>,
     noosalt: RawNoosaltBlock,
 }
 
@@ -801,7 +925,9 @@ struct RawUnitSpec {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawNoosaltBlock {
     schema_version: SchemaVersionV1,
-    display_name: String,
+    display_name: LocalizedText,
+    #[serde(default)]
+    description: Option<LocalizedText>,
     icon: String,
     #[serde(default)]
     scope: DomainKind,
@@ -837,13 +963,13 @@ pub struct AppManifest {
     #[serde(default)]
     pub schema_version: SchemaVersionV1,
     pub id: String,
-    pub name: String,
+    pub name: LocalizedText,
     pub version: String,
     pub icon: String,
     #[serde(default)]
     pub scope: DomainKind,
     #[serde(default)]
-    pub description: Option<String>,
+    pub description: Option<LocalizedText>,
     pub entry: String,
     #[serde(default)]
     pub ui_kit: bool,
@@ -968,14 +1094,16 @@ fn validate_and_normalize_capability(
             cap.id
         )));
     }
-    cap.reason = cap
-        .reason
-        .take()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    cap.reason = match cap.reason.take() {
+        Some(raw) => Some(validate_and_normalize_localized_text(
+            raw,
+            &format!("unit '{unit_id}' capability '{}'.reason", cap.id),
+        )?),
+        None => None,
+    };
     if tier == CapabilityTier::Tier2 && cap.reason.is_none() {
         return Err(VfsError::InvalidInput(format!(
-            "unit '{unit_id}' tier-2 capability '{}' requires a non-empty reason",
+            "unit '{unit_id}' tier-2 capability '{}' requires a non-empty localized reason",
             cap.id
         )));
     }
@@ -1125,10 +1253,7 @@ impl AppManifest {
             version: raw.version,
             icon: block.icon,
             scope: block.scope,
-            description: raw
-                .description
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
+            description: block.description,
             entry: String::new(),
             ui_kit: false,
             launch_type: LaunchType::Singleton,
@@ -1162,12 +1287,17 @@ impl AppManifest {
 
         validate_semver(&self.version)?;
 
-        self.name = self.name.trim().to_owned();
-        if self.name.is_empty() {
-            return Err(VfsError::InvalidInput(
-                "package.json noosalt.displayName must not be empty".into(),
-            ));
-        }
+        self.name = validate_and_normalize_localized_text(
+            std::mem::take(&mut self.name),
+            "package.json noosalt.displayName",
+        )?;
+        self.description = match self.description.take() {
+            Some(desc) => Some(validate_and_normalize_localized_text(
+                desc,
+                "package.json noosalt.description",
+            )?),
+            None => None,
+        };
 
         self.icon = self.icon.trim().to_owned();
         if self.icon.is_empty() {
@@ -1254,18 +1384,31 @@ impl AppManifest {
             }
 
             // Validate storage declarations:
+            if let Some(ref mut dd) = unit.storage.domain_data
+                && let Some(raw_reason) = dd.reason.take()
+            {
+                dd.reason = Some(validate_and_normalize_localized_text(
+                    raw_reason,
+                    &format!("unit '{}' storage.domainData.reason", unit.id),
+                )?);
+            }
+            if let Some(ref mut sv) = unit.storage.shared_var
+                && let Some(raw_reason) = sv.reason.take()
+            {
+                sv.reason = Some(validate_and_normalize_localized_text(
+                    raw_reason,
+                    &format!("unit '{}' storage.sharedVar.reason", unit.id),
+                )?);
+            }
             for fm in &mut unit.storage.files_mounts {
                 let mp = validate_app_mount_point(&fm.mount_point)?;
                 let sub = VfsPath::parse(&fm.subpath)?;
                 fm.mount_point = mp.as_str().to_owned();
                 fm.subpath = sub.as_str().to_owned();
-                fm.reason = fm.reason.trim().to_owned();
-                if fm.reason.is_empty() {
-                    return Err(VfsError::InvalidInput(format!(
-                        "unit '{}' filesMount '{}' requires a non-empty reason",
-                        unit.id, fm.mount_point
-                    )));
-                }
+                fm.reason = validate_and_normalize_localized_text(
+                    std::mem::take(&mut fm.reason),
+                    &format!("unit '{}' filesMount '{}'.reason", unit.id, fm.mount_point),
+                )?;
                 if let Some(prev_sub) = seen_mount_subpaths.get(&fm.mount_point) {
                     if prev_sub != &fm.subpath {
                         return Err(VfsError::InvalidInput(format!(
@@ -1280,13 +1423,10 @@ impl AppManifest {
             for cm in &mut unit.storage.context_mounts {
                 let sub = VfsPath::parse(&cm.subpath)?;
                 cm.subpath = sub.as_str().to_owned();
-                cm.reason = cm.reason.trim().to_owned();
-                if cm.reason.is_empty() {
-                    return Err(VfsError::InvalidInput(format!(
-                        "unit '{}' contextMount '{}' requires a non-empty reason",
-                        unit.id, cm.subpath
-                    )));
-                }
+                cm.reason = validate_and_normalize_localized_text(
+                    std::mem::take(&mut cm.reason),
+                    &format!("unit '{}' contextMount '{}'.reason", unit.id, cm.subpath),
+                )?;
             }
 
             // Validate capabilities:
@@ -1368,19 +1508,16 @@ impl AppManifest {
             let mut seen_actions = BTreeSet::new();
             for action in &mut unit.actions {
                 action.id = action.id.trim().to_owned();
-                action.description = action.description.trim().to_owned();
                 if action.id.is_empty() || !seen_actions.insert(action.id.clone()) {
                     return Err(VfsError::InvalidInput(format!(
                         "unit '{}' action id '{}' must be non-empty and unique",
                         unit.id, action.id
                     )));
                 }
-                if action.description.is_empty() {
-                    return Err(VfsError::InvalidInput(format!(
-                        "unit '{}' action '{}' must include a non-empty description",
-                        unit.id, action.id
-                    )));
-                }
+                action.description = validate_and_normalize_localized_text(
+                    std::mem::take(&mut action.description),
+                    &format!("unit '{}' action '{}'.description", unit.id, action.id),
+                )?;
                 if unit.kind == UnitKind::Surface && action.mode == ActionMode::Background {
                     return Err(VfsError::InvalidInput(format!(
                         "surface unit '{}' cannot declare background action '{}'",
@@ -1466,6 +1603,16 @@ impl AppManifest {
                 .or_insert_with(|| cap.clone());
         }
         by_id.into_values().collect()
+    }
+
+    pub fn capability_reasons(&self) -> BTreeMap<String, LocalizedText> {
+        let mut out = BTreeMap::new();
+        for spec in self.all_capability_specs() {
+            if let Some(reason) = spec.reason {
+                out.insert(spec.id, reason);
+            }
+        }
+        out
     }
 
     pub fn all_requested_mounts(&self) -> Vec<RequestedMount> {
@@ -2021,4 +2168,128 @@ pub(crate) async fn require_valid_package_icon(
         ));
     }
     super::space_meta::validate_and_encode_icon(file_name, &bytes).map(|(_, url)| url)
+}
+
+#[cfg(test)]
+mod localized_text_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_plain_string_display_name_description_and_reasons() {
+        let plain_name = br#"{
+            "name": "com.example.demo",
+            "version": "1.0.0",
+            "description": "npm only description must never leak",
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": "Demo",
+                "icon": "assets/icon.svg",
+                "entry": "index.html"
+            }
+        }"#;
+        assert!(AppManifest::parse_validated(plain_name, "com.example.demo", false).is_err());
+
+        let plain_reason = br#"{
+            "name": "com.example.demo",
+            "version": "1.0.0",
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Demo" },
+                "icon": "assets/icon.svg",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": "com.noosalt.media@1:microphone", "reason": "Record audio" }
+                ]
+            }
+        }"#;
+        assert!(AppManifest::parse_validated(plain_reason, "com.example.demo", false).is_err());
+
+        let plain_desc = br#"{
+            "name": "com.example.demo",
+            "version": "1.0.0",
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Demo" },
+                "description": "Plain string description",
+                "icon": "assets/icon.svg",
+                "entry": "index.html"
+            }
+        }"#;
+        assert!(AppManifest::parse_validated(plain_desc, "com.example.demo", false).is_err());
+    }
+
+    #[test]
+    fn enforces_bcp47_keys_no_npm_fallback_and_deterministic_resolution() {
+        let valid_without_noosalt_desc = r#"{
+            "name": "com.example.demo",
+            "version": "1.0.0",
+            "description": "npm-only description must not be read by Noosalt",
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Demo", "zh-cn": "示例" },
+                "icon": "assets/icon.svg",
+                "entry": "index.html"
+            }
+        }"#
+        .as_bytes();
+        let parsed = AppManifest::parse_validated(
+            valid_without_noosalt_desc,
+            "com.example.demo",
+            false,
+        )
+        .expect("valid manifest");
+        assert_eq!(parsed.description, None);
+        assert_eq!(parsed.name.get("zh-CN").map(String::as_str), Some("示例"));
+        assert_eq!(resolve_localized_text(&parsed.name, "zh-CN"), "示例");
+        assert_eq!(resolve_localized_text(&parsed.name, "zh_CN"), "示例");
+        assert_eq!(resolve_localized_text(&parsed.name, "fr-FR"), "Demo");
+
+        let invalid_key = br#"{
+            "name": "com.example.demo",
+            "version": "1.0.0",
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": { "english": "Demo" },
+                "icon": "assets/icon.svg",
+                "entry": "index.html"
+            }
+        }"#;
+        assert!(AppManifest::parse_validated(invalid_key, "com.example.demo", false).is_err());
+
+        let duplicate_canonical = r#"{
+            "name": "com.example.demo",
+            "version": "1.0.0",
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": { "zh-cn": "示例1", "zh-CN": "示例2" },
+                "icon": "assets/icon.svg",
+                "entry": "index.html"
+            }
+        }"#
+        .as_bytes();
+        assert!(
+            AppManifest::parse_validated(duplicate_canonical, "com.example.demo", false).is_err()
+        );
+
+        let empty_map = br#"{
+            "name": "com.example.demo",
+            "version": "1.0.0",
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": {},
+                "icon": "assets/icon.svg",
+                "entry": "index.html"
+            }
+        }"#;
+        assert!(AppManifest::parse_validated(empty_map, "com.example.demo", false).is_err());
+
+        let fallback_map = BTreeMap::from([
+            ("de".to_owned(), "Hallo".to_owned()),
+            ("zh".to_owned(), "你好".to_owned()),
+            ("zh-Hans".to_owned(), "简体".to_owned()),
+        ]);
+        assert_eq!(resolve_localized_text(&fallback_map, "zh-Hans-SG"), "简体");
+        assert_eq!(resolve_localized_text(&fallback_map, "zh-TW"), "你好");
+        assert_eq!(resolve_localized_text(&fallback_map, "ja"), "Hallo");
+    }
 }

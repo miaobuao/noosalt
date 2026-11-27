@@ -1,8 +1,10 @@
 import { For, Show, createMemo } from "solid-js";
 import {
   CONTRACT_SURFACE_WORKBENCH,
+  resolveLocalizedText,
   type PackageSummary,
 } from "@noosalt/sdk";
+import { useLocale } from "@noosalt/sdk-solid";
 import {
   AppIcon,
   Dialog,
@@ -40,7 +42,16 @@ export interface AppDetailModalProps {
 }
 
 export function AppDetailModal(props: AppDetailModalProps) {
+  const locale = useLocale();
   const pkg = () => props.pkg;
+  const resolvedName = () => {
+    const p = pkg();
+    return p ? resolveLocalizedText(p.name, locale(), p.appId) : "";
+  };
+  const resolvedDescription = () => {
+    const p = pkg();
+    return p ? resolveLocalizedText(p.description, locale(), "") : "";
+  };
 
   const srcSpaceHex = createMemo(() => pkg()?.sourceSpaceHex ?? null);
   const desktopUnit = createMemo(
@@ -121,7 +132,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
             >
               <Dialog.Content
                 class="flex max-h-[min(700px,88dvh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[22px] border border-ns-border bg-ns-surface text-ns-ink shadow-[0_24px_64px_rgba(0,0,0,0.28)] outline-none"
-                aria-label={item().name || item().appId}
+                aria-label={resolvedName()}
               >
                 {/* Hero Header */}
                 <div class="flex shrink-0 items-start gap-4 px-6 pt-6 pb-4">
@@ -135,7 +146,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
                   <div class="flex min-w-0 flex-1 flex-col gap-1 pt-0.5">
                     <div class="flex items-start justify-between gap-2">
                       <Dialog.Title class="m-0 text-[20px] leading-tight font-bold tracking-[-0.02em] text-ns-ink">
-                        {item().name || item().appId}
+                        {resolvedName()}
                       </Dialog.Title>
                       <NsIconButton
                         size="sm"
@@ -257,7 +268,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
 
                 {/* Scrollable Product Content */}
                 <div class="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-6 py-5">
-                  <Show when={item().description}>
+                  <Show when={resolvedDescription()}>
                     {(desc) => (
                       <p class="m-0 text-[13.5px] leading-[1.6] text-ns-ink/85">
                         {desc()}
@@ -276,14 +287,31 @@ export function AppDetailModal(props: AppDetailModalProps) {
                             <div class="text-[11px] font-semibold tracking-[0.03em] text-ns-muted uppercase">
                               {props.dict.detailCapabilities}
                             </div>
-                            <div class="flex flex-wrap gap-1.5">
+                            <div class="flex flex-col gap-1.5">
                               <For each={item().requestedCapabilities}>
-                                {(cap) => (
-                                  <span class="ns-mono inline-flex max-w-full items-center gap-1 rounded-full bg-ns-surface-container px-2.5 py-0.5 text-[11px] font-medium text-ns-ink break-all">
-                                    <ShieldIcon size={11} class="text-ns-primary" />
-                                    {cap}
-                                  </span>
-                                )}
+                                {(cap) => {
+                                  const reason = () =>
+                                    resolveLocalizedText(
+                                      item().capabilityReasons?.[cap],
+                                      locale(),
+                                      "",
+                                    );
+                                  return (
+                                    <div class="flex flex-col gap-0.5 rounded-lg border border-ns-border/70 bg-ns-surface px-2.5 py-1.5">
+                                      <span class="ns-mono inline-flex max-w-full items-center gap-1.5 text-[11px] font-medium text-ns-ink break-all">
+                                        <ShieldIcon size={11} class="shrink-0 text-ns-primary" />
+                                        {cap}
+                                      </span>
+                                      <Show when={reason()}>
+                                        {(text) => (
+                                          <span class="text-[11.5px] leading-snug text-ns-muted">
+                                            {text()}
+                                          </span>
+                                        )}
+                                      </Show>
+                                    </div>
+                                  );
+                                }}
                               </For>
                             </div>
                           </div>
@@ -294,17 +322,34 @@ export function AppDetailModal(props: AppDetailModalProps) {
                             <div class="text-[11px] font-semibold tracking-[0.03em] text-ns-muted uppercase">
                               {props.dict.detailMounts}
                             </div>
-                            <div class="flex flex-wrap gap-1.5">
+                            <div class="flex flex-col gap-1.5">
                               <For each={item().requestedMounts}>
-                                {(mnt) => (
-                                  <span class="ns-mono inline-flex items-center gap-1.5 rounded-lg bg-ns-surface px-2.5 py-1 text-[11.5px] text-ns-ink border border-ns-border">
-                                    <FolderIcon size={12} class="text-ns-muted" />
-                                    {mnt.mountPoint}
-                                    <span class="rounded bg-ns-primary-container px-1 py-px text-[10px] font-bold text-ns-on-primary-container">
-                                      {mnt.writable ? "RW" : "RO"}
-                                    </span>
-                                  </span>
-                                )}
+                                {(mnt) => {
+                                  const reason = () =>
+                                    resolveLocalizedText(
+                                      item().mountReasons?.[mnt.mountPoint],
+                                      locale(),
+                                      "",
+                                    );
+                                  return (
+                                    <div class="flex flex-col gap-0.5 rounded-lg border border-ns-border bg-ns-surface px-2.5 py-1.5">
+                                      <span class="ns-mono inline-flex items-center gap-1.5 text-[11.5px] text-ns-ink">
+                                        <FolderIcon size={12} class="text-ns-muted" />
+                                        {mnt.mountPoint}
+                                        <span class="rounded bg-ns-primary-container px-1 py-px text-[10px] font-bold text-ns-on-primary-container">
+                                          {mnt.writable ? "RW" : "RO"}
+                                        </span>
+                                      </span>
+                                      <Show when={reason()}>
+                                        {(text) => (
+                                          <span class="text-[11.5px] leading-snug text-ns-muted">
+                                            {text()}
+                                          </span>
+                                        )}
+                                      </Show>
+                                    </div>
+                                  );
+                                }}
                               </For>
                             </div>
                           </div>

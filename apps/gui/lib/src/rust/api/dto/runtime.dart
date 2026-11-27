@@ -288,7 +288,7 @@ class LaunchedProcessDto {
   final ProcessKindDto kind;
   final String appId;
   final String? sourceSpaceHex;
-  final String name;
+  final Map<String, String> name;
   final String? iconDataUrl;
   final DomainKindDto scope;
   final bool uiKit;
@@ -374,7 +374,7 @@ enum OpenDecisionDto { autoLaunch, choose, noHandler }
 class OpenHandlerCandidateDto {
   final String appId;
   final String? sourceSpaceHex;
-  final String name;
+  final Map<String, String> name;
   final String? iconDataUrl;
   final bool builtIn;
   final String handlerId;
@@ -557,12 +557,12 @@ enum PackageInstallStatusDto {
 class PackageSummaryDto {
   final String appId;
   final String? sourceSpaceHex;
-  final String name;
+  final Map<String, String> name;
   final String version;
   final String entry;
   final String? iconDataUrl;
   final DomainKindDto scope;
-  final String? description;
+  final Map<String, String>? description;
   final bool uiKit;
   final LaunchTypeDto launchType;
   final bool builtIn;
@@ -575,8 +575,10 @@ class PackageSummaryDto {
   final List<String> httpHosts;
   final List<AppMountSpecDto> requestedMounts;
   final List<AppMountSpecDto> approvedMounts;
+  final Map<String, Map<String, String>> mountReasons;
   final List<String> requestedCapabilities;
   final List<String> approvedCapabilities;
+  final Map<String, Map<String, String>> capabilityReasons;
   final List<FileHandlerDto> fileHandlers;
   final List<ServiceSpecDto> services;
   final List<String> provides;
@@ -603,8 +605,10 @@ class PackageSummaryDto {
     required this.httpHosts,
     required this.requestedMounts,
     required this.approvedMounts,
+    required this.mountReasons,
     required this.requestedCapabilities,
     required this.approvedCapabilities,
+    required this.capabilityReasons,
     required this.fileHandlers,
     required this.services,
     required this.provides,
@@ -633,8 +637,10 @@ class PackageSummaryDto {
       httpHosts.hashCode ^
       requestedMounts.hashCode ^
       approvedMounts.hashCode ^
+      mountReasons.hashCode ^
       requestedCapabilities.hashCode ^
       approvedCapabilities.hashCode ^
+      capabilityReasons.hashCode ^
       fileHandlers.hashCode ^
       services.hashCode ^
       provides.hashCode ^
@@ -665,8 +671,10 @@ class PackageSummaryDto {
           httpHosts == other.httpHosts &&
           requestedMounts == other.requestedMounts &&
           approvedMounts == other.approvedMounts &&
+          mountReasons == other.mountReasons &&
           requestedCapabilities == other.requestedCapabilities &&
           approvedCapabilities == other.approvedCapabilities &&
+          capabilityReasons == other.capabilityReasons &&
           fileHandlers == other.fileHandlers &&
           services == other.services &&
           provides == other.provides &&
@@ -745,7 +753,7 @@ class ProcessSummaryDto {
   final ProcessKindDto kind;
   final String appId;
   final String? sourceSpaceHex;
-  final String name;
+  final Map<String, String> name;
   final String spaceHex;
   final bool builtIn;
   final OpenTargetDto? activeTarget;

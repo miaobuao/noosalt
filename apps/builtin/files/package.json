@@ -6,7 +6,14 @@
   "type": "module",
   "noosalt": {
     "schemaVersion": 1,
-    "displayName": "Files",
+    "displayName": {
+      "en": "Files",
+      "zh": "文件"
+    },
+    "description": {
+      "en": "Cross-space file manager with Places, streaming transfers, and conflict resolution",
+      "zh": "跨空间文件管理器，支持常用位置、流式传输与冲突处理"
+    },
     "icon": "assets/icon.svg",
     "scope": "home",
     "units": [
@@ -23,17 +30,26 @@
         "storage": {
           "domainData": {
             "writable": true,
-            "reason": "Sync Places bookmarks and pinned folders across devices"
+            "reason": {
+              "en": "Sync Places bookmarks and pinned folders across devices",
+              "zh": "在多设备间同步侧边栏位置与收藏目录"
+            }
           }
         },
         "capabilities": [
           {
             "id": "com.noosalt.spaces@1:mount_files",
-            "reason": "Browse, organize, and transfer files across joined Space volumes"
+            "reason": {
+              "en": "Browse, organize, and transfer files across joined Space volumes",
+              "zh": "跨已加入空间卷浏览、整理和传输文件"
+            }
           },
           {
             "id": "com.noosalt.spaces@1:read",
-            "reason": "Display joined Space names, roles, and trust boundaries in Places"
+            "reason": {
+              "en": "Display joined Space names, roles, and trust boundaries in Places",
+              "zh": "在位置侧边栏展示空间名称、角色与信任边界"
+            }
           },
           {
             "id": "com.noosalt.intent@1:pick_files"
@@ -43,7 +59,10 @@
           },
           {
             "id": "com.noosalt.host.security@1:invoke",
-            "reason": "Trigger trusted host dialogs to create or join Space volumes from Places"
+            "reason": {
+              "en": "Trigger trusted host dialogs to create or join Space volumes from Places",
+              "zh": "从侧边栏触发受信任宿主弹窗以创建或加入空间"
+            }
           }
         ]
       }

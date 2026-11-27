@@ -116,19 +116,19 @@ mod tests {
   assert.equal(badProd.length, 2);
 });
 
-test('checkSchemaVersion enforces noosalt.schemaVersion = 1 on package.json and schema_version = 1 on production Rust', () => {
+test('checkSchemaVersion enforces noosalt.schemaVersion = 1, strict LocalizedText locale maps, and schema_version = 1 on production Rust', () => {
   assert.deepEqual(
     checkSchemaVersion(
-      [{ relPath: 'package.json', text: '{"name":"com.example.app","version":"0.1.0","noosalt":{"schemaVersion":1,"icon":"assets/icon.svg"}}' }],
+      [{ relPath: 'package.json', text: '{"name":"com.example.app","version":"0.1.0","noosalt":{"schemaVersion":1,"displayName":{"en":"App"},"icon":"assets/icon.svg"}}' }],
       [{ relPath: 'a.rs', text: 'struct X { schema_version: u64 } fn f() { let _ = X { schema_version: 1 }; }' }],
     ),
     [],
   );
   const errs = checkSchemaVersion(
-    [{ relPath: 'package.json', text: '{"name":"com.example.app","version":"0.1.0","noosalt":{"schemaVersion":2,"icon":"assets/icon.svg","accent":"#fff"}}' }],
+    [{ relPath: 'package.json', text: '{"name":"com.example.app","version":"0.1.0","noosalt":{"schemaVersion":2,"displayName":"PlainString","icon":"assets/icon.svg","accent":"#fff"}}' }],
     [{ relPath: 'a.rs', text: 'fn f() { let schema_version = 2; }' }],
   );
-  assert.equal(errs.length, 3);
+  assert.equal(errs.length, 4);
 });
 
 test('checkI18nAndFlutterText enforces ARB placeholder symmetry, TS locale keys, and no hardcoded Dart Text', () => {

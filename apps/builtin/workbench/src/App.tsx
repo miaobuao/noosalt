@@ -3,6 +3,7 @@ import {
   CONTRACT_SURFACE_WORKBENCH,
   getNoosalt,
   isNoosaltError,
+  resolveLocalizedText,
   type CompositorEvent,
   type CompositorFrameCommit,
   type CompositorViewportInfo,
@@ -492,7 +493,9 @@ export default function App() {
       ) {
         api.wm
           .setActiveWindow(targetInst.lifecycle.pid, {
-            title: targetInst.activeTarget?.name ?? targetInst.name,
+            title:
+              targetInst.activeTarget?.name ??
+              resolveLocalizedText(targetInst.name, locale(), targetInst.appId),
           })
           .catch(() => {});
       }

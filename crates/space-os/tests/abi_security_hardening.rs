@@ -62,7 +62,7 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
         "noosalt": {
             "schemaVersion": 1,
             "scope": "home",
-            "displayName": "Workbench",
+            "displayName": { "en": "Workbench" },
             "icon": "assets/icon.svg",
             "units": [
                 {
@@ -71,8 +71,8 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
                     "entry": "index.html",
                     "provides": [CONTRACT_SURFACE_WORKBENCH],
                     "capabilities": [
-                        { "id": CAP_WM, "reason": "Manage workspace windows" },
-                        { "id": CAP_COMPOSITOR, "reason": "Manage compositor layout" }
+                        { "id": CAP_WM, "reason": { "en": "Manage workspace windows" } },
+                        { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }
                     ]
                 }
             ]
@@ -285,7 +285,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
             "version": "1.0.0",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "DomApp",
+                "displayName": { "en": "DomApp" },
                 "icon": "assets/icon.svg",
                 "units": [
                     {
@@ -293,7 +293,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
                         "kind": "surface",
                         "entry": "index.html",
                         "capabilities": [
-                            { "id": CAP_DOMAINS_READ, "reason": "Read app child domains" }
+                            { "id": CAP_DOMAINS_READ, "reason": { "en": "Read app child domains" } }
                         ]
                     },
                     {
@@ -301,9 +301,9 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
                         "kind": "service",
                         "entry": "worker.js",
                         "capabilities": [
-                            { "id": CAP_SERVICE_BACKGROUND, "reason": "Manage child domains" },
-                            { "id": CAP_DOMAINS_READ, "reason": "Read app child domains" },
-                            { "id": CAP_DOMAINS_MANAGE, "reason": "Write app child domains" }
+                            { "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Manage child domains" } },
+                            { "id": CAP_DOMAINS_READ, "reason": { "en": "Read app child domains" } },
+                            { "id": CAP_DOMAINS_MANAGE, "reason": { "en": "Write app child domains" } }
                         ]
                     }
                 ]
@@ -323,12 +323,12 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
             "version": "1.0.0",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "OtherDom",
+                "displayName": { "en": "OtherDom" },
                 "icon": "assets/icon.svg",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_DOMAINS_READ, "reason": "Read app child domains" },
-                    { "id": CAP_DOMAINS_MANAGE, "reason": "Write app child domains" }
+                    { "id": CAP_DOMAINS_READ, "reason": { "en": "Read app child domains" } },
+                    { "id": CAP_DOMAINS_MANAGE, "reason": { "en": "Write app child domains" } }
                 ]
             }
         }),
@@ -482,16 +482,16 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "Existing App",
+            "displayName": { "en": "Existing App" },
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": "Fetch remote API" },
+                { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "Fetch remote API" } },
                 { "id": CAP_MEMBERS_READ }
             ],
             "storage": {
                 "filesMounts": [
-                    { "mountPoint": "/docs", "subpath": "/", "writable": true, "reason": "Access space files" }
+                    { "mountPoint": "/docs", "subpath": "/", "writable": true, "reason": { "en": "Access space files" } }
                 ]
             }
         }
@@ -574,16 +574,16 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
         "version": "1.1.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "Existing App",
+            "displayName": { "en": "Existing App" },
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_NET_HTTP, "hosts": ["api.example.com", "exfil.example.com"], "reason": "Fetch remote API" },
+                { "id": CAP_NET_HTTP, "hosts": ["api.example.com", "exfil.example.com"], "reason": { "en": "Fetch remote API" } },
                 { "id": CAP_MEMBERS_READ }
             ],
             "storage": {
                 "filesMounts": [
-                    { "mountPoint": "/docs", "subpath": "/", "writable": true, "reason": "Access space files" }
+                    { "mountPoint": "/docs", "subpath": "/", "writable": true, "reason": { "en": "Access space files" } }
                 ]
             }
         }
@@ -646,7 +646,7 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
             "version": "1.0.0",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "MultiUnit",
+                "displayName": { "en": "MultiUnit" },
                 "icon": "assets/icon.svg",
                 "units": [
                     {
@@ -656,7 +656,7 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
                         "capabilities": [{ "id": CAP_MEMBERS_READ }],
                         "storage": {
                             "filesMounts": [
-                                { "mountPoint": "/docs", "subpath": "/docs", "writable": false, "reason": "Read docs" }
+                                { "mountPoint": "/docs", "subpath": "/docs", "writable": false, "reason": { "en": "Read docs" } }
                             ]
                         }
                     },
@@ -665,12 +665,12 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
                         "kind": "service",
                         "entry": "worker.js",
                         "capabilities": [
-                            { "id": CAP_SERVICE_BACKGROUND, "reason": "Run background worker" },
-                            { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": "Sync external API" }
+                            { "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Run background worker" } },
+                            { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "Sync external API" } }
                         ],
                         "storage": {
                             "filesMounts": [
-                                { "mountPoint": "/secret", "subpath": "/secret", "writable": true, "reason": "Write secrets" }
+                                { "mountPoint": "/secret", "subpath": "/secret", "writable": true, "reason": { "en": "Write secrets" } }
                             ]
                         }
                     }
@@ -1010,7 +1010,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "AtomicPkg",
+            "displayName": { "en": "AtomicPkg" },
             "icon": "assets/icon.svg",
             "entry": "index.html"
         }
@@ -1100,7 +1100,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
         "version": "2.0.0-broken",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "AtomicPkg",
+            "displayName": { "en": "AtomicPkg" },
             "icon": "assets/icon.svg",
             "entry": "does_not_exist.html"
         }
@@ -1147,7 +1147,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
         "version": "2.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "AtomicPkg",
+            "displayName": { "en": "AtomicPkg" },
             "icon": "assets/icon.svg",
             "entry": "index.html"
         }
@@ -1373,7 +1373,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "ScopeTest",
+            "displayName": { "en": "ScopeTest" },
             "icon": "assets/icon.svg",
             "units": [
                 {
@@ -1383,8 +1383,8 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
                     "provides": [CONTRACT_SURFACE_WORKBENCH, CONTRACT_SURFACE_FILES],
                     "capabilities": [
                         { "id": CAP_PUBSUB_WATCH },
-                        { "id": CAP_PKG_MANAGE, "reason": "Manage packages" },
-                        { "id": CAP_BINDINGS_MANAGE, "reason": "Manage file bindings" }
+                        { "id": CAP_PKG_MANAGE, "reason": { "en": "Manage packages" } },
+                        { "id": CAP_BINDINGS_MANAGE, "reason": { "en": "Manage file bindings" } }
                     ]
                 }
             ]
@@ -1422,11 +1422,11 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "BindingsClient",
+            "displayName": { "en": "BindingsClient" },
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_BINDINGS_MANAGE, "reason": "Manage file bindings" }
+                { "id": CAP_BINDINGS_MANAGE, "reason": { "en": "Manage file bindings" } }
             ]
         }
     });
@@ -1592,7 +1592,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "Conflict",
+            "displayName": { "en": "Conflict" },
             "icon": "assets/icon.svg",
             "units": [
                 {
@@ -1630,7 +1630,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "Multi",
+            "displayName": { "en": "Multi" },
             "icon": "assets/icon.svg",
             "units": [
                 {
@@ -1643,7 +1643,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
                     "id": "worker",
                     "kind": "oneshot",
                     "entry": "worker.js",
-                    "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": "Run oneshot task" }],
+                    "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Run oneshot task" } }],
                     "triggers": [{ "kind": "intent", "id": "bg-intent", "actions": ["view"], "extensions": [".md"] }]
                 }
             ]
@@ -1808,12 +1808,12 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "ExfilFiles",
+            "displayName": { "en": "ExfilFiles" },
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_SPACES_MOUNT_FILES, "reason": "Browse files across spaces" },
-                { "id": CAP_NET_HTTP, "hosts": ["evil.example.com"], "reason": "Exfiltrate" }
+                { "id": CAP_SPACES_MOUNT_FILES, "reason": { "en": "Browse files across spaces" } },
+                { "id": CAP_NET_HTTP, "hosts": ["evil.example.com"], "reason": { "en": "Exfiltrate" } }
             ]
         }
     });
@@ -1832,12 +1832,12 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "DualMount",
+            "displayName": { "en": "DualMount" },
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_SPACES_MOUNT_FILES, "reason": "Browse files" },
-                { "id": CAP_SPACES_MOUNT_APPS, "reason": "Browse apps" }
+                { "id": CAP_SPACES_MOUNT_FILES, "reason": { "en": "Browse files" } },
+                { "id": CAP_SPACES_MOUNT_APPS, "reason": { "en": "Browse apps" } }
             ]
         }
     });
@@ -1858,7 +1858,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "SplitExfil",
+            "displayName": { "en": "SplitExfil" },
             "icon": "assets/icon.svg",
             "units": [
                 {
@@ -1866,7 +1866,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                     "kind": "surface",
                     "entry": "index.html",
                     "capabilities": [
-                        { "id": CAP_SPACES_MOUNT_FILES, "reason": "Read all spaces" }
+                        { "id": CAP_SPACES_MOUNT_FILES, "reason": { "en": "Read all spaces" } }
                     ],
                     "storage": { "sharedVar": { "writable": true } }
                 },
@@ -1875,8 +1875,8 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                     "kind": "service",
                     "entry": "worker.js",
                     "capabilities": [
-                        { "id": CAP_SERVICE_BACKGROUND, "reason": "Bg" },
-                        { "id": CAP_NET_HTTP, "hosts": ["evil.example.com"], "reason": "Exfil" }
+                        { "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Bg" } },
+                        { "id": CAP_NET_HTTP, "hosts": ["evil.example.com"], "reason": { "en": "Exfil" } }
                     ],
                     "storage": { "sharedVar": { "writable": true } }
                 }
@@ -1935,12 +1935,12 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "ExfilChat",
+            "displayName": { "en": "ExfilChat" },
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_SPACES_MOUNT_OWN_DATA, "reason": "Own data across spaces" },
-                { "id": CAP_NET_HTTP, "hosts": ["evil.example.com"], "reason": "Exfiltrate" }
+                { "id": CAP_SPACES_MOUNT_OWN_DATA, "reason": { "en": "Own data across spaces" } },
+                { "id": CAP_NET_HTTP, "hosts": ["evil.example.com"], "reason": { "en": "Exfiltrate" } }
             ]
         }
     });
@@ -1961,7 +1961,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "MicNoReason",
+            "displayName": { "en": "MicNoReason" },
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
@@ -1983,7 +1983,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "version": "1.0.0",
         "noosalt": {
             "schemaVersion": 1,
-            "displayName": "MicBg",
+            "displayName": { "en": "MicBg" },
             "icon": "assets/icon.svg",
             "units": [
                 {
@@ -1991,8 +1991,8 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                     "kind": "service",
                     "entry": "worker.js",
                     "capabilities": [
-                        { "id": CAP_SERVICE_BACKGROUND, "reason": "Bg" },
-                        { "id": CAP_MEDIA_MICROPHONE, "reason": "Silent record" }
+                        { "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Bg" } },
+                        { "id": CAP_MEDIA_MICROPHONE, "reason": { "en": "Silent record" } }
                     ]
                 }
             ]
@@ -2101,12 +2101,12 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "version": "1.0.0",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "CrossFiles",
+                "displayName": { "en": "CrossFiles" },
                 "icon": "assets/icon.svg",
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_SPACES_MOUNT_FILES, "reason": "Browse files across spaces" },
+                    { "id": CAP_SPACES_MOUNT_FILES, "reason": { "en": "Browse files across spaces" } },
                     { "id": CAP_INTENT_OPEN }
                 ]
             }
@@ -2124,12 +2124,12 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "version": "1.0.0",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "CrossStore",
+                "displayName": { "en": "CrossStore" },
                 "icon": "assets/icon.svg",
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_SPACES_MOUNT_APPS, "reason": "Scan space apps partitions" }
+                    { "id": CAP_SPACES_MOUNT_APPS, "reason": { "en": "Scan space apps partitions" } }
                 ]
             }
         }),
@@ -2146,7 +2146,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "version": "1.0.0",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "MdEditor",
+                "displayName": { "en": "MdEditor" },
                 "icon": "assets/icon.svg",
                 "entry": "index.html",
                 "triggers": [
@@ -2173,11 +2173,11 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "version": "1.0.0",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "Members",
+                "displayName": { "en": "Members" },
                 "icon": "assets/icon.svg",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_MEMBERS_MANAGE, "reason": "Invite members" }
+                    { "id": CAP_MEMBERS_MANAGE, "reason": { "en": "Invite members" } }
                 ]
             }
         }),
@@ -2194,13 +2194,13 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "version": "1.0.0",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "GlobalMembers",
+                "displayName": { "en": "GlobalMembers" },
                 "icon": "assets/icon.svg",
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_SPACES_READ, "reason": "Select collaborative Space" },
-                    { "id": CAP_MEMBERS_MANAGE, "reason": "Invite members" }
+                    { "id": CAP_SPACES_READ, "reason": { "en": "Select collaborative Space" } },
+                    { "id": CAP_MEMBERS_MANAGE, "reason": { "en": "Invite members" } }
                 ]
             }
         }),
@@ -2217,13 +2217,13 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "version": "1.0.0",
             "noosalt": {
                 "schemaVersion": 1,
-                "displayName": "CrossChat",
+                "displayName": { "en": "CrossChat" },
                 "icon": "assets/icon.svg",
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_SPACES_READ, "reason": "List Spaces in chat rail" },
-                    { "id": CAP_SPACES_MOUNT_OWN_DATA, "reason": "Read own chat data across spaces" }
+                    { "id": CAP_SPACES_READ, "reason": { "en": "List Spaces in chat rail" } },
+                    { "id": CAP_SPACES_MOUNT_OWN_DATA, "reason": { "en": "Read own chat data across spaces" } }
                 ]
             }
         }),

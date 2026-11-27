@@ -5433,6 +5433,25 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  Map<String, Map<String, String>>
+  dco_decode_Map_String_Map_String_String_None_None(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return Map.fromEntries(
+      dco_decode_list_record_string_map_string_string_none(raw)
+          .map((e) => MapEntry(e.$1, e.$2)),
+    );
+  }
+
+  @protected
+  Map<String, String> dco_decode_Map_String_String_None(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return Map.fromEntries(
+      dco_decode_list_record_string_string(raw)
+          .map((e) => MapEntry(e.$1, e.$2)),
+    );
+  }
+
+  @protected
   RustStreamSink<WatchBatchDto> dco_decode_StreamSink_watch_batch_dto_Sse(
     dynamic raw,
   ) {
@@ -6049,7 +6068,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       kind: dco_decode_process_kind_dto(arr[2]),
       appId: dco_decode_String(arr[3]),
       sourceSpaceHex: dco_decode_opt_String(arr[4]),
-      name: dco_decode_String(arr[5]),
+      name: dco_decode_Map_String_String_None(arr[5]),
       iconDataUrl: dco_decode_opt_String(arr[6]),
       scope: dco_decode_domain_kind_dto(arr[7]),
       uiKit: dco_decode_bool(arr[8]),
@@ -6193,6 +6212,21 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   List<ProcessSummaryDto> dco_decode_list_process_summary_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_process_summary_dto).toList();
+  }
+
+  @protected
+  List<(String, Map<String, String>)>
+  dco_decode_list_record_string_map_string_string_none(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>)
+        .map(dco_decode_record_string_map_string_string_none)
+        .toList();
+  }
+
+  @protected
+  List<(String, String)> dco_decode_list_record_string_string(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_record_string_string).toList();
   }
 
   @protected
@@ -6346,7 +6380,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     return OpenHandlerCandidateDto(
       appId: dco_decode_String(arr[0]),
       sourceSpaceHex: dco_decode_opt_String(arr[1]),
-      name: dco_decode_String(arr[2]),
+      name: dco_decode_Map_String_String_None(arr[2]),
       iconDataUrl: dco_decode_opt_String(arr[3]),
       builtIn: dco_decode_bool(arr[4]),
       handlerId: dco_decode_String(arr[5]),
@@ -6396,6 +6430,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       action: dco_decode_String(arr[5]),
       writable: dco_decode_bool(arr[6]),
     );
+  }
+
+  @protected
+  Map<String, String>? dco_decode_opt_Map_String_String_None(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_Map_String_String_None(raw);
   }
 
   @protected
@@ -6571,17 +6611,17 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   PackageSummaryDto dco_decode_package_summary_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 26)
-      throw Exception('unexpected arr length: expect 26 but see ${arr.length}');
+    if (arr.length != 28)
+      throw Exception('unexpected arr length: expect 28 but see ${arr.length}');
     return PackageSummaryDto(
       appId: dco_decode_String(arr[0]),
       sourceSpaceHex: dco_decode_opt_String(arr[1]),
-      name: dco_decode_String(arr[2]),
+      name: dco_decode_Map_String_String_None(arr[2]),
       version: dco_decode_String(arr[3]),
       entry: dco_decode_String(arr[4]),
       iconDataUrl: dco_decode_opt_String(arr[5]),
       scope: dco_decode_domain_kind_dto(arr[6]),
-      description: dco_decode_opt_String(arr[7]),
+      description: dco_decode_opt_Map_String_String_None(arr[7]),
       uiKit: dco_decode_bool(arr[8]),
       launchType: dco_decode_launch_type_dto(arr[9]),
       builtIn: dco_decode_bool(arr[10]),
@@ -6594,12 +6634,16 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       httpHosts: dco_decode_list_String(arr[17]),
       requestedMounts: dco_decode_list_app_mount_spec_dto(arr[18]),
       approvedMounts: dco_decode_list_app_mount_spec_dto(arr[19]),
-      requestedCapabilities: dco_decode_list_String(arr[20]),
-      approvedCapabilities: dco_decode_list_String(arr[21]),
-      fileHandlers: dco_decode_list_file_handler_dto(arr[22]),
-      services: dco_decode_list_service_spec_dto(arr[23]),
-      provides: dco_decode_list_String(arr[24]),
-      units: dco_decode_list_unit_summary_dto(arr[25]),
+      mountReasons: dco_decode_Map_String_Map_String_String_None_None(arr[20]),
+      requestedCapabilities: dco_decode_list_String(arr[21]),
+      approvedCapabilities: dco_decode_list_String(arr[22]),
+      capabilityReasons: dco_decode_Map_String_Map_String_String_None_None(
+        arr[23],
+      ),
+      fileHandlers: dco_decode_list_file_handler_dto(arr[24]),
+      services: dco_decode_list_service_spec_dto(arr[25]),
+      provides: dco_decode_list_String(arr[26]),
+      units: dco_decode_list_unit_summary_dto(arr[27]),
     );
   }
 
@@ -6721,11 +6765,36 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       kind: dco_decode_process_kind_dto(arr[2]),
       appId: dco_decode_String(arr[3]),
       sourceSpaceHex: dco_decode_opt_String(arr[4]),
-      name: dco_decode_String(arr[5]),
+      name: dco_decode_Map_String_String_None(arr[5]),
       spaceHex: dco_decode_String(arr[6]),
       builtIn: dco_decode_bool(arr[7]),
       activeTarget: dco_decode_opt_box_autoadd_open_target_dto(arr[8]),
     );
+  }
+
+  @protected
+  (String, Map<String, String>) dco_decode_record_string_map_string_string_none(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2) {
+      throw Exception('Expected 2 elements, got ${arr.length}');
+    }
+    return (
+      dco_decode_String(arr[0]),
+      dco_decode_Map_String_String_None(arr[1]),
+    );
+  }
+
+  @protected
+  (String, String) dco_decode_record_string_string(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2) {
+      throw Exception('Expected 2 elements, got ${arr.length}');
+    }
+    return (dco_decode_String(arr[0]), dco_decode_String(arr[1]));
   }
 
   @protected
@@ -7207,6 +7276,27 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_String(deserializer);
     return AnyhowException(inner);
+  }
+
+  @protected
+  Map<String, Map<String, String>>
+  sse_decode_Map_String_Map_String_String_None_None(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_list_record_string_map_string_string_none(
+      deserializer,
+    );
+    return Map.fromEntries(inner.map((e) => MapEntry(e.$1, e.$2)));
+  }
+
+  @protected
+  Map<String, String> sse_decode_Map_String_String_None(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_list_record_string_string(deserializer);
+    return Map.fromEntries(inner.map((e) => MapEntry(e.$1, e.$2)));
   }
 
   @protected
@@ -7919,7 +8009,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_kind = sse_decode_process_kind_dto(deserializer);
     var var_appId = sse_decode_String(deserializer);
     var var_sourceSpaceHex = sse_decode_opt_String(deserializer);
-    var var_name = sse_decode_String(deserializer);
+    var var_name = sse_decode_Map_String_String_None(deserializer);
     var var_iconDataUrl = sse_decode_opt_String(deserializer);
     var var_scope = sse_decode_domain_kind_dto(deserializer);
     var var_uiKit = sse_decode_bool(deserializer);
@@ -8196,6 +8286,35 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  List<(String, Map<String, String>)>
+  sse_decode_list_record_string_map_string_string_none(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <(String, Map<String, String>)>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_record_string_map_string_string_none(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<(String, String)> sse_decode_list_record_string_string(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <(String, String)>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_record_string_string(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
   List<ServiceEventDto> sse_decode_list_service_event_dto(
     SseDeserializer deserializer,
   ) {
@@ -8432,7 +8551,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_appId = sse_decode_String(deserializer);
     var var_sourceSpaceHex = sse_decode_opt_String(deserializer);
-    var var_name = sse_decode_String(deserializer);
+    var var_name = sse_decode_Map_String_String_None(deserializer);
     var var_iconDataUrl = sse_decode_opt_String(deserializer);
     var var_builtIn = sse_decode_bool(deserializer);
     var var_handlerId = sse_decode_String(deserializer);
@@ -8513,6 +8632,19 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       action: var_action,
       writable: var_writable,
     );
+  }
+
+  @protected
+  Map<String, String>? sse_decode_opt_Map_String_String_None(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_Map_String_String_None(deserializer));
+    } else {
+      return null;
+    }
   }
 
   @protected
@@ -8787,12 +8919,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_appId = sse_decode_String(deserializer);
     var var_sourceSpaceHex = sse_decode_opt_String(deserializer);
-    var var_name = sse_decode_String(deserializer);
+    var var_name = sse_decode_Map_String_String_None(deserializer);
     var var_version = sse_decode_String(deserializer);
     var var_entry = sse_decode_String(deserializer);
     var var_iconDataUrl = sse_decode_opt_String(deserializer);
     var var_scope = sse_decode_domain_kind_dto(deserializer);
-    var var_description = sse_decode_opt_String(deserializer);
+    var var_description = sse_decode_opt_Map_String_String_None(deserializer);
     var var_uiKit = sse_decode_bool(deserializer);
     var var_launchType = sse_decode_launch_type_dto(deserializer);
     var var_builtIn = sse_decode_bool(deserializer);
@@ -8805,8 +8937,13 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_httpHosts = sse_decode_list_String(deserializer);
     var var_requestedMounts = sse_decode_list_app_mount_spec_dto(deserializer);
     var var_approvedMounts = sse_decode_list_app_mount_spec_dto(deserializer);
+    var var_mountReasons = sse_decode_Map_String_Map_String_String_None_None(
+      deserializer,
+    );
     var var_requestedCapabilities = sse_decode_list_String(deserializer);
     var var_approvedCapabilities = sse_decode_list_String(deserializer);
+    var var_capabilityReasons =
+        sse_decode_Map_String_Map_String_String_None_None(deserializer);
     var var_fileHandlers = sse_decode_list_file_handler_dto(deserializer);
     var var_services = sse_decode_list_service_spec_dto(deserializer);
     var var_provides = sse_decode_list_String(deserializer);
@@ -8832,8 +8969,10 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       httpHosts: var_httpHosts,
       requestedMounts: var_requestedMounts,
       approvedMounts: var_approvedMounts,
+      mountReasons: var_mountReasons,
       requestedCapabilities: var_requestedCapabilities,
       approvedCapabilities: var_approvedCapabilities,
+      capabilityReasons: var_capabilityReasons,
       fileHandlers: var_fileHandlers,
       services: var_services,
       provides: var_provides,
@@ -8969,7 +9108,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_kind = sse_decode_process_kind_dto(deserializer);
     var var_appId = sse_decode_String(deserializer);
     var var_sourceSpaceHex = sse_decode_opt_String(deserializer);
-    var var_name = sse_decode_String(deserializer);
+    var var_name = sse_decode_Map_String_String_None(deserializer);
     var var_spaceHex = sse_decode_String(deserializer);
     var var_builtIn = sse_decode_bool(deserializer);
     var var_activeTarget = sse_decode_opt_box_autoadd_open_target_dto(
@@ -8986,6 +9125,26 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       builtIn: var_builtIn,
       activeTarget: var_activeTarget,
     );
+  }
+
+  @protected
+  (String, Map<String, String>) sse_decode_record_string_map_string_string_none(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_field0 = sse_decode_String(deserializer);
+    var var_field1 = sse_decode_Map_String_String_None(deserializer);
+    return (var_field0, var_field1);
+  }
+
+  @protected
+  (String, String) sse_decode_record_string_string(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_field0 = sse_decode_String(deserializer);
+    var var_field1 = sse_decode_String(deserializer);
+    return (var_field0, var_field1);
   }
 
   @protected
@@ -9537,6 +9696,30 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.message, serializer);
+  }
+
+  @protected
+  void sse_encode_Map_String_Map_String_String_None_None(
+    Map<String, Map<String, String>> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_list_record_string_map_string_string_none(
+      self.entries.map((e) => (e.key, e.value)).toList(),
+      serializer,
+    );
+  }
+
+  @protected
+  void sse_encode_Map_String_String_None(
+    Map<String, String> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_list_record_string_string(
+      self.entries.map((e) => (e.key, e.value)).toList(),
+      serializer,
+    );
   }
 
   @protected
@@ -10200,7 +10383,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_process_kind_dto(self.kind, serializer);
     sse_encode_String(self.appId, serializer);
     sse_encode_opt_String(self.sourceSpaceHex, serializer);
-    sse_encode_String(self.name, serializer);
+    sse_encode_Map_String_String_None(self.name, serializer);
     sse_encode_opt_String(self.iconDataUrl, serializer);
     sse_encode_domain_kind_dto(self.scope, serializer);
     sse_encode_bool(self.uiKit, serializer);
@@ -10437,6 +10620,30 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_list_record_string_map_string_string_none(
+    List<(String, Map<String, String>)> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_record_string_map_string_string_none(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_record_string_string(
+    List<(String, String)> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_record_string_string(item, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_list_service_event_dto(
     List<ServiceEventDto> self,
     SseSerializer serializer,
@@ -10643,7 +10850,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.appId, serializer);
     sse_encode_opt_String(self.sourceSpaceHex, serializer);
-    sse_encode_String(self.name, serializer);
+    sse_encode_Map_String_String_None(self.name, serializer);
     sse_encode_opt_String(self.iconDataUrl, serializer);
     sse_encode_bool(self.builtIn, serializer);
     sse_encode_String(self.handlerId, serializer);
@@ -10694,6 +10901,19 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_String(self.mime, serializer);
     sse_encode_String(self.action, serializer);
     sse_encode_bool(self.writable, serializer);
+  }
+
+  @protected
+  void sse_encode_opt_Map_String_String_None(
+    Map<String, String>? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_Map_String_String_None(self, serializer);
+    }
   }
 
   @protected
@@ -10961,12 +11181,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.appId, serializer);
     sse_encode_opt_String(self.sourceSpaceHex, serializer);
-    sse_encode_String(self.name, serializer);
+    sse_encode_Map_String_String_None(self.name, serializer);
     sse_encode_String(self.version, serializer);
     sse_encode_String(self.entry, serializer);
     sse_encode_opt_String(self.iconDataUrl, serializer);
     sse_encode_domain_kind_dto(self.scope, serializer);
-    sse_encode_opt_String(self.description, serializer);
+    sse_encode_opt_Map_String_String_None(self.description, serializer);
     sse_encode_bool(self.uiKit, serializer);
     sse_encode_launch_type_dto(self.launchType, serializer);
     sse_encode_bool(self.builtIn, serializer);
@@ -10979,8 +11199,16 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_list_String(self.httpHosts, serializer);
     sse_encode_list_app_mount_spec_dto(self.requestedMounts, serializer);
     sse_encode_list_app_mount_spec_dto(self.approvedMounts, serializer);
+    sse_encode_Map_String_Map_String_String_None_None(
+      self.mountReasons,
+      serializer,
+    );
     sse_encode_list_String(self.requestedCapabilities, serializer);
     sse_encode_list_String(self.approvedCapabilities, serializer);
+    sse_encode_Map_String_Map_String_String_None_None(
+      self.capabilityReasons,
+      serializer,
+    );
     sse_encode_list_file_handler_dto(self.fileHandlers, serializer);
     sse_encode_list_service_spec_dto(self.services, serializer);
     sse_encode_list_String(self.provides, serializer);
@@ -11090,10 +11318,30 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_process_kind_dto(self.kind, serializer);
     sse_encode_String(self.appId, serializer);
     sse_encode_opt_String(self.sourceSpaceHex, serializer);
-    sse_encode_String(self.name, serializer);
+    sse_encode_Map_String_String_None(self.name, serializer);
     sse_encode_String(self.spaceHex, serializer);
     sse_encode_bool(self.builtIn, serializer);
     sse_encode_opt_box_autoadd_open_target_dto(self.activeTarget, serializer);
+  }
+
+  @protected
+  void sse_encode_record_string_map_string_string_none(
+    (String, Map<String, String>) self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.$1, serializer);
+    sse_encode_Map_String_String_None(self.$2, serializer);
+  }
+
+  @protected
+  void sse_encode_record_string_string(
+    (String, String) self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.$1, serializer);
+    sse_encode_String(self.$2, serializer);
   }
 
   @protected

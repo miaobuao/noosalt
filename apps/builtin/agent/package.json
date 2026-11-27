@@ -6,7 +6,14 @@
   "type": "module",
   "noosalt": {
     "schemaVersion": 1,
-    "displayName": "Agent",
+    "displayName": {
+      "en": "Agent",
+      "zh": "智能体"
+    },
+    "description": {
+      "en": "Cross-Space AI workspace companion with E2EE Personal Home sync",
+      "zh": "跨空间 AI 协作助手，支持端到端加密个人空间同步"
+    },
     "icon": "assets/icon.svg",
     "scope": "home",
     "units": [
@@ -19,18 +26,27 @@
         "storage": {
           "domainData": {
             "writable": true,
-            "reason": "Store E2EE sessions, provider settings, skills, and extensions in Personal Home"
+            "reason": {
+              "en": "Store E2EE sessions, provider settings, skills, and extensions in Personal Home",
+              "zh": "在个人空间中加密保存会话记录、模型配置、技能与扩展"
+            }
           }
         },
         "capabilities": [
           {
             "id": "com.noosalt.net@1:http",
             "hosts": ["*"],
-            "reason": "Connect to user-configured LLM APIs and remote MCP servers"
+            "reason": {
+              "en": "Connect to user-configured LLM APIs and remote MCP servers",
+              "zh": "连接用户配置的模型接口与远程 MCP 服务"
+            }
           },
           {
             "id": "com.noosalt.shell@1",
-            "reason": "Run sandboxed shell commands on mounted Space folders"
+            "reason": {
+              "en": "Run sandboxed shell commands on mounted Space folders",
+              "zh": "在已挂载的空间目录中执行沙箱命令"
+            }
           }
         ]
       }

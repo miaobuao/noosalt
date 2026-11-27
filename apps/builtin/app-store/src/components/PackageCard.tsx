@@ -1,8 +1,10 @@
 import { For, Show, createMemo } from "solid-js";
 import {
   CONTRACT_SURFACE_WORKBENCH,
+  resolveLocalizedText,
   type PackageSummary,
 } from "@noosalt/sdk";
+import { useLocale } from "@noosalt/sdk-solid";
 import {
   AppIcon,
   NsButton,
@@ -48,8 +50,12 @@ function HighlightedTitle(props: { text: string; indices?: number[] }) {
 }
 
 export function PackageCard(props: PackageCardProps) {
+  const locale = useLocale();
   const isHero = () => props.variant === "hero";
-  const displayName = () => props.pkg.name || props.pkg.appId;
+  const displayName = () =>
+    resolveLocalizedText(props.pkg.name, locale(), props.pkg.appId);
+  const localizedDescription = () =>
+    resolveLocalizedText(props.pkg.description, locale(), "");
   const srcSpaceHex = () => props.pkg.sourceSpaceHex ?? null;
 
   const desktopUnit = () =>
@@ -192,9 +198,9 @@ export function PackageCard(props: PackageCardProps) {
               </Show>
             </div>
 
-            <Show when={props.pkg.description || sourceSpaceLabel()}>
+            <Show when={localizedDescription() || sourceSpaceLabel()}>
               <div class="ns-truncate text-[12.5px] leading-[1.4] text-ns-muted">
-                {[sourceSpaceLabel(), props.pkg.description]
+                {[sourceSpaceLabel(), localizedDescription()]
                   .filter(Boolean)
                   .join(" · ")}
               </div>
@@ -260,7 +266,7 @@ export function PackageCard(props: PackageCardProps) {
               </div>
             )}
           </Show>
-          <Show when={props.pkg.description}>
+          <Show when={localizedDescription()}>
             {(desc) => (
               <div class="line-clamp-2 text-[13px] leading-[1.48] text-ns-muted">
                 {desc()}
