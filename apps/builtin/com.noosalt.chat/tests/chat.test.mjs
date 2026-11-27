@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { collectTransferables } from "../../../packages/sdk/src/transferables.ts";
+import { collectTransferables } from "../../../../packages/sdk/src/transferables.ts";
 import {
   DEFAULT_MESSAGE_PAGE_LIMIT,
   MAX_MESSAGE_PAGE_LIMIT,

@@ -1,5 +1,5 @@
 //! Embedded self-contained bootstrap system application bundle (`dist/`).
-//! Built from `frontend/` (SolidJS + TypeScript + Vite 8 / Rolldown) and kept
+//! Built from the root workspace (`packages/` and `apps/builtin/`) and kept
 //! strictly leaf-level (zero workspace dependencies).
 #![cfg_attr(
     not(test),

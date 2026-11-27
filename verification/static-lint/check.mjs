@@ -1159,8 +1159,10 @@ export function runAllStaticLintChecks(repoRoot = root) {
     }
   }
 
-  const appsRoot = join(repoRoot, 'crates/sys-apps/frontend/apps');
-  const appDirs = readdirSync(appsRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+  const appsRoot = join(repoRoot, 'apps/builtin');
+  const appDirs = readdirSync(appsRoot, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && d.name.startsWith('com.noosalt.'))
+    .map((d) => d.name);
   const legacyManifestErrors = [];
   const manifests = appDirs.map((id) => {
     const legacy = join(appsRoot, id, 'manifest.json');
@@ -1213,7 +1215,7 @@ export function runAllStaticLintChecks(repoRoot = root) {
   const miseTomlText = readFileSync(join(repoRoot, 'mise.toml'), 'utf8');
   const forbiddenLegacyFiles = [
     'crates/space-os/src/runtime_services/personal.rs',
-    'crates/sys-apps/frontend/apps/com.noosalt.workbench/src/components/CompanionSlot.tsx',
+    'apps/builtin/com.noosalt.workbench/src/components/CompanionSlot.tsx',
     'apps/gui/lib/src/ui/screens/settings_screen.dart',
   ].filter((rel) => existsSync(join(repoRoot, rel)));
 
