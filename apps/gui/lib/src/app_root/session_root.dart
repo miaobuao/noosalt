@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../../l10n/app_localizations.dart';
 import '../compositor/compositor_controller.dart';
@@ -393,33 +394,48 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
         body: Center(child: CircularProgressIndicator()),
       );
     }
-    return PopScope(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
-        _compositor?.handleSystemBack();
-      },
-      child: Scaffold(
-        body: Stack(
-          fit: StackFit.expand,
-          children: [
-            CompositorStage(
-              key: ValueKey<BigInt?>(_boundNodeId),
-              gateway: gw,
-              safeMode: _safeMode,
-              driver: widget.driver,
-              onControllerReady: (ctrl) => _compositor = ctrl,
-              onSafeModeChanged: (next) {
-                if (mounted && _safeMode != next) {
-                  setState(() => _safeMode = next);
-                }
-              },
-            ),
-            HostTrustedOverlay(
-              safeMode: _safeMode,
-              onExitSafeMode: () => setState(() => _safeMode = false),
-            ),
-          ],
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final overlayStyle = (isDark
+            ? SystemUiOverlayStyle.light
+            : SystemUiOverlayStyle.dark)
+        .copyWith(
+          statusBarColor: Colors.transparent,
+          systemNavigationBarColor: Colors.transparent,
+        );
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: overlayStyle,
+      child: PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (didPop) return;
+          _compositor?.handleSystemBack();
+        },
+        child: Scaffold(
+          backgroundColor: theme.colorScheme.surface,
+          body: Stack(
+            fit: StackFit.expand,
+            children: [
+              SafeArea(
+                child: CompositorStage(
+                  key: ValueKey<BigInt?>(_boundNodeId),
+                  gateway: gw,
+                  safeMode: _safeMode,
+                  driver: widget.driver,
+                  onControllerReady: (ctrl) => _compositor = ctrl,
+                  onSafeModeChanged: (next) {
+                    if (mounted && _safeMode != next) {
+                      setState(() => _safeMode = next);
+                    }
+                  },
+                ),
+              ),
+              HostTrustedOverlay(
+                safeMode: _safeMode,
+                onExitSafeMode: () => setState(() => _safeMode = false),
+              ),
+            ],
+          ),
         ),
       ),
     );

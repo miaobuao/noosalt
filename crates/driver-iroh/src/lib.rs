@@ -27,6 +27,8 @@ use futures_util::stream::StreamExt;
 #[cfg(not(target_arch = "wasm32"))]
 use iroh::RelayMode;
 use iroh::address_lookup::memory::MemoryLookup;
+#[cfg(target_os = "android")]
+pub use iroh::dns::install_android_jni_context;
 use iroh::endpoint::{Connection, ReadExactError, RecvStream, SendStream, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
 use iroh_gossip::{Event as GossipEvent, Gossip, GossipReceiver, GossipSender, JoinOptions};

@@ -997,6 +997,15 @@ void main() {
       expect(bootResp2.statusCode, HttpStatus.forbidden);
       await bootResp2.drain<void>();
 
+      // Relative assets in entry HTML (e.g. `./assets/main.js`) must resolve to origin root
+      // during preload scanning before `noosalt.js` runs `history.replaceState(..., "/")`.
+      final relAssetUri = Uri.parse(desktopServer.launchUrl).resolve('./assets/main.js');
+      expect(relAssetUri.path, '/assets/main.js');
+      final relAssetReq = await client.getUrl(relAssetUri);
+      final relAssetResp = await relAssetReq.close();
+      expect(relAssetResp.statusCode, HttpStatus.ok);
+      await relAssetResp.drain<void>();
+
       // Wrong Host header (DNS rebinding defense) MUST fail with 403!
       final rebindReq = await client.getUrl(
         Uri.parse('${desktopServer.origin}/assets/main.js'),

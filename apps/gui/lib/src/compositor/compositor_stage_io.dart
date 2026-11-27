@@ -88,6 +88,14 @@ class _CompositorStageIoState extends State<CompositorStage>
   }
 
   @override
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_driverActive) {
+      _scheduleBoundsSync();
+    }
+  }
+
   void didUpdateWidget(covariant CompositorStage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.safeMode != widget.safeMode) {
