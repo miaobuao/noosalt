@@ -102,7 +102,6 @@ export interface NativeBootConfig {
 }
 
 declare const __NOOSALT_BOOT__: NativeBootConfig | undefined;
-declare const __NOOSALT_WEB_ATTACH_NONCE__: string | undefined;
 declare const __NOOSALT_STAGE_ATTACH_NONCE__: string | undefined;
 
 export interface RuntimeWebSocketLike {
@@ -122,7 +121,6 @@ export interface RuntimeHostEnv {
   };
   doc?: Pick<Document, "documentElement" | "head" | "getElementById" | "createElement">;
   nativeBoot?: NativeBootConfig;
-  webAttachNonce?: string;
   stageAttachNonce?: string;
   fetchImpl?: typeof fetch;
   webSocketFactory?: (url: string) => RuntimeWebSocketLike;
@@ -403,11 +401,6 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   const nativeBoot =
     hostEnv?.nativeBoot ??
     (typeof __NOOSALT_BOOT__ !== "undefined" ? __NOOSALT_BOOT__ : undefined);
-  const webAttachNonce =
-    hostEnv?.webAttachNonce ??
-    (typeof __NOOSALT_WEB_ATTACH_NONCE__ !== "undefined"
-      ? __NOOSALT_WEB_ATTACH_NONCE__
-      : undefined);
   const stageAttachNonce =
     hostEnv?.stageAttachNonce ??
     (typeof __NOOSALT_STAGE_ATTACH_NONCE__ !== "undefined"
@@ -1115,27 +1108,6 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     if (typeof ch.port1.start === "function") ch.port1.start();
     win.parent?.postMessage(
       { type: "noosalt:stage-attach", attachNonce: stageAttachNonce },
-      "*",
-      [ch.port2],
-    );
-  } else if (webAttachNonce) {
-    const chFactory =
-      hostEnv?.messageChannelFactory ?? (() => new MessageChannel());
-    const ch = chFactory();
-    const topTarget = win.top ?? win.parent;
-    ch.port1.onmessage = (ev: MessageEvent) => {
-      if (transport.kind !== "uninitialized") return;
-      const data = isPlainRecord(ev.data) ? ev.data : {};
-      if (data.type === "noosalt:init") {
-        attachPort(
-          ch.port1,
-          isPlainRecord(data.meta) ? (data.meta as PartialSessionMeta) : {},
-        );
-      }
-    };
-    if (typeof ch.port1.start === "function") ch.port1.start();
-    topTarget?.postMessage(
-      { type: "noosalt:attach", attachNonce: webAttachNonce },
       "*",
       [ch.port2],
     );

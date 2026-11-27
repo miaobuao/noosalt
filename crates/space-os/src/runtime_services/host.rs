@@ -2072,6 +2072,10 @@ pub async fn remove_space(node_id: u64, space_hex: String) -> Result<(), ClientE
                 "personal home space cannot be removed",
             ));
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of processes bound to a removed space"
+        )]
         let _ = pm.kill_processes_for_space(space);
         icon_cache.invalidate(space);
         fabric

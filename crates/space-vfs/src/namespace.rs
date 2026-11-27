@@ -177,9 +177,23 @@ impl Namespace {
         }
     }
 
+    fn collect_hidden_roots(&self, out: &mut BTreeSet<VfsPath>) {
+        if let NamespaceBacking::MaskedView {
+            parent,
+            hidden_roots,
+            ..
+        } = &self.backing
+        {
+            out.extend(hidden_roots.iter().cloned());
+            parent.collect_hidden_roots(out);
+        }
+    }
+
     /// Plan 9 `rfork(RFNAMEG)`: create an independent child namespace cloned from
     /// this namespace's current mount table, with a fresh handle table. Subsequent
     /// `bind`/`unbind` or `invalidate` calls on the child do not mutate the parent.
+    /// Any active `MaskedView` `hidden_roots` are preserved so masked subpaths under
+    /// broader surviving mounts can never be re-exposed by forking.
     pub fn fork(&self) -> Result<Self, VfsError> {
         self.ensure_valid()?;
         let snapshot: BTreeMap<VfsPath, MountEntry> = self
@@ -190,7 +204,7 @@ impl Namespace {
             .filter(|(mp, _)| !self.is_hidden(mp))
             .map(|(mp, entry)| (mp.clone(), entry.clone()))
             .collect();
-        Ok(Self {
+        let owned = Self {
             backing: NamespaceBacking::Owned {
                 invalidated: AtomicBool::new(false),
                 mounts: RwLock::new(snapshot),
@@ -198,7 +212,14 @@ impl Namespace {
             handles: Mutex::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
             mount_revocation_epoch: AtomicU64::new(1),
-        })
+        };
+        let mut hidden_roots = BTreeSet::new();
+        self.collect_hidden_roots(&mut hidden_roots);
+        if hidden_roots.is_empty() {
+            Ok(owned)
+        } else {
+            Self::masked_view(Arc::new(owned), hidden_roots)
+        }
     }
 
     pub fn mount_revocation_epoch(&self) -> u64 {

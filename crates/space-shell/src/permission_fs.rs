@@ -246,6 +246,20 @@ impl<B: FsBackend> FsBackend for PermissionFsBackend<B> {
 
     async fn remove(&self, path: &Path, recursive: bool) -> BashResult<()> {
         self.authorize(FsOperation::Remove, path)?;
+        if recursive && self.hook.is_some() {
+            let mut stack = vec![path.to_path_buf()];
+            while let Some(cur) = stack.pop() {
+                if let Ok(entries) = self.inner.read_dir(&cur).await {
+                    for entry in entries {
+                        let child = cur.join(&entry.name);
+                        self.authorize(FsOperation::Remove, &child)?;
+                        if entry.metadata.file_type.is_dir() {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+        }
         self.inner.remove(path, recursive).await
     }
 

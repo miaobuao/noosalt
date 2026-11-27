@@ -347,6 +347,16 @@ impl SpaceVfs {
         let mut cur_kind = NodeKind::Dir;
         let mut cur_flags = NodeFlags::NONE;
         let mut parent_info = None;
+        let mut visited = std::collections::BTreeSet::new();
+        visited.insert(cur_obj);
+
+        let domain_roots: std::collections::BTreeSet<ObjectId> = self
+            .fabric
+            .domain_info(mount.domain)
+            .await
+            .map_err(Self::map_err)?
+            .map(|i| i.domain_roots.into_iter().collect())
+            .unwrap_or_default();
 
         for seg in segments {
             if cur_kind != NodeKind::Dir {
@@ -357,6 +367,8 @@ impl SpaceVfs {
                 .list_object_records(cur_domain, cur_obj)
                 .await
                 .map_err(Self::map_err)?;
+            let cur_policy = crate::projectors::extract_object_genesis(&recs)
+                .map(|g| crate::projectors::extract_base_write_policy(g.write_policy));
             let proj = project_dir(cur_domain, cur_obj, &recs);
             let matches: Vec<DirEntryView> =
                 proj.entries.into_iter().filter(|e| e.name == seg).collect();
@@ -368,6 +380,33 @@ impl SpaceVfs {
             }
             let entry = matches[0].clone();
             if entry.target_domain != mount.domain {
+                return Err(VfsError::PermissionDenied);
+            }
+            if !visited.insert(entry.target_object) || domain_roots.contains(&entry.target_object) {
+                return Err(VfsError::PermissionDenied);
+            }
+            let target_recs = self
+                .fabric
+                .list_object_records(entry.target_domain, entry.target_object)
+                .await
+                .map_err(Self::map_err)?;
+            let Some(target_genesis) = crate::projectors::extract_object_genesis(&target_recs)
+            else {
+                return Err(VfsError::NotFound);
+            };
+            let expected_type = match entry.kind {
+                NodeKind::File => crate::projectors::TYPE_CORE_FILE,
+                NodeKind::Dir => crate::projectors::TYPE_CORE_DIR,
+                NodeKind::AppendLog => crate::projectors::TYPE_CORE_LOG,
+            };
+            if target_genesis.type_id.as_str() != expected_type {
+                return Err(VfsError::PermissionDenied);
+            }
+            let target_policy =
+                crate::projectors::extract_base_write_policy(target_genesis.write_policy);
+            if cur_policy == Some(peer_fabric::BaseWritePolicy::DomainEditors)
+                && target_policy == peer_fabric::BaseWritePolicy::ManagersOnly
+            {
                 return Err(VfsError::PermissionDenied);
             }
             parent_info = Some((cur_domain, cur_obj, entry.clone()));

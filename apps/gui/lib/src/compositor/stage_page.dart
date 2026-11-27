@@ -58,6 +58,7 @@ String buildNativeStageHtml({
   const stageRoot = document.getElementById('noosalt-stage-root');
   const frames = new Map(); // surfaceId -> { pid, role, iframe, loadCount, visible }
   let activeSurfaceId = null;
+  let currentColorScheme = '';
   let ws = null;
   let reconnectDelay = 100;
   let audioCapture = null; // { pid, stream, audioCtx, source, processor, muteGain, chunks, totalSamples, inputSampleRate, startedAtMs, timer }
@@ -287,6 +288,14 @@ String buildNativeStageHtml({
     iframe.style.margin = '0';
     iframe.style.padding = '0';
     iframe.style.background = 'transparent';
+    const scheme = typeof msg.colorScheme === 'string' && msg.colorScheme
+      ? msg.colorScheme
+      : currentColorScheme;
+    if (scheme) {
+      currentColorScheme = scheme;
+      document.documentElement.style.colorScheme = scheme;
+      iframe.style.colorScheme = scheme;
+    }
     if (role === 'workbench') {
       iframe.style.left = '0px';
       iframe.style.top = '0px';
@@ -479,6 +488,15 @@ String buildNativeStageHtml({
         case 'focus_surface':
           focusSurface(String(msg.target || ''));
           break;
+        case 'update_color_scheme': {
+          const scheme = msg.isDark ? 'dark' : 'light';
+          currentColorScheme = scheme;
+          document.documentElement.style.colorScheme = scheme;
+          for (const entry of frames.values()) {
+            entry.iframe.style.colorScheme = scheme;
+          }
+          break;
+        }
         case 'start_audio_capture':
           handleStartAudioCapture(msg);
           break;
@@ -516,11 +534,16 @@ int? _findTagCloseIndex(String html, int tagStart) {
   for (var i = tagStart + 1; i < html.length; i++) {
     final ch = html[i];
     if (quote != null) {
+      // Fail closed on angle brackets inside quoted attributes so host scanning
+      // can never diverge from HTML5 tokenization.
+      if (ch == '>' || ch == '<') return null;
       if (ch == quote) quote = null;
       continue;
     }
     if (ch == '"' || ch == "'") {
       quote = ch;
+    } else if (ch == '<') {
+      return null;
     } else if (ch == '>') {
       return i;
     }
@@ -541,20 +564,24 @@ int? _findSafeHeadInsertionOffset(String html) {
       pos++;
     }
     if (pos >= len || html.codeUnitAt(pos) != 0x3C) return null;
+    // Never skip HTML comments before <head>: abruptly closed comments (<!-->, <!--->)
+    // create an HTML5 parser differential that can force injected <meta CSP> into <body>.
     if (html.startsWith('<!--', pos)) {
-      final closeIdx = html.indexOf('-->', pos + 4);
-      if (closeIdx == -1) return null;
-      pos = closeIdx + 3;
-      continue;
+      return null;
     }
     if (!seenDoctype && !seenHtml) {
+      // Match only canonical attribute-free HTML5 DOCTYPE (rejects bogus DOCTYPE differentials).
+      final doctypeMatch =
+          RegExp(r'<!doctype\s+html\s*>', caseSensitive: false)
+              .matchAsPrefix(html, pos);
+      if (doctypeMatch != null) {
+        seenDoctype = true;
+        pos = doctypeMatch.end;
+        continue;
+      }
       if (RegExp(r'<!doctype\b', caseSensitive: false).matchAsPrefix(html, pos) !=
           null) {
-        final closeIdx = _findTagCloseIndex(html, pos);
-        if (closeIdx == null) return null;
-        seenDoctype = true;
-        pos = closeIdx + 1;
-        continue;
+        return null;
       }
     }
     if (!seenHtml) {

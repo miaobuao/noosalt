@@ -2540,3 +2540,148 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         b"seamless post-takeover write"
     );
 }
+
+#[tokio::test]
+async fn forget_domain_tree_removes_local_space_data_survives_cold_restart_and_disconnects_gossip()
+{
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(42, 1_750_000_000_000));
+    let alice_store = InMemoryRawStore::new();
+    let bob_store = InMemoryRawStore::new();
+    let alice = boot_test_node(&hub, 10, 110, 10, alice_store.clone(), Arc::clone(&env)).await;
+    let bob = boot_test_node(&hub, 20, 120, 20, bob_store.clone(), Arc::clone(&env)).await;
+    exchange_user_controls(&[&alice, &bob]).await;
+
+    // Create a collaborative space owned by Alice with Bob as Editor (non-admin member).
+    let space_id = AccessDomainId::from_bytes([0x77; 32]);
+    let space = alice
+        .os
+        .create_space(
+            space_id,
+            "Ejectable Space",
+            "/space",
+            BTreeMap::from([(bob.user.user_id(), GrantableRole::Editor)]),
+            [7; 32],
+        )
+        .await
+        .expect("create space");
+    share_domain_bootstrap(&alice, &[&bob], space_id, space.files_dir, "/space").await;
+
+    let all_caps = [
+        VfsCapability::Read,
+        VfsCapability::Write,
+        VfsCapability::Create,
+        VfsCapability::Delete,
+        VfsCapability::List,
+    ]
+    .into_iter()
+    .collect();
+    let ns_alice = alice.os.open_process_namespace(all_caps);
+    ns_alice
+        .write_file(
+            &VfsPath::parse("/space/notes.txt").expect("path"),
+            b"shared space document",
+            BlobCompressionPolicy::default(),
+            NodeFlags::NONE,
+        )
+        .await
+        .expect("alice write file");
+
+    // Sync Bob so Bob holds the space data locally.
+    bob.fabric
+        .sync_with_peer(alice.endpoint, space_id)
+        .await
+        .expect("bob sync");
+    assert!(
+        bob.fabric
+            .list_domains()
+            .await
+            .expect("list")
+            .contains(&space_id)
+    );
+    assert_eq!(
+        bob.os
+            .vfs()
+            .read_file(&VfsPath::parse("/space/notes.txt").expect("path"))
+            .await
+            .expect("bob reads file before removal"),
+        b"shared space document"
+    );
+
+    // Record Alice's control chain length before Bob removes the space locally.
+    let alice_controls_before = alice
+        .local
+        .domain_state(space_id)
+        .expect("state")
+        .expect("exists")
+        .control_records()
+        .count();
+
+    // Non-admin Bob locally removes/forgets the space without rotating keys or touching peers.
+    bob.fabric
+        .forget_domain_tree(space_id)
+        .await
+        .expect("bob forget_domain_tree");
+
+    assert!(
+        !bob.fabric
+            .list_domains()
+            .await
+            .expect("list after")
+            .contains(&space_id),
+        "forgotten space must disappear from local domain list"
+    );
+    assert!(
+        bob.local
+            .domain_state(space_id)
+            .expect("domain_state")
+            .is_none(),
+        "local kernel must evict forgotten domain state"
+    );
+
+    // Alice's space control chain and key phase are completely unaffected.
+    let alice_controls_after = alice
+        .local
+        .domain_state(space_id)
+        .expect("state after")
+        .expect("exists after")
+        .control_records()
+        .count();
+    assert_eq!(
+        alice_controls_before, alice_controls_after,
+        "local space removal must not emit control records or rotate keys"
+    );
+
+    // Alice writes a new file after Bob disconnected; Bob must not receive or re-admit it.
+    ns_alice
+        .write_file(
+            &VfsPath::parse("/space/after_eject.txt").expect("path"),
+            b"post-removal message",
+            BlobCompressionPolicy::default(),
+            NodeFlags::NONE,
+        )
+        .await
+        .expect("alice write post-removal");
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        !bob.fabric
+            .list_domains()
+            .await
+            .expect("list post-msg")
+            .contains(&space_id),
+        "disconnected client must not re-join or receive updates for removed space"
+    );
+
+    // Cold restart Bob from the same persisted raw store: WAL replay keeps the space removed.
+    drop(bob);
+    let bob_restarted = boot_test_node(&hub, 20, 120, 20, bob_store, Arc::clone(&env)).await;
+    assert!(
+        !bob_restarted
+            .fabric
+            .list_domains()
+            .await
+            .expect("list after cold restart")
+            .contains(&space_id),
+        "forgotten space must remain absent after cold restart WAL replay"
+    );
+}

@@ -211,6 +211,9 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
   }
 
   Future<T?> _runHostModal<T>(Future<T?> Function() fn) async {
+    if (widget.controller.rootModalDepth.value > 0) {
+      return null;
+    }
     _gateway?.notifyHostModalActive(true);
     widget.controller.rootModalDepth.value++;
     try {

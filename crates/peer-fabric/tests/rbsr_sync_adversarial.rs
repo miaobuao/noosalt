@@ -618,7 +618,7 @@ async fn rbsr_adversarial_malformed_bounds_dos_and_unauthorized_isolation() {
         ProtocolFlags::V1,
     );
     let (init, hello) = bob_node
-        .start_handshake(caps.to_canonical_bytes())
+        .start_handshake(alice_ep, caps.to_canonical_bytes())
         .expect("hello");
     stream
         .send_frame(Bytes::from(hello.to_canonical_bytes()))
@@ -1032,7 +1032,7 @@ async fn rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz() {
             ProtocolFlags::V1,
         );
         let (init, hello) = client
-            .start_handshake(caps.to_canonical_bytes())
+            .start_handshake(alice_ep, caps.to_canonical_bytes())
             .expect("hello");
         stream
             .send_frame(Bytes::from(hello.to_canonical_bytes()))
@@ -1240,9 +1240,12 @@ impl RawNetPort for ByzantineResponderNet {
                         NonZeroU32::new(256 * 1024).expect("nz"),
                         ProtocolFlags::V1,
                     );
-                    let Ok((resp_state, resp_auth)) =
-                        resp_node.respond_handshake(caps.to_canonical_bytes(), hello)
-                    else {
+                    let expected_client_ep = hello.endpoint;
+                    let Ok((resp_state, resp_auth)) = resp_node.respond_handshake(
+                        expected_client_ep,
+                        caps.to_canonical_bytes(),
+                        hello,
+                    ) else {
                         return;
                     };
                     if server_tx

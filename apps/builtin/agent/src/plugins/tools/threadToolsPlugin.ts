@@ -330,7 +330,7 @@ export const threadToolsPlugin: Plugin = {
       name: string,
       description: string,
       create: ToolSpec["create"],
-      extra?: Partial<Pick<ToolSpec, "effect" | "exposure" | "readOnlyHint">>,
+      extra?: Partial<Pick<ToolSpec, "effect" | "exposure" | "readOnlyHint" | "allowSubagent">>,
     ) =>
       registry.registerTool({
         id: `tools:thread:${name}`,
@@ -340,6 +340,7 @@ export const threadToolsPlugin: Plugin = {
         effect: extra?.effect ?? "control",
         exposure: extra?.exposure ?? "direct",
         readOnlyHint: extra?.readOnlyHint ?? true,
+        ...(extra?.allowSubagent !== undefined ? { allowSubagent: extra.allowSubagent } : {}),
         pluginId: "tools:thread",
         create,
       });
@@ -430,7 +431,7 @@ export const threadToolsPlugin: Plugin = {
             })),
           });
         },
-      })),
+      }), { allowSubagent: false }),
     );
 
     disposers.push(
@@ -453,6 +454,15 @@ export const threadToolsPlugin: Plugin = {
           const targetId = String(params.threadId ?? "").trim();
           if (!targetId) throw new Error("thread_read requires threadId.");
           const state = await threads.get(targetId);
+          if (ctx.originKind === "subagent" && targetId !== ctx.threadId) {
+            const isOwnedChild =
+              state.origin.kind !== "root" && state.origin.parentThreadId === ctx.threadId;
+            if (!isOwnedChild) {
+              throw new Error(
+                `Subagent thread "${ctx.threadId}" is not permitted to read unrelated thread "${targetId}".`,
+              );
+            }
+          }
           await delegation.acknowledgeChildRead(ctx.threadId, targetId, "read");
           const page = readThreadPage(state, {
             view: params.view === "activity" ? "activity" : "messages",
@@ -495,7 +505,7 @@ export const threadToolsPlugin: Plugin = {
           });
           return jsonText({ matches });
         },
-      })),
+      }), { allowSubagent: false }),
     );
 
     disposers.push(
@@ -612,7 +622,7 @@ export const threadToolsPlugin: Plugin = {
             runId: created.runId,
           });
         },
-      })),
+      }), { allowSubagent: false }),
     );
 
     disposers.push(
@@ -635,7 +645,7 @@ export const threadToolsPlugin: Plugin = {
           });
           return jsonText(res);
         },
-      })),
+      }), { allowSubagent: false }),
     );
 
     disposers.push(
@@ -680,7 +690,7 @@ export const threadToolsPlugin: Plugin = {
           );
           return jsonText(res);
         },
-      })),
+      }), { allowSubagent: false }),
     );
 
     disposers.push(
@@ -727,7 +737,7 @@ export const threadToolsPlugin: Plugin = {
             policy: updated.policy,
           });
         },
-      })),
+      }), { allowSubagent: false }),
     );
 
     disposers.push(
@@ -798,7 +808,7 @@ export const threadToolsPlugin: Plugin = {
             compactions: st.compactions.length,
           });
         },
-      })),
+      }), { allowSubagent: false }),
     );
 
     return () => {

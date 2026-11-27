@@ -1195,6 +1195,42 @@ impl DomainState {
         &self.genesis
     }
 
+    /// Returns the set of current members in this managed child domain who were revoked
+    /// in the parent domain across the control-chain interval `(locked_parent_anchor, new_anchor]`.
+    pub fn users_stripped_by_parent_anchor(
+        &self,
+        parent: &DomainState,
+        new_anchor: DomainControlId,
+    ) -> Result<BTreeSet<UserId>, KernelError> {
+        let mut stripped = BTreeSet::new();
+        if !self.genesis.is_managed_child() {
+            return Ok(stripped);
+        }
+        let Some(old_anchor) = self.locked_parent_anchor() else {
+            return Err(KernelError::ParentDomainInvalid);
+        };
+        if new_anchor == old_anchor {
+            return Ok(stripped);
+        }
+        let Some(&old_idx) = parent.index_by_id.get(&old_anchor) else {
+            return Err(KernelError::MissingParentControlAnchor);
+        };
+        let Some(&new_idx) = parent.index_by_id.get(&new_anchor) else {
+            return Err(KernelError::MissingParentControlAnchor);
+        };
+        if new_idx < old_idx {
+            return Err(KernelError::ParentDomainInvalid);
+        }
+        for (_, rev_list) in parent.revocations_by_seq.range((old_idx + 1)..=new_idx) {
+            for &u in rev_list {
+                if self.members.contains_key(&u) {
+                    stripped.insert(u);
+                }
+            }
+        }
+        Ok(stripped)
+    }
+
     pub fn head(&self) -> DomainControlId {
         self.head_entry().id
     }
@@ -1376,18 +1412,38 @@ impl DomainState {
         users: &BTreeMap<UserId, UserControlState>,
         parent: Option<&DomainState>,
     ) -> Result<Self, KernelError> {
+        Self::from_genesis_with_replay(record, users, parent, false)
+    }
+
+    pub(crate) fn from_genesis_with_replay(
+        record: DomainControlRecordV1,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+        replay_prefix: bool,
+    ) -> Result<Self, KernelError> {
         record.verify_signature()?;
         let cid = record.control_id();
-        Self::from_genesis_verified(record, cid, users, parent)
+        Self::from_genesis_verified_mode(record, cid, users, parent, replay_prefix)
     }
 
     /// Pure state-machine genesis constructor invoked directly after Ed25519 signature verification
     /// and `control_id()` hashing. Shared directly with Kani symbolic proofs.
+    #[cfg(any(test, kani))]
     pub(crate) fn from_genesis_verified(
         record: DomainControlRecordV1,
         cid: DomainControlId,
         users: &BTreeMap<UserId, UserControlState>,
         parent: Option<&DomainState>,
+    ) -> Result<Self, KernelError> {
+        Self::from_genesis_verified_mode(record, cid, users, parent, false)
+    }
+
+    fn from_genesis_verified_mode(
+        record: DomainControlRecordV1,
+        cid: DomainControlId,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+        replay_prefix: bool,
     ) -> Result<Self, KernelError> {
         record
             .validate_local_structure()
@@ -1402,8 +1458,12 @@ impl DomainState {
         let user_state = users
             .get(&record.author.user)
             .ok_or(KernelError::UnknownUser)?;
-        // Historical Genesis signed by a founder's subsequently retired device MUST remain replayable!
-        if !user_state.was_device_ever_authorized(record.author.device) {
+        let author_device_ok = if replay_prefix {
+            user_state.was_device_ever_authorized(record.author.device)
+        } else {
+            user_state.is_device_active(record.author.device)
+        };
+        if !author_device_ok {
             return Err(KernelError::DeviceRetired);
         }
         let DomainControlOp::Genesis {
@@ -1478,6 +1538,50 @@ impl DomainState {
                 }
             }
             members.insert(u, r.as_role());
+        }
+
+        if let Some(KeyDistributionPayloadV1::Inline { plan_root, shard }) =
+            record.key_distribution.as_deref()
+        {
+            let Some(commit) = record.phase_secret_commit else {
+                return Err(KernelError::InvalidControlChain);
+            };
+            let mut resolved_recipients = Vec::with_capacity(shard.entries().len());
+            let mut all_hpke_known = true;
+            for entry in shard.entries() {
+                if !members.contains_key(&entry.recipient.user) {
+                    return Err(KernelError::Unauthorized);
+                }
+                if let Some(u) = users.get(&entry.recipient.user) {
+                    let dev_ok = if replay_prefix {
+                        u.was_device_ever_authorized(entry.recipient.device)
+                    } else {
+                        u.is_device_active(entry.recipient.device)
+                    };
+                    if !dev_ok {
+                        return Err(KernelError::DeviceRetired);
+                    }
+                    if let Some(pk) = u.active_device_hpke_key(entry.recipient.device) {
+                        resolved_recipients.push((entry.recipient, pk));
+                    } else {
+                        all_hpke_known = false;
+                    }
+                } else {
+                    all_hpke_known = false;
+                }
+            }
+            if all_hpke_known && !resolved_recipients.is_empty() {
+                let expected = crate::key_distribution::compute_key_distribution_plan_root(
+                    record.domain,
+                    record.seq,
+                    record.owner_epoch,
+                    commit,
+                    &[resolved_recipients],
+                )?;
+                if expected != *plan_root {
+                    return Err(KernelError::InvalidControlChain);
+                }
+            }
         }
 
         let mut member_history = BTreeMap::new();
@@ -1730,13 +1834,14 @@ impl DomainState {
         Ok(cid)
     }
 
-    pub(crate) fn apply_control_with_seal_info(
+    pub(crate) fn apply_control_with_seal_info_mode(
         &mut self,
         record: DomainControlRecordV1,
         users: &BTreeMap<UserId, UserControlState>,
         parent: Option<&DomainState>,
+        replay_prefix: bool,
     ) -> Result<ControlApplyOutcome, KernelError> {
-        self.apply_control_inner(record, users, parent, false)
+        self.apply_control_inner(record, users, parent, replay_prefix)
     }
 
     fn apply_control_inner(
@@ -1788,22 +1893,66 @@ impl DomainState {
             return Err(KernelError::InvalidControlChain);
         }
 
-        // Check signer device was legitimately authorized in UserControl (preserving
-        // replayability of historical control chains after a founder retires an old device;
-        // ClaimTakeover strictly requires a currently active device below).
+        // Enforce active-device authority on live admission; only certified historical replay
+        // prefixes (`replay_prefix == true`) may admit records from subsequently retired devices.
         let user_state = users
             .get(&record.author.user)
             .ok_or(KernelError::UnknownUser)?;
-        if !user_state.was_device_ever_authorized(record.author.device) {
+        let author_device_ok = if replay_prefix {
+            user_state.was_device_ever_authorized(record.author.device)
+        } else {
+            user_state.is_device_active(record.author.device)
+        };
+        if !author_device_ok {
             return Err(KernelError::DeviceRetired);
         }
 
         // Unified certified-freeze child takeover path (`ClaimTakeover`).
         if let DomainControlOp::ClaimTakeover { proof } = record.op {
-            if !replay_prefix && !user_state.is_device_active(record.author.device) {
-                return Err(KernelError::DeviceRetired);
-            }
             return self.apply_claim_takeover(record, cid, proof, parent);
+        }
+
+        // Deterministic Owner-over-Manager preemption on Root domains: if a Manager appended
+        // grant ops at `seq..`, an Owner record branching from `seq - 1` strictly preempts the
+        // lower-authority Manager tail so a rogue Manager can never fork-block their own removal.
+        if !self.genesis.is_managed_child()
+            && record.author.user == self.current_owner
+            && record.seq > 0
+            && let Ok(idx) = usize::try_from(record.seq)
+            && idx < self.control_count()
+            && record.owner_epoch == self.owner_epoch()
+        {
+            let expected_prev = self.entry_at(idx - 1).map(|e| e.id);
+            let tail_all_non_owner = self.transitions[(idx - 1)..]
+                .iter()
+                .all(|e| e.record.author.user != self.current_owner);
+            if record.prev == expected_prev && tail_all_non_owner {
+                let mut rebuilt = Self::from_genesis_verified_mode(
+                    self.genesis_entry.record.clone(),
+                    self.genesis_entry.id,
+                    users,
+                    parent,
+                    true,
+                )?;
+                for prev_entry in &self.transitions[..(idx - 1)] {
+                    let _ = rebuilt.apply_control_verified_with_seal(
+                        prev_entry.record.clone(),
+                        prev_entry.id,
+                        users,
+                        parent,
+                        true,
+                    )?;
+                }
+                let outcome = rebuilt.apply_control_verified_with_seal(
+                    record,
+                    cid,
+                    users,
+                    parent,
+                    replay_prefix,
+                )?;
+                *self = rebuilt;
+                return Ok(outcome);
+            }
         }
 
         if record.prev != Some(self.head())
@@ -1837,12 +1986,47 @@ impl DomainState {
         if !is_owner && !is_root_manager_grant_op {
             return Err(KernelError::Unauthorized);
         }
+        // Root Managers may NEVER attach `history_seal`, `key_distribution`, or change
+        // `phase_secret_commit` on non-rotating ops (`IssueJoinGrant`, `RevokeJoinGrant`,
+        // `GrantPhaseAccess`, or `AdmitByGrant` with `include_history: true`).
+        let manager_admit_no_history = !is_owner
+            && matches!(
+                &record.op,
+                DomainControlOp::AdmitByGrant { grant_id, .. }
+                    if self
+                        .join_grants
+                        .get(grant_id)
+                        .is_some_and(|g| !g.spec().include_history)
+            );
+        if !is_owner && !manager_admit_no_history {
+            if record.history_seal.is_some() || record.key_distribution.is_some() {
+                return Err(KernelError::Unauthorized);
+            }
+            if record.phase_secret_commit.is_some()
+                && record.phase_secret_commit != self.head_entry().record.phase_secret_commit
+            {
+                return Err(KernelError::Unauthorized);
+            }
+        }
+        // When a Root Manager performs a history-sealing `AdmitByGrant` (`include_history: false`),
+        // prevent Owner lock-out by requiring inline key distribution that explicitly covers `current_owner`.
+        if manager_admit_no_history && record.key_distribution.is_some() {
+            match record.key_distribution.as_deref() {
+                Some(KeyDistributionPayloadV1::Inline { shard, .. })
+                    if shard
+                        .entries()
+                        .iter()
+                        .any(|e| e.recipient.user == self.current_owner) => {}
+                _ => return Err(KernelError::Unauthorized),
+            }
+        }
 
         // Validate parent anchor & identify stripped users WITHOUT cloning `self.members`.
         let mut next_anchor = self.locked_parent_anchor();
         let mut seal_old = false;
         let mut set_epoch_sealed = false;
         let mut removed_users: BTreeSet<UserId> = BTreeSet::new();
+        let mut stripped_by_parent_anchor: BTreeSet<UserId> = BTreeSet::new();
 
         if self.genesis.is_managed_child() {
             let Some(new_anchor) = record.parent_control_anchor else {
@@ -1879,6 +2063,7 @@ impl DomainState {
                     for &u in rev_list {
                         if self.members.contains_key(&u) {
                             removed_users.insert(u);
+                            stripped_by_parent_anchor.insert(u);
                         }
                     }
                 }
@@ -1970,6 +2155,9 @@ impl DomainState {
                 group_change = Some((*group, *user, *present));
             }
             DomainControlOp::IssueWriteGrant { grant } => {
+                if self.write_grants.contains_key(&grant.grant_id) {
+                    return Err(KernelError::InvalidControlChain);
+                }
                 write_grant_insert = Some(grant.clone());
             }
             DomainControlOp::RevokeWriteGrant { grant_id } => {
@@ -2035,11 +2223,14 @@ impl DomainState {
             }
             DomainControlOp::IssueJoinGrant { grant } => {
                 // Verify issuer binding; Owner grants are unrepresentable via GrantableRole;
-                // restrict Manager grants to Owner.
+                // restrict Manager grants to Owner and forbid overwriting existing grant IDs.
                 if grant.issuer != record.author
                     || (!is_owner && grant.role == GrantableRole::Manager)
                 {
                     return Err(KernelError::Unauthorized);
+                }
+                if self.join_grants.contains_key(&grant.grant_id) {
+                    return Err(KernelError::InvalidControlChain);
                 }
                 join_grant_insert = Some(grant.clone());
             }
@@ -2151,24 +2342,66 @@ impl DomainState {
                 {
                     return Err(KernelError::Unauthorized);
                 }
-                if let Some(target_user) = users.get(&recipient.user)
-                    && !target_user.was_device_ever_authorized(recipient.device)
-                {
-                    return Err(KernelError::DeviceRetired);
+                if let Some(target_user) = users.get(&recipient.user) {
+                    let dev_ok = if replay_prefix {
+                        target_user.was_device_ever_authorized(recipient.device)
+                    } else {
+                        target_user.is_device_active(recipient.device)
+                    };
+                    if !dev_ok {
+                        return Err(KernelError::DeviceRetired);
+                    }
                 }
             }
         }
 
-        // Verify any locally materialized recipient in an inline sharded key distribution was
-        // legitimately authorized (without blocking lazy bootstrap or future historical replay).
-        if let Some(KeyDistributionPayloadV1::Inline { shard, .. }) =
+        // Verify inline sharded key distribution integrity: every recipient user is a member
+        // after this transition, every locally materialized device is authorized (active on live
+        // admission, ever-authorized on historical replay), and when all HPKE keys are materialized
+        // locally, `plan_root` matches `compute_key_distribution_plan_root`.
+        if let Some(KeyDistributionPayloadV1::Inline { plan_root, shard }) =
             record.key_distribution.as_deref()
         {
+            let Some(commit) = record.phase_secret_commit else {
+                return Err(KernelError::InvalidControlChain);
+            };
+            let mut resolved_recipients = Vec::with_capacity(shard.entries().len());
+            let mut all_hpke_known = true;
             for entry in shard.entries() {
-                if let Some(u) = users.get(&entry.recipient.user)
-                    && !u.was_device_ever_authorized(entry.recipient.device)
-                {
-                    return Err(KernelError::DeviceRetired);
+                let is_post_member = member_upsert.is_some_and(|(u, _)| u == entry.recipient.user)
+                    || (!removed_users.contains(&entry.recipient.user)
+                        && self.members.contains_key(&entry.recipient.user));
+                if !is_post_member {
+                    return Err(KernelError::Unauthorized);
+                }
+                if let Some(u) = users.get(&entry.recipient.user) {
+                    let dev_ok = if replay_prefix {
+                        u.was_device_ever_authorized(entry.recipient.device)
+                    } else {
+                        u.is_device_active(entry.recipient.device)
+                    };
+                    if !dev_ok {
+                        return Err(KernelError::DeviceRetired);
+                    }
+                    if let Some(pk) = u.active_device_hpke_key(entry.recipient.device) {
+                        resolved_recipients.push((entry.recipient, pk));
+                    } else {
+                        all_hpke_known = false;
+                    }
+                } else {
+                    all_hpke_known = false;
+                }
+            }
+            if all_hpke_known && !resolved_recipients.is_empty() {
+                let expected = crate::key_distribution::compute_key_distribution_plan_root(
+                    record.domain,
+                    record.seq,
+                    record.owner_epoch,
+                    commit,
+                    &[resolved_recipients],
+                )?;
+                if expected != *plan_root {
+                    return Err(KernelError::InvalidControlChain);
                 }
             }
         }
@@ -2268,11 +2501,16 @@ impl DomainState {
                 .or_default()
                 .push((next_idx, None));
         }
-        // Strip write grants and groups for removed users
-        if !removed_users.is_empty() {
+        // Strip write grants and groups for removed users AND any user revoked in the advanced
+        // parent anchor interval (even if re-admitted in the same control record).
+        let strip_privileges_for: BTreeSet<UserId> = removed_users
+            .union(&stripped_by_parent_anchor)
+            .copied()
+            .collect();
+        if !strip_privileges_for.is_empty() {
             let mut dropped_grants = Vec::new();
             self.write_grants.retain(|&gid, g| {
-                if removed_users.contains(&g.grantee) {
+                if strip_privileges_for.contains(&g.grantee) {
                     dropped_grants.push(gid);
                     false
                 } else {
@@ -2286,7 +2524,7 @@ impl DomainState {
                     .push((next_idx, None));
             }
             for (&group, members) in &mut self.groups {
-                for &u in &removed_users {
+                for &u in &strip_privileges_for {
                     if members.remove(&u) {
                         self.group_member_history
                             .entry((group, u))
@@ -2557,6 +2795,7 @@ impl DomainState {
         };
         self.index_by_id.insert(cid, next_idx);
         self.transitions.push(entry);
+        let _ = self.evaluate_parent_freeze(parent);
         Ok((cid, seal_event))
     }
 }

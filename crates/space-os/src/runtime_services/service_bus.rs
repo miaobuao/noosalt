@@ -262,7 +262,10 @@ impl ServiceBusState {
             if entry.pid != pid {
                 continue;
             }
-            if let ServiceConnectionState::Pubsub { ephemeral, .. } = &mut entry.state {
+            if let ServiceConnectionState::Pubsub { watch, ephemeral } = &mut entry.state {
+                if let Some(sub) = watch.as_mut() {
+                    sub.domains.retain(|d| proc_ref.has_domain_mount(*d, false));
+                }
                 ephemeral.retain_mut(|sub| match &mut sub.scope {
                     EphemeralSubScope::ObjectBound { path, binding } => {
                         if let Some(new_epoch) = proc_ref.verify_ephemeral_binding_with_epoch(
@@ -397,10 +400,10 @@ impl ServiceBusState {
                     let Ok(proc_ref) = pm.ensure_pubsub_watch(entry.pid) else {
                         continue;
                     };
-                    let matches_domain = (sub.include_parent
-                        && entry.space.default_domain() == *domain
-                        && proc_ref.has_domain_mount(entry.space.default_domain(), false))
-                        || sub.domains.contains(domain);
+                    let matches_domain = ((sub.include_parent
+                        && entry.space.default_domain() == *domain)
+                        || sub.domains.contains(domain))
+                        && proc_ref.has_domain_mount(*domain, false);
                     if !matches_domain {
                         continue;
                     }
@@ -433,10 +436,10 @@ impl ServiceBusState {
                     let Ok(proc_ref) = pm.ensure_pubsub_watch(entry.pid) else {
                         continue;
                     };
-                    let matches_domain = (sub.include_parent
-                        && entry.space.default_domain() == *domain
-                        && proc_ref.has_domain_mount(entry.space.default_domain(), false))
-                        || sub.domains.contains(domain);
+                    let matches_domain = ((sub.include_parent
+                        && entry.space.default_domain() == *domain)
+                        || sub.domains.contains(domain))
+                        && proc_ref.has_domain_mount(*domain, false);
                     if !matches_domain {
                         continue;
                     }
@@ -1267,10 +1270,16 @@ async fn handle_pubsub_call(
             let raw_domains = opt_str_vec(params, "domains")?;
             let mut domains = BTreeSet::new();
             for dh in raw_domains {
-                domains.insert(
+                let authorized =
                     validate_authorized_domain(fabric, &proc_ref, conn.space, Some(&dh), false)
-                        .await?,
-                );
+                        .await?;
+                if !proc_ref.has_domain_mount(authorized, false) {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        "pubsub.watch requires an active VFS mount in the watched domain",
+                    ));
+                }
+                domains.insert(authorized);
             }
             let raw_topics = opt_str_vec(params, "topics")?;
             let mut topics = BTreeSet::new();

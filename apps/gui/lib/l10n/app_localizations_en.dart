@@ -1204,7 +1204,7 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get httpHostApprovalAllowOnce => 'Allow once';
+  String get httpHostApprovalAllowOnce => 'Allow for session';
 
   @override
   String get httpHostApprovalAlwaysAllow => 'Always allow';

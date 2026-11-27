@@ -198,8 +198,19 @@ fn ensure_can_submit_wallpaper_intent(pm: &ProcessManager, pid: u64) -> Result<(
     }
 }
 
+type InspectedWallpaperMap =
+    std::sync::Mutex<std::collections::BTreeMap<(u64, String), (Option<String>, u64)>>;
+
+static INSPECTED_WALLPAPER_SOURCES: std::sync::OnceLock<InspectedWallpaperMap> =
+    std::sync::OnceLock::new();
+
+fn inspected_sources_map() -> &'static InspectedWallpaperMap {
+    INSPECTED_WALLPAPER_SOURCES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
 /// Inspects a VFS path strictly within `caller_pid`'s Plan 9 namespace before showing
-/// the trusted wallpaper confirmation portal.
+/// the trusted wallpaper confirmation portal, pinning its `(version_hex, size)` to prevent TOCTOU.
 pub async fn inspect_wallpaper_source(
     pm: &ProcessManager,
     caller_pid: u64,
@@ -237,6 +248,15 @@ pub async fn inspect_wallpaper_source(
             .into_data()
     };
     let (mime, kind) = classify_wallpaper_media(&file_name, &prefix)?;
+    if let Ok(mut map) = inspected_sources_map().lock() {
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(
+            (caller_pid, vfs_path.as_str().to_owned()),
+            (st.version_hex.clone(), st.size),
+        );
+    }
     Ok(WallpaperSourceInfo {
         file_name,
         mime,
@@ -268,6 +288,16 @@ pub async fn commit_wallpaper_from_vfs(
         return Err(ClientError::new(
             ClientErrorCode::IsADirectory,
             "cannot use a directory as wallpaper",
+        ));
+    }
+    if let Ok(mut map) = inspected_sources_map().lock()
+        && let Some((expected_ver, expected_size)) =
+            map.remove(&(caller_pid, vfs_path.as_str().to_owned()))
+        && (expected_ver != st.version_hex || expected_size != st.size)
+    {
+        return Err(ClientError::new(
+            ClientErrorCode::Conflict,
+            "wallpaper source file changed between confirmation and commit",
         ));
     }
     let file_name = sanitize_file_name(vfs_path.file_name().unwrap_or("wallpaper"));

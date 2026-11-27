@@ -788,5 +788,33 @@ void main() {
         }
       },
     );
+
+    test(
+      'assembleFlatWebSrcdocHtml resists HTML5 comment and bogus DOCTYPE CSP breakout differentials',
+      () {
+        for (final trickyHtml in const <String>[
+          '<!--><head></head><script>alert(1)</script>',
+          '<!---><head></head><script>alert(1)</script>',
+          '<!doctype html "><head></head><script>alert(1)</script>',
+        ]) {
+          final assembled = assembleFlatWebSrcdocHtml(
+            rawHtml: trickyHtml,
+            sdkJs: '/*sdk*/',
+            stageAttachNonce: 'nonce-1',
+            tokensCss: ':root{}',
+          );
+          expect(
+            assembled.startsWith('<!doctype html><html><head>'),
+            isTrue,
+            reason:
+                'malformed preamble must fall back to clean head wrapper: $trickyHtml',
+          );
+          final cspIndex = assembled.indexOf('http-equiv="Content-Security-Policy"');
+          final bodyIndex = assembled.indexOf(trickyHtml);
+          expect(cspIndex, greaterThan(0));
+          expect(cspIndex, lessThan(bodyIndex));
+        }
+      },
+    );
   });
 }

@@ -722,6 +722,7 @@ enum KernelLogEntryV1 {
     },
     AdmittedRecord(SignedRecordV1),
     LocalWork(LocalWorkEntry),
+    ForgetDomain(AccessDomainId),
 }
 
 impl KernelLogEntryV1 {
@@ -765,6 +766,12 @@ impl KernelLogEntryV1 {
                 w.reason.encode(&mut enc);
                 w.record.encode(&mut enc);
             }
+            Self::ForgetDomain(domain) => {
+                enc.array(3);
+                SchemaVersion.encode(&mut enc);
+                enc.unsigned(5);
+                domain.encode(&mut enc);
+            }
         }
         enc.into_bytes()
     }
@@ -799,6 +806,10 @@ impl KernelLogEntryV1 {
                 let reason = LocalWorkReason::decode(&mut dec).map_err(KernelError::from)?;
                 let record = SignedRecordV1::decode(&mut dec).map_err(KernelError::from)?;
                 Self::LocalWork(LocalWorkEntry { reason, record })
+            }
+            (5, 3) => {
+                let domain = AccessDomainId::decode(&mut dec).map_err(KernelError::from)?;
+                Self::ForgetDomain(domain)
             }
             _ => return Err(KernelError::Decode(replica_kernel::DecodeError::InvalidValue).into()),
         };
@@ -1659,12 +1670,13 @@ impl LocalNode {
                                 &rejected_ids,
                             )
                             .await?;
-                            let _ = kernel.apply_domain_control_with_cold(r, &cold_metas)?;
+                            let _ =
+                                kernel.apply_domain_control_with_cold_mode(r, &cold_metas, true)?;
                         } else {
-                            let _ = kernel.apply_domain_control(r)?;
+                            let _ = kernel.apply_domain_control_replay(r)?;
                         }
                     } else {
-                        let _ = kernel.apply_domain_control(r)?;
+                        let _ = kernel.apply_domain_control_replay(r)?;
                     }
                 }
                 KernelLogEntryV1::PhaseSecret {
@@ -1708,6 +1720,9 @@ impl LocalNode {
                 }
                 KernelLogEntryV1::LocalWork(w) => {
                     kernel.restore_local_work(w);
+                }
+                KernelLogEntryV1::ForgetDomain(domain) => {
+                    let _ = kernel.forget_domain(domain);
                 }
             }
         }
@@ -2555,28 +2570,40 @@ impl LocalNode {
         Ok(guard.quota.stats())
     }
 
-    // ==================== Handshake Verification Bridge (L2 -> L1) ====================
+    // ==================== Handshake Verification Bridge ====================
 
     pub fn start_handshake(
         &self,
+        expected_server_endpoint: crate::EndpointId,
         peer_meta: Vec<u8>,
     ) -> Result<(PeerHandshakeInitiator, HandshakeHello), NodeError> {
         let dev = self.local_device()?;
+        let local_ep = self.net.local_endpoint_id();
         let mut nonce = [0u8; 32];
         self.env.fill_random(&mut nonce);
-        Ok(PeerHandshakeInitiator::start(&dev, nonce, peer_meta)?)
+        Ok(PeerHandshakeInitiator::start(
+            &dev,
+            local_ep,
+            expected_server_endpoint,
+            nonce,
+            peer_meta,
+        )?)
     }
 
     pub fn respond_handshake(
         &self,
+        expected_client_endpoint: crate::EndpointId,
         peer_meta: Vec<u8>,
         client_hello: HandshakeHello,
     ) -> Result<(PeerHandshakeResponder, HandshakeAuth), NodeError> {
         let dev = self.local_device()?;
+        let local_ep = self.net.local_endpoint_id();
         let mut nonce = [0u8; 32];
         self.env.fill_random(&mut nonce);
         Ok(PeerHandshakeResponder::respond(
             &dev,
+            local_ep,
+            expected_client_endpoint,
             nonce,
             peer_meta,
             client_hello,
@@ -2645,7 +2672,7 @@ impl LocalNode {
         &self,
         record: DomainControlRecordV1,
     ) -> Result<DomainControlId, NodeError> {
-        self.apply_domain_control_with_fabric_ops(record, Vec::new())
+        self.apply_domain_control_with_fabric_ops_mode(record, Vec::new(), false)
             .await
     }
 
@@ -2654,6 +2681,16 @@ impl LocalNode {
         record: DomainControlRecordV1,
         fabric_ops: Vec<FabricKvOp>,
     ) -> Result<DomainControlId, NodeError> {
+        self.apply_domain_control_with_fabric_ops_mode(record, fabric_ops, false)
+            .await
+    }
+
+    pub async fn apply_domain_control_with_fabric_ops_mode(
+        &self,
+        record: DomainControlRecordV1,
+        fabric_ops: Vec<FabricKvOp>,
+        replay_prefix: bool,
+    ) -> Result<DomainControlId, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
         let (seq, cold_scan_ctx) = {
@@ -2661,7 +2698,9 @@ impl LocalNode {
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            let (_, seals_phases) = guard.kernel.preview_domain_control_seal_info(&record)?;
+            let (_, seals_phases) = guard
+                .kernel
+                .preview_domain_control_seal_info_mode(&record, replay_prefix)?;
             let scan_ctx = if seals_phases && let Ok(unlocked) = guard.unlocked() {
                 let dom = record.domain;
                 let start = (dom, ObjectId::from_bytes([0u8; 32]));
@@ -2732,12 +2771,24 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-        let cid = guard
-            .kernel
-            .apply_domain_control_with_cold(record, &cold_metas)?;
+        let cid =
+            guard
+                .kernel
+                .apply_domain_control_with_cold_mode(record, &cold_metas, replay_prefix)?;
         guard.next_commit_seq = seq.saturating_add(1);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(cid)
+    }
+
+    pub fn certified_replay_prefix_ids(
+        &self,
+        records: &[DomainControlRecordV1],
+    ) -> Result<BTreeSet<DomainControlId>, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        Ok(guard.kernel.certified_replay_prefix_ids(records))
     }
 
     /// Pure read-only dry-run applying `controls` against a cloned kernel snapshot without
@@ -2756,8 +2807,10 @@ impl LocalNode {
             let _ = guard.unlocked()?;
             guard.kernel.clone()
         };
+        let certified = staged.certified_replay_prefix_ids(controls);
         for dc in controls {
-            let _ = staged.apply_domain_control(dc.clone())?;
+            let replay = certified.contains(&dc.control_id());
+            let _ = staged.apply_domain_control_with_cold_mode(dc.clone(), &[], replay)?;
         }
         let Some(dom) = staged.domain(domain) else {
             return Ok(None);
@@ -2767,6 +2820,125 @@ impl LocalNode {
             .parent_domain()
             .and_then(|pid| staged.domain(pid));
         Ok(dom.effective_role(user, parent))
+    }
+
+    /// Pure read-only dry-run verifying an invitation admission response BEFORE mutating local
+    /// state: checks that `domain_controls` contains `expected_grant` issued by
+    /// `expected_grant.issuer`, that `expected_grant.issuer.user` holds authority in `domain`,
+    /// and that `claimer` is admitted with an active effective role.
+    pub fn preview_invitation_admission(
+        &self,
+        domain: AccessDomainId,
+        expected_grant: &replica_kernel::JoinGrantSpec,
+        claimer: UserId,
+        member_user_controls: &[UserControlRecordV1],
+        domain_controls: &[DomainControlRecordV1],
+    ) -> Result<BTreeSet<DomainControlId>, NodeError> {
+        let mut staged = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let _ = guard.unlocked()?;
+            guard.kernel.clone()
+        };
+        for uc in member_user_controls {
+            let _res = staged.apply_user_control(uc.clone());
+        }
+        let certified = staged.certified_replay_prefix_ids(domain_controls);
+        for dc in domain_controls {
+            let replay = certified.contains(&dc.control_id());
+            let _ = staged.apply_domain_control_with_cold_mode(dc.clone(), &[], replay)?;
+        }
+        let dom = staged
+            .domain(domain)
+            .ok_or(NodeError::Kernel(KernelError::UnknownDomain))?;
+        let Some(on_chain_grant) = dom.join_grants().get(&expected_grant.grant_id) else {
+            return Err(NodeError::Kernel(KernelError::Unauthorized));
+        };
+        if on_chain_grant.spec() != expected_grant {
+            return Err(NodeError::Kernel(KernelError::Unauthorized));
+        }
+        let parent = dom
+            .genesis()
+            .parent_domain()
+            .and_then(|pid| staged.domain(pid));
+        if dom.effective_role(claimer, parent).is_none() {
+            return Err(NodeError::Kernel(KernelError::Unauthorized));
+        }
+        Ok(certified)
+    }
+
+    /// Pure read-only dry-run staging candidate `user_controls` and `domain_controls` for a
+    /// target domain (and optional parent) to determine which `UserId`s are referenced by
+    /// cryptographically accepted domain controls — preventing unverified control frames from
+    /// injecting synthetic `UserControlRecordV1` chains into the WAL.
+    pub fn preview_accepted_control_sync_users(
+        &self,
+        domain: AccessDomainId,
+        parent_domain: Option<AccessDomainId>,
+        candidate_user_controls: &[UserControlRecordV1],
+        candidate_domain_controls: &[DomainControlRecordV1],
+    ) -> Result<(BTreeSet<UserId>, BTreeSet<DomainControlId>), NodeError> {
+        let mut staged = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let _ = guard.unlocked()?;
+            guard.kernel.clone()
+        };
+        for uc in candidate_user_controls {
+            let _res = staged.apply_user_control(uc.clone());
+        }
+        let certified = staged.certified_replay_prefix_ids(candidate_domain_controls);
+        let mut accepted_users = BTreeSet::new();
+        for dc in candidate_domain_controls {
+            if dc.domain != domain && Some(dc.domain) != parent_domain {
+                continue;
+            }
+            let replay = certified.contains(&dc.control_id());
+            if staged
+                .apply_domain_control_with_cold_mode(dc.clone(), &[], replay)
+                .is_ok()
+            {
+                accepted_users.insert(dc.author.user);
+                match &dc.op {
+                    replica_kernel::DomainControlOp::Genesis {
+                        spec,
+                        initial_members,
+                    } => {
+                        accepted_users.insert(spec.founder);
+                        for &u in initial_members.keys() {
+                            accepted_users.insert(u);
+                        }
+                    }
+                    replica_kernel::DomainControlOp::SetMemberRole { user, .. }
+                    | replica_kernel::DomainControlOp::AdmitByGrant { user, .. }
+                    | replica_kernel::DomainControlOp::RemoveMember { user } => {
+                        accepted_users.insert(*user);
+                    }
+                    replica_kernel::DomainControlOp::AuthorizeChildTakeover {
+                        successor, ..
+                    } => {
+                        accepted_users.insert(successor.user);
+                    }
+                    replica_kernel::DomainControlOp::SetDesignatedSuccessor {
+                        successor: Some(dev),
+                    }
+                    | replica_kernel::DomainControlOp::FreezeEpoch {
+                        designated_successor: Some(dev),
+                    } => {
+                        accepted_users.insert(dev.user);
+                    }
+                    replica_kernel::DomainControlOp::GrantPhaseAccess { recipient, .. } => {
+                        accepted_users.insert(recipient.user);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok((accepted_users, certified))
     }
 
     pub async fn register_phase_secret(
@@ -2847,6 +3019,115 @@ impl LocalNode {
     /// Returns the number of WAL entries currently stored in `NS_KERNEL_LOG`.
     pub async fn wal_entry_count(&self) -> Result<usize, NodeError> {
         Ok(Self::scan_all_ns(&self.store, NS_KERNEL_LOG).await?.len())
+    }
+
+    /// Locally removes all durable and in-memory kernel state associated with `domain` without
+    /// emitting any domain control records or rotating keys.
+    ///
+    /// Persists a `ForgetDomain` WAL entry and deletes all cold-record rows, key-shard rows, and
+    /// domain-owned retention pins in a single durable transaction, then compacts the checkpoint
+    /// and reclaims orphaned blob chunks.
+    pub async fn forget_domain(&self, domain: AccessDomainId) -> Result<(), NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+
+        let (commit_seq, pin_ids) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let _ = guard.unlocked()?;
+            let mut pin_ids = Vec::new();
+            for (&(d, rid), _) in guard.kernel.record_index_iter() {
+                if d == domain && guard.kernel.retention_pins().contains_key(&rid) {
+                    pin_ids.push(rid);
+                }
+            }
+            for entry in guard.kernel.local_works() {
+                if entry.record.context.domain == domain {
+                    let rid = entry.record.record_id();
+                    if guard.kernel.retention_pins().contains_key(&rid) {
+                        pin_ids.push(rid);
+                    }
+                }
+            }
+            (guard.next_commit_seq, pin_ids)
+        };
+
+        let cold_rows =
+            Self::scan_prefix_all(&self.store, NS_COLD_RECORDS, domain.as_bytes().to_vec()).await?;
+        let shard_rows =
+            Self::scan_prefix_all(&self.store, NS_KEY_SHARDS, domain.as_bytes().to_vec()).await?;
+
+        let mut ops = Vec::with_capacity(1 + cold_rows.len() + shard_rows.len() + pin_ids.len());
+        ops.push(KvWriteOp::Put {
+            ns: NS_KERNEL_LOG,
+            key: commit_seq.to_be_bytes().to_vec(),
+            value: Bytes::from(KernelLogEntryV1::ForgetDomain(domain).encode_bytes()),
+        });
+        for (k, _) in cold_rows {
+            ops.push(KvWriteOp::Delete {
+                ns: NS_COLD_RECORDS,
+                key: k,
+            });
+        }
+        for (k, _) in shard_rows {
+            ops.push(KvWriteOp::Delete {
+                ns: NS_KEY_SHARDS,
+                key: k,
+            });
+        }
+        for rid in pin_ids {
+            ops.push(KvWriteOp::Delete {
+                ns: NS_RETENTION_PIN,
+                key: rid.as_bytes().to_vec(),
+            });
+        }
+
+        self.persist_batch_durable(ops).await?;
+
+        let extra_pins = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            guard.next_commit_seq = commit_seq.saturating_add(1);
+            if let Ok(unlocked) = guard.unlocked_mut() {
+                unlocked.key_shard_ranges.retain(|&(d, _), _| d != domain);
+            }
+            guard.kernel.forget_domain(domain)
+        };
+
+        if !extra_pins.is_empty() {
+            let pin_deletes = extra_pins
+                .into_iter()
+                .map(|rid| KvWriteOp::Delete {
+                    ns: NS_RETENTION_PIN,
+                    key: rid.as_bytes().to_vec(),
+                })
+                .collect();
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort deletion of expired retention pins during domain purge"
+            )]
+            let _ = self.persist_batch_durable(pin_deletes).await;
+        }
+
+        // Best-effort checkpoint compaction to truncate earlier WAL entries referencing `domain`.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort checkpoint compaction after domain purge"
+        )]
+        let _ = self.compact_checkpoint_locked().await;
+        drop(_gate);
+
+        // Best-effort conservative blob GC sweep to reclaim chunks orphaned by the removed domain.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort conservative GC sweep after domain purge"
+        )]
+        let _ = self.step_conservative_gc(usize::MAX).await;
+        Ok(())
     }
 
     /// Persists an AEAD-authenticated dual-slot checkpoint and truncates covered WAL entries.

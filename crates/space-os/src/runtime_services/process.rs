@@ -1148,8 +1148,14 @@ pub struct HttpHostApprovalKey {
     pub context_domain_hex: String,
     pub package_ref_key: String,
     pub unit_id: String,
+    #[serde(default = "default_https_scheme")]
+    pub scheme: String,
     pub host: String,
     pub port: u16,
+}
+
+fn default_https_scheme() -> String {
+    "https".to_owned()
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -1238,6 +1244,8 @@ pub(crate) fn is_non_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
         || v4.is_broadcast()
         || v4.is_multicast()
         || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+        || o[0] == 0 // "this network" 0.0.0.0/8
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments 192.0.0.0/24
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmark 198.18.0.0/15
         || (o[0] == 192 && o[1] == 0 && o[2] == 2) // TEST-NET-1
         || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2
@@ -1247,32 +1255,22 @@ pub(crate) fn is_non_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
 
 pub(crate) fn is_non_public_ipv6(v6: std::net::Ipv6Addr) -> bool {
     let s = v6.segments();
-    let ipv4_translated =
-        (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0).then(
-            || {
-                let [a, b] = s[6].to_be_bytes();
-                let [c, d] = s[7].to_be_bytes();
-                std::net::Ipv4Addr::new(a, b, c, d)
-            },
+    // 6to4 (2002::/16): inspect the embedded IPv4 address in segments 1..=2.
+    if s[0] == 0x2002 {
+        let embedded = std::net::Ipv4Addr::new(
+            (s[1] >> 8) as u8,
+            (s[1] & 0xff) as u8,
+            (s[2] >> 8) as u8,
+            (s[2] & 0xff) as u8,
         );
-    let six_to_four = (s[0] == 0x2002).then(|| {
-        let [a, b] = s[1].to_be_bytes();
-        let [c, d] = s[2].to_be_bytes();
-        std::net::Ipv4Addr::new(a, b, c, d)
-    });
-    v6.is_loopback()
-        || v6.is_unspecified()
-        || v6.is_multicast()
-        || (s[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-        || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-        || (s[0] & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
-        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // discard-only 100::/64
-        || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 64:ff9b::/32 (RFC 6052 + RFC 8215)
-        || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
-        || v6.to_ipv4_mapped().is_some_and(is_non_public_ipv4)
-        || v6.to_ipv4().is_some_and(is_non_public_ipv4) // deprecated IPv4-compatible ::w.x.y.z
-        || ipv4_translated.is_some_and(is_non_public_ipv4) // SIIT IPv4-translated ::ffff:0:w.x.y.z
-        || six_to_four.is_some_and(is_non_public_ipv4) // 6to4 2002:wwxx:yyzz::/48
+        return is_non_public_ipv4(embedded);
+    }
+    // Strict public global-unicast allowlist (2000::/3 excluding 2001:db8::/32 documentation
+    // and 2001:0000::/32 Teredo), rejecting IPv4-compatible, IPv4-mapped, IPv4-translated,
+    // NAT64, discard, site-local, ULA, link-local, loopback, and multicast.
+    let is_public_global =
+        (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && (s[1] == 0x0db8 || s[1] == 0x0000));
+    !is_public_global
 }
 
 pub fn is_loopback_or_private_literal(host: &str) -> bool {
@@ -1308,7 +1306,8 @@ pub struct ProcessManager {
     processes: RwLock<BTreeMap<u64, Arc<AppProcess>>>,
     next_pid: AtomicU64,
     registry_lock: Mutex<()>,
-    ephemeral_http_approvals: RwLock<BTreeSet<HttpHostApprovalKey>>,
+    ephemeral_http_approvals: RwLock<BTreeSet<(u64, HttpHostApprovalKey)>>,
+    pending_http_schemes: RwLock<BTreeMap<(u64, String, u16), String>>,
     instances: RwLock<InstanceRegistry>,
 }
 
@@ -1323,6 +1322,7 @@ impl ProcessManager {
             next_pid: AtomicU64::new(1),
             registry_lock: Mutex::new(()),
             ephemeral_http_approvals: RwLock::new(BTreeSet::new()),
+            pending_http_schemes: RwLock::new(BTreeMap::new()),
             instances: RwLock::new(InstanceRegistry::new()),
         }
     }
@@ -1525,6 +1525,9 @@ impl ProcessManager {
         if let Ok(mut approvals) = self.ephemeral_http_approvals.write() {
             approvals.clear();
         }
+        if let Ok(mut pending) = self.pending_http_schemes.write() {
+            pending.clear();
+        }
     }
 
     pub fn process(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
@@ -1565,6 +1568,12 @@ impl ProcessManager {
             }
         }
         drop(map);
+        if let Ok(mut approvals) = self.ephemeral_http_approvals.write() {
+            approvals.retain(|(p, _)| !to_kill.contains(p));
+        }
+        if let Ok(mut pending) = self.pending_http_schemes.write() {
+            pending.retain(|(p, _, _), _| !to_kill.contains(p));
+        }
         if let Ok(mut instances) = self.instances.write() {
             for target_pid in &to_kill {
                 let _ = instances.close_by_pid(*target_pid, InstanceCloseReason::UserClosed);
@@ -1661,9 +1670,18 @@ impl ProcessManager {
             safe_mode,
         } = opts;
         let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
+        let home_space = SpaceId::personal(actor);
+        // Defense-in-depth: third-party `DomainKind::Home` packages may ONLY execute when
+        // sourced from Personal Space or explicitly installed with `Global` availability.
+        if pkg.manifest.scope == DomainKind::Home
+            && !pkg.built_in
+            && pkg.source_space != Some(home_space)
+            && pkg.availability != PackageAvailabilityScope::Global
+        {
+            return Err(VfsError::PermissionDenied);
+        }
         let (context_space, context_domain, domain_kind, can_write_context) =
             if pkg.manifest.scope == DomainKind::Home || space.is_none() {
-                let home_space = SpaceId::personal(actor);
                 let home_ready = ready_personal_space(&self.fabric).await?.is_some();
                 (
                     home_space,
@@ -2015,6 +2033,7 @@ impl ProcessManager {
                     &self.sys,
                     &self.local_fs,
                     home,
+                    home,
                     binding.target_source_space_hex.as_deref(),
                     &binding.target_package_id,
                     false,
@@ -2126,6 +2145,8 @@ impl ProcessManager {
             None => false,
         };
 
+        let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
+        let personal_space = SpaceId::personal(actor);
         let _guard = self.registry_lock.lock().await;
         let mut resolved = match resolved_space {
             Some(sp) => {
@@ -2133,6 +2154,7 @@ impl ProcessManager {
                     &self.sys,
                     &self.local_fs,
                     sp,
+                    personal_space,
                     source_space_hex,
                     app_id,
                     wb.safe_mode,
@@ -2483,11 +2505,14 @@ impl ProcessManager {
         let desktop = self.ensure_wm(desktop_pid)?;
         let desktop_space = desktop.require_space()?;
         let can_write = self.space_is_writable(desktop_space).await?;
+        let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
+        let personal_space = SpaceId::personal(actor);
         let _guard = self.registry_lock.lock().await;
         let mut resolved = resolve_runnable_package(
             &self.sys,
             &self.local_fs,
             desktop_space,
+            personal_space,
             source_space_hex,
             app_id,
             desktop.safe_mode,
@@ -3426,10 +3451,13 @@ impl ProcessManager {
 
         let file_name = vfs_path.file_segment().ok_or(VfsError::InvalidPath)?;
 
+        let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
+        let personal_space = SpaceId::personal(actor);
         let mut resolved_pkg = Box::pin(resolve_runnable_package(
             &self.sys,
             &self.local_fs,
             target_space,
+            personal_space,
             chosen_cand.source_space_hex.as_deref(),
             target_app_id,
             desktop.safe_mode,
@@ -3477,6 +3505,7 @@ impl ProcessManager {
                 desktop_pid,
                 target_space,
                 target_app_id,
+                &unit.id,
                 resolved_source_space,
                 target_ref,
                 space_path,
@@ -3496,6 +3525,7 @@ impl ProcessManager {
                 desktop_pid,
                 target_space,
                 target_app_id,
+                &unit.id,
                 resolved_source_space,
             )?
         {
@@ -3937,23 +3967,31 @@ impl ProcessManager {
 
     fn approval_key_for_process(
         proc_ref: &AppProcess,
+        scheme: &str,
         host: &str,
         port: u16,
     ) -> Result<HttpHostApprovalKey, VfsError> {
+        let norm_scheme = scheme.trim().to_ascii_lowercase();
+        if norm_scheme != "https" && norm_scheme != "http" {
+            return Err(VfsError::InvalidInput(format!(
+                "unsupported scheme '{scheme}'"
+            )));
+        }
         let norm_host = normalize_approval_host(host)?;
         Ok(HttpHostApprovalKey {
             actor_hex: hex::encode(proc_ref.actor.as_bytes()),
             context_domain_hex: hex::encode(proc_ref.context_domain.as_bytes()),
             package_ref_key: proc_ref.package_ref.domain_local_key(),
             unit_id: proc_ref.unit_id.clone(),
+            scheme: norm_scheme,
             host: norm_host,
             port,
         })
     }
 
     /// Evaluates whether `pid` is authorized to send an outbound HTTP(S) request to `(scheme, host, port)`
-    /// against its static `com.noosalt.net@1:http` allowlist and four-tuple dynamic approval store
-    /// `(Actor, ContextDomain, PackageRef, UnitId, host, port)`.
+    /// against its static `com.noosalt.net@1:http` allowlist and scheme-bound runtime approval store
+    /// `(Actor, ContextDomain, PackageRef, UnitId, scheme, host, port)`.
     pub async fn check_process_http_target(
         &self,
         pid: u64,
@@ -3973,15 +4011,16 @@ impl ProcessManager {
                 reason: format!("unsupported scheme '{scheme}'"),
             });
         }
-        let key = Self::approval_key_for_process(&proc_ref, host, port)?;
+        let key = Self::approval_key_for_process(&proc_ref, &norm_scheme, host, port)?;
         let is_local_or_private = is_loopback_or_private_literal(&key.host);
 
-        // 1. Check explicit per-(Actor, ContextDomain, PackageRef, UnitId, host, port) runtime approvals.
+        // 1. Check explicit per-(pid, Actor, ContextDomain, PackageRef, UnitId, scheme, host, port)
+        //    session approvals and persisted approvals (HTTPS approval never downgrades to HTTP).
         let in_ephemeral = self
             .ephemeral_http_approvals
             .read()
             .map_err(|_| VfsError::Backend("approval lock poisoned".into()))?
-            .contains(&key);
+            .contains(&(pid, key.clone()));
         if in_ephemeral {
             return Ok(HttpHostPolicyDecision::Allowed {
                 is_explicit_loopback: is_local_or_private,
@@ -3994,9 +4033,19 @@ impl ProcessManager {
             });
         }
 
+        let record_pending_scheme = |host_key: &str, norm_sch: &str| {
+            if let Ok(mut pending) = self.pending_http_schemes.write() {
+                if pending.len() >= 1024 {
+                    pending.clear();
+                }
+                pending.insert((pid, host_key.to_owned(), port), norm_sch.to_owned());
+            }
+        };
+
         // 2. Loopback/private targets NEVER match static public allowlists (including "*")
-        //    and always require explicit runtime host:port approval!
+        //    and always require explicit runtime scheme://host:port approval!
         if is_local_or_private {
+            record_pending_scheme(&key.host, &norm_scheme);
             return Ok(HttpHostPolicyDecision::RequiresApproval {
                 host: key.host,
                 port,
@@ -4006,6 +4055,7 @@ impl ProcessManager {
 
         // 3. Non-loopback static targets require HTTPS by default.
         if norm_scheme != "https" {
+            record_pending_scheme(&key.host, &norm_scheme);
             return Ok(HttpHostPolicyDecision::RequiresApproval {
                 host: key.host,
                 port,
@@ -4023,6 +4073,7 @@ impl ProcessManager {
             });
         }
 
+        record_pending_scheme(&key.host, &norm_scheme);
         Ok(HttpHostPolicyDecision::RequiresApproval {
             host: key.host,
             port,
@@ -4030,8 +4081,8 @@ impl ProcessManager {
         })
     }
 
-    /// Grants runtime approval for `(Actor, ContextDomain, PackageRef, UnitId, host, port)`.
-    /// Called exclusively by the L5 trusted host after explicit user confirmation.
+    /// Grants runtime approval for `(Actor, ContextDomain, PackageRef, UnitId, scheme, host, port)`.
+    /// Ephemeral approvals (`persist == false`) are strictly scoped to `pid` and cleared on exit.
     pub async fn approve_process_http_host(
         &self,
         pid: u64,
@@ -4043,7 +4094,14 @@ impl ProcessManager {
         if !proc_ref.has_capability(CAP_NET_HTTP) {
             return Err(VfsError::PermissionDenied);
         }
-        let key = Self::approval_key_for_process(&proc_ref, host, port)?;
+        let norm_host = normalize_approval_host(host)?;
+        let scheme = self
+            .pending_http_schemes
+            .write()
+            .ok()
+            .and_then(|mut m| m.remove(&(pid, norm_host.clone(), port)))
+            .unwrap_or_else(|| "https".to_owned());
+        let key = Self::approval_key_for_process(&proc_ref, &scheme, &norm_host, port)?;
         if persist {
             let _guard = self.registry_lock.lock().await;
             let mut doc = self.load_http_approvals().await?;
@@ -4057,7 +4115,7 @@ impl ProcessManager {
                 .ephemeral_http_approvals
                 .write()
                 .map_err(|_| VfsError::Backend("approval lock poisoned".into()))?;
-            guard.insert(key.clone());
+            guard.insert((pid, key.clone()));
         }
         Ok(ApprovedHttpHostInfo {
             actor_hex: key.actor_hex,
@@ -4079,23 +4137,31 @@ impl ProcessManager {
         port: u16,
     ) -> Result<bool, VfsError> {
         let norm_host = normalize_approval_host(host)?;
-        let key = HttpHostApprovalKey {
-            actor_hex: hex::encode(actor.as_bytes()),
-            context_domain_hex: context_domain_hex.trim().to_ascii_lowercase(),
-            package_ref_key: package_ref_key.trim().to_owned(),
-            unit_id: unit_id.trim().to_owned(),
-            host: norm_host,
-            port,
+        let actor_hex = hex::encode(actor.as_bytes());
+        let ctx_hex = context_domain_hex.trim().to_ascii_lowercase();
+        let pkg_key = package_ref_key.trim();
+        let unit = unit_id.trim();
+        let matches = |k: &HttpHostApprovalKey| {
+            k.actor_hex == actor_hex
+                && k.context_domain_hex == ctx_hex
+                && k.package_ref_key == pkg_key
+                && k.unit_id == unit
+                && k.host == norm_host
+                && k.port == port
         };
-        let mut removed = self
-            .ephemeral_http_approvals
-            .write()
-            .map_err(|_| VfsError::Backend("approval lock poisoned".into()))?
-            .remove(&key);
+        let mut removed = {
+            let mut guard = self
+                .ephemeral_http_approvals
+                .write()
+                .map_err(|_| VfsError::Backend("approval lock poisoned".into()))?;
+            let before = guard.len();
+            guard.retain(|(_, k)| !matches(k));
+            guard.len() != before
+        };
         let _guard = self.registry_lock.lock().await;
         let mut doc = self.load_http_approvals().await?;
         let before = doc.approvals.len();
-        doc.approvals.retain(|k| k != &key);
+        doc.approvals.retain(|k| !matches(k));
         if doc.approvals.len() != before {
             removed = true;
             self.save_http_approvals(&doc).await?;
@@ -4113,8 +4179,8 @@ impl ProcessManager {
             .read()
             .map_err(|_| VfsError::Backend("approval lock poisoned".into()))?
             .iter()
-            .filter(|k| k.actor_hex == actor_hex)
-            .cloned()
+            .filter(|(_, k)| k.actor_hex == actor_hex)
+            .map(|(_, k)| k.clone())
             .collect();
         let persisted = self.load_http_approvals().await?;
         for k in persisted.approvals {
@@ -4294,10 +4360,13 @@ impl ProcessManager {
         unit_id_trimmed: &str,
     ) -> Result<(ResolvedRunnablePackage, UnitSpec, bool), VfsError> {
         let can_write = self.space_is_writable(space).await?;
+        let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
+        let personal_space = SpaceId::personal(actor);
         let mut resolved = resolve_runnable_package(
             &self.sys,
             &self.local_fs,
             space,
+            personal_space,
             source_space_hex,
             app_id,
             false,
@@ -4324,9 +4393,12 @@ impl ProcessManager {
 
         let unit_caps = unit.capability_ids();
         let allowed_unit_caps: BTreeSet<&str> = unit_caps.iter().map(String::as_str).collect();
-        resolved.approved_capabilities.retain(|cap| {
-            cap == CAP_SERVICE_BACKGROUND || allowed_unit_caps.contains(cap.as_str())
-        });
+        if !allowed_unit_caps.contains(CAP_SERVICE_BACKGROUND) {
+            return Err(VfsError::PermissionDenied);
+        }
+        resolved
+            .approved_capabilities
+            .retain(|cap| allowed_unit_caps.contains(cap.as_str()));
 
         resolved.approved_mounts =
             narrow_unit_mounts(&resolved.approved_mounts, &unit.requested_mounts())?;
@@ -4382,6 +4454,7 @@ impl ProcessManager {
         desktop_pid: u64,
         context_space: SpaceId,
         app_id: &str,
+        unit_id: &str,
         source_space: Option<SpaceId>,
         target_ref: Option<(AccessDomainId, ObjectId)>,
         space_path: &VfsPath,
@@ -4393,8 +4466,10 @@ impl ProcessManager {
             .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
         for proc_ref in map.values() {
             if (proc_ref.ppid == Some(desktop_pid) || proc_ref.ppid.is_some())
+                && proc_ref.kind == ProcessKind::Gui
                 && proc_ref.space == Some(context_space)
                 && proc_ref.app_id == app_id
+                && proc_ref.unit_id == unit_id
                 && proc_ref.source_space == source_space
                 && !proc_ref.namespace.is_invalidated()
                 && let Ok(handles) = proc_ref.open_handles.read()
@@ -4424,6 +4499,7 @@ impl ProcessManager {
         desktop_pid: u64,
         context_space: SpaceId,
         app_id: &str,
+        unit_id: &str,
         source_space: Option<SpaceId>,
     ) -> Result<Option<Arc<AppProcess>>, VfsError> {
         let map = self
@@ -4432,8 +4508,10 @@ impl ProcessManager {
             .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
         for proc_ref in map.values() {
             if (proc_ref.ppid == Some(desktop_pid) || proc_ref.ppid.is_some())
+                && proc_ref.kind == ProcessKind::Gui
                 && proc_ref.space == Some(context_space)
                 && proc_ref.app_id == app_id
+                && proc_ref.unit_id == unit_id
                 && proc_ref.source_space == source_space
                 && !proc_ref.namespace.is_invalidated()
             {

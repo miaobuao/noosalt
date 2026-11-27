@@ -258,7 +258,7 @@ async fn raw_peer_link_rpc(
         ProtocolFlags::V1,
     );
     let (init, hello) = client_node
-        .start_handshake(caps.to_canonical_bytes())
+        .start_handshake(target_ep, caps.to_canonical_bytes())
         .expect("hello");
     stream
         .send_frame(Bytes::from(hello.to_canonical_bytes()))
@@ -1976,6 +1976,11 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
         None, // <-- missing phase_secret_commit while key_distribution is Some!
         Some(dummy_inline),
         &alice_d,
+    );
+    assert!(
+        DomainControlRecordV1::from_canonical_bytes(&missing_commit_dc.to_canonical_bytes())
+            .is_err(),
+        "key_distribution without phase_secret_commit MUST fail canonical wire decode"
     );
     let err = alice_node
         .apply_domain_control(missing_commit_dc)

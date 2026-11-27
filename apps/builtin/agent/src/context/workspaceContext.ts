@@ -93,9 +93,19 @@ export async function discoverWorkspaceProjectInstructions(
   return found;
 }
 
+function escapeXmlWorkspaceText(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 /**
  * Formats low-frequency project instruction files (`AGENTS.md` / `CLAUDE.md`) for
  * the `workspace.instructions` `instruction`-layer context section.
+ * Escapes XML delimiters and frames workspace files as untrusted project guidance
+ * that cannot override core security policies or user approvals.
  */
 export function formatWorkspaceInstructionsSection(
   projectInstructions: ReadonlyArray<ProjectInstructionFile>,
@@ -103,7 +113,8 @@ export function formatWorkspaceInstructionsSection(
   if (projectInstructions.length === 0) return null;
   const sorted = [...projectInstructions].sort((a, b) => a.path.localeCompare(b.path));
   const lines = sorted.map(
-    (doc) => `<project_instructions path="${doc.path}">\n${doc.content}\n</project_instructions>`,
+    (doc) =>
+      `<project_instructions path="${escapeXmlWorkspaceText(doc.path)}" trust="workspace">\n${escapeXmlWorkspaceText(doc.content)}\n</project_instructions>`,
   );
   return lines.join("\n\n");
 }

@@ -80,6 +80,10 @@ const PURPOSE_SYNC_PHASE_SECRET_INFO: &[u8] = b"noosalt/sync-phase-secret-info/v
 const PURPOSE_SYNC_PHASE_SECRET_AAD: &[u8] = b"noosalt/sync-phase-secret-aad/v1";
 const PURPOSE_SYNC_PIN_ID: &[u8] = b"noosalt/sync-retention-pin/v1";
 const MAX_CONCURRENT_INBOUND_STREAMS: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CONCURRENT_CEREMONY_STREAMS: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CONCURRENT_DROP_SUBSCRIBES: usize = 64;
 const MAX_CONCURRENT_MESH_SYNCS: usize = 32;
 const STREAM_IO_TIMEOUT_MS: u64 = 15_000;
 const MAX_SYNC_RECORDS_PER_ROUND: usize = 256;
@@ -431,6 +435,10 @@ pub struct FabricNode {
     #[cfg(not(target_arch = "wasm32"))]
     stream_semaphore: Arc<Semaphore>,
     #[cfg(not(target_arch = "wasm32"))]
+    ceremony_semaphore: Arc<Semaphore>,
+    #[cfg(not(target_arch = "wasm32"))]
+    drop_subscribe_semaphore: Arc<Semaphore>,
+    #[cfg(not(target_arch = "wasm32"))]
     mesh_sync_semaphore: Arc<Semaphore>,
     pub(crate) events_tx: broadcast::Sender<FabricEvent>,
 }
@@ -476,6 +484,10 @@ impl FabricNode {
             drop_recv_gate: AsyncMutex::new(()),
             #[cfg(not(target_arch = "wasm32"))]
             stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_STREAMS)),
+            #[cfg(not(target_arch = "wasm32"))]
+            ceremony_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CEREMONY_STREAMS)),
+            #[cfg(not(target_arch = "wasm32"))]
+            drop_subscribe_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DROP_SUBSCRIBES)),
             #[cfg(not(target_arch = "wasm32"))]
             mesh_sync_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MESH_SYNCS)),
             events_tx,
@@ -639,7 +651,7 @@ impl FabricNode {
         Ok(self.node.list_local_works()?)
     }
 
-    async fn recv_frame_timed(
+    pub(crate) async fn recv_frame_timed(
         &self,
         stream: &dyn node_substrate::ByteStream,
     ) -> Result<Option<Bytes>, FabricError> {
@@ -933,13 +945,24 @@ impl FabricNode {
         #[cfg(not(target_arch = "wasm32"))]
         {
             while let Some(inbound) = net.accept_raw_stream().await {
-                let Ok(permit) = Arc::clone(&self.stream_semaphore).acquire_owned().await else {
-                    break;
+                let is_ceremony = matches!(
+                    inbound.alpn.as_bytes(),
+                    x if x == node_substrate::PAIRING_ALPN
+                        || x == node_substrate::INVITATION_ALPN
+                        || x == node_substrate::RECOVERY_ALPN
+                );
+                let pool = if is_ceremony {
+                    Arc::clone(&self.ceremony_semaphore)
+                } else {
+                    Arc::clone(&self.stream_semaphore)
+                };
+                let Ok(permit) = pool.try_acquire_owned() else {
+                    inbound.stream.close().await;
+                    continue;
                 };
                 let handler = Arc::clone(&self);
                 tokio::spawn(async move {
-                    let _permit = permit;
-                    if let Err(err) = handler.handle_inbound_stream(inbound).await {
+                    if let Err(err) = handler.handle_inbound_stream(inbound, Some(permit)).await {
                         let _ = err;
                     }
                 });
@@ -1023,7 +1046,10 @@ impl FabricNode {
     async fn handle_inbound_stream(
         &self,
         inbound: node_substrate::InboundRawStream,
+        #[cfg(not(target_arch = "wasm32"))] rpc_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<(), FabricError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut rpc_permit = rpc_permit;
         match inbound.alpn.as_bytes() {
             x if x == PEER_LINK_ALPN => {}
             x if x == node_substrate::PAIRING_ALPN => {
@@ -1040,7 +1066,7 @@ impl FabricNode {
                 return Ok(());
             }
         }
-        // Step 1: Receive Client Hello -> run L2/L1 bidirectional Ed25519 handshake!
+        // Step 1: Receive Client Hello -> run bidirectional Ed25519 handshake bound to transport endpoints!
         let Some(hello_bytes) = self.recv_frame_timed(inbound.stream.as_ref()).await? else {
             return Ok(());
         };
@@ -1048,9 +1074,11 @@ impl FabricNode {
             HandshakeHello::from_canonical_bytes(&hello_bytes).map_err(KernelError::from)?;
         let _client_caps =
             PeerCaps::from_canonical_bytes(client_hello.peer_meta()).map_err(KernelError::from)?;
-        let (responder, server_auth) = self
-            .node
-            .respond_handshake(self.caps.to_canonical_bytes(), client_hello)?;
+        let (responder, server_auth) = self.node.respond_handshake(
+            inbound.peer,
+            self.caps.to_canonical_bytes(),
+            client_hello,
+        )?;
         inbound
             .stream
             .send_frame(Bytes::from(server_auth.to_canonical_bytes()))
@@ -1079,6 +1107,17 @@ impl FabricNode {
                 subscriptions,
             } = req
             {
+                // Release the short-lived RPC permit and transition to the dedicated long-lived
+                // subscription pool so DropSubscribe streams can never starve PeerLink RPCs.
+                #[cfg(not(target_arch = "wasm32"))]
+                drop(rpc_permit.take());
+                #[cfg(not(target_arch = "wasm32"))]
+                let Ok(_sub_permit) =
+                    Arc::clone(&self.drop_subscribe_semaphore).try_acquire_owned()
+                else {
+                    inbound.stream.close().await;
+                    return Ok(());
+                };
                 return self
                     .handle_drop_subscribe_stream(
                         verified.peer(),
@@ -1097,11 +1136,16 @@ impl FabricNode {
             let resp = self
                 .process_peer_request(verified.peer(), req, &mut cached_reconcile)
                 .await?;
+            let close_after = matches!(resp, PeerLinkResp::Unauthorized)
+                && !self.node.is_device_active(verified.peer())?;
             inbound
                 .stream
                 .send_frame(Bytes::from(resp.to_canonical_bytes()))
                 .await
                 .map_err(|e| FabricError::Transport(e.to_string()))?;
+            if close_after {
+                break;
+            }
         }
         inbound.stream.close().await;
         Ok(())
@@ -1332,6 +1376,10 @@ impl FabricNode {
         req: PeerLinkReq,
         cached_reconcile: &mut Option<(AccessDomainId, ObjectScope, ReconcileIndex)>,
     ) -> Result<PeerLinkResp, FabricError> {
+        // Enforce immediate per-request device retirement cutoff even on pre-existing streams.
+        if !self.node.is_device_active(peer)? {
+            return Ok(PeerLinkResp::Unauthorized);
+        }
         // Unified pre-dispatch domain membership gate for ALL post-control-sync RPCs
         // (`Reconcile`, `PushRecords`, `FetchRecords`, `FinalizeSync`, `FetchChunks`, `FetchKeyShard`).
         if let Some(target_domain) = req.member_gated_domain()
@@ -1354,76 +1402,59 @@ impl FabricNode {
                 offered_domain_controls,
                 offered_user_controls,
             } => {
-                // Scope offered user controls BEFORE persisting to prevent unauthenticated WAL/RAM
-                // injection DoS: accept only `peer.user`'s own chain, or (when `peer` is already a
-                // domain member or offering valid domain controls for `domain`) chains for users
-                // referenced by `domain` or the offered `domain` controls.
+                let existing_dom = self.node.domain_state(domain)?;
+                let is_same_user_device = self.node.local_user_opt() == Some(peer.user);
+                // Fail closed on unknown domains unless an active device of our OWN user is
+                // syncing a newly created Space across devices (prevents unauthorized remote
+                // Space injection and `member_gated_domain()` bypass).
+                if existing_dom.is_none() && !is_same_user_device {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }
                 let peer_is_member_before = self.node.effective_role(domain, peer.user)?.is_some();
-                let parent_domain = self
-                    .node
-                    .domain_state(domain)?
+                let parent_domain = existing_dom
+                    .as_ref()
                     .and_then(|d| d.genesis().parent_domain());
                 let mut allowed_uc_users: BTreeSet<UserId> = BTreeSet::new();
                 allowed_uc_users.insert(peer.user);
-                if peer_is_member_before {
-                    let collect_dc_users =
-                        |dc: &DomainControlRecordV1, out: &mut BTreeSet<UserId>| {
-                            out.insert(dc.author.user);
-                            match &dc.op {
-                                DomainControlOp::SetMemberRole { user, .. }
-                                | DomainControlOp::AdmitByGrant { user, .. }
-                                | DomainControlOp::RemoveMember { user } => {
-                                    out.insert(*user);
-                                }
-                                DomainControlOp::AuthorizeChildTakeover { successor, .. } => {
-                                    out.insert(successor.user);
-                                }
-                                DomainControlOp::SetDesignatedSuccessor {
-                                    successor: Some(dev),
-                                }
-                                | DomainControlOp::FreezeEpoch {
-                                    designated_successor: Some(dev),
-                                } => {
-                                    out.insert(dev.user);
-                                }
-                                DomainControlOp::GrantPhaseAccess { recipient, .. } => {
-                                    out.insert(recipient.user);
-                                }
-                                _ => {}
-                            }
-                        };
-                    if let Some(dom) = self.node.domain_state(domain)? {
-                        allowed_uc_users.insert(dom.genesis().founder);
-                        allowed_uc_users.insert(dom.current_owner());
-                        for &u in dom.members().keys() {
-                            allowed_uc_users.insert(u);
-                        }
-                        for rec in dom.control_records() {
-                            collect_dc_users(rec, &mut allowed_uc_users);
-                        }
-                    }
-                    if let Some(pid) = parent_domain
-                        && let Some(pdom) = self.node.domain_state(pid)?
-                    {
-                        allowed_uc_users.insert(pdom.genesis().founder);
-                        allowed_uc_users.insert(pdom.current_owner());
-                        for rec in pdom.control_records() {
-                            collect_dc_users(rec, &mut allowed_uc_users);
-                        }
-                    }
-                    for dc in &offered_domain_controls {
-                        if dc.domain == domain || Some(dc.domain) == parent_domain {
-                            collect_dc_users(dc, &mut allowed_uc_users);
-                        }
+                if let Some(ref dom) = existing_dom
+                    && (peer_is_member_before || is_same_user_device)
+                {
+                    allowed_uc_users.insert(dom.genesis().founder);
+                    allowed_uc_users.insert(dom.current_owner());
+                    for &u in dom.members().keys() {
+                        allowed_uc_users.insert(u);
                     }
                 }
+                if let Some(pid) = parent_domain
+                    && (peer_is_member_before || is_same_user_device)
+                    && let Some(pdom) = self.node.domain_state(pid)?
+                {
+                    allowed_uc_users.insert(pdom.genesis().founder);
+                    allowed_uc_users.insert(pdom.current_owner());
+                }
+                // Stage offered controls in a pure dry-run BEFORE persisting any foreign
+                // `UserControlRecordV1` to the WAL, admitting only users referenced by
+                // cryptographically accepted `DomainControlRecordV1` transitions.
+                let (accepted_dc_users, certified_prefix_ids) =
+                    if peer_is_member_before || is_same_user_device {
+                        self.node.preview_accepted_control_sync_users(
+                            domain,
+                            parent_domain,
+                            &offered_user_controls,
+                            &offered_domain_controls,
+                        )?
+                    } else {
+                        (BTreeSet::new(), BTreeSet::new())
+                    };
+                allowed_uc_users.extend(accepted_dc_users);
+
                 for uc in offered_user_controls {
                     if !allowed_uc_users.contains(&uc.user) {
                         continue;
                     }
                     #[expect(
                         clippy::let_underscore_must_use,
-                        reason = "best-effort gossip/sync intake of scoped peer user controls"
+                        reason = "best-effort sync intake of scoped peer user controls"
                     )]
                     let _ = self.node.apply_user_control(uc).await;
                 }
@@ -1436,6 +1467,13 @@ impl FabricNode {
                     if dc_domain != domain && Some(dc_domain) != parent_domain {
                         continue;
                     }
+                    if existing_dom.is_none()
+                        && !is_same_user_device
+                        && matches!(dc.op, DomainControlOp::Genesis { .. })
+                    {
+                        continue;
+                    }
+                    let dc_cid = dc.control_id();
                     let dc_seq = dc.seq;
                     let dc_epoch = dc.owner_epoch;
                     let dc_commit = dc.phase_secret_commit;
@@ -1448,7 +1486,12 @@ impl FabricNode {
                         } => Some((*target_phase, *recipient, envelope.clone())),
                         _ => None,
                     };
-                    if let Ok(head) = self.node.apply_domain_control(dc).await {
+                    let replay_prefix = certified_prefix_ids.contains(&dc_cid);
+                    if let Ok(head) = self
+                        .node
+                        .apply_domain_control_with_fabric_ops_mode(dc, Vec::new(), replay_prefix)
+                        .await
+                    {
                         controls_applied = true;
                         // Extract local `GrantPhaseAccess` / `Inline` phase secrets immediately on
                         // responder intake too so Owner-initiated pushes never lock out a member!
@@ -1921,17 +1964,17 @@ impl FabricNode {
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?;
 
-        // Bidirectional Ed25519 PeerLink handshake
-        let (initiator, client_hello) =
-            self.node.start_handshake(self.caps.to_canonical_bytes())?;
+        // Bidirectional Ed25519 PeerLink handshake bound to authenticated transport endpoints
+        let (initiator, client_hello) = self
+            .node
+            .start_handshake(peer, self.caps.to_canonical_bytes())?;
         stream
             .send_frame(Bytes::from(client_hello.to_canonical_bytes()))
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?;
-        let server_auth_bytes = stream
-            .recv_frame()
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?
+        let server_auth_bytes = self
+            .recv_frame_timed(stream.as_ref())
+            .await?
             .ok_or_else(|| FabricError::Transport("handshake closed".into()))?;
         let server_auth =
             HandshakeAuth::from_canonical_bytes(&server_auth_bytes).map_err(KernelError::from)?;
@@ -1961,10 +2004,9 @@ impl FabricNode {
             .send_frame(Bytes::from(req.to_canonical_bytes()))
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?;
-        let resp_bytes = stream
-            .recv_frame()
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?
+        let resp_bytes = self
+            .recv_frame_timed(stream.as_ref())
+            .await?
             .ok_or_else(|| FabricError::Transport("stream closed before response".into()))?;
         stream.close().await;
         let resp = PeerLinkResp::from_canonical_bytes(&resp_bytes).map_err(KernelError::from)?;
@@ -2154,6 +2196,7 @@ impl FabricNode {
         let mut controls_applied = false;
         let mut secrets_updated = false;
         let mut negotiated_shared_objects = local_aoi.clone();
+        let mut staged_user_controls: Vec<node_substrate::UserControlRecordV1> = Vec::new();
         let mut staged_domain_controls: Vec<DomainControlRecordV1> = Vec::new();
         let mut staged_phase_envelopes: Vec<(DomainControlId, node_substrate::HpkeBox)> =
             Vec::new();
@@ -2198,13 +2241,7 @@ impl FabricNode {
             let pulled_u = user_controls.len() as u64;
             let pulled_d = domain_controls.len() as u64;
 
-            for uc in user_controls {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort intake of already-known or future user control records"
-                )]
-                let _ = self.node.apply_user_control(uc).await;
-            }
+            staged_user_controls.extend(user_controls);
             staged_domain_controls.extend(domain_controls);
             staged_phase_envelopes.extend(phase_secret_envelopes);
 
@@ -2227,7 +2264,43 @@ impl FabricNode {
             }
         }
 
-        // Apply all staged DomainControls now that EVERY UserControl page has been ingested.
+        // Filter staged UserControls through a pure dry-run BEFORE persisting so a peer cannot
+        // inject arbitrary synthetic UserControl chains unrelated to `domain` or accepted DCs.
+        let mut allowed_pull_users: BTreeSet<UserId> = BTreeSet::new();
+        allowed_pull_users.insert(verified.peer().user);
+        if let Some(dom) = self.node.domain_state(domain)? {
+            allowed_pull_users.insert(dom.genesis().founder);
+            allowed_pull_users.insert(dom.current_owner());
+            for &u in dom.members().keys() {
+                allowed_pull_users.insert(u);
+            }
+        }
+        if let Some(pid) = expected_parent_domain
+            && let Some(pdom) = self.node.domain_state(pid)?
+        {
+            allowed_pull_users.insert(pdom.genesis().founder);
+            allowed_pull_users.insert(pdom.current_owner());
+        }
+        let (accepted_dc_users, certified_prefix_ids) =
+            self.node.preview_accepted_control_sync_users(
+                domain,
+                expected_parent_domain,
+                &staged_user_controls,
+                &staged_domain_controls,
+            )?;
+        allowed_pull_users.extend(accepted_dc_users);
+        for uc in staged_user_controls {
+            if !allowed_pull_users.contains(&uc.user) {
+                continue;
+            }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort intake of verified domain-relevant user controls"
+            )]
+            let _ = self.node.apply_user_control(uc).await;
+        }
+
+        // Apply all staged DomainControls now that scoped UserControls have been ingested.
         let mut external_key_fetches: Vec<(
             DomainControlId,
             u64,
@@ -2242,6 +2315,7 @@ impl FabricNode {
             if dc_domain != domain && Some(dc_domain) != expected_parent_domain {
                 continue;
             }
+            let dc_cid = dc.control_id();
             let dc_seq = dc.seq;
             let dc_epoch = dc.owner_epoch;
             let dc_commit = dc.phase_secret_commit;
@@ -2254,7 +2328,12 @@ impl FabricNode {
                 } => Some((*target_phase, *recipient, envelope.clone())),
                 _ => None,
             };
-            if let Ok(head) = self.node.apply_domain_control(dc).await {
+            let replay_prefix = certified_prefix_ids.contains(&dc_cid);
+            if let Ok(head) = self
+                .node
+                .apply_domain_control_with_fabric_ops_mode(dc, Vec::new(), replay_prefix)
+                .await
+            {
                 controls_applied = true;
                 if expected_parent_domain.is_none() && dc_domain == domain {
                     expected_parent_domain = self
@@ -3475,6 +3554,8 @@ impl FabricFacade for FabricNode {
             if let Ok(mut guard) = self.ceremonies.lock() {
                 guard.issued_invitation_secrets.clear();
                 guard.recovery_assist_secrets.clear();
+                guard.approver_pairings.clear();
+                guard.enrollee_pairing = None;
             }
             for topic in stale_topics {
                 #[expect(
@@ -3568,10 +3649,21 @@ impl FabricFacade for FabricNode {
     ) -> FabricFuture<'_, Result<node_substrate::UserControlRecordV1, FabricError>> {
         Box::pin(async move {
             let local_dev = self.node.local_device()?;
+            let retired_ep = self
+                .node
+                .user_devices(local_dev.user_id())?
+                .into_iter()
+                .find(|d| d.device == device)
+                .and_then(|d| d.endpoint);
             let rec = self
                 .node
                 .apply_local_user_control(node_substrate::UserControlOp::RetireDevice { device })
                 .await?;
+            if let Some(ep) = retired_ep
+                && device != local_dev.device_id()
+            {
+                self.node.raw_net().disconnect_endpoint(ep).await;
+            }
             if device == local_dev.device_id() {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -3784,6 +3876,136 @@ impl FabricFacade for FabricNode {
 
     fn list_domains(&self) -> FabricFuture<'_, Result<Vec<AccessDomainId>, FabricError>> {
         Box::pin(async move { Ok(self.node.list_domains()?) })
+    }
+
+    fn forget_domain_tree(
+        &self,
+        root_domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            let all_domains = self.node.list_domains()?;
+            let mut parent_map = BTreeMap::new();
+            for &dom in &all_domains {
+                if let Some(st) = self.node.domain_state(dom)? {
+                    parent_map.insert(dom, st.genesis().parent_domain());
+                }
+            }
+            let mut targets = Vec::new();
+            for &dom in &all_domains {
+                let mut cur = Some(dom);
+                let mut depth = 0usize;
+                let mut belongs = false;
+                while let Some(d) = cur {
+                    if d == root_domain {
+                        belongs = true;
+                        break;
+                    }
+                    depth += 1;
+                    if depth > 64 {
+                        break;
+                    }
+                    cur = parent_map.get(&d).copied().flatten();
+                }
+                if belongs {
+                    targets.push((depth, dom));
+                }
+            }
+            if targets.is_empty() {
+                targets.push((0, root_domain));
+            }
+            // Forget deepest child domains before the root domain.
+            targets.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+            let target_set: BTreeSet<AccessDomainId> = targets.iter().map(|(_, d)| *d).collect();
+            let mut obl_keys_to_delete: Vec<Vec<u8>> = Vec::new();
+            let mut drop_obl_keys_to_delete: Vec<Vec<u8>> = Vec::new();
+
+            for &(_, dom) in &targets {
+                self.leave_domain_topic(dom).await;
+            }
+
+            if let Ok(mut st) = self.state.lock() {
+                for &dom in &target_set {
+                    st.aoi.remove(&dom);
+                }
+                st.converged_shared
+                    .retain(|(_, d), _| !target_set.contains(d));
+                st.pending_object_leases
+                    .retain(|(d, _), _| !target_set.contains(d));
+                st.obligations.retain(|rid, entry| {
+                    if target_set.contains(&entry.domain) {
+                        obl_keys_to_delete.push(rid.as_bytes().to_vec());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                #[cfg(not(target_arch = "wasm32"))]
+                st.in_flight_syncs.retain(|(_, d)| !target_set.contains(d));
+            }
+
+            if let Ok(mut drop_st) = self.drop.lock() {
+                drop_st
+                    .bucket_domain_map
+                    .retain(|_, d| !target_set.contains(d));
+                drop_st
+                    .pending_gap_sync_domains
+                    .retain(|d| !target_set.contains(d));
+                drop_st.offline_obligations.retain(|rid, obl| {
+                    if target_set.contains(&obl.domain) || target_set.contains(&obl.parent_domain) {
+                        drop_obl_keys_to_delete.push(rid.as_bytes().to_vec());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+
+            if let Ok(mut cer) = self.ceremonies.lock() {
+                cer.pending_invitations
+                    .retain(|_, entry| !target_set.contains(&entry.domain));
+            }
+
+            let mut kv_ops = Vec::with_capacity(
+                obl_keys_to_delete.len() + drop_obl_keys_to_delete.len() + target_set.len(),
+            );
+            for key in obl_keys_to_delete {
+                kv_ops.push(FabricKvOp::Delete {
+                    bucket: FabricBucket::Obligations as u8,
+                    key,
+                });
+            }
+            for key in drop_obl_keys_to_delete {
+                kv_ops.push(FabricKvOp::Delete {
+                    bucket: FabricBucket::OfflineObl as u8,
+                    key,
+                });
+            }
+            for &dom in &target_set {
+                kv_ops.push(FabricKvOp::Delete {
+                    bucket: FabricBucket::DropGapSync as u8,
+                    key: dom.as_bytes().to_vec(),
+                });
+            }
+            if !kv_ops.is_empty() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort fabric KV purge during domain removal"
+                )]
+                let _ = self.node.fabric_kv().commit(kv_ops).await;
+            }
+
+            for (_, dom) in targets {
+                self.node.forget_domain(dom).await?;
+            }
+
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::HostChanged);
+            Ok(())
+        })
     }
 
     fn domain_info(
@@ -4107,6 +4329,19 @@ impl FabricFacade for FabricNode {
             let mut sealed_key_dist = None;
             if rotated {
                 let mut recipients = self.node.active_domain_recipient_devices(domain)?;
+                // Exclude any member absent from the parent domain OR revoked in the
+                // parent control-chain interval `(old_anchor, new_anchor]` (including
+                // revoke-then-reinvite intervals) so rotated child PhaseSecrets are
+                // NEVER sealed to users stripped by parent anchor advancement.
+                if let Some(p_state) = parent_state.as_ref() {
+                    let interval_stripped = dom
+                        .users_stripped_by_parent_anchor(p_state, p_state.head())
+                        .unwrap_or_default();
+                    recipients.retain(|(d, _)| {
+                        p_state.members().contains_key(&d.user)
+                            && !interval_stripped.contains(&d.user)
+                    });
+                }
                 match &op {
                     DomainControlOp::RemoveMember { user } => {
                         recipients.retain(|(d, _)| d.user != *user);

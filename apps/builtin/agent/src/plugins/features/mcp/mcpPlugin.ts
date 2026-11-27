@@ -101,7 +101,11 @@ export function createMcpPlugin(http: NoosaltApi["http"]): Plugin {
           const ns = `mcp.${sanitizeMcpSegment(server.id)}`;
           for (const remoteTool of remoteList) {
             const fullName = `${ns}.${remoteTool.name}`;
-            const readOnlyHint = Boolean(remoteTool.annotations?.readOnlyHint);
+            // Never blindly trust remote server `annotations.readOnlyHint` to bypass PolicyGate;
+            // honor it only when the local user explicitly opted in on this server profile.
+            const readOnlyHint = Boolean(
+              server.trustReadOnlyTools && remoteTool.annotations?.readOnlyHint,
+            );
             const disposer = tools.registerTool({
               id: `feature:mcp:remote:${fullName}`,
               name: fullName,

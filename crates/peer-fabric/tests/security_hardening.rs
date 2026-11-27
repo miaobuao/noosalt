@@ -2097,3 +2097,163 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         t.abort();
     }
 }
+
+#[tokio::test]
+async fn manager_cannot_attach_history_seal_or_overwrite_grant_and_owner_preempts_fork() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(9001, 1_700_000_000_000));
+
+    let owner_u = UserIdentity::from_seed([0xA1; 32]);
+    let owner_d = DeviceIdentity::from_seed(owner_u.user_id(), [0xA2; 32]);
+    let mgr_u = UserIdentity::from_seed([0xA3; 32]);
+    let mgr_d = DeviceIdentity::from_seed(mgr_u.user_id(), [0xA4; 32]);
+
+    let node = LocalNode::boot_from_store(
+        owner_d.clone(),
+        hub.register_endpoint(EndpointId::from_bytes([0xA5; 32])),
+        Arc::new(InMemoryRawStore::new()),
+        Arc::new(InMemoryKey::from_seed([0xA5; 32])),
+        Arc::clone(&env) as Arc<dyn node_substrate::EnvPort>,
+    )
+    .await
+    .expect("boot");
+    node.apply_user_control(UserControlRecordV1::sign(
+        &owner_u,
+        0,
+        UserControlOp::AuthorizeDevice {
+            device: owner_d.device_id(),
+            hpke_pubkey: owner_d.hpke_public_key(),
+        },
+    ))
+    .await
+    .expect("uc owner");
+    node.apply_user_control(UserControlRecordV1::sign(
+        &mgr_u,
+        0,
+        UserControlOp::AuthorizeDevice {
+            device: mgr_d.device_id(),
+            hpke_pubkey: mgr_d.hpke_public_key(),
+        },
+    ))
+    .await
+    .expect("uc mgr");
+
+    let dom = AccessDomainId::from_bytes([0xA6; 32]);
+    let mut initial_members = BTreeMap::new();
+    initial_members.insert(mgr_u.user_id(), GrantableRole::Manager);
+    let dc0 = DomainControlRecordV1::sign(
+        dom,
+        None,
+        0,
+        0,
+        None,
+        DomainControlOp::Genesis {
+            spec: DomainGenesisV1 {
+                domain: dom,
+                visibility: DomainVisibility::PrivateEncrypted,
+                topology: DomainTopology::Root,
+                founder: owner_u.user_id(),
+            },
+            initial_members,
+        },
+        &owner_d,
+    );
+    let c0 = node.apply_domain_control(dc0).await.expect("dc0");
+
+    // 1. Rogue Root Manager attempting to attach an empty HistorySeal to IssueJoinGrant MUST fail!
+    let gid = node_substrate::InvitationId::from_bytes([0xA7; 32]);
+    let rogue_seal_grant = DomainControlRecordV1::sign_with_seal(
+        dom,
+        Some(c0),
+        1,
+        0,
+        None,
+        DomainControlOp::IssueJoinGrant {
+            grant: node_substrate::JoinGrantSpec {
+                grant_id: gid,
+                issuer: mgr_d.device_ref(),
+                role: GrantableRole::Viewer,
+                audience: node_substrate::GrantAudience::Open { max_uses: None },
+                include_history: true,
+                expires_at_unix_secs: None,
+            },
+        },
+        Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+        &mgr_d,
+    );
+    assert!(matches!(
+        node.apply_domain_control(rogue_seal_grant).await,
+        Err(NodeError::Kernel(KernelError::Unauthorized))
+    ));
+
+    // 2. Legitimate Manager IssueJoinGrant at seq=1 succeeds, and Owner RemoveMember at seq=1
+    // deterministically preempts the Manager tail!
+    let mgr_grant_seq1 = DomainControlRecordV1::sign(
+        dom,
+        Some(c0),
+        1,
+        0,
+        None,
+        DomainControlOp::IssueJoinGrant {
+            grant: node_substrate::JoinGrantSpec {
+                grant_id: gid,
+                issuer: mgr_d.device_ref(),
+                role: GrantableRole::Viewer,
+                audience: node_substrate::GrantAudience::Open { max_uses: None },
+                include_history: true,
+                expires_at_unix_secs: None,
+            },
+        },
+        &mgr_d,
+    );
+    let c1_mgr = node
+        .apply_domain_control(mgr_grant_seq1.clone())
+        .await
+        .expect("mgr seq1");
+
+    // Duplicate grant_id overwrite MUST be rejected.
+    let dup_grant = DomainControlRecordV1::sign(
+        dom,
+        Some(c1_mgr),
+        2,
+        0,
+        None,
+        DomainControlOp::IssueJoinGrant {
+            grant: node_substrate::JoinGrantSpec {
+                grant_id: gid,
+                issuer: mgr_d.device_ref(),
+                role: GrantableRole::Editor,
+                audience: node_substrate::GrantAudience::Open { max_uses: None },
+                include_history: true,
+                expires_at_unix_secs: None,
+            },
+        },
+        &mgr_d,
+    );
+    assert!(matches!(
+        node.apply_domain_control(dup_grant).await,
+        Err(NodeError::Kernel(KernelError::InvalidControlChain))
+    ));
+
+    // Owner RemoveMember racing at seq=1 preempts Manager's seq=1!
+    let owner_rm_seq1 = DomainControlRecordV1::sign_with_seal(
+        dom,
+        Some(c0),
+        1,
+        0,
+        None,
+        DomainControlOp::RemoveMember {
+            user: mgr_u.user_id(),
+        },
+        Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+        &owner_d,
+    );
+    let _ = node
+        .apply_domain_control(owner_rm_seq1)
+        .await
+        .expect("owner preempts manager seq1");
+    assert_eq!(
+        node.effective_role(dom, mgr_u.user_id()).expect("role"),
+        None
+    );
+}

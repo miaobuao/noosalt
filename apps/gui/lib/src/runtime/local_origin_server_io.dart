@@ -100,11 +100,14 @@ int? _findHeadCloseAfterOpen(String html, int openStart) {
   for (var i = openStart + 1; i < html.length; i++) {
     final ch = html[i];
     if (quote != null) {
+      if (ch == '>' || ch == '<') return null;
       if (ch == quote) quote = null;
       continue;
     }
     if (ch == '"' || ch == "'") {
       quote = ch;
+    } else if (ch == '<') {
+      return null;
     } else if (ch == '>') {
       return i;
     }
@@ -114,6 +117,24 @@ int? _findHeadCloseAfterOpen(String html, int openStart) {
 
 bool _isAsciiWs(int u) =>
     u == 0x20 || u == 0x09 || u == 0x0A || u == 0x0D || u == 0x0C;
+
+bool _isIpv6UnsupportedBindError(Object err) {
+  if (err is! SocketException) return false;
+  final code = err.osError?.errorCode;
+  // EAFNOSUPPORT / EADDRNOTAVAIL / EPROTONOSUPPORT across Linux, macOS, Windows.
+  if (code == 97 ||
+      code == 99 ||
+      code == 47 ||
+      code == 49 ||
+      code == 10047 ||
+      code == 10049) {
+    return true;
+  }
+  final msg = (err.osError?.message ?? err.message).toLowerCase();
+  return msg.contains('address family not supported') ||
+      msg.contains('cannot assign requested address') ||
+      msg.contains('protocol not supported');
+}
 
 /// Inserts minimal `<head>` bootstrap tags (`/s/<sdkBootSecret>/noosalt.js`,
 /// `/_noosalt/tokens.css`, optional `/_noosalt/ui.css`) without rewriting
@@ -145,21 +166,23 @@ String _injectMinimalOriginHead(
       pos++;
     }
     if (pos >= len || rawHtml.codeUnitAt(pos) != 0x3C) break;
+    // Never skip HTML comments before <head> (prevents HTML5 <!--> / <!---> parser differentials).
     if (rawHtml.startsWith('<!--', pos)) {
-      final end = rawHtml.indexOf('-->', pos + 4);
-      if (end == -1) break;
-      pos = end + 3;
-      continue;
+      break;
     }
     if (!seenDoctype && !seenHtml) {
+      final doctypeMatch =
+          RegExp(r'<!doctype\s+html\s*>', caseSensitive: false)
+              .matchAsPrefix(rawHtml, pos);
+      if (doctypeMatch != null) {
+        seenDoctype = true;
+        pos = doctypeMatch.end;
+        continue;
+      }
       if (RegExp(r'<!doctype\b', caseSensitive: false)
               .matchAsPrefix(rawHtml, pos) !=
           null) {
-        final end = _findHeadCloseAfterOpen(rawHtml, pos);
-        if (end == null) break;
-        seenDoctype = true;
-        pos = end + 1;
-        continue;
+        break;
       }
     }
     if (!seenHtml) {
@@ -371,38 +394,46 @@ class LocalOriginServer {
     HostHttpTargetPolicy? httpTargetPolicy,
   }) async {
     HttpServer? v4;
-    for (var attempt = 0; attempt < 16; attempt++) {
+    HttpServer? v6;
+    for (var attempt = 0; attempt < 24; attempt++) {
       final candidate = await HttpServer.bind(
         InternetAddress.loopbackIPv4,
         0,
         shared: false,
       );
-      if (!_retiredPorts.contains(candidate.port) &&
-          !_stagePorts.contains(candidate.port) &&
-          !_activePorts.contains(candidate.port)) {
-        v4 = candidate;
-        break;
+      if (_retiredPorts.contains(candidate.port) ||
+          _stagePorts.contains(candidate.port) ||
+          _activePorts.contains(candidate.port)) {
+        await candidate.close(force: true);
+        continue;
       }
-      await candidate.close(force: true);
+      try {
+        final candidateV6 = await HttpServer.bind(
+          InternetAddress.loopbackIPv6,
+          candidate.port,
+          shared: false,
+        );
+        candidateV6.idleTimeout = null;
+        v4 = candidate;
+        v6 = candidateV6;
+        break;
+      } catch (err) {
+        if (_isIpv6UnsupportedBindError(err)) {
+          v4 = candidate;
+          v6 = null;
+          break;
+        }
+        // Another local process already holds [::1]:port — retry on a fresh ephemeral port.
+        await candidate.close(force: true);
+      }
     }
-    v4 ??= await HttpServer.bind(
-      InternetAddress.loopbackIPv4,
-      0,
-      shared: false,
-    );
+    if (v4 == null) {
+      throw const SocketException(
+        'Failed to allocate an exclusive dual-stack localhost port for LocalOriginServer',
+      );
+    }
     v4.idleTimeout = null;
     final port = v4.port;
-    HttpServer? v6;
-    try {
-      v6 = await HttpServer.bind(
-        InternetAddress.loopbackIPv6,
-        port,
-        shared: false,
-      );
-      v6.idleTimeout = null;
-    } catch (_) {
-      v6 = null;
-    }
 
     return LocalOriginServer._(
       pid: process.pid,
@@ -903,8 +934,19 @@ class LocalOriginServer {
       return;
     }
 
+    const maxHttpProxyBodyBytes = 16 * 1024 * 1024;
     final bodyBuilder = BytesBuilder(copy: false);
+    var totalBytes = 0;
     await for (final chunk in req) {
+      totalBytes += chunk.length;
+      if (totalBytes > maxHttpProxyBodyBytes) {
+        await _sendStatus(
+          req.response,
+          HttpStatus.requestEntityTooLarge,
+          'http proxy request body exceeds 16 MiB limit',
+        );
+        return;
+      }
       bodyBuilder.add(chunk);
     }
     final Map<String, dynamic> envelope;
@@ -1023,8 +1065,19 @@ class LocalOriginServer {
       return;
     }
 
+    const maxRpcBodyBytes = 64 * 1024 * 1024;
     final bodyBuilder = BytesBuilder(copy: false);
+    var totalBytes = 0;
     await for (final chunk in req) {
+      totalBytes += chunk.length;
+      if (totalBytes > maxRpcBodyBytes) {
+        await _sendStatus(
+          req.response,
+          HttpStatus.requestEntityTooLarge,
+          'rpc request body exceeds 64 MiB limit',
+        );
+        return;
+      }
       bodyBuilder.add(chunk);
     }
     final rawBody = bodyBuilder.takeBytes();

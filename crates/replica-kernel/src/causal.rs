@@ -1796,6 +1796,12 @@ impl Kernel {
         &self.objects
     }
 
+    pub fn record_index_iter(
+        &self,
+    ) -> impl Iterator<Item = (&(AccessDomainId, RecordId), &ObjectId)> {
+        self.record_index.iter()
+    }
+
     pub fn object(&self, domain: AccessDomainId, object: ObjectId) -> Option<&ObjectState> {
         self.objects.get(&(domain, object))
     }
@@ -1892,6 +1898,60 @@ impl Kernel {
         self.waiting_children_by_parent.clear();
         self.gc_state = GcMarkState::Idle;
         self.bump_retention_gen();
+    }
+
+    /// Locally removes all in-memory state associated with `domain` without emitting any
+    /// domain control records or rotating keys. Returns the removed `RetentionPin` record IDs
+    /// so the node substrate can durably purge corresponding pin rows.
+    pub fn forget_domain(&mut self, domain: AccessDomainId) -> Vec<RecordId> {
+        let mut removed_record_ids = BTreeSet::new();
+        for &(d, rid) in self.record_index.keys() {
+            if d == domain {
+                removed_record_ids.insert(rid);
+            }
+        }
+        for (&rid, &(d, _)) in self.pending_records.iter() {
+            if d == domain {
+                removed_record_ids.insert(rid);
+            }
+        }
+        for entry in &self.local_works {
+            if entry.record.context.domain == domain {
+                removed_record_ids.insert(entry.record.record_id());
+            }
+        }
+
+        self.domains.remove(&domain);
+        self.phase_secrets.retain(|&(d, _), _| d != domain);
+        self.objects.retain(|&(d, _), _| d != domain);
+        self.record_index.retain(|&(d, _), _| d != domain);
+        self.domain_blob_refcounts.retain(|&(d, _), _| d != domain);
+        self.pending_cold_deletes.retain(|&(d, _, _)| d != domain);
+        self.pending_records.retain(|_, &mut (d, _)| d != domain);
+        self.local_works
+            .retain(|w| w.record.context.domain != domain);
+        self.object_leases.retain(|_, lease| {
+            lease.objects.retain(|&(d, _)| d != domain);
+            !lease.objects.is_empty() || !lease.chunks.is_empty()
+        });
+
+        let mut removed_pins = Vec::new();
+        for rid in &removed_record_ids {
+            self.record_states.remove(rid);
+            self.pending_parent_deps.remove(rid);
+            self.waiting_children_by_parent.remove(rid);
+            if self.retention_pins.remove(rid).is_some() {
+                removed_pins.push(*rid);
+            }
+        }
+        self.waiting_children_by_parent.retain(|_, children| {
+            children.retain(|cid| !removed_record_ids.contains(cid));
+            !children.is_empty()
+        });
+
+        self.gc_state = GcMarkState::Idle;
+        self.bump_retention_gen();
+        removed_pins
     }
 
     /// Re-anchors all persisted `RetentionPin`s at `(boot_epoch, mono_ms)` and returns snapshots for durable persistence.
@@ -2062,6 +2122,14 @@ impl Kernel {
         &self,
         record: &DomainControlRecordV1,
     ) -> Result<(DomainControlId, bool), KernelError> {
+        self.preview_domain_control_seal_info_mode(record, false)
+    }
+
+    pub fn preview_domain_control_seal_info_mode(
+        &self,
+        record: &DomainControlRecordV1,
+        replay_prefix: bool,
+    ) -> Result<(DomainControlId, bool), KernelError> {
         let domain_id = record.domain;
         if let Some(existing) = self.domains.get(&domain_id) {
             let parent = existing
@@ -2069,8 +2137,12 @@ impl Kernel {
                 .parent_domain()
                 .and_then(|pid| self.domains.get(&pid));
             let mut preview = existing.clone();
-            let (cid, seal_info) =
-                preview.apply_control_with_seal_info(record.clone(), &self.users, parent)?;
+            let (cid, seal_info) = preview.apply_control_with_seal_info_mode(
+                record.clone(),
+                &self.users,
+                parent,
+                replay_prefix,
+            )?;
             Ok((cid, seal_info.is_some()))
         } else {
             let parent_id = match &record.op {
@@ -2078,7 +2150,12 @@ impl Kernel {
                 _ => return Err(KernelError::UnknownDomain),
             };
             let parent = parent_id.and_then(|pid| self.domains.get(&pid));
-            let state = DomainState::from_genesis(record.clone(), &self.users, parent)?;
+            let state = DomainState::from_genesis_with_replay(
+                record.clone(),
+                &self.users,
+                parent,
+                replay_prefix,
+            )?;
             Ok((state.head(), false))
         }
     }
@@ -2116,13 +2193,39 @@ impl Kernel {
         record: DomainControlRecordV1,
         cold_records: &[ColdSealRecordMeta],
     ) -> Result<DomainControlId, KernelError> {
+        self.apply_domain_control_with_cold_mode(record, cold_records, false)
+    }
+
+    /// Replays a previously admitted historical `DomainControlRecordV1` (e.g. from local WAL
+    /// or authenticated checkpoint), preserving replayability after a founder/owner retires an
+    /// older device.
+    pub fn apply_domain_control_replay(
+        &mut self,
+        record: DomainControlRecordV1,
+    ) -> Result<DomainControlId, KernelError> {
+        self.apply_domain_control_with_cold_mode(record, &[], true)
+    }
+
+    /// Applies `record` with explicit `replay_prefix` control (true ONLY for already-admitted
+    /// local WAL/checkpoint replay or historical prefixes certified by an active-signed tail).
+    pub fn apply_domain_control_with_cold_mode(
+        &mut self,
+        record: DomainControlRecordV1,
+        cold_records: &[ColdSealRecordMeta],
+        replay_prefix: bool,
+    ) -> Result<DomainControlId, KernelError> {
         let domain_id = record.domain;
         let cid = if let Some(mut existing) = self.domains.remove(&domain_id) {
             let parent = existing
                 .genesis()
                 .parent_domain()
                 .and_then(|pid| self.domains.get(&pid));
-            let res = existing.apply_control_with_seal_info(record, &self.users, parent);
+            let res = existing.apply_control_with_seal_info_mode(
+                record,
+                &self.users,
+                parent,
+                replay_prefix,
+            );
             self.domains.insert(domain_id, existing);
             let (cid, seal_info) = res?;
             if let Some((newly_sealed, seal_set)) = seal_info {
@@ -2141,13 +2244,54 @@ impl Kernel {
                 _ => return Err(KernelError::UnknownDomain),
             };
             let parent = parent_id.and_then(|pid| self.domains.get(&pid));
-            let state = DomainState::from_genesis(record, &self.users, parent)?;
+            let state =
+                DomainState::from_genesis_with_replay(record, &self.users, parent, replay_prefix)?;
             let cid = state.head();
             self.domains.insert(domain_id, state);
             cid
         };
         self.bump_retention_gen();
         Ok(cid)
+    }
+
+    /// Computes the set of historical `DomainControlId`s within `records` that are strictly
+    /// hash-chained ancestors (via `prev`) of a validly signed control record authored by a
+    /// currently active device in `self.users`.
+    ///
+    /// Used during batch sync / onboarding so historical chains signed by subsequently retired
+    /// devices remain replayable ONLY when certified by an active-signed successor, while any
+    /// uncertified tip or lone `Genesis` signed by a retired device is rejected.
+    pub fn certified_replay_prefix_ids(
+        &self,
+        records: &[DomainControlRecordV1],
+    ) -> BTreeSet<DomainControlId> {
+        let mut by_id: BTreeMap<DomainControlId, (Option<DomainControlId>, bool)> = BTreeMap::new();
+        let mut active_tips: Vec<DomainControlId> = Vec::new();
+        for rec in records {
+            let cid = rec.control_id();
+            let active_signed = self
+                .users
+                .get(&rec.author.user)
+                .is_some_and(|u| u.is_device_active(rec.author.device))
+                && rec.verify_signature().is_ok();
+            by_id.insert(cid, (rec.prev, active_signed));
+            if active_signed {
+                active_tips.push(cid);
+            }
+        }
+        let mut certified_ancestors = BTreeSet::new();
+        for tip in active_tips {
+            let mut cur = by_id.get(&tip).and_then(|(prev, _)| *prev);
+            let mut steps = 0usize;
+            while let Some(prev_id) = cur {
+                if steps >= records.len() || !certified_ancestors.insert(prev_id) {
+                    break;
+                }
+                steps += 1;
+                cur = by_id.get(&prev_id).and_then(|(p, _)| *p);
+            }
+        }
+        certified_ancestors
     }
 
     /// Order-independent seal reconciliation across BOTH hot and cold records: whenever a
@@ -2654,19 +2798,10 @@ impl Kernel {
             .parent_domain()
             .and_then(|pid| self.domains.get(&pid));
 
-        // Ensure referenced policy_phase exists in domain control history (else PendingDependency for control backfill).
-        // Never let a non-member of `domain` poison `record_states` with an unresolvable `PendingDependency`!
+        // Ensure referenced policy_phase exists in domain control history.
+        // Never record `PendingRecorded` for an unknown `policy_phase`: a forged random phase
+        // can never be matched by `HistorySeal` and would permanently paralyze GC.
         if !domain.has_control(record.context.policy_phase) {
-            if domain.was_user_ever_member(record.context.author.user) {
-                return PreparedRecordAccept {
-                    kind: PreparedAcceptKind::PendingRecorded {
-                        record_id,
-                        domain: record.context.domain,
-                        policy_phase: record.context.policy_phase,
-                        missing_parents: Vec::new(),
-                    },
-                };
-            }
             return PreparedRecordAccept {
                 kind: PreparedAcceptKind::PendingTransient { record_id },
             };
@@ -2924,17 +3059,18 @@ impl Kernel {
 
                 // Author MUST hold an active effective role at `phase` BEFORE any object-missing
                 // `PendingDependency` staging (prevents non-members from poisoning GC).
-                if domain
-                    .effective_role_at_phase(record.context.author.user, phase, parent_domain)
-                    .is_none()
-                {
+                let Some(author_role) = domain.effective_role_at_phase(
+                    record.context.author.user,
+                    phase,
+                    parent_domain,
+                ) else {
                     return PreparedRecordAccept {
                         kind: PreparedAcceptKind::Rejected {
                             record_id,
                             err: KernelError::Unauthorized,
                         },
                     };
-                }
+                };
 
                 // If ANY referenced parent is already deterministically rejected (e.g., evicted
                 // by `HistorySeal` or invalid), this append can never be admitted: reject
@@ -2959,6 +3095,14 @@ impl Kernel {
                     .map(|o| &o.genesis)
                     .or_else(|| overlay_obj.and_then(|o| o.genesis.as_ref()))
                 else {
+                    // Only writers (Editors+ or valid WriteGrant holders) may record durable
+                    // `PendingRecorded` dependencies for a missing object; read-only Viewers
+                    // stage transiently so they cannot poison GC with fabricated ObjectIds.
+                    if !author_role.can_edit() && !has_valid_grant {
+                        return PreparedRecordAccept {
+                            kind: PreparedAcceptKind::PendingTransient { record_id },
+                        };
+                    }
                     let missing = record.context.parents.as_slice().to_vec();
                     return PreparedRecordAccept {
                         kind: PreparedAcceptKind::PendingRecorded {
@@ -3497,7 +3641,7 @@ impl Kernel {
             kernel.apply_user_control(uc)?;
         }
         for dc in cp.domains {
-            let _ = kernel.apply_domain_control(dc)?;
+            let _ = kernel.apply_domain_control_replay(dc)?;
         }
         for lw in cp.local_works {
             kernel.restore_local_work(lw);
@@ -3515,9 +3659,13 @@ impl Kernel {
         }
 
         for ocp in cp.objects {
-            if !kernel.domains.contains_key(&ocp.domain) {
+            let Some(domain) = kernel.domains.get(&ocp.domain) else {
                 return Err(KernelError::UnknownDomain);
-            }
+            };
+            let parent_domain = domain
+                .genesis()
+                .parent_domain()
+                .and_then(|pid| kernel.domains.get(&pid));
             if ocp.genesis.derive_object_id(ocp.domain) != ocp.object {
                 return Err(KernelError::InvalidGenesisBinding);
             }
@@ -3531,16 +3679,123 @@ impl Kernel {
                     return Err(KernelError::InvalidControlChain);
                 }
                 rec.verify_outer_signature()?;
+                let phase = rec.context.policy_phase;
+                if !domain.has_control(phase) {
+                    return Err(KernelError::InvalidControlChain);
+                }
+                let user_state = kernel
+                    .users
+                    .get(&rec.context.author.user)
+                    .ok_or(KernelError::UnknownUser)?;
+                let rid = rec.record_id();
+                if let Some(allowed_set) = domain.sealed_phases().get(&phase) {
+                    if !allowed_set.contains(&rid) {
+                        return Err(KernelError::ClosedPhase);
+                    }
+                    if !user_state.was_device_ever_authorized(rec.context.author.device) {
+                        return Err(KernelError::DeviceRetired);
+                    }
+                } else if !user_state.was_device_ever_authorized(rec.context.author.device) {
+                    return Err(KernelError::DeviceRetired);
+                }
                 let secret = kernel
                     .phase_secrets
-                    .get(&(ocp.domain, rec.context.policy_phase))
+                    .get(&(ocp.domain, phase))
                     .ok_or(KernelError::MissingPhaseSecret)?;
                 let pt = rec.open_plaintext(secret)?;
-                let scope = match pt.subkey() {
-                    Some(claim) => RefScope::Subkey(claim.subkey_id(ocp.domain, ocp.object)),
-                    None => RefScope::Object,
+                let has_valid_grant = rec.context.write_grant.is_some_and(|gid| {
+                    domain.write_grant_at(phase, gid).is_some_and(|g| {
+                        g.object == rec.context.object && g.grantee == rec.context.author.user
+                    })
+                });
+                let scope = match pt.body() {
+                    RecordBodyV1::Genesis {
+                        spec,
+                        initial_payload,
+                    } => {
+                        if !rec.context.parents.is_empty()
+                            || *spec != ocp.genesis
+                            || spec.creator_user != rec.context.author.user
+                        {
+                            return Err(KernelError::InvalidGenesisBinding);
+                        }
+                        if let Some(p) = initial_payload {
+                            p.validate(ocp.domain)?;
+                        }
+                        validate_no_compression_flag(
+                            spec.flags,
+                            initial_payload.as_ref(),
+                            pt.retained_refs().as_slice(),
+                        )?;
+                        let role = domain
+                            .effective_role_at_phase(rec.context.author.user, phase, parent_domain)
+                            .ok_or(KernelError::Unauthorized)?;
+                        if !role.can_edit() {
+                            return Err(KernelError::Unauthorized);
+                        }
+                        if pt.subkey().is_some() {
+                            return Err(KernelError::SubkeyForbidden);
+                        }
+                        RefScope::Object
+                    }
+                    RecordBodyV1::Append { payload } => {
+                        if rec.context.parents.is_empty() {
+                            return Err(KernelError::InvalidBodyForParents);
+                        }
+                        payload.validate(ocp.domain)?;
+                        validate_no_compression_flag(
+                            ocp.genesis.flags,
+                            Some(payload),
+                            pt.retained_refs().as_slice(),
+                        )?;
+                        if rec.context.parents.len() > ocp.genesis.dag_policy.max_parents() {
+                            return Err(KernelError::InvalidParentCount);
+                        }
+                        match ocp.genesis.write_policy {
+                            WritePolicy::Direct(base) => {
+                                if pt.subkey().is_some() {
+                                    return Err(KernelError::SubkeyForbidden);
+                                }
+                                let base_ok = Self::check_base_write_policy(
+                                    domain,
+                                    phase,
+                                    parent_domain,
+                                    base,
+                                    rec.context.author.user,
+                                    ocp.genesis.creator_user,
+                                );
+                                if !base_ok && !has_valid_grant {
+                                    return Err(KernelError::Unauthorized);
+                                }
+                                RefScope::Object
+                            }
+                            WritePolicy::SubkeyAuthorOnly { base } => {
+                                let claim = pt.subkey().ok_or(KernelError::SubkeyRequired)?;
+                                let base_ok = Self::check_base_write_policy(
+                                    domain,
+                                    phase,
+                                    parent_domain,
+                                    base,
+                                    rec.context.author.user,
+                                    ocp.genesis.creator_user,
+                                );
+                                let is_admin = domain
+                                    .effective_role_at_phase(
+                                        rec.context.author.user,
+                                        phase,
+                                        parent_domain,
+                                    )
+                                    .is_some_and(crate::domain::Role::is_manager_or_owner);
+                                let owner_ok =
+                                    rec.context.author.user == claim.owner_user || is_admin;
+                                if (!base_ok && !has_valid_grant) || !owner_ok {
+                                    return Err(KernelError::SubkeyUnauthorized);
+                                }
+                                RefScope::Subkey(claim.subkey_id(ocp.domain, ocp.object))
+                            }
+                        }
+                    }
                 };
-                let rid = rec.record_id();
                 kernel.record_index.insert((ocp.domain, rid), ocp.object);
                 kernel
                     .record_states
@@ -3578,10 +3833,17 @@ impl Kernel {
 
             let mut active_refs = BTreeMap::new();
             for (scope, rid, refs) in ocp.active_refs {
-                let Some((_, _, actual_scope)) = admitted_records.get(&rid) else {
+                let Some((_, pt, actual_scope)) = admitted_records.get(&rid) else {
                     return Err(KernelError::InvalidControlChain);
                 };
                 if *actual_scope != scope {
+                    return Err(KernelError::InvalidControlChain);
+                }
+                // Bind `active_refs` strictly to the authenticated plaintext's retained refs and
+                // forbid duplicate `(scope, rid)` keys (which would inflate domain blob refcounts).
+                if refs.as_slice() != pt.retained_refs().as_slice()
+                    || active_refs.contains_key(&(scope, rid))
+                {
                     return Err(KernelError::InvalidControlChain);
                 }
                 for r in &refs {

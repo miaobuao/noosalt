@@ -80,6 +80,11 @@ impl CustomRelayPolicy {
                 "custom relay policy requires at least one relay URL".into(),
             ));
         }
+        if custom_auth_token.is_some() && deduped.iter().any(|u| u.scheme() != "https") {
+            return Err(HalError::Net(format!(
+                "{ENV_CUSTOM_IROH_RELAY_AUTH_TOKEN} requires https:// URLs in {ENV_CUSTOM_IROH_RELAY_URLS}"
+            )));
+        }
         Ok(Self {
             custom_urls: deduped,
             include_default,
@@ -353,6 +358,11 @@ mod tests {
         // Whitespace in auth token forbidden.
         assert!(
             RelayPolicy::from_env_spec(Some("https://relay.example.com"), None, Some("bad token"))
+                .is_err()
+        );
+        // Plaintext HTTP relay URLs with auth tokens forbidden.
+        assert!(
+            RelayPolicy::from_env_spec(Some("http://relay.example.com"), None, Some("secret"))
                 .is_err()
         );
     }
