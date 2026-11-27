@@ -252,6 +252,10 @@ impl DomainHarness {
         (oid, rid)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "fuzz harness helper passes explicit signed record construction fields"
+    )]
     async fn append_signed(
         &self,
         rng: &mut XorShift64,
@@ -693,7 +697,7 @@ async fn project_file_alternate_genesis_and_gc_retention_differential_fuzz() {
                 .node
                 .begin_blob_write(h.domain, BlobCompressionPolicy::Off)
                 .expect("begin");
-            let data = vec![0x30u8.wrapping_add(i).wrapping_add(seed as u8); 128];
+            let data = vec![0x30u8.wrapping_add(i).wrapping_add(seed.to_le_bytes()[0]); 128];
             h.node.write_blob_chunk(s, &data).await.expect("write");
             let (bref, lease_id) = h.node.commit_blob_write(s).await.expect("commit");
             blobs.push((bref, data));
