@@ -19,6 +19,7 @@ const String capIntentPickFiles = 'com.noosalt.intent@1:pick_files';
 const String capShellExec = 'com.noosalt.shell@1';
 const String capMembersRead = 'com.noosalt.members@1:read';
 const String capMembersManage = 'com.noosalt.members@1:manage';
+const String capSpacesRead = 'com.noosalt.spaces@1:read';
 const String capNetHttp = 'com.noosalt.net@1:http';
 const String capHostSettingsRead = 'com.noosalt.host.settings@1:read';
 const String capHostSettingsWrite = 'com.noosalt.host.settings@1:write';
@@ -1609,6 +1610,7 @@ class HostRpcDispatcher {
           dirSubpath: picked.dirSubpath,
           fileName: picked.fileName,
           data: data,
+          targetSpaceHex: picked.spaceHex,
           nodeId: nodeId,
         );
         return _finishSaveAsTarget(desk.pid, pid, target);
@@ -1629,6 +1631,7 @@ class HostRpcDispatcher {
           dirSubpath: picked.dirSubpath,
           fileName: picked.fileName,
           totalSize: totalSize,
+          targetSpaceHex: picked.spaceHex,
           nodeId: nodeId,
         );
         return <String, Object?>{
@@ -2426,7 +2429,15 @@ class HostRpcDispatcher {
             'permission denied: $capMembersRead required',
           );
         }
-        final list = await controller.membersList(pid, nodeId: nodeId);
+        final rawListSpaceHex = params['spaceHex']?.toString().trim();
+        final listSpaceHex = (rawListSpaceHex != null && rawListSpaceHex.isNotEmpty)
+            ? rawListSpaceHex
+            : null;
+        final list = await controller.membersList(
+          pid,
+          spaceHex: listSpaceHex,
+          nodeId: nodeId,
+        );
         return list
             .map(
               (m) => <String, Object?>{
@@ -2438,29 +2449,47 @@ class HostRpcDispatcher {
 
       case 'members.createInvite':
         _requireCapability(targetApp, capMembersManage);
-        if (targetApp.scope != DomainKindDto.space) {
+        final rawInviteSpaceHex = params['spaceHex']?.toString().trim();
+        final requestedSpaceHex =
+            (rawInviteSpaceHex != null && rawInviteSpaceHex.isNotEmpty)
+            ? rawInviteSpaceHex
+            : null;
+        if (requestedSpaceHex == null && targetApp.scope != DomainKindDto.space) {
           throw const HostRpcException(
             ClientErrorCodeDto.permissionDenied,
-            'personal or standalone process cannot invite external members',
+            'personal or standalone process cannot invite external members without a collaborative target space',
           );
         }
-        SpaceSummaryDto? space = _space;
-        final boundHex = _children[pid]?.domainHex ?? targetApp.sourceSpaceHex;
+        if (requestedSpaceHex != null &&
+            !targetApp.capabilities.contains(capSpacesRead)) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'permission denied: $capSpacesRead required for explicit spaceHex',
+          );
+        }
+        SpaceSummaryDto? space = requestedSpaceHex == null ? _space : null;
+        final boundHex =
+            requestedSpaceHex ??
+            _children[pid]?.domainHex ??
+            targetApp.sourceSpaceHex;
         if (boundHex != null && boundHex.isNotEmpty) {
+          final lowerBound = boundHex.toLowerCase();
           for (final s in controller.spaces) {
-            if (s.spaceHex == boundHex) {
+            if (s.spaceHex.toLowerCase() == lowerBound) {
               space = s;
               break;
             }
           }
         }
-        space ??=
-            controller.selectedSpace ??
-            (controller.spaces.length == 1 ? controller.spaces.first : null);
+        if (requestedSpaceHex == null) {
+          space ??=
+              controller.selectedSpace ??
+              (controller.spaces.length == 1 ? controller.spaces.first : null);
+        }
         if (space == null) {
           throw const HostRpcException(
             ClientErrorCodeDto.permissionDenied,
-            'standalone process cannot invite external members',
+            'unknown target space for member invitation',
           );
         }
         final requestedRole = _parseInviteRole(
@@ -2492,6 +2521,7 @@ class HostRpcDispatcher {
                 role: role,
                 audience: aud,
                 expiresAtUnixSecs: expAt,
+                spaceHex: requestedSpaceHex,
                 nodeId: nodeId,
               ),
         );
@@ -2508,7 +2538,16 @@ class HostRpcDispatcher {
 
       case 'members.listGrants':
         _requireCapability(targetApp, capMembersManage);
-        final grants = await controller.membersListGrants(pid, nodeId: nodeId);
+        final rawGrantsSpaceHex = params['spaceHex']?.toString().trim();
+        final grantsSpaceHex =
+            (rawGrantsSpaceHex != null && rawGrantsSpaceHex.isNotEmpty)
+            ? rawGrantsSpaceHex
+            : null;
+        final grants = await controller.membersListGrants(
+          pid,
+          spaceHex: grantsSpaceHex,
+          nodeId: nodeId,
+        );
         return grants
             .map(
               (g) => <String, Object?>{
@@ -2541,9 +2580,15 @@ class HostRpcDispatcher {
         if (grantIdHex.isEmpty) {
           throw ArgumentError('grantIdHex is required');
         }
+        final rawRevokeSpaceHex = params['spaceHex']?.toString().trim();
+        final revokeSpaceHex =
+            (rawRevokeSpaceHex != null && rawRevokeSpaceHex.isNotEmpty)
+            ? rawRevokeSpaceHex
+            : null;
         final actionRes = await controller.membersRevokeGrant(
           pid,
           grantIdHex,
+          spaceHex: revokeSpaceHex,
           nodeId: nodeId,
         );
         return <String, Object?>{

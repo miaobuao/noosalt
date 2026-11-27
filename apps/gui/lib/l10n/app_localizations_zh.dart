@@ -1124,6 +1124,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get capHostSecurityAction => '唤起空间、设备与账号的受信任宿主弹窗';
 
   @override
+  String get capSpacesMountOwnData => '跨空间访问该应用自身的加密数据（禁止联网）';
+
+  @override
   String get httpHostApprovalTitle => '允许访问网络地址？';
 
   @override

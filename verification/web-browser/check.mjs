@@ -319,21 +319,29 @@ async function closeAppDrawer(workbenchFrame) {
   }
 }
 
-async function waitForSpaceInDrawer(workbenchFrame, spaceName, { timeout = 25000 } = {}) {
-  await openAppDrawer(workbenchFrame, { timeout });
-  const section = workbenchFrame
-    .locator(`[data-testid^="drawer-section-space-"][data-space-name="${spaceName}"]`)
-    .first();
-  await section.waitFor({ state: "visible", timeout });
-  await closeAppDrawer(workbenchFrame);
+async function waitForSpaceVolume(page, spaceName, { timeout = 25000 } = {}) {
+  const { filesFrame } = await getWorkbenchAndFilesFrames(page, null, { timeout });
+  const places = filesFrame.locator('[data-testid="files-places-sidebar"]');
+  if ((await places.count()) === 0) {
+    await filesFrame.locator('[data-testid="toggle-places-btn"]').click();
+    await places.waitFor({ state: "visible", timeout });
+  }
+  await filesFrame
+    .locator('[data-testid^="volume-item-"]', { hasText: spaceName })
+    .first()
+    .waitFor({ state: "visible", timeout });
 }
 
-async function assertSpaceAbsentInDrawer(workbenchFrame, spaceName, message) {
-  await openAppDrawer(workbenchFrame);
-  const count = await workbenchFrame
-    .locator(`[data-testid^="drawer-section-space-"][data-space-name="${spaceName}"]`)
+async function assertSpaceVolumeAbsent(page, spaceName, message) {
+  const { filesFrame } = await getWorkbenchAndFilesFrames(page, null, { timeout: 20000 });
+  const places = filesFrame.locator('[data-testid="files-places-sidebar"]');
+  if ((await places.count()) === 0) {
+    await filesFrame.locator('[data-testid="toggle-places-btn"]').click();
+    await places.waitFor({ state: "visible", timeout: 10000 });
+  }
+  const count = await filesFrame
+    .locator('[data-testid^="volume-item-"]', { hasText: spaceName })
     .count();
-  await closeAppDrawer(workbenchFrame);
   assert(count === 0, message);
 }
 
@@ -719,8 +727,8 @@ async function testDualBrowserRelaySync(browser, baseUrl) {
     await approveBtn.click();
     await pageA.getByRole("button", { name: "Approve", exact: true }).last().click();
 
-    const wbB = await waitForWorkbenchReady(pageB, 60000);
-    await waitForSpaceInDrawer(wbB, "Relay Space", { timeout: 60000 });
+    await waitForWorkbenchReady(pageB, 60000);
+    await waitForSpaceVolume(pageB, "Relay Space", { timeout: 60000 });
     const relayFilesFrame = await openSpaceAndFile(pageB, "Relay Space", "synced.txt", { timeout: 60000 });
     const syncedContent = await readCodeEditor(relayFilesFrame);
     assert(
@@ -815,18 +823,28 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       await page.screenshot({ path: path.join(screenshotsDir, "desktop-1280x800.png") });
     }
 
-    // 2. Launch self-hosted Members app from Context-Grouped App Drawer under Desktop Space
-    //    -> verify hidden Files iframe becomes inert, Space tab badge appears, & Trusted Invite isolates secret.
+    // 2. Launch global self-hosted Members app from System & Global in App Drawer
+    //    -> verify zero duplicate Space sections in Drawer, hidden Files iframe becomes inert,
+    //       auto-selected Desktop Space, & Trusted Invite isolates secret.
+    await openAppDrawer(workbenchFrame);
+    const duplicateSpaceSections = await workbenchFrame
+      .locator('[data-testid^="drawer-section-space-"]')
+      .count();
+    assert(
+      duplicateSpaceSections === 0,
+      `Expected zero duplicate Space sections in App Drawer when no Space-scoped third-party apps are installed, got ${duplicateSpaceSections}`,
+    );
+    await closeAppDrawer(workbenchFrame);
+
     const { appIframeEl: membersIframeEl, appFrame: membersFrame } = await launchApp(
       page,
       workbenchFrame,
       "com.noosalt.members",
-      { spaceName: "Desktop Space" },
     );
-    await workbenchFrame
-      .locator('[data-testid="tab-space-badge"]', { hasText: "Desktop Space" })
-      .first()
-      .waitFor({ state: "visible", timeout: 10000 });
+    await membersFrame
+      .locator("#membersTitle")
+      .getByText("Desktop Space", { exact: true })
+      .waitFor({ state: "visible", timeout: 15000 });
     assert(
       (await membersIframeEl.getAttribute("sandbox")) === "allow-scripts",
       "Members app iframe must stay sandboxed with allow-scripts only",
@@ -908,12 +926,11 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await notesEditor.locator("#historyView").getByText(new RegExp(`\\b${notesByteLen} B\\b`)).first().waitFor({ timeout: 15000 });
     await notesEditor.locator("#tabHistoryBtn").click();
 
-    // 4. Launch Text Editor under Desktop Space -> Trusted Save As modal -> scratch.txt appears in Files.
+    // 4. Launch global Text Editor -> Trusted Save As modal (defaults to Desktop Space) -> scratch.txt appears in Files.
     const { appFrame: scratchEditor } = await launchApp(
       page,
       workbenchFrame,
       "com.noosalt.text-editor",
-      { spaceName: "Desktop Space" },
     );
     assert(
       sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.text-editor/assets/main.js")),
@@ -979,6 +996,35 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       .first();
     if ((await closeSettingsBtn.count()) > 0) {
       await closeSettingsBtn.click();
+      await sleep(150);
+    }
+
+    // 5c. Launch global Discord-style Chat app -> verify multi-Space rail, #general channel, and capture screenshot.
+    const { appIframeEl: chatIframeEl, appFrame: chatFrame } = await launchApp(
+      page,
+      workbenchFrame,
+      "com.noosalt.chat",
+    );
+    assert(
+      (await chatIframeEl.getAttribute("sandbox")) === "allow-scripts",
+      "Chat sys-app iframe must stay sandboxed with allow-scripts only",
+    );
+    assert(
+      sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.chat/assets/main.js")),
+      `Expected Chat main.js to be lazily fetched on launch, saw: ${JSON.stringify(sysAppRequests)}`,
+    );
+    await chatFrame.locator('[data-testid="chat-space-rail"]').waitFor({ state: "visible", timeout: 15000 });
+    await chatFrame.locator('[data-conv-id="channel:general"]').waitFor({ state: "visible", timeout: 15000 });
+    if (screenshotsDir) {
+      await sleep(150);
+      await page.screenshot({ path: path.join(screenshotsDir, "desktop-chat-1280x800.png") });
+    }
+    const closeChatBtn = workbenchFrame
+      .locator('[role="tab"]', { hasText: "Chat" })
+      .locator('button[aria-label="Close"]')
+      .first();
+    if ((await closeChatBtn.count()) > 0) {
+      await closeChatBtn.click();
       await sleep(150);
     }
 
@@ -1178,8 +1224,8 @@ async function testEncryptedCardColdRecoveryAndDevices(browser, baseUrl) {
     await waitForButtonEnabled(pageB, "Verify & Recover", 10000);
     await pageB.getByRole("button", { name: "Verify & Recover", exact: true }).click();
 
-    const wbB = await waitForWorkbenchReady(pageB, 60000);
-    await waitForSpaceInDrawer(wbB, "Recovery Vault", { timeout: 60000 });
+    await waitForWorkbenchReady(pageB, 60000);
+    await waitForSpaceVolume(pageB, "Recovery Vault", { timeout: 60000 });
     const vaultFilesFrame = await openSpaceAndFile(
       pageB,
       "Recovery Vault",
@@ -1254,8 +1300,8 @@ async function testMultiAccountSwitchingAndIsolation(browser, baseUrl) {
       "beta-only-payload",
     );
     ({ workbenchFrame: wbFrame } = await getWorkbenchFrame(page));
-    await assertSpaceAbsentInDrawer(
-      wbFrame,
+    await assertSpaceVolumeAbsent(
+      page,
       "Alpha Space",
       "Alpha Space must stay isolated from Account Beta",
     );
@@ -1266,9 +1312,9 @@ async function testMultiAccountSwitchingAndIsolation(browser, baseUrl) {
     await page.getByRole("group", { name: /Account Alpha/ }).first().click();
 
     ({ workbenchFrame: wbFrame } = await getWorkbenchFrame(page));
-    await waitForSpaceInDrawer(wbFrame, "Alpha Space", { timeout: 20000 });
-    await assertSpaceAbsentInDrawer(
-      wbFrame,
+    await waitForSpaceVolume(page, "Alpha Space", { timeout: 20000 });
+    await assertSpaceVolumeAbsent(
+      page,
       "Beta Space",
       "Beta Space must stay isolated from Account Alpha",
     );
@@ -1284,9 +1330,9 @@ async function testMultiAccountSwitchingAndIsolation(browser, baseUrl) {
     // Reload browser page and verify active account & both accounts survive cold reopen.
     await bootApp(page, `${baseUrl}/?profile=pw-multi-acct`);
     wbFrame = await waitForWorkbenchReady(page, 45000);
-    await waitForSpaceInDrawer(wbFrame, "Alpha Space", { timeout: 20000 });
-    await assertSpaceAbsentInDrawer(
-      wbFrame,
+    await waitForSpaceVolume(page, "Alpha Space", { timeout: 20000 });
+    await assertSpaceVolumeAbsent(
+      page,
       "Beta Space",
       "Active account after reload must remain Account Alpha",
     );
@@ -1306,7 +1352,7 @@ async function testMultiAccountSwitchingAndIsolation(browser, baseUrl) {
     await page.getByRole("button", { name: "Remove local account", exact: true }).last().click();
     await page.getByRole("group", { name: /Account Beta/ }).waitFor({ state: "detached", timeout: 25000 });
     await page.getByRole("button", { name: "Close", exact: true }).last().click();
-    await waitForSpaceInDrawer(wbFrame, "Alpha Space", { timeout: 15000 });
+    await waitForSpaceVolume(page, "Alpha Space", { timeout: 15000 });
     console.log("  -> Scenario 7 passed.");
   } finally {
     await ctx.close();

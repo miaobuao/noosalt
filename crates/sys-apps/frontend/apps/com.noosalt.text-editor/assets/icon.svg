@@ -1,9 +1,38 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="18" fill="#FEF0C7"/>
-  <rect x="13.5" y="12" width="32.5" height="40" rx="8.5" fill="#FFFFFF"/>
-  <rect x="20.5" y="20.5" width="18.5" height="3.8" rx="1.9" fill="#F59E0B"/>
-  <rect x="20.5" y="28.2" width="18.5" height="3.8" rx="1.9" fill="#FBBF24"/>
-  <rect x="20.5" y="35.9" width="11.5" height="3.8" rx="1.9" fill="#FCD34D"/>
-  <path d="M36.2 41.8L47.8 30.2C49 29 51 29 52.2 30.2L52.8 30.8C54 32 54 34 52.8 35.2L41.2 46.8L34 49L36.2 41.8Z" fill="#EA580C"/>
-  <path d="M45.2 32.8L50.2 37.8" stroke="#FEF0C7" stroke-width="2.1" stroke-linecap="round"/>
+  <defs>
+    <linearGradient id="te-bg" x1="8" y1="4" x2="56" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFEAD0"/>
+      <stop offset="100%" stop-color="#FDD29C"/>
+    </linearGradient>
+    <linearGradient id="te-sheet" x1="14" y1="11" x2="42" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#FFF5EB"/>
+    </linearGradient>
+    <linearGradient id="te-pen" x1="51" y1="25" x2="33" y2="47" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="50%" stop-color="#EA580C"/>
+      <stop offset="100%" stop-color="#C2410C"/>
+    </linearGradient>
+    <linearGradient id="te-nib" x1="36" y1="40" x2="31" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <clipPath id="te-paper-clip">
+      <rect x="12" y="11.5" width="32.5" height="40.5" rx="8.5"/>
+    </clipPath>
+  </defs>
+  <rect width="64" height="64" rx="18" fill="url(#te-bg)"/>
+  <rect x="0.5" y="0.5" width="63" height="63" rx="17.5" stroke="#C2410C" stroke-opacity="0.16"/>
+  <ellipse cx="28.2" cy="53" rx="14.5" ry="2.1" fill="#9A3412" fill-opacity="0.16"/>
+  <rect x="12" y="11.5" width="32.5" height="40.5" rx="8.5" fill="url(#te-sheet)"/>
+  <rect x="18.2" y="19.5" width="17" height="4" rx="2" fill="#EA580C" fill-opacity="0.88"/>
+  <rect x="18.2" y="27.8" width="20.2" height="3.6" rx="1.8" fill="#F59E0B" fill-opacity="0.72"/>
+  <rect x="18.2" y="35.8" width="13.2" height="3.6" rx="1.8" fill="#FBBF24" fill-opacity="0.8"/>
+  <g clip-path="url(#te-paper-clip)">
+    <path d="M35.5 41.8L47.5 29.8L53 35.3L41 47.3L33.5 50.1Z" fill="#9A3412" fill-opacity="0.16"/>
+  </g>
+  <path d="M35.2 39.2L47.2 27.2C48.6 25.8 50.9 25.8 52.3 27.2L52.6 27.5C54 28.9 54 31.2 52.6 32.6L40.6 44.6L35.2 39.2Z" fill="url(#te-pen)"/>
+  <path d="M35.2 39.2L40.6 44.6L33.6 47.2C32.5 47.6 31.5 46.6 31.9 45.5L35.2 39.2Z" fill="url(#te-nib)"/>
+  <path d="M32.9 43.8L35.3 46.2L33.2 47C32.5 47.25 31.8 46.55 32.05 45.85L32.9 43.8Z" fill="#7C2D12"/>
+  <path d="M45 29.4L50.4 34.8" stroke="#FFEDD5" stroke-width="2.1" stroke-linecap="round"/>
 </svg>

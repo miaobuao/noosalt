@@ -8,7 +8,7 @@
     "schemaVersion": 1,
     "displayName": "Text Editor",
     "icon": "assets/icon.svg",
-    "scope": "space",
+    "scope": "home",
     "units": [
       {
         "id": "main",

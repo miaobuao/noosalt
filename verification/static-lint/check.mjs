@@ -570,6 +570,7 @@ export function checkSchemaVersion(manifests, rustFiles) {
       'com.noosalt.domains@1:manage',
       'com.noosalt.spaces@1:mount_files',
       'com.noosalt.spaces@1:mount_apps',
+      'com.noosalt.spaces@1:mount_own_data',
     ]);
     const capLists = [];
     if (Array.isArray(noosalt.capabilities)) capLists.push(noosalt.capabilities);
@@ -987,6 +988,7 @@ export function checkCapabilityAndBoundaryInvariants({
 
   const CAP_MOUNT_FILES = 'com.noosalt.spaces@1:mount_files';
   const CAP_MOUNT_APPS = 'com.noosalt.spaces@1:mount_apps';
+  const CAP_MOUNT_OWN_DATA = 'com.noosalt.spaces@1:mount_own_data';
   const CAP_NET_HTTP = 'com.noosalt.net@1:http';
   for (const { relPath, text } of manifests) {
     let parsed;
@@ -1021,9 +1023,17 @@ export function checkCapabilityAndBoundaryInvariants({
         `${relPath}: '${CAP_MOUNT_FILES}' is strictly mutually exclusive with '${CAP_NET_HTTP}' across all units of a package`,
       );
     }
-    if (capIds.has(CAP_MOUNT_FILES) && capIds.has(CAP_MOUNT_APPS)) {
+    if (capIds.has(CAP_MOUNT_OWN_DATA) && capIds.has(CAP_NET_HTTP)) {
       errors.push(
-        `${relPath}: '${CAP_MOUNT_FILES}' is strictly mutually exclusive with '${CAP_MOUNT_APPS}' across all units of a package`,
+        `${relPath}: '${CAP_MOUNT_OWN_DATA}' is strictly mutually exclusive with '${CAP_NET_HTTP}' across all units of a package`,
+      );
+    }
+    const mountRoots = [CAP_MOUNT_FILES, CAP_MOUNT_APPS, CAP_MOUNT_OWN_DATA].filter(
+      (cap) => capIds.has(cap),
+    );
+    if (mountRoots.length > 1) {
+      errors.push(
+        `${relPath}: '${mountRoots[0]}' is strictly mutually exclusive with '${mountRoots[1]}' across all units of a package`,
       );
     }
   }

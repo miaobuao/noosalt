@@ -8,6 +8,7 @@ import {
   type MemberInfo,
   type MemberRole,
   type SpaceGrantInfo,
+  type SpaceStatusSummary,
 } from "@noosalt/sdk";
 import { useLocale, useNoosaltMeta } from "@noosalt/sdk-solid";
 import {
@@ -111,6 +112,8 @@ export function App() {
   const meta = useNoosaltMeta();
   const dict = createMemo(() => getMembersDict(locale()));
 
+  const [spaces, setSpaces] = createSignal<SpaceStatusSummary[]>([]);
+  const [selectedSpaceHex, setSelectedSpaceHex] = createSignal<string | null>(null);
   const [members, setMembers] = createSignal<MemberInfo[]>([]);
   const [grants, setGrants] = createSignal<SpaceGrantInfo[]>([]);
   const [selectedRole, setSelectedRole] = createSignal<GrantableRole>("Editor");
@@ -132,12 +135,29 @@ export function App() {
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollBodyEl: HTMLDivElement | undefined;
   let membersListEl: HTMLDivElement | undefined;
+  let refreshSeq = 0;
 
-  const allowedRoles = createMemo(() => invitableRoles(meta().env.spaceRole));
+  const collaborativeSpaces = createMemo(() =>
+    spaces().filter((s) => !s.isPersonal),
+  );
+  const activeSpace = createMemo<SpaceStatusSummary | null>(() => {
+    const list = collaborativeSpaces();
+    const cur = selectedSpaceHex()?.toLowerCase();
+    if (cur) {
+      const matched = list.find((s) => s.spaceHex.toLowerCase() === cur);
+      if (matched) return matched;
+    }
+    return list[0] ?? null;
+  });
+  const allowedRoles = createMemo(() =>
+    invitableRoles(activeSpace()?.role ?? meta().env.spaceRole),
+  );
   const canManage = createMemo(() =>
     meta().capabilities.includes(CAP_MEMBERS_MANAGE),
   );
-  const canInvite = createMemo(() => allowedRoles().length > 0 && canManage());
+  const canInvite = createMemo(
+    () => activeSpace() !== null && allowedRoles().length > 0 && canManage(),
+  );
   const selfHex = createMemo(() => String(meta().env.userHex || "").toLowerCase());
 
   createEffect(() => {
@@ -200,19 +220,43 @@ export function App() {
     }
   }
 
-  async function refreshMembers() {
+  async function refreshMembers(targetSpaceHex?: string | null) {
+    const seq = ++refreshSeq;
+    const spHex = (targetSpaceHex ?? activeSpace()?.spaceHex ?? "").trim();
+    if (!spHex) {
+      setMembers([]);
+      setGrants([]);
+      setErrorMsg(null);
+      return;
+    }
     try {
-      const list = await noosalt.members.list();
+      const list = await noosalt.members.list({ spaceHex: spHex });
+      if (seq !== refreshSeq) return;
       setMembers(Array.isArray(list) ? list : []);
       if (canManage()) {
-        const g = await noosalt.members.listGrants();
+        const g = await noosalt.members.listGrants({ spaceHex: spHex });
+        if (seq !== refreshSeq) return;
         setGrants(Array.isArray(g) ? g : []);
       } else {
         setGrants([]);
       }
       setErrorMsg(null);
     } catch (err) {
+      if (seq !== refreshSeq) return;
       setErrorMsg(err instanceof Error ? err.message : dict().loadFailed);
+    }
+  }
+
+  function applySpaceList(nextList: SpaceStatusSummary[]) {
+    setSpaces(nextList);
+    const shared = nextList.filter((s) => !s.isPersonal);
+    const cur = selectedSpaceHex()?.toLowerCase();
+    if (!cur || !shared.some((s) => s.spaceHex.toLowerCase() === cur)) {
+      const nextHex = shared[0]?.spaceHex ?? null;
+      setSelectedSpaceHex(nextHex);
+      refreshMembers(nextHex).catch(() => {});
+    } else {
+      refreshMembers(selectedSpaceHex()).catch(() => {});
     }
   }
 
@@ -251,7 +295,8 @@ export function App() {
   }
 
   async function createInvite() {
-    if (busy()) return;
+    const spHex = activeSpace()?.spaceHex;
+    if (busy() || !spHex) return;
     const audience = resolveAudienceInput(audienceDraft());
     if (!audience) return;
     setBusy(true);
@@ -261,10 +306,11 @@ export function App() {
         role: selectedRole(),
         audience,
         expiresAtUnixSecs: resolveExpiresAtUnixSecs(expiryDraft()),
+        spaceHex: spHex,
       });
       if (res.status === "created") {
         setLastInviteShortId(res.invitationHex.slice(0, 8));
-        await refreshMembers();
+        await refreshMembers(spHex);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : dict().inviteFailed);
@@ -274,12 +320,13 @@ export function App() {
   }
 
   async function revokeGrant(grantIdHex: string) {
-    if (revokingId() === grantIdHex) return;
+    const spHex = activeSpace()?.spaceHex;
+    if (revokingId() === grantIdHex || !spHex) return;
     setRevokingId(grantIdHex);
     setErrorMsg(null);
     try {
-      await noosalt.members.revokeGrant(grantIdHex);
-      await refreshMembers();
+      await noosalt.members.revokeGrant(grantIdHex, { spaceHex: spHex });
+      await refreshMembers(spHex);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : dict().revokeFailed);
     } finally {
@@ -324,14 +371,19 @@ export function App() {
     const offSpace = noosalt.onSpaceChange(() => {
       refreshMembers().catch(() => {});
     });
+    const offSpacesList = noosalt.spaces.subscribe((nextSpaces) => {
+      applySpaceList(nextSpaces);
+    });
     onCleanup(() => {
       if (copyTimer) clearTimeout(copyTimer);
       resizeObs?.disconnect();
       window.removeEventListener("resize", onResize);
       offSpace();
+      offSpacesList();
     });
-    noosalt.ready().then(() => {
-      refreshMembers().catch(() => {});
+    noosalt.ready().then(async () => {
+      const list = await noosalt.spaces.list().catch(() => [] as SpaceStatusSummary[]);
+      applySpaceList(Array.isArray(list) ? list : []);
     });
   });
 
@@ -342,7 +394,7 @@ export function App() {
           class="text-[15px] font-bold whitespace-nowrap text-ns-ink"
           id="membersTitle"
         >
-          {dict().title}
+          {activeSpace()?.name || dict().title}
         </span>
         <span class="ns-pill" id="memberCountPill">
           {String(members().length)}
@@ -369,10 +421,50 @@ export function App() {
         </NsIconButton>
       </div>
 
+      <Show when={collaborativeSpaces().length > 1}>
+        <div
+          data-testid="members-space-tabs"
+          class="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-ns-border bg-ns-surface-low px-4 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
+          <For each={collaborativeSpaces()}>
+            {(sp) => {
+              const selected = () =>
+                activeSpace()?.spaceHex.toLowerCase() === sp.spaceHex.toLowerCase();
+              return (
+                <button
+                  type="button"
+                  data-testid={`members-space-${sp.spaceHex.slice(0, 8)}`}
+                  data-space-name={sp.name}
+                  class={
+                    selected()
+                      ? "inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-ns-primary-container px-3 py-1 text-[12px] font-semibold text-ns-on-primary-container"
+                      : "inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-ns-surface px-3 py-1 text-[12px] font-medium text-ns-muted hover:bg-ns-surface-high hover:text-ns-ink"
+                  }
+                  onClick={() => {
+                    setSelectedSpaceHex(sp.spaceHex);
+                    setLastInviteShortId(null);
+                    refreshMembers(sp.spaceHex).catch(() => {});
+                  }}
+                >
+                  <span class="max-w-[160px] truncate">{sp.name}</span>
+                  <span class="text-[10.5px] opacity-75">
+                    {dict().roles[sp.role] || sp.role}
+                  </span>
+                </button>
+              );
+            }}
+          </For>
+        </div>
+      </Show>
+
       <div
         class="flex min-h-0 flex-1 flex-col gap-[18px] overflow-y-auto px-5 py-[18px] max-[600px]:p-3.5"
         ref={scrollBodyEl}
       >
+        <Show
+          when={activeSpace() !== null}
+          fallback={<EmptyState title={dict().noCollaborativeSpaces} />}
+        >
         <div
           class={
             errorMsg()
@@ -533,6 +625,7 @@ export function App() {
             </Show>
           </div>
         </section>
+        </Show>
       </div>
     </>
   );

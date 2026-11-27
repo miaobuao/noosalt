@@ -2062,16 +2062,30 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       stream: streamHttp,
     },
     members: {
-      list: (opts) => call("members.list", {}, undefined, opts),
+      list: (opts) => {
+        const { rest, callOpts } = stripCallOptions(
+          (opts ?? {}) as Record<string, unknown>,
+        );
+        return call("members.list", rest, undefined, callOpts);
+      },
       createInvite: (opts) => {
         const { rest, callOpts } = stripCallOptions(
           opts as unknown as Record<string, unknown>,
         );
         return call("members.createInvite", rest, undefined, callOpts);
       },
-      listGrants: (opts) => call("members.listGrants", {}, undefined, opts),
-      revokeGrant: (grantIdHex, opts) =>
-        call("members.revokeGrant", { grantIdHex }, undefined, opts),
+      listGrants: (opts) => {
+        const { rest, callOpts } = stripCallOptions(
+          (opts ?? {}) as Record<string, unknown>,
+        );
+        return call("members.listGrants", rest, undefined, callOpts);
+      },
+      revokeGrant: (grantIdHex, opts) => {
+        const { rest, callOpts } = stripCallOptions(
+          (opts ?? {}) as Record<string, unknown>,
+        );
+        return call("members.revokeGrant", { grantIdHex, ...rest }, undefined, callOpts);
+      },
     },
   };
 

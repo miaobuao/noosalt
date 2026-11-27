@@ -2174,14 +2174,18 @@ fn map_join_grant_state(
     }
 }
 
-pub async fn members_list(node_id: u64, pid: u64) -> Result<Vec<MemberInfo>, ClientError> {
+pub async fn members_list(
+    node_id: u64,
+    pid: u64,
+    space_hex: Option<String>,
+) -> Result<Vec<MemberInfo>, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
         let proc_ref = pm
             .ensure_members_read(pid)
             .map_err(|e| ClientError::from_vfs("members list", &e))?;
-        let space = proc_ref
-            .require_space()
+        let space = pm
+            .resolve_members_space(&proc_ref, space_hex.as_deref())
             .map_err(|e| ClientError::from_vfs("members list", &e))?;
         let domain = space.default_domain();
         let info = fabric
@@ -2189,6 +2193,12 @@ pub async fn members_list(node_id: u64, pid: u64) -> Result<Vec<MemberInfo>, Cli
             .await
             .map_err(|e| ClientError::from_fabric("members list", &e))?
             .ok_or_else(|| ClientError::not_found("unknown space domain"))?;
+        if info.local_role.is_none() || info.parent_access_blocked {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "local user is not an active member of this space",
+            ));
+        }
         Ok(info
             .members
             .into_iter()
@@ -2207,11 +2217,12 @@ pub async fn members_create_invitation(
     role: GrantableRoleKind,
     audience: GrantAudienceInfo,
     expires_at_unix_secs: Option<NonZeroU64>,
+    space_hex: Option<String>,
 ) -> Result<InvitationCreated, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
         let space = pm
-            .ensure_invitable_space(pid)
+            .ensure_invitable_space(pid, space_hex.as_deref())
             .map_err(|e| ClientError::from_vfs("members invite", &e))?;
         let kernel_audience = match audience {
             GrantAudienceInfo::Targeted { user_hex } => {
@@ -2246,14 +2257,15 @@ pub async fn members_create_invitation(
 pub async fn members_list_grants(
     node_id: u64,
     pid: u64,
+    space_hex: Option<String>,
 ) -> Result<Vec<SpaceGrantInfo>, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
         let proc_ref = pm
             .ensure_members_manage(pid)
             .map_err(|e| ClientError::from_vfs("members list grants", &e))?;
-        let space = proc_ref
-            .require_space()
+        let space = pm
+            .resolve_members_space(&proc_ref, space_hex.as_deref())
             .map_err(|e| ClientError::from_vfs("members list grants", &e))?;
         let domain = space.default_domain();
         let grants = fabric
@@ -2273,14 +2285,15 @@ pub async fn members_revoke_grant(
     node_id: u64,
     pid: u64,
     grant_id_hex: String,
+    space_hex: Option<String>,
 ) -> Result<ManagementActionResult, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
         let proc_ref = pm
             .ensure_members_manage(pid)
             .map_err(|e| ClientError::from_vfs("members revoke grant", &e))?;
-        let domain = proc_ref
-            .require_space()
+        let domain = pm
+            .resolve_members_space(&proc_ref, space_hex.as_deref())
             .map_err(|e| ClientError::from_vfs("members revoke grant", &e))?
             .default_domain();
         let grant_id = InvitationId::from_bytes(parse_hex_32(&grant_id_hex, "grant_id")?);
@@ -2757,11 +2770,18 @@ pub async fn sys_commit_save_as(
     dir_subpath: String,
     file_name: String,
     data: Vec<u8>,
+    target_space_hex: Option<String>,
 ) -> Result<OpenTargetInfo, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
         let target = pm
-            .commit_save_as(caller_pid, &dir_subpath, &file_name, &data)
+            .commit_save_as(
+                caller_pid,
+                &dir_subpath,
+                &file_name,
+                &data,
+                target_space_hex.as_deref(),
+            )
             .await
             .map_err(|e| ClientError::from_vfs("save as", &e))?;
         Ok(map_open_target(target))
@@ -2775,6 +2795,7 @@ pub async fn sys_begin_save_as(
     dir_subpath: String,
     file_name: String,
     total_size: Option<u64>,
+    target_space_hex: Option<String>,
 ) -> Result<SaveAsStreamSessionInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
@@ -2784,7 +2805,12 @@ pub async fn sys_begin_save_as(
             .await;
         streaming.ensure_pid_quota(caller_pid)?;
         let target = pm
-            .begin_save_as_stream(caller_pid, &dir_subpath, &file_name)
+            .begin_save_as_stream(
+                caller_pid,
+                &dir_subpath,
+                &file_name,
+                target_space_hex.as_deref(),
+            )
             .await
             .map_err(|e| ClientError::from_vfs("begin save as", &e))?;
         let session_id = streaming.mint_id(&fabric, "saveas");

@@ -243,22 +243,26 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required GrantableRoleDto role,
     required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
+    String? spaceHex,
   });
 
   Future<List<MemberDto>> crateApiMembersList({
     required BigInt nodeId,
     required BigInt pid,
+    String? spaceHex,
   });
 
   Future<List<SpaceGrantDto>> crateApiMembersListGrants({
     required BigInt nodeId,
     required BigInt pid,
+    String? spaceHex,
   });
 
   Future<ManagementActionResultDto> crateApiMembersRevokeGrant({
     required BigInt nodeId,
     required BigInt pid,
     required String grantIdHex,
+    String? spaceHex,
   });
 
   Future<BigInt> crateApiMergeAppDataConflicts({
@@ -580,6 +584,7 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required String dirSubpath,
     required String fileName,
     BigInt? totalSize,
+    String? targetSpaceHex,
   });
 
   Future<CommittedOpenDto> crateApiSysCommitOpen({
@@ -599,6 +604,7 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required String dirSubpath,
     required String fileName,
     required List<int> data,
+    String? targetSpaceHex,
   });
 
   Future<OpenTargetDto> crateApiSysCommitSaveAsStream({
@@ -1982,6 +1988,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     required GrantableRoleDto role,
     required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
+    String? spaceHex,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -1992,6 +1999,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           sse_encode_grantable_role_dto(role, serializer);
           sse_encode_box_autoadd_grant_audience_spec_dto(audience, serializer);
           sse_encode_opt_box_autoadd_u_64(expiresAtUnixSecs, serializer);
+          sse_encode_opt_String(spaceHex, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -2004,7 +2012,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           decodeErrorData: sse_decode_client_error_dto,
         ),
         constMeta: kCrateApiMembersCreateInvitationConstMeta,
-        argValues: [nodeId, pid, role, audience, expiresAtUnixSecs],
+        argValues: [nodeId, pid, role, audience, expiresAtUnixSecs, spaceHex],
         apiImpl: this,
       ),
     );
@@ -2013,13 +2021,21 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   TaskConstMeta get kCrateApiMembersCreateInvitationConstMeta =>
       const TaskConstMeta(
         debugName: "members_create_invitation",
-        argNames: ["nodeId", "pid", "role", "audience", "expiresAtUnixSecs"],
+        argNames: [
+          "nodeId",
+          "pid",
+          "role",
+          "audience",
+          "expiresAtUnixSecs",
+          "spaceHex",
+        ],
       );
 
   @override
   Future<List<MemberDto>> crateApiMembersList({
     required BigInt nodeId,
     required BigInt pid,
+    String? spaceHex,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -2027,6 +2043,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(nodeId, serializer);
           sse_encode_u_64(pid, serializer);
+          sse_encode_opt_String(spaceHex, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -2039,7 +2056,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           decodeErrorData: sse_decode_client_error_dto,
         ),
         constMeta: kCrateApiMembersListConstMeta,
-        argValues: [nodeId, pid],
+        argValues: [nodeId, pid, spaceHex],
         apiImpl: this,
       ),
     );
@@ -2047,13 +2064,14 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
 
   TaskConstMeta get kCrateApiMembersListConstMeta => const TaskConstMeta(
     debugName: "members_list",
-    argNames: ["nodeId", "pid"],
+    argNames: ["nodeId", "pid", "spaceHex"],
   );
 
   @override
   Future<List<SpaceGrantDto>> crateApiMembersListGrants({
     required BigInt nodeId,
     required BigInt pid,
+    String? spaceHex,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -2061,6 +2079,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(nodeId, serializer);
           sse_encode_u_64(pid, serializer);
+          sse_encode_opt_String(spaceHex, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -2073,7 +2092,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           decodeErrorData: sse_decode_client_error_dto,
         ),
         constMeta: kCrateApiMembersListGrantsConstMeta,
-        argValues: [nodeId, pid],
+        argValues: [nodeId, pid, spaceHex],
         apiImpl: this,
       ),
     );
@@ -2081,7 +2100,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
 
   TaskConstMeta get kCrateApiMembersListGrantsConstMeta => const TaskConstMeta(
     debugName: "members_list_grants",
-    argNames: ["nodeId", "pid"],
+    argNames: ["nodeId", "pid", "spaceHex"],
   );
 
   @override
@@ -2089,6 +2108,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     required BigInt nodeId,
     required BigInt pid,
     required String grantIdHex,
+    String? spaceHex,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -2097,6 +2117,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           sse_encode_u_64(nodeId, serializer);
           sse_encode_u_64(pid, serializer);
           sse_encode_String(grantIdHex, serializer);
+          sse_encode_opt_String(spaceHex, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -2109,7 +2130,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           decodeErrorData: sse_decode_client_error_dto,
         ),
         constMeta: kCrateApiMembersRevokeGrantConstMeta,
-        argValues: [nodeId, pid, grantIdHex],
+        argValues: [nodeId, pid, grantIdHex, spaceHex],
         apiImpl: this,
       ),
     );
@@ -2117,7 +2138,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
 
   TaskConstMeta get kCrateApiMembersRevokeGrantConstMeta => const TaskConstMeta(
     debugName: "members_revoke_grant",
-    argNames: ["nodeId", "pid", "grantIdHex"],
+    argNames: ["nodeId", "pid", "grantIdHex", "spaceHex"],
   );
 
   @override
@@ -4025,6 +4046,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     required String dirSubpath,
     required String fileName,
     BigInt? totalSize,
+    String? targetSpaceHex,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -4035,6 +4057,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           sse_encode_String(dirSubpath, serializer);
           sse_encode_String(fileName, serializer);
           sse_encode_opt_box_autoadd_u_64(totalSize, serializer);
+          sse_encode_opt_String(targetSpaceHex, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -4047,7 +4070,14 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           decodeErrorData: sse_decode_client_error_dto,
         ),
         constMeta: kCrateApiSysBeginSaveAsConstMeta,
-        argValues: [nodeId, callerPid, dirSubpath, fileName, totalSize],
+        argValues: [
+          nodeId,
+          callerPid,
+          dirSubpath,
+          fileName,
+          totalSize,
+          targetSpaceHex,
+        ],
         apiImpl: this,
       ),
     );
@@ -4055,7 +4085,14 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
 
   TaskConstMeta get kCrateApiSysBeginSaveAsConstMeta => const TaskConstMeta(
     debugName: "sys_begin_save_as",
-    argNames: ["nodeId", "callerPid", "dirSubpath", "fileName", "totalSize"],
+    argNames: [
+      "nodeId",
+      "callerPid",
+      "dirSubpath",
+      "fileName",
+      "totalSize",
+      "targetSpaceHex",
+    ],
   );
 
   @override
@@ -4132,6 +4169,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     required String dirSubpath,
     required String fileName,
     required List<int> data,
+    String? targetSpaceHex,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -4142,6 +4180,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           sse_encode_String(dirSubpath, serializer);
           sse_encode_String(fileName, serializer);
           sse_encode_list_prim_u_8_loose(data, serializer);
+          sse_encode_opt_String(targetSpaceHex, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -4154,7 +4193,14 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           decodeErrorData: sse_decode_client_error_dto,
         ),
         constMeta: kCrateApiSysCommitSaveAsConstMeta,
-        argValues: [nodeId, callerPid, dirSubpath, fileName, data],
+        argValues: [
+          nodeId,
+          callerPid,
+          dirSubpath,
+          fileName,
+          data,
+          targetSpaceHex,
+        ],
         apiImpl: this,
       ),
     );
@@ -4162,7 +4208,14 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
 
   TaskConstMeta get kCrateApiSysCommitSaveAsConstMeta => const TaskConstMeta(
     debugName: "sys_commit_save_as",
-    argNames: ["nodeId", "callerPid", "dirSubpath", "fileName", "data"],
+    argNames: [
+      "nodeId",
+      "callerPid",
+      "dirSubpath",
+      "fileName",
+      "data",
+      "targetSpaceHex",
+    ],
   );
 
   @override

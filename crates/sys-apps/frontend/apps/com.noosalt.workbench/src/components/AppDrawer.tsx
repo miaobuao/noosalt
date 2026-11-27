@@ -120,13 +120,9 @@ export function AppDrawer(props: AppDrawerProps) {
     );
   });
 
-  const filteredSpaceSections = createMemo(() => {
-    const filter = contextFilter();
-    if (filter === "global") return [];
-    const q = query().trim();
+  const spacesWithScopedApps = createMemo(() => {
     const out: Array<{ space: SpaceStatusSummary; apps: PackageSummary[]; index: number }> = [];
     props.spaces.forEach((space, index) => {
-      if (filter !== "all" && filter !== space.spaceHex) return;
       const seen = new Set<string>();
       const rawApps: PackageSummary[] = [];
       for (const pkg of props.spaceAppsByDomain[space.spaceHex] ?? []) {
@@ -134,6 +130,21 @@ export function AppDrawer(props: AppDrawerProps) {
         seen.add(pkg.appId);
         rawApps.push(pkg);
       }
+      if (rawApps.length > 0) {
+        out.push({ space, apps: rawApps, index });
+      }
+    });
+    return out;
+  });
+
+  const filteredSpaceSections = createMemo(() => {
+    const filter = contextFilter();
+    if (filter === "global") return [];
+    const q = query().trim();
+    const out: Array<{ space: SpaceStatusSummary; apps: PackageSummary[]; index: number }> = [];
+    for (const entry of spacesWithScopedApps()) {
+      const { space, apps: rawApps, index } = entry;
+      if (filter !== "all" && filter !== space.spaceHex) continue;
       const apps = q
         ? rawApps.filter(
             (app) =>
@@ -144,10 +155,10 @@ export function AppDrawer(props: AppDrawerProps) {
               ]) !== null,
           )
         : rawApps;
-      if (apps.length > 0 || !q) {
+      if (apps.length > 0) {
         out.push({ space, apps, index });
       }
-    });
+    }
     return out;
   });
 
@@ -305,61 +316,63 @@ export function AppDrawer(props: AppDrawerProps) {
           </Show>
         </div>
 
-        <div
-          role="tablist"
-          aria-label={props.dict.spaces}
-          class="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={contextFilter() === "all"}
-            data-testid="drawer-filter-all"
-            class={cn(
-              "shrink-0 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors",
-              contextFilter() === "all"
-                ? "bg-[var(--ns-primary-container)] text-[var(--ns-on-primary-container)]"
-                : "bg-[var(--ns-surface-low)] text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]",
-            )}
-            onClick={() => setContextFilter("all")}
+        <Show when={spacesWithScopedApps().length > 0}>
+          <div
+            role="tablist"
+            aria-label={props.dict.spaces}
+            class="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           >
-            {props.dict.filterAll}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={contextFilter() === "global"}
-            data-testid="drawer-filter-global"
-            class={cn(
-              "shrink-0 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors",
-              contextFilter() === "global"
-                ? "bg-[var(--ns-primary-container)] text-[var(--ns-on-primary-container)]"
-                : "bg-[var(--ns-surface-low)] text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]",
-            )}
-            onClick={() => setContextFilter("global")}
-          >
-            {props.dict.systemGlobalGroup}
-          </button>
-          <For each={props.spaces}>
-            {(space) => (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={contextFilter() === space.spaceHex}
-                data-testid={`drawer-filter-space-${space.spaceHex.slice(0, 8)}`}
-                class={cn(
-                  "flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors",
-                  contextFilter() === space.spaceHex
-                    ? "bg-[var(--ns-primary-container)] text-[var(--ns-on-primary-container)]"
-                    : "bg-[var(--ns-surface-low)] text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]",
-                )}
-                onClick={() => setContextFilter(space.spaceHex)}
-              >
-                <span class="max-w-[120px] truncate">{space.name}</span>
-              </button>
-            )}
-          </For>
-        </div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={contextFilter() === "all"}
+              data-testid="drawer-filter-all"
+              class={cn(
+                "shrink-0 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                contextFilter() === "all"
+                  ? "bg-[var(--ns-primary-container)] text-[var(--ns-on-primary-container)]"
+                  : "bg-[var(--ns-surface-low)] text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]",
+              )}
+              onClick={() => setContextFilter("all")}
+            >
+              {props.dict.filterAll}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={contextFilter() === "global"}
+              data-testid="drawer-filter-global"
+              class={cn(
+                "shrink-0 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                contextFilter() === "global"
+                  ? "bg-[var(--ns-primary-container)] text-[var(--ns-on-primary-container)]"
+                  : "bg-[var(--ns-surface-low)] text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]",
+              )}
+              onClick={() => setContextFilter("global")}
+            >
+              {props.dict.systemGlobalGroup}
+            </button>
+            <For each={spacesWithScopedApps()}>
+              {({ space }) => (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={contextFilter() === space.spaceHex}
+                  data-testid={`drawer-filter-space-${space.spaceHex.slice(0, 8)}`}
+                  class={cn(
+                    "flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                    contextFilter() === space.spaceHex
+                      ? "bg-[var(--ns-primary-container)] text-[var(--ns-on-primary-container)]"
+                      : "bg-[var(--ns-surface-low)] text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]",
+                  )}
+                  onClick={() => setContextFilter(space.spaceHex)}
+                >
+                  <span class="max-w-[120px] truncate">{space.name}</span>
+                </button>
+              )}
+            </For>
+          </div>
+        </Show>
       </div>
 
       {/* Grouped App Sections */}

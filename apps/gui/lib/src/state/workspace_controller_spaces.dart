@@ -406,6 +406,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     required String dirSubpath,
     required String fileName,
     required List<int> data,
+    String? targetSpaceHex,
     BigInt? nodeId,
   }) =>
       gateway.sysCommitSaveAs(
@@ -414,6 +415,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
         dirSubpath: dirSubpath,
         fileName: fileName,
         data: data,
+        targetSpaceHex: targetSpaceHex,
       );
 
   Future<SaveAsStreamSessionDto> sysBeginSaveAs({
@@ -421,6 +423,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     required String dirSubpath,
     required String fileName,
     BigInt? totalSize,
+    String? targetSpaceHex,
     BigInt? nodeId,
   }) =>
       gateway.sysBeginSaveAs(
@@ -429,6 +432,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
         dirSubpath: dirSubpath,
         fileName: fileName,
         totalSize: totalSize,
+        targetSpaceHex: targetSpaceHex,
       );
 
   Future<VfsWriteChunkAckDto> sysWriteSaveAsChunk({

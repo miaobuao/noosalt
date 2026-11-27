@@ -34,12 +34,12 @@ export interface AppIconProps {
 
 const BUILTIN_ACCENTS: Record<string, string> = {
   [PKG_WORKBENCH]: "#2563EB",
-  [PKG_FILES]: "#1A73E8",
-  [PKG_CHAT]: "#0F766E",
-  [PKG_MEMBERS]: "#047857",
-  [PKG_APP_STORE]: "#6750A4",
-  [PKG_TERMINAL]: "#1E2430",
-  [PKG_MARKDOWN]: "#3730A3",
+  [PKG_FILES]: "#0284C7",
+  [PKG_CHAT]: "#0D9488",
+  [PKG_MEMBERS]: "#059669",
+  [PKG_APP_STORE]: "#A21CAF",
+  [PKG_TERMINAL]: "#1B2230",
+  [PKG_MARKDOWN]: "#4338CA",
   [PKG_TEXT_EDITOR]: "#EA580C",
   [PKG_AGENT]: "#7C3AED",
   [PKG_SETTINGS]: "#334155",

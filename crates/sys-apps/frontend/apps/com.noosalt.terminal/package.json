@@ -8,7 +8,7 @@
     "schemaVersion": 1,
     "displayName": "Terminal",
     "icon": "assets/icon.svg",
-    "scope": "space",
+    "scope": "home",
     "units": [
       {
         "id": "main",
@@ -16,20 +16,18 @@
         "entry": "index.html",
         "uiKit": true,
         "launchType": "multiton",
-        "storage": {
-          "filesMounts": [
-            {
-              "mountPoint": "/space",
-              "subpath": "/",
-              "writable": true,
-              "reason": "Access Space files from the terminal shell"
-            }
-          ]
-        },
         "capabilities": [
           {
             "id": "com.noosalt.shell@1",
-            "reason": "Execute interactive sandboxed shell commands in this Space"
+            "reason": "Execute interactive sandboxed shell commands across mounted Space volumes"
+          },
+          {
+            "id": "com.noosalt.spaces@1:read",
+            "reason": "List joined Spaces for quick volume navigation"
+          },
+          {
+            "id": "com.noosalt.spaces@1:mount_files",
+            "reason": "Mount joined Space file volumes under /spaces/<spaceHex>"
           }
         ]
       }

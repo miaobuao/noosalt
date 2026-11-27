@@ -17,8 +17,8 @@ use super::accounts::now_epoch_ms;
 use super::error::{ClientError, ClientErrorCode};
 use super::host::{get_node_service_bus, get_node_streaming, get_node_vfs, run_on_runtime};
 use super::manifest::{
-    CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH, SRV_DOMAINS, SRV_PUBSUB, topic_pattern_matches,
-    validate_event_topic,
+    CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH, CAP_SPACES_MOUNT_OWN_DATA, SRV_DOMAINS, SRV_PUBSUB,
+    topic_pattern_matches, validate_event_topic,
 };
 use super::model::{ServiceCallResponse, ServiceConnectionInfo, ServiceEvent};
 use super::process::{AppProcess, EphemeralObjectBinding, ProcessManager};
@@ -794,6 +794,34 @@ pub async fn srv_call(
     .await
 }
 
+fn resolve_domains_parent(
+    pm: &Arc<ProcessManager>,
+    conn: &ServiceConnectionRecord,
+    params: &Map<String, Value>,
+) -> Result<AccessDomainId, ClientError> {
+    let own_domain = conn.space.default_domain();
+    let Some(raw) = opt_str(params, "spaceHex")? else {
+        return Ok(own_domain);
+    };
+    let target_space = SpaceId::from_bytes(parse_hex_32(&raw, "spaceHex")?);
+    let target_domain = target_space.default_domain();
+    if target_domain == own_domain {
+        return Ok(own_domain);
+    }
+    let proc_ref = pm
+        .process(conn.pid)
+        .map_err(|e| ClientError::from_vfs("domains target space", &e))?;
+    if !proc_ref.has_capability(CAP_SPACES_MOUNT_OWN_DATA)
+        || !proc_ref.has_domain_mount(target_domain, false)
+    {
+        return Err(ClientError::new(
+            ClientErrorCode::PermissionDenied,
+            "spaceHex is outside process domain scope",
+        ));
+    }
+    Ok(target_domain)
+}
+
 async fn handle_domains_call(
     fabric: &Arc<dyn FabricFacade>,
     pm: &Arc<ProcessManager>,
@@ -803,7 +831,7 @@ async fn handle_domains_call(
     method: &str,
     params: &Map<String, Value>,
 ) -> Result<ServiceCallResponse, ClientError> {
-    let parent_domain = conn.space.default_domain();
+    let parent_domain = resolve_domains_parent(pm, conn, params)?;
     match method {
         "listChildren" => {
             let proc_ref = pm
@@ -1168,18 +1196,29 @@ async fn validate_authorized_domain(
             "local user is not an active member of this domain",
         ));
     }
+    let is_cross_space = proc_ref.has_capability(CAP_SPACES_MOUNT_OWN_DATA);
     if domain != own_domain {
-        if info.parent_domain != Some(own_domain) {
-            return Err(ClientError::new(
-                ClientErrorCode::PermissionDenied,
-                "domain is outside process space scope",
-            ));
-        }
-        if !proc_ref.has_domain_mount(domain, require_writable) {
-            return Err(ClientError::new(
-                ClientErrorCode::PermissionDenied,
-                "child domain is not mounted with required access in this process",
-            ));
+        let mounted_root = is_cross_space
+            && info.parent_domain.is_none()
+            && proc_ref.has_domain_mount(domain, require_writable);
+        if !mounted_root {
+            let allowed_parent = info.parent_domain == Some(own_domain)
+                || (is_cross_space
+                    && info
+                        .parent_domain
+                        .is_some_and(|parent| proc_ref.has_domain_mount(parent, false)));
+            if !allowed_parent {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    "domain is outside process space scope",
+                ));
+            }
+            if !proc_ref.has_domain_mount(domain, require_writable) {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    "child domain is not mounted with required access in this process",
+                ));
+            }
         }
     } else if require_writable && !proc_ref.has_domain_mount(own_domain, true) {
         return Err(ClientError::new(

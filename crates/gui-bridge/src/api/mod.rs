@@ -479,11 +479,19 @@ pub async fn sys_commit_save_as(
     dir_subpath: String,
     file_name: String,
     data: Vec<u8>,
+    target_space_hex: Option<String>,
 ) -> Result<OpenTargetDto, ClientErrorDto> {
-    host::sys_commit_save_as(node_id, caller_pid, dir_subpath, file_name, data)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
+    host::sys_commit_save_as(
+        node_id,
+        caller_pid,
+        dir_subpath,
+        file_name,
+        data,
+        target_space_hex,
+    )
+    .await
+    .map(Into::into)
+    .map_err(Into::into)
 }
 
 pub async fn sys_begin_save_as(
@@ -492,11 +500,19 @@ pub async fn sys_begin_save_as(
     dir_subpath: String,
     file_name: String,
     total_size: Option<u64>,
+    target_space_hex: Option<String>,
 ) -> Result<SaveAsStreamSessionDto, ClientErrorDto> {
-    host::sys_begin_save_as(node_id, caller_pid, dir_subpath, file_name, total_size)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
+    host::sys_begin_save_as(
+        node_id,
+        caller_pid,
+        dir_subpath,
+        file_name,
+        total_size,
+        target_space_hex,
+    )
+    .await
+    .map(Into::into)
+    .map_err(Into::into)
 }
 
 pub async fn sys_write_save_as_chunk(
@@ -996,8 +1012,12 @@ pub async fn shell_reset(node_id: u64, pid: u64) -> Result<(), ClientErrorDto> {
     host::shell_reset(node_id, pid).await.map_err(Into::into)
 }
 
-pub async fn members_list(node_id: u64, pid: u64) -> Result<Vec<MemberDto>, ClientErrorDto> {
-    host::members_list(node_id, pid)
+pub async fn members_list(
+    node_id: u64,
+    pid: u64,
+    space_hex: Option<String>,
+) -> Result<Vec<MemberDto>, ClientErrorDto> {
+    host::members_list(node_id, pid, space_hex)
         .await
         .map(|items| items.into_iter().map(Into::into).collect())
         .map_err(Into::into)
@@ -1009,6 +1029,7 @@ pub async fn members_create_invitation(
     role: GrantableRoleDto,
     audience: GrantAudienceSpecDto,
     expires_at_unix_secs: Option<u64>,
+    space_hex: Option<String>,
 ) -> Result<InvitationCreatedDto, ClientErrorDto> {
     let validated_audience = audience.try_into()?;
     let validated_expiry = match expires_at_unix_secs {
@@ -1026,6 +1047,7 @@ pub async fn members_create_invitation(
         role.into(),
         validated_audience,
         validated_expiry,
+        space_hex,
     )
     .await
     .map(Into::into)
@@ -1035,8 +1057,9 @@ pub async fn members_create_invitation(
 pub async fn members_list_grants(
     node_id: u64,
     pid: u64,
+    space_hex: Option<String>,
 ) -> Result<Vec<SpaceGrantDto>, ClientErrorDto> {
-    host::members_list_grants(node_id, pid)
+    host::members_list_grants(node_id, pid, space_hex)
         .await
         .map(|items| items.into_iter().map(Into::into).collect())
         .map_err(Into::into)
@@ -1046,8 +1069,9 @@ pub async fn members_revoke_grant(
     node_id: u64,
     pid: u64,
     grant_id_hex: String,
+    space_hex: Option<String>,
 ) -> Result<ManagementActionResultDto, ClientErrorDto> {
-    host::members_revoke_grant(node_id, pid, grant_id_hex)
+    host::members_revoke_grant(node_id, pid, grant_id_hex, space_hex)
         .await
         .map(Into::into)
         .map_err(Into::into)

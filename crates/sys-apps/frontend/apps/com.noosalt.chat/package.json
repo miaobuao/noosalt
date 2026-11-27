@@ -8,7 +8,7 @@
     "schemaVersion": 1,
     "displayName": "Chat",
     "icon": "assets/icon.svg",
-    "scope": "space",
+    "scope": "home",
     "units": [
       {
         "id": "main",
@@ -16,13 +16,15 @@
         "entry": "index.html",
         "uiKit": true,
         "launchType": "singleton",
-        "storage": {
-          "domainData": {
-            "writable": true,
-            "reason": "Store Space channels, message logs, and channel attachments"
-          }
-        },
         "capabilities": [
+          {
+            "id": "com.noosalt.spaces@1:read",
+            "reason": "List joined Spaces in the unified Chat sidebar"
+          },
+          {
+            "id": "com.noosalt.spaces@1:mount_own_data",
+            "reason": "Access encrypted Chat channels and history across your joined Spaces"
+          },
           {
             "id": "com.noosalt.domains@1:read",
             "scope": "app"

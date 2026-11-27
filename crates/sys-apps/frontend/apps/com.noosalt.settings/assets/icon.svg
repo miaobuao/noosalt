@@ -1,11 +1,28 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="18" fill="#E2E8F0"/>
-  <rect x="13" y="17" width="38" height="8.5" rx="4.25" fill="#CBD5E1"/>
-  <rect x="13" y="17" width="17.5" height="8.5" rx="4.25" fill="#2563EB"/>
-  <circle cx="26.5" cy="21.25" r="6.5" fill="#1E40AF"/>
-  <circle cx="26.5" cy="21.25" r="2.5" fill="#E2E8F0"/>
-  <rect x="13" y="38.5" width="38" height="8.5" rx="4.25" fill="#CBD5E1"/>
-  <rect x="33.5" y="38.5" width="17.5" height="8.5" rx="4.25" fill="#475569"/>
-  <circle cx="37.5" cy="42.75" r="6.5" fill="#1E293B"/>
-  <circle cx="37.5" cy="42.75" r="2.5" fill="#E2E8F0"/>
+  <defs>
+    <linearGradient id="st-bg" x1="8" y1="4" x2="56" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E7EDF5"/>
+      <stop offset="100%" stop-color="#C8D3E1"/>
+    </linearGradient>
+    <linearGradient id="st-gear" x1="14" y1="12" x2="50" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#55657D"/>
+      <stop offset="50%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="st-ring" x1="21" y1="21" x2="43" y2="43" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EEF3F9"/>
+      <stop offset="100%" stop-color="#A3B3C6"/>
+    </linearGradient>
+    <linearGradient id="st-core" x1="27" y1="27" x2="37" y2="37" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="18" fill="url(#st-bg)"/>
+  <rect x="0.5" y="0.5" width="63" height="63" rx="17.5" stroke="#334155" stroke-opacity="0.16"/>
+  <circle cx="32" cy="34" r="20.4" fill="#1E293B" fill-opacity="0.12"/>
+  <path d="M54.0 32.0 C54.0 34.9 48.0 36.3 47.2 38.3 C46.3 40.3 49.6 45.5 47.6 47.6 C45.5 49.6 40.3 46.3 38.3 47.2 C36.3 48.0 34.9 54.0 32.0 54.0 C29.1 54.0 27.7 48.0 25.7 47.2 C23.7 46.3 18.5 49.6 16.4 47.6 C14.4 45.5 17.7 40.3 16.8 38.3 C16.0 36.3 10.0 34.9 10.0 32.0 C10.0 29.1 16.0 27.7 16.8 25.7 C17.7 23.7 14.4 18.5 16.4 16.4 C18.5 14.4 23.7 17.7 25.7 16.8 C27.7 16.0 29.1 10.0 32.0 10.0 C34.9 10.0 36.3 16.0 38.3 16.8 C40.3 17.7 45.5 14.4 47.6 16.4 C49.6 18.5 46.3 23.7 47.2 25.7 C48.0 27.7 54.0 29.1 54.0 32.0Z" fill="url(#st-gear)"/>
+  <circle cx="32" cy="32" r="12.6" fill="url(#st-ring)"/>
+  <circle cx="32" cy="32" r="8.2" fill="#DCE4EE"/>
+  <circle cx="32" cy="32" r="4.3" fill="url(#st-core)"/>
 </svg>

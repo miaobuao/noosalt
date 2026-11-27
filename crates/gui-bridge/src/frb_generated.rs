@@ -1355,6 +1355,7 @@ fn wire__crate__api__members_create_invitation_impl(
             let api_audience =
                 <crate::api::dto::space::GrantAudienceSpecDto>::sse_decode(&mut deserializer);
             let api_expires_at_unix_secs = <Option<u64>>::sse_decode(&mut deserializer);
+            let api_space_hex = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
@@ -1365,6 +1366,7 @@ fn wire__crate__api__members_create_invitation_impl(
                             api_role,
                             api_audience,
                             api_expires_at_unix_secs,
+                            api_space_hex,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)
@@ -1399,11 +1401,13 @@ fn wire__crate__api__members_list_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_node_id = <u64>::sse_decode(&mut deserializer);
             let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_space_hex = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
-                        let output_ok = crate::api::members_list(api_node_id, api_pid).await?;
+                        let output_ok =
+                            crate::api::members_list(api_node_id, api_pid, api_space_hex).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -1436,12 +1440,14 @@ fn wire__crate__api__members_list_grants_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_node_id = <u64>::sse_decode(&mut deserializer);
             let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_space_hex = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
                         let output_ok =
-                            crate::api::members_list_grants(api_node_id, api_pid).await?;
+                            crate::api::members_list_grants(api_node_id, api_pid, api_space_hex)
+                                .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -1475,6 +1481,7 @@ fn wire__crate__api__members_revoke_grant_impl(
             let api_node_id = <u64>::sse_decode(&mut deserializer);
             let api_pid = <u64>::sse_decode(&mut deserializer);
             let api_grant_id_hex = <String>::sse_decode(&mut deserializer);
+            let api_space_hex = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
@@ -1483,6 +1490,7 @@ fn wire__crate__api__members_revoke_grant_impl(
                             api_node_id,
                             api_pid,
                             api_grant_id_hex,
+                            api_space_hex,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)
@@ -3607,6 +3615,7 @@ fn wire__crate__api__sys_begin_save_as_impl(
             let api_dir_subpath = <String>::sse_decode(&mut deserializer);
             let api_file_name = <String>::sse_decode(&mut deserializer);
             let api_total_size = <Option<u64>>::sse_decode(&mut deserializer);
+            let api_target_space_hex = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
@@ -3617,6 +3626,7 @@ fn wire__crate__api__sys_begin_save_as_impl(
                             api_dir_subpath,
                             api_file_name,
                             api_total_size,
+                            api_target_space_hex,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)
@@ -3710,6 +3720,7 @@ fn wire__crate__api__sys_commit_save_as_impl(
             let api_dir_subpath = <String>::sse_decode(&mut deserializer);
             let api_file_name = <String>::sse_decode(&mut deserializer);
             let api_data = <Vec<u8>>::sse_decode(&mut deserializer);
+            let api_target_space_hex = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
@@ -3720,6 +3731,7 @@ fn wire__crate__api__sys_commit_save_as_impl(
                             api_dir_subpath,
                             api_file_name,
                             api_data,
+                            api_target_space_hex,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)

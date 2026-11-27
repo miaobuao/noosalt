@@ -204,6 +204,7 @@ class _FakeClientGateway implements ClientGateway {
   Future<List<SpaceGrantDto>> membersListGrants({
     required BigInt nodeId,
     required BigInt pid,
+    String? spaceHex,
   }) async => const [];
 
   @override
@@ -211,6 +212,7 @@ class _FakeClientGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
     required String grantIdHex,
+    String? spaceHex,
   }) async => const ManagementActionResultDto(controlHex: 'ctrl_1');
 
   @override

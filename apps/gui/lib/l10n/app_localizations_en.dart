@@ -1183,6 +1183,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Open trusted host dialogs for spaces, devices, and accounts';
 
   @override
+  String get capSpacesMountOwnData =>
+      'Access this app\'s own data across your Spaces (offline only)';
+
+  @override
   String get httpHostApprovalTitle => 'Allow network access?';
 
   @override

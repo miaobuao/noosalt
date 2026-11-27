@@ -40,6 +40,8 @@ export const membersZh: MembersDict = {
   copyId: "复制身份 ID",
   copied: "已复制",
   noMembers: "暂无匹配的成员。",
+  spacesTitle: "空间",
+  noCollaborativeSpaces: "创建或加入协作空间后，即可在此统一管理成员与邀请。",
   inviteCreated: (shortId: string) => `已生成邀请 · #${shortId}`,
   loadFailed: "无法加载成员列表。",
   inviteFailed: "生成邀请失败。",

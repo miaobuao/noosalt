@@ -64,11 +64,13 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
 
   Future<List<MemberDto>> membersList(
     BigInt pid, {
+    String? spaceHex,
     BigInt? nodeId,
   }) =>
       gateway.membersList(
         nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
+        spaceHex: spaceHex,
       );
 
   Future<InvitationCreatedDto> membersCreateInvitation({
@@ -76,6 +78,7 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
     required GrantableRoleDto role,
     required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
+    String? spaceHex,
     BigInt? nodeId,
   }) =>
       gateway.membersCreateInvitation(
@@ -84,25 +87,30 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
         role: role,
         audience: audience,
         expiresAtUnixSecs: expiresAtUnixSecs,
+        spaceHex: spaceHex,
       );
 
   Future<List<SpaceGrantDto>> membersListGrants(
     BigInt pid, {
+    String? spaceHex,
     BigInt? nodeId,
   }) =>
       gateway.membersListGrants(
         nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
+        spaceHex: spaceHex,
       );
 
   Future<ManagementActionResultDto> membersRevokeGrant(
     BigInt pid,
     String grantIdHex, {
+    String? spaceHex,
     BigInt? nodeId,
   }) =>
       gateway.membersRevokeGrant(
         nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         grantIdHex: grantIdHex,
+        spaceHex: spaceHex,
       );
 }
