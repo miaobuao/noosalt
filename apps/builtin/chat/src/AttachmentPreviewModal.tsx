@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { localizeError } from "@spacekernel/sdk";
 import { Dialog, DownloadIcon, FileTypeIcon, NsButton, NsIconButton, XIcon } from "@spacekernel/ui";
 import {
   MAX_INLINE_IMAGE_BYTES,
@@ -58,6 +59,7 @@ export interface AttachmentPreviewModalProps {
   onDownload?: (item: PreviewAttachmentItem) => void;
   actions?: PreviewAction[];
   labels?: AttachmentPreviewLabels;
+  locale?: string;
 }
 
 type NonImagePreviewState =
@@ -246,11 +248,16 @@ export function AttachmentPreviewModal(props: AttachmentPreviewModalProps) {
         }
       } catch (err) {
         if (cancelled || controller.signal.aborted) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.toLowerCase().includes("limit") || msg.toLowerCase().includes("too large")) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        if (rawMsg.toLowerCase().includes("limit") || rawMsg.toLowerCase().includes("too large")) {
           setContent({ kind: "too-large" });
           return;
         }
+        const msg = localizeError(
+          err,
+          props.locale ?? "en",
+          props.labels?.loadFailed,
+        );
         setContent({ kind: "error", message: msg });
       }
     })();

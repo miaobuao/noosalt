@@ -37,6 +37,15 @@ export const storeZh: StoreDict = {
   mimeMatch: "类型",
   mimeFamilyMatch: "类型大类",
   opError: "操作失败",
+  publishInvalidSpace: "空间标识无效。",
+  publishSameSpace: "源空间与目标空间不能相同。",
+  publishInvalidDirName: "应用包目录名称无效。",
+  publishAlreadyExists: (dirName: string) =>
+    `目标空间中已存在应用包“${dirName}”。`,
+  publishSizeLimit: "应用包总大小超出限制。",
+  publishDepthLimit: "应用包目录嵌套层级超出限制。",
+  publishDirLimit: "应用包目录数量超出限制。",
+  publishFileLimit: "应用包文件数量超出限制。",
 
   // Storefront, search, filters & detail sheet
   searchPlaceholder: "搜索",

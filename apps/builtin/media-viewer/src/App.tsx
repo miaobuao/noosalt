@@ -1,5 +1,5 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
-import { spacekernel, type OpenTarget } from "@spacekernel/sdk";
+import { localizeError, spacekernel, type OpenTarget } from "@spacekernel/sdk";
 import { useLocale } from "@spacekernel/sdk-solid";
 import {
   CheckIcon,
@@ -310,10 +310,7 @@ export function App() {
       }
       setState({
         kind: "error",
-        message:
-          err instanceof Error && err.message.trim().length > 0
-            ? err.message
-            : dict().loadFailed,
+        message: localizeError(err, locale(), dict().loadFailed),
       });
     }
   }

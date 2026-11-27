@@ -18,7 +18,11 @@ import {
   type Accessor,
 } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
-import type { SpaceKernelApi } from "@spacekernel/sdk";
+import {
+  localizeSpaceKernelErrorCode,
+  type SpaceKernelApi,
+} from "@spacekernel/sdk";
+import { useLocale } from "@spacekernel/sdk-solid";
 import {
   BUILTIN_PROVIDER_PRESETS,
   CURATED_REMOTE_MCP_SERVERS,
@@ -837,7 +841,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
           >
             <Tabs.List
               class="inline-flex h-full items-center gap-0.5"
-              aria-label="Agent settings sections"
+              aria-label={props.t().settingsSectionsAriaLabel}
             >
               <Tabs.Trigger
                 value="models"
@@ -1262,7 +1266,9 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                         const pr = res();
                         return pr.ok
                           ? props.t().probeSuccess(pr.latencyMs, pr.models.length)
-                          : pr.error || "Failed";
+                          : pr.errorCode
+                            ? localizeSpaceKernelErrorCode(pr.errorCode, useLocale()())
+                            : pr.error || props.t().probeFailed;
                       })()}
                     </div>
                   )}
@@ -1524,7 +1530,9 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                                     const pr = p();
                                     return pr.ok
                                       ? props.t().mcpToolsFound(pr.tools.length, pr.latencyMs)
-                                      : pr.error || "Error";
+                                      : pr.errorCode
+                                        ? localizeSpaceKernelErrorCode(pr.errorCode, useLocale()())
+                                        : pr.error || props.t().toolError;
                                   })()}
                                 </span>
                               )}

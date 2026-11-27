@@ -35,6 +35,15 @@ export const storeEn = {
   mimeMatch: "MIME",
   mimeFamilyMatch: "MIME Family",
   opError: "Action failed",
+  publishInvalidSpace: "Invalid space identifier.",
+  publishSameSpace: "Source and destination spaces must differ.",
+  publishInvalidDirName: "Invalid package directory name.",
+  publishAlreadyExists: (dirName: string) =>
+    `Package "${dirName}" already exists in the target space.`,
+  publishSizeLimit: "Package total size limit exceeded.",
+  publishDepthLimit: "Package directory nesting limit exceeded.",
+  publishDirLimit: "Package directory count limit exceeded.",
+  publishFileLimit: "Package file count limit exceeded.",
 
   // Storefront, search, filters & detail sheet
   searchPlaceholder: "Search",

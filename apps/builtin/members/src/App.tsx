@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
   CAP_MEMBERS_MANAGE,
+  localizeError,
   spacekernel,
   type GrantAudienceInput,
   type GrantableRole,
@@ -269,7 +270,7 @@ export function App() {
       setErrorMsg(null);
     } catch (err) {
       if (seq !== refreshSeq) return;
-      setErrorMsg(err instanceof Error ? err.message : dict().loadFailed);
+      setErrorMsg(localizeError(err, locale(), dict().loadFailed));
     }
   }
 
@@ -339,7 +340,7 @@ export function App() {
         await refreshMembers(spHex);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : dict().inviteFailed);
+      setErrorMsg(localizeError(err, locale(), dict().inviteFailed));
     } finally {
       setBusy(false);
     }
@@ -354,7 +355,7 @@ export function App() {
       await spacekernel.members.revokeGrant(grantIdHex, { spaceHex: spHex });
       await refreshMembers(spHex);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : dict().revokeFailed);
+      setErrorMsg(localizeError(err, locale(), dict().revokeFailed));
     } finally {
       setRevokingId(null);
     }
@@ -373,7 +374,7 @@ export function App() {
       await refreshMembers(spHex);
     } catch (err) {
       setEditModal({ ...cur, saving: false });
-      setErrorMsg(err instanceof Error ? err.message : dict().saveFailed);
+      setErrorMsg(localizeError(err, locale(), dict().saveFailed));
     }
   }
 
@@ -390,7 +391,7 @@ export function App() {
       await refreshMembers(spHex);
     } catch (err) {
       setEditModal({ ...cur, saving: false });
-      setErrorMsg(err instanceof Error ? err.message : dict().saveFailed);
+      setErrorMsg(localizeError(err, locale(), dict().saveFailed));
     }
   }
 
@@ -453,7 +454,7 @@ export function App() {
         <nav
           class="members-space-rail"
           data-testid="members-space-rail"
-          aria-label="Spaces"
+          aria-label={dict().spacesAriaLabel}
         >
           <For each={collaborativeSpaces()}>
             {(sp) => {

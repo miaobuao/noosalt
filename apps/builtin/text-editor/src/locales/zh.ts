@@ -87,4 +87,7 @@ export const textEditorZh: TextEditorDict = {
   prefsIncreaseFont: "增大字号",
   copyHash: "复制版本哈希",
   copiedHash: "已复制",
+  loadFailed: "无法打开文件。",
+  saveFailed: "保存文件失败。",
+  statusBarAriaLabel: "编辑器状态栏",
 };

@@ -29,6 +29,7 @@ import {
   SRV_DOMAINS,
   SRV_PUBSUB,
   formatMemberDisplayParts,
+  localizeError,
   spacekernel,
   type DomainsServiceConnection,
   type MemberInfo,
@@ -578,10 +579,7 @@ export function App() {
   }
 
   function errText(err: unknown, fallback: string): string {
-    if (err instanceof Error && err.message.trim().length > 0) {
-      return err.message;
-    }
-    return fallback;
+    return localizeError(err, locale(), fallback);
   }
 
   function displayTitle(conv: ConversationSummary): string {
@@ -1767,7 +1765,7 @@ export function App() {
         <nav
           class="chat-space-rail"
           data-testid="chat-space-rail"
-          aria-label="Spaces"
+          aria-label={dict().spacesAriaLabel}
         >
           <For each={spaces()}>
             {(sp) => {
@@ -3212,6 +3210,7 @@ export function App() {
           saveAttachment(item.id, item.name, item.sizeBytes).catch(() => {});
         }}
         labels={previewLabels()}
+        locale={locale()}
       />
 
       <Show when={activeBoardModal()}>

@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import { spacekernel } from "@spacekernel/sdk";
+import { localizeError, spacekernel } from "@spacekernel/sdk";
+import { useLocale } from "@spacekernel/sdk-solid";
 import {
   AlertTriangleIcon,
   CheckCircleIcon,
@@ -44,6 +45,7 @@ function buildMergeSeed(left: ConflictTipDetail | null, right: ConflictTipDetail
 }
 
 export function FileConflictModal(props: FileConflictModalProps) {
+  const locale = useLocale();
   const [tips, setTips] = createSignal<ConflictTipDetail[]>([]);
   const [loading, setLoading] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
@@ -79,7 +81,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
       })
       .catch((err) => {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : String(err));
+        setError(localizeError(err, locale()));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -127,7 +129,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
       props.onResolved();
       props.onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(localizeError(err, locale()));
     } finally {
       setBusy(false);
     }

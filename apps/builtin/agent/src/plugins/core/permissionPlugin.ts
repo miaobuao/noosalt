@@ -24,6 +24,7 @@ export {
   RUNTIME_MODE_RANK,
   type CallerAuthority,
 } from "../../domain/policy.ts";
+import { isSpaceKernelError } from "@spacekernel/sdk";
 import type { Plugin } from "../../kernel/kernel.ts";
 import { TOKENS } from "../../kernel/tokens.ts";
 import { generateUuid } from "../../utils/id.ts";
@@ -479,6 +480,9 @@ export const permissionPlugin: Plugin = {
                 bus.emit("ui:notify", {
                   level: "error",
                   message: err instanceof Error ? err.message : String(err),
+                  ...(isSpaceKernelError(err)
+                    ? { data: { errorCode: err.code } }
+                    : {}),
                 });
               });
           }

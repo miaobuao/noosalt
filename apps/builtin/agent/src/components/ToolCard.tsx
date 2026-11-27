@@ -558,7 +558,7 @@ export function ApprovalCard(props: {
                   type="button"
                   class="inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-transparent bg-transparent text-ui-muted transition hover:bg-ui-surface-low hover:text-ui-ink"
                   onClick={qm().onPrev}
-                  aria-label="Previous pending approval"
+                  aria-label={props.t().prevPendingApproval}
                 >
                   <ArrowLeftIcon size={11} />
                 </button>
@@ -569,7 +569,7 @@ export function ApprovalCard(props: {
                   type="button"
                   class="inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-transparent bg-transparent text-ui-muted transition hover:bg-ui-surface-low hover:text-ui-ink"
                   onClick={qm().onNext}
-                  aria-label="Next pending approval"
+                  aria-label={props.t().nextPendingApproval}
                 >
                   <ArrowRightIcon size={11} />
                 </button>

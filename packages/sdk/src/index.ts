@@ -1,6 +1,7 @@
 import type { SpaceKernelApi, SpaceKernelErrorCode } from "./types.ts";
 
 export type * from "./types.ts";
+export * from "./errors.ts";
 export * from "./localizedText.ts";
 export * from "./memberDisplay.ts";
 export * from "./pathUtil.ts";

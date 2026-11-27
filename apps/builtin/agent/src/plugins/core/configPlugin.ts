@@ -26,6 +26,23 @@ import {
   type ModelsDevCatalogMap,
 } from "../../query/queryClient.ts";
 
+export type ConfigErrorCode =
+  | "no_enabled_providers"
+  | "provider_not_found"
+  | "provider_no_model";
+
+export class ConfigError extends Error {
+  readonly code: ConfigErrorCode;
+  readonly providerName?: string;
+
+  constructor(code: ConfigErrorCode, message: string, providerName?: string) {
+    super(message);
+    this.name = "ConfigError";
+    this.code = code;
+    this.providerName = providerName;
+  }
+}
+
 export interface ConfigService {
   hasHomeMount(): boolean;
   setHasHomeMount(hasHome: boolean): void;
@@ -140,7 +157,8 @@ export function createConfigPlugin(
         resolveTargetModel(input = {}) {
           const enabled = providers.filter((p) => p.enabled);
           if (enabled.length === 0) {
-            throw new Error(
+            throw new ConfigError(
+              "no_enabled_providers",
               "No enabled AI providers configured. Open Agent -> AI Models to configure one.",
             );
           }
@@ -150,7 +168,11 @@ export function createConfigPlugin(
             const wanted = input.providerId.trim();
             provider = enabled.find((p) => p.id === wanted || p.name === wanted);
             if (!provider) {
-              throw new Error(`Provider "${wanted}" is not enabled or not found.`);
+              throw new ConfigError(
+                "provider_not_found",
+                `Provider "${wanted}" is not enabled or not found.`,
+                wanted,
+              );
             }
           } else if (input.model?.trim()) {
             const mId = input.model.trim();
@@ -166,7 +188,11 @@ export function createConfigPlugin(
             provider.models[0] ||
             "";
           if (!modelId) {
-            throw new Error(`Provider "${provider.name}" has no configured model.`);
+            throw new ConfigError(
+              "provider_no_model",
+              `Provider "${provider.name}" has no configured model.`,
+              provider.name,
+            );
           }
           return {
             provider,

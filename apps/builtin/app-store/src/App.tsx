@@ -10,6 +10,7 @@ import {
   CONTRACT_SURFACE_WORKBENCH,
   PKG_WORKBENCH,
   allLocalizedTextValues,
+  localizeError,
   spacekernel,
   resolveLocalizedText,
   type BindingEntry,
@@ -42,6 +43,7 @@ import { DefaultsList } from "./components/DefaultsList";
 import { PackageCard } from "./components/PackageCard";
 import { getStoreDict } from "./locales";
 import {
+  PublishPackageError,
   computeCrossDeviceReconciliation,
   isPrivilegedContractBinding,
   loadAndReconcileStoreSync,
@@ -130,9 +132,38 @@ export function App() {
     })),
   );
 
+  function formatStoreError(err: unknown): string {
+    const d = dict();
+    if (err instanceof PublishPackageError) {
+      switch (err.code) {
+        case "invalid_space_id":
+          return d.publishInvalidSpace;
+        case "same_space":
+          return d.publishSameSpace;
+        case "invalid_dir_name":
+          return d.publishInvalidDirName;
+        case "already_exists":
+          return d.publishAlreadyExists(err.dirName ?? "");
+        case "size_limit_exceeded":
+          return d.publishSizeLimit;
+        case "depth_limit_exceeded":
+          return d.publishDepthLimit;
+        case "dir_limit_exceeded":
+          return d.publishDirLimit;
+        case "file_limit_exceeded":
+          return d.publishFileLimit;
+      }
+    }
+    return localizeError(err, locale(), d.opError);
+  }
+
   function reportError(err: unknown) {
-    const detail = err instanceof Error ? err.message : String(err);
-    setErrorMsg(detail ? `${dict().opError}: ${detail}` : dict().opError);
+    const detail = formatStoreError(err);
+    setErrorMsg(
+      detail && detail !== dict().opError
+        ? `${dict().opError}: ${detail}`
+        : dict().opError,
+    );
   }
 
   const spacePkgs = createMemo(() => catalog().filter((p) => !p.builtIn));
