@@ -11,7 +11,7 @@ interface BundlePayload {
 }
 
 (function () {
-  const bundleEl = document.getElementById("noosalt-app-bundle");
+  const bundleEl = document.getElementById("spacekernel-app-bundle");
   if (!bundleEl || !bundleEl.textContent) return;
 
   let payload: BundlePayload;
@@ -175,7 +175,7 @@ interface BundlePayload {
 
   const modulePlaceholders = Array.from(
     document.querySelectorAll<HTMLScriptElement>(
-      'script[type="application/x-noosalt-module"]',
+      'script[type="application/x-spacekernel-module"]',
     ),
   );
   for (const placeholder of modulePlaceholders) {

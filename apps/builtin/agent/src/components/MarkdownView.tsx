@@ -10,7 +10,7 @@ import {
   type JSX,
 } from "solid-js";
 import { Lexer, marked, type Token, type Tokens } from "marked";
-import { CheckIcon, CodeIcon, CopyIcon } from "@noosalt/ui";
+import { CheckIcon, CodeIcon, CopyIcon } from "@spacekernel/ui";
 import { findSearchHighlightRanges } from "../plugins/core/threadStorePlugin";
 import { copyTextToClipboard } from "../utils/clipboard";
 import {

@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::{InstallationId, generate_master_key};
 
-const CONTENT_TYPE: &str = "application/vnd.noosalt.master-key-v1";
+const CONTENT_TYPE: &str = "application/vnd.spacekernel.master-key-v1";
 
 /// Linux OS Keychain adapter backed by Freedesktop Secret Service.
 pub struct LinuxSecretServiceKeyPort {
@@ -33,7 +33,7 @@ impl LinuxSecretServiceKeyPort {
 
     fn attrs(&self) -> HashMap<&str, &str> {
         HashMap::from([
-            ("application", "noosalt"),
+            ("application", "spacekernel"),
             ("purpose", "installation-master-key"),
             ("installation", self.installation_id.as_str()),
             ("schema", "1"),
@@ -118,7 +118,7 @@ impl KeyPort for LinuxSecretServiceKeyPort {
             let key = generate_master_key()?;
             let _ = collection
                 .create_item(
-                    "Noosalt installation master key",
+                    "Space Kernel installation master key",
                     attrs,
                     &*key,
                     false,

@@ -274,7 +274,7 @@ class _FakeClientGateway implements ClientGateway {
   }) async => LaunchedProcessDto(
     pid: BigInt.two,
     kind: ProcessKindDto.gui,
-    appId: 'com.noosalt.workbench',
+    appId: 'sys.workbench',
     name: {'en': 'Workbench'},
     scope: DomainKindDto.home,
     uiKit: true,
@@ -285,7 +285,7 @@ class _FakeClientGateway implements ClientGateway {
     entryHtml: '<!doctype html><html><head></head><body>Workbench</body></html>',
     appFiles: const [],
     mounts: const [],
-    capabilities: const ['com.noosalt.wm@1', 'com.noosalt.spaces@1:read'],
+    capabilities: const ['sys.wm@1', 'sys.spaces@1:read'],
     httpHosts: const [],
   );
 

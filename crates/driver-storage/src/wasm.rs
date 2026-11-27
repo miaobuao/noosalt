@@ -36,10 +36,10 @@ use web_sys::{
     IdbTransactionMode,
 };
 
-const DB_PREFIX: &str = "noosalt-rawstore-v1:";
-const LOCK_PREFIX: &str = "noosalt-rawstore-writer-v1:";
-const REGISTRY_DB_PREFIX: &str = "noosalt-registry-v1:";
-const REGISTRY_LOCK_PREFIX: &str = "noosalt-registry-lock-v1:";
+const DB_PREFIX: &str = "spacekernel-rawstore-v1:";
+const LOCK_PREFIX: &str = "spacekernel-rawstore-writer-v1:";
+const REGISTRY_DB_PREFIX: &str = "spacekernel-registry-v1:";
+const REGISTRY_LOCK_PREFIX: &str = "spacekernel-registry-lock-v1:";
 const STORE_KV: &str = "kv_store";
 const STORE_BLOBS: &str = "blob_chunks";
 const STORE_REGISTRY: &str = "registry";

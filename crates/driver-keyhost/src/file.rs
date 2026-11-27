@@ -72,7 +72,7 @@ impl FileKeyPort {
     fn unique_staging_name(&self) -> Result<OsString, HalError> {
         let suffix = random_staging_suffix()?;
         let mut name = self.file_name.clone();
-        name.push(".noosalt-master-key-v1.pending.");
+        name.push(".spacekernel-master-key-v1.pending.");
         name.push(suffix);
         Ok(name)
     }
@@ -468,7 +468,7 @@ mod tests {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "noosalt-driver-keyhost-{tag}-{}-{n}",
+            "spacekernel-driver-keyhost-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -526,7 +526,7 @@ mod tests {
         let key_path = dir.join("master.key");
         // Pre-plant stale legacy `.pending` file as if an earlier crash happened mid-staging.
         std::fs::write(
-            dir.join("master.key.noosalt-master-key-v1.pending"),
+            dir.join("master.key.spacekernel-master-key-v1.pending"),
             "stale",
         )
         .expect("stale");

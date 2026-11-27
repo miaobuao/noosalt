@@ -22,7 +22,7 @@ use super::process::ProcessManager;
 use super::streaming::STREAMING_MAX_CHUNK_BYTES;
 use crate::vfs::SchemaVersionV1;
 
-const WALLPAPER_META_KEY: &[u8] = b"noosalt-wallpaper-v1:meta";
+const WALLPAPER_META_KEY: &[u8] = b"spacekernel/wallpaper-v1:meta";
 const WALLPAPER_CHUNK_BYTES_U32: u32 = 2 * 1024 * 1024;
 pub const WALLPAPER_CHUNK_BYTES: usize = WALLPAPER_CHUNK_BYTES_U32 as usize;
 const MAX_FILE_NAME_BYTES: usize = 255;
@@ -83,7 +83,7 @@ fn write_mutex() -> &'static Mutex<()> {
 }
 
 fn chunk_key(revision: u64, chunk_idx: u32) -> Vec<u8> {
-    format!("noosalt-wallpaper-v1:chunk:{revision}:{chunk_idx}").into_bytes()
+    format!("spacekernel/wallpaper-v1:chunk:{revision}:{chunk_idx}").into_bytes()
 }
 
 fn sanitize_file_name(raw: &str) -> String {
@@ -177,7 +177,7 @@ fn ensure_can_write_host_wallpaper(pm: &ProcessManager, pid: u64) -> Result<(), 
     } else {
         Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
-            "permission denied: com.noosalt.host.preferences@1:write required",
+            "permission denied: sys.host.preferences@1:write required",
         ))
     }
 }
@@ -193,7 +193,7 @@ fn ensure_can_submit_wallpaper_intent(pm: &ProcessManager, pid: u64) -> Result<(
     } else {
         Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
-            "permission denied: com.noosalt.intent@1:set_wallpaper required",
+            "permission denied: sys.intent@1:set_wallpaper required",
         ))
     }
 }

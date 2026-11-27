@@ -62,14 +62,14 @@ const SCAN_PAGE_LIMIT: NonZeroU32 = match NonZeroU32::new(256) {
     None => unreachable!(),
 };
 
-const PURPOSE_DROP_DOMAIN_BUCKET: &[u8] = b"noosalt/drop-domain/v1";
-const PURPOSE_DROP_USER_BUCKET: &[u8] = b"noosalt/drop-user/v1";
-const PURPOSE_DROP_PIN_ID: &[u8] = b"noosalt/drop-pin/v1";
-const PURPOSE_DROP_HRW: &[u8] = b"noosalt/drop-hrw/v1";
-const PURPOSE_DROP_USER_SIG: &[u8] = b"noosalt/drop-user-sig/v1";
-const PURPOSE_DROP_USER_SLOT_INFO: &[u8] = b"noosalt/drop-user-slot-info/v1";
-const PURPOSE_DROP_USER_SLOT_AAD: &[u8] = b"noosalt/drop-user-slot-aad/v1";
-const PURPOSE_DROP_USER_BODY_AAD: &[u8] = b"noosalt/drop-user-body-aad/v1";
+const PURPOSE_DROP_DOMAIN_BUCKET: &[u8] = b"spacekernel/drop-domain/v1";
+const PURPOSE_DROP_USER_BUCKET: &[u8] = b"spacekernel/drop-user/v1";
+const PURPOSE_DROP_PIN_ID: &[u8] = b"spacekernel/drop-pin/v1";
+const PURPOSE_DROP_HRW: &[u8] = b"spacekernel/drop-hrw/v1";
+const PURPOSE_DROP_USER_SIG: &[u8] = b"spacekernel/drop-user-sig/v1";
+const PURPOSE_DROP_USER_SLOT_INFO: &[u8] = b"spacekernel/drop-user-slot-info/v1";
+const PURPOSE_DROP_USER_SLOT_AAD: &[u8] = b"spacekernel/drop-user-slot-aad/v1";
+const PURPOSE_DROP_USER_BODY_AAD: &[u8] = b"spacekernel/drop-user-body-aad/v1";
 
 // ==================== Blind Bucket IDs & HRW Selection ====================
 
@@ -107,7 +107,7 @@ impl WireValue for DropBucketId {
 }
 
 /// Derives the blind domain offline delta bucket:
-/// `BLAKE3("noosalt/drop-domain/v1" || domain_id || phase_commitment)`.
+/// `BLAKE3("spacekernel/drop-domain/v1" || domain_id || phase_commitment)`.
 pub fn derive_domain_drop_bucket(
     domain: AccessDomainId,
     phase_commitment: DomainControlId,
@@ -119,7 +119,7 @@ pub fn derive_domain_drop_bucket(
 }
 
 /// Derives the targeted user onboarding/grant/approval bucket:
-/// `BLAKE3("noosalt/drop-user/v1" || parent_domain_id || recipient_user_id)`.
+/// `BLAKE3("spacekernel/drop-user/v1" || parent_domain_id || recipient_user_id)`.
 pub fn derive_user_drop_bucket(parent_domain: AccessDomainId, recipient: UserId) -> DropBucketId {
     DropBucketId::from_bytes(domain_separated_hash(
         PURPOSE_DROP_USER_BUCKET,

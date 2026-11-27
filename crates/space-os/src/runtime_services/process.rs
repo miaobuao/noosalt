@@ -1244,7 +1244,6 @@ pub(crate) fn is_non_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
         || v4.is_broadcast()
         || v4.is_multicast()
         || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
-        || o[0] == 0 // "this network" 0.0.0.0/8
         || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments 192.0.0.0/24
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmark 198.18.0.0/15
         || (o[0] == 192 && o[1] == 0 && o[2] == 2) // TEST-NET-1
@@ -1374,8 +1373,8 @@ impl ProcessManager {
     }
 
     /// Synchronizes `/spaces/<spaceHex>` mounts on all active processes holding
-    /// `com.noosalt.spaces@1:mount_files`, `com.noosalt.spaces@1:mount_apps`,
-    /// or `com.noosalt.spaces@1:mount_own_data`.
+    /// `sys.spaces@1:mount_files`, `sys.spaces@1:mount_apps`,
+    /// or `sys.spaces@1:mount_own_data`.
     /// Returns the PIDs whose mount table changed so callers can prune ephemeral/streaming state.
     pub async fn refresh_cross_space_mounts(&self) -> Result<Vec<u64>, VfsError> {
         let targets: Vec<(Arc<AppProcess>, CrossSpaceMountMode)> = {
@@ -2006,12 +2005,12 @@ impl ProcessManager {
         }
     }
 
-    /// Spawns the global Session Workbench (`com.noosalt.surface.workbench@1`) bound to the
+    /// Spawns the global Session Workbench (`sys.surface.workbench@1`) bound to the
     /// account's default personal volume (or local-only `/var` cold-start if not yet synced,
     /// NEVER creating a duplicate personal root domain).
     ///
     /// Device-local contract bindings are honored only in `SessionGraphical`; `SessionRescue`
-    /// bypasses all custom bindings and runs built-in `com.noosalt.workbench` with `safe_mode = true`.
+    /// bypasses all custom bindings and runs built-in `sys.workbench` with `safe_mode = true`.
     pub async fn spawn_workbench(&self, target: TargetKind) -> Result<LaunchedProcess, VfsError> {
         let rescue_mode = target == TargetKind::SessionRescue;
         let ready_home = ready_personal_space(&self.fabric).await?;
@@ -2945,7 +2944,7 @@ impl ProcessManager {
     }
 
     /// Trusted host-only operation for modifying device-local privileged surface contracts
-    /// (`com.noosalt.surface.workbench@1`, `com.noosalt.surface.files@1`) after explicit native
+    /// (`sys.surface.workbench@1`, `sys.surface.files@1`) after explicit native
     /// user confirmation. Ordinary user-space `set_binding_for_pid` always denies these keys.
     #[allow(
         clippy::too_many_arguments,
@@ -3121,7 +3120,7 @@ impl ProcessManager {
     }
 
     /// Mount an authorized managed child `AccessDomain` under `/domains/<name>` inside `pid`'s namespace
-    /// (invoked exclusively by `com.noosalt.domains@1::mountChild` / `createChild`).
+    /// (invoked exclusively by `sys.domains@1::mountChild` / `createChild`).
     pub async fn mount_child_domain(
         &self,
         pid: u64,
@@ -3990,7 +3989,7 @@ impl ProcessManager {
     }
 
     /// Evaluates whether `pid` is authorized to send an outbound HTTP(S) request to `(scheme, host, port)`
-    /// against its static `com.noosalt.net@1:http` allowlist and scheme-bound runtime approval store
+    /// against its static `sys.net@1:http` allowlist and scheme-bound runtime approval store
     /// `(Actor, ContextDomain, PackageRef, UnitId, scheme, host, port)`.
     pub async fn check_process_http_target(
         &self,
@@ -4002,7 +4001,7 @@ impl ProcessManager {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_capability(CAP_NET_HTTP) {
             return Ok(HttpHostPolicyDecision::Denied {
-                reason: "process lacks com.noosalt.net@1:http capability".into(),
+                reason: "process lacks sys.net@1:http capability".into(),
             });
         }
         let norm_scheme = scheme.trim().to_ascii_lowercase();

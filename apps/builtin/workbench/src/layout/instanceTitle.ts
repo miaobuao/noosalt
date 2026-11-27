@@ -1,4 +1,4 @@
-import { resolveLocalizedText, type InstanceRecord } from "@noosalt/sdk";
+import { resolveLocalizedText, type InstanceRecord } from "@spacekernel/sdk";
 
 /**
  * Resolves the canonical window title for an application instance.

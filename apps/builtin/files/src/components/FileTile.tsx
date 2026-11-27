@@ -1,5 +1,5 @@
 import { Show } from "solid-js";
-import type { VfsDirEntry } from "@noosalt/sdk";
+import type { VfsDirEntry } from "@spacekernel/sdk";
 import {
   AlertTriangleIcon,
   EllipsisIcon,
@@ -7,7 +7,7 @@ import {
   LockIcon,
   UserIcon,
   cn,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type { FilesDict } from "../locales";
 import { FileThumbnail } from "./FileThumbnail";
 

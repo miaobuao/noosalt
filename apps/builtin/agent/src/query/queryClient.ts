@@ -1,11 +1,11 @@
 /**
- * TanStack Query client + VFS-persisted TTL cache for `com.noosalt.agent`.
+ * TanStack Query client + VFS-persisted TTL cache for `sys.agent`.
  *
  * Uses:
  * - `@opencode-ai/models` (lightweight 2.7 KB typed client; NEVER imports
  *   `@opencode-ai/models/snapshot` so there is zero 8.5 MB bundle bloat)
  * - `@tanstack/solid-query` + `@tanstack/query-persist-client-core` with a
- *   custom Noosalt VFS persister (`/data/.cache/tanstack-query.json` or
+ *   custom Space Kernel VFS persister (`/data/.cache/tanstack-query.json` or
  *   `/var/.cache/tanstack-query.json`) so caching works cleanly inside strict
  *   `sandbox="allow-scripts"` iframes with stale-while-revalidate / stale-if-error
  *   persistence (`staleTime = 24h`, persistent offline fallback — never deletes
@@ -21,7 +21,7 @@ import {
   type PersistedClient,
   type Persister,
 } from "@tanstack/query-persist-client-core";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 
 export const MODELS_DEV_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const MODELS_DEV_LOGO_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -117,11 +117,11 @@ export function parseModelsDevApiJson(rawJson: string): ModelsDevCatalogMap {
 }
 
 /**
- * Adapts `@noosalt/sdk` `api.http.fetch` to a standard `fetch` function so the
+ * Adapts `@spacekernel/sdk` `api.http.fetch` to a standard `fetch` function so the
  * official `@opencode-ai/models` client works natively inside strict CSP iframes.
  */
-export function createNoosaltFetchAdapter(
-  http: NoosaltApi["http"],
+export function createSpaceKernelFetchAdapter(
+  http: SpaceKernelApi["http"],
 ): typeof globalThis.fetch {
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url =
@@ -161,12 +161,12 @@ export function createNoosaltFetchAdapter(
 }
 
 export async function fetchModelsDevCatalogStrict(
-  http: NoosaltApi["http"],
+  http: SpaceKernelApi["http"],
   signal?: AbortSignal,
 ): Promise<ModelsDevCatalogMap> {
   const client = Models.make({
     baseUrl: MODELS_DEV_BASE_URL,
-    fetch: createNoosaltFetchAdapter(http),
+    fetch: createSpaceKernelFetchAdapter(http),
   });
   const providers = await client.providers({ signal });
   const catalog = convertProviderMapToCatalog(providers);
@@ -177,7 +177,7 @@ export async function fetchModelsDevCatalogStrict(
 }
 
 export async function fetchModelsDevCatalog(
-  http: NoosaltApi["http"],
+  http: SpaceKernelApi["http"],
   signal?: AbortSignal,
 ): Promise<ModelsDevCatalogMap> {
   try {
@@ -254,7 +254,7 @@ export function sanitizeModelsDevSvgToDataUrl(rawSvg: string): string | null {
 }
 
 export async function fetchModelsDevProviderLogos(
-  http: NoosaltApi["http"],
+  http: SpaceKernelApi["http"],
   providerIds: readonly string[] = BUILTIN_LOGO_PROVIDER_IDS,
   signal?: AbortSignal,
 ): Promise<Record<string, string>> {
@@ -285,7 +285,7 @@ export async function fetchModelsDevProviderLogos(
 }
 
 export async function fetchModelsDevProviderLogosStrict(
-  http: NoosaltApi["http"],
+  http: SpaceKernelApi["http"],
   providerIds: readonly string[] = BUILTIN_LOGO_PROVIDER_IDS,
   signal?: AbortSignal,
 ): Promise<Record<string, string>> {
@@ -297,7 +297,7 @@ export async function fetchModelsDevProviderLogosStrict(
 }
 
 export function createVfsQueryPersister(
-  vfs: NoosaltApi["vfs"],
+  vfs: SpaceKernelApi["vfs"],
   cacheDir: () => string,
 ): Persister {
   const cachePath = () => `${cacheDir()}/tanstack-query.json`;
@@ -337,7 +337,7 @@ export function createVfsQueryPersister(
 }
 
 export function createAgentQueryClient(
-  vfs: NoosaltApi["vfs"],
+  vfs: SpaceKernelApi["vfs"],
   cacheDir: () => string,
 ): { queryClient: QueryClient; restorePromise: Promise<void>; unsubscribe: () => void } {
   const queryClient = new QueryClient({
@@ -355,7 +355,7 @@ export function createAgentQueryClient(
     queryClient,
     persister,
     maxAge: Infinity,
-    buster: "noosalt-agent-v2",
+    buster: "spacekernel-agent-v2",
     dehydrateOptions: {
       // Preserve previously cached catalog/logos on disk even if a background
       // revalidation attempt fails while offline (`status === "error"` with prior `data`).

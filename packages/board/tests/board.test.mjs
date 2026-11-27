@@ -17,7 +17,7 @@ import {
   createMemoryBoardAdapter,
   createMemoryBoardHub,
 } from "../src/adapters/memory.ts";
-import { createNoosaltBoardAdapter } from "../src/adapters/noosalt.ts";
+import { createSpaceKernelBoardAdapter } from "../src/adapters/spacekernel.ts";
 
 test("boardCrdtCodec converges deterministically under out-of-order upserts, deletes, restores, and snapshot roundtrip", () => {
   const stroke = {
@@ -193,7 +193,7 @@ test("MemoryBoardHub + MemoryBoardAdapter synchronize multi-peer strokes, presen
   carol.dispose();
 });
 
-test("createNoosaltBoardAdapter persists immediate pre-open strokes optimistically and reloads across cold restarts", async () => {
+test("createSpaceKernelBoardAdapter persists immediate pre-open strokes optimistically and reloads across cold restarts", async () => {
   const files = new Map();
   const logs = new Map();
   const encoder = new TextEncoder();
@@ -258,7 +258,7 @@ test("createNoosaltBoardAdapter persists immediate pre-open strokes optimistical
   };
 
   let mutatedCount = 0;
-  const adapter1 = createNoosaltBoardAdapter({
+  const adapter1 = createSpaceKernelBoardAdapter({
     vfs,
     bundleDir: "/data/channels/general/boards/2026-11/b_early",
     channel: "board.b_early",
@@ -316,7 +316,7 @@ test("createNoosaltBoardAdapter persists immediate pre-open strokes optimistical
   adapter1.dispose();
 
   // Cold restart with a brand new adapter instance reloads both persisted objects
-  const adapter2 = createNoosaltBoardAdapter({
+  const adapter2 = createSpaceKernelBoardAdapter({
     vfs,
     bundleDir: "/data/channels/general/boards/2026-11/b_early",
     channel: "board.b_early",

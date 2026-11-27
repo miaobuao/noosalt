@@ -216,7 +216,7 @@ fn make_genesis_and_chain(
     count: usize,
 ) -> (node_substrate::ObjectId, Vec<SignedRecordV1>) {
     let spec = ObjectGenesisV1 {
-        type_id: TypeId::new("com.noosalt.rbsr").expect("type"),
+        type_id: TypeId::new("sys.rbsr").expect("type"),
         creator_user: dev.user_id(),
         dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dag"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),

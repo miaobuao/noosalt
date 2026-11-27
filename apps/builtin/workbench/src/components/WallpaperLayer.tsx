@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import type { HostWallpaperFit, ResolvedWallpaperMedia } from "@noosalt/sdk";
+import type { HostWallpaperFit, ResolvedWallpaperMedia } from "@spacekernel/sdk";
 import type { Rect } from "../layout/types";
 
 export interface WallpaperLayerProps {

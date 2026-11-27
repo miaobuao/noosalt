@@ -1,7 +1,7 @@
 import { createSignal, type Accessor } from "solid-js";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { isNoosaltError, noosalt } from "@noosalt/sdk";
+import { isSpaceKernelError, spacekernel } from "@spacekernel/sdk";
 
 export const TERMINAL_FONT_FAMILY =
   '"JetBrains Mono", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace';
@@ -193,7 +193,7 @@ export function createPaneSession(options: PaneSessionOptions): PaneSession {
           offset += c.byteLength;
         }
         const activePty: number = ptyId;
-        const res = await noosalt.shell.ptyWrite(activePty, merged);
+        const res = await spacekernel.shell.ptyWrite(activePty, merged);
         if (disposed || ptyId !== activePty) return;
         if (res.output.byteLength > 0) {
           term.write(res.output);
@@ -230,24 +230,24 @@ export function createPaneSession(options: PaneSessionOptions): PaneSession {
     if (ptyId !== null) {
       const oldId = ptyId;
       ptyId = null;
-      await noosalt.shell.ptyClose(oldId).catch(() => {});
+      await spacekernel.shell.ptyClose(oldId).catch(() => {});
     }
     pendingChunks = [];
     setStatus({ kind: "connecting" });
 
     try {
-      await noosalt.ready();
+      await spacekernel.ready();
       if (disposed) return;
       fitSafe();
       const rows = Math.max(4, term.rows || 24);
       const cols = Math.max(20, term.cols || 80);
-      const opened = await noosalt.shell.ptyOpen({
+      const opened = await spacekernel.shell.ptyOpen({
         initialCwd: options.initialCwd ?? "/spaces",
         rows,
         cols,
       });
       if (disposed) {
-        await noosalt.shell.ptyClose(opened.ptyId).catch(() => {});
+        await spacekernel.shell.ptyClose(opened.ptyId).catch(() => {});
         return;
       }
       ptyId = opened.ptyId;
@@ -263,7 +263,7 @@ export function createPaneSession(options: PaneSessionOptions): PaneSession {
       term.focus();
     } catch (err) {
       if (disposed) return;
-      const message = isNoosaltError(err, "Unsupported")
+      const message = isSpaceKernelError(err, "Unsupported")
         ? options.getUnsupportedMessage()
         : err instanceof Error && err.message
           ? err.message
@@ -290,7 +290,7 @@ export function createPaneSession(options: PaneSessionOptions): PaneSession {
 
   const resizeSub = term.onResize(({ rows, cols }) => {
     if (ptyId === null || disposed) return;
-    noosalt.shell.ptyResize(ptyId, rows, cols).catch(() => {});
+    spacekernel.shell.ptyResize(ptyId, rows, cols).catch(() => {});
   });
 
   const titleSub = term.onTitleChange((nextTitle) => {
@@ -393,7 +393,7 @@ export function createPaneSession(options: PaneSessionOptions): PaneSession {
       if (ptyId !== null) {
         const closingId = ptyId;
         ptyId = null;
-        noosalt.shell.ptyClose(closingId).catch(() => {});
+        spacekernel.shell.ptyClose(closingId).catch(() => {});
       }
     },
   };

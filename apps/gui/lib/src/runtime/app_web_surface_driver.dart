@@ -1,7 +1,7 @@
 import 'package:flutter/services.dart';
 
 /// Thin Option E zero-dependency native WebView platform-channel driver.
-/// Exposes exactly 6 methods on `noosalt_webview`:
+/// Exposes exactly 6 methods on `spacekernel_webview`:
 /// `create`, `setBounds`, `setVisible`, `loadUrl`, `snapshot`, `dispose`.
 abstract interface class AppWebSurfaceDriver {
   static AppWebSurfaceDriver Function()? testFactoryOverride;
@@ -65,7 +65,7 @@ abstract interface class AppWebSurfaceDriver {
 }
 
 class MethodChannelAppWebSurfaceDriver implements AppWebSurfaceDriver {
-  static const MethodChannel channel = MethodChannel('noosalt_webview');
+  static const MethodChannel channel = MethodChannel('spacekernel_webview');
   static void Function(String viewId, Map<String, dynamic> event)? _keyHandler;
   static bool _handlerRegistered = false;
 

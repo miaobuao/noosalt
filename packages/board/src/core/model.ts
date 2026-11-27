@@ -132,7 +132,7 @@ export interface BoardCodecMeta {
 }
 
 /**
- * Pure structural CRDT codec contract (compatible with `@noosalt/sdk`'s `CrdtCodec`
+ * Pure structural CRDT codec contract (compatible with `@spacekernel/sdk`'s `CrdtCodec`
  * without importing any backend SDK dependency into core).
  */
 export interface BoardCrdtCodec {

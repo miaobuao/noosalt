@@ -1,10 +1,10 @@
 import {
-  NoosaltError,
+  SpaceKernelError,
   type CallOptions,
-  type NoosaltApi,
+  type SpaceKernelApi,
   type OpenTarget,
   type PickedFilePayload,
-} from "@noosalt/sdk";
+} from "@spacekernel/sdk";
 import {
   getImageMimeType,
   isImageFileName,
@@ -12,7 +12,7 @@ import {
   parseImageDimensionsFromBytes,
   sanitizeImageMeta,
   type ImageMeta,
-} from "@noosalt/media-viewer";
+} from "@spacekernel/media-viewer";
 import {
   parseWavMeta,
   sanitizeAudioMeta,
@@ -27,7 +27,7 @@ const DEFAULT_MAX_PLAYBACK_BYTES = 32 * 1024 * 1024;
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
-    throw new NoosaltError("Cancelled", "operation cancelled");
+    throw new SpaceKernelError("Cancelled", "operation cancelled");
   }
 }
 
@@ -46,12 +46,12 @@ function sanitizeAttachmentFileName(raw: string): string {
 }
 
 export type AttachmentUploadVfs = Pick<
-  NoosaltApi["vfs"],
+  SpaceKernelApi["vfs"],
   "mkdir" | "beginWrite" | "writeChunk" | "commitWrite" | "abortWrite"
 >;
 
 export type AttachmentDownloadVfs = Pick<
-  NoosaltApi["vfs"],
+  SpaceKernelApi["vfs"],
   "open" | "readRange" | "close"
 >;
 
@@ -149,7 +149,7 @@ export interface StreamSaveAttachmentParams {
 function validateAttachmentReadPath(path: string, conversationRootPath?: string): void {
   if (conversationRootPath) {
     if (!isSafeConversationAttachmentPath(path, conversationRootPath)) {
-      throw new NoosaltError(
+      throw new SpaceKernelError(
         "PermissionDenied",
         "attachment path escapes conversation attachments directory",
       );
@@ -164,7 +164,7 @@ function validateAttachmentReadPath(path: string, conversationRootPath?: string)
     path.split("/").some((seg) => seg === "." || seg === "..") ||
     !path.includes("/attachments/")
   ) {
-    throw new NoosaltError("PermissionDenied", "unsafe attachment path");
+    throw new SpaceKernelError("PermissionDenied", "unsafe attachment path");
   }
 }
 
@@ -174,7 +174,7 @@ function validateAttachmentReadPath(path: string, conversationRootPath?: string)
 export async function streamSaveAttachment(
   vfs: AttachmentDownloadVfs,
   sys: Pick<
-    NoosaltApi["sys"],
+    SpaceKernelApi["sys"],
     "beginSaveAs" | "writeSaveAsChunk" | "commitSaveAsStream" | "abortSaveAs"
   >,
   params: StreamSaveAttachmentParams,
@@ -214,7 +214,7 @@ export async function streamSaveAttachment(
         break;
       }
       if (chunk.data.byteLength === 0) {
-        throw new NoosaltError(
+        throw new SpaceKernelError(
           "Internal",
           "attachment range read returned empty non-EOF chunk",
         );
@@ -271,7 +271,7 @@ export async function streamReadAttachmentBytes(
       );
       if (chunk.data.byteLength > 0) {
         if (offset + chunk.data.byteLength > maxBytes) {
-          throw new NoosaltError(
+          throw new SpaceKernelError(
             "InvalidInput",
             "attachment exceeds inline preview size limit",
           );
@@ -283,7 +283,7 @@ export async function streamReadAttachmentBytes(
         break;
       }
       if (chunk.data.byteLength === 0) {
-        throw new NoosaltError(
+        throw new SpaceKernelError(
           "Internal",
           "attachment range read returned empty non-EOF chunk",
         );

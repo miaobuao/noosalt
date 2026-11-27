@@ -1,4 +1,4 @@
-import type { CallOptions, FileVersion, VfsFileTip, VfsStat } from "@noosalt/sdk";
+import type { CallOptions, FileVersion, VfsFileTip, VfsStat } from "@spacekernel/sdk";
 
 export interface ConflictVfsAdapter {
   readTips(path: string, opts?: CallOptions): Promise<VfsFileTip[]>;

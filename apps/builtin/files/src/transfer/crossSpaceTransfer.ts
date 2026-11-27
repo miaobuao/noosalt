@@ -1,5 +1,5 @@
 import {
-  isNoosaltError,
+  isSpaceKernelError,
   type CallOptions,
   type SpaceStatusSummary,
   type VfsBeginWriteOptions,
@@ -9,7 +9,7 @@ import {
   type VfsStat,
   type VfsWriteChunkAck,
   type VfsWriteSession,
-} from "@noosalt/sdk";
+} from "@spacekernel/sdk";
 
 export type TransferMode = "copy" | "move";
 
@@ -264,7 +264,7 @@ export async function transferCrossSpaceEntry(
       try {
         await vfs.mkdir(dst, { signal });
       } catch (err) {
-        if (!isNoosaltError(err, "AlreadyExists")) throw err;
+        if (!isSpaceKernelError(err, "AlreadyExists")) throw err;
       }
       const children = await vfs.readdir(src, { signal });
       for (const child of children) {

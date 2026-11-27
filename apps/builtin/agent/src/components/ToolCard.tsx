@@ -31,7 +31,7 @@ import {
   TerminalIcon,
   WrenchIcon,
   XIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 
 export interface ChildApprovalContext {
   threadId: string;

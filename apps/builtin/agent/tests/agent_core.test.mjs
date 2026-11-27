@@ -59,7 +59,7 @@ import { eventBusPlugin } from "../src/plugins/core/eventBusPlugin.ts";
 import {
   createLlmPlugin,
   createLlmService,
-  createNoosaltFetch,
+  createSpaceKernelFetch,
   normalizeCanonicalJson,
   normalizeSdkBaseUrl,
 } from "../src/plugins/core/llmPlugin.ts";
@@ -552,7 +552,7 @@ test("eventBusPlugin: typed hooks, input/tool_call/tool_result pipelines & isola
   await kernel.dispose();
 });
 
-test("llmPlugin: createNoosaltFetch SSE stream, 503 error preservation, compat & all 4 pi-ai adapters", async () => {
+test("llmPlugin: createSpaceKernelFetch SSE stream, 503 error preservation, compat & all 4 pi-ai adapters", async () => {
   const encoder = new TextEncoder();
   const capturedReqs = [];
   let nextMode = "openai-completions";
@@ -636,11 +636,11 @@ test("llmPlugin: createNoosaltFetch SSE stream, 503 error preservation, compat &
   assert.equal(compatAnth.supportsThinkingSignature, true);
   assert.ok(resolveProviderOptionDescriptors({ id: "p2", apiKind: "anthropic_messages", baseUrl: "https://api.anthropic.com" }, "claude-sonnet-4-5").some((d) => d.key === "thinkingLevel"));
 
-  const fetchFn = createNoosaltFetch(mockHttp);
+  const fetchFn = createSpaceKernelFetch(mockHttp);
   nextMode = "http-503";
   const errResp = await fetchFn("https://local.test/v1/chat/completions", {
     method: "POST",
-    headers: { Authorization: "Bearer noosalt-local-no-key", "content-type": "application/json" },
+    headers: { Authorization: "Bearer spacekernel-local-no-key", "content-type": "application/json" },
     body: JSON.stringify({ test: true }),
   });
   assert.equal(errResp.status, 503);
@@ -2295,10 +2295,10 @@ test("truncate, editDiff, fsTools + multimodal + skillLoader", async () => {
       ["/ctx/alpha/src/app.ts", "export const greeting = 'hello';\n"],
       ["/data/attachments/s1/mock.png", pngBytes],
       ["/data/sessions/secret.jsonl", "secret"],
-      ["/app/skills/noosalt-architecture/SKILL.md", "---\nname: noosalt-architecture\ndescription: OS guide\n---\n"],
+      ["/app/skills/spacekernel-architecture/SKILL.md", "---\nname: spacekernel-architecture\ndescription: OS guide\n---\n"],
       ["/data/skills/custom/SKILL.md", "---\nname: custom\ndescription: User skill\n---\nBody\n"],
     ],
-    ["/ctx/alpha", "/ctx/alpha/src", "/app/skills", "/app/skills/noosalt-architecture", "/data/skills", "/data/skills/custom"],
+    ["/ctx/alpha", "/ctx/alpha/src", "/app/skills", "/app/skills/spacekernel-architecture", "/data/skills", "/data/skills/custom"],
   );
 
   assert.throws(() => normalizeCtxPath("/data/sessions/s1.jsonl"));

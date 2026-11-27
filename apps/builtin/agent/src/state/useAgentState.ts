@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
-import { createJsonPrefsStore, getNoosalt, type VfsMountInfo } from "@noosalt/sdk";
-import { useNoosaltMeta } from "@noosalt/sdk-solid";
+import { createJsonPrefsStore, getSpaceKernel, type VfsMountInfo } from "@spacekernel/sdk";
+import { useSpaceKernelMeta } from "@spacekernel/sdk-solid";
 import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 import {
   extractImageContentsFromAttachments,
@@ -193,8 +193,8 @@ function slugify(name: string, fallbackHex: string): string {
  * - Tier 3 (`liveView` / `sideLiveView`): 100ms-throttled ephemeral streaming bypass
  */
 export function useAgentState() {
-  const api = getNoosalt();
-  const meta = useNoosaltMeta();
+  const api = getSpaceKernel();
+  const meta = useSpaceKernelMeta();
   const t = useMessages();
 
   const [kernel, setKernel] = createSignal<Kernel | null>(null);

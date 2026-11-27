@@ -11,7 +11,7 @@ import {
   PKG_TERMINAL,
   PKG_TEXT_EDITOR,
   PKG_WORKBENCH,
-} from "@noosalt/sdk";
+} from "@spacekernel/sdk";
 import {
   AppWindowIcon,
   FileTextIcon,

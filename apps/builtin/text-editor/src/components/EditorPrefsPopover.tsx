@@ -6,7 +6,7 @@ import {
   NsSwitch,
   SlidersIcon,
   cn,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type { TextEditorDict } from "../locales";
 import {
   MAX_FONT_SIZE,

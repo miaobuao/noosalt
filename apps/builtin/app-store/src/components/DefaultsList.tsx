@@ -4,8 +4,8 @@ import type {
   BindingMatchKind,
   BindingScope,
   PackageSummary,
-} from "@noosalt/sdk";
-import { AppIcon, EmptyState, NsButton } from "@noosalt/ui";
+} from "@spacekernel/sdk";
+import { AppIcon, EmptyState, NsButton } from "@spacekernel/ui";
 import type { StoreDict } from "../locales";
 import {
   isPrivilegedContractBinding,

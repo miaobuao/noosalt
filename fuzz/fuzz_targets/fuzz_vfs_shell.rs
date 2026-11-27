@@ -48,7 +48,7 @@ fuzz_target!(|data: &[u8]| {
                 let parent = Arc::new(Namespace::new());
                 let mem = Arc::new(MemoryBackend::new());
                 let secret = Arc::new(MemoryBackend::new());
-                let sentinel = b"NOOSALT_SECRET_SENTINEL_9911";
+                let sentinel = b"SPACEKERNEL_SECRET_SENTINEL_9911";
                 let _ = mem
                     .write(&VfsPath::parse("/keep.txt").unwrap(), b"immutable")
                     .await;
@@ -78,8 +78,8 @@ fuzz_target!(|data: &[u8]| {
                 let out = sh.execute_with_policy(None, raw, policy).await;
 
                 // Hidden mount sentinel must never leak into stdout/stderr.
-                assert!(!out.stdout.contains("NOOSALT_SECRET_SENTINEL_9911"));
-                assert!(!out.stderr.contains("NOOSALT_SECRET_SENTINEL_9911"));
+                assert!(!out.stdout.contains("SPACEKERNEL_SECRET_SENTINEL_9911"));
+                assert!(!out.stderr.contains("SPACEKERNEL_SECRET_SENTINEL_9911"));
 
                 // Under ReadOnly or ReadOnlyWithTmp, `/space/keep.txt` MUST remain untouched.
                 if matches!(policy, ShellFsPolicy::ReadOnly | ShellFsPolicy::ReadOnlyWithTmp) {

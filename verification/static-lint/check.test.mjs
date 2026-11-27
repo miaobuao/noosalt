@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   checkAuthzNoWildcardAllow,
   checkBoundedDecoderAllocations,
+  checkBrandDecoupling,
   checkCapabilityAndBoundaryInvariants,
   checkConstantTimeSecretCompareInCeremonies,
   checkCrateLintParity,
@@ -116,16 +117,16 @@ mod tests {
   assert.equal(badProd.length, 2);
 });
 
-test('checkSchemaVersion enforces noosalt.schemaVersion = 1, strict LocalizedText locale maps, and schema_version = 1 on production Rust', () => {
+test('checkSchemaVersion enforces spaceApp.schemaVersion = 1, strict LocalizedText locale maps, and schema_version = 1 on production Rust', () => {
   assert.deepEqual(
     checkSchemaVersion(
-      [{ relPath: 'package.json', text: '{"name":"com.example.app","version":"0.1.0","noosalt":{"schemaVersion":1,"displayName":{"en":"App"},"icon":"assets/icon.svg"}}' }],
+      [{ relPath: 'package.json', text: '{"name":"com.example.app","version":"0.1.0","spaceApp":{"schemaVersion":1,"displayName":{"en":"App"},"icon":"assets/icon.svg"}}' }],
       [{ relPath: 'a.rs', text: 'struct X { schema_version: u64 } fn f() { let _ = X { schema_version: 1 }; }' }],
     ),
     [],
   );
   const errs = checkSchemaVersion(
-    [{ relPath: 'package.json', text: '{"name":"com.example.app","version":"0.1.0","noosalt":{"schemaVersion":2,"displayName":"PlainString","icon":"assets/icon.svg","accent":"#fff"}}' }],
+    [{ relPath: 'package.json', text: '{"name":"com.example.app","version":"0.1.0","spaceApp":{"schemaVersion":2,"displayName":"PlainString","icon":"assets/icon.svg","accent":"#fff"}}' }],
     [{ relPath: 'a.rs', text: 'fn f() { let schema_version = 2; }' }],
   );
   assert.equal(errs.length, 4);
@@ -183,8 +184,8 @@ test('checkGeneratedDrift detects missing FRB exports and missing dist bundles',
       frbGeneratedRustText: 'fn wire__crate__api__node_status() {}',
       frbDartApiTexts: ['Future<void> nodeStatus({required BigInt id})'],
       distDirExists: true,
-      appIds: ['com.noosalt.workbench'],
-      distAppIds: ['com.noosalt.workbench'],
+      appIds: ['sys.workbench'],
+      distAppIds: ['sys.workbench'],
     }),
     [],
   );
@@ -193,7 +194,7 @@ test('checkGeneratedDrift detects missing FRB exports and missing dist bundles',
     frbGeneratedRustText: '',
     frbDartApiTexts: [],
     distDirExists: true,
-    appIds: ['com.noosalt.workbench'],
+    appIds: ['sys.workbench'],
     distAppIds: [],
   });
   assert.equal(errs.length, 3);
@@ -419,18 +420,18 @@ test('checkCapabilityAndBoundaryInvariants enforces cross-space mount mutual exc
     checkCapabilityAndBoundaryInvariants({
       manifests: [
         {
-          relPath: 'apps/com.noosalt.files/package.json',
+          relPath: 'apps/sys.files/package.json',
           text: JSON.stringify({
-            noosalt: {
-              units: [{ capabilities: [{ id: 'com.noosalt.spaces@1:mount_files' }] }],
+            spaceApp: {
+              units: [{ capabilities: [{ id: 'sys.spaces@1:mount_files' }] }],
             },
           }),
         },
         {
-          relPath: 'apps/com.noosalt.app-store/package.json',
+          relPath: 'apps/sys.app-store/package.json',
           text: JSON.stringify({
-            noosalt: {
-              units: [{ capabilities: [{ id: 'com.noosalt.spaces@1:mount_apps' }] }],
+            spaceApp: {
+              units: [{ capabilities: [{ id: 'sys.spaces@1:mount_apps' }] }],
             },
           }),
         },
@@ -447,10 +448,10 @@ test('checkCapabilityAndBoundaryInvariants enforces cross-space mount mutual exc
       {
         relPath: 'apps/com.evil.combo/package.json',
         text: JSON.stringify({
-          noosalt: {
+          spaceApp: {
             units: [
-              { id: 'main', capabilities: [{ id: 'com.noosalt.spaces@1:mount_files' }] },
-              { id: 'bg', capabilities: [{ id: 'com.noosalt.net@1:http' }, { id: 'com.noosalt.spaces@1:mount_apps' }] },
+              { id: 'main', capabilities: [{ id: 'sys.spaces@1:mount_files' }] },
+              { id: 'bg', capabilities: [{ id: 'sys.net@1:http' }, { id: 'sys.spaces@1:mount_apps' }] },
             ],
           },
         }),
@@ -475,8 +476,50 @@ test('checkCapabilityAndBoundaryInvariants enforces cross-space mount mutual exc
   assert.ok(errs.some((e) => e.includes('sync_personal_state')));
   assert.ok(errs.some((e) => e.includes('CatalogSourceCache')));
   assert.ok(errs.some((e) => e.includes('list_catalog_packages')));
-  assert.ok(errs.some((e) => e.includes('com.noosalt.net@1:http')));
-  assert.ok(errs.some((e) => e.includes('com.noosalt.spaces@1:mount_apps')));
+  assert.ok(errs.some((e) => e.includes('sys.net@1:http')));
+  assert.ok(errs.some((e) => e.includes('sys.spaces@1:mount_apps')));
   assert.ok(errs.some((e) => e.includes('personal-space invite/permission guards')));
   assert.ok(errs.some((e) => e.includes('syncPersonalState')));
+});
+
+test('checkBrandDecoupling allows generated BrandConfig and catches commercial brand leaks in production code', () => {
+  const brandJsonText = JSON.stringify({
+    name: 'AcmeSpace',
+    shortName: 'AcmeSpace',
+    slug: 'acmespace',
+  });
+  assert.deepEqual(
+    checkBrandDecoupling({
+      brandJsonText,
+      rustFiles: [
+        { relPath: 'crates/protocol-core/src/crypto.rs', text: 'const TAG: &[u8] = b"spacekernel/v1";' },
+        { relPath: 'crates/gui-bridge/src/frb_generated.rs', text: '// AcmeSpace generated' },
+      ],
+      dartFiles: [
+        { relPath: 'apps/gui/lib/src/brand_config.g.dart', text: "const name = 'AcmeSpace';" },
+        { relPath: 'apps/gui/lib/src/app.dart', text: 'final title = BrandConfig.name;' },
+      ],
+      frontendFiles: [
+        { relPath: 'packages/sdk/src/index.ts', text: 'export const sdk = "spacekernel";' },
+      ],
+    }),
+    [],
+  );
+
+  const leaks = checkBrandDecoupling({
+    brandJsonText,
+    rustFiles: [
+      { relPath: 'crates/protocol-core/src/crypto.rs', text: 'const TAG: &[u8] = b"acmespace/v1";' },
+    ],
+    dartFiles: [
+      { relPath: 'apps/gui/lib/src/app.dart', text: "const title = 'AcmeSpace';" },
+    ],
+    frontendFiles: [
+      { relPath: 'packages/sdk/src/index.ts', text: 'export const header = "X-AcmeSpace-Token";' },
+    ],
+  });
+  assert.equal(leaks.length, 3);
+  assert.ok(leaks.some((e) => e.includes('crates/protocol-core/src/crypto.rs')));
+  assert.ok(leaks.some((e) => e.includes('apps/gui/lib/src/app.dart')));
+  assert.ok(leaks.some((e) => e.includes('packages/sdk/src/index.ts')));
 });

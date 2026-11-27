@@ -5,7 +5,7 @@ import {
   SearchIcon,
   UndoIcon,
   XIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type { AgentMessages } from "../locales";
 import type { ThreadShell } from "../domain/types";
 import { buildThreadTree } from "../threads/threadUiHelpers";

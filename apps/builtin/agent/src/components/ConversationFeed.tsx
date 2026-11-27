@@ -30,7 +30,7 @@ import {
   NsCollapsibleTrigger,
   RefreshCwIcon,
   SparklesIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import {
   middleTruncateAttachmentName,
   parseUserMessageSegments,

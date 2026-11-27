@@ -83,7 +83,7 @@ export const settingsEn = {
   deviceIdLabel: "Device ID",
   nodeEndpointLabel: "Node Endpoint",
   listeningAddressesLabel: "Listening Addresses",
-  aboutTitle: "Noosalt",
+  aboutTitle: "About",
   aboutSummary: "End-to-end encrypted collaborative workspace.",
   refresh: "Refresh",
   loading: "Loading settings...",

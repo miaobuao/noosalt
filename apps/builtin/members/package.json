@@ -1,10 +1,10 @@
 {
-  "name": "com.noosalt.members",
+  "name": "sys.members",
   "version": "0.1.0",
   "description": "View Space members and request one-time invitations via host confirmation",
   "private": true,
   "type": "module",
-  "noosalt": {
+  "spaceApp": {
     "schemaVersion": 1,
     "displayName": {
       "en": "Members",
@@ -25,17 +25,17 @@
         "launchType": "singleton",
         "capabilities": [
           {
-            "id": "com.noosalt.spaces@1:read",
+            "id": "sys.spaces@1:read",
             "reason": {
               "en": "List joined collaborative Spaces to manage members and invitations",
               "zh": "列出已加入的协作空间以管理成员和邀请"
             }
           },
           {
-            "id": "com.noosalt.members@1:read"
+            "id": "sys.members@1:read"
           },
           {
-            "id": "com.noosalt.members@1:manage",
+            "id": "sys.members@1:manage",
             "reason": {
               "en": "Create invitations and revoke member access grants",
               "zh": "创建空间邀请并撤销成员访问授权"
@@ -46,9 +46,9 @@
     ]
   },
   "dependencies": {
-    "@noosalt/sdk": "workspace:*",
-    "@noosalt/sdk-solid": "workspace:*",
-    "@noosalt/ui": "workspace:*",
+    "@spacekernel/sdk": "workspace:*",
+    "@spacekernel/sdk-solid": "workspace:*",
+    "@spacekernel/ui": "workspace:*",
     "@tanstack/solid-virtual": "3.13.55",
     "solid-js": "1.9.20"
   },

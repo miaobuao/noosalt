@@ -1,4 +1,4 @@
-#include "noosalt_webview_plugin.h"
+#include "spacekernel_webview_plugin.h"
 
 #include <algorithm>
 #include <cctype>
@@ -9,7 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
-#if defined(NOOSALT_HAS_WEBKIT2GTK) && NOOSALT_HAS_WEBKIT2GTK
+#if defined(SPACEKERNEL_HAS_WEBKIT2GTK) && SPACEKERNEL_HAS_WEBKIT2GTK
 #include <cairo.h>
 #include <gdk/gdkkeysyms.h>
 #include <webkit2/webkit2.h>
@@ -28,7 +28,7 @@ struct InterceptedKeySpec {
 
 struct ViewRecord {
   std::string view_id;
-#if defined(NOOSALT_HAS_WEBKIT2GTK) && NOOSALT_HAS_WEBKIT2GTK
+#if defined(SPACEKERNEL_HAS_WEBKIT2GTK) && SPACEKERNEL_HAS_WEBKIT2GTK
   GtkWidget* widget = nullptr;
 #endif
   int stage_port = 0;
@@ -36,13 +36,13 @@ struct ViewRecord {
   std::vector<InterceptedKeySpec> intercepted_keys;
 };
 
-struct NoosaltWebViewPluginState {
+struct SpaceWebViewPluginState {
   FlMethodChannel* channel = nullptr;
   GtkWidget* overlay_fixed = nullptr;
   std::unordered_map<std::string, ViewRecord> views;
 };
 
-#if defined(NOOSALT_HAS_WEBKIT2GTK) && NOOSALT_HAS_WEBKIT2GTK
+#if defined(SPACEKERNEL_HAS_WEBKIT2GTK) && SPACEKERNEL_HAS_WEBKIT2GTK
 
 std::string ToLowerAscii(const std::string& input) {
   std::string out = input;
@@ -94,7 +94,7 @@ bool IsAllowedNavigationForView(const ViewRecord* view,
 }
 
 struct PolicyCallbackContext {
-  NoosaltWebViewPluginState* state;
+  SpaceWebViewPluginState* state;
   std::string view_id;
 };
 
@@ -282,16 +282,16 @@ void OnSnapshotReady(GObject* source_object,
   g_object_unref(method_call);
 }
 
-#endif  // NOOSALT_HAS_WEBKIT2GTK
+#endif  // SPACEKERNEL_HAS_WEBKIT2GTK
 
 void HandleMethodCall(FlMethodChannel* /*channel*/,
                       FlMethodCall* method_call,
                       gpointer user_data) {
-  auto* state = static_cast<NoosaltWebViewPluginState*>(user_data);
+  auto* state = static_cast<SpaceWebViewPluginState*>(user_data);
   const gchar* method = fl_method_call_get_name(method_call);
   FlValue* args = fl_method_call_get_args(method_call);
 
-#if defined(NOOSALT_HAS_WEBKIT2GTK) && NOOSALT_HAS_WEBKIT2GTK
+#if defined(SPACEKERNEL_HAS_WEBKIT2GTK) && SPACEKERNEL_HAS_WEBKIT2GTK
   if (args == nullptr || fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {
     g_autoptr(FlMethodResponse) resp = FL_METHOD_RESPONSE(
         fl_method_error_response_new("INVALID_ARGS", "map args required",
@@ -640,8 +640,8 @@ void HandleMethodCall(FlMethodChannel* /*channel*/,
 }
 
 void DestroyPluginState(gpointer data) {
-  auto* state = static_cast<NoosaltWebViewPluginState*>(data);
-#if defined(NOOSALT_HAS_WEBKIT2GTK) && NOOSALT_HAS_WEBKIT2GTK
+  auto* state = static_cast<SpaceWebViewPluginState*>(data);
+#if defined(SPACEKERNEL_HAS_WEBKIT2GTK) && SPACEKERNEL_HAS_WEBKIT2GTK
   for (auto& entry : state->views) {
     if (entry.second.widget != nullptr) {
       gtk_widget_destroy(entry.second.widget);
@@ -655,16 +655,16 @@ void DestroyPluginState(gpointer data) {
 
 }  // namespace
 
-void noosalt_webview_plugin_register(FlPluginRegistry* registry,
+void spacekernel_webview_plugin_register(FlPluginRegistry* registry,
                                      GtkWidget* overlay_fixed) {
   g_autoptr(FlPluginRegistrar) registrar =
       fl_plugin_registry_get_registrar_for_plugin(registry,
-                                                  "NoosaltWebViewPlugin");
+                                                  "SpaceWebViewPlugin");
   g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
-  auto* state = new NoosaltWebViewPluginState();
+  auto* state = new SpaceWebViewPluginState();
   state->overlay_fixed = overlay_fixed;
   state->channel = fl_method_channel_new(
-      fl_plugin_registrar_get_messenger(registrar), "noosalt_webview",
+      fl_plugin_registrar_get_messenger(registrar), "spacekernel_webview",
       FL_METHOD_CODEC(codec));
   fl_method_channel_set_method_call_handler(
       state->channel, HandleMethodCall, state, DestroyPluginState);

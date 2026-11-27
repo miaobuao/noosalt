@@ -527,7 +527,7 @@ export function checkRustPurity(rustFiles) {
       errors.push(`${relPath}: space-os::vfs must not depend on runtime_services`);
     }
     // 5. Entire workspace zero single-app privileged concepts
-    if (/\b(?:CrdtDoc|loro)\b|com\.noosalt\.(?:conversations|member-channel|realtime)/.test(clean)) {
+    if (/\b(?:CrdtDoc|loro)\b|sys\.(?:conversations|member-channel|realtime)/.test(clean)) {
       errors.push(`${relPath}: single-app privileged concept (CrdtDoc/loro/conversations/member-channel/realtime) is forbidden in Rust workspace`);
     }
   }
@@ -577,43 +577,43 @@ export function checkSchemaVersion(manifests, rustFiles) {
       errors.push(`${relPath}: invalid JSON (${err.message})`);
       continue;
     }
-    const noosalt = parsed.noosalt;
-    if (!noosalt || typeof noosalt !== 'object' || Array.isArray(noosalt)) {
-      errors.push(`${relPath}: package.json missing 'noosalt' metadata block`);
+    const spaceApp = parsed.spaceApp;
+    if (!spaceApp || typeof spaceApp !== 'object' || Array.isArray(spaceApp)) {
+      errors.push(`${relPath}: package.json missing 'spaceApp' metadata block`);
       continue;
     }
-    const isBuiltIn = typeof parsed.name === 'string' && parsed.name.startsWith('com.noosalt.');
-    if (noosalt.schemaVersion !== 1) {
-      errors.push(`${relPath}: package.json noosalt.schemaVersion must be 1, got ${JSON.stringify(noosalt.schemaVersion)}`);
+    const isBuiltIn = typeof parsed.name === 'string' && parsed.name.startsWith('sys.');
+    if (spaceApp.schemaVersion !== 1) {
+      errors.push(`${relPath}: package.json spaceApp.schemaVersion must be 1, got ${JSON.stringify(spaceApp.schemaVersion)}`);
     }
-    if (Object.prototype.hasOwnProperty.call(noosalt, 'accent')) {
-      errors.push(`${relPath}: deprecated noosalt.accent field is forbidden`);
+    if (Object.prototype.hasOwnProperty.call(spaceApp, 'accent')) {
+      errors.push(`${relPath}: deprecated spaceApp.accent field is forbidden`);
     }
-    validateLocalizedTextObj(noosalt.displayName, 'noosalt.displayName', relPath, errors, isBuiltIn);
-    if (Object.prototype.hasOwnProperty.call(noosalt, 'description')) {
-      validateLocalizedTextObj(noosalt.description, 'noosalt.description', relPath, errors, isBuiltIn);
+    validateLocalizedTextObj(spaceApp.displayName, 'spaceApp.displayName', relPath, errors, isBuiltIn);
+    if (Object.prototype.hasOwnProperty.call(spaceApp, 'description')) {
+      validateLocalizedTextObj(spaceApp.description, 'spaceApp.description', relPath, errors, isBuiltIn);
     } else if (isBuiltIn) {
-      errors.push(`${relPath}: built-in manifest must declare localized noosalt.description`);
+      errors.push(`${relPath}: built-in manifest must declare localized spaceApp.description`);
     }
-    if (typeof noosalt.icon !== 'string' || !noosalt.icon.trim() || noosalt.icon.includes('..') || noosalt.icon.startsWith('/')) {
-      errors.push(`${relPath}: package.json noosalt.icon must be a safe relative asset path`);
+    if (typeof spaceApp.icon !== 'string' || !spaceApp.icon.trim() || spaceApp.icon.includes('..') || spaceApp.icon.startsWith('/')) {
+      errors.push(`${relPath}: package.json spaceApp.icon must be a safe relative asset path`);
     }
-    if (text.includes('com.noosalt.home@1:agent')) {
-      errors.push(`${relPath}: deprecated com.noosalt.home@1:agent capability is forbidden`);
+    if (text.includes('sys.home@1:agent')) {
+      errors.push(`${relPath}: deprecated sys.home@1:agent capability is forbidden`);
     }
     const tier2Caps = new Set([
-      'com.noosalt.net@1:http',
-      'com.noosalt.wm@1',
-      'com.noosalt.pkg@1:manage',
-      'com.noosalt.shell@1:exec',
-      'com.noosalt.service@1:background',
-      'com.noosalt.domains@1:manage',
-      'com.noosalt.spaces@1:mount_files',
-      'com.noosalt.spaces@1:mount_apps',
-      'com.noosalt.spaces@1:mount_own_data',
-      'com.noosalt.media@1:microphone',
+      'sys.net@1:http',
+      'sys.wm@1',
+      'sys.pkg@1:manage',
+      'sys.shell@1:exec',
+      'sys.service@1:background',
+      'sys.domains@1:manage',
+      'sys.spaces@1:mount_files',
+      'sys.spaces@1:mount_apps',
+      'sys.spaces@1:mount_own_data',
+      'sys.media@1:microphone',
     ]);
-    const unitList = Array.isArray(noosalt.units) ? noosalt.units : [noosalt];
+    const unitList = Array.isArray(spaceApp.units) ? spaceApp.units : [spaceApp];
     for (const u of unitList) {
       if (!u || typeof u !== 'object') continue;
       if (Array.isArray(u.capabilities)) {
@@ -659,8 +659,8 @@ export function checkSchemaVersion(manifests, rustFiles) {
         errors.push(`${relPath}: non-test schema_version literal must be 1, got ${m[1]}`);
       }
     }
-    if (relPath !== 'crates/gui-bridge/src/frb_generated.rs' && clean.includes('com.noosalt.home@1:agent')) {
-      errors.push(`${relPath}: deprecated com.noosalt.home@1:agent capability is forbidden in Rust`);
+    if (relPath !== 'crates/gui-bridge/src/frb_generated.rs' && clean.includes('sys.home@1:agent')) {
+      errors.push(`${relPath}: deprecated sys.home@1:agent capability is forbidden in Rust`);
     }
   }
   return errors;
@@ -976,7 +976,7 @@ export function checkGuiLayerDag(dartFiles) {
       if (/import\s+['"][^'"]*(?:compositor|app_root)\//.test(code)) {
         errors.push(`${relPath}: host/ must not depend on compositor/ or app_root/`);
       }
-      if (relPath.endsWith('host_trusted_overlay.dart') && (code.includes('com.noosalt.agent') || code.includes('_agentOpen'))) {
+      if (relPath.endsWith('host_trusted_overlay.dart') && (code.includes('sys.agent') || code.includes('_agentOpen'))) {
         errors.push(`${relPath}: host_trusted_overlay.dart must not hardcode single-app drawer or agent state`);
       }
     }
@@ -990,7 +990,7 @@ export function checkGuiLayerDag(dartFiles) {
       if (/import\s+['"][^']*ui\/screens\//.test(code)) {
         errors.push(`${relPath}: compositor/ must never import ui/screens/`);
       }
-      if (/\bBspTree\b|com\.noosalt\.(?:agent|files|chat|markdown|text-editor)/.test(code)) {
+      if (/\bBspTree\b|sys\.(?:agent|files|chat|markdown|text-editor)/.test(code)) {
         errors.push(`${relPath}: compositor/ must remain layout- and app-agnostic (no BspTree or single-app branches)`);
       }
       if (relPath.endsWith('compositor_stage_web.dart')) {
@@ -1048,10 +1048,10 @@ export function checkCapabilityAndBoundaryInvariants({
     }
   }
 
-  const CAP_MOUNT_FILES = 'com.noosalt.spaces@1:mount_files';
-  const CAP_MOUNT_APPS = 'com.noosalt.spaces@1:mount_apps';
-  const CAP_MOUNT_OWN_DATA = 'com.noosalt.spaces@1:mount_own_data';
-  const CAP_NET_HTTP = 'com.noosalt.net@1:http';
+  const CAP_MOUNT_FILES = 'sys.spaces@1:mount_files';
+  const CAP_MOUNT_APPS = 'sys.spaces@1:mount_apps';
+  const CAP_MOUNT_OWN_DATA = 'sys.spaces@1:mount_own_data';
+  const CAP_NET_HTTP = 'sys.net@1:http';
   for (const { relPath, text } of manifests) {
     let parsed;
     try {
@@ -1059,8 +1059,8 @@ export function checkCapabilityAndBoundaryInvariants({
     } catch {
       continue;
     }
-    const noosalt = parsed?.noosalt;
-    if (!noosalt || typeof noosalt !== 'object') continue;
+    const spaceApp = parsed?.spaceApp;
+    if (!spaceApp || typeof spaceApp !== 'object') continue;
     const capIds = new Set();
     const collectCaps = (caps) => {
       if (!Array.isArray(caps)) return;
@@ -1072,9 +1072,9 @@ export function checkCapabilityAndBoundaryInvariants({
         }
       }
     };
-    collectCaps(noosalt.capabilities);
-    if (Array.isArray(noosalt.units)) {
-      for (const unit of noosalt.units) {
+    collectCaps(spaceApp.capabilities);
+    if (Array.isArray(spaceApp.units)) {
+      for (const unit of spaceApp.units) {
         if (unit && typeof unit === 'object') {
           collectCaps(unit.capabilities);
         }
@@ -1178,6 +1178,49 @@ export function checkGeneratedDrift({ rustApiTexts, frbGeneratedRustText, frbDar
       if (!distSet.has(id)) {
         errors.push(`sys-apps dist drift: missing built bundle crates/sys-apps/dist/${id}/ (run mise run build-sys-apps)`);
       }
+    }
+  }
+  return errors;
+}
+
+export function checkBrandDecoupling({ brandJsonText, rustFiles, dartFiles, frontendFiles }) {
+  const errors = [];
+  if (!brandJsonText) return errors;
+  let brand;
+  try {
+    brand = JSON.parse(brandJsonText);
+  } catch (err) {
+    errors.push(`brand.json: invalid JSON (${err.message})`);
+    return errors;
+  }
+  const tokens = Array.from(
+    new Set(
+      [brand.slug, brand.name]
+        .filter((s) => typeof s === 'string' && s.trim().length >= 3)
+        .map((s) => s.trim()),
+    ),
+  );
+  if (tokens.length === 0) return errors;
+  const escaped = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const brandRe = new RegExp(`(?:${escaped.join('|')})`, 'i');
+
+  for (const { relPath, text } of rustFiles) {
+    if (relPath === 'crates/gui-bridge/src/frb_generated.rs') continue;
+    const clean = stripRustTestsAndComments(text);
+    if (brandRe.test(clean)) {
+      errors.push(`${relPath}: production Rust code must remain brand-neutral (found commercial brand token from brand.json)`);
+    }
+  }
+  for (const { relPath, text } of dartFiles) {
+    if (relPath === 'apps/gui/lib/src/brand_config.g.dart') continue;
+    const clean = stripDartComments(text);
+    if (brandRe.test(clean)) {
+      errors.push(`${relPath}: host Dart code must remain brand-neutral (read BrandConfig from brand_config.g.dart instead)`);
+    }
+  }
+  for (const { relPath, text } of frontendFiles) {
+    if (brandRe.test(text)) {
+      errors.push(`${relPath}: SDK and built-in app code must remain brand-neutral (use spacekernel / sys.* instead)`);
     }
   }
   return errors;
@@ -1300,6 +1343,22 @@ export function runAllStaticLintChecks(repoRoot = root) {
     'apps/gui/lib/src/ui/screens/settings_screen.dart',
   ].filter((rel) => existsSync(join(repoRoot, rel)));
 
+  const brandJsonPath = join(repoRoot, 'brand.json');
+  const brandJsonText = existsSync(brandJsonPath) ? readFileSync(brandJsonPath, 'utf8') : null;
+  const frontendFiles = [
+    ...walkFiles(
+      join(repoRoot, 'packages'),
+      (p) => /\.(ts|tsx|js|mjs|css|json)$/.test(p) && !p.includes('/tests/'),
+    ),
+    ...walkFiles(
+      join(repoRoot, 'apps/builtin'),
+      (p) => /\.(ts|tsx|js|mjs|css|json)$/.test(p) && !p.includes('/tests/'),
+    ),
+  ].map((full) => ({
+    relPath: relative(repoRoot, full).replaceAll('\\', '/'),
+    text: readFileSync(full, 'utf8'),
+  }));
+
   const allErrors = [
     ...legacyManifestErrors,
     ...checkWorkspaceDag(wsPackages),
@@ -1322,6 +1381,7 @@ export function runAllStaticLintChecks(repoRoot = root) {
       forbiddenExistingPaths: forbiddenLegacyFiles,
     }),
     ...checkWebSandbox(stageWebText, stagePageText),
+    ...checkBrandDecoupling({ brandJsonText, rustFiles, dartFiles, frontendFiles }),
     ...checkGeneratedDrift({
       rustApiTexts,
       frbGeneratedRustText,

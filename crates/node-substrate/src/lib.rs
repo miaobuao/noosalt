@@ -97,7 +97,7 @@ pub async fn load_or_create_sealed_seed_32(
         KvNamespace::Fabric(b) => (1u8, b),
     };
     let mut aad = Vec::with_capacity(30 + key.len());
-    aad.extend_from_slice(b"noosalt/sealed-seed/v1:");
+    aad.extend_from_slice(b"spacekernel/sealed-seed/v1:");
     aad.push(ns_kind);
     aad.push(ns_bucket);
     aad.extend_from_slice(key);

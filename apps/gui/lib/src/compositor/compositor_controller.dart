@@ -3,10 +3,10 @@ import 'dart:async';
 import '../host/trusted_host_gateway.dart';
 import 'compositor_state.dart';
 
-const String _capWm = 'com.noosalt.wm@1';
-const String _capCompositor = 'com.noosalt.compositor@1';
-const String _capSpacesRead = 'com.noosalt.spaces@1:read';
-const String _capMediaMicrophone = 'com.noosalt.media@1:microphone';
+const String _capWm = 'sys.wm@1';
+const String _capCompositor = 'sys.compositor@1';
+const String _capSpacesRead = 'sys.spaces@1:read';
+const String _capMediaMicrophone = 'sys.media@1:microphone';
 
 /// Platform-agnostic Stage transport hooks implemented by
 /// `compositor_stage_io.dart` (single native WebView + per-PID loopback origins)
@@ -172,7 +172,7 @@ class CompositorController {
     final lowerDomain = domainId?.toLowerCase();
     final next = Map<String, Object?>.of(baseEnv);
 
-    // Enforce `com.noosalt.spaces@1:read` capability boundary on `env.availableSpaces`:
+    // Enforce `sys.spaces@1:read` capability boundary on `env.availableSpaces`:
     // processes lacking the capability may only see summaries for spaces already mounted
     // in their VFS namespace (or their own bound context domain), never unrelated Spaces.
     if (!hasSpacesRead) {

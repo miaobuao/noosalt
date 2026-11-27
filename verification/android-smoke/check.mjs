@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
-const PACKAGE_ID = "com.noosalt.app";
+const PACKAGE_ID = "sys.app";
 const MAIN_ACTIVITY = `${PACKAGE_ID}/.MainActivity`;
 
 function resolveDefaultApkPath() {
@@ -216,7 +216,7 @@ function findFatalLogLines(logcatText) {
     /UnsatisfiedLinkError/i,
     /panicked at /i,
     /Abort message:/i,
-    /ANR in com\.noosalt\.app/i,
+    /ANR in sys\.app/i,
   ];
   const hits = [];
   for (const line of logcatText.split(/\r?\n/)) {

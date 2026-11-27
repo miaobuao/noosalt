@@ -201,7 +201,7 @@ test("workbenchPrefs logical-clock bumps let re-aliasing beat tombstones and mov
   const clamped = parseWorkbenchPrefsDocument({
     schemaVersion: 1,
     spaceOrder: { order: [PERSONAL], updatedAtMs: 1e20 },
-    dockPins: { items: [{ appId: "com.noosalt.files", spaceHex: null }], updatedAtMs: 1e20 },
+    dockPins: { items: [{ appId: "sys.files", spaceHex: null }], updatedAtMs: 1e20 },
     aliases: [{ spaceHex: TEAM_A, alias: "X", updatedAtMs: 1e20 }],
     groups: [],
   });
@@ -214,18 +214,18 @@ test("workbenchPrefs syncs customizable dockPins with defaults, Space shortcuts,
   const empty = emptyWorkbenchPrefsDocument();
   assert.deepEqual(resolveEffectiveDockPins(empty), DEFAULT_DOCK_PINS);
 
-  let devA = pinToDockInPrefs(empty, { appId: "com.noosalt.chat", spaceHex: TEAM_A }, 2000);
-  devA = moveDockPinInPrefs(devA, { appId: "com.noosalt.chat", spaceHex: TEAM_A }, -1, 2001);
+  let devA = pinToDockInPrefs(empty, { appId: "sys.chat", spaceHex: TEAM_A }, 2000);
+  devA = moveDockPinInPrefs(devA, { appId: "sys.chat", spaceHex: TEAM_A }, -1, 2001);
   assert.deepEqual(resolveEffectiveDockPins(devA), [
-    { appId: "com.noosalt.files", spaceHex: null },
-    { appId: "com.noosalt.app-store", spaceHex: null },
-    { appId: "com.noosalt.agent", spaceHex: null },
-    { appId: "com.noosalt.chat", spaceHex: TEAM_A },
-    { appId: "com.noosalt.settings", spaceHex: null },
+    { appId: "sys.files", spaceHex: null },
+    { appId: "sys.app-store", spaceHex: null },
+    { appId: "sys.agent", spaceHex: null },
+    { appId: "sys.chat", spaceHex: TEAM_A },
+    { appId: "sys.settings", spaceHex: null },
   ]);
 
-  let devB = unpinFromDockInPrefs(empty, { appId: "com.noosalt.agent", spaceHex: null }, 2010);
-  devB = pinToDockInPrefs(devB, { appId: "com.noosalt.members", spaceHex: TEAM_B }, 2011);
+  let devB = unpinFromDockInPrefs(empty, { appId: "sys.agent", spaceHex: null }, 2010);
+  devB = pinToDockInPrefs(devB, { appId: "sys.members", spaceHex: TEAM_B }, 2011);
 
   assert.deepEqual(
     mergeWorkbenchPrefsDocuments([devA, devB]),
@@ -233,10 +233,10 @@ test("workbenchPrefs syncs customizable dockPins with defaults, Space shortcuts,
   );
   const merged = mergeWorkbenchPrefsDocuments([devA, devB]);
   assert.deepEqual(resolveEffectiveDockPins(merged), [
-    { appId: "com.noosalt.files", spaceHex: null },
-    { appId: "com.noosalt.app-store", spaceHex: null },
-    { appId: "com.noosalt.settings", spaceHex: null },
-    { appId: "com.noosalt.members", spaceHex: TEAM_B },
+    { appId: "sys.files", spaceHex: null },
+    { appId: "sys.app-store", spaceHex: null },
+    { appId: "sys.settings", spaceHex: null },
+    { appId: "sys.members", spaceHex: TEAM_B },
   ]);
 
   // Explicit empty dock customization persists instead of reverting to defaults.

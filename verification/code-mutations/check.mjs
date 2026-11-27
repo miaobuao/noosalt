@@ -71,7 +71,7 @@ export function validateAllMutationAnchors(repoRoot = REPO_ROOT, mutations = COD
  * works directly on uncommitted working-tree edits, <100ms setup).
  */
 function createIsolatedMirror(repoRoot) {
-  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noosalt-code-mut-'));
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'spacekernel-code-mut-'));
   const trackedRaw = execFileSync(
     'git',
     ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
@@ -163,7 +163,7 @@ export function runCodeSecurityMutations({
   validateAllMutationAnchors(repoRoot, selected);
 
   const mirrorDir = createIsolatedMirror(repoRoot);
-  const isolatedTargetDir = path.join(os.tmpdir(), 'noosalt-code-mutations-target');
+  const isolatedTargetDir = path.join(os.tmpdir(), 'spacekernel-code-mutations-target');
   const outcomes = [];
 
   try {

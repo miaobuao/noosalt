@@ -854,7 +854,7 @@ mod tests {
         let tree = Arc::new(
             StaticTreeBackend::from_assets(&[
                 ("/apps/demo/package.json", b"{}" as &[u8]),
-                ("/sdk/noosalt.js", b"console.log(1)"),
+                ("/sdk/spacekernel.js", b"console.log(1)"),
             ])
             .unwrap(),
         );

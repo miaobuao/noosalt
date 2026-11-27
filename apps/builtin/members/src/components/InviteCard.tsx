@@ -1,6 +1,6 @@
 import { For, Match, Show, Switch } from "solid-js";
-import type { GrantableRole } from "@noosalt/sdk";
-import { NsButton, NsSelect, cn } from "@noosalt/ui";
+import type { GrantableRole } from "@spacekernel/sdk";
+import { NsButton, NsSelect, cn } from "@spacekernel/ui";
 import type { MembersDict } from "../locales";
 
 export type ExpiryUnit = "minutes" | "hours" | "days";

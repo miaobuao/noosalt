@@ -38,21 +38,21 @@ Locale _resolveLocale(
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const NoosaltApp());
+  runApp(const SpaceShellApp());
 }
 
-class NoosaltApp extends StatefulWidget {
+class SpaceShellApp extends StatefulWidget {
   final FileImportHandler? onImportFiles;
   final SpaceIconPicker? onPickSpaceIcon;
 
-  const NoosaltApp({
+  const SpaceShellApp({
     super.key,
     this.onImportFiles,
     this.onPickSpaceIcon,
   });
 
   @override
-  State<NoosaltApp> createState() => _NoosaltAppState();
+  State<SpaceShellApp> createState() => _SpaceShellAppState();
 }
 
 sealed class _AppBootstrapState {
@@ -75,7 +75,7 @@ final class _BootstrapFailed extends _AppBootstrapState {
   const _BootstrapFailed(this.error);
 }
 
-class _NoosaltAppState extends State<NoosaltApp> with WidgetsBindingObserver {
+class _SpaceShellAppState extends State<SpaceShellApp> with WidgetsBindingObserver {
   _AppBootstrapState _bootstrap = const _BootstrapStarting();
 
   @override

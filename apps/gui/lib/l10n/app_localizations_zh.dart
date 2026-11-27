@@ -641,7 +641,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get chooseRecoveryCardFile => '选择卡片文件';
 
   @override
-  String get pasteRecoveryCardText => '或粘贴加密恢复密文（noosalt-recovery-v1:...）';
+  String get pasteRecoveryCardText => '或粘贴加密恢复密文（space-recovery-v1:...）';
 
   @override
   String recoveryCardLoaded(String name) {
@@ -1051,7 +1051,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get defaultUntitledFileName => '未命名.txt';
 
   @override
-  String get recoveryCardFileTypeLabel => 'Noosalt 恢复卡';
+  String get recoveryCardFileTypeLabel => '空间恢复卡';
 
   @override
   String get serviceTriggerManual => '手动';

@@ -15,9 +15,9 @@ use crate::drop::{
     DEFAULT_DROP_TTL_MS, DropBucketId, DropEnvelopeV1, DropSubscribeCursor, MAX_DROP_TTL_MS,
 };
 
-pub const PEER_LINK_ALPN: &[u8] = b"noosalt/replication/1";
-const PURPOSE_EPHEMERAL: &[u8] = b"noosalt/ephemeral/v1";
-const PURPOSE_DURABLE_ACK: &[u8] = b"noosalt/durable-ack/v1";
+pub const PEER_LINK_ALPN: &[u8] = b"spacekernel/replication/1";
+const PURPOSE_EPHEMERAL: &[u8] = b"spacekernel/ephemeral/v1";
+const PURPOSE_DURABLE_ACK: &[u8] = b"spacekernel/durable-ack/v1";
 
 /// Hard payload cap for `GossipFrameV1::Ephemeral`.
 pub const MAX_EPHEMERAL_PAYLOAD_BYTES: usize = 16 * 1024;

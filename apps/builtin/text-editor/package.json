@@ -1,10 +1,10 @@
 {
-  "name": "com.noosalt.text-editor",
+  "name": "sys.text-editor",
   "version": "0.1.0",
   "description": "Least-privilege plain text & code editor with version history",
   "private": true,
   "type": "module",
-  "noosalt": {
+  "spaceApp": {
     "schemaVersion": 1,
     "displayName": {
       "en": "Text Editor",
@@ -25,7 +25,7 @@
         "launchType": "specified",
         "capabilities": [
           {
-            "id": "com.noosalt.intent@1:save_as"
+            "id": "sys.intent@1:save_as"
           }
         ],
         "triggers": [
@@ -102,10 +102,10 @@
     "@codemirror/search": "6.7.2",
     "@codemirror/state": "6.7.6",
     "@codemirror/view": "6.43.15",
-    "@noosalt/editor-core": "workspace:*",
-    "@noosalt/sdk": "workspace:*",
-    "@noosalt/sdk-solid": "workspace:*",
-    "@noosalt/ui": "workspace:*",
+    "@spacekernel/editor-core": "workspace:*",
+    "@spacekernel/sdk": "workspace:*",
+    "@spacekernel/sdk-solid": "workspace:*",
+    "@spacekernel/ui": "workspace:*",
     "@tanstack/solid-virtual": "3.13.55",
     "solid-js": "1.9.20"
   },

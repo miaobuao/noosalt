@@ -1,15 +1,15 @@
 import {
   sanitizeBoardBackground,
   type BoardBackground,
-} from "@noosalt/board";
-import { sanitizeImageMeta } from "@noosalt/media-viewer";
+} from "@spacekernel/board";
+import { sanitizeImageMeta } from "@spacekernel/media-viewer";
 import type {
   CallOptions,
   DomainsServiceConnection,
   MemberInfo,
-  NoosaltApi,
+  SpaceKernelApi,
   VfsLogEvent,
-} from "@noosalt/sdk";
+} from "@spacekernel/sdk";
 import { sanitizeAudioMeta } from "./audioCodec.ts";
 import {
   boardBundlePath,
@@ -42,7 +42,7 @@ import {
   type SpaceChannelSummary,
 } from "./chatModel.ts";
 
-export const CHAT_APP_TAG = "com.noosalt.chat";
+export const CHAT_APP_TAG = "sys.chat";
 export const SPACE_CHANNELS_ROOT = "/data/channels";
 const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const textDecoder = new TextDecoder();
@@ -95,7 +95,7 @@ export function isSafeConversationAttachmentPath(
 }
 
 export type ChatVfs = Pick<
-  NoosaltApi["vfs"],
+  SpaceKernelApi["vfs"],
   | "mkdir"
   | "readdir"
   | "readText"
@@ -364,7 +364,7 @@ export async function listAllConversations(params: {
     }
   }
 
-  // 2. Private DM & Group child domains via com.noosalt.domains@1
+  // 2. Private DM & Group child domains via sys.domains@1
   const mountCache = getMountedChildCache(domainsConn);
   const res = await domainsConn.call("listChildren", {
     appTag: CHAT_APP_TAG,

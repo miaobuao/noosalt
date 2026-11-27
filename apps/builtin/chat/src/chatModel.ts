@@ -1,5 +1,5 @@
-import type { BoardBackground } from "@noosalt/board";
-import type { ImageMeta } from "@noosalt/media-viewer";
+import type { BoardBackground } from "@spacekernel/board";
+import type { ImageMeta } from "@spacekernel/media-viewer";
 import type { ConversationAudioMeta } from "./audioCodec.ts";
 
 export type ConversationKind = "SpaceChannel" | "Dm" | "PrivateGroup";

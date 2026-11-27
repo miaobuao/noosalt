@@ -1,5 +1,5 @@
 import { For, Show, createMemo } from "solid-js";
-import { cn } from "@noosalt/ui";
+import { cn } from "@spacekernel/ui";
 import type { OutlineItem } from "../editor/markdownUtils";
 import type { MarkdownDict } from "../locales";
 

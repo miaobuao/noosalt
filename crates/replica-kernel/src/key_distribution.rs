@@ -45,14 +45,14 @@ pub const MAX_KEY_SHARD_MERKLE_DEPTH: usize = 4;
 /// Maximum total shards permitted in one sharded key distribution tree (`16^4`).
 pub const MAX_KEY_SHARDS: u32 = 65_536;
 
-const PURPOSE_KEY_DIST_PLAN_LEAF: &[u8] = b"noosalt/key-dist-plan-leaf/v1";
-const PURPOSE_KEY_DIST_PLAN_ROOT: &[u8] = b"noosalt/key-dist-plan-root/v1";
-const PURPOSE_KEY_DIST_HPKE_INFO: &[u8] = b"noosalt/key-dist-hpke-info/v1";
-const PURPOSE_KEY_DIST_HPKE_AAD: &[u8] = b"noosalt/key-dist-hpke-aad/v1";
-const PURPOSE_KEY_SHARD_LEAF: &[u8] = b"noosalt/key-shard-leaf/v1";
-const PURPOSE_KEY_SHARD_NODE: &[u8] = b"noosalt/key-shard-node/v1";
-const PURPOSE_GRANT_PHASE_INFO: &[u8] = b"noosalt/grant-phase-access-info/v1";
-const PURPOSE_GRANT_PHASE_AAD: &[u8] = b"noosalt/grant-phase-access-aad/v1";
+const PURPOSE_KEY_DIST_PLAN_LEAF: &[u8] = b"spacekernel/key-dist-plan-leaf/v1";
+const PURPOSE_KEY_DIST_PLAN_ROOT: &[u8] = b"spacekernel/key-dist-plan-root/v1";
+const PURPOSE_KEY_DIST_HPKE_INFO: &[u8] = b"spacekernel/key-dist-hpke-info/v1";
+const PURPOSE_KEY_DIST_HPKE_AAD: &[u8] = b"spacekernel/key-dist-hpke-aad/v1";
+const PURPOSE_KEY_SHARD_LEAF: &[u8] = b"spacekernel/key-shard-leaf/v1";
+const PURPOSE_KEY_SHARD_NODE: &[u8] = b"spacekernel/key-shard-node/v1";
+const PURPOSE_GRANT_PHASE_INFO: &[u8] = b"spacekernel/grant-phase-access-info/v1";
+const PURPOSE_GRANT_PHASE_AAD: &[u8] = b"spacekernel/grant-phase-access-aad/v1";
 
 /// One sealed HPKE envelope targeting a specific `DeviceRef` inside a `KeyShardV1`.
 #[derive(Clone, Debug, Eq, PartialEq)]

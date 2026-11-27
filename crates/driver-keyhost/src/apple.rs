@@ -27,7 +27,7 @@ use zeroize::Zeroizing;
 
 use crate::{InstallationId, generate_master_key};
 
-const SERVICE_NAME: &str = "com.noosalt.master-key.v1";
+const SERVICE_NAME: &str = "spacekernel.master-key.v1";
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
 #[allow(

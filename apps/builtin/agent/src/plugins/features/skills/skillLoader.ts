@@ -1,5 +1,5 @@
 /**
- * Skill discovery & frontmatter loader for `com.noosalt.agent`.
+ * Skill discovery & frontmatter loader for `sys.agent`.
  *
  * Layered skill discovery:
  * 1. App-bundled read-only skills: `/app/skills/<name>/SKILL.md`
@@ -9,7 +9,7 @@
  *
  * Higher-precedence tiers override lower tiers with the same `name`.
  */
-import type { VfsMountInfo } from "@noosalt/sdk";
+import type { VfsMountInfo } from "@spacekernel/sdk";
 import { parse as parseYaml } from "yaml";
 
 export interface SkillVfsReader {

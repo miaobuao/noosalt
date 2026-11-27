@@ -75,7 +75,7 @@ function composeMasterSvg(parsed, { backgroundRect = '', x, y, size }) {
 
 function composeAdaptiveFaviconSvg(parsed) {
   return [
-    `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="${parsed.viewBox}" role="img" aria-labelledby="noosalt-title">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="${parsed.viewBox}" role="img" aria-labelledby="brand-logo-title">`,
     '  <style>',
     `    :root { fill: ${parsed.fill}; }`,
     '    @media (prefers-color-scheme: dark) { :root { fill: #759BFF; } }',

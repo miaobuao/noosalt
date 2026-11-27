@@ -12,19 +12,19 @@ test("extractOutline skips frontmatter and fenced code comments", () => {
     "title: Architecture Notes",
     "---",
     "",
-    "# Noosalt **Kernel**",
+    "# Space **Kernel**",
     "",
     "```bash",
     "# not a heading",
     "echo hi",
     "```",
     "",
-    "## [Sync Pipeline](https://noosalt.dev)",
+    "## [Sync Pipeline](https://spacekernel.dev)",
     "### `Loro` CRDT",
   ].join("\n");
 
   assert.deepEqual(extractOutline(md), [
-    { level: 1, text: "Noosalt Kernel", line: 5 },
+    { level: 1, text: "Space Kernel", line: 5 },
     { level: 2, text: "Sync Pipeline", line: 12 },
     { level: 3, text: "Loro CRDT", line: 13 },
   ]);

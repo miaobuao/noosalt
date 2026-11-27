@@ -159,7 +159,7 @@ impl SpaceId {
     /// Deterministic Personal Space identifier derived from the user's root identity.
     pub fn personal(user: UserId) -> Self {
         Self(crate::crypto::domain_separated_hash(
-            b"noosalt/personal-space/v1",
+            b"spacekernel/personal-space/v1",
             &[user.as_bytes()],
         ))
     }
@@ -177,7 +177,7 @@ impl SpaceId {
 impl RecoveryCardId {
     pub fn for_card(card_bytes: &[u8]) -> Self {
         Self(crate::crypto::domain_separated_hash(
-            b"noosalt/recovery-card-id/v1",
+            b"spacekernel/recovery-card-id/v1",
             &[card_bytes],
         ))
     }

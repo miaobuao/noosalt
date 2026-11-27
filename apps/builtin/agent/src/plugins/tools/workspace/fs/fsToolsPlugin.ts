@@ -1,5 +1,5 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import type { ToolSpec } from "../../../../domain/types.ts";
 import type { Plugin } from "../../../../kernel/kernel.ts";
 import { TOKENS } from "../../../../kernel/tokens.ts";
@@ -17,7 +17,7 @@ import {
 } from "./writeTool.ts";
 
 export type FsToolsVfs = Pick<
-  NoosaltApi["vfs"],
+  SpaceKernelApi["vfs"],
   "readText" | "readBytes" | "writeText" | "mkdir"
 >;
 

@@ -11,24 +11,24 @@ import '../ui/screens/file_import.dart';
 import '../ui/theme/design_tokens.dart';
 import 'host_http_proxy.dart';
 
-const String capWm = 'com.noosalt.wm@1';
-const String capCompositor = 'com.noosalt.compositor@1';
-const String capPkgRead = 'com.noosalt.pkg@1:read';
-const String capPkgManage = 'com.noosalt.pkg@1:manage';
-const String capBindingsManage = 'com.noosalt.bindings@1';
-const String capIntentOpen = 'com.noosalt.intent@1:open';
-const String capIntentSaveAs = 'com.noosalt.intent@1:save_as';
-const String capIntentPickFiles = 'com.noosalt.intent@1:pick_files';
-const String capIntentSetWallpaper = 'com.noosalt.intent@1:set_wallpaper';
-const String capShellExec = 'com.noosalt.shell@1';
-const String capMembersRead = 'com.noosalt.members@1:read';
-const String capMembersManage = 'com.noosalt.members@1:manage';
-const String capSpacesRead = 'com.noosalt.spaces@1:read';
-const String capNetHttp = 'com.noosalt.net@1:http';
-const String capHostPreferencesRead = 'com.noosalt.host.preferences@1:read';
-const String capHostPreferencesWrite = 'com.noosalt.host.preferences@1:write';
-const String capHostNodeRead = 'com.noosalt.host.node@1:read';
-const String capHostSecurityAction = 'com.noosalt.host.security@1:invoke';
+const String capWm = 'sys.wm@1';
+const String capCompositor = 'sys.compositor@1';
+const String capPkgRead = 'sys.pkg@1:read';
+const String capPkgManage = 'sys.pkg@1:manage';
+const String capBindingsManage = 'sys.bindings@1';
+const String capIntentOpen = 'sys.intent@1:open';
+const String capIntentSaveAs = 'sys.intent@1:save_as';
+const String capIntentPickFiles = 'sys.intent@1:pick_files';
+const String capIntentSetWallpaper = 'sys.intent@1:set_wallpaper';
+const String capShellExec = 'sys.shell@1';
+const String capMembersRead = 'sys.members@1:read';
+const String capMembersManage = 'sys.members@1:manage';
+const String capSpacesRead = 'sys.spaces@1:read';
+const String capNetHttp = 'sys.net@1:http';
+const String capHostPreferencesRead = 'sys.host.preferences@1:read';
+const String capHostPreferencesWrite = 'sys.host.preferences@1:write';
+const String capHostNodeRead = 'sys.host.node@1:read';
+const String capHostSecurityAction = 'sys.host.security@1:invoke';
 
 class HostRpcException implements Exception {
   final ClientErrorCodeDto code;
@@ -3058,7 +3058,7 @@ class HostRpcDispatcher {
         return <String, Object?>{
           'wallpaper': wallpaperInfoToWireMap(wpInfo),
           'mediaUrl': (!useWebShell && wpInfo != null)
-              ? '/_noosalt/wallpaper/${wpInfo.revision.toInt()}'
+              ? '/_spacekernel/wallpaper/${wpInfo.revision.toInt()}'
               : null,
         };
 
@@ -3101,7 +3101,7 @@ class HostRpcDispatcher {
         return <String, Object?>{
           'wallpaper': wallpaperInfoToWireMap(savedWp),
           'mediaUrl': !useWebShell
-              ? '/_noosalt/wallpaper/${savedWp.revision.toInt()}'
+              ? '/_spacekernel/wallpaper/${savedWp.revision.toInt()}'
               : null,
         };
 

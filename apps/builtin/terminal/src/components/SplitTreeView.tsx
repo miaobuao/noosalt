@@ -13,7 +13,7 @@ import {
   SquareSplitVerticalIcon,
   XIcon,
   cn,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import {
   containsPane,
   type LayoutNode,

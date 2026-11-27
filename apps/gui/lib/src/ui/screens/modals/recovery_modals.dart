@@ -182,7 +182,7 @@ class _RecoveryCardHandoverModalState
     final shortUser = prepared.userHex.length >= 8
         ? prepared.userHex.substring(0, 8)
         : prepared.userHex;
-    final fileName = 'noosalt-recovery-$shortUser.noosalt-card';
+    final fileName = 'space-recovery-$shortUser.space-card';
     try {
       if (kIsWeb) {
         final saved = await saveRecoveryCardBytes(

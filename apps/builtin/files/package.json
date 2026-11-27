@@ -1,10 +1,10 @@
 {
-  "name": "com.noosalt.files",
+  "name": "sys.files",
   "version": "0.1.0",
   "description": "Cross-space file manager with Places, streaming transfers, and conflict resolution",
   "private": true,
   "type": "module",
-  "noosalt": {
+  "spaceApp": {
     "schemaVersion": 1,
     "displayName": {
       "en": "Files",
@@ -25,7 +25,7 @@
         "launchType": "multiton",
         "exported": true,
         "provides": [
-          "com.noosalt.surface.files@1"
+          "sys.surface.files@1"
         ],
         "storage": {
           "domainData": {
@@ -38,30 +38,30 @@
         },
         "capabilities": [
           {
-            "id": "com.noosalt.spaces@1:mount_files",
+            "id": "sys.spaces@1:mount_files",
             "reason": {
               "en": "Browse, organize, and transfer files across joined Space volumes",
               "zh": "跨已加入空间卷浏览、整理和传输文件"
             }
           },
           {
-            "id": "com.noosalt.spaces@1:read",
+            "id": "sys.spaces@1:read",
             "reason": {
               "en": "Display joined Space names, roles, and trust boundaries in Places",
               "zh": "在位置侧边栏展示空间名称、角色与信任边界"
             }
           },
           {
-            "id": "com.noosalt.intent@1:pick_files"
+            "id": "sys.intent@1:pick_files"
           },
           {
-            "id": "com.noosalt.intent@1:open"
+            "id": "sys.intent@1:open"
           },
           {
-            "id": "com.noosalt.intent@1:set_wallpaper"
+            "id": "sys.intent@1:set_wallpaper"
           },
           {
-            "id": "com.noosalt.host.security@1:invoke",
+            "id": "sys.host.security@1:invoke",
             "reason": {
               "en": "Trigger trusted host dialogs to create or join Space volumes from Places",
               "zh": "从侧边栏触发受信任宿主弹窗以创建或加入空间"
@@ -72,10 +72,10 @@
     ]
   },
   "dependencies": {
-    "@noosalt/media-viewer": "workspace:*",
-    "@noosalt/sdk": "workspace:*",
-    "@noosalt/sdk-solid": "workspace:*",
-    "@noosalt/ui": "workspace:*",
+    "@spacekernel/media-viewer": "workspace:*",
+    "@spacekernel/sdk": "workspace:*",
+    "@spacekernel/sdk-solid": "workspace:*",
+    "@spacekernel/ui": "workspace:*",
     "@tanstack/solid-virtual": "3.13.55",
     "solid-js": "1.9.20"
   },

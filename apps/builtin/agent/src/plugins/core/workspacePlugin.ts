@@ -1,4 +1,4 @@
-import type { NoosaltApi, VfsMountInfo } from "@noosalt/sdk";
+import type { SpaceKernelApi, VfsMountInfo } from "@spacekernel/sdk";
 import {
   discoverWorkspaceProjectInstructions,
   formatWorkspaceInstructionsSection,
@@ -45,7 +45,7 @@ function normalizeInstructionsDigest(
  * dual-layer `ContextRegistry` (`workspace.instructions` vs `workspace.mounts`).
  */
 export function createWorkspacePlugin(
-  api: Pick<NoosaltApi, "vfs">,
+  api: Pick<SpaceKernelApi, "vfs">,
 ): Plugin {
   return {
     id: "core:workspace",

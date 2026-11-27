@@ -522,7 +522,7 @@ async fn ten_thousand_member_sharded_hpke_tree_complexity_and_on_demand_fetch() 
         .create_object(
             live_dom,
             ObjectGenesisV1 {
-                type_id: TypeId::new("com.noosalt.sharded").expect("type"),
+                type_id: TypeId::new("sys.sharded").expect("type"),
                 creator_user: alice_u.user_id(),
                 dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dag"),
                 write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
@@ -902,7 +902,7 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
         .create_object(
             live_dom,
             ObjectGenesisV1 {
-                type_id: TypeId::new("com.noosalt.grant").expect("type"),
+                type_id: TypeId::new("sys.grant").expect("type"),
                 creator_user: alice_u.user_id(),
                 dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dag"),
                 write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
@@ -1566,7 +1566,7 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
         .create_object(
             live_dom,
             ObjectGenesisV1 {
-                type_id: TypeId::new("com.noosalt.push").expect("type"),
+                type_id: TypeId::new("sys.push").expect("type"),
                 creator_user: alice_u.user_id(),
                 dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dag"),
                 write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
@@ -1863,7 +1863,7 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
         .create_object(
             dom,
             ObjectGenesisV1 {
-                type_id: TypeId::new("com.noosalt.relay").expect("type"),
+                type_id: TypeId::new("sys.relay").expect("type"),
                 creator_user: alice_u.user_id(),
                 dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dag"),
                 write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),

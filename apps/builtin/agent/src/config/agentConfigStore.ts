@@ -1,12 +1,12 @@
 /**
- * Self-contained E2EE Agent configuration store backed directly by Noosalt VFS
+ * Self-contained E2EE Agent configuration store backed directly by Space Kernel VFS
  * (`/data/config/providers.json` & `/data/config/mcp.json` in Personal Space,
  * falling back to `/var/config/` when `/data` is unavailable).
  *
  * Uses `vfs.readTips` + `vfs.mergeWrite` for deterministic multi-device merge
  * (last-writer-wins per record id by `updatedAtMs` + tombstone preservation).
  */
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import { readMergedSpaceFile, writeMergedSpaceFile } from "../storage/spaceSyncedFile.ts";
 
 export type LlmApiKind =
@@ -431,7 +431,7 @@ const configKnownTips = new Map<string, string[]>();
 async function loadMergedConfigItems<
   T extends { id: string; updatedAtMs: number },
 >(
-  vfs: NoosaltApi["vfs"],
+  vfs: SpaceKernelApi["vfs"],
   path: string,
   useTips: boolean,
 ): Promise<StoredSyncRecord<T>[]> {
@@ -454,7 +454,7 @@ async function loadMergedConfigItems<
 async function saveMergedConfigItems<
   T extends { id: string; updatedAtMs: number },
 >(
-  vfs: NoosaltApi["vfs"],
+  vfs: SpaceKernelApi["vfs"],
   dir: string,
   path: string,
   useTips: boolean,
@@ -476,7 +476,7 @@ async function saveMergedConfigItems<
 }
 
 export async function loadProviders(
-  vfs: NoosaltApi["vfs"],
+  vfs: SpaceKernelApi["vfs"],
   hasHomeMount: boolean,
 ): Promise<LlmProviderProfile[]> {
   const dir = configRoot(hasHomeMount);
@@ -489,7 +489,7 @@ export async function loadProviders(
 }
 
 export async function upsertProvider(
-  vfs: NoosaltApi["vfs"],
+  vfs: SpaceKernelApi["vfs"],
   hasHomeMount: boolean,
   profile: LlmProviderProfile,
 ): Promise<LlmProviderProfile[]> {
@@ -514,7 +514,7 @@ export async function upsertProvider(
 }
 
 export async function deleteProvider(
-  vfs: NoosaltApi["vfs"],
+  vfs: SpaceKernelApi["vfs"],
   hasHomeMount: boolean,
   id: string,
 ): Promise<LlmProviderProfile[]> {
@@ -539,7 +539,7 @@ export async function deleteProvider(
 }
 
 export async function loadMcpServers(
-  vfs: NoosaltApi["vfs"],
+  vfs: SpaceKernelApi["vfs"],
   hasHomeMount: boolean,
 ): Promise<McpServerProfile[]> {
   const dir = configRoot(hasHomeMount);
@@ -552,7 +552,7 @@ export async function loadMcpServers(
 }
 
 export async function upsertMcpServer(
-  vfs: NoosaltApi["vfs"],
+  vfs: SpaceKernelApi["vfs"],
   hasHomeMount: boolean,
   server: McpServerProfile,
 ): Promise<McpServerProfile[]> {
@@ -583,7 +583,7 @@ export async function upsertMcpServer(
 }
 
 export async function deleteMcpServer(
-  vfs: NoosaltApi["vfs"],
+  vfs: SpaceKernelApi["vfs"],
   hasHomeMount: boolean,
   id: string,
 ): Promise<McpServerProfile[]> {
@@ -694,7 +694,7 @@ export function parseDiscoveredModels(
 }
 
 export async function probeProviderModels(
-  http: NoosaltApi["http"],
+  http: SpaceKernelApi["http"],
   provider: Pick<LlmProviderProfile, "apiKind" | "baseUrl" | "apiKey">,
 ): Promise<ProviderProbeResult> {
   const started = performance.now();

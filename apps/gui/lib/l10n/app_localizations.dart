@@ -1325,7 +1325,7 @@ abstract class AppLocalizations {
   /// No description provided for @pasteRecoveryCardText.
   ///
   /// In en, this message translates to:
-  /// **'Or paste encrypted recovery text (noosalt-recovery-v1:...)'**
+  /// **'Or paste encrypted recovery text (space-recovery-v1:...)'**
   String get pasteRecoveryCardText;
 
   /// No description provided for @recoveryCardLoaded.
@@ -2099,7 +2099,7 @@ abstract class AppLocalizations {
   /// No description provided for @recoveryCardFileTypeLabel.
   ///
   /// In en, this message translates to:
-  /// **'Noosalt Recovery Card'**
+  /// **'Space Recovery Card'**
   String get recoveryCardFileTypeLabel;
 
   /// No description provided for @serviceTriggerManual.

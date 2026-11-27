@@ -1,4 +1,4 @@
-import type { PickedFilePayload } from "@noosalt/sdk";
+import type { PickedFilePayload } from "@spacekernel/sdk";
 
 export const DRAFTS_DIR = "/var/drafts";
 export const DRAFT_SCHEMA_VERSION = 1;

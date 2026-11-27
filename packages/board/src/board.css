@@ -1,4 +1,4 @@
-/* @noosalt/board — fluid container-query styles built on --ui-* design tokens */
+/* @spacekernel/board — fluid container-query styles built on --ui-* design tokens */
 
 .ns-board-card {
   container: board-card / inline-size;

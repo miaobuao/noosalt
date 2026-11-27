@@ -81,7 +81,7 @@ export const settingsZh: SettingsDict = {
   deviceIdLabel: "设备 ID",
   nodeEndpointLabel: "节点端点",
   listeningAddressesLabel: "监听地址",
-  aboutTitle: "Noosalt",
+  aboutTitle: "关于",
   aboutSummary: "端到端加密的协作空间。",
   refresh: "刷新",
   loading: "正在加载设置...",

@@ -55,7 +55,7 @@ String buildNativeStageHtml({
   final js = '''
 (function(cfg) {
   'use strict';
-  const stageRoot = document.getElementById('noosalt-stage-root');
+  const stageRoot = document.getElementById('spacekernel-stage-root');
   const frames = new Map(); // surfaceId -> { pid, role, iframe, loadCount, visible }
   let activeSurfaceId = null;
   let currentColorScheme = '';
@@ -522,9 +522,9 @@ String buildNativeStageHtml({
   return '<!doctype html><html><head>'
       '<meta charset="utf-8">'
       '<meta name="viewport" content="width=device-width,initial-scale=1">'
-      '<style>html,body,#noosalt-stage-root{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent;}</style>'
+      '<style>html,body,#spacekernel-stage-root{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent;}</style>'
       '</head><body>'
-      '<div id="noosalt-stage-root"></div>'
+      '<div id="spacekernel-stage-root"></div>'
       '<script nonce="${_escapeHtmlAttr(scriptNonce)}">${_escapeInlineScript(js)}</script>'
       '</body></html>';
 }
@@ -645,7 +645,7 @@ String? _resolveInBundle(
 
 /// Assembles a self-contained opaque-origin `srcdoc` HTML payload for Web flat Stage iframes.
 ///
-/// Uses synchronous upward single-`MessageChannel` attachment via `__NOOSALT_STAGE_ATTACH_NONCE__`
+/// Uses synchronous upward single-`MessageChannel` attachment via `__SPACEKERNEL_STAGE_ATTACH_NONCE__`
 /// and removes its bootstrap `<script>` element immediately after posting. Never uses `document.write()`.
 String assembleFlatWebSrcdocHtml({
   required String rawHtml,
@@ -738,14 +738,14 @@ String assembleFlatWebSrcdocHtml({
               )
               .replaceFirst(
                 RegExp(r'''\btype\s*=\s*(?:"module"|'module')''', caseSensitive: false),
-                'type="application/x-noosalt-module"',
+                'type="application/x-spacekernel-module"',
               )
               .replaceFirst(srcAttrRe, 'data-ns-src="${_escapeHtmlAttr(resolved)}"');
           return '<script$nextAttrs></script>';
         }
         final nextAttrs = attrs.replaceFirst(
           RegExp(r'''\btype\s*=\s*(?:"module"|'module')''', caseSensitive: false),
-          'type="application/x-noosalt-module"',
+          'type="application/x-spacekernel-module"',
         );
         return '<script$nextAttrs>$body</script>';
       },
@@ -769,12 +769,12 @@ String assembleFlatWebSrcdocHtml({
     );
   }
 
-  final tokensStyle = '<style id="noosalt-tokens">\n$tokensCss\n</style>';
+  final tokensStyle = '<style id="spacekernel-tokens">\n$tokensCss\n</style>';
   final kitStyle = (uiKitCss != null && uiKitCss.isNotEmpty)
-      ? '<style id="noosalt-ui-kit">\n$uiKitCss\n</style>'
+      ? '<style id="spacekernel-ui-kit">\n$uiKitCss\n</style>'
       : '';
   final wrappedSdkJs =
-      '(function(__NOOSALT_STAGE_ATTACH_NONCE__){\n'
+      '(function(__SPACEKERNEL_STAGE_ATTACH_NONCE__){\n'
       'try{if(document.currentScript)document.currentScript.remove();}catch(_){}\n'
       '$sdkJs\n'
       '})(${jsonEncode(stageAttachNonce)});';
@@ -799,7 +799,7 @@ String assembleFlatWebSrcdocHtml({
       },
     }).replaceAll('<', r'\u003c');
     final loaderBlock =
-        '<script id="noosalt-app-bundle" type="application/json">$safeBundleJson</script>'
+        '<script id="spacekernel-app-bundle" type="application/json">$safeBundleJson</script>'
         '<script>\n${_escapeInlineScript(loaderJs)}\n</script>';
     final bodyClose = RegExp(r'</body>', caseSensitive: false).firstMatch(html);
     if (bodyClose != null) {

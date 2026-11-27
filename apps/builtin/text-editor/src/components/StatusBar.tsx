@@ -4,8 +4,8 @@ import {
   formatByteSize,
   type EolStyle,
   type LanguageId,
-} from "@noosalt/editor-core";
-import { NsSelect, cn } from "@noosalt/ui";
+} from "@spacekernel/editor-core";
+import { NsSelect, cn } from "@spacekernel/ui";
 import type { TextEditorDict } from "../locales";
 import type { TabSizeOption } from "../storage/localPrefs";
 

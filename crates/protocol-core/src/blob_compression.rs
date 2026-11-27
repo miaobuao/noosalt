@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn blob_compression_presets_roundtrip_and_early_abort_and_zip_bomb_guard() {
-        let compressible = b"noosalt structured document payload line\n".repeat(4000);
+        let compressible = b"spacekernel structured document payload line\n".repeat(4000);
         let compressible_len = ChunkLogicalLen::try_from_usize(compressible.len()).unwrap();
         let smaller_len = ChunkLogicalLen::try_from_usize(compressible.len() - 1).unwrap();
         for preset in [
@@ -461,7 +461,8 @@ mod tests {
             // Pattern A: structured compressible text
             let mut structured = Vec::with_capacity(size);
             while structured.len() < size {
-                structured.extend_from_slice(b"noosalt-block-entry:{\"k\":1,\"v\":\"alpha\"}\n");
+                structured
+                    .extend_from_slice(b"spacekernel-block-entry:{\"k\":1,\"v\":\"alpha\"}\n");
             }
             structured.truncate(size);
 

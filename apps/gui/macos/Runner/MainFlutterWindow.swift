@@ -24,7 +24,7 @@ private struct InterceptedKeyRule {
   let shift: Bool
 }
 
-final class NoosaltWebViewPlugin: NSObject, WKNavigationDelegate {
+final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
   private let channel: FlutterMethodChannel
   private weak var hostView: NSView?
   private var views: [String: WKWebView] = [:]
@@ -34,7 +34,7 @@ final class NoosaltWebViewPlugin: NSObject, WKNavigationDelegate {
   private var keyMonitor: Any?
 
   init(messenger: FlutterBinaryMessenger, hostView: NSView) {
-    self.channel = FlutterMethodChannel(name: "noosalt_webview", binaryMessenger: messenger)
+    self.channel = FlutterMethodChannel(name: "spacekernel_webview", binaryMessenger: messenger)
     self.hostView = hostView
     super.init()
     self.channel.setMethodCallHandler { [weak self] call, result in
@@ -257,7 +257,7 @@ final class NoosaltWebViewPlugin: NSObject, WKNavigationDelegate {
 }
 
 class MainFlutterWindow: NSWindow {
-  private var webViewPlugin: NoosaltWebViewPlugin?
+  private var webViewPlugin: SpaceWebViewPlugin?
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -266,7 +266,7 @@ class MainFlutterWindow: NSWindow {
     self.setFrame(windowFrame, display: true)
 
     RegisterGeneratedPlugins(registry: flutterViewController)
-    self.webViewPlugin = NoosaltWebViewPlugin(
+    self.webViewPlugin = SpaceWebViewPlugin(
       messenger: flutterViewController.engine.binaryMessenger,
       hostView: flutterViewController.view
     )

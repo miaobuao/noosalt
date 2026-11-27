@@ -1,5 +1,5 @@
 import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import type { InteractionMode, UserInputQuestion } from "../../../domain/types.ts";
 import type { Plugin } from "../../../kernel/kernel.ts";
 import { TOKENS } from "../../../kernel/tokens.ts";
@@ -38,7 +38,7 @@ function sanitizeId(raw: string): string {
 }
 
 export function createPlanPlugin(
-  vfs: Pick<NoosaltApi["vfs"], "mkdir" | "writeText" | "readText">,
+  vfs: Pick<SpaceKernelApi["vfs"], "mkdir" | "writeText" | "readText">,
 ): Plugin {
   return {
     id: "feature:plan",

@@ -434,46 +434,46 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
         ),
     }
 
-    let noosalt_obj = match obj.get("noosalt") {
+    let space_app_obj = match obj.get("spaceApp") {
         Some(JsonValue::Object(map)) => map,
         other => panic!(
-            "invalid package.json {}: noosalt must be a JSON object, got {:?}",
+            "invalid package.json {}: spaceApp must be a JSON object, got {:?}",
             manifest_path.display(),
             other
         ),
     };
 
-    match noosalt_obj.get("schemaVersion") {
+    match space_app_obj.get("schemaVersion") {
         Some(JsonValue::Int(1)) => {}
         other => panic!(
-            "invalid package.json {}: noosalt.schemaVersion must be integer 1, got {:?}",
+            "invalid package.json {}: spaceApp.schemaVersion must be integer 1, got {:?}",
             manifest_path.display(),
             other
         ),
     }
 
-    if noosalt_obj.contains_key("accent") {
+    if space_app_obj.contains_key("accent") {
         panic!(
-            "invalid package.json {}: deprecated noosalt.accent field is forbidden",
+            "invalid package.json {}: deprecated spaceApp.accent field is forbidden",
             manifest_path.display()
         );
     }
 
-    match noosalt_obj.get("displayName") {
-        Some(v) => validate_localized_text(v, "noosalt.displayName", &manifest_path),
+    match space_app_obj.get("displayName") {
+        Some(v) => validate_localized_text(v, "spaceApp.displayName", &manifest_path),
         None => panic!(
-            "invalid package.json {}: missing required noosalt.displayName locale map",
+            "invalid package.json {}: missing required spaceApp.displayName locale map",
             manifest_path.display()
         ),
     }
-    if let Some(desc) = noosalt_obj.get("description") {
-        validate_localized_text(desc, "noosalt.description", &manifest_path);
+    if let Some(desc) = space_app_obj.get("description") {
+        validate_localized_text(desc, "spaceApp.description", &manifest_path);
     }
 
-    let icon_rel = match noosalt_obj.get("icon") {
+    let icon_rel = match space_app_obj.get("icon") {
         Some(JsonValue::Str(s)) => validate_safe_rel_entry(s, &manifest_path),
         other => panic!(
-            "invalid package.json {}: noosalt.icon must be a non-empty relative path, got {:?}",
+            "invalid package.json {}: spaceApp.icon must be a non-empty relative path, got {:?}",
             manifest_path.display(),
             other
         ),
@@ -481,7 +481,7 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
     let icon_target = app_dir.join(&icon_rel);
     if !icon_target.is_file() {
         panic!(
-            "invalid package.json {}: declared noosalt.icon {:?} does not exist at {}",
+            "invalid package.json {}: declared spaceApp.icon {:?} does not exist at {}",
             manifest_path.display(),
             icon_rel,
             icon_target.display()
@@ -489,22 +489,22 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
     }
 
     let mut declared_entries: Vec<String> = Vec::new();
-    if let Some(top_entry) = noosalt_obj.get("entry") {
+    if let Some(top_entry) = space_app_obj.get("entry") {
         match top_entry {
             JsonValue::Str(s) => declared_entries.push(s.clone()),
             other => panic!(
-                "invalid package.json {}: noosalt.entry must be a string, got {:?}",
+                "invalid package.json {}: spaceApp.entry must be a string, got {:?}",
                 manifest_path.display(),
                 other
             ),
         }
     }
 
-    if let Some(units_val) = noosalt_obj.get("units") {
+    if let Some(units_val) = space_app_obj.get("units") {
         let units = match units_val {
             JsonValue::Array(arr) if !arr.is_empty() => arr,
             _ => panic!(
-                "invalid package.json {}: noosalt.units must be a non-empty array",
+                "invalid package.json {}: spaceApp.units must be a non-empty array",
                 manifest_path.display()
             ),
         };
@@ -512,14 +512,14 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
             let unit_obj = match unit {
                 JsonValue::Object(m) => m,
                 _ => panic!(
-                    "invalid package.json {}: noosalt.units[{idx}] must be an object",
+                    "invalid package.json {}: spaceApp.units[{idx}] must be an object",
                     manifest_path.display()
                 ),
             };
             match unit_obj.get("entry") {
                 Some(JsonValue::Str(s)) => declared_entries.push(s.clone()),
                 other => panic!(
-                    "invalid package.json {}: noosalt.units[{idx}].entry must be a string, got {:?}",
+                    "invalid package.json {}: spaceApp.units[{idx}].entry must be a string, got {:?}",
                     manifest_path.display(),
                     other
                 ),
@@ -531,7 +531,7 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
                     {
                         validate_localized_text(
                             reason,
-                            &format!("noosalt.units[{idx}].capabilities[{cidx}].reason"),
+                            &format!("spaceApp.units[{idx}].capabilities[{cidx}].reason"),
                             &manifest_path,
                         );
                     }
@@ -544,7 +544,7 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
                     {
                         validate_localized_text(
                             reason,
-                            &format!("noosalt.units[{idx}].storage.{key}.reason"),
+                            &format!("spaceApp.units[{idx}].storage.{key}.reason"),
                             &manifest_path,
                         );
                     }
@@ -557,12 +557,12 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
                                     Some(r) => validate_localized_text(
                                         r,
                                         &format!(
-                                            "noosalt.units[{idx}].storage.{key}[{midx}].reason"
+                                            "spaceApp.units[{idx}].storage.{key}[{midx}].reason"
                                         ),
                                         &manifest_path,
                                     ),
                                     None => panic!(
-                                        "invalid package.json {}: missing noosalt.units[{idx}].storage.{key}[{midx}].reason",
+                                        "invalid package.json {}: missing spaceApp.units[{idx}].storage.{key}[{midx}].reason",
                                         manifest_path.display()
                                     ),
                                 }
@@ -577,11 +577,11 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
                         match act_obj.get("description") {
                             Some(d) => validate_localized_text(
                                 d,
-                                &format!("noosalt.units[{idx}].actions[{aidx}].description"),
+                                &format!("spaceApp.units[{idx}].actions[{aidx}].description"),
                                 &manifest_path,
                             ),
                             None => panic!(
-                                "invalid package.json {}: missing noosalt.units[{idx}].actions[{aidx}].description",
+                                "invalid package.json {}: missing spaceApp.units[{idx}].actions[{aidx}].description",
                                 manifest_path.display()
                             ),
                         }
@@ -593,7 +593,7 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
 
     if declared_entries.is_empty() {
         panic!(
-            "invalid package.json {}: no entry declared (expected noosalt.entry or noosalt.units[*].entry)",
+            "invalid package.json {}: no entry declared (expected spaceApp.entry or spaceApp.units[*].entry)",
             manifest_path.display()
         );
     }
@@ -722,23 +722,23 @@ fn main() {
     }
 
     let required = [
-        "sdk/noosalt.js",
+        "sdk/spacekernel.js",
         "sdk/loader.js",
         "sdk/ui.css",
-        "apps/com.noosalt.agent/skills/noosalt-architecture/SKILL.md",
-        "apps/com.noosalt.agent/skills/agent-extensions/SKILL.md",
-        "apps/com.noosalt.agent/skills/mcp-usage/SKILL.md",
-        "apps/com.noosalt.workbench/package.json",
-        "apps/com.noosalt.files/package.json",
-        "apps/com.noosalt.chat/package.json",
-        "apps/com.noosalt.markdown/package.json",
-        "apps/com.noosalt.text-editor/package.json",
-        "apps/com.noosalt.media-viewer/package.json",
-        "apps/com.noosalt.members/package.json",
-        "apps/com.noosalt.app-store/package.json",
-        "apps/com.noosalt.terminal/package.json",
-        "apps/com.noosalt.agent/package.json",
-        "apps/com.noosalt.settings/package.json",
+        "apps/sys.agent/skills/spacekernel-architecture/SKILL.md",
+        "apps/sys.agent/skills/agent-extensions/SKILL.md",
+        "apps/sys.agent/skills/mcp-usage/SKILL.md",
+        "apps/sys.workbench/package.json",
+        "apps/sys.files/package.json",
+        "apps/sys.chat/package.json",
+        "apps/sys.markdown/package.json",
+        "apps/sys.text-editor/package.json",
+        "apps/sys.media-viewer/package.json",
+        "apps/sys.members/package.json",
+        "apps/sys.app-store/package.json",
+        "apps/sys.terminal/package.json",
+        "apps/sys.agent/package.json",
+        "apps/sys.settings/package.json",
     ];
     for rel in required {
         if !dist_dir.join(rel).is_file() {
@@ -826,7 +826,7 @@ fn main() {
     for (app_id, mut app_files) in per_app_files {
         app_files.sort_by(|a, b| a.0.cmp(&b.0));
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"noosalt-app-tree-v1\0");
+        hasher.update(b"spacekernel/app-tree/v1\0");
         for (rel, bytes) in app_files {
             hasher.update(b"F\0");
             hasher.update(rel.as_bytes());

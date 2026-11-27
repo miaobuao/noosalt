@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  NOOSALT_FRAME_MIME,
+  SPACEKERNEL_FRAME_MIME,
   decodeBinaryRpcFrame,
   encodeBinaryRpcFrame,
   extractRequestBinaryParam,
-  installNoosaltRuntime,
+  installSpaceKernelRuntime,
 } from "../src/runtime.ts";
 import { formatMemberDisplayParts } from "../src/memberDisplay.ts";
 import { collectTransferables } from "../src/transferables.ts";
@@ -84,7 +84,7 @@ function createMockRuntimeHarness(extraOpts = {}) {
     if (type === "message") registeredMessageListeners.push(fn);
     origAdd(type, fn);
   };
-  const api = installNoosaltRuntime({
+  const api = installSpaceKernelRuntime({
     globalTarget,
     win,
     doc,
@@ -140,12 +140,12 @@ test("rejects init messages whose ev.source !== window.parent", async () => {
   const spoofPort = createMockPort("spoof");
   win.dispatch("message", {
     source: otherWindow,
-    data: { type: "noosalt:init", meta: { appId: "evil.app" } },
+    data: { type: "spacekernel:init", meta: { appId: "evil.app" } },
     ports: [spoofPort],
   });
   win.dispatch("message", {
     source: null,
-    data: { type: "noosalt:desktop-init", meta: { appId: "evil.desktop" } },
+    data: { type: "spacekernel:desktop-init", meta: { appId: "evil.desktop" } },
     ports: [spoofPort],
   });
 
@@ -157,13 +157,13 @@ test("rejects init messages whose ev.source !== window.parent", async () => {
   const legitPort = createMockPort("legit");
   win.dispatch("message", {
     source: parentWindow,
-    data: { type: "noosalt:init", meta: { appId: "com.noosalt.files" } },
+    data: { type: "spacekernel:init", meta: { appId: "sys.files" } },
     ports: [legitPort],
   });
   await readyP;
   assert.equal(resolved, true);
   assert.equal(legitPort.started, true);
-  assert.equal(api.info().appId, "com.noosalt.files");
+  assert.equal(api.info().appId, "sys.files");
   assert.equal(win.listenerCount("message"), 0, "message listener must be removed after attach");
   assert.equal("proxy" in api.proc, false, "proc.proxy must be deleted");
 });
@@ -178,7 +178,7 @@ test("enforces one-shot hostPort guard against duplicate init messages", async (
 
   win.dispatch("message", {
     source: parentWindow,
-    data: { type: "noosalt:init", meta: { appId: "com.noosalt.first" } },
+    data: { type: "spacekernel:init", meta: { appId: "sys.first" } },
     ports: [firstPort],
   });
   await api.ready();
@@ -186,11 +186,11 @@ test("enforces one-shot hostPort guard against duplicate init messages", async (
 
   registeredMessageListeners[0]({
     source: parentWindow,
-    data: { type: "noosalt:init", meta: { appId: "com.noosalt.hijack" } },
+    data: { type: "spacekernel:init", meta: { appId: "sys.hijack" } },
     ports: [secondPort],
   });
   assert.equal(secondPort.started, false);
-  assert.equal(api.info().appId, "com.noosalt.first");
+  assert.equal(api.info().appId, "sys.first");
 
   const callP = api.vfs.stat("/space/a.txt");
   await Promise.resolve();
@@ -209,7 +209,7 @@ test("strips AbortSignal from RPC params in saveAs, requestMount, spawn, grantMo
   const port = createMockPort("main");
   win.dispatch("message", {
     source: parentWindow,
-    data: { type: "noosalt:init", meta: { appId: "com.noosalt.test" } },
+    data: { type: "spacekernel:init", meta: { appId: "sys.test" } },
     ports: [port],
   });
   await api.ready();
@@ -225,7 +225,7 @@ test("strips AbortSignal from RPC params in saveAs, requestMount, spawn, grantMo
   assert.equal("signal" in port.sent[0].payload.params, false);
   assert.equal(port.sent[0].payload.params.extraFlag, true);
   saveAc.abort();
-  await assert.rejects(saveP, (err) => err.name === "NoosaltError" && err.code === "Cancelled");
+  await assert.rejects(saveP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
 
   // 2. sys.requestMount (object form)
   const mountAc = new AbortController();
@@ -240,21 +240,21 @@ test("strips AbortSignal from RPC params in saveAs, requestMount, spawn, grantMo
   assert.equal("signal" in port.sent[1].payload.params, false);
   assert.equal(port.sent[1].payload.params.mountPoint, "/space/shared");
   mountAc.abort();
-  await assert.rejects(mountP, (err) => err.name === "NoosaltError" && err.code === "Cancelled");
+  await assert.rejects(mountP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
 
   // 3. proc.spawn
   const spawnAc = new AbortController();
-  const spawnP = api.proc.spawn("com.noosalt.files", {
+  const spawnP = api.proc.spawn("sys.files", {
     focus: true,
     signal: spawnAc.signal,
   });
   await Promise.resolve();
   assert.equal(port.sent.length, 3);
   assert.equal("signal" in port.sent[2].payload.params, false);
-  assert.equal(port.sent[2].payload.params.appId, "com.noosalt.files");
+  assert.equal(port.sent[2].payload.params.appId, "sys.files");
   assert.equal(port.sent[2].payload.params.focus, true);
   spawnAc.abort();
-  await assert.rejects(spawnP, (err) => err.name === "NoosaltError" && err.code === "Cancelled");
+  await assert.rejects(spawnP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
 
   // 4. wm.grantMount
   const wmGrantAc = new AbortController();
@@ -270,7 +270,7 @@ test("strips AbortSignal from RPC params in saveAs, requestMount, spawn, grantMo
   assert.equal("signal" in port.sent[3].payload.params, false);
   assert.equal(port.sent[3].payload.params.targetPid, 42);
   wmGrantAc.abort();
-  await assert.rejects(wmGrantP, (err) => err.name === "NoosaltError" && err.code === "Cancelled");
+  await assert.rejects(wmGrantP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
 
   // 5. members.createInvite
   const inviteAc = new AbortController();
@@ -285,7 +285,7 @@ test("strips AbortSignal from RPC params in saveAs, requestMount, spawn, grantMo
   assert.equal(port.sent[4].payload.params.role, "Editor");
   assert.deepEqual(port.sent[4].payload.params.audience, { kind: "open", maxUses: 1 });
   inviteAc.abort();
-  await assert.rejects(inviteP, (err) => err.name === "NoosaltError" && err.code === "Cancelled");
+  await assert.rejects(inviteP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
 });
 
 test("collects deduplicated transferable ArrayBuffers for full views and skips sub-slices", async () => {
@@ -305,7 +305,7 @@ test("collects deduplicated transferable ArrayBuffers for full views and skips s
   const port = createMockPort("binary");
   win.dispatch("message", {
     source: parentWindow,
-    data: { type: "noosalt:init", meta: { appId: "com.noosalt.files" } },
+    data: { type: "spacekernel:init", meta: { appId: "sys.files" } },
     ports: [port],
   });
   await api.ready();
@@ -338,21 +338,21 @@ test("attaches strictly to window.parent via one-shot stageAttachNonce", async (
   assert.equal(topWindow.postMessageCalls.length, 0);
   assert.equal(parentWindow.postMessageCalls.length, 1);
   assert.deepEqual(parentWindow.postMessageCalls[0].data, {
-    type: "noosalt:stage-attach",
+    type: "spacekernel:stage-attach",
     attachNonce: "stage-nonce-256-bit",
   });
   assert.deepEqual(parentWindow.postMessageCalls[0].transferables, [port2]);
 
   port1.respond({
-    type: "noosalt:init",
-    meta: { pid: 99, appId: "com.noosalt.text-editor" },
+    type: "spacekernel:init",
+    meta: { pid: 99, appId: "sys.text-editor" },
   });
   await api.ready();
   assert.equal(api.info().pid, 99);
-  assert.equal(api.info().appId, "com.noosalt.text-editor");
+  assert.equal(api.info().appId, "sys.text-editor");
 });
 
-test("native loopback transport uses binary framing, X-Noosalt-Token, replaceState, and authenticated WS events", async () => {
+test("native loopback transport uses binary framing, X-SpaceKernel-Token, replaceState, and authenticated WS events", async () => {
   const fetchCalls = [];
   const mkdirParams = [];
   const wsSockets = [];
@@ -361,7 +361,7 @@ test("native loopback transport uses binary framing, X-Noosalt-Token, replaceSta
   const mockFetch = async (url, init) => {
     fetchCalls.push({ url, init });
     const ct = init.headers["Content-Type"];
-    if (ct === NOOSALT_FRAME_MIME) {
+    if (ct === SPACEKERNEL_FRAME_MIME) {
       const { header, payload } = decodeBinaryRpcFrame(init.body);
       if (header.method === "vfs.write") {
         assert.deepEqual(Array.from(payload), [0, 1, 2, 255]);
@@ -384,7 +384,7 @@ test("native loopback transport uses binary framing, X-Noosalt-Token, replaceSta
         );
         return new Response(replyFrame, {
           status: 200,
-          headers: { "Content-Type": NOOSALT_FRAME_MIME },
+          headers: { "Content-Type": SPACEKERNEL_FRAME_MIME },
         });
       }
     }
@@ -396,7 +396,7 @@ test("native loopback transport uses binary framing, X-Noosalt-Token, replaceSta
       );
       return new Response(replyFrame, {
         status: 200,
-        headers: { "Content-Type": NOOSALT_FRAME_MIME },
+        headers: { "Content-Type": SPACEKERNEL_FRAME_MIME },
       });
     }
     if (parsed.method === "sys.pickFiles") {
@@ -413,7 +413,7 @@ test("native loopback transport uses binary framing, X-Noosalt-Token, replaceSta
       );
       return new Response(replyFrame, {
         status: 200,
-        headers: { "Content-Type": NOOSALT_FRAME_MIME },
+        headers: { "Content-Type": SPACEKERNEL_FRAME_MIME },
       });
     }
     if (parsed.method === "vfs.mkdir") {
@@ -453,10 +453,10 @@ test("native loopback transport uses binary framing, X-Noosalt-Token, replaceSta
 
   const { api, replaceStateCalls } = createMockRuntimeHarness({
     nativeBoot: {
-      rpcUrl: "/_noosalt/rpc",
-      eventsUrl: "ws://localhost:43210/_noosalt/events",
+      rpcUrl: "/_spacekernel/rpc",
+      eventsUrl: "ws://localhost:43210/_spacekernel/events",
       rpcToken: "secret-rpc-token",
-      meta: { pid: 12, appId: "com.noosalt.workbench" },
+      meta: { pid: 12, appId: "sys.workbench" },
     },
     fetchImpl: mockFetch,
     webSocketFactory: (url) => {
@@ -498,8 +498,8 @@ test("native loopback transport uses binary framing, X-Noosalt-Token, replaceSta
   assert.equal(wmEvents[0].pid, 77);
 
   await api.vfs.writeBytes("/space/raw.bin", new Uint8Array([0, 1, 2, 255]));
-  assert.equal(fetchCalls[0].init.headers["X-Noosalt-Token"], "secret-rpc-token");
-  assert.equal(fetchCalls[0].init.headers["Content-Type"], NOOSALT_FRAME_MIME);
+  assert.equal(fetchCalls[0].init.headers["X-SpaceKernel-Token"], "secret-rpc-token");
+  assert.equal(fetchCalls[0].init.headers["Content-Type"], SPACEKERNEL_FRAME_MIME);
 
   const readBack = await api.vfs.readBytes("/space/raw.bin");
   assert.deepEqual(Array.from(readBack), [9, 8, 7]);
@@ -555,10 +555,10 @@ test("Web MessagePort http.stream & http.fetch relay meta/chunks/done, support a
   win.dispatch("message", {
     source: parentWindow,
     data: {
-      type: "noosalt:init",
+      type: "spacekernel:init",
       meta: {
-        appId: "com.noosalt.agent",
-        capabilities: ["com.noosalt.net@1:http"],
+        appId: "sys.agent",
+        capabilities: ["sys.net@1:http"],
       },
     },
     ports: [port],
@@ -680,39 +680,39 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
   const port = createMockPort("srv-web");
   win.dispatch("message", {
     source: parentWindow,
-    data: { type: "noosalt:init", meta: { appId: "com.noosalt.chat" } },
+    data: { type: "spacekernel:init", meta: { appId: "sys.chat" } },
     ports: [port],
   });
   await webApi.ready();
 
-  const c1P = webApi.connect("com.noosalt.domains@1", "^1");
+  const c1P = webApi.connect("sys.domains@1", "^1");
   await Promise.resolve();
   assert.equal(port.sent[0].payload.method, "sys.connect");
   assert.deepEqual(port.sent[0].payload.params, {
-    serviceId: "com.noosalt.domains@1",
+    serviceId: "sys.domains@1",
     versionRange: "^1",
   });
   port.respond({
     id: port.sent[0].payload.id,
     ok: true,
-    result: { connectionId: "srv-1-a", serviceId: "com.noosalt.domains@1" },
+    result: { connectionId: "srv-1-a", serviceId: "sys.domains@1" },
   });
   const c1 = await c1P;
   assert.equal(c1.connectionId, "srv-1-a");
 
-  const c2P = webApi.connect("com.noosalt.pubsub@1");
+  const c2P = webApi.connect("sys.pubsub@1");
   await Promise.resolve();
   port.respond({
     id: port.sent[1].payload.id,
     ok: true,
-    result: { connectionId: "srv-2-b", serviceId: "com.noosalt.pubsub@1" },
+    result: { connectionId: "srv-2-b", serviceId: "sys.pubsub@1" },
   });
   const c2 = await c2P;
   assert.equal(c2.connectionId, "srv-2-b");
 
   const createChildP = c1.call("createChild", {
     label: "dm",
-    appTag: "com.noosalt.chat",
+    appTag: "sys.chat",
     participantUserHexes: ["bb".repeat(32)],
   });
   await Promise.resolve();
@@ -788,7 +788,7 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
   port.respond({
     event: "srv-event",
     connectionId: "srv-2-b",
-    serviceId: "com.noosalt.pubsub@1",
+    serviceId: "sys.pubsub@1",
     data: {
       kind: "ephemeral",
       channel: "chat.typing",
@@ -814,7 +814,7 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
   port.respond({
     event: "srv-event",
     connectionId: "srv-2-b",
-    serviceId: "com.noosalt.pubsub@1",
+    serviceId: "sys.pubsub@1",
     data: { channel: "chat.typing" },
     payload: new Uint8Array([1, 2]),
   });
@@ -824,7 +824,7 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
   const wsSockets = [];
   const mockFetch = async (_url, init) => {
     const ct = init.headers["Content-Type"];
-    if (ct === NOOSALT_FRAME_MIME) {
+    if (ct === SPACEKERNEL_FRAME_MIME) {
       const { header, payload: reqBytes } = decodeBinaryRpcFrame(init.body);
       if (header.method === "publish") {
         assert.equal(header.connectionId, "srv-native-ps");
@@ -856,10 +856,10 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
   };
   const { api: nativeApi } = createMockRuntimeHarness({
     nativeBoot: {
-      rpcUrl: "/_noosalt/rpc",
-      eventsUrl: "ws://localhost:43211/_noosalt/events",
+      rpcUrl: "/_spacekernel/rpc",
+      eventsUrl: "ws://localhost:43211/_spacekernel/events",
       rpcToken: "tok",
-      meta: { pid: 5, appId: "com.noosalt.chat" },
+      meta: { pid: 5, appId: "sys.chat" },
     },
     fetchImpl: mockFetch,
     webSocketFactory: () => {
@@ -869,7 +869,7 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
     },
   });
   await nativeApi.ready();
-  const nc = await nativeApi.connect("com.noosalt.pubsub@1");
+  const nc = await nativeApi.connect("sys.pubsub@1");
   const nativeEvents = [];
   nc.onEvent((e) => nativeEvents.push(e));
   const pubOut = await nc.call("publish", {
@@ -883,7 +883,7 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
     data: JSON.stringify({
       event: "srv-event",
       connectionId: "srv-native-ps",
-      serviceId: "com.noosalt.pubsub@1",
+      serviceId: "sys.pubsub@1",
       data: { kind: "ephemeral", channel: "chat.typing", class: "Presence" },
       payload: [99, 100],
     }),
@@ -941,7 +941,7 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
   const port = createMockPort("stream-web");
   win.dispatch("message", {
     source: parentWindow,
-    data: { type: "noosalt:init", meta: { appId: "com.noosalt.files" } },
+    data: { type: "spacekernel:init", meta: { appId: "sys.files" } },
     ports: [port],
   });
   await webApi.ready();
@@ -1003,14 +1003,14 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
   const seen = [];
   const { api: nativeApi } = createMockRuntimeHarness({
     nativeBoot: {
-      rpcUrl: "/_noosalt/rpc",
-      eventsUrl: "ws://localhost:43212/_noosalt/events",
+      rpcUrl: "/_spacekernel/rpc",
+      eventsUrl: "ws://localhost:43212/_spacekernel/events",
       rpcToken: "tok",
-      meta: { pid: 8, appId: "com.noosalt.chat" },
+      meta: { pid: 8, appId: "sys.chat" },
     },
     fetchImpl: async (_url, init) => {
       const ct = init.headers["Content-Type"];
-      if (ct === NOOSALT_FRAME_MIME) {
+      if (ct === SPACEKERNEL_FRAME_MIME) {
         const { header, payload } = decodeBinaryRpcFrame(init.body);
         seen.push({ method: header.method, binaryKey: header.binaryKey, payload: Array.from(payload) });
         return new Response(
@@ -1123,7 +1123,7 @@ test("stageAttachNonce posts upward MessageChannel to window.parent and wires co
       return { tagName: tag.toUpperCase(), id: "", textContent: "" };
     },
   };
-  const stageApi = installNoosaltRuntime({
+  const stageApi = installSpaceKernelRuntime({
     globalTarget: {},
     win,
     doc,
@@ -1133,14 +1133,14 @@ test("stageAttachNonce posts upward MessageChannel to window.parent and wires co
 
   assert.equal(parentPosted.length, 1);
   assert.deepEqual(parentPosted[0].data, {
-    type: "noosalt:stage-attach",
+    type: "spacekernel:stage-attach",
     attachNonce: "stage-nonce-xyz",
   });
   assert.deepEqual(parentPosted[0].transferables, [port2]);
 
   port1.respond({
-    type: "noosalt:init",
-    meta: { pid: 1, appId: "com.noosalt.workbench" },
+    type: "spacekernel:init",
+    meta: { pid: 1, appId: "sys.workbench" },
   });
   await stageApi.ready();
 
@@ -1235,7 +1235,7 @@ test("formatMemberDisplayParts always appends short fingerprint and members prof
   const port = createMockPort("members-prof");
   win.dispatch("message", {
     source: parentWindow,
-    data: { type: "noosalt:init", meta: { appId: "com.noosalt.members" } },
+    data: { type: "spacekernel:init", meta: { appId: "sys.members" } },
     ports: [port],
   });
   await api.ready();

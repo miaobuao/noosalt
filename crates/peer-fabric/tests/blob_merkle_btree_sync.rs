@@ -211,7 +211,7 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
     let tree_blob = BlobRef::from_tree(dom, root_ref).expect("tree blob");
     let payload = RecordPayloadV1::External(tree_blob.clone());
     let genesis = ObjectGenesisV1 {
-        type_id: TypeId::new("com.noosalt.treefile").expect("type"),
+        type_id: TypeId::new("sys.treefile").expect("type"),
         creator_user: alice_d.user_id(),
         dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dag"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),

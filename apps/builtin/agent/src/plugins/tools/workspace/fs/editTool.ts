@@ -1,6 +1,6 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { arr, obj, opt, str } from "@earendil-works/pi-schema";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import {
   applyFileEdits,
   generateUnifiedDiff,
@@ -14,7 +14,7 @@ import {
   type FsObservationTracker,
 } from "./observationTracker.ts";
 
-export type EditToolVfs = Pick<NoosaltApi["vfs"], "readText" | "writeText">;
+export type EditToolVfs = Pick<SpaceKernelApi["vfs"], "readText" | "writeText">;
 
 export interface EditToolOptions {
   threadId?: string;
@@ -47,7 +47,7 @@ export const EDIT_TOOL_PARAMETERS = obj({
 });
 
 export async function previewEditDiff(
-  vfs: Pick<NoosaltApi["vfs"], "readText">,
+  vfs: Pick<SpaceKernelApi["vfs"], "readText">,
   args: Record<string, unknown>,
 ): Promise<UnifiedDiffResult | undefined> {
   try {

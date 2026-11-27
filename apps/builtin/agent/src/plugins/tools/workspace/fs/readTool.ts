@@ -1,6 +1,6 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import {
   inferMimeType,
   isSupportedVisionImageMime,
@@ -16,7 +16,7 @@ import {
 import { normalizeReadablePath } from "../pathPolicy.ts";
 import type { FsObservationTracker } from "./observationTracker.ts";
 
-export type ReadToolVfs = Pick<NoosaltApi["vfs"], "readText" | "readBytes">;
+export type ReadToolVfs = Pick<SpaceKernelApi["vfs"], "readText" | "readBytes">;
 
 export interface ReadToolOptions {
   threadId?: string;

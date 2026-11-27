@@ -1,9 +1,9 @@
 import {
-  isNoosaltError,
+  isSpaceKernelError,
   type CallOptions,
   type SpaceStatusSummary,
   type VfsFileTip,
-} from "@noosalt/sdk";
+} from "@spacekernel/sdk";
 
 export const WORKBENCH_PREFS_PATH = "/data/workbench-prefs.json";
 const SPACE_HEX_RE = /^[0-9a-f]{64}$/;
@@ -29,10 +29,10 @@ export interface DockPinsPref {
 }
 
 export const DEFAULT_DOCK_PINS: readonly DockPinSpec[] = [
-  { appId: "com.noosalt.files", spaceHex: null },
-  { appId: "com.noosalt.app-store", spaceHex: null },
-  { appId: "com.noosalt.agent", spaceHex: null },
-  { appId: "com.noosalt.settings", spaceHex: null },
+  { appId: "sys.files", spaceHex: null },
+  { appId: "sys.app-store", spaceHex: null },
+  { appId: "sys.agent", spaceHex: null },
+  { appId: "sys.settings", spaceHex: null },
 ];
 
 export interface SpaceAliasEntry {
@@ -78,7 +78,7 @@ function compareCodeUnits(a: string, b: string): number {
 }
 
 function isNotFoundError(err: unknown): boolean {
-  if (isNoosaltError(err, "NotFound")) return true;
+  if (isSpaceKernelError(err, "NotFound")) return true;
   if (err && typeof err === "object" && "code" in err) {
     return (err as { code?: unknown }).code === "NotFound";
   }

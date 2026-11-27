@@ -25,8 +25,8 @@ pub use permission_fs::{
 };
 pub use session::{
     ShellOutput, ShellSession, TerminalCommandRecord, TerminalDimensions, TerminalPollResult,
-    TerminalSession, TerminalSessionStatus, build_noosalt_bash, build_noosalt_bash_with_policy,
-    build_noosalt_bash_with_policy_and_hook,
+    TerminalSession, TerminalSessionStatus, build_space_bash, build_space_bash_with_policy,
+    build_space_bash_with_policy_and_hook,
 };
 
 #[cfg(test)]
@@ -44,10 +44,10 @@ mod tests {
         let sys = Arc::new(
             StaticTreeBackend::from_assets(&[
                 (
-                    "/apps/com.noosalt.demo/package.json",
-                    br#"{"name":"com.noosalt.demo","version":"1.0.0","noosalt":{"schemaVersion":1,"displayName": { "en": "Demo" },"icon":"assets/icon.svg","entry":"index.html"}}"# as &[u8],
+                    "/apps/sys.demo/package.json",
+                    br#"{"name":"sys.demo","version":"1.0.0","spaceApp":{"schemaVersion":1,"displayName": { "en": "Demo" },"icon":"assets/icon.svg","entry":"index.html"}}"# as &[u8],
                 ),
-                ("/apps/com.noosalt.demo/index.html", b"<h1>Demo</h1>" as &[u8]),
+                ("/apps/sys.demo/index.html", b"<h1>Demo</h1>" as &[u8]),
             ])
             .unwrap(),
         );
@@ -105,11 +105,11 @@ cat /space/docs/list.txt /space/docs/out.txt
         let ro_err = sh.execute(None, "echo evil > /ro/docs/hack.txt").await;
         assert_ne!(ro_err.exit_code, 0);
 
-        // `app-copy` allows reverse-DNS, stamps ManagersOnly on /space/apps, and rejects com.noosalt.* or short IDs.
+        // `app-copy` allows reverse-DNS, stamps ManagersOnly on /space/apps, and rejects sys.* or short IDs.
         let cp_ok = sh
             .execute(
                 None,
-                "app-copy /sys/apps/com.noosalt.demo /space/apps/u.alice.demo && cat /space/apps/u.alice.demo/package.json",
+                "app-copy /sys/apps/sys.demo /space/apps/u.alice.demo && cat /space/apps/u.alice.demo/package.json",
             )
             .await;
         assert_eq!(cp_ok.exit_code, 0, "stderr: {}", cp_ok.stderr);
@@ -131,19 +131,13 @@ cat /space/docs/list.txt /space/docs/out.txt
         }
 
         let cp_reserved = sh
-            .execute(
-                None,
-                "app-copy /sys/apps/com.noosalt.demo /space/apps/com.noosalt.evil",
-            )
+            .execute(None, "app-copy /sys/apps/sys.demo /space/apps/sys.evil")
             .await;
         assert_ne!(cp_reserved.exit_code, 0);
-        assert!(cp_reserved.stderr.contains("reserved com.noosalt"));
+        assert!(cp_reserved.stderr.contains("reserved sys/core"));
 
         let cp_short = sh
-            .execute(
-                None,
-                "app-copy /sys/apps/com.noosalt.demo /space/apps/my-app",
-            )
+            .execute(None, "app-copy /sys/apps/sys.demo /space/apps/my-app")
             .await;
         assert_ne!(cp_short.exit_code, 0);
 
@@ -189,10 +183,7 @@ cat /space/docs/list.txt /space/docs/out.txt
         let mut sh = ShellSession::new(Arc::clone(&ns));
 
         let setup = sh
-            .execute(
-                None,
-                "app-copy /sys/apps/com.noosalt.demo /space/apps/u.alice.demo",
-            )
+            .execute(None, "app-copy /sys/apps/sys.demo /space/apps/u.alice.demo")
             .await;
         assert_eq!(setup.exit_code, 0, "stderr: {}", setup.stderr);
 
@@ -263,7 +254,7 @@ cat /space/docs/list.txt /space/docs/out.txt
         let rejected = sh
             .execute(
                 None,
-                "app-copy /sys/apps/com.noosalt.demo /space/apps/u.alice.denied",
+                "app-copy /sys/apps/sys.demo /space/apps/u.alice.denied",
             )
             .await;
         assert_ne!(rejected.exit_code, 0);
@@ -330,10 +321,10 @@ cat /space/docs/list.txt /space/docs/out.txt
         let sys = Arc::new(
             StaticTreeBackend::from_assets(&[
                 (
-                    "/apps/com.noosalt.demo/package.json",
-                    br#"{"name":"com.noosalt.demo","version":"1.0.0","noosalt":{"schemaVersion":1,"displayName": { "en": "Demo" },"icon":"assets/icon.svg","entry":"index.html"}}"# as &[u8],
+                    "/apps/sys.demo/package.json",
+                    br#"{"name":"sys.demo","version":"1.0.0","spaceApp":{"schemaVersion":1,"displayName": { "en": "Demo" },"icon":"assets/icon.svg","entry":"index.html"}}"# as &[u8],
                 ),
-                ("/apps/com.noosalt.demo/index.html", b"<h1>Demo</h1>" as &[u8]),
+                ("/apps/sys.demo/index.html", b"<h1>Demo</h1>" as &[u8]),
             ])
             .unwrap(),
         );
@@ -353,7 +344,7 @@ cat /space/docs/list.txt /space/docs/out.txt
         let denied = sh2
             .execute(
                 None,
-                "app-copy /sys/apps/com.noosalt.demo /space/apps/u.editor.denied",
+                "app-copy /sys/apps/sys.demo /space/apps/u.editor.denied",
             )
             .await;
         assert_ne!(denied.exit_code, 0);
@@ -370,7 +361,7 @@ cat /space/docs/list.txt /space/docs/out.txt
         // Create a real host canary file in temp_dir and prove bashkit cannot see it or
         // any host workspace/proc/shadow file (even though bashkit synthesizes virtual /etc stubs).
         let canary_path = std::env::temp_dir().join(format!(
-            "noosalt-shell-sandbox-canary-{}.txt",
+            "spacekernel-shell-sandbox-canary-{}.txt",
             std::process::id()
         ));
         std::fs::write(&canary_path, "HOST_CANARY_DO_NOT_ESCAPE").unwrap();
@@ -379,7 +370,7 @@ cat /space/docs/list.txt /space/docs/out.txt
             canary_probe.as_str(),
             "cat /etc/shadow",
             "cat /proc/self/environ",
-            "cat /data/projects/noosalt/Cargo.toml",
+            "cat /data/projects/spacekernel/Cargo.toml",
         ] {
             let res = sh.execute(None, probe).await;
             assert_ne!(res.exit_code, 0, "host probe must fail: {probe}");
@@ -402,18 +393,18 @@ cat /space/docs/list.txt /space/docs/out.txt
         // 2. Traversal and write escapes into /ro and /sys must fail closed.
         for escape in [
             "echo pwn > /space/../ro/pwn.txt",
-            "echo pwn > /sys/apps/com.noosalt.demo/index.html",
-            "rm -r /sys/apps/com.noosalt.demo",
+            "echo pwn > /sys/apps/sys.demo/index.html",
+            "rm -r /sys/apps/sys.demo",
             "mkdir /ro/evil_dir",
-            "cp /sys/apps/com.noosalt.demo/index.html /ro/copied.html",
+            "cp /sys/apps/sys.demo/index.html /ro/copied.html",
         ] {
             let res = sh.execute(None, escape).await;
             assert_ne!(res.exit_code, 0, "readonly escape must fail: {escape}");
         }
         // Even `rm -rf` (where POSIX `-f` suppresses non-zero exit codes) must NEVER mutate /sys.
-        let _ = sh.execute(None, "rm -rf /sys/apps/com.noosalt.demo").await;
+        let _ = sh.execute(None, "rm -rf /sys/apps/sys.demo").await;
         assert_eq!(
-            ns.read(&VfsPath::parse("/sys/apps/com.noosalt.demo/index.html").unwrap())
+            ns.read(&VfsPath::parse("/sys/apps/sys.demo/index.html").unwrap())
                 .await
                 .unwrap(),
             b"<h1>Demo</h1>"
@@ -500,7 +491,7 @@ cat /space/docs/list.txt /space/docs/out.txt
             "touch /space/docs/note.txt",
             "chmod 777 /space/docs/note.txt",
             "echo blocked > /tmp/scratch.txt",
-            "app-copy /sys/apps/com.noosalt.demo /space/apps/u.alice.blocked",
+            "app-copy /sys/apps/sys.demo /space/apps/u.alice.blocked",
         ] {
             let res = sh
                 .execute_with_policy(None, cmd, ShellFsPolicy::read_only())

@@ -1,6 +1,6 @@
 /**
  * Remote Streamable-HTTP MCP client powered by `@modelcontextprotocol/client`
- * over `@noosalt/sdk` (`api.http.fetch`), with CSP-safe `@earendil-works/pi-schema`
+ * over `@spacekernel/sdk` (`api.http.fetch`), with CSP-safe `@earendil-works/pi-schema`
  * output validation.
  */
 import { compile as compileJsonSchema, type JsonSchema } from "@earendil-works/pi-schema";
@@ -12,7 +12,7 @@ import {
   type JsonSchemaValidator,
   type jsonSchemaValidator,
 } from "@modelcontextprotocol/client";
-import type { HttpRequest, NoosaltApi } from "@noosalt/sdk";
+import type { HttpRequest, SpaceKernelApi } from "@spacekernel/sdk";
 import type { McpServerProfile } from "../../../config/agentConfigStore.ts";
 
 export interface McpToolAnnotations {
@@ -82,7 +82,7 @@ function buildCustomHeaders(server: McpServerProfile): Record<string, string> {
 }
 
 function createMcpHttpFetch(
-  http: NoosaltApi["http"],
+  http: SpaceKernelApi["http"],
   server: McpServerProfile,
   fallbackSignal?: AbortSignal,
 ): FetchLike {
@@ -135,7 +135,7 @@ function createMcpHttpFetch(
 }
 
 async function withMcpClient<T>(
-  http: NoosaltApi["http"],
+  http: SpaceKernelApi["http"],
   server: McpServerProfile,
   signal: AbortSignal | undefined,
   fn: (client: Client) => Promise<T>,
@@ -148,7 +148,7 @@ async function withMcpClient<T>(
       : {}),
   });
   const client = new Client(
-    { name: "noosalt-agent", version: "1.0.0" },
+    { name: "spacekernel-agent", version: "1.0.0" },
     { jsonSchemaValidator: piSchemaMcpValidator },
   );
   try {
@@ -160,7 +160,7 @@ async function withMcpClient<T>(
 }
 
 export async function mcpListRemoteTools(
-  http: NoosaltApi["http"],
+  http: SpaceKernelApi["http"],
   server: McpServerProfile,
   signal?: AbortSignal,
 ): Promise<McpListToolsResult> {
@@ -212,7 +212,7 @@ export async function mcpListRemoteTools(
 }
 
 export async function mcpCallRemoteTool(
-  http: NoosaltApi["http"],
+  http: SpaceKernelApi["http"],
   server: McpServerProfile,
   toolName: string,
   args: Record<string, unknown>,

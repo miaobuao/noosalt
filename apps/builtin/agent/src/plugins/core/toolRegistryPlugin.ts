@@ -1,7 +1,7 @@
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent, Tool } from "@earendil-works/pi-ai";
 import { toToolDeclaration } from "@earendil-works/pi-ai/utils/transcript";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import type {
   SlashCommandSpec,
   ThreadState,
@@ -82,7 +82,7 @@ function shouldEmitRepeatReminder(streak: number): boolean {
  * and nested `codemode` sandbox invocations.
  */
 export function createToolRegistryPlugin(
-  vfs?: Pick<NoosaltApi["vfs"], "mkdir" | "writeText">,
+  vfs?: Pick<SpaceKernelApi["vfs"], "mkdir" | "writeText">,
 ): Plugin {
   return {
     id: "core:tools",

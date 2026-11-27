@@ -1,6 +1,6 @@
-@layer theme, base, noosalt.base, components, utilities;
+@layer theme, base, spacekernel.base, components, utilities;
 
-@layer noosalt.base {
+@layer spacekernel.base {
 :root {
   color-scheme: light;
   font-size: calc(16px * var(--ui-scale, 1));

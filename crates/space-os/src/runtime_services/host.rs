@@ -3064,7 +3064,7 @@ pub async fn sys_write_save_as_chunk(
         if !caller.has_capability(CAP_INTENT_SAVE_AS) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
-                "permission denied: com.noosalt.intent@1:save_as required",
+                "permission denied: sys.intent@1:save_as required",
             ));
         }
         let entry = streaming.get_save_as(node_id, caller_pid, &session_id)?;

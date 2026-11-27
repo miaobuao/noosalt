@@ -120,7 +120,7 @@ export type PubsubWatchEvent =
 export type BindingScope = "Global" | "Space";
 export type BindingMatchKind = "Contract" | "Extension" | "MimeExact" | "MimeFamily";
 
-export type NoosaltErrorCode =
+export type SpaceKernelErrorCode =
   | "InvalidInput"
   | "NotFound"
   | "AlreadyExists"
@@ -1084,7 +1084,7 @@ export type PubsubServiceConnection = TypedServiceConnection<
   PubsubWatchEvent
 >;
 
-export interface NoosaltServiceConnection {
+export interface SpaceKernelServiceConnection {
   readonly serviceId: string;
   readonly connectionId: string;
   call<T = unknown>(
@@ -1148,7 +1148,7 @@ export type SaveAsContent =
   | { text: string; bytes?: undefined }
   | { bytes: Uint8Array; text?: undefined };
 
-export interface NoosaltApi {
+export interface SpaceKernelApi {
   abiVersion: 1;
   ready: () => Promise<SessionMeta>;
   info: () => SessionMeta;
@@ -1163,12 +1163,12 @@ export interface NoosaltApi {
   onPackagesChange: (fn: (ev: PackagesChangeEvent) => void) => () => void;
   connect: {
     (
-      serviceId: "com.noosalt.domains@1",
+      serviceId: "sys.domains@1",
       versionRange?: string,
       opts?: CallOptions,
     ): Promise<DomainsServiceConnection>;
     (
-      serviceId: "com.noosalt.pubsub@1",
+      serviceId: "sys.pubsub@1",
       versionRange?: string,
       opts?: CallOptions,
     ): Promise<PubsubServiceConnection>;
@@ -1176,7 +1176,7 @@ export interface NoosaltApi {
       serviceId: string,
       versionRange?: string,
       opts?: CallOptions,
-    ): Promise<NoosaltServiceConnection>;
+    ): Promise<SpaceKernelServiceConnection>;
   };
   vfs: {
     stat: (path: string, opts?: CallOptions) => Promise<VfsStat>;

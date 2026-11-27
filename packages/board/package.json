@@ -1,5 +1,5 @@
 {
-  "name": "@noosalt/board",
+  "name": "@spacekernel/board",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -7,12 +7,12 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./adapters/noosalt": "./src/adapters/noosalt.ts",
+    "./adapters/spacekernel": "./src/adapters/spacekernel.ts",
     "./solid": "./src/solid/index.ts",
     "./board.css": "./src/board.css"
   },
   "dependencies": {
-    "@noosalt/sdk": "workspace:*",
+    "@spacekernel/sdk": "workspace:*",
     "solid-js": "1.9.20"
   }
 }

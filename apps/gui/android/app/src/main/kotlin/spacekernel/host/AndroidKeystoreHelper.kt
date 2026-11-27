@@ -1,4 +1,4 @@
-package com.noosalt.app
+package sys.app
 
 import android.content.Context
 import android.os.Build

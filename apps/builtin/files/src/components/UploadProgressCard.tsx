@@ -1,5 +1,5 @@
 import { For, Show, createMemo } from "solid-js";
-import { NsButton, NsIconButton, XIcon, cn } from "@noosalt/ui";
+import { NsButton, NsIconButton, XIcon, cn } from "@spacekernel/ui";
 import type { FilesDict } from "../locales";
 import type {
   FailedUploadTaskItem,

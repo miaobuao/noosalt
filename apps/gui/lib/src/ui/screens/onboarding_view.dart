@@ -261,7 +261,7 @@ class _OnboardingViewState extends State<OnboardingView>
       acceptedTypeGroups: [
         XTypeGroup(
           label: l10n.recoveryCardFileTypeLabel,
-          extensions: const ['noosalt-card', 'card'],
+          extensions: const ['space-card', 'card'],
         ),
       ],
     );

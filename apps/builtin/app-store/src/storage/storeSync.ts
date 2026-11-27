@@ -1,5 +1,5 @@
 import {
-  isNoosaltError,
+  isSpaceKernelError,
   type BindingEntry,
   type BindingMatchKind,
   type CallOptions,
@@ -10,11 +10,11 @@ import {
   type VfsReadChunk,
   type VfsWriteChunkAck,
   type VfsWriteSession,
-} from "@noosalt/sdk";
+} from "@spacekernel/sdk";
 
 export const STORE_SYNC_PATH = "/data/store-sync.json";
-export const PRIVILEGED_SURFACE_WORKBENCH = "com.noosalt.surface.workbench@1";
-export const PRIVILEGED_SURFACE_FILES = "com.noosalt.surface.files@1";
+export const PRIVILEGED_SURFACE_WORKBENCH = "sys.surface.workbench@1";
+export const PRIVILEGED_SURFACE_FILES = "sys.surface.files@1";
 
 const SPACE_HEX_RE = /^[0-9a-f]{64}$/;
 const APP_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,127}$/;
@@ -104,7 +104,7 @@ function compareCodeUnits(a: string, b: string): number {
 }
 
 function hasErrorCode(err: unknown, code: "NotFound" | "AlreadyExists"): boolean {
-  if (isNoosaltError(err, code)) return true;
+  if (isSpaceKernelError(err, code)) return true;
   if (err && typeof err === "object" && "code" in err) {
     return (err as { code?: unknown }).code === code;
   }

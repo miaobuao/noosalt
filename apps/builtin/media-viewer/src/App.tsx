@@ -1,6 +1,6 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
-import { noosalt, type OpenTarget } from "@noosalt/sdk";
-import { useLocale } from "@noosalt/sdk-solid";
+import { spacekernel, type OpenTarget } from "@spacekernel/sdk";
+import { useLocale } from "@spacekernel/sdk-solid";
 import {
   CheckIcon,
   ContrastIcon,
@@ -19,7 +19,7 @@ import {
   VolumeXIcon,
   ZoomInIcon,
   ZoomOutIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import {
   MAX_VIEWER_IMAGE_BYTES,
   MAX_VIEWER_VIDEO_BYTES,
@@ -35,13 +35,13 @@ import {
   type BackdropMode,
   type ExifMetadata,
   type ImageHistogram,
-} from "@noosalt/media-viewer";
+} from "@spacekernel/media-viewer";
 import {
   EmbeddedMediaStage,
   LivePhotoGlyph,
   createLivePhotoController,
   type EmbeddedMediaStageController,
-} from "@noosalt/media-viewer/solid";
+} from "@spacekernel/media-viewer/solid";
 import { MediaInspector } from "./MediaInspector";
 import { getMediaViewerDict } from "./locales";
 
@@ -76,13 +76,13 @@ async function readTargetBytes(
   maxBytes: number,
   signal: AbortSignal,
 ): Promise<{ bytes: Uint8Array; totalSize: number }> {
-  const handleId = await noosalt.vfs.open(path, { signal });
+  const handleId = await spacekernel.vfs.open(path, { signal });
   try {
     const chunks: Uint8Array[] = [];
     let offset = 0;
     let totalSize = 0;
     while (!signal.aborted) {
-      const chunk = await noosalt.vfs.readRange(handleId, offset, READ_CHUNK_SIZE, {
+      const chunk = await spacekernel.vfs.readRange(handleId, offset, READ_CHUNK_SIZE, {
         signal,
       });
       totalSize = chunk.totalSize || offset + chunk.data.byteLength;
@@ -103,7 +103,7 @@ async function readTargetBytes(
     }
     return { bytes: merged, totalSize: totalSize || offset };
   } finally {
-    noosalt.vfs.close(handleId).catch(() => {});
+    spacekernel.vfs.close(handleId).catch(() => {});
   }
 }
 
@@ -174,7 +174,7 @@ export function App() {
     const t = target();
     if (!t) return;
     if (activeBytes) {
-      await noosalt.sys.saveAs(t.name, { bytes: activeBytes }).catch(() => {});
+      await spacekernel.sys.saveAs(t.name, { bytes: activeBytes }).catch(() => {});
       return;
     }
     const { bytes } = await readTargetBytes(
@@ -183,7 +183,7 @@ export function App() {
       new AbortController().signal,
     ).catch(() => ({ bytes: null as Uint8Array | null }));
     if (bytes) {
-      await noosalt.sys.saveAs(t.name, { bytes }).catch(() => {});
+      await spacekernel.sys.saveAs(t.name, { bytes }).catch(() => {});
     }
   }
 
@@ -191,7 +191,7 @@ export function App() {
     const t = target();
     if (!t || !activeMotionBytes) return;
     const outName = suggestMotionVideoFileName(t.name);
-    await noosalt.sys.saveAs(outName, { bytes: activeMotionBytes }).catch(() => {});
+    await spacekernel.sys.saveAs(outName, { bytes: activeMotionBytes }).catch(() => {});
   }
 
   async function setCurrentAsWallpaper() {
@@ -199,7 +199,7 @@ export function App() {
     if (!t || wallpaperBusy()) return;
     setWallpaperBusy(true);
     try {
-      const res = await noosalt.sys.setWallpaper(t.path);
+      const res = await spacekernel.sys.setWallpaper(t.path);
       if (res.status === "applied") {
         setWallpaperApplied(true);
         if (wallpaperAppliedTimer !== null) {
@@ -358,7 +358,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
 
-    const offTarget = noosalt.onOpenTarget((next) => {
+    const offTarget = spacekernel.onOpenTarget((next) => {
       if (next && next.path) {
         void loadTarget(next);
       }
@@ -374,7 +374,7 @@ export function App() {
       revokeActiveMedia();
     });
 
-    void noosalt.ready().then((readyMeta) => {
+    void spacekernel.ready().then((readyMeta) => {
       setSdkReady(true);
       const initial = readyMeta?.launchTarget;
       if (initial && initial.path) {
@@ -386,7 +386,7 @@ export function App() {
   createEffect(() => {
     if (!sdkReady()) return;
     const t = target();
-    void noosalt.window
+    void spacekernel.window
       .setMeta({
         title: t?.name ?? null,
         dirty: false,

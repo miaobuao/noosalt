@@ -5,7 +5,7 @@ import 'host_http_proxy_stub.dart'
     if (dart.library.js_interop) 'host_http_proxy_web.dart' as impl;
 
 /// Generic validated outbound HTTP request used by sandboxed apps that hold
-/// the `com.noosalt.net@1:http` capability.
+/// the `sys.net@1:http` capability.
 class HostHttpRequest {
   final Uri uri;
   final String method;
@@ -157,7 +157,7 @@ HostHttpRequest parseSafeHttpRequest({
     }
     final low = k.toLowerCase();
     if (_kStrippedRequestHeaders.contains(low) ||
-        low.startsWith('x-noosalt-') ||
+        low.startsWith('x-spacekernel-') ||
         low.startsWith('sec-fetch-')) {
       continue;
     }

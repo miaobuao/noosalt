@@ -1,4 +1,4 @@
-import { useLocale } from "@noosalt/sdk-solid";
+import { useLocale } from "@spacekernel/sdk-solid";
 import { en, type AgentMessages } from "./en";
 import { zh } from "./zh";
 

@@ -45,11 +45,11 @@ export interface ComposerExtensionCallbacks {
 }
 
 export const COMPOSER_CLIPBOARD_FRAGMENT_MIME =
-  "application/x-noosalt-composer-fragment+json";
+  "application/x-spacekernel-composer-fragment+json";
 
 const ATTACHMENT_NODE_NAME = "composerAttachment";
 const MENTION_NODE_NAME = "composerMention";
-const INSERTION_ORDER_META = "noosaltComposerInsertionOrder";
+const INSERTION_ORDER_META = "spaceComposerInsertionOrder";
 const CHIP_SELECTION_KEY = new PluginKey<DecorationSet>("composerChipRangeSelection");
 
 let nextInsertionOrder = 0;

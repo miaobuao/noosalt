@@ -722,7 +722,7 @@ pub async fn srv_connect(
                 if !(p.has_capability(CAP_PUBSUB_WATCH) || p.has_capability(CAP_PUBSUB_EPHEMERAL)) {
                     return Err(ClientError::new(
                         ClientErrorCode::PermissionDenied,
-                        "process lacks com.noosalt.pubsub@1 capability",
+                        "process lacks sys.pubsub@1 capability",
                     ));
                 }
                 p
@@ -1171,7 +1171,7 @@ async fn handle_domains_call(
             Ok(ok_json(serde_json::json!({ "domains": items })))
         }
         other => Err(ClientError::not_found(format!(
-            "unknown com.noosalt.domains@1 method '{other}'"
+            "unknown sys.domains@1 method '{other}'"
         ))),
     }
 }
@@ -1617,7 +1617,7 @@ async fn handle_pubsub_call(
             Ok(ok_json(serde_json::json!({ "published": true })))
         }
         other => Err(ClientError::not_found(format!(
-            "unknown com.noosalt.pubsub@1 method '{other}'"
+            "unknown sys.pubsub@1 method '{other}'"
         ))),
     }
 }
@@ -1716,7 +1716,7 @@ mod tests {
                 serde_json::json!({
                     "name": PKG_WORKBENCH,
                     "version": "1.0.0",
-                    "noosalt": {
+                    "spaceApp": {
                         "schemaVersion": 1,
                         "scope": "home",
                         "displayName": { "en": "Workbench" },
@@ -1804,7 +1804,7 @@ mod tests {
                     serde_json::json!({
                         "name": app_id,
                         "version": "1.0.0",
-                        "noosalt": {
+                        "spaceApp": {
                             "schemaVersion": 1,
                             "displayName": { "en": app_id },
                             "icon": "assets/icon.svg",
@@ -2076,7 +2076,7 @@ mod tests {
                 serde_json::json!({
                     "name": PKG_WORKBENCH,
                     "version": "1.0.0",
-                    "noosalt": {
+                    "spaceApp": {
                         "schemaVersion": 1,
                         "scope": "home",
                         "displayName": { "en": "Workbench" },
@@ -2139,7 +2139,7 @@ mod tests {
         let manifest = serde_json::json!({
             "name": app_id,
             "version": "1.0.0",
-            "noosalt": {
+            "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "Wave4DEphem" },
                 "icon": "assets/icon.svg",
@@ -2341,7 +2341,7 @@ mod tests {
                 serde_json::json!({
                     "name": app_watch_id,
                     "version": "1.0.0",
-                    "noosalt": {
+                    "spaceApp": {
                         "schemaVersion": 1,
                         "displayName": { "en": "WatchNoMount" },
                         "icon": "assets/icon.svg",
@@ -2522,7 +2522,7 @@ mod tests {
             serde_json::json!({
                 "name": PKG_WORKBENCH,
                 "version": "1.0.0",
-                "noosalt": {
+                "spaceApp": {
                     "schemaVersion": 1,
                     "scope": "home",
                     "displayName": { "en": "Workbench" },
@@ -2593,7 +2593,7 @@ mod tests {
                     serde_json::json!({
                         "name": app_id,
                         "version": "1.0.0",
-                        "noosalt": {
+                        "spaceApp": {
                             "schemaVersion": 1,
                             "displayName": { "en": app_id },
                             "icon": "assets/icon.svg",

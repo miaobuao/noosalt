@@ -56,7 +56,7 @@ import {
   getMarkdownCodeLanguages,
   type FindQueryState,
   type SearchStats,
-} from "@noosalt/editor-core";
+} from "@spacekernel/editor-core";
 import { Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
 import {
   applyMarkdownFormat,

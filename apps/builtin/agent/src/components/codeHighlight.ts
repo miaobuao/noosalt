@@ -1,6 +1,6 @@
 /**
  * High-performance synchronous code syntax highlighter & Mermaid diagram renderer
- * for `com.noosalt.agent`.
+ * for `sys.agent`.
  *
  * - Syntax highlighting: Shiki v4 (`@shikijs/core` + `@shikijs/engine-javascript`)
  *   with VS Code TextMate grammars, pure JS RegExp engine (zero WASM, zero async
@@ -167,7 +167,7 @@ function encodeMermaidSvgToDataUrl(rawSvg: string): string | null {
 
 /**
  * Synchronously renders a Mermaid diagram to a CSP-safe `data:image/svg+xml` URI
- * themed for Noosalt Light or Dark mode. Returns `null` if the diagram syntax is
+ * themed for Space Kernel Light or Dark mode. Returns `null` if the diagram syntax is
  * incomplete (e.g., mid-stream) or unsupported.
  */
 export function renderMermaidToDataUrl(

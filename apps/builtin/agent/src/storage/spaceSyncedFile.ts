@@ -1,12 +1,12 @@
-import type { NoosaltApi, VfsFileTip } from "@noosalt/sdk";
+import type { SpaceKernelApi, VfsFileTip } from "@spacekernel/sdk";
 
 export type SpaceSyncedVfs = Pick<
-  NoosaltApi["vfs"],
+  SpaceKernelApi["vfs"],
   "mkdir" | "readText" | "writeText" | "readTips" | "readVersionText" | "mergeWrite"
 >;
 
 export interface ReadMergedSpaceFileOptions<T> {
-  vfs: Pick<NoosaltApi["vfs"], "readText" | "readTips" | "readVersionText" | "mergeWrite">;
+  vfs: Pick<SpaceKernelApi["vfs"], "readText" | "readTips" | "readVersionText" | "mergeWrite">;
   path: string;
   useTips: boolean;
   parse: (raw: string) => T;

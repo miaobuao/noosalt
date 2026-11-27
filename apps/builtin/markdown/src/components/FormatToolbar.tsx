@@ -1,5 +1,5 @@
 import { Show } from "solid-js";
-import { cn } from "@noosalt/ui";
+import { cn } from "@spacekernel/ui";
 import type { MarkdownFormatAction } from "../editor/formatting";
 import type { MarkdownDict } from "../locales";
 

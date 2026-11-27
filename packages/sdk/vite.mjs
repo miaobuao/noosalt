@@ -23,35 +23,35 @@ function defaultWorkspaceAliases() {
   const packagesDir = path.join(workspaceRoot, "packages");
   if (!fs.existsSync(packagesDir)) return {};
   return {
-    "@noosalt/board/board.css": path.join(packagesDir, "board/src/board.css"),
-    "@noosalt/board/adapters/noosalt": path.join(
+    "@spacekernel/board/board.css": path.join(packagesDir, "board/src/board.css"),
+    "@spacekernel/board/adapters/spacekernel": path.join(
       packagesDir,
-      "board/src/adapters/noosalt.ts",
+      "board/src/adapters/spacekernel.ts",
     ),
-    "@noosalt/board/solid": path.join(packagesDir, "board/src/solid/index.ts"),
-    "@noosalt/board": path.join(packagesDir, "board/src/index.ts"),
-    "@noosalt/editor-core": path.join(packagesDir, "editor-core/src/index.ts"),
-    "@noosalt/sdk": path.join(packagesDir, "sdk/src/index.ts"),
-    "@noosalt/sdk-solid": path.join(packagesDir, "sdk-solid/src/index.ts"),
-    "@noosalt/ui/tailwind.css": path.join(packagesDir, "ui/src/tailwind.css"),
-    "@noosalt/ui": path.join(packagesDir, "ui/src/index.ts"),
+    "@spacekernel/board/solid": path.join(packagesDir, "board/src/solid/index.ts"),
+    "@spacekernel/board": path.join(packagesDir, "board/src/index.ts"),
+    "@spacekernel/editor-core": path.join(packagesDir, "editor-core/src/index.ts"),
+    "@spacekernel/sdk": path.join(packagesDir, "sdk/src/index.ts"),
+    "@spacekernel/sdk-solid": path.join(packagesDir, "sdk-solid/src/index.ts"),
+    "@spacekernel/ui/tailwind.css": path.join(packagesDir, "ui/src/tailwind.css"),
+    "@spacekernel/ui": path.join(packagesDir, "ui/src/index.ts"),
   };
 }
 
-export function noosaltAppBundlePlugin({ appRoot, outDir, rawPkg }) {
+export function spaceAppBundlePlugin({ appRoot, outDir, rawPkg }) {
   return {
-    name: "noosalt-app-bundle",
+    name: "spacekernel-app-bundle",
     closeBundle() {
       const appId = String(rawPkg.name || "").trim();
-      if (!rawPkg.noosalt || rawPkg.noosalt.schemaVersion !== 1) {
+      if (!rawPkg.spaceApp || rawPkg.spaceApp.schemaVersion !== 1) {
         throw new Error(
-          `${appId || appRoot}: package.json missing noosalt.schemaVersion === 1`,
+          `${appId || appRoot}: package.json missing spaceApp.schemaVersion === 1`,
         );
       }
       const distPkg = {
         name: rawPkg.name,
         version: rawPkg.version,
-        noosalt: rawPkg.noosalt,
+        spaceApp: rawPkg.spaceApp,
       };
       fs.writeFileSync(
         path.join(outDir, "package.json"),
@@ -92,7 +92,7 @@ export function noosaltAppBundlePlugin({ appRoot, outDir, rawPkg }) {
   };
 }
 
-export function defineNoosaltAppConfig(options = {}) {
+export function defineSpaceAppConfig(options = {}) {
   const appRoot = options.root ? path.resolve(options.root) : process.cwd();
   const rawPkg = JSON.parse(
     fs.readFileSync(path.join(appRoot, "package.json"), "utf8"),
@@ -120,7 +120,7 @@ export function defineNoosaltAppConfig(options = {}) {
     plugins: [
       tailwindcss(),
       solidPlugin(),
-      noosaltAppBundlePlugin({ appRoot, outDir, rawPkg }),
+      spaceAppBundlePlugin({ appRoot, outDir, rawPkg }),
       ...(options.plugins ?? []),
     ],
     resolve: {

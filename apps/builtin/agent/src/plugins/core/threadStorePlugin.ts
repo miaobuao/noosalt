@@ -1,5 +1,5 @@
 import type { Tool } from "@earendil-works/pi-ai";
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import type {
   ActiveThreadRunStatus,
   AgentThinkingLevel,
@@ -34,7 +34,7 @@ import { generateUuid } from "../../utils/id.ts";
 export { generateUuid } from "../../utils/id.ts";
 
 export type SessionVfs = Pick<
-  NoosaltApi["vfs"],
+  SpaceKernelApi["vfs"],
   "mkdir" | "readdir" | "readText" | "writeText" | "remove" | "readTips" | "readVersionText" | "mergeWrite"
 >;
 

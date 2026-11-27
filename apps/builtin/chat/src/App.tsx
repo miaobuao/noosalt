@@ -12,14 +12,14 @@ import type {
   BoardBackground,
   BoardLabels,
   BoardSyncAdapter,
-} from "@noosalt/board";
-import { createNoosaltBoardAdapter } from "@noosalt/board/adapters/noosalt";
-import { BoardPreviewCard } from "@noosalt/board/solid";
+} from "@spacekernel/board";
+import { createSpaceKernelBoardAdapter } from "@spacekernel/board/adapters/spacekernel";
+import { BoardPreviewCard } from "@spacekernel/board/solid";
 import {
   extensionForImageMime,
   isImageFileName,
   probeImageDimensions,
-} from "@noosalt/media-viewer";
+} from "@spacekernel/media-viewer";
 import {
   AttachmentPreviewModal,
   type AttachmentPreviewLabels,
@@ -29,16 +29,16 @@ import {
   SRV_DOMAINS,
   SRV_PUBSUB,
   formatMemberDisplayParts,
-  noosalt,
+  spacekernel,
   type DomainsServiceConnection,
   type MemberInfo,
   type PickedFilePayload,
   type PubsubServiceConnection,
   type PubsubServiceEvent,
   type SpaceStatusSummary,
-} from "@noosalt/sdk";
-import { useLocale, useNoosaltEnv } from "@noosalt/sdk-solid";
-import { EmptyState, PromptModal } from "@noosalt/ui";
+} from "@spacekernel/sdk";
+import { useLocale, useSpaceKernelEnv } from "@spacekernel/sdk-solid";
+import { EmptyState, PromptModal } from "@spacekernel/ui";
 import {
   DEFAULT_MESSAGE_PAGE_LIMIT,
   MAX_MESSAGE_PAGE_LIMIT,
@@ -129,7 +129,7 @@ interface ActiveBoardModalState {
 }
 
 const LazyBoardModal = lazy(() =>
-  import("@noosalt/board/solid").then((m) => ({ default: m.BoardModal })),
+  import("@spacekernel/board/solid").then((m) => ({ default: m.BoardModal })),
 );
 
 const textEncoder = new TextEncoder();
@@ -138,7 +138,7 @@ const DRAFT_SAVE_DEBOUNCE_MS = 250;
 
 export function App() {
   const locale = useLocale();
-  const env = useNoosaltEnv();
+  const env = useSpaceKernelEnv();
   const dict = createMemo(() => getChatDict(locale()));
 
   const [spaces, setSpaces] = createSignal<SpaceStatusSummary[]>([]);
@@ -394,7 +394,7 @@ export function App() {
           caption,
           loadBytes: (signal, maxBytes) =>
             streamReadAttachmentBytes(
-              noosalt.vfs,
+              spacekernel.vfs,
               { path: attPath, conversationRootPath: convRoot, maxBytes },
               { signal },
             ),
@@ -498,8 +498,8 @@ export function App() {
     };
     enqueueVfsOp(`c:${conversationId}`, () =>
       snapshot.text.length === 0 && snapshot.attachment.kind === "none"
-        ? deleteComposerDraft(noosalt.vfs, conversationId)
-        : saveComposerDraft(noosalt.vfs, conversationId, snapshot),
+        ? deleteComposerDraft(spacekernel.vfs, conversationId)
+        : saveComposerDraft(spacekernel.vfs, conversationId, snapshot),
     ).catch(() => {});
   }
 
@@ -566,14 +566,14 @@ export function App() {
   function persistFailedDraftNow(draft: FailedOutgoingDraft): Promise<void> {
     locallyTouchedFailedIds.add(draft.clientMessageId);
     return enqueueVfsOp(`f:${draft.clientMessageId}`, () =>
-      saveFailedDraft(noosalt.vfs, draft),
+      saveFailedDraft(spacekernel.vfs, draft),
     );
   }
 
   function removePersistedFailedDraftNow(clientMessageId: string): Promise<void> {
     locallyTouchedFailedIds.add(clientMessageId);
     return enqueueVfsOp(`f:${clientMessageId}`, () =>
-      deleteFailedDraft(noosalt.vfs, clientMessageId),
+      deleteFailedDraft(spacekernel.vfs, clientMessageId),
     );
   }
 
@@ -624,7 +624,7 @@ export function App() {
       messageId: latest.messageId,
     });
     writeConversationReadReceipt(
-      noosalt.vfs,
+      spacekernel.vfs,
       conv,
       selfHex(),
       latest.messageId,
@@ -648,15 +648,15 @@ export function App() {
       opts?.limitOverride ?? limitByConv()[conversationId],
     );
     const [list, receiptRes] = await Promise.all([
-      listConversationMessages(noosalt.vfs, conv, limit, selfHex()),
+      listConversationMessages(spacekernel.vfs, conv, limit, selfHex()),
       isPrivate
-        ? readConversationReceipts(noosalt.vfs, conv).catch(() => null)
+        ? readConversationReceipts(spacekernel.vfs, conv).catch(() => null)
         : Promise.resolve(null),
     ]);
     if (disposed) return;
     const items = sortMessagesChronologically(Array.isArray(list) ? list : []);
     const reactionEvents = await listReactionsForMessages(
-      noosalt.vfs,
+      spacekernel.vfs,
       conv,
       items,
     ).catch(() => [] as ConversationReactionEvent[]);
@@ -777,7 +777,7 @@ export function App() {
       return;
     }
     try {
-      const memberList = await noosalt.members
+      const memberList = await spacekernel.members
         .list({ spaceHex: spHex })
         .catch(() => [] as MemberInfo[]);
       if (disposed) return;
@@ -785,7 +785,7 @@ export function App() {
       setMembers(safeMembers);
 
       const items = await listAllConversations({
-        vfs: noosalt.vfs,
+        vfs: spacekernel.vfs,
         domainsConn,
         spaceHex: spHex,
         canWriteSpace: canWriteActiveSpace(),
@@ -938,7 +938,7 @@ export function App() {
     setCreateModal({ kind: "channel", busy: true });
     try {
       const created = await createSpaceChannel({
-        vfs: noosalt.vfs,
+        vfs: spacekernel.vfs,
         spaceHex: activeSpaceHex(),
         rawTitle,
         members: members(),
@@ -974,7 +974,7 @@ export function App() {
     setCreateModal({ kind: "dm", busy: true });
     try {
       const created = await createPrivateConversation({
-        vfs: noosalt.vfs,
+        vfs: spacekernel.vfs,
         domainsConn,
         spaceHex: activeSpaceHex(),
         kind: "Dm",
@@ -1026,7 +1026,7 @@ export function App() {
     try {
       const cleanTitle = modal.title.trim();
       const created = await createPrivateConversation({
-        vfs: noosalt.vfs,
+        vfs: spacekernel.vfs,
         domainsConn,
         spaceHex: activeSpaceHex(),
         kind: "PrivateGroup",
@@ -1070,7 +1070,7 @@ export function App() {
         src: loadedHint?.originalUrl,
         loadBytes: (signal, maxBytes) =>
           streamReadAttachmentBytes(
-            noosalt.vfs,
+            spacekernel.vfs,
             { path: attPath, conversationRootPath: convRoot, maxBytes },
             { signal },
           ),
@@ -1144,7 +1144,7 @@ export function App() {
     const conv = activeConv();
     if (!conv) return;
     try {
-      const picked = await noosalt.sys.pickFiles();
+      const picked = await spacekernel.sys.pickFiles();
       const first = Array.isArray(picked) ? picked[0] : undefined;
       if (!first) return;
       setConversationDraft(
@@ -1274,7 +1274,7 @@ export function App() {
 
     try {
       const committed = await upsertConversationReaction(
-        noosalt.vfs,
+        spacekernel.vfs,
         conv,
         {
           targetMessage,
@@ -1333,7 +1333,7 @@ export function App() {
             )
           : undefined;
         const uploaded = await streamUploadAttachment(
-          noosalt.vfs,
+          spacekernel.vfs,
           conv.rootPath,
           clientMessageId,
           attachment,
@@ -1342,7 +1342,7 @@ export function App() {
         attachmentRefs = [uploaded];
       }
       const message = await appendConversationMessage(
-        noosalt.vfs,
+        spacekernel.vfs,
         conv,
         {
           clientMessageId,
@@ -1427,7 +1427,7 @@ export function App() {
     try {
       await enqueueVfsOp(`c:${conv.conversationId}`, () =>
         enqueueVfsOp(`f:${clientMessageId}`, () =>
-          commitOutgoingSendIntent(noosalt.vfs, outgoingIntent),
+          commitOutgoingSendIntent(spacekernel.vfs, outgoingIntent),
         ),
       );
     } catch (err) {
@@ -1476,8 +1476,8 @@ export function App() {
     board: BoardMessageContent,
     onMutated?: () => void,
   ): BoardSyncAdapter {
-    return createNoosaltBoardAdapter({
-      vfs: noosalt.vfs,
+    return createSpaceKernelBoardAdapter({
+      vfs: spacekernel.vfs,
       bundleDir: board.bundlePath,
       pubsub: pubsubConn,
       channel: `chat.board.${board.boardId}`,
@@ -1524,7 +1524,7 @@ export function App() {
       const boardId = generateBoardId();
       const clientMessageId = generateClientMessageId();
       const message = await appendConversationMessage(
-        noosalt.vfs,
+        spacekernel.vfs,
         conv,
         {
           clientMessageId,
@@ -1566,8 +1566,8 @@ export function App() {
   ) {
     try {
       await streamSaveAttachment(
-        noosalt.vfs,
-        noosalt.sys,
+        spacekernel.vfs,
+        spacekernel.sys,
         {
           path,
           fileName,
@@ -1602,10 +1602,10 @@ export function App() {
 
   onMount(() => {
     let offPubsubEvent: (() => void) | null = null;
-    const offSpace = noosalt.onSpaceChange(() => {
+    const offSpace = spacekernel.onSpaceChange(() => {
       scheduleRefresh();
     });
-    const offSpacesList = noosalt.spaces.subscribe((nextSpaces) => {
+    const offSpacesList = spacekernel.spaces.subscribe((nextSpaces) => {
       setSpaces(nextSpaces);
       const cur = selectedSpaceHex().trim().toLowerCase();
       if (!cur || !nextSpaces.some((s) => s.spaceHex.toLowerCase() === cur)) {
@@ -1667,19 +1667,19 @@ export function App() {
     document.addEventListener("click", handleDocumentClick);
     document.addEventListener("keydown", handleDocumentKeyDown);
 
-    noosalt
+    spacekernel
       .ready()
       .then(async () => {
         if (disposed) return;
         vfsReady = true;
         const [dConn, pConn, persisted, spaceList] = await Promise.all([
-          noosalt.connect(SRV_DOMAINS, "1"),
-          noosalt.connect(SRV_PUBSUB, "1"),
-          loadAllPersistedDrafts(noosalt.vfs).catch(() => ({
+          spacekernel.connect(SRV_DOMAINS, "1"),
+          spacekernel.connect(SRV_PUBSUB, "1"),
+          loadAllPersistedDrafts(spacekernel.vfs).catch(() => ({
             composerByConv: {},
             failedDrafts: [],
           })),
-          noosalt.spaces.list().catch(() => [] as SpaceStatusSummary[]),
+          spacekernel.spaces.list().catch(() => [] as SpaceStatusSummary[]),
         ]);
         if (disposed) {
           dConn.close().catch(() => {});
@@ -2346,7 +2346,7 @@ export function App() {
                                                     initialMeta={att.imageMeta}
                                                     loadBytes={(signal) =>
                                                       streamReadAttachmentBytes(
-                                                        noosalt.vfs,
+                                                        spacekernel.vfs,
                                                         {
                                                           path: att.path,
                                                           conversationRootPath:
@@ -2381,7 +2381,7 @@ export function App() {
                                                 initialMeta={att.audioMeta}
                                                 loadBytes={() =>
                                                   streamReadAttachmentBytes(
-                                                    noosalt.vfs,
+                                                    spacekernel.vfs,
                                                     {
                                                       path: att.path,
                                                       conversationRootPath:
@@ -3204,7 +3204,7 @@ export function App() {
         onClose={() => setPreviewState(null)}
         onDownload={(item) => {
           if (item.inlineBytes) {
-            noosalt.sys
+            spacekernel.sys
               .saveAs(item.name, { bytes: item.inlineBytes })
               .catch(() => {});
             return;
@@ -3224,7 +3224,7 @@ export function App() {
               isDark={env().isDark}
               labels={boardLabels()}
               onExportPng={async (bytes, suggestedName) => {
-                await noosalt.sys.saveAs(suggestedName, { bytes });
+                await spacekernel.sys.saveAs(suggestedName, { bytes });
               }}
               onClose={closeBoardModal}
             />

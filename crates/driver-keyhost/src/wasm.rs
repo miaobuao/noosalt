@@ -27,12 +27,12 @@ use zeroize::Zeroizing;
 
 use crate::generate_master_key;
 
-const DB_PREFIX: &str = "noosalt-keyhost-v1:";
+const DB_PREFIX: &str = "spacekernel-keyhost-v1:";
 const STORE_KEK: &str = "wrapping_keys";
 const STORE_SEALED: &str = "sealed_master_keys";
 const KEK_KEY_ID: &str = "kek-v1";
 const MASTER_KEY_ID: &str = "master-v1";
-const AAD_DOMAIN: &[u8] = b"noosalt-web-master-key-v1";
+const AAD_DOMAIN: &[u8] = b"spacekernel-web-master-key-v1";
 const GCM_IV_LEN: usize = 12;
 
 /// Proof-carrying wrapper around a `SubtleCrypto` `CryptoKey` verified to be non-extractable

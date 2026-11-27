@@ -1,4 +1,4 @@
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import { QueryClient } from "@tanstack/solid-query";
 import {
   deleteMcpServer,
@@ -57,7 +57,7 @@ export interface ConfigService {
 }
 
 export function createConfigPlugin(
-  api: Pick<NoosaltApi, "vfs" | "http">,
+  api: Pick<SpaceKernelApi, "vfs" | "http">,
   opts?: {
     onChange?: () => void;
     initialHasHomeMount?: boolean;

@@ -88,7 +88,7 @@ function createMultiTipMemoryVfs() {
     async mkdir(path) {
       if (dirs.has(path)) {
         const err = new Error("AlreadyExists");
-        err.name = "NoosaltError";
+        err.name = "SpaceKernelError";
         err.code = "AlreadyExists";
         throw err;
       }

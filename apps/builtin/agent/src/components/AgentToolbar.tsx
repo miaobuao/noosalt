@@ -20,7 +20,7 @@ import {
   SearchIcon,
   ShieldIcon,
   SlidersIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type { AgentStateContext } from "../state/useAgentState";
 import { ThreadList } from "./ThreadList";
 

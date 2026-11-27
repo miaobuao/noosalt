@@ -1,4 +1,4 @@
-import type { NoosaltApi } from "@noosalt/sdk";
+import type { SpaceKernelApi } from "@spacekernel/sdk";
 import type { Plugin } from "../../../kernel/kernel.ts";
 import { TOKENS } from "../../../kernel/tokens.ts";
 import {
@@ -16,7 +16,7 @@ export interface SkillsService {
 const MAX_SKILLS_SECTION_BYTES = 6 * 1024;
 
 export function createSkillsPlugin(
-  vfs: Pick<NoosaltApi["vfs"], "readdir" | "readText">,
+  vfs: Pick<SpaceKernelApi["vfs"], "readdir" | "readText">,
   opts?: { onUpdate?: () => void },
 ): Plugin {
   return {

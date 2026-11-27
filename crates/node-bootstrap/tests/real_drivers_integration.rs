@@ -46,7 +46,7 @@ impl TempDirGuard {
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("noosalt-driver-test-{prefix}-{pid}-{n}"));
+        let path = std::env::temp_dir().join(format!("spacekernel-driver-test-{prefix}-{pid}-{n}"));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
@@ -441,7 +441,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
     // 2. Write a 96 KiB compressible file (> 64 KiB -> External(BlobRef) with Zstd chunk compression)
     //    on Alice and sync + fetch blobs over REAL QUIC `PeerLink` to Bob!
     let ns_alice = alice.os.open_process_namespace(all_vfs_caps());
-    let big_doc: Vec<u8> = b"Noosalt real QUIC iroh-driver streaming payload! "
+    let big_doc: Vec<u8> = b"SpaceKernel real QUIC iroh-driver streaming payload! "
         .iter()
         .copied()
         .cycle()

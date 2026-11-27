@@ -1,6 +1,6 @@
 import { Show } from "solid-js";
-import { formatMemberDisplayParts, type MemberInfo } from "@noosalt/sdk";
-import { CheckIcon, CopyIcon, EditIcon, NsIconButton } from "@noosalt/ui";
+import { formatMemberDisplayParts, type MemberInfo } from "@spacekernel/sdk";
+import { CheckIcon, CopyIcon, EditIcon, NsIconButton } from "@spacekernel/ui";
 import type { MembersDict } from "../locales";
 
 function formatHexGroups(hex: string): string {

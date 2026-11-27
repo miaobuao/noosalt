@@ -6,7 +6,7 @@
 #endif
 
 #include "flutter/generated_plugin_registrant.h"
-#include "noosalt_webview_plugin.h"
+#include "spacekernel_webview_plugin.h"
 
 struct _MyApplication {
   GtkApplication parent_instance;
@@ -106,7 +106,7 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
-  noosalt_webview_plugin_register(FL_PLUGIN_REGISTRY(view), overlay_fixed);
+  spacekernel_webview_plugin_register(FL_PLUGIN_REGISTRY(view), overlay_fixed);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }

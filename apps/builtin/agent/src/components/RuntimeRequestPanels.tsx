@@ -11,7 +11,7 @@ import {
   NsCollapsibleTrigger,
   SparklesIcon,
   XIcon,
-} from "@noosalt/ui";
+} from "@spacekernel/ui";
 import type {
   PlanApprovalRequestPayload,
   PlanApprovalRequestRecord,

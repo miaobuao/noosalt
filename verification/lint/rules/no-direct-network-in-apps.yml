@@ -1,7 +1,7 @@
 id: no-direct-network-in-apps-ts
 language: TypeScript
 severity: error
-message: Apps must communicate strictly through @noosalt/sdk, never direct fetch/WebSocket/XMLHttpRequest.
+message: Apps must communicate strictly through @spacekernel/sdk, never direct fetch/WebSocket/XMLHttpRequest.
 files:
   - apps/builtin/*/src/**
 rule:
@@ -13,7 +13,7 @@ rule:
 id: no-direct-network-in-apps-tsx
 language: Tsx
 severity: error
-message: Apps must communicate strictly through @noosalt/sdk, never direct fetch/WebSocket/XMLHttpRequest.
+message: Apps must communicate strictly through @spacekernel/sdk, never direct fetch/WebSocket/XMLHttpRequest.
 files:
   - apps/builtin/*/src/**
 rule:

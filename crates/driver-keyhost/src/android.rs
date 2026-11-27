@@ -23,7 +23,7 @@ const MAX_SEALED_BLOB_LEN: usize = 4096;
 const ANDROID_GCM_IV_LEN: usize = 12;
 const ANDROID_GCM_TAG_LEN: usize = 16;
 const BLOB_MAGIC: &[u8; 5] = b"NSAK1";
-const AAD_PREFIX: &[u8] = b"noosalt-android-keyport-v1:";
+const AAD_PREFIX: &[u8] = b"spacekernel-android-keyport-v1:";
 
 struct AndroidGcmSealed {
     iv: [u8; ANDROID_GCM_IV_LEN],
@@ -109,7 +109,10 @@ impl AndroidKeystoreKeyPort {
     }
 
     fn alias(&self) -> String {
-        format!("noosalt.master_key.v1.{}", self.installation_id.as_str())
+        format!(
+            "spacekernel.master_key.v1.{}",
+            self.installation_id.as_str()
+        )
     }
 
     fn aad(&self) -> Vec<u8> {
@@ -164,7 +167,7 @@ impl AndroidKeystoreKeyPort {
         let sealed = jni_encrypt(self.runtime, &self.alias(), &self.aad(), key.as_ref())?;
         let blob = encode_sealed_blob(&sealed)?;
         let staging_name = format!(
-            ".noosalt-android-keyport-v1.pending.{}",
+            ".spacekernel-android-keyport-v1.pending.{}",
             crate::random_staging_suffix()?
         );
 

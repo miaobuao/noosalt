@@ -1,10 +1,10 @@
 {
-  "name": "com.noosalt.markdown",
+  "name": "sys.markdown",
   "version": "0.1.0",
   "description": "Obsidian-inspired Markdown editor with Live Preview, Code Mode, and Reading view",
   "private": true,
   "type": "module",
-  "noosalt": {
+  "spaceApp": {
     "schemaVersion": 1,
     "displayName": {
       "en": "Markdown",
@@ -25,7 +25,7 @@
         "launchType": "specified",
         "capabilities": [
           {
-            "id": "com.noosalt.intent@1:save_as"
+            "id": "sys.intent@1:save_as"
           }
         ],
         "triggers": [
@@ -61,10 +61,10 @@
     "@codemirror/view": "6.43.15",
     "@lezer/common": "1.5.6",
     "@lezer/markdown": "1.8.1",
-    "@noosalt/editor-core": "workspace:*",
-    "@noosalt/sdk": "workspace:*",
-    "@noosalt/sdk-solid": "workspace:*",
-    "@noosalt/ui": "workspace:*",
+    "@spacekernel/editor-core": "workspace:*",
+    "@spacekernel/sdk": "workspace:*",
+    "@spacekernel/sdk-solid": "workspace:*",
+    "@spacekernel/ui": "workspace:*",
     "solid-js": "1.9.20"
   },
   "scripts": {
