@@ -23,6 +23,8 @@ class _RegressionFakeGateway implements ClientGateway {
   ClientPreferencesDto preferences = const ClientPreferencesDto(
     themeMode: ClientThemeModeDto.system,
     locale: ClientLocaleDto.system,
+    uiScaleMode: ClientUiScaleModeDto.auto,
+    uiScalePct: 100,
   );
 
   int spawnDesktopCalls = 0;
@@ -206,14 +208,71 @@ void main() {
   group('design_tokens & LocalOriginServer authoritative HTTP CSP', () {
     test('renderDesignTokensCss filters unsafe CSS token keys and values', () {
       final css = renderDesignTokensCss({
-        '--ns-primary': '#112233',
-        '--ns-evil': 'red; } body { display:none',
+        '--ui-primary': '#112233',
+        '--ui-scale': '1.20',
+        '--ui-evil': 'red; } body { display:none',
+        '--ns-legacy': '#ff0000',
         'background': 'url(http://evil.test)',
       }, isDark: true);
       expect(css, contains('color-scheme: dark;'));
-      expect(css, contains('--ns-primary: #112233;'));
-      expect(css, isNot(contains('--ns-evil')));
+      expect(css, contains('font-size: calc(16px * var(--ui-scale, 1));'));
+      expect(css, contains('--ui-primary: #112233;'));
+      expect(css, contains('--ui-scale: 1.20;'));
+      expect(css, isNot(contains('--ui-evil')));
+      expect(css, isNot(contains('--ns-legacy')));
       expect(css, isNot(contains('evil.test')));
+    });
+
+    test('computeAdaptiveUiScale and resolveEffectiveUiScale follow desktop ergonomics', () {
+      expect(computeAdaptiveUiScale(const Size(390, 844)), 1.0);
+      expect(computeAdaptiveUiScale(const Size(768, 900)), 1.0);
+      expect(computeAdaptiveUiScale(const Size(1440, 900)), 1.0);
+      expect(computeAdaptiveUiScale(const Size(1600, 960)), 1.0);
+      // Limiting axis protects ultra-wide short strips & narrow tall panes.
+      expect(computeAdaptiveUiScale(const Size(3840, 900)), 1.0);
+      expect(computeAdaptiveUiScale(const Size(1200, 2160)), 1.0);
+
+      final qhd = computeAdaptiveUiScale(const Size(2560, 1440));
+      expect(qhd, greaterThanOrEqualTo(1.18));
+      expect(qhd, lessThanOrEqualTo(1.24));
+
+      final uhd = computeAdaptiveUiScale(const Size(3840, 2160));
+      expect(uhd, greaterThanOrEqualTo(1.38));
+      expect(uhd, lessThanOrEqualTo(1.45));
+
+      // Auto ignores manualPct; manual ignores viewport size and clamps bounds.
+      expect(
+        resolveEffectiveUiScale(
+          mode: ClientUiScaleModeDto.auto,
+          manualPct: 150,
+          viewportSize: const Size(1440, 900),
+        ),
+        1.0,
+      );
+      expect(
+        resolveEffectiveUiScale(
+          mode: ClientUiScaleModeDto.manual,
+          manualPct: 125,
+          viewportSize: const Size(3840, 2160),
+        ),
+        1.25,
+      );
+      expect(
+        resolveEffectiveUiScale(
+          mode: ClientUiScaleModeDto.manual,
+          manualPct: 50,
+          viewportSize: const Size(1440, 900),
+        ),
+        0.75,
+      );
+      expect(
+        resolveEffectiveUiScale(
+          mode: ClientUiScaleModeDto.manual,
+          manualPct: 220,
+          viewportSize: const Size(1440, 900),
+        ),
+        1.60,
+      );
     });
 
     test(
@@ -242,7 +301,7 @@ void main() {
           process: proc,
           role: const ChildOriginRole(desktopPort: 41000),
           sdkJsBytes: Uint8List.fromList(utf8.encode('/* sdk */')),
-          tokens: const {'--ns-ink': '#000000'},
+          tokens: const {'--ui-ink': '#000000'},
           isDark: false,
           sessionMetaBuilder: () => const {'abiVersion': 1},
           onRpc: (_, _, _, {connectionId}) async => null,
@@ -518,6 +577,8 @@ void main() {
           const ClientPreferencesDto(
             themeMode: ClientThemeModeDto.dark,
             locale: ClientLocaleDto.zhCn,
+            uiScaleMode: ClientUiScaleModeDto.auto,
+            uiScalePct: 100,
           ),
         );
 
@@ -525,6 +586,8 @@ void main() {
           const ClientPreferencesDto(
             themeMode: ClientThemeModeDto.dark,
             locale: ClientLocaleDto.system,
+            uiScaleMode: ClientUiScaleModeDto.auto,
+            uiScalePct: 100,
           ),
         );
 
@@ -535,6 +598,8 @@ void main() {
           const ClientPreferencesDto(
             themeMode: ClientThemeModeDto.dark,
             locale: ClientLocaleDto.zhCn,
+            uiScaleMode: ClientUiScaleModeDto.auto,
+            uiScalePct: 100,
           ),
         );
         expect(recordedWrites.length, 2);
@@ -543,6 +608,8 @@ void main() {
           const ClientPreferencesDto(
             themeMode: ClientThemeModeDto.dark,
             locale: ClientLocaleDto.zhCn,
+            uiScaleMode: ClientUiScaleModeDto.auto,
+            uiScalePct: 100,
           ),
         );
 

@@ -127,6 +127,8 @@ class _MultiAccountFakeGateway implements ClientGateway {
   ClientPreferencesDto preferences = const ClientPreferencesDto(
     themeMode: ClientThemeModeDto.system,
     locale: ClientLocaleDto.system,
+    uiScaleMode: ClientUiScaleModeDto.auto,
+    uiScalePct: 100,
   );
   final List<ClientPreferencesDto> preferenceUpdates = [];
   final Map<String, String> pairingBundleUserMap;
@@ -990,6 +992,8 @@ void main() {
         const ClientPreferencesDto(
           themeMode: ClientThemeModeDto.dark,
           locale: ClientLocaleDto.zhCn,
+          uiScaleMode: ClientUiScaleModeDto.auto,
+          uiScalePct: 100,
         ),
       );
       expect(controller.themeMode, ThemeMode.dark);

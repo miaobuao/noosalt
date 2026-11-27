@@ -183,7 +183,7 @@ class _StubUiDelegate implements HostUiDelegate {
   final List<String> openedSecurityActions = [];
 
   @override
-  Future<void> openSecurityAction(String action) async {
+  Future<void> openSecurityAction(String action, {String? spaceHex}) async {
     openedSecurityActions.add(action);
   }
 }
@@ -252,6 +252,8 @@ class _RpcTestGateway implements ClientGateway {
     preferences: const ClientPreferencesDto(
       themeMode: ClientThemeModeDto.system,
       locale: ClientLocaleDto.system,
+      uiScaleMode: ClientUiScaleModeDto.auto,
+      uiScalePct: 100,
     ),
   );
 
@@ -954,7 +956,7 @@ void main() {
       final desktopProc = gateway.makeDesktopProc();
       dispatcher.registerDesktop(desktopProc);
       dispatcher.updateDesignState(
-        tokens: const {'--ns-primary': '#3366ff'},
+        tokens: const {'--ui-primary': '#3366ff'},
         env: const {'locale': 'en', 'isDark': false},
         isDark: false,
       );
@@ -1904,7 +1906,7 @@ void main() {
       final desktopProc = gateway.makeDesktopProc();
       dispatcher.registerDesktop(desktopProc);
       dispatcher.updateDesignState(
-        tokens: const {'--ns-primary': '#3366ff'},
+        tokens: const {'--ui-primary': '#3366ff'},
         env: const {'locale': 'en', 'isDark': true},
         isDark: true,
       );
@@ -2075,7 +2077,7 @@ void main() {
       final desktopProc = gateway.makeDesktopProc();
       dispatcher.registerDesktop(desktopProc);
       dispatcher.updateDesignState(
-        tokens: const {'--ns-primary': '#3366ff'},
+        tokens: const {'--ui-primary': '#3366ff'},
         env: const {'locale': 'en', 'isDark': false},
         isDark: false,
       );

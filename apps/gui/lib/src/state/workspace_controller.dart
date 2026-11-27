@@ -75,6 +75,8 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
   ClientPreferencesDto _preferences = const ClientPreferencesDto(
     themeMode: ClientThemeModeDto.system,
     locale: ClientLocaleDto.system,
+    uiScaleMode: ClientUiScaleModeDto.auto,
+    uiScalePct: 100,
   );
   int _prefsEpoch = 0;
   Future<void> _prefsWriteQueue = Future<void>.value();
@@ -103,6 +105,10 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
   String? get activeAccountId => _activeAccountId;
 
   ClientPreferencesDto get preferences => _preferences;
+
+  ClientUiScaleModeDto get uiScaleMode => _preferences.uiScaleMode;
+
+  int get uiScalePct => _preferences.uiScalePct;
 
   ThemeMode get themeMode => switch (_preferences.themeMode) {
         ClientThemeModeDto.system => ThemeMode.system,
@@ -234,17 +240,7 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
   int get pendingPairingsCount =>
       activeAccount?.pendingApproverPairingsCount ?? 0;
 
-  WorkspaceRoutePath get currentRoutePath {
-    final session = activeAccount;
-    if ((initializing || !isOnboarded) && session?.pendingRoute != null) {
-      return session!.pendingRoute!;
-    }
-    final space = selectedSpace;
-    if (space == null) {
-      return const WorkspaceRootRoute();
-    }
-    return WorkspaceSpaceRoute(space.spaceHex);
-  }
+  WorkspaceRoutePath get currentRoutePath => const WorkspaceRootRoute();
 
   void _safeNotify() {
     if (!_disposed) {

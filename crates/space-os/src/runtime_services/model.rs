@@ -854,10 +854,34 @@ pub enum ClientLocale {
     ZhCn,
 }
 
+pub const MIN_UI_SCALE_PCT: u16 = 75;
+pub const MAX_UI_SCALE_PCT: u16 = 160;
+pub const DEFAULT_UI_SCALE_PCT: u16 = 100;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ClientUiScaleMode {
+    #[default]
+    Auto,
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClientPreferences {
     pub theme_mode: ClientThemeMode,
     pub locale: ClientLocale,
+    pub ui_scale_mode: ClientUiScaleMode,
+    pub ui_scale_pct: u16,
+}
+
+impl Default for ClientPreferences {
+    fn default() -> Self {
+        Self {
+            theme_mode: ClientThemeMode::default(),
+            locale: ClientLocale::default(),
+            ui_scale_mode: ClientUiScaleMode::Auto,
+            ui_scale_pct: DEFAULT_UI_SCALE_PCT,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

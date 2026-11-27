@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
-const double kPaneHeaderHeight = 52.0;
+const double kPaneHeaderHeight = 44.0;
 const Color kSeedColor = Color(0xFF2563EB);
 
 const List<String> kMonoFontFallback = [
@@ -58,7 +58,9 @@ ThemeData buildExpressiveTheme(Brightness brightness) {
           outline: const Color(0xFF8A91A0),
           outlineVariant: const Color(0xFFE4E7EE),
         );
-  const shapePill = StadiumBorder();
+  final controlShape = RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(10),
+  );
 
   return ThemeData(
     useMaterial3: true,
@@ -82,38 +84,39 @@ ThemeData buildExpressiveTheme(Brightness brightness) {
       color: cs.surfaceContainerLow,
       elevation: 0,
       margin: EdgeInsets.zero,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        minimumSize: const Size(76, 40),
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
-        shape: shapePill,
-        textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+        minimumSize: const Size(72, 36),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        shape: controlShape,
+        textStyle: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
       ),
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
-        minimumSize: const Size(76, 40),
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
-        shape: shapePill,
+        minimumSize: const Size(72, 36),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        shape: controlShape,
         side: BorderSide(color: cs.outlineVariant),
-        textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+        textStyle: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
       ),
     ),
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(
-        minimumSize: const Size(56, 36),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-        shape: shapePill,
-        textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+        minimumSize: const Size(52, 34),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        shape: controlShape,
+        textStyle: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
       ),
     ),
     iconButtonTheme: IconButtonThemeData(
       style: IconButton.styleFrom(
-        minimumSize: const Size(40, 40),
+        minimumSize: const Size(34, 34),
         padding: EdgeInsets.zero,
-        iconSize: 19,
+        iconSize: 18,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       ),
     ),
@@ -121,10 +124,11 @@ ThemeData buildExpressiveTheme(Brightness brightness) {
       style: ButtonStyle(
         visualDensity: VisualDensity.compact,
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        minimumSize: const WidgetStatePropertyAll(Size(0, 36)),
+        minimumSize: const WidgetStatePropertyAll(Size(0, 34)),
         padding: const WidgetStatePropertyAll(
           EdgeInsets.symmetric(horizontal: 12),
         ),
+        shape: WidgetStatePropertyAll(controlShape),
         side: WidgetStatePropertyAll(
           BorderSide(color: cs.outlineVariant.withValues(alpha: 0.7)),
         ),
@@ -135,25 +139,25 @@ ThemeData buildExpressiveTheme(Brightness brightness) {
     ),
     dialogTheme: DialogThemeData(
       backgroundColor: cs.surfaceContainerHigh,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
       elevation: 4,
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: cs.surfaceContainerHighest.withValues(alpha: 0.55),
       isDense: true,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
       border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(10),
         borderSide: BorderSide.none,
       ),
       enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(10),
         borderSide: BorderSide.none,
       ),
       focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(14),
-        borderSide: BorderSide(color: cs.primary, width: 2),
+        borderRadius: BorderRadius.circular(10),
+        borderSide: BorderSide(color: cs.primary, width: 1.5),
       ),
     ),
   );

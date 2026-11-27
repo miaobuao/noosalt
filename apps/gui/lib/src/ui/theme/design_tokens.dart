@@ -1,8 +1,55 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
 import '../../rust/api/dto.dart';
 import 'app_theme.dart';
+
+const int kMinUiScalePct = 75;
+const int kMaxUiScalePct = 160;
+const int kDefaultUiScalePct = 100;
+const double kAdaptiveBaseWidth = 1600.0;
+const double kAdaptiveBaseHeight = 960.0;
+const double kMaxAdaptiveUiScale = 1.45;
+
+/// Computes an ergonomic UI scale factor from the host viewport size (in CSS
+/// logical pixels) using the limiting axis against a 1600×960 desktop baseline.
+///
+/// - Phone, tablet, half-screen, and <=1600×960 laptops stay strictly at 1.00.
+/// - Wide/tall 2K & 4K monitors scale smoothly via a sub-linear power curve so
+///   text & controls stay physically legible without losing desktop workspace.
+/// - Ultra-wide short strips or narrow tall panes stay at 1.00 because the
+///   shorter axis limits scaling.
+double computeAdaptiveUiScale(Size viewportSize) {
+  final width = viewportSize.width;
+  final height = viewportSize.height;
+  if (!width.isFinite || !height.isFinite || width <= 0 || height <= 0) {
+    return 1.0;
+  }
+  final effectiveRatio = math.min(
+    width / kAdaptiveBaseWidth,
+    height / kAdaptiveBaseHeight,
+  );
+  if (effectiveRatio <= 1.0) {
+    return 1.0;
+  }
+  final raw = 1.0 + 0.34 * math.pow(effectiveRatio - 1.0, 0.78).toDouble();
+  final clamped = raw.clamp(1.0, kMaxAdaptiveUiScale);
+  return (clamped * 100).round() / 100.0;
+}
+
+double resolveEffectiveUiScale({
+  required ClientUiScaleModeDto mode,
+  required int manualPct,
+  required Size viewportSize,
+}) {
+  if (mode == ClientUiScaleModeDto.auto) {
+    return computeAdaptiveUiScale(viewportSize);
+  }
+  final clampedPct = manualPct.clamp(kMinUiScalePct, kMaxUiScalePct);
+  return clampedPct / 100.0;
+}
 
 String _colorToCss(Color color) {
   final argb = color.toARGB32().toRadixString(16).padLeft(8, '0');
@@ -32,86 +79,102 @@ String _roleWire(MemberRoleDto? role) {
 bool _canWriteRole(MemberRoleDto? role) =>
     role != null && role != MemberRoleDto.viewer;
 
-Map<String, String> buildDesignTokens(BuildContext context) {
+String _scaleModeWire(ClientUiScaleModeDto mode) => switch (mode) {
+  ClientUiScaleModeDto.auto => 'auto',
+  ClientUiScaleModeDto.manual => 'manual',
+};
+
+Map<String, String> buildDesignTokens(
+  BuildContext context, {
+  double uiScale = 1.0,
+}) {
   final theme = Theme.of(context);
   final cs = theme.colorScheme;
   final isDark = theme.brightness == Brightness.dark;
   final coarse = _isCoarsePointer(defaultTargetPlatform);
+  final clampedScale = uiScale.isFinite
+      ? uiScale.clamp(kMinUiScalePct / 100.0, kMaxUiScalePct / 100.0)
+      : 1.0;
 
   return <String, String>{
-    '--ns-bg': _colorToCss(cs.surfaceContainer),
-    '--ns-surface': _colorToCss(cs.surface),
-    '--ns-surface-low': _colorToCss(cs.surfaceContainerLow),
-    '--ns-surface-container': _colorToCss(cs.surfaceContainer),
-    '--ns-surface-high': _colorToCss(cs.surfaceContainerHigh),
-    '--ns-surface-highest': _colorToCss(cs.surfaceContainerHighest),
-    '--ns-surface-recessed': isDark ? '#0f1016' : '#f1f2f7',
-    '--ns-surface-elevated': isDark ? '#1e202b' : '#ffffff',
-    '--ns-surface-floating': isDark ? '#242736' : '#ffffff',
-    '--ns-highlight-top': isDark
+    '--ui-bg': _colorToCss(cs.surfaceContainer),
+    '--ui-surface': _colorToCss(cs.surface),
+    '--ui-surface-low': _colorToCss(cs.surfaceContainerLow),
+    '--ui-surface-container': _colorToCss(cs.surfaceContainer),
+    '--ui-surface-high': _colorToCss(cs.surfaceContainerHigh),
+    '--ui-surface-highest': _colorToCss(cs.surfaceContainerHighest),
+    '--ui-surface-recessed': isDark ? '#0f1016' : '#f1f2f7',
+    '--ui-surface-elevated': isDark ? '#1e202b' : '#ffffff',
+    '--ui-surface-floating': isDark ? '#242736' : '#ffffff',
+    '--ui-highlight-top': isDark
         ? 'inset 0 1px 0 rgba(255, 255, 255, 0.08)'
         : 'inset 0 1px 0 rgba(255, 255, 255, 0.92)',
-    '--ns-shadow-inset': isDark
+    '--ui-shadow-inset': isDark
         ? 'inset 0 1px 2px rgba(0, 0, 0, 0.45)'
         : 'inset 0 1px 2px rgba(15, 23, 42, 0.07)',
-    '--ns-shadow-xs': isDark
+    '--ui-shadow-xs': isDark
         ? '0 1px 2px rgba(0, 0, 0, 0.38)'
         : '0 1px 2px rgba(15, 23, 42, 0.06)',
-    '--ns-shadow-sm': isDark
+    '--ui-shadow-sm': isDark
         ? '0 1px 2px rgba(0, 0, 0, 0.45), 0 4px 12px -2px rgba(0, 0, 0, 0.42)'
         : '0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 12px -2px rgba(15, 23, 42, 0.07)',
-    '--ns-shadow-md': isDark
+    '--ui-shadow-md': isDark
         ? '0 2px 6px rgba(0, 0, 0, 0.50), 0 10px 28px -6px rgba(0, 0, 0, 0.62)'
         : '0 2px 6px -1px rgba(15, 23, 42, 0.06), 0 10px 28px -6px rgba(15, 23, 42, 0.12)',
-    '--ns-shadow-lg': isDark
+    '--ui-shadow-lg': isDark
         ? '0 8px 22px -6px rgba(0, 0, 0, 0.65), 0 24px 60px -12px rgba(0, 0, 0, 0.78)'
         : '0 8px 20px -6px rgba(15, 23, 42, 0.10), 0 24px 60px -12px rgba(15, 23, 42, 0.22)',
-    '--ns-ink': _colorToCss(cs.onSurface),
-    '--ns-muted': _colorToCss(cs.onSurfaceVariant),
-    '--ns-primary': _colorToCss(cs.primary),
-    '--ns-on-primary': _colorToCss(cs.onPrimary),
-    '--ns-primary-container': _colorToCss(cs.primaryContainer),
-    '--ns-on-primary-container': _colorToCss(cs.onPrimaryContainer),
-    '--ns-secondary-container': _colorToCss(cs.secondaryContainer),
-    '--ns-on-secondary-container': _colorToCss(cs.onSecondaryContainer),
-    '--ns-tertiary-container': _colorToCss(cs.tertiaryContainer),
-    '--ns-on-tertiary-container': _colorToCss(cs.onTertiaryContainer),
-    '--ns-error': _colorToCss(cs.error),
-    '--ns-on-error': _colorToCss(cs.onError),
-    '--ns-error-container': _colorToCss(cs.errorContainer),
-    '--ns-on-error-container': _colorToCss(cs.onErrorContainer),
-    '--ns-success': _colorToCss(emeraldAccent(cs)),
-    '--ns-outline': _colorToCss(cs.outline),
-    '--ns-outline-variant': _colorToCss(cs.outlineVariant),
-    '--ns-border': _rgbaToCss(cs.outlineVariant, isDark ? 0.55 : 0.45),
-    '--ns-scrim': isDark ? 'rgba(0, 0, 0, 0.56)' : 'rgba(12, 14, 24, 0.36)',
-    '--ns-font-sans':
+    '--ui-ink': _colorToCss(cs.onSurface),
+    '--ui-muted': _colorToCss(cs.onSurfaceVariant),
+    '--ui-primary': _colorToCss(cs.primary),
+    '--ui-on-primary': _colorToCss(cs.onPrimary),
+    '--ui-primary-container': _colorToCss(cs.primaryContainer),
+    '--ui-on-primary-container': _colorToCss(cs.onPrimaryContainer),
+    '--ui-secondary-container': _colorToCss(cs.secondaryContainer),
+    '--ui-on-secondary-container': _colorToCss(cs.onSecondaryContainer),
+    '--ui-tertiary-container': _colorToCss(cs.tertiaryContainer),
+    '--ui-on-tertiary-container': _colorToCss(cs.onTertiaryContainer),
+    '--ui-error': _colorToCss(cs.error),
+    '--ui-on-error': _colorToCss(cs.onError),
+    '--ui-error-container': _colorToCss(cs.errorContainer),
+    '--ui-on-error-container': _colorToCss(cs.onErrorContainer),
+    '--ui-success': _colorToCss(emeraldAccent(cs)),
+    '--ui-outline': _colorToCss(cs.outline),
+    '--ui-outline-variant': _colorToCss(cs.outlineVariant),
+    '--ui-border': _rgbaToCss(cs.outlineVariant, isDark ? 0.55 : 0.48),
+    '--ui-scrim': isDark ? 'rgba(0, 0, 0, 0.56)' : 'rgba(12, 14, 24, 0.36)',
+    '--ui-font-sans':
         '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif',
-    '--ns-font-mono':
+    '--ui-font-mono':
         '"JetBrains Mono", "SF Mono", Menlo, Consolas, monospace',
-    '--ns-text-xs': '11px',
-    '--ns-text-sm': '12.5px',
-    '--ns-text-md': '14px',
-    '--ns-text-lg': '16px',
-    '--ns-text-xl': '18px',
-    '--ns-radius-xs': '8px',
-    '--ns-radius-sm': '12px',
-    '--ns-radius-md': '16px',
-    '--ns-radius-lg': '22px',
-    '--ns-radius-xl': '28px',
-    '--ns-radius-pill': '999px',
-    '--ns-space-1': '4px',
-    '--ns-space-2': '8px',
-    '--ns-space-3': '12px',
-    '--ns-space-4': '16px',
-    '--ns-space-5': '20px',
-    '--ns-space-6': '24px',
-    '--ns-bar-height': '52px',
-    '--ns-touch-min': coarse ? '44px' : '36px',
-    '--ns-ease-standard': 'cubic-bezier(0.2, 0.0, 0.0, 1.0)',
-    '--ns-ease-emphasized': 'cubic-bezier(0.05, 0.7, 0.1, 1.0)',
-    '--ns-duration-fast': '140ms',
-    '--ns-duration-medium': '240ms',
+    '--ui-scale': clampedScale.toStringAsFixed(2),
+    '--ui-text-xs': '0.6875rem',
+    '--ui-text-sm': '0.8125rem',
+    '--ui-text-md': '0.875rem',
+    '--ui-text-lg': '1rem',
+    '--ui-text-xl': '1.125rem',
+    '--ui-radius-xs': '0.375rem',
+    '--ui-radius-sm': '0.5rem',
+    '--ui-radius-md': '0.75rem',
+    '--ui-radius-lg': '1rem',
+    '--ui-radius-xl': '1.25rem',
+    '--ui-radius-pill': '999px',
+    '--ui-control-radius': coarse ? '999px' : '0.5rem',
+    '--ui-space-1': '0.25rem',
+    '--ui-space-2': '0.5rem',
+    '--ui-space-3': '0.75rem',
+    '--ui-space-4': '1rem',
+    '--ui-space-5': '1.25rem',
+    '--ui-space-6': '1.5rem',
+    '--ui-bar-height': coarse ? '3rem' : '2.75rem',
+    '--ui-touch-min': coarse ? '2.75rem' : '2rem',
+    '--ui-stage-narrow': '45rem',
+    '--ui-stage-medium': '57.5rem',
+    '--ui-stage-wide': '80rem',
+    '--ui-ease-standard': 'cubic-bezier(0.2, 0.0, 0.0, 1.0)',
+    '--ui-ease-emphasized': 'cubic-bezier(0.05, 0.7, 0.1, 1.0)',
+    '--ui-duration-fast': '140ms',
+    '--ui-duration-medium': '240ms',
   };
 }
 
@@ -119,18 +182,34 @@ Map<String, Object?> buildAppEnv(
   BuildContext context, {
   required SpaceSummaryDto space,
   String? userHex,
+  ClientUiScaleModeDto uiScaleMode = ClientUiScaleModeDto.auto,
+  int uiScalePct = kDefaultUiScalePct,
+  double? effectiveUiScale,
 }) {
   final theme = Theme.of(context);
   final locale = Localizations.localeOf(context).languageCode;
   final isDark = theme.brightness == Brightness.dark;
   final coarse = _isCoarsePointer(defaultTargetPlatform);
-  final compactHost = MediaQuery.sizeOf(context).width < 640;
+  final viewportSize = MediaQuery.sizeOf(context);
+  final compactHost = viewportSize.width < 640;
+  final scale =
+      effectiveUiScale ??
+      resolveEffectiveUiScale(
+        mode: uiScaleMode,
+        manualPct: uiScalePct,
+        viewportSize: viewportSize,
+      );
 
   return <String, Object?>{
     'locale': locale,
     'isDark': isDark,
     'pointer': coarse ? 'coarse' : 'fine',
     'compactHost': compactHost,
+    'uiScale': scale,
+    'uiScaleMode': _scaleModeWire(uiScaleMode),
+    'uiScalePct': uiScalePct.clamp(kMinUiScalePct, kMaxUiScalePct),
+    'viewportWidth': viewportSize.width.round(),
+    'viewportHeight': viewportSize.height.round(),
     'spaceHex': space.spaceHex,
     'spaceName': space.name,
     'spaceRole': _roleWire(space.role),
@@ -146,11 +225,23 @@ Map<String, Object?> buildStandaloneAppEnv(
   SpaceSummaryDto? activeSpace,
   List<SpaceSummaryDto> availableSpaces = const [],
   String? userHex,
+  ClientUiScaleModeDto uiScaleMode = ClientUiScaleModeDto.auto,
+  int uiScalePct = kDefaultUiScalePct,
+  double? effectiveUiScale,
 }) {
   final theme = Theme.of(context);
   final locale = Localizations.localeOf(context).languageCode;
   final isDark = theme.brightness == Brightness.dark;
   final coarse = _isCoarsePointer(defaultTargetPlatform);
+  final viewportSize = MediaQuery.sizeOf(context);
+  final compactHost = viewportSize.width < 640;
+  final scale =
+      effectiveUiScale ??
+      resolveEffectiveUiScale(
+        mode: uiScaleMode,
+        manualPct: uiScalePct,
+        viewportSize: viewportSize,
+      );
 
   Map<String, Object?> encodeSpace(SpaceSummaryDto s) => <String, Object?>{
     'spaceHex': s.spaceHex,
@@ -164,6 +255,12 @@ Map<String, Object?> buildStandaloneAppEnv(
     'locale': locale,
     'isDark': isDark,
     'pointer': coarse ? 'coarse' : 'fine',
+    'compactHost': compactHost,
+    'uiScale': scale,
+    'uiScaleMode': _scaleModeWire(uiScaleMode),
+    'uiScalePct': uiScalePct.clamp(kMinUiScalePct, kMaxUiScalePct),
+    'viewportWidth': viewportSize.width.round(),
+    'viewportHeight': viewportSize.height.round(),
     'spaceHex': activeSpace?.spaceHex ?? '',
     'spaceName': activeSpace?.name ?? '',
     'spaceRole': activeSpace != null ? _roleWire(activeSpace.role) : 'Viewer',
@@ -179,7 +276,7 @@ Map<String, Object?> buildStandaloneAppEnv(
   };
 }
 
-final RegExp _safeTokenKeyRe = RegExp(r'^--ns-[a-z0-9-]+$');
+final RegExp _safeTokenKeyRe = RegExp(r'^--ui-[a-z0-9-]+$');
 final RegExp _unsafeCssValueRe = RegExp(r'[;{}<>]');
 
 String renderDesignTokensCss(
@@ -188,7 +285,8 @@ String renderDesignTokensCss(
 }) {
   final buf = StringBuffer()
     ..writeln(':root {')
-    ..writeln('  color-scheme: ${isDark ? "dark" : "light"};');
+    ..writeln('  color-scheme: ${isDark ? "dark" : "light"};')
+    ..writeln('  font-size: calc(16px * var(--ui-scale, 1));');
   for (final entry in tokens.entries) {
     if (_safeTokenKeyRe.hasMatch(entry.key) &&
         entry.value.isNotEmpty &&
