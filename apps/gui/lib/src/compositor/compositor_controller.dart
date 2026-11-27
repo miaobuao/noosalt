@@ -51,6 +51,24 @@ class CompositorRpcError implements Exception {
   String toString() => '$code: $message';
 }
 
+class _WindowMeta {
+  final String? title;
+  final String? subtitle;
+  final bool dirty;
+
+  const _WindowMeta({this.title, this.subtitle, this.dirty = false});
+
+  @override
+  bool operator ==(Object other) =>
+      other is _WindowMeta &&
+      other.title == title &&
+      other.subtitle == subtitle &&
+      other.dirty == dirty;
+
+  @override
+  int get hashCode => Object.hash(title, subtitle, dirty);
+}
+
 /// Platform-agnostic compositor control-plane orchestrator.
 ///
 /// Enforces strict layering:
@@ -79,6 +97,7 @@ class CompositorController {
       <String, HostSpaceSummary>{};
   final Map<String, Map<String, Object?>> _initialTargetBySurfaceId =
       <String, Map<String, Object?>>{};
+  final Map<String, _WindowMeta> _windowMetaBySurfaceId = <String, _WindowMeta>{};
 
   double _viewportWidth = 1280;
   double _viewportHeight = 800;
@@ -356,6 +375,10 @@ class CompositorController {
     if (ev.domainId.isNotEmpty) {
       _domainIdBySurfaceId[surfaceId] = ev.domainId;
     }
+    if (ev.launchTarget != null) {
+      _initialTargetBySurfaceId[surfaceId] = ev.launchTarget!;
+      _windowMetaBySurfaceId.remove(surfaceId);
+    }
     state.registerSurface(surfaceId, state: SurfaceLifecycleState.running);
 
     if (isNew) {
@@ -398,6 +421,9 @@ class CompositorController {
           'lifecycle': <String, Object?>{'state': 'Running', 'pid': proc.pid},
           'suspendable': false,
           'activeTarget': ev.launchTarget,
+          'windowTitle': _windowMetaBySurfaceId[surfaceId]?.title,
+          'windowSubtitle': _windowMetaBySurfaceId[surfaceId]?.subtitle,
+          'windowDirty': _windowMetaBySurfaceId[surfaceId]?.dirty ?? false,
           'launchOrigin': <String, Object?>{
             'kind': 'derived_open',
             'sourceSurfaceId': ?sourceSurfaceId,
@@ -718,6 +744,10 @@ class CompositorController {
         }
         return null;
 
+      case 'window.setMeta':
+        _handleWindowSetMeta(callerPid, params);
+        return null;
+
       case 'media.startAudioCapture':
         _ensureProcessCapability(callerPid, 'com.noosalt.media@1:microphone');
         return backend.startAudioCapture(pid: callerPid);
@@ -776,6 +806,65 @@ class CompositorController {
         'capability $capability is required',
       );
     }
+  }
+
+  static String? _sanitizeWindowText(Object? raw, {int maxLen = 160}) {
+    if (raw == null) return null;
+    final cleaned = raw
+        .toString()
+        .replaceAll(RegExp(r'[\x00-\x1F\x7F]+'), ' ')
+        .trim();
+    if (cleaned.isEmpty) return null;
+    if (cleaned.length <= maxLen) return cleaned;
+    return cleaned.substring(0, maxLen);
+  }
+
+  void _handleWindowSetMeta(int callerPid, Map<String, dynamic> params) {
+    final surfaceId = _surfaceIdByPid[callerPid];
+    if (surfaceId == null || surfaceId == 'workbench') {
+      return;
+    }
+    final instanceId = _instanceIdBySurfaceId[surfaceId];
+    if (instanceId == null || instanceId.isEmpty) {
+      return;
+    }
+    final prev = _windowMetaBySurfaceId[surfaceId] ?? const _WindowMeta();
+    final nextTitle = params.containsKey('title')
+        ? _sanitizeWindowText(params['title'])
+        : prev.title;
+    final nextSubtitle = params.containsKey('subtitle')
+        ? _sanitizeWindowText(params['subtitle'])
+        : prev.subtitle;
+    final nextDirty = params.containsKey('dirty')
+        ? params['dirty'] == true
+        : prev.dirty;
+    final next = _WindowMeta(
+      title: nextTitle,
+      subtitle: nextSubtitle,
+      dirty: nextDirty,
+    );
+    if (next == prev) {
+      return;
+    }
+    if (next.title == null && next.subtitle == null && !next.dirty) {
+      _windowMetaBySurfaceId.remove(surfaceId);
+    } else {
+      _windowMetaBySurfaceId[surfaceId] = next;
+    }
+    final wb = _workbenchProc;
+    if (wb == null || _disposed) return;
+    _wmSeq += 1;
+    backend.pushProcessEvent(wb.pid, 'wm-instance-event', <String, Object?>{
+      'payload': <String, Object?>{
+        'kind': 'instance_meta_changed',
+        'seq': _wmSeq,
+        'instanceId': instanceId,
+        'surfaceId': surfaceId,
+        'windowTitle': next.title,
+        'windowSubtitle': next.subtitle,
+        'windowDirty': next.dirty,
+      },
+    });
   }
 
   Map<String, Object?> _handleCommitFrame(Map<String, dynamic> params) {
@@ -981,7 +1070,10 @@ class CompositorController {
       'role': 'window',
       'lifecycle': <String, Object?>{'state': 'Running', 'pid': proc.pid},
       'suspendable': false,
-      'activeTarget': null,
+      'activeTarget': _initialTargetBySurfaceId[res.surfaceId],
+      'windowTitle': _windowMetaBySurfaceId[res.surfaceId]?.title,
+      'windowSubtitle': _windowMetaBySurfaceId[res.surfaceId]?.subtitle,
+      'windowDirty': _windowMetaBySurfaceId[res.surfaceId]?.dirty ?? false,
     };
 
     _wmSeq += 1;
@@ -1069,6 +1161,9 @@ class CompositorController {
           'lifecycle': lifecycle,
           'suspendable': m['suspendable'] == true,
           'activeTarget': _initialTargetBySurfaceId[surfaceId],
+          'windowTitle': _windowMetaBySurfaceId[surfaceId]?.title,
+          'windowSubtitle': _windowMetaBySurfaceId[surfaceId]?.subtitle,
+          'windowDirty': _windowMetaBySurfaceId[surfaceId]?.dirty ?? false,
         });
       }
     }
@@ -1103,6 +1198,8 @@ class CompositorController {
     if (surfaceId != null) {
       _instanceIdBySurfaceId.remove(surfaceId);
       _domainIdBySurfaceId.remove(surfaceId);
+      _initialTargetBySurfaceId.remove(surfaceId);
+      _windowMetaBySurfaceId.remove(surfaceId);
       final pid = _pidBySurfaceId.remove(surfaceId);
       if (pid != null) {
         _processesByPid.remove(pid);
@@ -1155,6 +1252,9 @@ class CompositorController {
         'lifecycle': <String, Object?>{'state': 'Running', 'pid': proc.pid},
         'suspendable': false,
         'activeTarget': _initialTargetBySurfaceId[surfaceId],
+        'windowTitle': _windowMetaBySurfaceId[surfaceId]?.title,
+        'windowSubtitle': _windowMetaBySurfaceId[surfaceId]?.subtitle,
+        'windowDirty': _windowMetaBySurfaceId[surfaceId]?.dirty ?? false,
       };
     }
     // Dormant instance: consult authoritative snapshot and re-materialize via spawnInstanceInDomain.
@@ -1256,6 +1356,8 @@ class CompositorController {
     _instanceIdBySurfaceId.clear();
     _surfaceIdByInstanceId.clear();
     _domainIdBySurfaceId.clear();
+    _initialTargetBySurfaceId.clear();
+    _windowMetaBySurfaceId.clear();
     _spacesByHex.clear();
     _lastSpacesWireJson = null;
     _workbenchProc = null;

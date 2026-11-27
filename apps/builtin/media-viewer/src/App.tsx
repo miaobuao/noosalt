@@ -1,4 +1,4 @@
-import { Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { noosalt, type OpenTarget } from "@noosalt/sdk";
 import { useLocale } from "@noosalt/sdk-solid";
 import {
@@ -110,6 +110,7 @@ export function App() {
   const locale = useLocale();
   const dict = createMemo(() => getMediaViewerDict(locale()));
 
+  const [sdkReady, setSdkReady] = createSignal(false);
   const [target, setTarget] = createSignal<OpenTarget | null>(null);
   const [state, setState] = createSignal<ViewerState>({ kind: "empty" });
   const [zoomPercent, setZoomPercent] = createSignal(100);
@@ -344,11 +345,23 @@ export function App() {
     });
 
     void noosalt.ready().then((readyMeta) => {
+      setSdkReady(true);
       const initial = readyMeta?.launchTarget;
       if (initial && initial.path) {
         void loadTarget(initial);
       }
     });
+  });
+
+  createEffect(() => {
+    if (!sdkReady()) return;
+    const t = target();
+    void noosalt.window
+      .setMeta({
+        title: t?.name ?? null,
+        dirty: false,
+      })
+      .catch(() => {});
   });
 
   const metaLine = createMemo(() => {
@@ -419,27 +432,17 @@ export function App() {
 
   return (
     <div class="mv-shell" data-testid="media-viewer-shell">
-      <header class="mv-bar" data-testid="media-viewer-toolbar">
-        <div class="mv-file-info">
-          <Show
-            when={target()}
-            fallback={<ImageIcon size={20} class="text-ui-muted" />}
-          >
-            {(t) => <FileTypeIcon name={t().name} isDir={false} size={24} />}
-          </Show>
-          <div class="mv-file-text">
-            <div class="mv-file-name" title={target()?.name ?? dict().title}>
-              {target()?.name ?? dict().title}
-            </div>
+      <Show when={target()}>
+        <header class="mv-bar" data-testid="media-viewer-toolbar">
+          <div class="mv-file-info">
             <Show when={metaLine()}>
               <div class="mv-file-meta" data-testid="mv-meta-line">
                 {metaLine()}
               </div>
             </Show>
           </div>
-        </div>
 
-        <div class="mv-toolbar">
+          <div class="mv-toolbar">
           <Show when={activeMotionUrl()}>
             <div class="mv-group mv-live-group">
               <button
@@ -607,8 +610,9 @@ export function App() {
               </button>
             </div>
           </Show>
-        </div>
-      </header>
+          </div>
+        </header>
+      </Show>
 
       <div class="mv-workspace">
         <main

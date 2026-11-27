@@ -22,6 +22,7 @@ import {
 import type { SurfaceId } from "../layout/types";
 import type { WorkbenchDict } from "../locales";
 import { dockPinKey, type DockPinSpec } from "../storage/workbenchPrefs";
+import { resolveInstanceTitle } from "../layout/instanceTitle";
 
 export interface AppDockProps {
   dict: WorkbenchDict;
@@ -304,9 +305,7 @@ export function AppDock(props: AppDockProps) {
                   ? props.spacesByHex.get(inst.domainId.toLowerCase())
                   : undefined;
               const label = () => {
-                const base =
-                  inst.activeTarget?.name ??
-                  resolveLocalizedText(inst.name, locale(), inst.appId);
+                const base = resolveInstanceTitle(inst, locale());
                 const sp = space();
                 return sp ? `${base} · ${sp.name}` : base;
               };

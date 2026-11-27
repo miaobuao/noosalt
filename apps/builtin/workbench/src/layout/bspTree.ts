@@ -672,10 +672,3 @@ export function moveSurfaceToDropZone(
   };
 }
 
-/**
- * Returns `true` iff the Space Frame canvas should hide the redundant Tab bar
- * (sole leaf with a single Tab).
- */
-export function shouldHideTabBar(root: LayoutNode | null): boolean {
-  return root !== null && root.kind === "leaf" && root.tabs.length <= 1;
-}

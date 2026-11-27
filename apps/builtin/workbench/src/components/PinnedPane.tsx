@@ -1,6 +1,5 @@
 import { For, Show, createSignal, onCleanup } from "solid-js";
 import {
-  resolveLocalizedText,
   type InstanceRecord,
   type SpaceStatusSummary,
 } from "@noosalt/sdk";
@@ -12,6 +11,7 @@ import {
   XIcon,
   cn,
 } from "@noosalt/ui";
+import { resolveInstanceTitle } from "../layout/instanceTitle";
 import {
   DEFAULT_PINNED_PANE_WIDTH,
   clampPinnedPaneWidth,
@@ -64,10 +64,7 @@ export function PinnedPane(props: PinnedPaneProps) {
   function labelFor(surfaceId: SurfaceId): string {
     const inst = props.instancesBySurface.get(surfaceId);
     if (!inst) return surfaceId;
-    return (
-      inst.activeTarget?.name ??
-      resolveLocalizedText(inst.name, locale(), inst.appId)
-    );
+    return resolveInstanceTitle(inst, locale());
   }
 
   function startResize(ev: PointerEvent) {
@@ -175,6 +172,13 @@ export function PinnedPane(props: PinnedPaneProps) {
                       size={14}
                     />
                     <span class="truncate">{labelFor(surfaceId)}</span>
+                    <Show when={inst()?.windowDirty}>
+                      <span
+                        data-testid="tab-dirty-dot"
+                        class="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ui-primary)]"
+                        aria-hidden="true"
+                      />
+                    </Show>
                     <Show when={spaceBadge()}>
                       {(spaceName) => (
                         <span class="max-w-[5rem] shrink-0 truncate rounded-md bg-[var(--ui-surface-high)] px-1.5 py-px text-[0.65rem] font-medium text-[var(--ui-muted)]">

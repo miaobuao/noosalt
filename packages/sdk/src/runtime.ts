@@ -44,6 +44,7 @@ import type {
   VfsReadChunk,
   VfsWriteChunkAck,
   VfsWriteSession,
+  WindowMeta,
   WmEvent,
   WmLaunchOptions,
   WmLaunchResult,
@@ -2003,6 +2004,15 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         if (typeof fn !== "function") return () => {};
         navBackListeners.add(fn);
         return () => navBackListeners.delete(fn);
+      },
+    },
+    window: {
+      setMeta: (meta: WindowMeta, opts) => {
+        const payload: Record<string, unknown> = {};
+        if (meta.title !== undefined) payload.title = meta.title;
+        if (meta.subtitle !== undefined) payload.subtitle = meta.subtitle;
+        if (meta.dirty !== undefined) payload.dirty = Boolean(meta.dirty);
+        return call<void>("window.setMeta", payload, undefined, opts);
       },
     },
     host: {

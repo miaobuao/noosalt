@@ -1,6 +1,5 @@
 import { For, Show, createMemo, createSignal, onCleanup } from "solid-js";
 import {
-  resolveLocalizedText,
   type InstanceRecord,
   type SpaceStatusSummary,
 } from "@noosalt/sdk";
@@ -18,8 +17,8 @@ import {
   collectLeaves,
   computeLeafRects,
   projectDesktopLayout,
-  shouldHideTabBar,
 } from "../layout/bspTree";
+import { resolveInstanceTitle } from "../layout/instanceTitle";
 import type {
   DropZone,
   LayoutNode,
@@ -134,8 +133,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
   function instanceLabel(surfaceId: SurfaceId): string {
     const inst = props.instancesBySurface.get(surfaceId);
     if (!inst) return surfaceId;
-    if (inst.activeTarget?.name) return `${inst.activeTarget.name}`;
-    return resolveLocalizedText(inst.name, locale(), inst.appId);
+    return resolveInstanceTitle(inst, locale());
   }
 
   function instanceSpaceBadge(surfaceId: SurfaceId): string | null {
@@ -336,7 +334,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
     window.addEventListener("pointercancel", onEnd);
   }
 
-  function renderLeaf(leaf: LeafNode, hideTabBar: boolean) {
+  function renderLeaf(leaf: LeafNode) {
     const isPlaceholderPane = () => leaf.activeTab === DROP_PLACEHOLDER_SURFACE_ID;
     const hasPlaceholderTab = () =>
       !isPlaceholderPane() && leaf.tabs.includes(DROP_PLACEHOLDER_SURFACE_ID);
@@ -387,17 +385,16 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
           "relative flex h-full w-full flex-col overflow-hidden bg-transparent transition-[border-color,box-shadow] duration-150",
           hasMultipleLeaves() && "rounded-[10px] border border-[var(--ui-border)]",
           isFocused() &&
-            !hideTabBar &&
             hasMultipleLeaves() &&
             "ring-1 ring-[var(--ui-primary)]/40",
           hasPlaceholderTab() &&
             "rounded-[10px] border-2 border-dashed border-[var(--ui-primary)]/65",
         )}
       >
-        <Show when={!hideTabBar || hasPlaceholderTab()}>
-          <div
-            class="wb-chrome flex h-9 shrink-0 items-center gap-1 overflow-x-auto border-b px-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-          >
+        <div
+          data-testid="window-tab-bar"
+          class="wb-chrome flex h-9 shrink-0 items-center gap-1 overflow-x-auto border-b px-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
             <For each={leaf.tabs}>
               {(surfaceId) => {
                 if (surfaceId === DROP_PLACEHOLDER_SURFACE_ID) {
@@ -463,6 +460,13 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
                       size={14}
                     />
                     <span class="truncate">{instanceLabel(surfaceId)}</span>
+                    <Show when={inst()?.windowDirty}>
+                      <span
+                        data-testid="tab-dirty-dot"
+                        class="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ui-primary)]"
+                        aria-hidden="true"
+                      />
+                    </Show>
                     <Show when={badge()}>
                       {(spaceName) => (
                         <span
@@ -509,8 +513,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
                 );
               }}
             </For>
-          </div>
-        </Show>
+        </div>
 
         <div
           ref={(el) => props.onSlotRef(leaf.activeTab, el)}
@@ -534,9 +537,9 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
     );
   }
 
-  function renderNode(node: LayoutNode, hideTabBar: boolean) {
+  function renderNode(node: LayoutNode) {
     if (node.kind === "leaf") {
-      return renderLeaf(node, hideTabBar);
+      return renderLeaf(node);
     }
     let splitContainer: HTMLDivElement | undefined;
     const isH = node.axis === "horizontal";
@@ -559,7 +562,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
               : { height: firstPct, width: "100%" }
           }
         >
-          {renderNode(node.first, hideTabBar)}
+          {renderNode(node.first)}
         </div>
         <div
           role="separator"
@@ -580,19 +583,13 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
               : { height: secondPct, width: "100%" }
           }
         >
-          {renderNode(node.second, hideTabBar)}
+          {renderNode(node.second)}
         </div>
       </div>
     );
   }
 
   const projection = () => projectDesktopLayout(renderedWorkspace(), props.netRect);
-
-  const shouldHideSoleTabBar = (root: LayoutNode): boolean => {
-    if (!shouldHideTabBar(root) || root.kind !== "leaf") return false;
-    const soleInst = props.instancesBySurface.get(root.activeTab);
-    return soleInst?.domainKind !== "space";
-  };
 
   return (
     <main
@@ -616,6 +613,19 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
                 ? instanceLabel(props.activeSurfaceId)
                 : props.dict.apps}
             </span>
+            <Show
+              when={
+                props.activeSurfaceId
+                  ? Boolean(props.instancesBySurface.get(props.activeSurfaceId)?.windowDirty)
+                  : false
+              }
+            >
+              <span
+                data-testid="compact-dirty-dot"
+                class="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ui-primary)]"
+                aria-hidden="true"
+              />
+            </Show>
             <Show
               when={
                 props.activeSurfaceId
@@ -727,8 +737,8 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
                     const currentRoot = root();
                     const proj = projection();
                     return proj.narrowFallbackActive && proj.visibleLeaves[0]
-                      ? renderLeaf(proj.visibleLeaves[0]!.leaf, false)
-                      : renderNode(currentRoot, shouldHideSoleTabBar(currentRoot));
+                      ? renderLeaf(proj.visibleLeaves[0]!.leaf)
+                      : renderNode(currentRoot);
                   })()}
                 </>
               )}
