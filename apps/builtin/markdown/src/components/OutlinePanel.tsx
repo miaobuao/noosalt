@@ -14,8 +14,8 @@ export interface OutlinePanelProps {
 const LEVEL_CLASS: Record<number, string> = {
   1: "pl-2 font-semibold text-ui-ink",
   2: "pl-[18px]",
-  3: "pl-7 text-[12px]",
-  4: "pl-[38px] text-[11.5px]",
+  3: "pl-7 text-[0.75rem]",
+  4: "pl-[38px] text-[0.7188rem]",
 };
 
 export function OutlinePanel(props: OutlinePanelProps) {
@@ -37,13 +37,13 @@ export function OutlinePanel(props: OutlinePanelProps) {
         class="flex min-h-0 w-[clamp(164px,24vw,224px)] shrink-0 flex-col border-r border-ui-border bg-ui-surface-low max-[560px]:hidden"
         aria-label={props.dict.outlineHeading}
       >
-        <div class="px-3.5 pt-3 pb-2 text-[11px] font-bold tracking-[0.06em] text-ui-muted uppercase">
+        <div class="px-3.5 pt-3 pb-2 text-[0.6875rem] font-bold tracking-[0.06em] text-ui-muted uppercase">
           {props.dict.outlineHeading}
         </div>
         <Show
           when={props.items.length > 0}
           fallback={
-            <div class="px-3.5 py-3 text-[12px] leading-normal text-ui-muted">
+            <div class="px-3.5 py-3 text-[0.75rem] leading-normal text-ui-muted">
               {props.dict.outlineEmpty}
             </div>
           }
@@ -57,7 +57,7 @@ export function OutlinePanel(props: OutlinePanelProps) {
                   <button
                     type="button"
                     class={cn(
-                      "flex w-full cursor-pointer items-center rounded-ui-xs border-0 px-2 py-1.5 text-left font-[inherit] text-[12.5px] font-medium transition duration-140",
+                      "flex w-full cursor-pointer items-center rounded-ui-xs border-0 px-2 py-1.5 text-left font-[inherit] text-[0.7813rem] font-medium transition duration-140",
                       LEVEL_CLASS[lvl()] ?? LEVEL_CLASS[4],
                       isActive()
                         ? "bg-ui-primary-container font-semibold text-ui-on-primary-container"

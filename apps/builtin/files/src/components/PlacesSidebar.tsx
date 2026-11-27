@@ -91,7 +91,7 @@ export function PlacesSidebar(props: PlacesSidebarProps) {
             <Show
               when={props.volumes.length > 0}
               fallback={
-                <div class="px-2 py-2 text-[12px] text-ui-muted">
+                <div class="px-2 py-2 text-[0.75rem] text-ui-muted">
                   {props.dict.noVolumes}
                 </div>
               }
@@ -131,10 +131,10 @@ export function PlacesSidebar(props: PlacesSidebarProps) {
                           </Show>
                         </span>
                         <div class="min-w-0 flex-1">
-                          <div class="ns-truncate text-[13px] font-medium leading-tight">
+                          <div class="ns-truncate text-[0.8125rem] font-medium leading-tight">
                             {vol.name}
                           </div>
-                          <div class="flex items-center gap-1.5 text-[10.5px] text-ui-muted">
+                          <div class="flex items-center gap-1.5 text-[0.6563rem] text-ui-muted">
                             <span>
                               {vol.isPersonal
                                 ? props.dict.personalBadge
@@ -172,7 +172,7 @@ export function PlacesSidebar(props: PlacesSidebarProps) {
 
           <Show when={props.pinnedPlaces.length > 0}>
             <section class="space-y-0.5">
-              <div class="px-2 pb-1 text-[10.5px] font-bold tracking-[0.06em] text-ui-muted uppercase">
+              <div class="px-2 pb-1 text-[0.6563rem] font-bold tracking-[0.06em] text-ui-muted uppercase">
                 {props.dict.pinnedSection}
               </div>
               <For each={props.pinnedPlaces}>
@@ -202,12 +202,12 @@ export function PlacesSidebar(props: PlacesSidebarProps) {
                       >
                         <FolderIcon size={15} class="shrink-0 text-ui-primary" />
                         <div class="min-w-0 flex-1">
-                          <div class="ns-truncate text-[12.5px] font-medium leading-tight">
+                          <div class="ns-truncate text-[0.7813rem] font-medium leading-tight">
                             {pin.label}
                           </div>
                           <Show when={vol()}>
                             {(v) => (
-                              <div class="ns-truncate text-[10.5px] text-ui-muted">
+                              <div class="ns-truncate text-[0.6563rem] text-ui-muted">
                                 {v().name}
                               </div>
                             )}
@@ -234,7 +234,7 @@ export function PlacesSidebar(props: PlacesSidebarProps) {
           </Show>
         </div>
 
-        <div class="flex h-7 shrink-0 items-center gap-1.5 border-t border-ui-border/60 px-3 text-[11px] text-ui-muted">
+        <div class="flex h-7 shrink-0 items-center gap-1.5 border-t border-ui-border/60 px-3 text-[0.6875rem] text-ui-muted">
           <HardDriveIcon size={12} />
           <span>{props.volumes.length}</span>
         </div>

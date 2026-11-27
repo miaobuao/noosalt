@@ -19,10 +19,10 @@ export function DropOverlay(props: DropOverlayProps) {
           <div class="inline-flex h-[52px] w-[52px] items-center justify-center rounded-ui-md bg-ui-primary-container text-ui-on-primary-container">
             <UploadIcon size={28} strokeWidth={2} />
           </div>
-          <div class="text-[14.5px] font-semibold break-words text-ui-ink">
+          <div class="text-[0.9063rem] font-semibold break-words text-ui-ink">
             {props.dict.dropIntoFolder(props.targetLabel)}
           </div>
-          <div class="text-[12px] text-ui-muted">{props.dict.dropHintSub}</div>
+          <div class="text-[0.75rem] text-ui-muted">{props.dict.dropHintSub}</div>
         </div>
       </div>
     </Show>

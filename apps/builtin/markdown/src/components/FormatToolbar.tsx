@@ -10,8 +10,8 @@ export interface FormatToolbarProps {
 }
 
 const FMT_BTN_CLASS =
-  "inline-flex h-[26px] min-w-[28px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent px-[7px] font-sans text-[12px] font-semibold text-ui-muted transition duration-140 hover:bg-ui-surface-high hover:text-ui-ink";
-const FMT_MONO_CLASS = cn(FMT_BTN_CLASS, "font-mono text-[11.5px]");
+  "inline-flex h-[26px] min-w-[28px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent px-[7px] font-sans text-[0.75rem] font-semibold text-ui-muted transition duration-140 hover:bg-ui-surface-high hover:text-ui-ink";
+const FMT_MONO_CLASS = cn(FMT_BTN_CLASS, "font-mono text-[0.7188rem]");
 const FMT_SEP_CLASS = "mx-[5px] h-4 w-px shrink-0 bg-ui-border";
 
 export function FormatToolbar(props: FormatToolbarProps) {

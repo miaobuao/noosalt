@@ -22,15 +22,15 @@ export type SyntheticCardItem = Exclude<
 >;
 
 const ROLE_TAG_CLS =
-  "inline-flex shrink-0 items-center gap-[5px] rounded-[5px] bg-ui-ink/[0.07] px-[5px] py-px text-[10px] font-semibold text-ui-muted";
+  "inline-flex shrink-0 items-center gap-[5px] rounded-[5px] bg-ui-ink/[0.07] px-[5px] py-px text-[0.625rem] font-semibold text-ui-muted";
 const OPEN_THREAD_BTN_CLS =
-  "inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ui-primary/30 bg-ui-primary/9 px-[7px] font-[inherit] text-[10.5px] font-semibold text-ui-primary transition hover:border-ui-primary/50 hover:bg-ui-primary/16";
+  "inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ui-primary/30 bg-ui-primary/9 px-[7px] font-[inherit] text-[0.6563rem] font-semibold text-ui-primary transition hover:border-ui-primary/50 hover:bg-ui-primary/16";
 const CARD_HEAD_CLS =
   "flex items-center justify-between gap-2 bg-ag-canvas/65 px-2.5 py-[7px]";
 const CARD_BODY_CLS =
-  "border-t border-ag-rim px-[11px] pt-2 pb-2.5 text-[12.5px]";
+  "border-t border-ag-rim px-[11px] pt-2 pb-2.5 text-[0.7813rem]";
 const TOGGLE_CLS =
-  "min-w-0 flex-1 items-center gap-1.5 text-[12px] font-semibold text-ui-ink";
+  "min-w-0 flex-1 items-center gap-1.5 text-[0.75rem] font-semibold text-ui-ink";
 
 export function SyntheticEnvelopeCard(props: {
   item: SyntheticCardItem;
@@ -51,7 +51,7 @@ export function SyntheticEnvelopeCard(props: {
         data-testid="synthetic-delegated-task-card"
       >
         <div class={CARD_HEAD_CLS}>
-          <div class="flex items-center gap-1.5 text-[12px] font-semibold text-ui-ink">
+          <div class="flex items-center gap-1.5 text-[0.75rem] font-semibold text-ui-ink">
             <LayersIcon size={13} />
             <span class="shrink-0">{props.t().delegatedTaskLabel}</span>
             <span class={ROLE_TAG_CLS}>{env.runtimeMode}</span>
@@ -285,7 +285,7 @@ export function SkillEnvelopePill(props: {
       onOpenChange={setOpen}
       class="flex flex-col gap-[5px]"
     >
-      <NsCollapsibleTrigger class="w-auto self-start rounded-full border border-ui-primary/30 bg-ui-primary/10 px-2 py-0.5 text-[11px] font-semibold text-ui-primary">
+      <NsCollapsibleTrigger class="w-auto self-start rounded-full border border-ui-primary/30 bg-ui-primary/10 px-2 py-0.5 text-[0.6875rem] font-semibold text-ui-primary">
         <SparklesIcon size={11} />
         <span>
           {props.t().skillLabel}: {props.name}
@@ -296,7 +296,7 @@ export function SkillEnvelopePill(props: {
       </NsCollapsibleTrigger>
       <Show when={props.skillPath}>
         <NsCollapsibleContent>
-          <pre class="m-0 max-h-[180px] overflow-y-auto rounded-lg border border-ag-rim bg-ag-well px-[9px] py-[7px] font-mono text-[11px] leading-[1.45] whitespace-pre-wrap">
+          <pre class="m-0 max-h-[180px] overflow-y-auto rounded-lg border border-ag-rim bg-ag-well px-[9px] py-[7px] font-mono text-[0.6875rem] leading-[1.45] whitespace-pre-wrap">
             {props.skillPath}
           </pre>
         </NsCollapsibleContent>

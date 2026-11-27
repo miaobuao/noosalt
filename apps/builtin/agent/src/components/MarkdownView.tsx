@@ -179,7 +179,7 @@ function CodeBlock(props: {
       class="overflow-hidden rounded-[9px] border border-ag-rim-strong/80 bg-ag-code"
       data-lang={props.lang || "text"}
     >
-      <div class="flex min-h-7 items-center justify-between border-b border-ag-rim/80 bg-transparent px-2.5 text-[11px] leading-[1.2] text-ui-muted">
+      <div class="flex min-h-7 items-center justify-between border-b border-ag-rim/80 bg-transparent px-2.5 text-[0.6875rem] leading-[1.2] text-ui-muted">
         <span class="font-mono leading-none font-medium opacity-78">
           {props.lang || "text"}
         </span>
@@ -218,7 +218,7 @@ function CodeBlock(props: {
       <Show
         when={mermaidDataUrl()}
         fallback={
-          <pre class="m-0 overflow-x-auto px-3 py-2.5 font-mono text-[11.5px] leading-[1.55] sm:text-[12px]">
+          <pre class="m-0 overflow-x-auto px-3 py-2.5 font-mono text-[0.7188rem] leading-[1.55] sm:text-[0.75rem]">
             <Show
               when={highlightedLines()}
               fallback={<code>{props.code}</code>}
@@ -367,9 +367,9 @@ function MarkdownBlockItem(props: {
           const h = () => stableToken() as Tokens.Heading;
           const sizeCls = () => {
             const d = h().depth;
-            if (d === 1) return "text-[16px]";
-            if (d === 2) return "text-[14.5px]";
-            return "text-[13.5px]";
+            if (d === 1) return "text-[1rem]";
+            if (d === 2) return "text-[0.9063rem]";
+            return "text-[0.8438rem]";
           };
           return (
             <div class={`mt-2 font-[650] tracking-[-0.015em] ${sizeCls()}`}>
@@ -389,7 +389,7 @@ function MarkdownBlockItem(props: {
       </Match>
       <Match when={kind() === "table"}>
         <div class="my-1.5 w-full overflow-x-auto rounded-[9px] border border-ag-rim-strong/80 bg-transparent">
-          <table class="md-table w-full border-collapse text-[12px] leading-[1.45]">
+          <table class="md-table w-full border-collapse text-[0.75rem] leading-[1.45]">
             <thead>
               <tr>
                 <For each={(stableToken() as Tokens.Table).header}>

@@ -112,7 +112,7 @@
     background: var(--ag-canvas);
     color: var(--ui-ink);
     font-family: var(--ui-font-sans);
-    font-size: 13px;
+    font-size: 0.8125rem;
     line-height: 1.65;
     -webkit-font-smoothing: antialiased;
   }
@@ -236,7 +236,7 @@ ol.md-list {
 
 .md-table th {
   font-weight: 600;
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--ui-muted);
   background: color-mix(in srgb, var(--ui-ink) 3%, transparent);
   white-space: nowrap;
@@ -257,7 +257,7 @@ ol.md-list {
   background: transparent;
   color: var(--ui-ink);
   font: inherit;
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.5;
   min-height: 36px;
   max-height: min(180px, 34dvh);
@@ -272,13 +272,13 @@ ol.md-list {
 .composer-rich-input h1,
 .composer-rich-input h2,
 .composer-rich-input h3 { margin: 2px 0; font-weight: 650; line-height: 1.35; }
-.composer-rich-input h1 { font-size: 15px; }
-.composer-rich-input h2 { font-size: 14px; }
-.composer-rich-input h3 { font-size: 13px; }
+.composer-rich-input h1 { font-size: 0.9375rem; }
+.composer-rich-input h2 { font-size: 0.875rem; }
+.composer-rich-input h3 { font-size: 0.8125rem; }
 .composer-rich-input strong { font-weight: 650; }
 .composer-rich-input code {
   font-family: var(--ui-font-mono);
-  font-size: 12px;
+  font-size: 0.75rem;
   padding: 1px 4px;
   border-radius: 4px;
   background: color-mix(in srgb, var(--ui-ink) 7%, transparent);
@@ -290,7 +290,7 @@ ol.md-list {
   background: color-mix(in srgb, var(--ui-ink) 5%, var(--ag-floating));
   border: 1px solid color-mix(in srgb, var(--ag-rim-strong) 75%, transparent);
   font-family: var(--ui-font-mono);
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.45;
   overflow-x: auto;
 }
@@ -333,7 +333,7 @@ ol.md-list {
   background: color-mix(in srgb, var(--ui-ink) 7%, var(--ag-floating));
   border: 1px solid color-mix(in srgb, var(--ag-rim-strong) 85%, transparent);
   color: var(--ui-ink);
-  font-size: 11.5px;
+  font-size: 0.7188rem;
   font-weight: 500;
   line-height: 1;
   vertical-align: middle;
@@ -370,7 +370,7 @@ ol.md-list {
   border: none;
   background: transparent;
   color: var(--ui-muted);
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1;
   padding: 0 2px;
   margin-left: 1px;
@@ -417,7 +417,7 @@ ol.md-list {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 12.5px;
+  font-size: 0.7813rem;
   font-weight: 600;
   color: var(--ui-primary);
   pointer-events: none;

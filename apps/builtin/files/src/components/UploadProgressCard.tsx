@@ -253,7 +253,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
             </div>
 
             <div
-              class="ns-truncate flex-1 text-[13px] font-semibold text-ui-ink"
+              class="ns-truncate flex-1 text-[0.8125rem] font-semibold text-ui-ink"
               title={titleText()}
             >
               {titleText()}
@@ -312,7 +312,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                 <NsButton
                   variant="text"
                   size="sm"
-                  class="!min-h-7 !px-2.5 text-[12px]"
+                  class="!min-h-7 !px-2.5 text-[0.75rem]"
                   onClick={() => props.onCancel()}
                 >
                   {props.dict.cancelUpload}
@@ -361,7 +361,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
           </div>
 
           <Show when={!props.expanded}>
-            <div class="flex min-w-0 items-center justify-between gap-2.5 text-[11.5px] text-ui-muted">
+            <div class="flex min-w-0 items-center justify-between gap-2.5 text-[0.7188rem] text-ui-muted">
               <Show
                 when={pr().phase === "scanning"}
                 fallback={
@@ -399,7 +399,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                     fallback={
                       <Show when={pr().errors[0]}>
                         {(err) => (
-                          <div class="rounded-ui-sm bg-ui-error-container/56 px-2.5 py-[7px] text-left text-[11.5px] leading-[1.4] break-words text-ui-on-error-container">
+                          <div class="rounded-ui-sm bg-ui-error-container/56 px-2.5 py-[7px] text-left text-[0.7188rem] leading-[1.4] break-words text-ui-on-error-container">
                             {err().message}
                           </div>
                         )}
@@ -408,7 +408,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                   >
                     <button
                       type="button"
-                      class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-ui-sm border-0 bg-ui-error-container/56 px-2.5 py-[7px] text-left font-[inherit] text-[11.5px] leading-[1.4] break-words text-ui-on-error-container transition hover:brightness-96"
+                      class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-ui-sm border-0 bg-ui-error-container/56 px-2.5 py-[7px] text-left font-[inherit] text-[0.7188rem] leading-[1.4] break-words text-ui-on-error-container transition hover:brightness-96"
                       onClick={() => props.onToggleExpand()}
                     >
                       <span class="min-w-0 flex-1">
@@ -421,7 +421,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                   </Show>
                 }
               >
-                <div class="rounded-ui-sm bg-ui-error-container/56 px-2.5 py-[7px] text-left text-[11.5px] leading-[1.4] break-words text-ui-on-error-container">
+                <div class="rounded-ui-sm bg-ui-error-container/56 px-2.5 py-[7px] text-left text-[0.7188rem] leading-[1.4] break-words text-ui-on-error-container">
                   <span class="ns-mono font-semibold">
                     {failedTasks()[0]?.relativePath}
                   </span>
@@ -447,7 +447,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                         "opacity-72",
                     )}
                   >
-                    <div class="flex min-w-0 items-center gap-1.5 text-[12px]">
+                    <div class="flex min-w-0 items-center gap-1.5 text-[0.75rem]">
                       <span
                         class="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
                         aria-hidden="true"
@@ -530,7 +530,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                       </span>
                       <span
                         class={cn(
-                          "shrink-0 text-[11px] whitespace-nowrap",
+                          "shrink-0 text-[0.6875rem] whitespace-nowrap",
                           t.status === "failed"
                             ? "font-semibold text-ui-error"
                             : "text-ui-muted",
@@ -550,7 +550,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                     </div>
                     <Show when={t.status === "failed" && t.error}>
                       {(msg) => (
-                        <div class="pl-5 text-[11px] leading-[1.35] break-words text-ui-error">
+                        <div class="pl-5 text-[0.6875rem] leading-[1.35] break-words text-ui-error">
                           {msg()}
                         </div>
                       )}

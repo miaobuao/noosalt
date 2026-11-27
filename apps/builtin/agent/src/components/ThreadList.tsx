@@ -101,12 +101,12 @@ export function ThreadList(props: {
 
   return (
     <div class="flex min-h-0 flex-1 flex-col">
-      <div class="flex items-center justify-between gap-1.5 border-b border-ag-rim bg-transparent px-2.5 py-2 text-[11.5px] font-bold text-ui-muted">
+      <div class="flex items-center justify-between gap-1.5 border-b border-ag-rim bg-transparent px-2.5 py-2 text-[0.7188rem] font-bold text-ui-muted">
         <span>{props.t().sessions}</span>
         <div class="inline-flex items-center gap-1">
           <button
             type="button"
-            class="inline-flex h-6 cursor-pointer items-center justify-center gap-1 rounded-md border-none bg-ui-primary-container px-2 text-[11px] leading-none font-semibold text-ui-on-primary-container transition hover:brightness-95"
+            class="inline-flex h-6 cursor-pointer items-center justify-center gap-1 rounded-md border-none bg-ui-primary-container px-2 text-[0.6875rem] leading-none font-semibold text-ui-on-primary-container transition hover:brightness-95"
             data-testid="agent-new-chat-btn"
             onClick={props.onNewChat}
           >
@@ -132,7 +132,7 @@ export function ThreadList(props: {
         <SearchIcon size={13} />
         <input
           type="search"
-          class="min-w-0 flex-1 border-none bg-transparent font-[inherit] text-[12px] text-ui-ink outline-none placeholder:text-ui-muted placeholder:opacity-70 [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-cancel-button]:appearance-none"
+          class="min-w-0 flex-1 border-none bg-transparent font-[inherit] text-[0.75rem] text-ui-ink outline-none placeholder:text-ui-muted placeholder:opacity-70 [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-cancel-button]:appearance-none"
           data-testid="agent-thread-search-input"
           placeholder={props.t().searchThreadsPlaceholder}
           value={props.searchQuery}
@@ -154,7 +154,7 @@ export function ThreadList(props: {
       <div class="flex items-center gap-[5px] border-b border-ag-rim/70 px-2 py-[5px]">
         <button
           type="button"
-          class={`inline-flex h-[22px] cursor-pointer items-center justify-center rounded-full border px-2.5 font-[inherit] text-[11px] leading-none transition ${
+          class={`inline-flex h-[22px] cursor-pointer items-center justify-center rounded-full border px-2.5 font-[inherit] text-[0.6875rem] leading-none transition ${
             props.filterSubagents
               ? "border-ui-primary/38 bg-ui-primary/14 font-semibold text-ui-primary"
               : "border-ag-rim bg-transparent font-medium text-ui-muted hover:bg-ui-ink/5 hover:text-ui-ink"
@@ -166,7 +166,7 @@ export function ThreadList(props: {
         </button>
         <button
           type="button"
-          class={`inline-flex h-[22px] cursor-pointer items-center justify-center rounded-full border px-2.5 font-[inherit] text-[11px] leading-none transition ${
+          class={`inline-flex h-[22px] cursor-pointer items-center justify-center rounded-full border px-2.5 font-[inherit] text-[0.6875rem] leading-none transition ${
             props.filterArchived
               ? "border-ui-primary/38 bg-ui-primary/14 font-semibold text-ui-primary"
               : "border-ag-rim bg-transparent font-medium text-ui-muted hover:bg-ui-ink/5 hover:text-ui-ink"
@@ -182,13 +182,13 @@ export function ThreadList(props: {
         <Show
           when={hasAnyRows()}
           fallback={
-            <div class="px-3 py-[18px] text-center text-[12px] text-ui-muted">
+            <div class="px-3 py-[18px] text-center text-[0.75rem] text-ui-muted">
               {isSearchMode() ? props.t().noMatchingThreads : props.t().noSessions}
             </div>
           }
         >
           <Show when={tree().pinned.length > 0}>
-            <div class="px-3 pt-1.5 pb-[3px] text-[10px] leading-none font-bold tracking-[0.04em] text-ui-muted uppercase opacity-78">
+            <div class="px-3 pt-1.5 pb-[3px] text-[0.625rem] leading-none font-bold tracking-[0.04em] text-ui-muted uppercase opacity-78">
               {props.t().pinnedSection}
             </div>
             <ThreadTree
@@ -219,7 +219,7 @@ export function ThreadList(props: {
           </Show>
           <Show when={tree().roots.length > 0}>
             <Show when={tree().pinned.length > 0 && !isSearchMode()}>
-              <div class="px-3 pt-2 pb-[3px] text-[10px] leading-none font-bold tracking-[0.04em] text-ui-muted uppercase opacity-78">
+              <div class="px-3 pt-2 pb-[3px] text-[0.625rem] leading-none font-bold tracking-[0.04em] text-ui-muted uppercase opacity-78">
                 {props.t().recentSection}
               </div>
             </Show>
@@ -255,13 +255,13 @@ export function ThreadList(props: {
       <Show when={props.mode === "sidebar" && props.onUndo ? props.undoNotice : null}>
         {(notice) => (
           <div
-            class="flex shrink-0 items-center justify-between gap-2 border-t border-ag-rim bg-ag-card px-2.5 py-[7px] text-[11.5px]"
+            class="flex shrink-0 items-center justify-between gap-2 border-t border-ag-rim bg-ag-card px-2.5 py-[7px] text-[0.7188rem]"
             data-testid="sidebar-undo-notice"
           >
             <span class="truncate text-ui-ink">{notice().label}</span>
             <button
               type="button"
-              class="inline-flex h-[22px] shrink-0 cursor-pointer items-center justify-center gap-1 rounded-md border border-ui-primary/35 bg-ui-primary/12 px-2 font-[inherit] text-[11px] leading-none font-semibold text-ui-primary transition hover:bg-ui-primary/18"
+              class="inline-flex h-[22px] shrink-0 cursor-pointer items-center justify-center gap-1 rounded-md border border-ui-primary/35 bg-ui-primary/12 px-2 font-[inherit] text-[0.6875rem] leading-none font-semibold text-ui-primary transition hover:bg-ui-primary/18"
               data-testid="thread-undo-btn"
               onClick={() => props.onUndo?.()}
             >

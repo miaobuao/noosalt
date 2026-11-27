@@ -427,7 +427,7 @@ export function App() {
       <main class="members-main">
         <div class="ns-bar">
           <span
-            class="min-w-0 truncate text-[15px] font-bold text-ui-ink"
+            class="min-w-0 truncate text-[0.9375rem] font-bold text-ui-ink"
             id="membersTitle"
           >
             {activeSpace()?.name || dict().title}
@@ -445,7 +445,7 @@ export function App() {
           <span class="min-w-2 flex-1" />
           <input
             type="search"
-            class="ns-input min-h-8 w-[clamp(108px,32vw,190px)] min-w-0 px-3 py-1 text-[12.5px]"
+            class="ns-input min-h-8 w-[clamp(108px,32vw,190px)] min-w-0 px-3 py-1 text-[0.7813rem]"
             id="searchInput"
             placeholder={dict().searchPlaceholder}
             value={searchQuery()}
@@ -504,7 +504,7 @@ export function App() {
         <Show when={canManage()}>
           <section class="flex flex-col gap-2.5">
             <div
-              class="text-[12px] font-bold tracking-[0.03em] text-ui-muted uppercase"
+              class="text-[0.75rem] font-bold tracking-[0.03em] text-ui-muted uppercase"
               id="grantsTitle"
             >
               {dict().grantsTitle}
@@ -522,7 +522,7 @@ export function App() {
                     >
                       <div class="flex min-w-0 flex-1 flex-col gap-1">
                         <div class="inline-flex flex-wrap items-center justify-start gap-1.5">
-                          <span class="ns-mono text-[12.5px] font-bold">
+                          <span class="ns-mono text-[0.7813rem] font-bold">
                             #{String(g.grantIdHex).slice(0, 8)}
                           </span>
                           <span class="ns-pill">
@@ -532,7 +532,7 @@ export function App() {
                             {grantStatusLabel(g)}
                           </span>
                         </div>
-                        <div class="flex flex-wrap gap-2.5 text-[12px] text-ui-muted">
+                        <div class="flex flex-wrap gap-2.5 text-[0.75rem] text-ui-muted">
                           <span>
                             {g.audience.kind === "open"
                               ? dict().audienceOpen
@@ -579,7 +579,7 @@ export function App() {
 
         <section class="flex flex-col gap-2.5">
           <div
-            class="text-[12px] font-bold tracking-[0.03em] text-ui-muted uppercase"
+            class="text-[0.75rem] font-bold tracking-[0.03em] text-ui-muted uppercase"
             id="listTitle"
           >
             {dict().listTitle}

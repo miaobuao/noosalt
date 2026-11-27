@@ -76,7 +76,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
                   when={editingTitle()}
                   fallback={
                     <span
-                      class="inline-block min-w-0 truncate py-[3px] text-[12px] leading-[1.2] font-medium text-ui-muted"
+                      class="inline-block min-w-0 truncate py-[3px] text-[0.75rem] leading-[1.2] font-medium text-ui-muted"
                       data-testid="agent-toolbar-title"
                       title={thread().title || t().untitledSession}
                       onDblClick={() => {
@@ -90,7 +90,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
                 >
                   <input
                     type="text"
-                    class="thread-rename-input h-[22px] max-w-[240px] min-w-0 flex-1 rounded-[5px] border border-ui-primary bg-ag-card px-1.5 font-[inherit] text-[12px] text-ui-ink outline-none"
+                    class="thread-rename-input h-[22px] max-w-[240px] min-w-0 flex-1 rounded-[5px] border border-ui-primary bg-ag-card px-1.5 font-[inherit] text-[0.75rem] text-ui-ink outline-none"
                     value={draftTitle()}
                     ref={(el) =>
                       queueMicrotask(() => {
@@ -211,7 +211,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
 
           <Show when={thread().status === "waiting"}>
             <span
-              class="inline-flex h-[22px] items-center justify-center rounded-full border border-amber-500/45 bg-amber-500/14 px-2 text-[11px] leading-none font-semibold tracking-[0.01em] text-amber-700 dark:text-amber-400"
+              class="inline-flex h-[22px] items-center justify-center rounded-full border border-amber-500/45 bg-amber-500/14 px-2 text-[0.6875rem] leading-none font-semibold tracking-[0.01em] text-amber-700 dark:text-amber-400"
               data-testid="agent-waiting-badge"
             >
               <span class="ag-cap-center">{t().waitingBadge}</span>
@@ -221,7 +221,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
           <Show when={s().currentRuntimeMode() !== "approval-required"}>
             <button
               type="button"
-              class={`inline-flex h-[21px] cursor-pointer items-center justify-center gap-1 rounded-full border px-2 font-[inherit] text-[10.5px] leading-none font-semibold transition ${
+              class={`inline-flex h-[21px] cursor-pointer items-center justify-center gap-1 rounded-full border px-2 font-[inherit] text-[0.6563rem] leading-none font-semibold transition ${
                 s().currentRuntimeMode() === "auto"
                   ? "border-ui-primary/35 bg-ui-primary/12 text-ui-primary hover:bg-ui-primary/18"
                   : "border-ag-rim-strong bg-ui-ink/[0.06] text-ui-muted hover:bg-ui-ink/10 hover:text-ui-ink"
@@ -255,7 +255,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
               }}
             >
               <SearchIcon size={12} />
-              <kbd class="font-mono text-[10px] leading-none text-ui-muted">⌘K</kbd>
+              <kbd class="font-mono text-[0.625rem] leading-none text-ui-muted">⌘K</kbd>
             </button>
           </NsTooltip>
 
@@ -271,7 +271,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
             </NsDropdownMenuTrigger>
             <NsDropdownMenuContent class="w-[min(232px,calc(100vw-16px))] border-ag-rim-strong bg-[var(--ag-popover-glass-bg)] shadow-[var(--ag-composer-glass-highlight),var(--ag-shadow-lg)] backdrop-blur-md">
               <NsDropdownMenuItem
-                class="justify-between gap-2 text-[12px]"
+                class="justify-between gap-2 text-[0.75rem]"
                 data-testid="agent-side-chat-btn"
                 onSelect={() => void s().openSideChat()}
               >
@@ -282,7 +282,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
               </NsDropdownMenuItem>
               <NsDropdownMenuSeparator />
               <NsDropdownMenuItem
-                class="justify-between gap-2 text-[12px]"
+                class="justify-between gap-2 text-[0.75rem]"
                 data-testid="agent-storage-toggle"
                 title={
                   s().storageMode() === "home"
@@ -300,7 +300,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
                   <span>{s().isZhLocale() ? "会话存储" : "Storage"}</span>
                 </span>
                 <span
-                  class={`inline-flex h-[18px] items-center justify-center rounded-full px-1.5 font-mono text-[10.5px] leading-none font-semibold ${
+                  class={`inline-flex h-[18px] items-center justify-center rounded-full px-1.5 font-mono text-[0.6563rem] leading-none font-semibold ${
                     s().storageMode() === "home"
                       ? "bg-ui-success/14 text-ui-success"
                       : "bg-ui-ink/[0.08] text-ui-muted"
@@ -312,7 +312,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
                 </span>
               </NsDropdownMenuItem>
               <NsDropdownMenuItem
-                class="justify-between gap-2 text-[12px]"
+                class="justify-between gap-2 text-[0.75rem]"
                 data-testid="agent-auto-approve-toggle"
                 title={`${runtimeLabel()} — ${t().runtimeModeTooltip}`}
                 onSelect={s().cycleActiveRuntimeMode}
@@ -327,7 +327,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
                   <span>{s().isZhLocale() ? "执行权限" : "Permissions"}</span>
                 </span>
                 <span
-                  class={`inline-flex h-[18px] items-center justify-center rounded-full px-1.5 font-mono text-[10.5px] leading-none font-semibold ${
+                  class={`inline-flex h-[18px] items-center justify-center rounded-full px-1.5 font-mono text-[0.6563rem] leading-none font-semibold ${
                     s().currentRuntimeMode() === "auto"
                       ? "bg-ui-primary/14 text-ui-primary"
                       : "bg-ui-ink/[0.08] text-ui-muted"
@@ -365,13 +365,13 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
       >
         {(parentId) => (
           <div
-            class="z-12 flex min-h-8 shrink-0 items-center justify-between gap-2 border-b border-ag-rim/70 bg-ag-card/86 px-3.5 py-1 text-[11.5px]"
+            class="z-12 flex min-h-8 shrink-0 items-center justify-between gap-2 border-b border-ag-rim/70 bg-ag-card/86 px-3.5 py-1 text-[0.7188rem]"
             data-testid="agent-thread-lineage-bar"
           >
             <div class="flex min-w-0 items-center gap-2">
               <button
                 type="button"
-                class="inline-flex h-6 cursor-pointer items-center gap-[5px] rounded-[7px] border border-ag-rim bg-ag-card px-2 font-[inherit] text-[11.5px] font-medium text-ui-ink transition hover:border-ag-rim-strong hover:bg-ag-floating"
+                class="inline-flex h-6 cursor-pointer items-center gap-[5px] rounded-[7px] border border-ag-rim bg-ag-card px-2 font-[inherit] text-[0.7188rem] font-medium text-ui-ink transition hover:border-ag-rim-strong hover:bg-ag-floating"
                 data-testid="agent-back-to-parent-btn"
                 onClick={() => void s().openThreadById(parentId())}
               >
@@ -381,14 +381,14 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
               <Show when={s().currentParentSummary()?.title}>
                 {(ptitle) => (
                   <span
-                    class="max-w-[min(220px,45vw)] truncate text-[11.5px] text-ui-muted"
+                    class="max-w-[min(220px,45vw)] truncate text-[0.7188rem] text-ui-muted"
                     title={ptitle()}
                   >
                     {ptitle()}
                   </span>
                 )}
               </Show>
-              <span class="inline-flex h-[18px] shrink-0 items-center justify-center gap-[5px] rounded-[5px] bg-ui-ink/[0.07] px-1.5 text-[10px] leading-none font-semibold text-ui-muted">
+              <span class="inline-flex h-[18px] shrink-0 items-center justify-center gap-[5px] rounded-[5px] bg-ui-ink/[0.07] px-1.5 text-[0.625rem] leading-none font-semibold text-ui-muted">
                 <span class="ag-cap-center">
                   {s().currentRuntimeMode() === "read-only"
                     ? `${t().subagentBadge} · ${t().runtimeModeReadOnly}`
@@ -397,7 +397,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
               </span>
             </div>
             <Show when={s().runningThreadIds().has(thread().id)}>
-              <span class="inline-flex h-[18px] shrink-0 items-center justify-center gap-[5px] rounded-[5px] bg-ui-ink/[0.07] px-1.5 text-[10px] leading-none font-semibold text-ui-muted">
+              <span class="inline-flex h-[18px] shrink-0 items-center justify-center gap-[5px] rounded-[5px] bg-ui-ink/[0.07] px-1.5 text-[0.625rem] leading-none font-semibold text-ui-muted">
                 <span class="ag-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-ui-primary" />{" "}
                 <span class="ag-cap-center">{t().threadRunning}</span>
               </span>

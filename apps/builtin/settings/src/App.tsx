@@ -245,7 +245,7 @@ export function App() {
   return (
     <div
       data-testid="settings-app-root"
-      class="flex h-full w-full justify-center overflow-hidden bg-ui-surface-low/35 text-ui-ink"
+      class="flex h-full w-full justify-center overflow-hidden bg-ui-surface-container/65 text-ui-ink"
     >
       <div class="flex h-full w-full max-w-[66rem] flex-row overflow-hidden bg-ui-surface min-[1100px]:border-x min-[1100px]:border-ui-border/60 max-[640px]:flex-col">
       {/* Navigation Rail (left sidebar on desktop, scrollable pill strip on narrow/mobile) */}
@@ -329,7 +329,7 @@ export function App() {
                 <Show when={section() === "appearance"}>
                   <section class="space-y-5">
                     <div class="space-y-2.5">
-                      <h2 class="text-[12px] font-semibold tracking-wide text-ui-muted uppercase">
+                      <h2 class="text-[0.75rem] font-semibold tracking-wide text-ui-muted uppercase">
                         {dict().themeLabel}
                       </h2>
                       <div class="grid grid-cols-1 gap-2.5 min-[300px]:grid-cols-3">
@@ -357,7 +357,7 @@ export function App() {
                               <div class="overflow-hidden rounded-lg border border-ui-border/60">
                                 {renderThemePreview(opt.id)}
                               </div>
-                              <div class="mt-2 flex items-center justify-center gap-1 text-[12.5px] font-medium">
+                              <div class="mt-2 flex items-center justify-center gap-1 text-[0.7813rem] font-medium">
                                 <Show when={selected()}>
                                   <CheckIcon size={13} class="text-ui-primary" />
                                 </Show>
@@ -376,7 +376,7 @@ export function App() {
                     </div>
 
                     <div class="space-y-2.5">
-                      <h2 class="text-[12px] font-semibold tracking-wide text-ui-muted uppercase">
+                      <h2 class="text-[0.75rem] font-semibold tracking-wide text-ui-muted uppercase">
                         {dict().languageLabel}
                       </h2>
                       <div class="divide-y divide-ui-border/60 overflow-hidden rounded-2xl border border-ui-border bg-ui-surface-low/50">
@@ -521,11 +521,11 @@ export function App() {
                                     }
                                   }}
                                 />
-                                <div class="flex items-center justify-between font-mono text-[0.6875rem] text-ui-muted">
-                                  <span>75%</span>
-                                  <span>100%</span>
-                                  <span>125%</span>
-                                  <span>160%</span>
+                                <div class="relative h-4 font-mono text-[0.6875rem] text-ui-muted select-none">
+                                  <span class="absolute left-0">75%</span>
+                                  <span class="absolute left-[29.4%] -translate-x-1/2">100%</span>
+                                  <span class="absolute left-[58.8%] -translate-x-1/2">125%</span>
+                                  <span class="absolute right-0">160%</span>
                                 </div>
                               </div>
                             </div>
@@ -545,7 +545,7 @@ export function App() {
                       </div>
                       <div class="min-w-0 flex-1">
                         <div class="flex items-center gap-2">
-                          <span class="truncate text-[16px] font-semibold text-ui-ink">
+                          <span class="truncate text-[1rem] font-semibold text-ui-ink">
                             {s().accountLabel?.trim() || dict().unnamedAccount}
                           </span>
                           <NsButton
@@ -568,10 +568,10 @@ export function App() {
                         {(hex) => (
                           <div class="flex items-start justify-between gap-3 px-4 py-3.5">
                             <div class="min-w-0 flex-1">
-                              <div class="text-[11.5px] font-semibold text-ui-muted">
+                              <div class="text-[0.7188rem] font-semibold text-ui-muted">
                                 {dict().identityIdLabel}
                               </div>
-                              <div class="mt-1 break-all font-mono text-[12px] text-ui-ink select-text">
+                              <div class="mt-1 break-all font-mono text-[0.75rem] text-ui-ink select-text">
                                 {groupHex(hex())}
                               </div>
                             </div>
@@ -595,7 +595,7 @@ export function App() {
                       </Show>
 
                       <div class="flex items-center justify-between gap-3 px-4 py-3">
-                        <div class="flex items-center gap-2.5 text-[13.5px] font-medium text-ui-ink">
+                        <div class="flex items-center gap-2.5 text-[0.8438rem] font-medium text-ui-ink">
                           <UserIcon size={16} class="text-ui-muted" />
                           <span>{dict().localAccountsCount(s().localAccountCount)}</span>
                         </div>
@@ -629,11 +629,11 @@ export function App() {
                     <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-ui-border bg-ui-surface-low/60 p-4">
                       <div class="min-w-0 flex-1 space-y-1">
                         <div class="flex items-center gap-2">
-                          <h2 class="text-[14.5px] font-semibold text-ui-ink">
+                          <h2 class="text-[0.9063rem] font-semibold text-ui-ink">
                             {dict().devicesTitle}
                           </h2>
                           <Show when={s().pendingPairingsCount > 0}>
-                            <span class="rounded-full bg-ui-primary px-2 py-0.5 text-[10.5px] font-semibold text-ui-on-primary">
+                            <span class="rounded-full bg-ui-primary px-2 py-0.5 text-[0.6563rem] font-semibold text-ui-on-primary">
                               {dict().pendingPairings(s().pendingPairingsCount)}
                             </span>
                           </Show>
@@ -667,27 +667,27 @@ export function App() {
                             >
                               <div class="flex flex-wrap items-center gap-1.5">
                                 <Show when={dev.isLocal}>
-                                  <span class="rounded-full bg-ui-primary-container px-2 py-0.5 text-[10.5px] font-semibold text-ui-on-primary-container">
+                                  <span class="rounded-full bg-ui-primary-container px-2 py-0.5 text-[0.6563rem] font-semibold text-ui-on-primary-container">
                                     {dict().thisDeviceBadge}
                                   </span>
                                 </Show>
                                 <Show when={dev.status === "management_host"}>
-                                  <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                  <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[0.6563rem] font-semibold text-emerald-700 dark:text-emerald-300">
                                     {dict().managementHostBadge}
                                   </span>
                                 </Show>
                                 <Show when={dev.status === "active"}>
-                                  <span class="rounded-full bg-ui-surface-high px-2 py-0.5 text-[10.5px] font-medium text-ui-muted">
+                                  <span class="rounded-full bg-ui-surface-high px-2 py-0.5 text-[0.6563rem] font-medium text-ui-muted">
                                     {dict().activeBadge}
                                   </span>
                                 </Show>
                                 <Show when={dev.status === "retired"}>
-                                  <span class="rounded-full bg-red-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-red-700 dark:text-red-300">
+                                  <span class="rounded-full bg-red-500/15 px-2 py-0.5 text-[0.6563rem] font-semibold text-red-700 dark:text-red-300">
                                     {dict().retiredBadge}
                                   </span>
                                 </Show>
                               </div>
-                              <div class="break-all font-mono text-[12px] text-ui-ink select-text">
+                              <div class="break-all font-mono text-[0.75rem] text-ui-ink select-text">
                                 {groupHex(dev.deviceHex)}
                               </div>
                             </div>
@@ -702,7 +702,7 @@ export function App() {
                 <Show when={section() === "spaces"}>
                   <section class="space-y-4">
                     <div class="flex flex-wrap items-center justify-between gap-2">
-                      <h2 class="text-[14.5px] font-semibold text-ui-ink">
+                      <h2 class="text-[0.9063rem] font-semibold text-ui-ink">
                         {dict().spacesTitle}
                       </h2>
                       <div class="flex items-center gap-1.5">
@@ -740,10 +740,10 @@ export function App() {
                           {(sp) => (
                             <div class="flex items-center justify-between gap-3 px-4 py-3">
                               <div class="min-w-0 flex-1">
-                                <div class="truncate text-[13.5px] font-semibold text-ui-ink">
+                                <div class="truncate text-[0.8438rem] font-semibold text-ui-ink">
                                   {sp.name}
                                 </div>
-                                <div class="mt-0.5 flex items-center gap-1.5 text-[11px] text-ui-muted">
+                                <div class="mt-0.5 flex items-center gap-1.5 text-[0.6875rem] text-ui-muted">
                                   <span>
                                     {sp.isPersonal
                                       ? dict().personalBadge
@@ -757,7 +757,7 @@ export function App() {
                               <div class="flex shrink-0 items-center gap-2">
                                 <span
                                   class={cn(
-                                    "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium",
+                                    "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[0.6563rem] font-medium",
                                     sp.isPersonal
                                       ? "bg-ui-primary-container/70 text-ui-on-primary-container"
                                       : !sp.canWrite
@@ -808,10 +808,10 @@ export function App() {
                     <div class="divide-y divide-ui-border/60 rounded-2xl border border-ui-border bg-ui-surface-low/50">
                       <div class="flex items-start justify-between gap-3 px-4 py-3">
                         <div class="min-w-0 flex-1">
-                          <div class="text-[11.5px] font-semibold text-ui-muted">
+                          <div class="text-[0.7188rem] font-semibold text-ui-muted">
                             {dict().workspaceStorageLabel}
                           </div>
-                          <div class="mt-1 break-all font-mono text-[12.5px] text-ui-ink select-text">
+                          <div class="mt-1 break-all font-mono text-[0.7813rem] text-ui-ink select-text">
                             {s().dataDir}
                           </div>
                         </div>
@@ -830,10 +830,10 @@ export function App() {
                       </div>
 
                       <div class="px-4 py-3">
-                        <div class="text-[11.5px] font-semibold text-ui-muted">
+                        <div class="text-[0.7188rem] font-semibold text-ui-muted">
                           {dict().accountsLabel}
                         </div>
-                        <div class="mt-1 text-[13px] text-ui-ink">
+                        <div class="mt-1 text-[0.8125rem] text-ui-ink">
                           {dict().localAccountsCount(s().localAccountCount)}
                         </div>
                       </div>
@@ -842,10 +842,10 @@ export function App() {
                         {(hex) => (
                           <div class="flex items-start justify-between gap-3 px-4 py-3">
                             <div class="min-w-0 flex-1">
-                              <div class="text-[11.5px] font-semibold text-ui-muted">
+                              <div class="text-[0.7188rem] font-semibold text-ui-muted">
                                 {dict().deviceIdLabel}
                               </div>
-                              <div class="mt-1 font-mono text-[12.5px] text-ui-ink select-text">
+                              <div class="mt-1 font-mono text-[0.7813rem] text-ui-ink select-text">
                                 {shortHex(hex())}
                               </div>
                             </div>
@@ -869,10 +869,10 @@ export function App() {
                         {(hex) => (
                           <div class="flex items-start justify-between gap-3 px-4 py-3">
                             <div class="min-w-0 flex-1">
-                              <div class="text-[11.5px] font-semibold text-ui-muted">
+                              <div class="text-[0.7188rem] font-semibold text-ui-muted">
                                 {dict().nodeEndpointLabel}
                               </div>
-                              <div class="mt-1 font-mono text-[12.5px] text-ui-ink select-text">
+                              <div class="mt-1 font-mono text-[0.7813rem] text-ui-ink select-text">
                                 {shortHex(hex())}
                               </div>
                             </div>
@@ -894,10 +894,10 @@ export function App() {
 
                       <Show when={s().addrs.length > 0}>
                         <div class="px-4 py-3">
-                          <div class="text-[11.5px] font-semibold text-ui-muted">
+                          <div class="text-[0.7188rem] font-semibold text-ui-muted">
                             {dict().listeningAddressesLabel}
                           </div>
-                          <div class="mt-1 whitespace-pre-wrap break-all font-mono text-[12px] text-ui-ink select-text">
+                          <div class="mt-1 whitespace-pre-wrap break-all font-mono text-[0.75rem] text-ui-ink select-text">
                             {s().addrs.join("\n")}
                           </div>
                         </div>
@@ -909,7 +909,7 @@ export function App() {
                         <HardDriveIcon size={16} />
                       </div>
                       <div>
-                        <div class="text-[13.5px] font-semibold text-ui-ink">
+                        <div class="text-[0.8438rem] font-semibold text-ui-ink">
                           {dict().aboutTitle}
                         </div>
                         <div class="text-xs text-ui-muted">{dict().aboutSummary}</div>

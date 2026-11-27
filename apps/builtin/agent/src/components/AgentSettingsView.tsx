@@ -180,8 +180,9 @@ export interface AgentSettingsViewProps {
 
 const ICON_BTN_CLS =
   "inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-ui-control border border-transparent bg-transparent text-ui-muted transition hover:bg-ui-surface-low hover:text-ui-ink disabled:cursor-not-allowed disabled:opacity-45";
-const SETTINGS_INPUT_CLS =
-  "h-9 w-full rounded-ui-control border border-ag-rim-strong bg-ag-card px-2.5 font-[inherit] text-[0.8125rem] text-ui-ink shadow-[var(--ag-shadow-inset)] outline-none transition focus:border-ui-primary focus:bg-ag-floating focus:shadow-[var(--ag-shadow-inset),0_0_0_3px_color-mix(in_srgb,var(--ui-primary)_15%,transparent)]";
+const SETTINGS_INPUT_BASE_CLS =
+  "h-9 rounded-ui-control border border-ag-rim-strong bg-ag-card px-2.5 font-[inherit] text-[0.8125rem] text-ui-ink shadow-[var(--ag-shadow-inset)] outline-none transition focus:border-ui-primary focus:bg-ag-floating focus:shadow-[var(--ag-shadow-inset),0_0_0_3px_color-mix(in_srgb,var(--ui-primary)_15%,transparent)]";
+const SETTINGS_INPUT_CLS = `${SETTINGS_INPUT_BASE_CLS} w-full`;
 const MINI_BTN_CLS =
   "inline-flex h-7 cursor-pointer items-center justify-center rounded-ui-control border border-ag-rim-strong bg-ag-floating px-2.5 font-[inherit] text-[0.75rem] leading-[1.2] font-semibold text-ui-ink shadow-[var(--ag-top-light),var(--ag-shadow-xs)] transition hover:not-disabled:bg-ag-card hover:not-disabled:shadow-[var(--ag-top-light),var(--ag-shadow-sm)]";
 
@@ -247,7 +248,7 @@ function ModelsVirtualList(props: {
       <Show
         when={props.items().length > 0}
         fallback={
-          <div class="flex h-full items-center justify-center p-3 text-center text-[11.5px] text-ui-muted">
+          <div class="flex h-full items-center justify-center p-3 text-center text-[0.7188rem] text-ui-muted">
             {props.modelSearch().trim()
               ? props.t().noMatchingModels
               : props.t().emptyModelsHint}
@@ -275,7 +276,7 @@ function ModelsVirtualList(props: {
                       );
                     return (
                       <div
-                        class={`flex cursor-pointer items-center gap-[7px] border-b border-ag-rim/70 px-2.5 text-[11.5px] leading-[1.25] transition hover:bg-ui-surface-high ${
+                        class={`flex cursor-pointer items-center gap-[7px] border-b border-ag-rim/70 px-2.5 text-[0.7188rem] leading-[1.25] transition hover:bg-ui-surface-high ${
                           entry().isDefault ? "bg-ui-primary/[0.06]" : "bg-ag-card"
                         }`}
                         style={{
@@ -293,7 +294,7 @@ function ModelsVirtualList(props: {
                         }
                       >
                         <span
-                          class={`w-3.5 shrink-0 text-center text-[13px] ${
+                          class={`w-3.5 shrink-0 text-center text-[0.8125rem] ${
                             entry().isDefault
                               ? "text-ui-primary"
                               : "text-ui-muted"
@@ -316,7 +317,7 @@ function ModelsVirtualList(props: {
                         </span>
                         <Show when={meta()?.contextWindow}>
                           {(cw) => (
-                            <span class="shrink-0 rounded-[4px] border border-ag-rim bg-ag-well px-[5px] py-px font-mono text-[9.5px] font-bold text-ui-muted">
+                            <span class="shrink-0 rounded-[4px] border border-ag-rim bg-ag-well px-[5px] py-px font-mono text-[0.5938rem] font-bold text-ui-muted">
                               {formatContextWindowBadge(cw())}
                             </span>
                           )}
@@ -324,7 +325,7 @@ function ModelsVirtualList(props: {
                         <Show when={entry().added && props.modelsCount() > 1}>
                           <button
                             type="button"
-                            class="h-5 w-5 cursor-pointer rounded-[5px] border-none bg-transparent text-[14px] text-ui-muted hover:bg-ui-error-container hover:text-ui-on-error-container"
+                            class="h-5 w-5 cursor-pointer rounded-[5px] border-none bg-transparent text-[0.875rem] text-ui-muted hover:bg-ui-error-container hover:text-ui-on-error-container"
                             onClick={(ev) => {
                               ev.stopPropagation();
                               props.onRemoveModel(entry().id);
@@ -804,9 +805,9 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
   }
 
   const topTabTriggerCls =
-    "relative inline-flex h-full cursor-pointer items-center gap-1.5 border-none bg-transparent px-2.5 font-[inherit] text-[12.5px] font-semibold text-ui-muted transition hover:text-ui-ink outline-none data-[selected]:text-ui-ink data-[selected]:after:content-[''] data-[selected]:after:absolute data-[selected]:after:inset-x-2.5 data-[selected]:after:bottom-0 data-[selected]:after:h-0.5 data-[selected]:after:rounded-t-[2px] data-[selected]:after:bg-ui-primary";
+    "relative inline-flex h-full cursor-pointer items-center gap-1.5 border-none bg-transparent px-2.5 font-[inherit] text-[0.7813rem] font-semibold text-ui-muted transition hover:text-ui-ink outline-none data-[selected]:text-ui-ink data-[selected]:after:content-[''] data-[selected]:after:absolute data-[selected]:after:inset-x-2.5 data-[selected]:after:bottom-0 data-[selected]:after:h-0.5 data-[selected]:after:rounded-t-[2px] data-[selected]:after:bg-ui-primary";
   const mcpSubTabCls =
-    "relative inline-flex cursor-pointer items-center gap-1.5 border-none bg-transparent px-0.5 pt-1 pb-2 font-[inherit] text-[12px] font-semibold text-ui-muted transition hover:text-ui-ink outline-none data-[selected]:text-ui-ink data-[selected]:after:content-[''] data-[selected]:after:absolute data-[selected]:after:inset-x-0 data-[selected]:after:-bottom-px data-[selected]:after:h-0.5 data-[selected]:after:rounded-[2px] data-[selected]:after:bg-ui-primary";
+    "relative inline-flex cursor-pointer items-center gap-1.5 border-none bg-transparent px-0.5 pt-1 pb-2 font-[inherit] text-[0.75rem] font-semibold text-ui-muted transition hover:text-ui-ink outline-none data-[selected]:text-ui-ink data-[selected]:after:content-[''] data-[selected]:after:absolute data-[selected]:after:inset-x-0 data-[selected]:after:-bottom-px data-[selected]:after:h-0.5 data-[selected]:after:rounded-[2px] data-[selected]:after:bg-ui-primary";
 
   return (
     <div
@@ -852,7 +853,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
               >
                 <span class="leading-[1.2]">{props.t().settingsTabMcp}</span>
                 <Show when={props.mcpServers().filter((s) => s.enabled).length > 0}>
-                  <span class="rounded-full bg-ui-primary/16 px-[5px] text-[10px] font-bold text-ui-primary">
+                  <span class="rounded-full bg-ui-primary/16 px-[5px] text-[0.625rem] font-bold text-ui-primary">
                     {props.mcpServers().filter((s) => s.enabled).length}
                   </span>
                 </Show>
@@ -894,7 +895,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
         <div class="mx-auto flex min-h-0 w-full max-w-[68rem] flex-1 overflow-hidden min-[1120px]:border-x min-[1120px]:border-ag-rim/60 max-[640px]:flex-col">
           <aside class="flex w-[13rem] shrink-0 flex-col border-r border-ag-rim bg-ag-well max-[640px]:w-full max-[640px]:flex-row-reverse max-[640px]:items-center max-[640px]:gap-1.5 max-[640px]:border-r-0 max-[640px]:border-b max-[640px]:px-2 max-[640px]:py-1.5">
             <div class="flex shrink-0 items-center justify-between pt-2.5 pr-2 pb-1 pl-3 max-[640px]:p-0">
-              <span class="text-[10.5px] font-bold tracking-[0.05em] text-ui-muted uppercase max-[640px]:hidden">
+              <span class="text-[0.6563rem] font-bold tracking-[0.05em] text-ui-muted uppercase max-[640px]:hidden">
                 Providers
               </span>
               <button
@@ -915,7 +916,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                   return (
                     <button
                       type="button"
-                      class={`group flex w-full cursor-pointer items-center gap-[9px] rounded-[9px] border px-[9px] py-[7px] text-left font-[inherit] text-[12.5px] leading-[1.25] transition max-[640px]:w-auto max-[640px]:shrink-0 max-[640px]:gap-1.5 max-[640px]:rounded-full max-[640px]:px-2.5 max-[640px]:py-[5px] max-[640px]:text-[12px] ${
+                      class={`group flex w-full cursor-pointer items-center gap-[9px] rounded-[9px] border px-[9px] py-[7px] text-left font-[inherit] text-[0.7813rem] leading-[1.25] transition max-[640px]:w-auto max-[640px]:shrink-0 max-[640px]:gap-1.5 max-[640px]:rounded-full max-[640px]:px-2.5 max-[640px]:py-[5px] max-[640px]:text-[0.75rem] ${
                         isSel()
                           ? "border-ag-rim bg-ag-card font-semibold text-ui-ink shadow-[var(--ag-top-light),var(--ag-shadow-xs)]"
                           : "border-transparent bg-transparent font-medium text-ui-muted hover:bg-ag-card/65 hover:text-ui-ink"
@@ -940,7 +941,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                             ]
                           }
                           fallback={
-                            <span class="text-[11px] font-extrabold tracking-[-0.02em]">
+                            <span class="text-[0.6875rem] font-extrabold tracking-[-0.02em]">
                               {slot.builtin.monogram}
                             </span>
                           }
@@ -965,7 +966,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
               </For>
 
               <Show when={customSlots().length > 0}>
-                <div class="px-2 pt-2.5 pb-1 text-[10.5px] font-bold tracking-[0.04em] text-ui-muted uppercase max-[640px]:hidden">
+                <div class="px-2 pt-2.5 pb-1 text-[0.6563rem] font-bold tracking-[0.04em] text-ui-muted uppercase max-[640px]:hidden">
                   {props.t().customProvidersLabel}
                 </div>
                 <For each={customSlots()}>
@@ -974,7 +975,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                     return (
                       <button
                         type="button"
-                        class={`group flex w-full cursor-pointer items-center gap-[9px] rounded-[9px] border px-[9px] py-[7px] text-left font-[inherit] text-[12.5px] leading-[1.25] transition max-[640px]:w-auto max-[640px]:shrink-0 max-[640px]:gap-1.5 max-[640px]:rounded-full max-[640px]:px-2.5 max-[640px]:py-[5px] max-[640px]:text-[12px] ${
+                        class={`group flex w-full cursor-pointer items-center gap-[9px] rounded-[9px] border px-[9px] py-[7px] text-left font-[inherit] text-[0.7813rem] leading-[1.25] transition max-[640px]:w-auto max-[640px]:shrink-0 max-[640px]:gap-1.5 max-[640px]:rounded-full max-[640px]:px-2.5 max-[640px]:py-[5px] max-[640px]:text-[0.75rem] ${
                           isSel()
                             ? "border-ag-rim bg-ag-card font-semibold text-ui-ink shadow-[var(--ag-top-light),var(--ag-shadow-xs)]"
                             : "border-transparent bg-transparent font-medium text-ui-muted hover:bg-ag-card/65 hover:text-ui-ink"
@@ -1028,7 +1029,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                             ]
                           }
                           fallback={
-                            <span class="text-[11px] font-extrabold tracking-[-0.02em]">
+                            <span class="text-[0.6875rem] font-extrabold tracking-[-0.02em]">
                               {b().monogram}
                             </span>
                           }
@@ -1041,7 +1042,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                     )}
                   </Show>
                   <div class="min-w-0">
-                    <div class="truncate text-[14px] font-bold tracking-[-0.02em]">
+                    <div class="truncate text-[0.875rem] font-bold tracking-[-0.02em]">
                       {(() => {
                         const s = selectedSlot();
                         return (
@@ -1051,7 +1052,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                         );
                       })()}
                     </div>
-                    <div class="text-[11px] text-ui-muted">
+                    <div class="text-[0.6875rem] text-ui-muted">
                       {apiKindFullLabel(apiKind())}
                     </div>
                   </div>
@@ -1088,7 +1089,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
 
               <Show when={selectedSlot().kind === "custom"}>
                 <div class="flex flex-col gap-[5px]">
-                  <label class="text-[11.5px] font-semibold text-ui-ink">
+                  <label class="text-[0.7188rem] font-semibold text-ui-ink">
                     {props.t().providerNameLabel}
                   </label>
                   <input
@@ -1107,7 +1108,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                 </div>
 
                 <div class="flex flex-col gap-[5px]">
-                  <label class="text-[11.5px] font-semibold text-ui-ink">
+                  <label class="text-[0.7188rem] font-semibold text-ui-ink">
                     {props.t().apiProtocolLabel}
                   </label>
                   <div class="flex gap-[3px] rounded-[10px] border border-ag-rim bg-ag-well p-[3px] shadow-[var(--ag-shadow-inset)]">
@@ -1124,7 +1125,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                       {(kind) => (
                         <button
                           type="button"
-                          class={`flex-1 cursor-pointer truncate rounded-[7px] border px-2 py-1.5 font-[inherit] text-[11.5px] font-semibold transition ${
+                          class={`flex-1 cursor-pointer truncate rounded-[7px] border px-2 py-1.5 font-[inherit] text-[0.7188rem] font-semibold transition ${
                             apiKind() === kind
                               ? "border-ui-primary/30 bg-ag-floating text-ui-primary shadow-[var(--ag-top-light),var(--ag-shadow-xs)]"
                               : "border-transparent bg-transparent text-ui-muted hover:text-ui-ink"
@@ -1151,7 +1152,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                 })()}
               >
                 <div class="flex flex-col gap-[5px]">
-                  <label class="text-[11.5px] font-semibold text-ui-ink">
+                  <label class="text-[0.7188rem] font-semibold text-ui-ink">
                     {props.t().apiProtocolLabel}
                   </label>
                   <div class="flex gap-[3px] rounded-[10px] border border-ag-rim bg-ag-well p-[3px] shadow-[var(--ag-shadow-inset)]">
@@ -1163,7 +1164,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                       {(kind) => (
                         <button
                           type="button"
-                          class={`flex-1 cursor-pointer truncate rounded-[7px] border px-2 py-1.5 font-[inherit] text-[11.5px] font-semibold transition ${
+                          class={`flex-1 cursor-pointer truncate rounded-[7px] border px-2 py-1.5 font-[inherit] text-[0.7188rem] font-semibold transition ${
                             apiKind() === kind
                               ? "border-ui-primary/30 bg-ag-floating text-ui-primary shadow-[var(--ag-top-light),var(--ag-shadow-xs)]"
                               : "border-transparent bg-transparent text-ui-muted hover:text-ui-ink"
@@ -1185,7 +1186,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
 
               {/* Base URL + Endpoint Preview */}
               <div class="flex flex-col gap-[5px]">
-                <label class="text-[11.5px] font-semibold text-ui-ink">
+                <label class="text-[0.7188rem] font-semibold text-ui-ink">
                   {props.t().baseUrlLabel}
                 </label>
                 <input
@@ -1202,7 +1203,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                 />
                 <Show when={resolvedEndpointPreview(apiKind(), baseUrl())}>
                   {(ep) => (
-                    <div class="truncate font-mono text-[10.5px] text-ui-muted">
+                    <div class="truncate font-mono text-[0.6563rem] text-ui-muted">
                       {ep()}
                     </div>
                   )}
@@ -1211,7 +1212,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
 
               {/* API Key + Check/Fetch Button */}
               <div class="flex flex-col gap-[5px]">
-                <label class="text-[11.5px] font-semibold text-ui-ink">
+                <label class="text-[0.7188rem] font-semibold text-ui-ink">
                   {props.t().apiKeyLabel}
                 </label>
                 <div class="flex items-center gap-1.5">
@@ -1230,7 +1231,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                     />
                     <button
                       type="button"
-                      class="absolute right-1.5 cursor-pointer border-none bg-transparent text-[10.5px] font-semibold text-ui-muted hover:text-ui-ink"
+                      class="absolute right-1.5 cursor-pointer border-none bg-transparent text-[0.6563rem] font-semibold text-ui-muted hover:text-ui-ink"
                       title={showKey() ? "Hide API key" : "Show API key"}
                       aria-label={showKey() ? "Hide API key" : "Show API key"}
                       onClick={() => setShowKey((v) => !v)}
@@ -1242,7 +1243,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                   </div>
                   <button
                     type="button"
-                    class="inline-flex h-[33px] cursor-pointer items-center gap-1 rounded-[9px] border border-ag-rim-strong bg-ag-floating px-[11px] font-[inherit] text-[11.5px] leading-[1.2] font-semibold whitespace-nowrap text-ui-ink shadow-[var(--ag-top-light),var(--ag-shadow-xs)] transition hover:not-disabled:bg-ag-card hover:not-disabled:shadow-[var(--ag-top-light),var(--ag-shadow-sm)] active:not-disabled:translate-y-[0.5px] disabled:cursor-not-allowed disabled:opacity-45"
+                    class="inline-flex h-[33px] cursor-pointer items-center gap-1 rounded-[9px] border border-ag-rim-strong bg-ag-floating px-[11px] font-[inherit] text-[0.7188rem] leading-[1.2] font-semibold whitespace-nowrap text-ui-ink shadow-[var(--ag-top-light),var(--ag-shadow-xs)] transition hover:not-disabled:bg-ag-card hover:not-disabled:shadow-[var(--ag-top-light),var(--ag-shadow-sm)] active:not-disabled:translate-y-[0.5px] disabled:cursor-not-allowed disabled:opacity-45"
                     data-testid="provider-fetch-models-btn"
                     disabled={!baseUrl().trim() || probing()}
                     onClick={() => void handleProbeProvider()}
@@ -1253,7 +1254,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                 <Show when={probeResult()}>
                   {(res) => (
                     <div
-                      class={`text-[11px] font-semibold ${
+                      class={`text-[0.6875rem] font-semibold ${
                         res().ok ? "text-ui-success" : "text-ui-error"
                       }`}
                     >
@@ -1271,10 +1272,10 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
               {/* Top-to-bottom Models Box: Fuzzy Search + Virtual Scroll + Add Input */}
               <div class="flex flex-col gap-[5px]">
                 <div class="flex items-center justify-between gap-2">
-                  <label class="text-[11.5px] font-semibold text-ui-ink">
+                  <label class="text-[0.7188rem] font-semibold text-ui-ink">
                     {props.t().modelsSectionLabel}
                   </label>
-                  <span class="rounded-full border border-ag-rim bg-ag-card px-1.5 py-px text-[10.5px] font-bold text-ui-muted">
+                  <span class="rounded-full border border-ag-rim bg-ag-card px-1.5 py-px text-[0.6563rem] font-bold text-ui-muted">
                     {models().length}
                   </span>
                 </div>
@@ -1283,7 +1284,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                     <SearchIcon size={13} />
                     <input
                       type="text"
-                      class="h-6 flex-1 border-none bg-transparent font-mono text-[11.5px] text-ui-ink outline-none"
+                      class="h-6 flex-1 border-none bg-transparent font-mono text-[0.7188rem] text-ui-ink outline-none"
                       data-testid="provider-model-search-input"
                       value={modelSearch()}
                       placeholder={props.t().searchModelsPlaceholder}
@@ -1318,7 +1319,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                   <div class="flex items-center gap-1.5 border-t border-ui-border/70 bg-ui-surface px-2 py-[5px]">
                     <input
                       type="text"
-                      class="h-6 flex-1 border-none bg-transparent font-mono text-[11.5px] text-ui-ink outline-none"
+                      class="h-6 flex-1 border-none bg-transparent font-mono text-[0.7188rem] text-ui-ink outline-none"
                       data-testid="provider-add-model-input"
                       value={newModelId()}
                       placeholder={props.t().addModelPlaceholder}
@@ -1332,7 +1333,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                     />
                     <button
                       type="button"
-                      class="cursor-pointer rounded-md border-none bg-ui-secondary-container px-[9px] py-1 font-[inherit] text-[11px] font-semibold text-ui-on-secondary-container disabled:cursor-not-allowed disabled:opacity-40"
+                      class="cursor-pointer rounded-md border-none bg-ui-secondary-container px-[9px] py-1 font-[inherit] text-[0.6875rem] font-semibold text-ui-on-secondary-container disabled:cursor-not-allowed disabled:opacity-40"
                       disabled={!newModelId().trim()}
                       onClick={() => addModel(newModelId())}
                     >
@@ -1392,7 +1393,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                 data-testid="mcp-tab-installed"
               >
                 <span class="leading-[1.2]">{props.t().mcpInstalledTab}</span>
-                <span class="rounded-full bg-ui-primary/16 px-[5px] text-[10px] font-bold text-ui-primary">
+                <span class="rounded-full bg-ui-primary/16 px-[5px] text-[0.625rem] font-bold text-ui-primary">
                   {props.mcpServers().length}
                 </span>
               </Tabs.Trigger>
@@ -1412,15 +1413,15 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                 when={props.mcpServers().length > 0}
                 fallback={
                   <div class="flex flex-col items-center gap-2 px-4 py-7 text-center">
-                    <div class="text-[13.5px] font-bold">
+                    <div class="text-[0.8438rem] font-bold">
                       {props.t().mcpNoServersTitle}
                     </div>
-                    <div class="max-w-[340px] text-[12px] text-ui-muted">
+                    <div class="max-w-[340px] text-[0.75rem] text-ui-muted">
                       {props.t().mcpNoServersBody}
                     </div>
                     <NsButton
                       size="sm"
-                      class="min-h-7 rounded-lg px-3 text-[11.5px]"
+                      class="min-h-7 rounded-lg px-3 text-[0.7188rem]"
                       onClick={() => setMcpTab("discovery")}
                     >
                       {props.t().mcpDiscoveryTab}
@@ -1441,13 +1442,13 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                           <div class="flex min-h-[22px] items-center justify-between gap-2">
                             <div class="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
                               <span
-                                class="truncate text-[13px] font-bold"
+                                class="truncate text-[0.8125rem] font-bold"
                                 title={srv.name}
                               >
                                 {srv.name}
                               </span>
                               <Show when={srv.headers.length > 0}>
-                                <span class="shrink-0 rounded-full bg-ui-primary/15 px-[7px] py-[3.5px] text-[10px] leading-[1.2] font-bold whitespace-nowrap text-ui-primary">
+                                <span class="shrink-0 rounded-full bg-ui-primary/15 px-[7px] py-[3.5px] text-[0.625rem] leading-[1.2] font-bold whitespace-nowrap text-ui-primary">
                                   {srv.headers.map((h) => h.key).join(", ")}
                                 </span>
                               </Show>
@@ -1466,7 +1467,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                           </div>
 
                           <div
-                            class="min-h-[18px] flex-none truncate font-mono text-[11px] text-ui-muted"
+                            class="min-h-[18px] flex-none truncate font-mono text-[0.6875rem] text-ui-muted"
                             title={srv.url}
                           >
                             {formatCompactEndpoint(srv.url)}
@@ -1515,7 +1516,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                             <Show when={probe()}>
                               {(p) => (
                                 <span
-                                  class={`ml-auto text-[11px] font-semibold ${
+                                  class={`ml-auto text-[0.6875rem] font-semibold ${
                                     p().ok ? "text-ui-success" : "text-ui-error"
                                   }`}
                                 >
@@ -1553,7 +1554,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                 {(f) => (
                   <button
                     type="button"
-                    class={`cursor-pointer rounded-full border px-2.5 py-1 font-[inherit] text-[11px] leading-[1.2] font-semibold shadow-[var(--ag-top-light),var(--ag-shadow-xs)] transition ${
+                    class={`cursor-pointer rounded-full border px-2.5 py-1 font-[inherit] text-[0.6875rem] leading-[1.2] font-semibold shadow-[var(--ag-top-light),var(--ag-shadow-xs)] transition ${
                       mcpAuthFilter() === f.key
                         ? "border-ui-primary/50 bg-ui-primary-container text-ui-on-primary-container"
                         : "border-ag-rim bg-ag-card text-ui-muted hover:border-ag-rim-strong hover:text-ui-ink"
@@ -1599,17 +1600,17 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                         <div class="flex min-h-[22px] items-center justify-between gap-2">
                           <div class="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
                             <span
-                              class="truncate text-[13px] font-bold"
+                              class="truncate text-[0.8125rem] font-bold"
                               title={item.name}
                             >
                               {item.name}
                             </span>
-                            <span class="shrink-0 rounded-[4px] bg-ui-surface-high px-1.5 py-px text-[10px] text-ui-muted">
+                            <span class="shrink-0 rounded-[4px] bg-ui-surface-high px-1.5 py-px text-[0.625rem] text-ui-muted">
                               {item.category}
                             </span>
                           </div>
                           <span
-                            class={`shrink-0 rounded-full px-[7px] py-[3.5px] text-[10px] leading-[1.2] font-bold whitespace-nowrap ${tierChipCls()}`}
+                            class={`shrink-0 rounded-full px-[7px] py-[3.5px] text-[0.625rem] leading-[1.2] font-bold whitespace-nowrap ${tierChipCls()}`}
                             data-testid={`mcp-tier-${item.key}`}
                           >
                             {item.authTier === "no_key"
@@ -1621,7 +1622,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                         </div>
 
                         <div
-                          class="line-clamp-2 min-h-[3em] text-[12px] leading-[1.5] text-ui-muted"
+                          class="line-clamp-2 min-h-[3em] text-[0.75rem] leading-[1.5] text-ui-muted"
                           title={descTitle()}
                         >
                           {descText()}
@@ -1629,7 +1630,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
 
                         <div class="mt-auto flex items-center justify-between gap-2.5 border-t border-ag-rim/70 pt-[9px]">
                           <span
-                            class="min-w-0 flex-1 truncate font-mono text-[11px] text-ui-muted"
+                            class="min-w-0 flex-1 truncate font-mono text-[0.6875rem] text-ui-muted"
                             title={item.url}
                           >
                             {formatCompactEndpoint(item.url)}
@@ -1638,7 +1639,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                             <Show
                               when={!installed()}
                               fallback={
-                                <span class="inline-flex items-center gap-1 rounded-full bg-ui-success/14 px-2 py-1 text-[11px] font-bold text-ui-success">
+                                <span class="inline-flex items-center gap-1 rounded-full bg-ui-success/14 px-2 py-1 text-[0.6875rem] font-bold text-ui-success">
                                   <CheckIcon size={11} />
                                   <span class="leading-[1.2]">
                                     {props.t().mcpAddedBadge}
@@ -1664,7 +1665,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                               </Show>
                               <NsButton
                                 size="sm"
-                                class="min-h-[26px] rounded-[7px] px-2.5 text-[11px]"
+                                class="min-h-[26px] rounded-[7px] px-2.5 text-[0.6875rem]"
                                 data-testid={`mcp-discover-add-${item.key}`}
                                 onClick={() => void handleAddCuratedMcp(item, false)}
                               >
@@ -1682,7 +1683,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
           </Show>
 
           <footer class="flex shrink-0 items-center justify-between gap-2 border-t border-ag-rim bg-ag-card px-4 py-[9px] shadow-[0_-2px_10px_rgba(0,0,0,0.04)]">
-            <span class="inline-flex min-w-0 items-center gap-[5px] truncate text-[11px] text-ui-muted">
+            <span class="inline-flex min-w-0 items-center gap-[5px] truncate text-[0.6875rem] text-ui-muted">
               <LockIcon size={11} />
               <span class="truncate">{props.t().mcpHotReloadHint}</span>
             </span>
@@ -1720,8 +1721,8 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                 }
               }}
             >
-              <div class="flex items-center justify-between border-b border-ag-rim bg-ag-card px-4 py-[11px] text-[13.5px] font-bold">
-                <Dialog.Title class="m-0 text-[13.5px] font-bold text-ui-ink">
+              <div class="flex items-center justify-between border-b border-ag-rim bg-ag-card px-4 py-[11px] text-[0.8438rem] font-bold">
+                <Dialog.Title class="m-0 text-[0.8438rem] font-bold text-ui-ink">
                   {props.t().mcpEditorTitle}
                 </Dialog.Title>
                 <Dialog.CloseButton
@@ -1735,14 +1736,14 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
               <div class="flex max-h-[min(360px,62dvh)] flex-col gap-[11px] overflow-x-hidden overflow-y-auto bg-ag-floating px-4 py-3.5">
                 <Show when={mcpEditNote()}>
                   {(note) => (
-                    <div class="rounded-lg border border-ag-rim bg-ag-well px-2.5 py-2 text-[11.5px] leading-[1.45] text-ui-muted">
+                    <div class="rounded-lg border border-ag-rim bg-ag-well px-2.5 py-2 text-[0.7188rem] leading-[1.45] text-ui-muted">
                       {note()}
                     </div>
                   )}
                 </Show>
 
                 <div class="flex flex-col gap-[5px]">
-                  <label class="text-[11.5px] font-semibold text-ui-ink">
+                  <label class="text-[0.7188rem] font-semibold text-ui-ink">
                     {props.t().mcpServerNameLabel}
                   </label>
                   <input
@@ -1756,7 +1757,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                 </div>
 
                 <div class="flex flex-col gap-[5px]">
-                  <label class="text-[11.5px] font-semibold text-ui-ink">
+                  <label class="text-[0.7188rem] font-semibold text-ui-ink">
                     {props.t().mcpServerUrlLabel}
                   </label>
                   <input
@@ -1771,7 +1772,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
 
                 <div class="flex flex-col gap-[5px]">
                   <div class="flex items-center justify-between gap-2">
-                    <label class="text-[11.5px] font-semibold text-ui-ink">
+                    <label class="text-[0.7188rem] font-semibold text-ui-ink">
                       {props.t().mcpHeadersLabel}
                     </label>
                     <button
@@ -1794,7 +1795,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                           <input
                             type="text"
                             class={cn(
-                              SETTINGS_INPUT_CLS,
+                              SETTINGS_INPUT_BASE_CLS,
                               "w-[38%] min-w-0 shrink-0 font-mono",
                             )}
                             data-testid={`mcp-header-key-${idx()}`}
@@ -1812,8 +1813,8 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                           <input
                             type="text"
                             class={cn(
-                              SETTINGS_INPUT_CLS,
-                              "w-auto min-w-0 flex-1 font-mono",
+                              SETTINGS_INPUT_BASE_CLS,
+                              "min-w-0 flex-1 font-mono",
                               mcpFocusHeaderIdx() === idx() &&
                                 "focus:shadow-[var(--ag-shadow-inset),0_0_0_3px_color-mix(in_srgb,var(--ui-primary)_24%,transparent)]",
                             )}
@@ -1876,7 +1877,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                 </button>
                 <NsButton
                   size="sm"
-                  class="min-h-7 rounded-lg px-3 text-[11.5px]"
+                  class="min-h-7 rounded-lg px-3 text-[0.7188rem]"
                   data-testid="mcp-editor-save-btn"
                   disabled={
                     !mcpEditName().trim() || !mcpEditUrl().trim() || mcpSaving()

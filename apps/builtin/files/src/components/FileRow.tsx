@@ -79,7 +79,7 @@ export function FileRow(props: FileRowProps) {
     >
       <button
         type="button"
-        class="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 border-0 bg-transparent p-0 text-left font-[inherit] text-[14px] font-medium text-inherit"
+        class="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 border-0 bg-transparent p-0 text-left font-[inherit] text-[0.875rem] font-medium text-inherit"
         onFocus={() => props.onSelect(props.fullPath)}
         onClick={() => {
           props.onSelect(props.fullPath);
@@ -103,7 +103,7 @@ export function FileRow(props: FileRowProps) {
         <button
           type="button"
           data-testid={`conflict-badge-${props.item.name}`}
-          class="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 transition hover:bg-amber-500/20 dark:text-amber-300"
+          class="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[0.6875rem] font-medium text-amber-700 transition hover:bg-amber-500/20 dark:text-amber-300"
           title={props.dict.resolveConflict}
           onClick={(e) => {
             e.stopPropagation();
@@ -139,14 +139,14 @@ export function FileRow(props: FileRowProps) {
 
       <Show when={!isDir() && typeof props.item.size === "number"}>
         <span
-          class="shrink-0 text-[12px] whitespace-nowrap text-ui-muted"
+          class="shrink-0 text-[0.75rem] whitespace-nowrap text-ui-muted"
           title={props.dict.bytesExact(props.item.size)}
         >
           {props.dict.formatSize(props.item.size)}
         </span>
       </Show>
       <Show when={isDir()}>
-        <span class="shrink-0 text-[12px] whitespace-nowrap text-ui-muted">
+        <span class="shrink-0 text-[0.75rem] whitespace-nowrap text-ui-muted">
           {props.isAppPkg ? props.dict.appPackageLabel : props.dict.folderLabel}
         </span>
       </Show>

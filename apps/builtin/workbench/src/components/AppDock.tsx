@@ -282,7 +282,7 @@ export function AppDock(props: AppDockProps) {
                     {(sp) => (
                       <span
                         aria-hidden="true"
-                        class="absolute -right-0.5 -bottom-0.5 flex h-[14px] min-w-[14px] items-center justify-center rounded-[4px] border border-[var(--ui-bg)] bg-[var(--ui-primary-container)] px-0.5 text-[8.5px] font-bold leading-none text-[var(--ui-on-primary-container)]"
+                        class="absolute -right-0.5 -bottom-0.5 flex h-[14px] min-w-[14px] items-center justify-center rounded-[4px] border border-[var(--ui-bg)] bg-[var(--ui-primary-container)] px-0.5 text-[0.5313rem] font-bold leading-none text-[var(--ui-on-primary-container)]"
                       >
                         {spaceMonogram(sp().name)}
                       </span>
@@ -345,7 +345,7 @@ export function AppDock(props: AppDockProps) {
                       {(sp) => (
                         <span
                           aria-hidden="true"
-                          class="absolute -right-0.5 -bottom-0.5 flex h-[14px] min-w-[14px] items-center justify-center rounded-[4px] border border-[var(--ui-bg)] bg-[var(--ui-surface-highest)] px-0.5 text-[8.5px] font-bold leading-none text-[var(--ui-ink)]"
+                          class="absolute -right-0.5 -bottom-0.5 flex h-[14px] min-w-[14px] items-center justify-center rounded-[4px] border border-[var(--ui-bg)] bg-[var(--ui-surface-highest)] px-0.5 text-[0.5313rem] font-bold leading-none text-[var(--ui-ink)]"
                         >
                           {spaceMonogram(sp().name)}
                         </span>
@@ -420,7 +420,7 @@ export function AppDock(props: AppDockProps) {
               style={{ top: `${menuY()}px`, left: "3.75rem" }}
               class="fixed z-50 w-48 rounded-xl border border-[var(--ui-border)] bg-[var(--ui-surface-floating)] p-1.5 text-[0.8125rem] text-[var(--ui-ink)] shadow-[var(--ui-shadow-md)]"
             >
-              <div class="truncate px-2 py-1 text-[11px] font-semibold text-[var(--ui-muted)]">
+              <div class="truncate px-2 py-1 text-[0.6875rem] font-semibold text-[var(--ui-muted)]">
                 {labelForPin(target().pin)}
               </div>
 

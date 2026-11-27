@@ -160,13 +160,13 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                             }}
                           >
                             <span class="inline-flex min-w-0 shrink-0 items-center gap-1.5">
-                              <span class="font-mono text-[12px] font-semibold whitespace-nowrap">
+                              <span class="font-mono text-[0.75rem] font-semibold whitespace-nowrap">
                                 {cmd.name}
                               </span>
                               <Show when={cmd.badge}>
                                 {(badge) => (
                                   <span
-                                    class={`inline-flex h-[17px] items-center rounded-full px-1.5 text-[10px] leading-none font-semibold ${
+                                    class={`inline-flex h-[17px] items-center rounded-full px-1.5 text-[0.625rem] leading-none font-semibold ${
                                       cmd.badgeActive
                                         ? "bg-ui-primary/16 text-ui-primary"
                                         : "bg-ui-ink/[0.07] text-ui-muted"
@@ -177,7 +177,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                                 )}
                               </Show>
                             </span>
-                            <span class="min-w-0 truncate text-[11.5px] text-ui-muted">
+                            <span class="min-w-0 truncate text-[0.7188rem] text-ui-muted">
                               {cmd.desc}
                             </span>
                           </button>
@@ -195,7 +195,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                 >
                   {(popup) => (
                     <div class="flex flex-col gap-0.5">
-                      <div class="px-2 py-1 font-mono text-[10.5px] font-semibold tracking-[0.02em] text-ui-muted">
+                      <div class="px-2 py-1 font-mono text-[0.6563rem] font-semibold tracking-[0.02em] text-ui-muted">
                         {popup().command}
                       </div>
                       <For each={popup().items}>
@@ -223,7 +223,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                               }}
                             >
                               <span class="inline-flex shrink-0 items-center gap-2">
-                                <span class="font-mono text-[12px] font-semibold">
+                                <span class="font-mono text-[0.75rem] font-semibold">
                                   {opt.value}
                                 </span>
                                 <Show
@@ -232,13 +232,13 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                                     opt.value.toLowerCase()
                                   }
                                 >
-                                  <span class="text-[11.5px] font-medium text-ui-muted">
+                                  <span class="text-[0.7188rem] font-medium text-ui-muted">
                                     {opt.label}
                                   </span>
                                 </Show>
                               </span>
                               <span class="inline-flex min-w-0 items-center gap-1.5">
-                                <span class="truncate text-[11.5px] text-ui-muted">
+                                <span class="truncate text-[0.7188rem] text-ui-muted">
                                   {opt.desc}
                                 </span>
                                 <Show when={opt.active}>
@@ -263,8 +263,8 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                   })()}
                 >
                   {(popup) => (
-                    <div class="flex items-center gap-2 px-2.5 py-1.5 text-[11.5px] text-ui-muted">
-                      <span class="shrink-0 rounded-md bg-ui-primary/12 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-ui-primary">
+                    <div class="flex items-center gap-2 px-2.5 py-1.5 text-[0.7188rem] text-ui-muted">
+                      <span class="shrink-0 rounded-md bg-ui-primary/12 px-1.5 py-0.5 font-mono text-[0.6875rem] font-semibold text-ui-primary">
                         {popup().command}
                       </span>
                       <span class="truncate">{popup().hint}</span>
@@ -285,7 +285,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
               <Show
                 when={s().filteredAtFiles().length > 0}
                 fallback={
-                  <div class="p-2.5 text-center text-[12px] text-ui-muted">
+                  <div class="p-2.5 text-center text-[0.75rem] text-ui-muted">
                     {t().filesRefEmpty}
                   </div>
                 }
@@ -296,7 +296,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                     return (
                       <button
                         type="button"
-                        class={`w-full cursor-pointer rounded-[7px] border-none px-2 py-1.5 text-left font-mono text-[12px] transition ${
+                        class={`w-full cursor-pointer rounded-[7px] border-none px-2 py-1.5 text-left font-mono text-[0.75rem] transition ${
                           isSelected()
                             ? "bg-ui-secondary-container text-ui-on-secondary-container"
                             : "bg-transparent text-ui-ink hover:bg-ui-secondary-container hover:text-ui-on-secondary-container"
@@ -358,7 +358,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                   fallback={
                     <button
                       type="button"
-                      class="inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-dashed border-ui-primary bg-ui-primary/8 px-2.5 font-[inherit] text-[11.5px] font-semibold text-ui-primary"
+                      class="inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-dashed border-ui-primary bg-ui-primary/8 px-2.5 font-[inherit] text-[0.7188rem] font-semibold text-ui-primary"
                       data-testid="agent-configure-models-btn"
                       onClick={() => s().setSettingsOpen(true)}
                     >
@@ -378,7 +378,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                     >
                       <NsPopoverTrigger
                         type="button"
-                        class="-ml-1.5 inline-flex h-7 max-w-[210px] cursor-pointer items-center gap-[5px] rounded-lg border border-transparent bg-transparent px-1.5 font-sans text-[12px] leading-[1.25] font-medium text-ui-muted transition hover:bg-ui-ink/6 hover:text-ui-ink"
+                        class="-ml-1.5 inline-flex h-7 max-w-[210px] cursor-pointer items-center gap-[5px] rounded-lg border border-transparent bg-transparent px-1.5 font-sans text-[0.75rem] leading-[1.25] font-medium text-ui-muted transition hover:bg-ui-ink/6 hover:text-ui-ink"
                         data-testid="agent-model-select"
                         title={`${s().activeProvider()?.name ?? ""} · ${s().activeModelId()}`}
                       >
@@ -423,7 +423,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                                       : "py-[3px]"
                                   }
                                 >
-                                  <div class="px-2 py-[3px] text-[10.5px] font-bold tracking-[0.04em] text-ui-muted uppercase">
+                                  <div class="px-2 py-[3px] text-[0.6563rem] font-bold tracking-[0.04em] text-ui-muted uppercase">
                                     {prov.name}
                                   </div>
                                   <For
@@ -440,7 +440,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                                       return (
                                         <button
                                           type="button"
-                                          class={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border-none px-2 py-1.5 text-left font-sans text-[12.5px] leading-[1.25] transition hover:bg-ui-ink/7 ${
+                                          class={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border-none px-2 py-1.5 text-left font-sans text-[0.7813rem] leading-[1.25] transition hover:bg-ui-ink/7 ${
                                             isActive()
                                               ? "bg-ui-primary/15 font-semibold text-ui-ink [&_svg]:text-ui-primary"
                                               : "bg-transparent text-ui-ink"
@@ -471,7 +471,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                           <div class="border-t border-ag-rim bg-transparent p-[5px]">
                             <button
                               type="button"
-                              class="inline-flex w-full cursor-pointer items-center gap-[7px] rounded-lg border-none bg-transparent px-2 py-1.5 font-[inherit] text-[12px] leading-[1.25] font-medium text-ui-muted transition hover:bg-ui-ink/7 hover:text-ui-ink"
+                              class="inline-flex w-full cursor-pointer items-center gap-[7px] rounded-lg border-none bg-transparent px-2 py-1.5 font-[inherit] text-[0.75rem] leading-[1.25] font-medium text-ui-muted transition hover:bg-ui-ink/7 hover:text-ui-ink"
                               onClick={() => {
                                 s().setModelMenuOpen(false);
                                 s().setSettingsOpen(true);
@@ -489,7 +489,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
 
                 <button
                   type="button"
-                  class={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 font-mono text-[11.5px] transition ${
+                  class={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 font-mono text-[0.7188rem] transition ${
                     s().currentInteractionMode() === "plan"
                       ? "border-ui-primary/55 bg-ui-primary/15 font-semibold text-ui-primary shadow-[inset_0_1px_0_rgba(255,255,255,0.12)] hover:bg-ui-primary/20"
                       : "border-transparent bg-transparent font-medium text-ui-muted hover:bg-ui-ink/6 hover:text-ui-ink"
@@ -524,7 +524,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                 <Show when={s().activePiModel()?.reasoning}>
                   <button
                     type="button"
-                    class={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 font-mono text-[11.5px] font-medium transition hover:opacity-100 ${
+                    class={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 font-mono text-[0.7188rem] font-medium transition hover:opacity-100 ${
                       s().thinkingLevel() !== "off"
                         ? "border-ui-primary/38 bg-ui-primary/10 text-ui-primary opacity-100"
                         : "border-transparent bg-transparent text-ui-muted opacity-88 hover:bg-ui-ink/6 hover:text-ui-ink"
@@ -549,7 +549,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                 >
                   <button
                     type="button"
-                    class={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2 font-mono text-[11.5px] font-medium transition disabled:cursor-default disabled:opacity-50 ${
+                    class={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2 font-mono text-[0.7188rem] font-medium transition disabled:cursor-default disabled:opacity-50 ${
                       s().contextUsage().pct >= 75
                         ? "border-ui-error/50 bg-ui-error/12 text-ui-error opacity-100"
                         : "cursor-pointer border-transparent bg-transparent text-ui-muted opacity-88 hover:bg-ui-ink/6 hover:text-ui-ink hover:opacity-100"
@@ -628,7 +628,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                 >
                   <button
                     type="button"
-                    class="h-7 cursor-pointer rounded-full border border-ui-border/90 bg-ui-surface px-[9px] font-[inherit] text-[11.5px] font-semibold whitespace-nowrap text-ui-ink transition hover:bg-ui-surface-high disabled:cursor-not-allowed disabled:opacity-40"
+                    class="h-7 cursor-pointer rounded-full border border-ui-border/90 bg-ui-surface px-[9px] font-[inherit] text-[0.7188rem] font-semibold whitespace-nowrap text-ui-ink transition hover:bg-ui-surface-high disabled:cursor-not-allowed disabled:opacity-40"
                     data-testid="agent-followup-btn"
                     onClick={() => void s().submitPrompt(undefined, "followUp")}
                   >
@@ -639,7 +639,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                   type="button"
                   class={
                     s().isCurrentThreadLive()
-                      ? "inline-flex h-7 cursor-pointer items-center justify-center gap-[5px] rounded-full border-none bg-ui-primary px-[11px] font-[inherit] text-[12px] font-semibold whitespace-nowrap text-ui-on-primary transition active:not-disabled:scale-97 disabled:cursor-not-allowed disabled:opacity-38"
+                      ? "inline-flex h-7 cursor-pointer items-center justify-center gap-[5px] rounded-full border-none bg-ui-primary px-[11px] font-[inherit] text-[0.75rem] font-semibold whitespace-nowrap text-ui-on-primary transition active:not-disabled:scale-97 disabled:cursor-not-allowed disabled:opacity-38"
                       : "inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-none bg-ui-primary text-ui-on-primary shadow-[inset_0_1px_0_rgba(255,255,255,0.25),0_2px_6px_color-mix(in_srgb,var(--ui-primary)_30%,transparent)] transition hover:brightness-107 active:not-disabled:scale-94 disabled:cursor-not-allowed disabled:opacity-34 disabled:shadow-none"
                   }
                   data-testid="agent-send-btn"

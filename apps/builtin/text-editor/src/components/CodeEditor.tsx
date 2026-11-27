@@ -610,7 +610,7 @@ export function CodeEditor(props: CodeEditorProps) {
           id="editorZoomHud"
           role="status"
           aria-live="polite"
-          class="pointer-events-none absolute top-2.5 left-1/2 z-20 -translate-x-1/2 rounded-full border border-ui-border bg-ui-surface/94 px-2.5 py-0.5 font-mono text-[12px] font-semibold text-ui-ink shadow-[0_4px_14px_rgba(15,23,42,0.12)] backdrop-blur-md tabular-nums"
+          class="pointer-events-none absolute top-2.5 left-1/2 z-20 -translate-x-1/2 rounded-full border border-ui-border bg-ui-surface/94 px-2.5 py-0.5 font-mono text-[0.75rem] font-semibold text-ui-ink shadow-[0_4px_14px_rgba(15,23,42,0.12)] backdrop-blur-md tabular-nums"
         >
           {zoomHudSize()}px
         </div>

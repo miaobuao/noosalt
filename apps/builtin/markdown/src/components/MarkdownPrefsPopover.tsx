@@ -26,7 +26,7 @@ export interface MarkdownPrefsPopoverProps {
 }
 
 const STEP_BTN_CLASS =
-  "h-6 min-w-[26px] cursor-pointer rounded-[6px] border-0 bg-transparent px-1.5 text-[13px] font-semibold text-ui-muted transition hover:not-disabled:bg-ui-surface-low hover:not-disabled:text-ui-ink disabled:cursor-not-allowed disabled:opacity-40";
+  "h-6 min-w-[26px] cursor-pointer rounded-[6px] border-0 bg-transparent px-1.5 text-[0.8125rem] font-semibold text-ui-muted transition hover:not-disabled:bg-ui-surface-low hover:not-disabled:text-ui-ink disabled:cursor-not-allowed disabled:opacity-40";
 
 export function MarkdownPrefsPopover(props: MarkdownPrefsPopoverProps) {
   return (
@@ -54,7 +54,7 @@ export function MarkdownPrefsPopover(props: MarkdownPrefsPopoverProps) {
         class="z-40 flex w-[min(248px,calc(100vw-16px))] flex-col gap-2 rounded-ui-md border border-ui-border bg-ui-surface-high p-2.5 text-ui-ink shadow-[0_10px_28px_rgba(0,0,0,0.2)]"
       >
         <div class="flex min-h-7 items-center justify-between gap-2 px-1">
-          <span class="text-[12.5px] font-medium text-ui-ink">
+          <span class="text-[0.7813rem] font-medium text-ui-ink">
             {props.dict.prefsFontSize}
           </span>
           <div class="inline-flex items-center gap-0.5 rounded-ui-xs border border-ui-border bg-ui-surface-container p-0.5">
@@ -70,7 +70,7 @@ export function MarkdownPrefsPopover(props: MarkdownPrefsPopoverProps) {
             >
               −
             </button>
-            <span class="ns-mono min-w-[38px] text-center text-[11.5px] text-ui-ink">
+            <span class="ns-mono min-w-[38px] text-center text-[0.7188rem] text-ui-ink">
               {props.prefs.fontSize}px
             </span>
             <button
@@ -124,7 +124,7 @@ export function MarkdownPrefsPopover(props: MarkdownPrefsPopoverProps) {
           <div class="my-0.5 h-px bg-ui-border" />
           <button
             type="button"
-            class="h-8 w-full cursor-pointer rounded-ui-xs border-0 bg-transparent px-2 text-left text-[12.5px] font-semibold text-ui-ink transition hover:bg-ui-surface-container"
+            class="h-8 w-full cursor-pointer rounded-ui-xs border-0 bg-transparent px-2 text-left text-[0.7813rem] font-semibold text-ui-ink transition hover:bg-ui-surface-container"
             onClick={() => {
               props.onOpenChange(false);
               props.onSaveAs();

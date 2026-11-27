@@ -181,7 +181,7 @@ export function ContextMenu(props: ContextMenuProps) {
             ) : (
               <NsDropdownMenuItem
                 class={cn(
-                  "rounded-ui-xs px-2.5 py-[7px] text-[13px] font-medium",
+                  "rounded-ui-xs px-2.5 py-[7px] text-[0.8125rem] font-medium",
                   entry.danger
                     ? "text-ui-error data-[highlighted]:bg-ui-error-container data-[highlighted]:text-ui-on-error-container"
                     : "text-ui-ink data-[highlighted]:bg-ui-secondary-container data-[highlighted]:text-ui-on-secondary-container",

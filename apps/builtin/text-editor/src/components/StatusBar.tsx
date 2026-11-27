@@ -37,7 +37,7 @@ export interface StatusBarProps {
 }
 
 const STATUS_BTN_BASE =
-  "inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-[7px] text-[11.5px] font-medium whitespace-nowrap transition duration-140 hover:not-disabled:bg-ui-surface-high hover:not-disabled:text-ui-ink disabled:cursor-default disabled:opacity-65";
+  "inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-[7px] text-[0.7188rem] font-medium whitespace-nowrap transition duration-140 hover:not-disabled:bg-ui-surface-high hover:not-disabled:text-ui-ink disabled:cursor-default disabled:opacity-65";
 
 export function StatusBar(props: StatusBarProps) {
   const indentText = () =>
@@ -54,7 +54,7 @@ export function StatusBar(props: StatusBarProps) {
 
   return (
     <footer
-      class="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-ui-border bg-ui-surface-low px-2.5 text-[11.5px] text-ui-muted select-none max-[560px]:h-6 max-[560px]:px-1.5 max-[560px]:text-[11px]"
+      class="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-ui-border bg-ui-surface-low px-2.5 text-[0.7188rem] text-ui-muted select-none max-[560px]:h-6 max-[560px]:px-1.5 max-[560px]:text-[0.6875rem]"
       aria-label="Editor status"
     >
       <div class="flex min-w-0 items-center gap-1">
@@ -85,7 +85,7 @@ export function StatusBar(props: StatusBarProps) {
 
         <Show when={props.largeFileMode}>
           <span
-            class="rounded-ui-pill bg-ui-error-container px-[7px] py-px text-[10.5px] font-semibold whitespace-nowrap text-ui-on-error-container"
+            class="rounded-ui-pill bg-ui-error-container px-[7px] py-px text-[0.6563rem] font-semibold whitespace-nowrap text-ui-on-error-container"
             title={props.dict.largeFileTooltip}
           >
             {props.dict.largeFileMode}
@@ -100,7 +100,7 @@ export function StatusBar(props: StatusBarProps) {
             value={props.languageId}
             onChange={(lang) => props.onLanguageChange(lang)}
             options={langOptions()}
-            triggerClass="h-[22px] min-h-0 gap-1 rounded-[6px] border-0 bg-transparent px-1.5 py-0 text-[11.5px] font-semibold text-ui-muted hover:border-transparent hover:bg-ui-surface-high hover:text-ui-ink"
+            triggerClass="h-[22px] min-h-0 gap-1 rounded-[6px] border-0 bg-transparent px-1.5 py-0 text-[0.7188rem] font-semibold text-ui-muted hover:border-transparent hover:bg-ui-surface-high hover:text-ui-ink"
             contentClass="min-w-[min(140px,calc(100vw-16px))]"
           />
         </div>
