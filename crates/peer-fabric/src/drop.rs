@@ -1491,6 +1491,9 @@ pub(crate) struct CustodianState {
     /// Live push subscribers per `(parent_domain, bucket)` (bounded channels, event-driven, zero polling).
     pub subscribers: BTreeMap<(AccessDomainId, DropBucketId), Vec<DropSubscriber>>,
     pub next_subscriber_id: u64,
+    /// Cached `drop-user` bucket -> user lookup per `parent_domain`, invalidated whenever `dom.head()` advances.
+    pub member_bucket_cache:
+        BTreeMap<AccessDomainId, (DomainControlId, BTreeMap<DropBucketId, UserId>)>,
 }
 
 impl CustodianState {
@@ -1542,16 +1545,15 @@ impl CustodianState {
         let mut min_seq: Option<NonZeroU64> = None;
         let mut max_seq: Option<NonZeroU64> = None;
         if let Some(start_seq) = NonZeroU64::new(start_after.saturating_add(1)) {
-            for (&(p, b, seq), _) in self.stored_items.range(
+            let mut range = self.stored_items.range(
                 (parent_domain, bucket, start_seq)..=(parent_domain, bucket, NonZeroU64::MAX),
-            ) {
-                if p != parent_domain || b != bucket {
-                    break;
-                }
-                if min_seq.is_none() {
-                    min_seq = Some(seq);
-                }
-                max_seq = Some(seq);
+            );
+            if let Some((&(_, _, first_seq), _)) = range.next() {
+                min_seq = Some(first_seq);
+                max_seq = match range.next_back() {
+                    Some((&(_, _, last_seq), _)) => Some(last_seq),
+                    None => Some(first_seq),
+                };
             }
         }
         let assigned_latest = self
@@ -2019,6 +2021,7 @@ impl crate::engine::FabricNode {
 
     /// Computes all `drop-user` buckets belonging to current and historical members of `parent_domain`
     /// (preventing other parent members from subscribing to a freshly-revoked member's residual bucket).
+    /// Cached per `(parent_domain, dom.head())` so custodian `DropPut` does not re-hash all members per request.
     fn parent_member_user_buckets(
         &self,
         parent_domain: AccessDomainId,
@@ -2026,18 +2029,48 @@ impl crate::engine::FabricNode {
         let Some(dom) = self.node.domain_state(parent_domain)? else {
             return Ok(BTreeMap::new());
         };
+        let head = dom.head();
+        if let Ok(st) = self.drop.lock()
+            && let Some(custodian) = st.custodian.as_ref()
+            && let Some((cached_head, cached_map)) =
+                custodian.member_bucket_cache.get(&parent_domain)
+            && *cached_head == head
+        {
+            return Ok(cached_map.clone());
+        }
         let mut map = BTreeMap::new();
-        for &user in dom.members().keys() {
+        for user in dom.all_historical_members() {
             map.insert(derive_user_drop_bucket(parent_domain, user), user);
         }
-        for cid in dom.control_ids() {
-            if let Some(snapshot) = dom.members_at(cid) {
-                for &user in snapshot.keys() {
-                    map.insert(derive_user_drop_bucket(parent_domain, user), user);
-                }
-            }
+        if let Ok(mut st) = self.drop.lock()
+            && let Some(custodian) = st.custodian.as_mut()
+        {
+            custodian
+                .member_bucket_cache
+                .insert(parent_domain, (head, map.clone()));
         }
         Ok(map)
+    }
+
+    fn is_parent_member_user_bucket(
+        &self,
+        parent_domain: AccessDomainId,
+        bucket: DropBucketId,
+    ) -> Result<bool, crate::engine::FabricError> {
+        let Some(dom) = self.node.domain_state(parent_domain)? else {
+            return Ok(false);
+        };
+        let head = dom.head();
+        if let Ok(st) = self.drop.lock()
+            && let Some(custodian) = st.custodian.as_ref()
+            && let Some((cached_head, cached_map)) =
+                custodian.member_bucket_cache.get(&parent_domain)
+            && *cached_head == head
+        {
+            return Ok(cached_map.contains_key(&bucket));
+        }
+        let map = self.parent_member_user_buckets(parent_domain)?;
+        Ok(map.contains_key(&bucket))
     }
 
     /// Sweeps ONLY expired custodian Drop metadata AND atomically releases their expired L2
@@ -2111,7 +2144,6 @@ impl crate::engine::FabricNode {
 
         // Strict bucket-to-envelope type binding & inner author validation (prevents cross-bucket
         // injection and bogus unknown-author spam into `drop-user` buckets).
-        let user_buckets = self.parent_member_user_buckets(parent_domain)?;
         match &envelope {
             DropEnvelopeV1::UserPayload(env) => {
                 if bucket != derive_user_drop_bucket(parent_domain, env.recipient)
@@ -2125,7 +2157,7 @@ impl crate::engine::FabricNode {
             }
             DropEnvelopeV1::DomainRecord(_) | DropEnvelopeV1::DomainControl(_) => {
                 // Forbid injecting domain envelopes into ANY member's `drop-user` bucket!
-                if user_buckets.contains_key(&bucket) {
+                if self.is_parent_member_user_bucket(parent_domain, bucket)? {
                     return Ok(crate::wire::PeerLinkResp::DropRejected);
                 }
                 let inner_author = envelope.inner_author();
@@ -3263,12 +3295,7 @@ impl crate::engine::FabricNode {
             DropEnvelopeV1::DomainRecord(rec) => {
                 let dom = rec.context.domain;
                 let obj = rec.context.object;
-                let pending_entry = DropPendingEntry {
-                    item_id,
-                    bucket,
-                    envelope: DropEnvelopeV1::DomainRecord(rec.clone()),
-                };
-                let pending_entry_bytes = Bytes::from(pending_entry.to_canonical_bytes());
+                let mut staged_pending: Option<DropPendingEntry> = None;
 
                 // Single ACID L2 transaction binding Admit | PendingDependency | DeterministicallyRejected
                 // with durable cursor advance (ZERO head-of-line blocking!).
@@ -3276,17 +3303,24 @@ impl crate::engine::FabricNode {
                 let outcome = self
                     .node
                     .admit_record_with_outcome_ops(
-                        rec,
+                        rec.clone(),
                         node_substrate::AdmissionOrigin::Remote,
                         |outcome| match outcome {
                             node_substrate::AcceptOutcome::PendingDependency { .. } => {
                                 if has_pending_capacity {
+                                    let entry = DropPendingEntry {
+                                        item_id,
+                                        bucket,
+                                        envelope: DropEnvelopeV1::DomainRecord(rec),
+                                    };
+                                    let encoded = Bytes::from(entry.to_canonical_bytes());
+                                    staged_pending = Some(entry);
                                     vec![
                                         cursor_op.clone(),
                                         FabricKvOp::Put {
                                             bucket: FabricBucket::PendingDeps as u8,
                                             key: item_id.as_bytes().to_vec(),
-                                            value: pending_entry_bytes.clone(),
+                                            value: encoded,
                                         },
                                     ]
                                 } else {
@@ -3314,10 +3348,7 @@ impl crate::engine::FabricNode {
 
                 if let Ok(mut st) = self.drop.lock() {
                     st.cursors.insert((custodian, bucket), next_cursor);
-                    if matches!(
-                        outcome,
-                        node_substrate::AcceptOutcome::PendingDependency { .. }
-                    ) {
+                    if let Some(pending_entry) = staged_pending {
                         st.pending_deps.insert(item_id, pending_entry);
                     }
                 }

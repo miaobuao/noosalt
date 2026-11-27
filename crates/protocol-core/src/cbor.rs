@@ -39,20 +39,72 @@ pub trait WireValue: Sized {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
+enum EncoderSink {
+    Vec(Vec<u8>),
+    Blake3(Box<blake3::Hasher>),
+}
+
+#[derive(Clone, Debug)]
 pub struct Encoder {
-    buf: Vec<u8>,
+    sink: EncoderSink,
+}
+
+impl Default for Encoder {
+    fn default() -> Self {
+        Self {
+            sink: EncoderSink::Vec(Vec::new()),
+        }
+    }
 }
 
 impl Encoder {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            buf: Vec::with_capacity(capacity),
+            sink: EncoderSink::Vec(Vec::with_capacity(capacity)),
+        }
+    }
+
+    /// Creates a streaming BLAKE3 hashing encoder pre-seeded with `prefix`, avoiding
+    /// intermediate canonical CBOR byte-vector allocations for large values.
+    pub fn blake3_with_prefix(prefix: &[u8]) -> Self {
+        let mut h = Box::new(blake3::Hasher::new());
+        h.update(prefix);
+        Self {
+            sink: EncoderSink::Blake3(h),
+        }
+    }
+
+    pub fn update_raw(&mut self, bytes: &[u8]) {
+        match &mut self.sink {
+            EncoderSink::Vec(buf) => buf.extend_from_slice(bytes),
+            EncoderSink::Blake3(h) => {
+                h.update(bytes);
+            }
+        }
+    }
+
+    pub fn push_raw(&mut self, byte: u8) {
+        match &mut self.sink {
+            EncoderSink::Vec(buf) => buf.push(byte),
+            EncoderSink::Blake3(h) => {
+                h.update(&[byte]);
+            }
+        }
+    }
+
+    pub fn finalize_blake3(self) -> [u8; 32] {
+        match self.sink {
+            EncoderSink::Blake3(h) => *h.finalize().as_bytes(),
+            EncoderSink::Vec(buf) => *blake3::hash(&buf).as_bytes(),
         }
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
-        self.buf
+        match self.sink {
+            EncoderSink::Vec(buf) => buf,
+            EncoderSink::Blake3(_) => Vec::new(),
+        }
     }
 
     fn write_head(&mut self, major: u8, value: u64) {
@@ -79,7 +131,7 @@ impl Encoder {
             tmp[1..9].copy_from_slice(&value.to_be_bytes());
             9
         };
-        self.buf.extend_from_slice(&tmp[..n]);
+        self.update_raw(&tmp[..n]);
     }
 
     pub fn unsigned(&mut self, value: u64) {
@@ -97,21 +149,21 @@ impl Encoder {
     }
 
     pub fn boolean(&mut self, value: bool) {
-        self.buf.push(if value { 0xf5 } else { 0xf4 });
+        self.push_raw(if value { 0xf5 } else { 0xf4 });
     }
 
     pub fn null(&mut self) {
-        self.buf.push(0xf6);
+        self.push_raw(0xf6);
     }
 
     pub fn bytes(&mut self, value: &[u8]) {
         self.write_head(2, value.len() as u64);
-        self.buf.extend_from_slice(value);
+        self.update_raw(value);
     }
 
     pub fn text(&mut self, value: &str) {
         self.write_head(3, value.len() as u64);
-        self.buf.extend_from_slice(value.as_bytes());
+        self.update_raw(value.as_bytes());
     }
 
     pub fn array(&mut self, len: u64) {

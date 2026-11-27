@@ -398,6 +398,8 @@ struct StoreData {
 struct InMemoryStoreInner {
     live: StoreData,
     durable: StoreData,
+    dirty_kv: BTreeSet<(KvNamespace, Vec<u8>)>,
+    dirty_blobs: BTreeSet<BlobChunkId>,
     fail_next_commit: bool,
     fail_next_flush: bool,
     fail_next_flush_after_durable: bool,
@@ -446,6 +448,8 @@ impl InMemoryRawStore {
             inner: Arc::new(Mutex::new(InMemoryStoreInner {
                 live: recovered.clone(),
                 durable: recovered,
+                dirty_kv: BTreeSet::new(),
+                dirty_blobs: BTreeSet::new(),
                 fail_next_commit: false,
                 fail_next_flush: false,
                 fail_next_flush_after_durable: false,
@@ -465,18 +469,20 @@ impl RawStorePort for InMemoryRawStore {
                 st.fail_next_commit = false;
                 return Err(HalError::Store("injected commit_batch I/O failure".into()));
             }
-            let mut next = st.live.kv.clone();
             for op in ops {
                 match op {
                     KvWriteOp::Put { ns, key, value } => {
-                        next.insert((ns, key), value);
+                        let k = (ns, key);
+                        st.dirty_kv.insert(k.clone());
+                        st.live.kv.insert(k, value);
                     }
                     KvWriteOp::Delete { ns, key } => {
-                        next.remove(&(ns, key));
+                        let k = (ns, key);
+                        st.live.kv.remove(&k);
+                        st.dirty_kv.insert(k);
                     }
                 }
             }
-            st.live.kv = next;
             Ok(())
         })
     }
@@ -491,7 +497,22 @@ impl RawStorePort for InMemoryRawStore {
                 st.fail_next_flush = false;
                 return Err(HalError::Store("injected flush_durable I/O failure".into()));
             }
-            st.durable = st.live.clone();
+            let dirty_kv = std::mem::take(&mut st.dirty_kv);
+            for k in dirty_kv {
+                if let Some(v) = st.live.kv.get(&k).cloned() {
+                    st.durable.kv.insert(k, v);
+                } else {
+                    st.durable.kv.remove(&k);
+                }
+            }
+            let dirty_blobs = std::mem::take(&mut st.dirty_blobs);
+            for id in dirty_blobs {
+                if let Some(v) = st.live.blobs.get(&id).cloned() {
+                    st.durable.blobs.insert(id, v);
+                } else {
+                    st.durable.blobs.remove(&id);
+                }
+            }
             if st.fail_next_flush_after_durable {
                 st.fail_next_flush_after_durable = false;
                 return Err(HalError::Store(
@@ -545,16 +566,17 @@ impl RawStorePort for InMemoryRawStore {
                 .lock()
                 .map_err(|_| HalError::Store("store lock poisoned".into()))?;
             let max_items = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+            let start = match &cursor {
+                Some(c) if c.0.as_slice() >= range.prefix.as_slice() => {
+                    std::ops::Bound::Excluded((ns, c.0.clone()))
+                }
+                _ => std::ops::Bound::Included((ns, range.prefix.clone())),
+            };
             let mut entries = Vec::new();
             let mut has_more = false;
-            for ((entry_ns, key), val) in &st.live.kv {
+            for ((entry_ns, key), val) in st.live.kv.range((start, std::ops::Bound::Unbounded)) {
                 if *entry_ns != ns || !key.starts_with(&range.prefix) {
-                    continue;
-                }
-                if let Some(ref cur) = cursor
-                    && key <= &cur.0
-                {
-                    continue;
+                    break;
                 }
                 if entries.len() == max_items {
                     has_more = true;
@@ -573,6 +595,27 @@ impl RawStorePort for InMemoryRawStore {
                 .lock()
                 .map_err(|_| HalError::Store("store lock poisoned".into()))?;
             st.live.blobs.insert(id, bytes);
+            st.dirty_blobs.insert(id);
+            Ok(())
+        })
+    }
+
+    fn put_blob_chunks(
+        &self,
+        chunks: Vec<(BlobChunkId, Bytes)>,
+    ) -> HalFuture<'_, Result<(), HalError>> {
+        Box::pin(async move {
+            if chunks.is_empty() {
+                return Ok(());
+            }
+            let mut st = self
+                .inner
+                .lock()
+                .map_err(|_| HalError::Store("store lock poisoned".into()))?;
+            for (id, bytes) in chunks {
+                st.live.blobs.insert(id, bytes);
+                st.dirty_blobs.insert(id);
+            }
             Ok(())
         })
     }
@@ -614,6 +657,7 @@ impl RawStorePort for InMemoryRawStore {
                 .map_err(|_| HalError::Store("store lock poisoned".into()))?;
             for id in ids {
                 st.live.blobs.remove(&id);
+                st.dirty_blobs.insert(id);
             }
             Ok(())
         })
@@ -626,6 +670,21 @@ impl RawStorePort for InMemoryRawStore {
                 .lock()
                 .map_err(|_| HalError::Store("store lock poisoned".into()))?;
             Ok(st.live.blobs.keys().copied().collect())
+        })
+    }
+
+    fn list_blob_chunk_sizes(&self) -> HalFuture<'_, Result<Vec<(BlobChunkId, u64)>, HalError>> {
+        Box::pin(async move {
+            let st = self
+                .inner
+                .lock()
+                .map_err(|_| HalError::Store("store lock poisoned".into()))?;
+            Ok(st
+                .live
+                .blobs
+                .iter()
+                .map(|(&id, bytes)| (id, bytes.len() as u64))
+                .collect())
         })
     }
 }

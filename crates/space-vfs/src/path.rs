@@ -50,6 +50,12 @@ impl AsRef<str> for VfsSegment {
     }
 }
 
+impl std::borrow::Borrow<str> for VfsSegment {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 impl fmt::Display for VfsSegment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)

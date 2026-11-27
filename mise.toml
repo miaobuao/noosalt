@@ -163,3 +163,7 @@ run = [
   "node --test verification/code-mutations/check.test.mjs",
   "node verification/code-mutations/check.mjs",
 ]
+
+[tasks.bench]
+description = "Run full-stack pre-release performance acceptance benchmark suite"
+run = "cargo bench -p node-bootstrap --bench perf_acceptance --locked"

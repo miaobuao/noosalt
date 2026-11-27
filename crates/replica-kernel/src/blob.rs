@@ -8,8 +8,8 @@ use protocol_core::{
     AEAD_TAG_BYTES, AccessDomainId, BlobChunkId, BlobCompressionPolicy, BlobCompressionV1,
     ChunkFingerprint, ChunkLogicalLen, DecodeError, Decoder, DomainControlId, DomainIndexKey,
     Encoder, MAX_AEAD_CIPHERTEXT_BYTES, ObjectNonce, SchemaVersion, SymmetricKey, WireValue,
-    aead_decrypt_detached, aead_encrypt, compress_blob_chunk, decompress_blob_chunk_exact,
-    derive_content_hash,
+    aead_decrypt_detached, aead_encrypt, compress_blob_chunk, decompress_blob_chunk_exact_owned,
+    derive_content_hash_wire,
 };
 use zeroize::Zeroizing;
 
@@ -273,8 +273,7 @@ impl CipherObjectV1 {
     }
 
     pub fn id(&self) -> BlobChunkId {
-        let bytes = self.to_canonical_bytes();
-        let hash = derive_content_hash(&bytes);
+        let hash = derive_content_hash_wire(self);
         BlobChunkId::from_bytes(*hash.as_bytes())
     }
 }
@@ -720,8 +719,11 @@ pub fn open_chunk(
         aead_decrypt_detached(&sym_key, object.header().nonce(), object.ciphertext(), &aad)?;
 
     // Step 3/4: Fail-closed bounded single-frame decompression with exact logical_length check
-    let plaintext =
-        decompress_blob_chunk_exact(descriptor.compression(), &opened, descriptor.logical_len())?;
+    let plaintext = decompress_blob_chunk_exact_owned(
+        descriptor.compression(),
+        opened,
+        descriptor.logical_len(),
+    )?;
 
     // Step 5: Verify K_index fingerprint over uncompressed plaintext
     if !index.verify(&plaintext, descriptor.fingerprint()) {
@@ -756,9 +758,17 @@ where
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
+    if let Ok(cap) = usize::try_from(len.min(64 * 1024 * 1024)) {
+        out.try_reserve(cap)
+            .map_err(|_| KernelError::InvalidBlobRange)?;
+    }
+    let mut cached_index: Option<(DomainControlId, DomainIndexKey)> = None;
     let mut cursor: u64 = 0;
     for chunk in blob.chunks() {
         let chunk_start = cursor;
+        if chunk_start >= end {
+            break;
+        }
         let chunk_end = chunk_start
             .checked_add(chunk.logical_length())
             .ok_or(KernelError::InvalidBlobRange)?;
@@ -767,10 +777,20 @@ where
         if let Some((sel_start, sel_end)) =
             compute_chunk_overlap(chunk_start, chunk.logical_len(), offset, end)?
         {
-            let index =
-                index_for_phase(chunk.index_phase()).ok_or(KernelError::MissingPhaseSecret)?;
+            let phase = chunk.index_phase();
+            let index = match &cached_index {
+                Some((p, idx)) if *p == phase => idx,
+                _ => {
+                    let idx = index_for_phase(phase).ok_or(KernelError::MissingPhaseSecret)?;
+                    cached_index = Some((phase, idx));
+                    match &cached_index {
+                        Some((_, idx)) => idx,
+                        None => return Err(KernelError::MissingPhaseSecret),
+                    }
+                }
+            };
             let obj = fetch_chunk(chunk.chunk_id()).ok_or(KernelError::MissingBlobChunk)?;
-            let plain = open_chunk(&index, chunk, &obj)?;
+            let plain = open_chunk(index, chunk, &obj)?;
             let slice = plain
                 .get(sel_start..sel_end)
                 .ok_or(KernelError::InvalidBlobRange)?;

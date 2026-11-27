@@ -360,7 +360,6 @@ impl UserControlState {
     }
 
     pub fn apply(&mut self, record: UserControlRecordV1) -> Result<(), KernelError> {
-        record.verify()?;
         if let Some(bound_user) = self.user
             && bound_user != record.user
         {
@@ -368,13 +367,16 @@ impl UserControlState {
         }
         let expected_seq = self.records.len() as u64;
         if record.seq < expected_seq {
-            // Idempotent duplicate check.
+            // Fast idempotent duplicate check before Ed25519 verification: exact equality
+            // against an already-verified historical record needs no signature re-check.
             let idx = usize::try_from(record.seq).map_err(|_| KernelError::InvalidControlChain)?;
             if self.records.get(idx) == Some(&record) {
                 return Ok(());
             }
+            record.verify()?;
             return Err(KernelError::InvalidControlChain);
         }
+        record.verify()?;
         if record.seq != expected_seq {
             return Err(KernelError::InvalidControlChain);
         }

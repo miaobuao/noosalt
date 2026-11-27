@@ -419,15 +419,8 @@ impl FabricNode {
             }
             // Mark users added from this domain as seen so multi-domain co-members aren't duplicated.
             if let Some(dom) = self.node.domain_state(domain)? {
-                for &u in dom.members().keys() {
+                for u in dom.all_historical_members() {
                     seen_users.insert(u);
-                }
-                for cid in dom.control_ids() {
-                    if let Some(snap) = dom.members_at(cid) {
-                        for &u in snap.keys() {
-                            seen_users.insert(u);
-                        }
-                    }
                 }
             }
         }

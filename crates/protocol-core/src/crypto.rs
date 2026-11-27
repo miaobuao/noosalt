@@ -176,7 +176,7 @@ impl DomainIndexKey {
 
 #[derive(Clone)]
 pub struct SigningKeyPair {
-    seed: Zeroizing<[u8; 32]>,
+    signing_key: SigningKey,
     verifying_bytes: [u8; 32],
 }
 
@@ -188,10 +188,12 @@ impl fmt::Debug for SigningKeyPair {
 
 impl SigningKeyPair {
     pub fn from_seed(seed: [u8; 32]) -> Self {
+        let mut seed = Zeroizing::new(seed);
         let sk = SigningKey::from_bytes(&seed);
         let vk = sk.verifying_key().to_bytes();
+        seed.zeroize();
         Self {
-            seed: Zeroizing::new(seed),
+            signing_key: sk,
             verifying_bytes: vk,
         }
     }
@@ -201,12 +203,11 @@ impl SigningKeyPair {
     }
 
     pub fn sign(&self, purpose: &[u8], message: &[u8]) -> Ed25519Signature {
-        let sk = SigningKey::from_bytes(&self.seed);
         let mut h = blake3::Hasher::new();
         h.update(purpose);
         h.update(message);
         let digest = h.finalize();
-        let sig = sk.sign(digest.as_bytes());
+        let sig = self.signing_key.sign(digest.as_bytes());
         Ed25519Signature::from_bytes(sig.to_bytes())
     }
 }
@@ -333,7 +334,7 @@ pub fn aead_decrypt_detached(
 
 #[derive(Clone)]
 pub struct HpkeKeyPair {
-    seed: Zeroizing<[u8; 32]>,
+    private_key: <X25519HkdfSha256 as Kem>::PrivateKey,
     public_key: HpkePublicKey,
 }
 
@@ -341,18 +342,20 @@ impl fmt::Debug for HpkeKeyPair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HpkeKeyPair")
             .field("public_key", &self.public_key)
-            .field("seed", &"[REDACTED]")
+            .field("private_key", &"[REDACTED]")
             .finish()
     }
 }
 
 impl HpkeKeyPair {
     pub fn from_seed(seed: [u8; 32]) -> Self {
-        let (_sk, pk) = X25519HkdfSha256::derive_keypair(&seed);
+        let mut seed = Zeroizing::new(seed);
+        let (sk, pk) = X25519HkdfSha256::derive_keypair(&*seed);
         let mut pk_bytes = [0u8; 32];
         pk_bytes.copy_from_slice(&pk.to_bytes());
+        seed.zeroize();
         Self {
-            seed: Zeroizing::new(seed),
+            private_key: sk,
             public_key: HpkePublicKey::from_bytes(pk_bytes),
         }
     }
@@ -367,13 +370,12 @@ impl HpkeKeyPair {
         info: &[u8],
         aad: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        let (sk, _) = X25519HkdfSha256::derive_keypair(&*self.seed);
         let encapped = <X25519HkdfSha256 as Kem>::EncappedKey::from_bytes(&boxed.encapsulated)
             .map_err(|_| CoreError::AeadDecryptFailed)?;
         let plain =
             hpke::single_shot_open::<HpkeChaCha20Poly1305, HpkeHkdfSha256, X25519HkdfSha256>(
                 &OpModeR::Base,
-                &sk,
+                &self.private_key,
                 &encapped,
                 info,
                 &boxed.ciphertext,
@@ -482,11 +484,24 @@ pub fn derive_object_id(domain: AccessDomainId, canonical_genesis_cbor: &[u8]) -
     ObjectId::from_bytes(*h.finalize().as_bytes())
 }
 
+pub fn derive_object_id_wire(domain: AccessDomainId, genesis: &impl WireValue) -> ObjectId {
+    let mut enc = Encoder::blake3_with_prefix(b"noosalt/object-id/v1");
+    enc.update_raw(domain.as_bytes());
+    genesis.encode(&mut enc);
+    ObjectId::from_bytes(enc.finalize_blake3())
+}
+
 pub fn derive_record_aad(context_cbor: &[u8]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"noosalt/record-aad/v1");
     h.update(context_cbor);
     *h.finalize().as_bytes()
+}
+
+pub fn derive_record_aad_wire(context: &impl WireValue) -> [u8; 32] {
+    let mut enc = Encoder::blake3_with_prefix(b"noosalt/record-aad/v1");
+    context.encode(&mut enc);
+    enc.finalize_blake3()
 }
 
 pub fn derive_record_sig_msg(context_cbor: &[u8], ciphertext_cbor: &[u8]) -> [u8; 32] {
@@ -497,11 +512,27 @@ pub fn derive_record_sig_msg(context_cbor: &[u8], ciphertext_cbor: &[u8]) -> [u8
     *h.finalize().as_bytes()
 }
 
+pub fn derive_record_sig_msg_wire(
+    context: &impl WireValue,
+    ciphertext: &impl WireValue,
+) -> [u8; 32] {
+    let mut enc = Encoder::blake3_with_prefix(b"noosalt/record-sig/v1");
+    context.encode(&mut enc);
+    ciphertext.encode(&mut enc);
+    enc.finalize_blake3()
+}
+
 pub fn derive_record_id(signed_record_cbor: &[u8]) -> RecordId {
     let mut h = blake3::Hasher::new();
     h.update(b"noosalt/record-id/v1");
     h.update(signed_record_cbor);
     RecordId::from_bytes(*h.finalize().as_bytes())
+}
+
+pub fn derive_record_id_wire(signed_record: &impl WireValue) -> RecordId {
+    let mut enc = Encoder::blake3_with_prefix(b"noosalt/record-id/v1");
+    signed_record.encode(&mut enc);
+    RecordId::from_bytes(enc.finalize_blake3())
 }
 
 pub fn derive_subkey_id(
@@ -524,6 +555,12 @@ pub fn derive_content_hash(payload_bytes: &[u8]) -> ContentHash {
     h.update(b"noosalt/content-root/v1");
     h.update(payload_bytes);
     ContentHash::from_bytes(*h.finalize().as_bytes())
+}
+
+pub fn derive_content_hash_wire(value: &impl WireValue) -> ContentHash {
+    let mut enc = Encoder::blake3_with_prefix(b"noosalt/content-root/v1");
+    value.encode(&mut enc);
+    ContentHash::from_bytes(enc.finalize_blake3())
 }
 
 fn derive_chunk_fingerprint(

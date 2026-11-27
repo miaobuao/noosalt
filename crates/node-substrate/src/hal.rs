@@ -205,6 +205,18 @@ pub trait RawStorePort: Send + Sync {
     ) -> HalFuture<'_, Result<KvPage, HalError>>;
 
     fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>>;
+    /// Batched content-addressed blob chunk write (default falls back to sequential writes).
+    fn put_blob_chunks(
+        &self,
+        chunks: Vec<(BlobChunkId, Bytes)>,
+    ) -> HalFuture<'_, Result<(), HalError>> {
+        Box::pin(async move {
+            for (id, bytes) in chunks {
+                self.put_blob_chunk(id, bytes).await?;
+            }
+            Ok(())
+        })
+    }
     fn get_blob_chunk(&self, id: BlobChunkId) -> HalFuture<'_, Result<Option<Bytes>, HalError>>;
     /// Returns the exact subset of `ids` currently present in storage.
     fn has_blob_chunks(
@@ -213,6 +225,19 @@ pub trait RawStorePort: Send + Sync {
     ) -> HalFuture<'_, Result<BTreeSet<BlobChunkId>, HalError>>;
     fn delete_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<(), HalError>>;
     fn list_blob_chunk_ids(&self) -> HalFuture<'_, Result<Vec<BlobChunkId>, HalError>>;
+    /// Lists stored blob chunk IDs together with their physical byte lengths without reading payloads.
+    fn list_blob_chunk_sizes(&self) -> HalFuture<'_, Result<Vec<(BlobChunkId, u64)>, HalError>> {
+        Box::pin(async move {
+            let ids = self.list_blob_chunk_ids().await?;
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(raw) = self.get_blob_chunk(id).await? {
+                    out.push((id, raw.len() as u64));
+                }
+            }
+            Ok(out)
+        })
+    }
 
     /// Returns currently available storage bytes on the underlying volume / browser storage quota,
     /// if observable by the driver (used by L3 Drop elastic quota: `1/4` above a 4 GiB floor).

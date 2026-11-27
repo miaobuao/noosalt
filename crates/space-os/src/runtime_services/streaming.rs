@@ -35,6 +35,7 @@ pub(crate) struct SaveAsWriteSession {
 struct TrackedSession<T> {
     node_id: u64,
     pid: u64,
+    last_activity_ms: Arc<AtomicU64>,
     state: Arc<tokio::sync::Mutex<Option<T>>>,
 }
 
@@ -108,11 +109,13 @@ impl StreamingSessionRegistry {
                 "too many active streaming sessions for process",
             ));
         }
+        let activity = session.last_activity_ms;
         guard.vfs_writes.insert(
             session_id,
             TrackedSession {
                 node_id,
                 pid,
+                last_activity_ms: Arc::new(AtomicU64::new(activity)),
                 state: Arc::new(tokio::sync::Mutex::new(Some(session))),
             },
         );
@@ -191,11 +194,13 @@ impl StreamingSessionRegistry {
                 "too many active streaming sessions for process",
             ));
         }
+        let activity = session.last_activity_ms;
         guard.save_as_streams.insert(
             session_id,
             TrackedSession {
                 node_id,
                 pid,
+                last_activity_ms: Arc::new(AtomicU64::new(activity)),
                 state: Arc::new(tokio::sync::Mutex::new(Some(session))),
             },
         );
@@ -392,15 +397,35 @@ impl StreamingSessionRegistry {
             let Ok(guard) = self.maps.lock() else {
                 return 0;
             };
+            // Pre-filter by lock-free `last_activity_ms` so active GB uploads never contend on
+            // each other's async session mutexes during background expiration sweeps.
             let vfs: Vec<_> = guard
                 .vfs_writes
                 .iter()
-                .map(|(k, t)| (k.clone(), Arc::clone(&t.state)))
+                .filter(|(_, t)| {
+                    now_ms.saturating_sub(t.last_activity_ms.load(Ordering::Relaxed)) > timeout_ms
+                })
+                .map(|(k, t)| {
+                    (
+                        k.clone(),
+                        Arc::clone(&t.last_activity_ms),
+                        Arc::clone(&t.state),
+                    )
+                })
                 .collect();
             let save: Vec<_> = guard
                 .save_as_streams
                 .iter()
-                .map(|(k, t)| (k.clone(), Arc::clone(&t.state)))
+                .filter(|(_, t)| {
+                    now_ms.saturating_sub(t.last_activity_ms.load(Ordering::Relaxed)) > timeout_ms
+                })
+                .map(|(k, t)| {
+                    (
+                        k.clone(),
+                        Arc::clone(&t.last_activity_ms),
+                        Arc::clone(&t.state),
+                    )
+                })
                 .collect();
             (vfs, save)
         };
@@ -408,11 +433,15 @@ impl StreamingSessionRegistry {
         let mut expired_count = 0_usize;
         let mut session_ids = Vec::new();
 
-        for (id, state) in vfs_candidates {
+        for (id, activity, state) in vfs_candidates {
             let mut guard = state.lock().await;
-            let expired = guard
-                .as_ref()
-                .is_some_and(|s| now_ms.saturating_sub(s.last_activity_ms) > timeout_ms);
+            let expired = match guard.as_ref() {
+                Some(s) => {
+                    activity.store(s.last_activity_ms, Ordering::Relaxed);
+                    now_ms.saturating_sub(s.last_activity_ms) > timeout_ms
+                }
+                None => false,
+            };
             if expired {
                 if let Some(session) = guard.take() {
                     if let Some(sid) = session.target.session_id() {
@@ -425,11 +454,15 @@ impl StreamingSessionRegistry {
             }
         }
 
-        for (id, state) in save_candidates {
+        for (id, activity, state) in save_candidates {
             let mut guard = state.lock().await;
-            let expired = guard
-                .as_ref()
-                .is_some_and(|s| now_ms.saturating_sub(s.last_activity_ms) > timeout_ms);
+            let expired = match guard.as_ref() {
+                Some(s) => {
+                    activity.store(s.last_activity_ms, Ordering::Relaxed);
+                    now_ms.saturating_sub(s.last_activity_ms) > timeout_ms
+                }
+                None => false,
+            };
             if expired {
                 if let Some(session) = guard.take() {
                     session_ids.push(session.target.stream.session_id());

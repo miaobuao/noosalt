@@ -1071,7 +1071,22 @@ impl RawStorePort for WasmIdbRawStore {
     }
 
     fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>> {
+        self.put_blob_chunks(vec![(id, bytes)])
+    }
+
+    fn put_blob_chunks(
+        &self,
+        chunks: Vec<(BlobChunkId, Bytes)>,
+    ) -> HalFuture<'_, Result<(), HalError>> {
         let fut = SendWrapper::new(async move {
+            if chunks.is_empty() {
+                let guard = self
+                    .mirror
+                    .lock()
+                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+                let _ = guard.active()?;
+                return Ok(());
+            }
             let _write_guard = self.write_gate.lock().await;
             {
                 let guard = self
@@ -1080,12 +1095,14 @@ impl RawStorePort for WasmIdbRawStore {
                     .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
                 let _ = guard.active()?;
             }
-            let bytes_clone = bytes.clone();
+            let ids: Vec<BlobChunkId> = chunks.iter().map(|(id, _)| *id).collect();
             run_strict_write_tx(&self.db, STORE_BLOBS, move |tx| {
                 let store = tx.object_store(STORE_BLOBS)?;
-                let k = JsValue::from_str(&hex::encode(id.as_bytes()));
-                let v = Uint8Array::from(bytes_clone.as_ref());
-                let _req = store.put_with_key(&v.into(), &k)?;
+                for (id, bytes) in chunks {
+                    let k = JsValue::from_str(&hex::encode(id.as_bytes()));
+                    let v = Uint8Array::from(bytes.as_ref());
+                    let _req = store.put_with_key(&v.into(), &k)?;
+                }
                 Ok(())
             })
             .await?;
@@ -1093,7 +1110,10 @@ impl RawStorePort for WasmIdbRawStore {
                 .mirror
                 .lock()
                 .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            guard.active_mut()?.blob_ids.insert(id);
+            let mirror = guard.active_mut()?;
+            for id in ids {
+                mirror.blob_ids.insert(id);
+            }
             Ok(())
         });
         Box::pin(fut)

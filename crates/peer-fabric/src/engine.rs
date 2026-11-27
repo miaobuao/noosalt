@@ -152,6 +152,64 @@ async fn drive_concurrent_tasks<Item, NextFut, MakeTask>(
     .await;
 }
 
+/// Orders a batch of `SignedRecordV1`s topologically (parents before children within the batch)
+/// in O((N + E) log N) time so sync intake admits causal chains in a single pass.
+fn topo_sort_records(records: Vec<SignedRecordV1>) -> Vec<SignedRecordV1> {
+    let n = records.len();
+    if n <= 1 {
+        return records;
+    }
+    let ids: Vec<RecordId> = records.iter().map(SignedRecordV1::record_id).collect();
+    let mut id_to_idx: BTreeMap<RecordId, usize> = BTreeMap::new();
+    for (idx, &rid) in ids.iter().enumerate() {
+        id_to_idx.entry(rid).or_insert(idx);
+    }
+    let mut in_degree = vec![0usize; n];
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (idx, rec) in records.iter().enumerate() {
+        for &p in rec.context.parents.iter() {
+            if let Some(&p_idx) = id_to_idx.get(&p)
+                && p_idx != idx
+            {
+                in_degree[idx] = in_degree[idx].saturating_add(1);
+                children[p_idx].push(idx);
+            }
+        }
+    }
+    let mut queue: Vec<usize> = Vec::with_capacity(n);
+    for (idx, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            queue.push(idx);
+        }
+    }
+    let mut head = 0usize;
+    while head < queue.len() {
+        let u = queue[head];
+        head += 1;
+        for &v in &children[u] {
+            in_degree[v] = in_degree[v].saturating_sub(1);
+            if in_degree[v] == 0 {
+                queue.push(v);
+            }
+        }
+    }
+    if queue.len() < n {
+        for (idx, &deg) in in_degree.iter().enumerate() {
+            if deg > 0 {
+                queue.push(idx);
+            }
+        }
+    }
+    let mut slots: Vec<Option<SignedRecordV1>> = records.into_iter().map(Some).collect();
+    let mut ordered = Vec::with_capacity(n);
+    for idx in queue {
+        if let Some(rec) = slots[idx].take() {
+            ordered.push(rec);
+        }
+    }
+    ordered
+}
+
 fn sync_phase_secret_aad(
     domain: AccessDomainId,
     phase: DomainControlId,
@@ -714,19 +772,29 @@ impl FabricNode {
         scope.encode(&mut scope_enc);
         let scope_hash = derive_content_hash(&scope_enc.into_bytes());
 
-        let records = self.node.domain_records(domain)?;
-        let mut ids: Vec<RecordId> = records
-            .into_iter()
-            .filter(|r| scope.contains(&r.context.object))
-            .map(|r| r.record_id())
-            .collect();
-        ids.sort();
-        ids.dedup();
-
         let mut root_enc = Encoder::default();
-        root_enc.array(ids.len() as u64);
-        for id in ids {
-            id.encode(&mut root_enc);
+        match scope {
+            ObjectScope::All => {
+                let ids = self.node.domain_record_ids(domain)?;
+                root_enc.array(ids.len() as u64);
+                for id in ids {
+                    id.encode(&mut root_enc);
+                }
+            }
+            ObjectScope::Subset(_) => {
+                let records = self.node.domain_records(domain)?;
+                let mut ids: Vec<RecordId> = records
+                    .into_iter()
+                    .filter(|r| scope.contains(&r.context.object))
+                    .map(|r| r.record_id())
+                    .collect();
+                ids.sort();
+                ids.dedup();
+                root_enc.array(ids.len() as u64);
+                for id in ids {
+                    id.encode(&mut root_enc);
+                }
+            }
         }
         let sync_root = derive_content_hash(&root_enc.into_bytes());
         Ok((scope_hash, sync_root))
@@ -1089,11 +1157,13 @@ impl FabricNode {
                     return Ok(PeerLinkResp::Unauthorized);
                 }
 
-                // Admit any offered records in causal order (strictly scoped to `domain`!)
-                let mut pending: Vec<SignedRecordV1> = offered_records
-                    .into_iter()
-                    .filter(|rec| rec.context.domain == domain)
-                    .collect();
+                // Admit any offered records in topological causal order (strictly scoped to `domain`!)
+                let mut pending = topo_sort_records(
+                    offered_records
+                        .into_iter()
+                        .filter(|rec| rec.context.domain == domain)
+                        .collect(),
+                );
                 for _ in 0..8 {
                     if pending.is_empty() {
                         break;
@@ -1619,11 +1689,13 @@ impl FabricNode {
             self.prune_evicted_obligations(domain).await?;
         }
 
-        // Admit pulled records (strictly scoped to `domain`)!
-        let mut pending: Vec<SignedRecordV1> = missing_records
-            .into_iter()
-            .filter(|rec| rec.context.domain == domain)
-            .collect();
+        // Admit pulled records in topological causal order (strictly scoped to `domain`)!
+        let mut pending = topo_sort_records(
+            missing_records
+                .into_iter()
+                .filter(|rec| rec.context.domain == domain)
+                .collect(),
+        );
         for _ in 0..8 {
             if pending.is_empty() {
                 break;
@@ -2708,19 +2780,13 @@ impl FabricFacade for FabricNode {
                 None => None,
             };
             let local_user = self.node.local_user_opt();
-            let local_role = match local_user {
-                Some(u) => self.node.effective_role(domain, u)?,
-                None => None,
-            };
-            let mut members = Vec::new();
+            let local_role = local_user.and_then(|u| dom.effective_role(u, parent_state.as_ref()));
+            let mut members = Vec::with_capacity(dom.members().len());
             let mut removed_members = Vec::new();
-            for (&u, &local_r) in dom.members() {
-                match self.node.effective_role(domain, u)? {
+            for &u in dom.members().keys() {
+                match dom.effective_role(u, parent_state.as_ref()) {
                     Some(eff) => members.push((u, eff)),
-                    None => {
-                        let _ = local_r;
-                        removed_members.push(u);
-                    }
+                    None => removed_members.push(u),
                 }
             }
             let parent_access_blocked = local_user.is_some_and(|u| {
@@ -2755,14 +2821,53 @@ impl FabricFacade for FabricNode {
         app_tag: Option<String>,
     ) -> FabricFuture<'_, Result<Vec<DomainInfoSnapshot>, FabricError>> {
         Box::pin(async move {
+            let parent_state = self.node.domain_state(parent)?;
+            let local_user = self.node.local_user_opt();
             let mut out = Vec::new();
             for d in self.node.list_domains()? {
-                if let Some(info) = self.domain_info(d).await?
-                    && info.parent_domain == Some(parent)
-                    && (app_tag.is_none() || info.app_tag == app_tag)
-                {
-                    out.push(info);
+                let Some(dom) = self.node.domain_state(d)? else {
+                    continue;
+                };
+                if dom.genesis().parent_domain() != Some(parent) {
+                    continue;
                 }
+                if let Some(ref wanted_tag) = app_tag
+                    && dom.app_tag() != Some(wanted_tag.as_str())
+                {
+                    continue;
+                }
+                let local_role =
+                    local_user.and_then(|u| dom.effective_role(u, parent_state.as_ref()));
+                let mut members = Vec::with_capacity(dom.members().len());
+                let mut removed_members = Vec::new();
+                for &u in dom.members().keys() {
+                    match dom.effective_role(u, parent_state.as_ref()) {
+                        Some(eff) => members.push((u, eff)),
+                        None => removed_members.push(u),
+                    }
+                }
+                let parent_access_blocked = local_user.is_some_and(|u| {
+                    dom.is_frozen()
+                        || dom.has_unrotated_parent_revocation(parent_state.as_ref())
+                        || parent_state
+                            .as_ref()
+                            .is_some_and(|p| !p.members().contains_key(&u))
+                });
+                let crypto_ready = self.node.domain_phase_secret(d, dom.head())?.is_some();
+                out.push(DomainInfoSnapshot {
+                    domain: d,
+                    parent_domain: Some(parent),
+                    owner: dom.current_owner(),
+                    local_role,
+                    members,
+                    frozen: dom.is_frozen(),
+                    parent_access_blocked,
+                    removed_members,
+                    domain_roots: dom.domain_roots().iter().copied().collect(),
+                    label: dom.label().map(str::to_owned),
+                    app_tag: dom.app_tag().map(str::to_owned),
+                    crypto_ready,
+                });
             }
             Ok(out)
         })
@@ -2776,9 +2881,13 @@ impl FabricFacade for FabricNode {
             let Some(dom) = self.node.domain_state(domain)? else {
                 return Err(KernelError::UnknownDomain.into());
             };
-            let mut out = Vec::new();
+            let parent_state = match dom.genesis().parent_domain() {
+                Some(pid) => self.node.domain_state(pid)?,
+                None => None,
+            };
+            let mut out = Vec::with_capacity(dom.members().len());
             for &u in dom.members().keys() {
-                if let Some(eff) = self.node.effective_role(domain, u)? {
+                if let Some(eff) = dom.effective_role(u, parent_state.as_ref()) {
                     out.push((u, eff));
                 }
             }

@@ -31,9 +31,9 @@ pub use causal::{
     InlinePayload, Kernel, LeaseId, LocalWorkEntry, LocalWorkReason, LogParentCap,
     MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD,
     MergeableParentCap, ObjectFlags, ObjectGenesisV1, ObjectLease, ObjectState,
-    RecordAdmissionState, RecordBodyV1, RecordContextV1, RecordPayloadV1, RecordPlaintextV1,
-    RefScope, RetentionPin, RetentionRef, SignedRecordV1, SubkeyClaimV1, WritePolicy,
-    validate_external_payload_retention, validate_genesis_retention_refs,
+    PreparedRecordAccept, RecordAdmissionState, RecordBodyV1, RecordContextV1, RecordPayloadV1,
+    RecordPlaintextV1, RefScope, RetentionPin, RetentionRef, SignedRecordV1, SubkeyClaimV1,
+    WritePolicy, validate_external_payload_retention, validate_genesis_retention_refs,
     validate_no_compression_flag,
 };
 pub use ceremony::{
