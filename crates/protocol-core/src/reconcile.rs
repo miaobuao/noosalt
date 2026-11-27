@@ -351,10 +351,7 @@ pub struct ReconcileIndex {
 }
 
 impl ReconcileIndex {
-    /// Builds a `ReconcileIndex` from an arbitrary `Vec<RecordId>` (sorting & deduplicating).
-    pub fn from_ids(mut ids: Vec<RecordId>) -> Self {
-        ids.sort_unstable();
-        ids.dedup();
+    pub(crate) fn from_presorted_ids(ids: Vec<RecordId>) -> Self {
         let mut prefix = Vec::with_capacity(ids.len().saturating_add(1));
         let mut acc = ReconcileAccumulator::ZERO;
         prefix.push(acc);
@@ -363,6 +360,13 @@ impl ReconcileIndex {
             prefix.push(acc);
         }
         Self { ids, prefix }
+    }
+
+    /// Builds a `ReconcileIndex` from an arbitrary `Vec<RecordId>` (sorting & deduplicating).
+    pub fn from_ids(mut ids: Vec<RecordId>) -> Self {
+        ids.sort_unstable();
+        ids.dedup();
+        Self::from_presorted_ids(ids)
     }
 
     pub fn len(&self) -> usize {
@@ -390,12 +394,16 @@ impl ReconcileIndex {
         (lo, hi.max(lo))
     }
 
-    /// Computes the exact `RangeFingerprint` for `self.ids[lo..hi]` in O(1) time.
-    pub fn fingerprint(&self, lo: usize, hi: usize) -> RangeFingerprint {
+    /// Computes the exact range accumulator for `self.ids[lo..hi]` in O(1) time via prefix subtraction.
+    pub(crate) fn prefix_diff(&self, lo: usize, hi: usize) -> ReconcileAccumulator {
         let lo = lo.min(self.ids.len());
         let hi = hi.min(self.ids.len()).max(lo);
-        let diff = self.prefix[hi].sub_acc(self.prefix[lo]);
-        diff.finalize()
+        self.prefix[hi].sub_acc(self.prefix[lo])
+    }
+
+    /// Computes the exact `RangeFingerprint` for `self.ids[lo..hi]` in O(1) time.
+    pub fn fingerprint(&self, lo: usize, hi: usize) -> RangeFingerprint {
+        self.prefix_diff(lo, hi).finalize()
     }
 
     /// Builds the initial RBSR frame for `[0, ∞)`:
@@ -437,11 +445,11 @@ fn push_range_coalesced(out: &mut Vec<ReconcileRangeV1>, range: ReconcileRangeV1
     out.push(range);
 }
 
-fn diff_sorted_slices(
-    local: &[RecordId],
-    remote: &[RecordId],
-    need_from_peer: &mut Vec<RecordId>,
-    have_for_peer: &mut Vec<RecordId>,
+pub(crate) fn diff_sorted_slices<T: Ord + Copy>(
+    local: &[T],
+    remote: &[T],
+    need_from_peer: &mut Vec<T>,
+    have_for_peer: &mut Vec<T>,
 ) {
     let mut i = 0usize;
     let mut j = 0usize;
@@ -471,6 +479,39 @@ fn diff_sorted_slices(
     }
 }
 
+pub(crate) fn compute_reconcile_available_slots(
+    out_ranges_len: usize,
+    remaining_incoming: usize,
+) -> usize {
+    MAX_RECONCILE_RANGES_PER_FRAME
+        .saturating_sub(out_ranges_len)
+        .saturating_sub(remaining_incoming)
+}
+
+pub(crate) fn plan_reconcile_split_parts(
+    available_slots: usize,
+    local_len: usize,
+) -> Option<usize> {
+    if available_slots >= 2 && local_len >= 2 {
+        Some(available_slots.min(RECONCILE_SPLIT_FACTOR).min(local_len))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn plan_reconcile_offer_prefix(
+    have_len: usize,
+    available_slots: usize,
+    local_len: usize,
+) -> Option<usize> {
+    let offer_budget = MAX_RECONCILE_OFFER_IDS_PER_STEP.saturating_sub(have_len);
+    if offer_budget > 0 && available_slots >= 2 && local_len >= 2 && local_len > offer_budget {
+        Some(offer_budget.min(local_len.saturating_sub(1)))
+    } else {
+        None
+    }
+}
+
 /// Pure deterministic RBSR reconciliation step against an incoming validated `ReconcileMessageV1`.
 /// Guarantees bounded output ranges (`<= MAX_RECONCILE_RANGES_PER_FRAME`), bounded wire `IdList`s,
 /// bounded `have_for_peer` per step, and strict monotonic convergence on every round.
@@ -490,9 +531,8 @@ pub fn reconcile_step(
         let upper = range.upper;
         let remaining_incoming = incoming_ranges.len().saturating_sub(r_idx + 1);
         // Reserve at least 1 output range slot per remaining incoming range so we never overflow MAX_RECONCILE_RANGES_PER_FRAME.
-        let available_slots = MAX_RECONCILE_RANGES_PER_FRAME
-            .saturating_sub(out_ranges.len())
-            .saturating_sub(remaining_incoming);
+        let available_slots =
+            compute_reconcile_available_slots(out_ranges.len(), remaining_incoming);
 
         let (lo, hi) = index.range_bounds(lower, upper);
         let local_slice = &index.ids()[lo..hi];
@@ -529,12 +569,11 @@ pub fn reconcile_step(
                             payload: ReconcileRangePayload::IdList(local_slice.to_vec()),
                         },
                     );
-                } else if available_slots >= 2 && local_slice.len() >= 2 {
+                } else if let Some(parts) =
+                    plan_reconcile_split_parts(available_slots, local_slice.len())
+                {
                     // Split mismatched range into up to RECONCILE_SPLIT_FACTOR sub-ranges along
                     // exact local RecordId boundaries (strictly monotonic since IDs are deduplicated!).
-                    let parts = available_slots
-                        .min(RECONCILE_SPLIT_FACTOR)
-                        .min(local_slice.len());
                     let base_step = local_slice.len() / parts;
                     let extra = local_slice.len() % parts;
                     let mut cur_lo = lo;
@@ -592,12 +631,15 @@ pub fn reconcile_step(
                             payload: ReconcileRangePayload::Skip,
                         },
                     );
-                } else if offer_budget > 0 && available_slots >= 2 && local_slice.len() >= 2 {
+                } else if let Some(take_n) = plan_reconcile_offer_prefix(
+                    have_for_peer.len(),
+                    available_slots,
+                    local_slice.len(),
+                ) {
                     // Local range exceeds remaining single-step offer budget (e.g., cold initial sync):
                     // consume a bounded non-empty prefix `[lower, split_id)` now (`1 <= take_n < len`,
                     // guaranteeing `split_id > local_slice[0] >= lower`) and emit a `Fingerprint` tail
                     // `[split_id, upper)` so the peer pulls the next slice cleanly on the next round.
-                    let take_n = offer_budget.min(local_slice.len().saturating_sub(1));
                     let split_id = local_slice[take_n];
                     let remote_split = remote_ids.partition_point(|id| *id < split_id);
                     diff_sorted_slices(

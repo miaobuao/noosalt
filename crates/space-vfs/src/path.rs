@@ -126,33 +126,9 @@ impl VfsPath {
     /// Normalize user input (e.g. resolving relative path against `cwd` and
     /// stripping redundant trailing `/` while strictly rejecting `..`, `\`, `\0`).
     pub fn resolve(cwd: &Self, input: &str) -> Result<Self, VfsError> {
-        if input.is_empty()
-            || input
-                .bytes()
-                .any(|b| matches!(b, b'\\' | 0x00..=0x1f | 0x7f))
-        {
-            return Err(VfsError::InvalidPath);
-        }
-        let trimmed = if input.len() > 1 {
-            input.trim_end_matches('/')
-        } else {
-            input
-        };
-        if trimmed.is_empty() {
-            return Ok(Self::root());
-        }
-        if trimmed == "/" {
-            return Ok(Self::root());
-        }
-        if trimmed.starts_with('/') {
-            return Self::parse(trimmed);
-        }
-        let mut out = cwd.clone();
-        for seg in trimmed.split('/') {
-            validate_segment(seg)?;
-            out = out.join_segment(seg)?;
-        }
-        Ok(out)
+        let resolved = resolve_path_bytes(cwd.0.as_bytes(), input.as_bytes())?;
+        let text = String::from_utf8(resolved).map_err(|_| VfsError::InvalidPath)?;
+        Ok(Self(text))
     }
 
     pub fn as_str(&self) -> &str {
@@ -169,14 +145,8 @@ impl VfsPath {
     }
 
     pub fn parent(&self) -> Option<Self> {
-        if self.is_root() {
-            return None;
-        }
-        match self.0.rfind('/') {
-            Some(0) => Some(Self::root()),
-            Some(idx) => Some(Self(self.0[..idx].to_owned())),
-            None => None,
-        }
+        let parent = parent_path_bytes(self.0.as_bytes())?;
+        Some(Self(self.0[..parent.len()].to_owned()))
     }
 
     pub fn file_name(&self) -> Option<&str> {
@@ -195,22 +165,28 @@ impl VfsPath {
     }
 
     pub fn join_validated_segment(&self, segment: &VfsSegment) -> Self {
+        let seg = segment.as_str();
         if self.is_root() {
-            Self(format!("/{}", segment.as_str()))
+            let mut out = String::with_capacity(1 + seg.len());
+            out.push('/');
+            out.push_str(seg);
+            Self(out)
         } else {
-            Self(format!("{}/{}", self.0, segment.as_str()))
+            let mut out = String::with_capacity(self.0.len() + 1 + seg.len());
+            out.push_str(&self.0);
+            out.push('/');
+            out.push_str(seg);
+            Self(out)
         }
     }
 
     /// Infallibly join a validated relative-rooted `VfsPath` (`rel`) beneath `self`.
     pub fn join_path(&self, rel: &Self) -> Self {
-        if rel.is_root() {
-            return self.clone();
+        let joined = join_path_bytes(self.0.as_bytes(), rel.0.as_bytes());
+        match String::from_utf8(joined) {
+            Ok(s) => Self(s),
+            Err(_) => self.clone(),
         }
-        if self.is_root() {
-            return rel.clone();
-        }
-        Self(format!("{}{}", self.0, rel.0))
     }
 
     pub fn join_segment(&self, segment: &str) -> Result<Self, VfsError> {
@@ -249,10 +225,6 @@ impl fmt::Display for VfsPath {
     }
 }
 
-fn validate_segment(segment: &str) -> Result<(), VfsError> {
-    validate_segment_bytes(segment.as_bytes())
-}
-
 fn validate_segment_bytes(segment: &[u8]) -> Result<(), VfsError> {
     if segment.is_empty()
         || segment == b"."
@@ -285,6 +257,96 @@ fn validate_path_bytes(raw: &[u8]) -> Result<(), VfsError> {
         }
     }
     validate_segment_bytes(&rest[start..])
+}
+
+fn parent_path_bytes(path: &[u8]) -> Option<&[u8]> {
+    if path == b"/" {
+        return None;
+    }
+    let mut i = path.len();
+    while i > 0 {
+        i -= 1;
+        if path[i] == b'/' {
+            return if i == 0 {
+                Some(&path[..1])
+            } else {
+                Some(&path[..i])
+            };
+        }
+    }
+    None
+}
+
+fn join_path_bytes(base: &[u8], rel: &[u8]) -> Vec<u8> {
+    if rel == b"/" {
+        let mut out = vec![0u8; base.len()];
+        out.copy_from_slice(base);
+        return out;
+    }
+    if base == b"/" {
+        let mut out = vec![0u8; rel.len()];
+        out.copy_from_slice(rel);
+        return out;
+    }
+    let total = base.len() + rel.len();
+    let mut out = vec![0u8; total];
+    for i in 0..total {
+        out[i] = if i < base.len() {
+            base[i]
+        } else {
+            rel[i - base.len()]
+        };
+    }
+    out
+}
+
+fn resolve_path_bytes(cwd: &[u8], input: &[u8]) -> Result<Vec<u8>, VfsError> {
+    if input.is_empty() {
+        return Err(VfsError::InvalidPath);
+    }
+    for &b in input {
+        if b == b'\\' || b < 0x20 || b == 0x7f {
+            return Err(VfsError::InvalidPath);
+        }
+    }
+    let mut end = input.len();
+    if end > 1 {
+        while end > 0 && input[end - 1] == b'/' {
+            end -= 1;
+        }
+    }
+    let trimmed = &input[..end];
+    if trimmed.is_empty() || trimmed == b"/" {
+        return Ok(vec![b'/']);
+    }
+    if trimmed[0] == b'/' {
+        validate_path_bytes(trimmed)?;
+        let mut out = vec![0u8; trimmed.len()];
+        out.copy_from_slice(trimmed);
+        return Ok(out);
+    }
+    // Validate every `/`-delimited segment before single-allocation concatenation.
+    let mut seg_start = 0usize;
+    for i in 0..=trimmed.len() {
+        if i == trimmed.len() || trimmed[i] == b'/' {
+            validate_segment_bytes(&trimmed[seg_start..i])?;
+            seg_start = i + 1;
+        }
+    }
+    let cwd_is_root = cwd == b"/";
+    let prefix_len = if cwd_is_root { 0 } else { cwd.len() };
+    let total = prefix_len + 1 + trimmed.len();
+    let mut out = vec![0u8; total];
+    for i in 0..total {
+        out[i] = if i < prefix_len {
+            cwd[i]
+        } else if i == prefix_len {
+            b'/'
+        } else {
+            trimmed[i - prefix_len - 1]
+        };
+    }
+    Ok(out)
 }
 
 fn strip_prefix_bytes<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
@@ -491,6 +553,68 @@ mod kani_proofs {
                 if path.len() > prefix.len() && &path[..prefix.len()] == prefix {
                     assert_ne!(path[prefix.len()], b'/');
                 }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn vfspath_resolve_canonical_and_relative_non_escape() {
+        let cwd: &[u8] = if kani::any::<bool>() { b"/" } else { b"/a" };
+
+        let raw_buf: [u8; 2] = kani::any();
+        let raw_len: usize = kani::any();
+        kani::assume(raw_len <= raw_buf.len());
+        let input = &raw_buf[..raw_len];
+
+        if let Ok(resolved) = resolve_path_bytes(cwd, input) {
+            assert!(validate_path_bytes(&resolved).is_ok());
+            if !input.is_empty() && input[0] != b'/' {
+                assert!(strip_prefix_bytes(&resolved, cwd).is_some());
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn vfspath_join_path_jailing_invariant() {
+        let base: &[u8] = if kani::any::<bool>() { b"/" } else { b"/a" };
+        let rel_buf: [u8; 3] = kani::any();
+        let rel_len: usize = kani::any();
+        kani::assume(rel_len <= rel_buf.len());
+
+        let rel = &rel_buf[..rel_len];
+        kani::assume(validate_path_bytes(rel).is_ok());
+
+        let joined = join_path_bytes(base, rel);
+        assert!(validate_path_bytes(&joined).is_ok());
+        let stripped = strip_prefix_bytes(&joined, base);
+        assert!(stripped.is_some());
+        if let Some(tail) = stripped {
+            assert_eq!(tail.len(), rel.len());
+            let k: usize = kani::any();
+            kani::assume(k < rel.len());
+            assert_eq!(tail[k], rel[k]);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn vfspath_parent_canonical_invariant() {
+        let path_buf: [u8; 4] = kani::any();
+        let path_len: usize = kani::any();
+        kani::assume(path_len <= path_buf.len());
+        let path = &path_buf[..path_len];
+        kani::assume(validate_path_bytes(path).is_ok());
+
+        match parent_path_bytes(path) {
+            None => {
+                assert!(path == b"/");
+            }
+            Some(parent) => {
+                assert!(path != b"/");
+                assert!(validate_path_bytes(parent).is_ok());
+                assert!(strip_prefix_bytes(path, parent).is_some());
             }
         }
     }

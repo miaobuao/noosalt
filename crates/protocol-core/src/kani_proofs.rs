@@ -476,3 +476,235 @@ fn reconcile_range_payload_skip_and_fingerprint_bijection() {
         }
     }
 }
+
+/// Proves `ReconcileMessageV1::new` structural invariants over symbolic 2-range frames:
+/// - strictly rejects `[ZERO, ZERO)`, non-strictly-ascending bounds, non-`Infinity` final upper,
+///   out-of-range `IdList` members, and unsorted/duplicate `IdList` entries;
+/// - accepts iff every structural invariant holds simultaneously.
+#[kani::proof]
+#[kani::unwind(6)]
+fn reconcile_message_structural_invariants() {
+    use crate::ids::RecordId;
+    use crate::reconcile::{
+        ReconcileBound, ReconcileMessageV1, ReconcileRangePayload, ReconcileRangeV1,
+    };
+
+    assert!(ReconcileMessageV1::new(Vec::new()).is_err());
+
+    let u0_b: u8 = kani::any();
+    let id0_b: u8 = kani::any();
+    let id1_b: u8 = kani::any();
+    let end_is_inf: bool = kani::any();
+    let u1_b: u8 = kani::any();
+
+    let upper0 = ReconcileBound::Finite(RecordId::from_bytes([u0_b; 32]));
+    let upper1 = if end_is_inf {
+        ReconcileBound::Infinity
+    } else {
+        ReconcileBound::Finite(RecordId::from_bytes([u1_b; 32]))
+    };
+    let id0 = RecordId::from_bytes([id0_b; 32]);
+    let id1 = RecordId::from_bytes([id1_b; 32]);
+
+    let mut ids = Vec::with_capacity(2);
+    ids.push(id0);
+    ids.push(id1);
+    let mut ranges = Vec::with_capacity(2);
+    ranges.push(ReconcileRangeV1 {
+        upper: upper0,
+        payload: ReconcileRangePayload::IdList(ids),
+    });
+    ranges.push(ReconcileRangeV1 {
+        upper: upper1,
+        payload: ReconcileRangePayload::Skip,
+    });
+
+    let res = ReconcileMessageV1::new(ranges);
+    let expected_ok = u0_b > 0 && end_is_inf && id0_b < u0_b && id1_b < u0_b && id0_b < id1_b;
+    assert_eq!(res.is_ok(), expected_ok);
+}
+
+/// Proves `diff_sorted_slices` computes the exact symmetric difference (`have = local \ remote`,
+/// `need = remote \ local`) with strict ascending order, disjoint outputs, and cardinality
+/// conservation across all symbolic sorted deduplicated slices up to length 2 (parametric over `T: Ord + Copy`;
+/// by order-isomorphism of finite linear orders, `u8` covers every possible total-order configuration).
+#[kani::proof]
+#[kani::unwind(5)]
+fn reconcile_diff_sorted_slices_exact_symmetric_difference() {
+    use crate::reconcile::diff_sorted_slices;
+
+    let l_len: usize = kani::any();
+    let r_len: usize = kani::any();
+    kani::assume(l_len <= 2 && r_len <= 2);
+
+    let l: [u8; 2] = [kani::any(), kani::any()];
+    let r: [u8; 2] = [kani::any(), kani::any()];
+    if l_len == 2 {
+        kani::assume(l[0] < l[1]);
+    }
+    if r_len == 2 {
+        kani::assume(r[0] < r[1]);
+    }
+
+    let local = &l[..l_len];
+    let remote = &r[..r_len];
+
+    let mut need = Vec::with_capacity(4);
+    let mut have = Vec::with_capacity(4);
+    diff_sorted_slices(local, remote, &mut need, &mut have);
+
+    // Exact cardinality conservation: |local| + |need| == |remote| + |have|.
+    assert_eq!(local.len() + need.len(), remote.len() + have.len());
+    if have.len() == 2 {
+        assert!(have[0] < have[1]);
+    }
+    if need.len() == 2 {
+        assert!(need[0] < need[1]);
+    }
+
+    // Universal membership soundness over ANY probe value (direct scan avoids stdlib SWAR memchr).
+    let contains_u8 = |s: &[u8], target: u8| -> bool {
+        let mut found = false;
+        for &x in s {
+            if x == target {
+                found = true;
+            }
+        }
+        found
+    };
+    let probe: u8 = kani::any();
+    let in_local = contains_u8(local, probe);
+    let in_remote = contains_u8(remote, probe);
+    let in_have = contains_u8(&have, probe);
+    let in_need = contains_u8(&need, probe);
+
+    assert_eq!(in_have, in_local && !in_remote);
+    assert_eq!(in_need, in_remote && !in_local);
+    assert!(!(in_have && in_need));
+}
+
+/// Proves `ReconcileIndex::range_bounds` computes the exact half-open slice `[lo, hi)` matching
+/// `ReconcileBound::contains_id(lower, upper, id)` for every element across all symbolic bounds.
+#[kani::proof]
+#[kani::unwind(34)]
+fn reconcile_index_range_bounds_exact_partition() {
+    use crate::ids::RecordId;
+    use crate::reconcile::{ReconcileBound, ReconcileIndex};
+
+    let a: u8 = kani::any();
+    let b: u8 = kani::any();
+    let c: u8 = kani::any();
+    kani::assume(a < b && b < c);
+
+    let r0 = RecordId::from_bytes([a; 32]);
+    let r1 = RecordId::from_bytes([b; 32]);
+    let r2 = RecordId::from_bytes([c; 32]);
+    let idx = ReconcileIndex::from_presorted_ids(vec![r0, r1, r2]);
+    assert_eq!(idx.len(), 3);
+
+    let lo_b: u8 = kani::any();
+    let hi_b: u8 = kani::any();
+    let lower = ReconcileBound::Finite(RecordId::from_bytes([lo_b; 32]));
+    let upper = if kani::any::<bool>() {
+        ReconcileBound::Infinity
+    } else {
+        ReconcileBound::Finite(RecordId::from_bytes([hi_b; 32]))
+    };
+
+    let (lo, hi) = idx.range_bounds(lower, upper);
+    assert!(lo <= hi && hi <= 3);
+    if lower <= upper {
+        assert_eq!(
+            lo == 0 && hi > 0,
+            ReconcileBound::contains_id(lower, upper, r0)
+        );
+        assert_eq!(
+            lo <= 1 && 1 < hi,
+            ReconcileBound::contains_id(lower, upper, r1)
+        );
+        assert_eq!(
+            lo <= 2 && 2 < hi,
+            ReconcileBound::contains_id(lower, upper, r2)
+        );
+    }
+}
+
+/// Proves `ReconcileIndex::prefix_diff(lo, hi)` equals direct 256-bit accumulation over `ids[lo..hi]`
+/// (plus exact item count conservation) for every `0 <= lo <= hi <= 3` and symbolic 256-bit RecordIds.
+#[kani::proof]
+#[kani::unwind(5)]
+fn reconcile_index_prefix_diff_256bit_conservation() {
+    use crate::ids::RecordId;
+    use crate::reconcile::{ReconcileAccumulator, ReconcileIndex};
+
+    let r0 = RecordId::from_bytes([kani::any::<u8>(); 32]);
+    let r1 = RecordId::from_bytes([kani::any::<u8>(); 32]);
+    let r2 = RecordId::from_bytes([kani::any::<u8>(); 32]);
+    let idx = ReconcileIndex::from_presorted_ids(vec![r0, r1, r2]);
+
+    let lo: usize = kani::any();
+    let hi: usize = kani::any();
+    kani::assume(lo <= hi && hi <= 3);
+
+    let diff = idx.prefix_diff(lo, hi);
+    let mut direct = ReconcileAccumulator::ZERO;
+    if lo == 0 && hi > 0 {
+        direct.add_id(r0);
+    }
+    if lo <= 1 && 1 < hi {
+        direct.add_id(r1);
+    }
+    if lo <= 2 && 2 < hi {
+        direct.add_id(r2);
+    }
+    let dl = diff.sum_limbs();
+    let rl = direct.sum_limbs();
+    assert_eq!(dl[0], rl[0]);
+    assert_eq!(dl[1], rl[1]);
+    assert_eq!(dl[2], rl[2]);
+    assert_eq!(dl[3], rl[3]);
+    assert_eq!(diff.count(), direct.count());
+    assert_eq!(diff.count(), (hi - lo) as u64);
+}
+
+/// Proves `reconcile_step`'s slot-budget reservation, range splitting, and offer-prefix clamping
+/// across the entire `usize` domain:
+/// - output ranges can never exceed `MAX_RECONCILE_RANGES_PER_FRAME` (while reserving 1 slot per remaining range);
+/// - split fanout stays strictly within `2..=min(RECONCILE_SPLIT_FACTOR, available_slots, local_len)`;
+/// - offer-prefix consumption `take_n` always guarantees `1 <= take_n < local_len` and `have + take_n <= MAX_RECONCILE_OFFER_IDS_PER_STEP`.
+#[kani::proof]
+fn reconcile_step_slot_and_offer_budget_bounds() {
+    use crate::reconcile::{
+        MAX_RECONCILE_OFFER_IDS_PER_STEP, MAX_RECONCILE_RANGES_PER_FRAME, RECONCILE_SPLIT_FACTOR,
+        compute_reconcile_available_slots, plan_reconcile_offer_prefix, plan_reconcile_split_parts,
+    };
+
+    let out_len: usize = kani::any();
+    let remaining: usize = kani::any();
+    let local_len: usize = kani::any();
+    let have_len: usize = kani::any();
+
+    let slots = compute_reconcile_available_slots(out_len, remaining);
+    assert!(slots <= MAX_RECONCILE_RANGES_PER_FRAME);
+    if out_len.saturating_add(remaining) <= MAX_RECONCILE_RANGES_PER_FRAME {
+        assert_eq!(out_len + remaining + slots, MAX_RECONCILE_RANGES_PER_FRAME);
+    } else {
+        assert_eq!(slots, 0);
+    }
+
+    if let Some(parts) = plan_reconcile_split_parts(slots, local_len) {
+        assert!(parts >= 2);
+        assert!(parts <= RECONCILE_SPLIT_FACTOR);
+        assert!(parts <= slots);
+        assert!(parts <= local_len);
+        assert!(out_len + parts + remaining <= MAX_RECONCILE_RANGES_PER_FRAME);
+    }
+
+    if let Some(take_n) = plan_reconcile_offer_prefix(have_len, slots, local_len) {
+        assert!(take_n >= 1 && take_n < local_len);
+        assert!(have_len <= MAX_RECONCILE_OFFER_IDS_PER_STEP);
+        assert!(have_len + take_n <= MAX_RECONCILE_OFFER_IDS_PER_STEP);
+        // Emitting `[lower, split_id)` + `[split_id, upper)` consumes 2 slots <= available_slots.
+        assert!(out_len + 2 + remaining <= MAX_RECONCILE_RANGES_PER_FRAME);
+    }
+}
