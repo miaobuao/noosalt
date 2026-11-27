@@ -2526,14 +2526,18 @@ impl LocalNode {
     async fn compact_checkpoint_locked(&self) -> Result<bool, NodeError> {
         self.check_commit_healthy()?;
         let (store_id, master_key, next_slot, commit_seq, checkpoint, phase_secrets) = {
-            let guard = self
+            let mut guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            let unlocked = guard.unlocked()?;
+            let master_key = guard.unlocked()?.master_key.clone();
             let current_seq = guard.next_commit_seq.saturating_sub(1);
             if current_seq <= guard.last_checkpoint_seq || guard.kernel.has_pending_dependencies() {
                 return Ok(false);
+            }
+            let hot_cap = guard.compaction_policy.hot_record_cap;
+            if hot_cap < usize::MAX {
+                let _ = guard.kernel.evict_all_cold_records(hot_cap);
             }
             let next_slot = guard.active_checkpoint_slot ^ 1;
             let cp = guard.kernel.export_checkpoint(current_seq);
@@ -2545,7 +2549,7 @@ impl LocalNode {
                 .collect();
             (
                 guard.store_id,
-                unlocked.master_key.clone(),
+                master_key,
                 next_slot,
                 current_seq,
                 cp,
@@ -4011,7 +4015,7 @@ impl LocalNode {
                 plan_leaf(0, chunks)?;
             }
             BlobManifestV1::Tree(root) => {
-                let mut stack: Vec<(u64, ManifestBranchRef)> = vec![(0, root.clone())];
+                let mut stack: Vec<(u64, ManifestBranchRef)> = vec![(0, (**root).clone())];
                 while let Some((node_start, branch_ref)) = stack.pop() {
                     let node_end = node_start
                         .checked_add(branch_ref.subtree_logical_length())

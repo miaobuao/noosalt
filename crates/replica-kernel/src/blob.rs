@@ -707,7 +707,7 @@ impl WireValue for ManifestBranchNodeV1 {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum BlobManifestV1 {
     Inline(Vec<ChunkDescriptor>),
-    Tree(ManifestBranchRef),
+    Tree(Box<ManifestBranchRef>),
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -761,7 +761,7 @@ impl BlobRef {
             domain,
             total_logical_length,
             total_physical_length,
-            manifest: BlobManifestV1::Tree(root),
+            manifest: BlobManifestV1::Tree(Box::new(root)),
         })
     }
 
@@ -789,7 +789,7 @@ impl BlobRef {
         }
     }
 
-    pub const fn tree_root(&self) -> Option<&ManifestBranchRef> {
+    pub fn tree_root(&self) -> Option<&ManifestBranchRef> {
         match &self.manifest {
             BlobManifestV1::Inline(_) => None,
             BlobManifestV1::Tree(root) => Some(root),
@@ -1304,7 +1304,7 @@ where
         }
         BlobManifestV1::Tree(root) => {
             // Iterative depth-first traversal (bounded by MAX_MANIFEST_DEPTH = 4).
-            let mut stack: Vec<(u64, ManifestBranchRef)> = vec![(0, root.clone())];
+            let mut stack: Vec<(u64, ManifestBranchRef)> = vec![(0, (**root).clone())];
             while let Some((node_start, branch_ref)) = stack.pop() {
                 let node_end = node_start
                     .checked_add(branch_ref.subtree_logical_length())

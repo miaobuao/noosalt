@@ -42,9 +42,10 @@ use protocol_core::{
     derive_phase_secret_commit, hpke_seal,
 };
 use replica_kernel::{
-    BaseWritePolicy, DagPolicy, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
-    DomainTopology, DomainVisibility, Kernel, ObjectId, RefScope, RetentionRef, SealedChunk,
-    open_chunk, seal_chunk,
+    BaseWritePolicy, BlobRef, CipherObjectV1, DagPolicy, DomainControlOp, DomainControlRecordV1,
+    DomainGenesisV1, DomainTopology, DomainVisibility, Kernel, KeyDistributionPayloadV1,
+    ManifestBranchNodeV1, ObjectId, RefScope, RetentionRef, SealedChunk, open_chunk,
+    open_key_distribution_shard, seal_chunk, seal_manifest_branch, seal_sharded_key_distribution,
 };
 use space_os::vfs::{LocalFsBackend, SpaceVfsBackend};
 use space_os::{
@@ -1571,6 +1572,599 @@ async fn bench_vfs_end_to_end(rows: &mut Vec<BenchRow>) {
     ));
 }
 
+async fn bench_bigdata_scaling(rows: &mut Vec<BenchRow>) {
+    // 1. Real SQLite disk Group Commit (`admit_record_batch` of 300 records in 1 fsync)
+    //    + Compacted AEAD Checkpoint Cold Boot (truncating WAL + cold tiering).
+    {
+        let dir = TempDirGuard::new("bigdata-group-commit");
+        let sqlite = Arc::new(SqliteRawStore::open(&dir.path).expect("open sqlite"));
+        let hub = InMemoryNetHub::new();
+        let env = Arc::new(DeterministicEnv::new(401, 1_700_000_000_000));
+        let owner = UserIdentity::from_seed([41; 32]);
+        let dev = DeviceIdentity::from_seed(owner.user_id(), [141; 32]);
+        let node = LocalNode::boot_from_store(
+            dev.clone(),
+            hub.register_endpoint(EndpointId::from_bytes([41; 32])),
+            sqlite,
+            Arc::new(InMemoryKey::from_seed([42; 32])),
+            Arc::clone(&env) as Arc<dyn EnvPort>,
+        )
+        .await
+        .expect("boot sqlite");
+        let uc = UserControlRecordV1::sign(
+            &owner,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: dev.device_id(),
+                hpke_pubkey: dev.hpke_public_key(),
+            },
+        );
+        node.apply_user_control(uc).await.expect("uc");
+        let domain = AccessDomainId::from_bytes([0xB1; 32]);
+        let secret = PhaseSecret::from_bytes([0xB2; 32]);
+        let dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
+            domain,
+            None,
+            0,
+            0,
+            None,
+            DomainControlOp::Genesis {
+                spec: DomainGenesisV1 {
+                    domain,
+                    visibility: DomainVisibility::PrivateEncrypted,
+                    topology: DomainTopology::Root,
+                    founder: owner.user_id(),
+                },
+                initial_members: BTreeMap::new(),
+            },
+            None,
+            Some(derive_phase_secret_commit(domain, &secret)),
+            &dev,
+        );
+        let phase = node.apply_domain_control(dc0).await.expect("dc0");
+        node.register_phase_secret(domain, phase, secret.clone())
+            .await
+            .expect("sec");
+
+        let obj_spec = ObjectGenesisV1 {
+            type_id: TypeId::new(TYPE_CORE_LOG).expect("type"),
+            write_policy: WritePolicy::SubkeyAuthorOnly {
+                base: BaseWritePolicy::DomainEditors,
+            },
+            dag_policy: DagPolicy::author_chained(8).expect("dag"),
+            flags: ObjectFlags::NONE,
+            creator_user: owner.user_id(),
+            creation_nonce: [0xB3; 32],
+            initial_content_root: None,
+        };
+        let obj_id = obj_spec.derive_object_id(domain);
+        let gen_pt = RecordPlaintextV1::genesis(
+            StorageEpoch(1),
+            obj_spec,
+            None,
+            BoundedCanonicalSet::empty(),
+        )
+        .expect("gen pt");
+        let gen_rec = SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain,
+                object: obj_id,
+                author: dev.device_ref(),
+                policy_phase: phase,
+                parents: BoundedCanonicalSet::empty(),
+                write_grant: None,
+            },
+            &gen_pt,
+            &secret,
+            ObjectNonce::from_bytes([1; 24]),
+            &dev,
+        )
+        .expect("gen");
+        let mut prev_id = gen_rec.record_id();
+        node.admit_record_with_fabric_ops(gen_rec, AdmissionOrigin::Local, Vec::new())
+            .await
+            .expect("admit gen");
+
+        node.set_compaction_policy(node_substrate::CompactionPolicy {
+            wal_compaction_interval: 0,
+            hot_record_cap: usize::MAX,
+        })
+        .expect("disable auto compaction for raw baseline");
+
+        let mut batch = Vec::with_capacity(300);
+        for i in 0..300u64 {
+            let subkey = SubkeyClaimV1 {
+                owner_user: owner.user_id(),
+                nonce: seed32(0xB4, i),
+            };
+            let body = LogPayloadV1::AppendEvent {
+                event_subkey: subkey,
+                body: vec![b'z'; 512],
+            }
+            .to_canonical_bytes();
+            let pt = RecordPlaintextV1::append(
+                StorageEpoch(1),
+                Some(subkey),
+                RecordPayloadV1::Inline(InlinePayload::new(body).expect("in")),
+                BoundedCanonicalSet::empty(),
+            )
+            .expect("pt");
+            let mut nonce = [0u8; 24];
+            nonce[0..8].copy_from_slice(&(i + 2).to_le_bytes());
+            let rec = SignedRecordV1::seal_and_sign(
+                RecordContextV1 {
+                    domain,
+                    object: obj_id,
+                    author: dev.device_ref(),
+                    policy_phase: phase,
+                    parents: BoundedCanonicalSet::singleton(prev_id).expect("parent"),
+                    write_grant: None,
+                },
+                &pt,
+                &secret,
+                ObjectNonce::from_bytes(nonce),
+                &dev,
+            )
+            .expect("rec");
+            prev_id = rec.record_id();
+            batch.push(rec);
+        }
+
+        let t0 = Instant::now();
+        node.admit_record_batch(batch, AdmissionOrigin::Local, Vec::new())
+            .await
+            .expect("group commit batch 300");
+        rows.push(BenchRow::from_ops(
+            "bigdata",
+            "sqlite_group_commit_batch_300",
+            300,
+            t0.elapsed().as_secs_f64(),
+        ));
+
+        // Append 1,700 more records (2,000 total) to measure raw WAL replay vs compacted checkpoint + cold boot!
+        let mut extra_batch = Vec::with_capacity(1_700);
+        for i in 300..2_000u64 {
+            let subkey = SubkeyClaimV1 {
+                owner_user: owner.user_id(),
+                nonce: seed32(0xB4, i),
+            };
+            let body = LogPayloadV1::AppendEvent {
+                event_subkey: subkey,
+                body: vec![b'z'; 512],
+            }
+            .to_canonical_bytes();
+            let pt = RecordPlaintextV1::append(
+                StorageEpoch(1),
+                Some(subkey),
+                RecordPayloadV1::Inline(InlinePayload::new(body).expect("in")),
+                BoundedCanonicalSet::empty(),
+            )
+            .expect("pt");
+            let mut nonce = [0u8; 24];
+            nonce[0..8].copy_from_slice(&(i + 2).to_le_bytes());
+            let rec = SignedRecordV1::seal_and_sign(
+                RecordContextV1 {
+                    domain,
+                    object: obj_id,
+                    author: dev.device_ref(),
+                    policy_phase: phase,
+                    parents: BoundedCanonicalSet::singleton(prev_id).expect("parent"),
+                    write_grant: None,
+                },
+                &pt,
+                &secret,
+                ObjectNonce::from_bytes(nonce),
+                &dev,
+            )
+            .expect("rec");
+            prev_id = rec.record_id();
+            extra_batch.push(rec);
+        }
+        node.admit_record_batch(extra_batch, AdmissionOrigin::Local, Vec::new())
+            .await
+            .expect("admit 1700 more");
+        drop(node);
+
+        // Cold boot BEFORE compaction (replaying all 2,000 WAL records from SQLite disk)
+        let sqlite_raw = Arc::new(SqliteRawStore::open(&dir.path).expect("reopen raw"));
+        let t0 = Instant::now();
+        let booted_raw = LocalNode::boot_from_store(
+            dev.clone(),
+            hub.register_endpoint(EndpointId::from_bytes([42; 32])),
+            sqlite_raw,
+            Arc::new(InMemoryKey::from_seed([42; 32])),
+            Arc::clone(&env) as Arc<dyn EnvPort>,
+        )
+        .await
+        .expect("raw wal boot 2000");
+        std::hint::black_box(booted_raw.domain_record_ids(domain).expect("ids").len());
+        rows.push(BenchRow::from_ops(
+            "bigdata",
+            "sqlite_raw_wal_boot_2000rec",
+            1,
+            t0.elapsed().as_secs_f64(),
+        ));
+
+        // Now evict cold records (hot_record_cap=32) + compact AEAD checkpoint + truncate WAL!
+        booted_raw
+            .set_compaction_policy(node_substrate::CompactionPolicy {
+                wal_compaction_interval: 0,
+                hot_record_cap: 32,
+            })
+            .expect("set policy");
+        booted_raw
+            .compact_checkpoint()
+            .await
+            .expect("compact checkpoint");
+        drop(booted_raw);
+
+        // Cold boot AFTER compaction (1 AEAD checkpoint decrypt + 32 hot records, 0 WAL tail!)
+        let sqlite_cp = Arc::new(SqliteRawStore::open(&dir.path).expect("reopen cp"));
+        let t0 = Instant::now();
+        let booted_cp = LocalNode::boot_from_store(
+            dev.clone(),
+            hub.register_endpoint(EndpointId::from_bytes([43; 32])),
+            sqlite_cp,
+            Arc::new(InMemoryKey::from_seed([42; 32])),
+            Arc::clone(&env) as Arc<dyn EnvPort>,
+        )
+        .await
+        .expect("compacted boot 2000");
+        std::hint::black_box(booted_cp.domain_record_ids(domain).expect("ids").len());
+        rows.push(BenchRow::from_ops(
+            "bigdata",
+            "sqlite_compacted_boot_2000rec",
+            1,
+            t0.elapsed().as_secs_f64(),
+        ));
+    }
+
+    // 2. Large-file Merkle B-Tree Manifest (height-2 over 140 chunks: 128 + 12 leaf branches + root):
+    //    200 random 4 KiB point reads via O(log_128 N) branch traversal.
+    {
+        let domain = AccessDomainId::from_bytes([0xC1; 32]);
+        let phase = DomainControlId::from_bytes([0xC2; 32]);
+        let secret = PhaseSecret::from_bytes([0xC3; 32]);
+        let index = DomainIndexKey::derive_from_phase_secret(domain, &secret);
+        let chunk_plain = vec![0x5Au8; 64 * 1024];
+        let SealedChunk::Fresh {
+            object: data_obj,
+            descriptor: base_desc,
+        } = seal_chunk(
+            &index,
+            phase,
+            &chunk_plain,
+            BlobCompressionPolicy::Off,
+            |_| None,
+            [0xC4; 32],
+            ObjectNonce::from_bytes([0xC5; 24]),
+        )
+        .expect("seal data chunk")
+        else {
+            panic!("expected fresh chunk");
+        };
+        let mut store: BTreeMap<BlobChunkId, CipherObjectV1> = BTreeMap::new();
+        store.insert(base_desc.chunk_id(), data_obj);
+
+        let leaf1_node = ManifestBranchNodeV1::Leaf(vec![base_desc.clone(); 128]);
+        let (leaf1_obj, leaf1_ref) = seal_manifest_branch(
+            domain,
+            &leaf1_node,
+            seed32(0xC6, 1),
+            ObjectNonce::from_bytes([1; 24]),
+        )
+        .expect("seal leaf1");
+        store.insert(leaf1_ref.chunk_id(), leaf1_obj);
+
+        let leaf2_node = ManifestBranchNodeV1::Leaf(vec![base_desc; 12]);
+        let (leaf2_obj, leaf2_ref) = seal_manifest_branch(
+            domain,
+            &leaf2_node,
+            seed32(0xC6, 2),
+            ObjectNonce::from_bytes([2; 24]),
+        )
+        .expect("seal leaf2");
+        store.insert(leaf2_ref.chunk_id(), leaf2_obj);
+
+        let root_node = ManifestBranchNodeV1::Internal(vec![leaf1_ref, leaf2_ref]);
+        let (root_obj, root_ref) = seal_manifest_branch(
+            domain,
+            &root_node,
+            seed32(0xC6, 3),
+            ObjectNonce::from_bytes([3; 24]),
+        )
+        .expect("seal root");
+        store.insert(root_ref.chunk_id(), root_obj);
+
+        let blob_ref = BlobRef::from_tree(domain, root_ref).expect("btree blob ref");
+        assert!(blob_ref.tree_root().is_some());
+
+        let reads = 200u64;
+        let t0 = Instant::now();
+        for i in 0..reads {
+            let offset = ((i * 37) % 140) * (64 * 1024) + 1024;
+            let slice = replica_kernel::read_blob_range(
+                &blob_ref,
+                offset,
+                4096,
+                |_| Some(index.clone()),
+                |cid| store.get(&cid).cloned(),
+            )
+            .expect("btree read");
+            std::hint::black_box(slice.len());
+        }
+        rows.push(BenchRow::from_ops(
+            "bigdata",
+            "btree_manifest_4k_rand_read_h2",
+            reads,
+            t0.elapsed().as_secs_f64(),
+        ));
+    }
+
+    // 3. RBSR Negentropy Delta Sync (4,512 total records, 12-record delta between two FabricNodes).
+    {
+        let hub = InMemoryNetHub::new();
+        let env = Arc::new(DeterministicEnv::new(403, 1_700_000_000_000));
+        let alice_u = UserIdentity::from_seed([51; 32]);
+        let alice_d = DeviceIdentity::from_seed(alice_u.user_id(), [151; 32]);
+        let bob_u = UserIdentity::from_seed([52; 32]);
+        let bob_d = DeviceIdentity::from_seed(bob_u.user_id(), [152; 32]);
+        let alice_ep = EndpointId::from_bytes([51; 32]);
+        let bob_ep = EndpointId::from_bytes([52; 32]);
+
+        let alice = boot_with_ports(
+            alice_d.clone(),
+            StorageClass::AlwaysOn,
+            BootstrapNet::Custom(hub.register_endpoint(alice_ep)),
+            Arc::new(InMemoryRawStore::new()),
+            Arc::new(InMemoryKey::from_seed([51; 32])),
+            Arc::clone(&env) as Arc<dyn EnvPort>,
+        )
+        .await
+        .expect("boot alice");
+        let bob = boot_with_ports(
+            bob_d.clone(),
+            StorageClass::AlwaysOn,
+            BootstrapNet::Custom(hub.register_endpoint(bob_ep)),
+            Arc::new(InMemoryRawStore::new()),
+            Arc::new(InMemoryKey::from_seed([52; 32])),
+            Arc::clone(&env) as Arc<dyn EnvPort>,
+        )
+        .await
+        .expect("boot bob");
+        let uc_a = UserControlRecordV1::sign(
+            &alice_u,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: alice_d.device_id(),
+                hpke_pubkey: alice_d.hpke_public_key(),
+            },
+        );
+        let uc_b = UserControlRecordV1::sign(
+            &bob_u,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: bob_d.device_id(),
+                hpke_pubkey: bob_d.hpke_public_key(),
+            },
+        );
+        for n in [&alice, &bob] {
+            n.local.apply_user_control(uc_a.clone()).await.expect("uca");
+            n.local.apply_user_control(uc_b.clone()).await.expect("ucb");
+        }
+        let domain = AccessDomainId::from_bytes([0xD1; 32]);
+        let secret = PhaseSecret::from_bytes([0xD2; 32]);
+        let mut init_members = BTreeMap::new();
+        init_members.insert(bob_u.user_id(), GrantableRole::Editor);
+        let dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
+            domain,
+            None,
+            0,
+            0,
+            None,
+            DomainControlOp::Genesis {
+                spec: DomainGenesisV1 {
+                    domain,
+                    visibility: DomainVisibility::PrivateEncrypted,
+                    topology: DomainTopology::Root,
+                    founder: alice_u.user_id(),
+                },
+                initial_members: init_members,
+            },
+            None,
+            Some(derive_phase_secret_commit(domain, &secret)),
+            &alice_d,
+        );
+        let phase = dc0.control_id();
+        for n in [&alice, &bob] {
+            n.local.apply_domain_control(dc0.clone()).await.expect("dc");
+            n.local
+                .register_phase_secret(domain, phase, secret.clone())
+                .await
+                .expect("sec");
+        }
+
+        let spec = ObjectGenesisV1 {
+            type_id: TypeId::new(TYPE_CORE_LOG).expect("type"),
+            write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+            dag_policy: DagPolicy::mergeable(8).expect("dag"),
+            flags: ObjectFlags::NONE,
+            creator_user: alice_u.user_id(),
+            creation_nonce: [0xD3; 32],
+            initial_content_root: None,
+        };
+        let oid = spec.derive_object_id(domain);
+        let gen_pt =
+            RecordPlaintextV1::genesis(StorageEpoch(1), spec, None, BoundedCanonicalSet::empty())
+                .expect("gen");
+        let gen_rec = SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain,
+                object: oid,
+                author: alice_d.device_ref(),
+                policy_phase: phase,
+                parents: BoundedCanonicalSet::empty(),
+                write_grant: None,
+            },
+            &gen_pt,
+            &secret,
+            ObjectNonce::from_bytes([1; 24]),
+            &alice_d,
+        )
+        .expect("gen rec");
+        let mut prev = gen_rec.record_id();
+        let mut all_recs = Vec::with_capacity(4_512);
+        all_recs.push(gen_rec);
+        for i in 1u64..4_512 {
+            let pt = RecordPlaintextV1::append(
+                StorageEpoch(1),
+                None,
+                RecordPayloadV1::Inline(
+                    InlinePayload::from_slice(format!("rbsr-bench-{i}").as_bytes()).expect("in"),
+                ),
+                BoundedCanonicalSet::empty(),
+            )
+            .expect("pt");
+            let mut nonce = [0u8; 24];
+            nonce[0..8].copy_from_slice(&(i + 2).to_le_bytes());
+            let rec = SignedRecordV1::seal_and_sign(
+                RecordContextV1 {
+                    domain,
+                    object: oid,
+                    author: alice_d.device_ref(),
+                    policy_phase: phase,
+                    parents: BoundedCanonicalSet::singleton(prev).expect("p"),
+                    write_grant: None,
+                },
+                &pt,
+                &secret,
+                ObjectNonce::from_bytes(nonce),
+                &alice_d,
+            )
+            .expect("rec");
+            prev = rec.record_id();
+            all_recs.push(rec);
+        }
+        alice
+            .local
+            .admit_record_batch(all_recs.clone(), AdmissionOrigin::Local, Vec::new())
+            .await
+            .expect("alice 4512");
+        bob.local
+            .admit_record_batch(
+                all_recs[..4_500].to_vec(),
+                AdmissionOrigin::Local,
+                Vec::new(),
+            )
+            .await
+            .expect("bob 4500");
+
+        let t0 = Instant::now();
+        bob.fabric
+            .sync_with_peer(alice_ep, domain)
+            .await
+            .expect("rbsr delta sync");
+        rows.push(BenchRow::from_ops(
+            "bigdata",
+            "rbsr_delta_sync_4512_d12",
+            12,
+            t0.elapsed().as_secs_f64(),
+        ));
+        alice.shutdown().await;
+        bob.shutdown().await;
+    }
+
+    // 4. Sharded HPKE Key Distribution Tree (10,000 recipients -> 157 shards, depth-2 16-ary Merkle):
+    //    Tree seal time + single-member O(log S) lookup, Merkle proof verify, and HPKE open x 200.
+    {
+        let dom = AccessDomainId::from_bytes([0xE1; 32]);
+        let secret = PhaseSecret::from_bytes([0xE2; 32]);
+        let commit = derive_phase_secret_commit(dom, &secret);
+        let mut recipients = Vec::with_capacity(10_000);
+        let sample_user = node_substrate::UserId::from_bytes(seed32(0xE3, 2_500));
+        let sample_dev = DeviceIdentity::from_seed(sample_user, seed32(0xE4, 2_500));
+        for u_idx in 0u64..5_000 {
+            let u = node_substrate::UserId::from_bytes(seed32(0xE3, u_idx));
+            for d_idx in 0u8..2 {
+                if u_idx == 2_500 && d_idx == 0 {
+                    recipients.push((sample_dev.device_ref(), sample_dev.hpke_public_key()));
+                } else {
+                    let hpke = HpkeKeyPair::from_seed(seed32(0xE4 + d_idx, u_idx));
+                    recipients.push((
+                        node_substrate::DeviceRef {
+                            user: u,
+                            device: node_substrate::DeviceId::from_bytes(seed32(
+                                0xE6 + d_idx,
+                                u_idx,
+                            )),
+                        },
+                        hpke.public_key(),
+                    ));
+                }
+            }
+        }
+
+        let mut eph_ctr = 0u64;
+        let t0 = Instant::now();
+        let sealed = seal_sharded_key_distribution(dom, 1, 0, &secret, commit, &recipients, || {
+            eph_ctr += 1;
+            seed32(0xE9, eph_ctr)
+        })
+        .expect("seal 10k");
+        rows.push(BenchRow::from_ops(
+            "bigdata",
+            "sharded_hpke_seal_10k_recips",
+            10_000,
+            t0.elapsed().as_secs_f64(),
+        ));
+
+        let KeyDistributionPayloadV1::External {
+            plan_root,
+            shards_root,
+            ..
+        } = sealed.payload
+        else {
+            panic!("expected External");
+        };
+        let open_iters = 200u64;
+        let t0 = Instant::now();
+        for _ in 0..open_iters {
+            let idx = sealed
+                .shards
+                .binary_search_by(|(s, _)| {
+                    if sample_dev.user_id() < s.first_user() {
+                        std::cmp::Ordering::Greater
+                    } else if sample_dev.user_id() > s.last_user() {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .expect("shard idx");
+            let (shard, proof) = &sealed.shards[idx];
+            let sec = open_key_distribution_shard(
+                &sample_dev,
+                dom,
+                1,
+                0,
+                commit,
+                plan_root,
+                shards_root,
+                shard,
+                proof,
+            )
+            .expect("open");
+            std::hint::black_box(sec);
+        }
+        rows.push(BenchRow::from_ops(
+            "bigdata",
+            "sharded_hpke_open_1_of_10k",
+            open_iters,
+            t0.elapsed().as_secs_f64(),
+        ));
+    }
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1582,9 +2176,10 @@ fn main() {
     bench_kernel_scaling(&mut rows);
     bench_projectors(&mut rows);
     rt.block_on(async {
-        bench_substrate_and_sqlite(&mut rows).await;
-        bench_fabric_sync_and_drop(&mut rows).await;
-        bench_vfs_end_to_end(&mut rows).await;
+        Box::pin(bench_substrate_and_sqlite(&mut rows)).await;
+        Box::pin(bench_fabric_sync_and_drop(&mut rows)).await;
+        Box::pin(bench_vfs_end_to_end(&mut rows)).await;
+        Box::pin(bench_bigdata_scaling(&mut rows)).await;
     });
 
     println!(
