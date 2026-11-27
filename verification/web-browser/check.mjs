@@ -1036,7 +1036,13 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     const firstMsg = chatFrame.locator(".msg-row").first();
     await firstMsg.waitFor({ state: "visible", timeout: 15000 });
 
-    // Start real Web Audio recording via Chromium fake media device
+    // Start real Web Audio recording via the streamlined + insert menu
+    await chatFrame.locator('[data-testid="composer-plus-btn"]').click();
+    await chatFrame.locator('[data-testid="composer-insert-menu"]').waitFor({ state: "visible", timeout: 10000 });
+    if (screenshotsDir) {
+      await sleep(140);
+      await page.screenshot({ path: path.join(screenshotsDir, "desktop-chat-insert-menu-1280x800.png") });
+    }
     await chatFrame.locator('[data-testid="record-voice-btn"]').click();
     await chatFrame.locator('[data-testid="voice-recording-bar"]').waitFor({ state: "visible", timeout: 15000 });
     await sleep(1100);
@@ -1124,8 +1130,10 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await voiceMsg.locator('[data-testid="quick-react-👍"]').click();
     await voiceMsg.locator('[data-testid="reaction-pill-👍"]').waitFor({ state: "visible", timeout: 10000 });
 
-    // 5d. Shared collaborative whiteboard in Chatbox: create board card, draw strokes + sticker + text,
+    // 5d. Shared collaborative whiteboard in Chatbox via the + insert menu: create board card, draw strokes + sticker + text,
     //     verify undo/redo, close modal, verify live preview card zero-overflow and reload persistence.
+    await chatFrame.locator('[data-testid="composer-plus-btn"]').click();
+    await chatFrame.locator('[data-testid="composer-insert-menu"]').waitFor({ state: "visible", timeout: 10000 });
     await chatFrame.locator('[data-testid="new-board-btn"]').click();
     await chatFrame.locator('[data-testid="board-title-input"]').waitFor({ state: "visible", timeout: 10000 });
     await chatFrame.locator('[data-testid="board-title-input"]').fill("System Architecture");

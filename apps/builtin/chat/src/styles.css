@@ -877,8 +877,81 @@
   width: 100%;
 }
 
-.composer-board-btn:hover:not(:disabled) {
+.composer-insert-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.composer-plus-btn svg {
+  transition: transform 160ms var(--ns-ease-standard);
+}
+
+.composer-plus-btn.open {
+  background: var(--ns-primary-container);
   color: var(--ns-primary);
+}
+
+.composer-plus-btn.open svg {
+  transform: rotate(45deg);
+}
+
+.composer-insert-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 10px);
+  z-index: 40;
+  min-width: 176px;
+  padding: 6px;
+  border-radius: 14px;
+  border: 1px solid var(--ns-border);
+  background: color-mix(in srgb, var(--ns-surface) 95%, transparent);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 12px 32px color-mix(in srgb, #000 20%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.composer-insert-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ns-ink);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.composer-insert-item:hover:not(:disabled) {
+  background: var(--ns-surface-high);
+}
+
+.composer-insert-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.composer-insert-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: var(--ns-surface-low);
+  color: var(--ns-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
 .board-bg-picker {
@@ -1062,10 +1135,6 @@
 .composer-bar.recording {
   border-color: color-mix(in srgb, var(--ns-error) 55%, var(--ns-border));
   background: color-mix(in srgb, var(--ns-error-container) 75%, var(--ns-surface));
-}
-
-.composer-mic-btn:hover:not(:disabled) {
-  color: var(--ns-primary);
 }
 
 .composer-stop-btn {
