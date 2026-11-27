@@ -402,4 +402,29 @@ export const CODE_SECURITY_MUTATIONS = [
       'sqlite_corruption_foreign_db_and_truncated_wal_torture',
     ],
   },
+  {
+    id: 'checkpoint-ciphertext-hash-bypass',
+    layer: 'L2',
+    invariant: 'Checkpoint recovery MUST verify active slot ciphertext hash before unsealing',
+    file: 'crates/node-substrate/src/engine.rs',
+    before: `            if observed_hash != ptr.ciphertext_hash {
+                return Err(NodeError::Hal(HalError::Store(
+                    "checkpoint ciphertext hash mismatch".into(),
+                )));
+            }`,
+    after: `            if false && observed_hash != ptr.ciphertext_hash {
+                return Err(NodeError::Hal(HalError::Store(
+                    "checkpoint ciphertext hash mismatch".into(),
+                )));
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'checkpoint_cold_group_commit_fuzz',
+      'checkpoint_tamper_slot_swap_and_crash_fault_injection_fuzz',
+    ],
+  },
 ];

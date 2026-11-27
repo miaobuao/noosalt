@@ -15,6 +15,7 @@
 pub mod blob;
 pub mod causal;
 pub mod ceremony;
+pub mod checkpoint;
 pub mod domain;
 pub mod error;
 pub mod identity;
@@ -27,14 +28,14 @@ pub use blob::{
     MAX_BLOB_CHUNKS, MAX_ENCODED_CHUNK_BYTES, SealedChunk, open_chunk, read_blob_range, seal_chunk,
 };
 pub use causal::{
-    AcceptOutcome, AdmissionOrigin, BaseWritePolicy, DagPolicy, GcMarkState, GcStepOutcome,
-    InlinePayload, Kernel, LeaseId, LocalWorkEntry, LocalWorkReason, LogParentCap,
-    MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD,
-    MergeableParentCap, ObjectFlags, ObjectGenesisV1, ObjectLease, ObjectState,
-    PreparedRecordAccept, RecordAdmissionState, RecordBodyV1, RecordContextV1, RecordPayloadV1,
-    RecordPlaintextV1, RefScope, RetentionPin, RetentionRef, SignedRecordV1, SubkeyClaimV1,
-    WritePolicy, validate_external_payload_retention, validate_genesis_retention_refs,
-    validate_no_compression_flag,
+    AcceptOutcome, AdmissionOrigin, BaseWritePolicy, BatchPrepareOutcome, ColdLookupRequest,
+    DagPolicy, GcMarkState, GcStepOutcome, InlinePayload, Kernel, LeaseId, LocalWorkEntry,
+    LocalWorkReason, LogParentCap, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS,
+    MAX_RETAINED_REFS_PER_RECORD, MergeableParentCap, ObjectFlags, ObjectGenesisV1, ObjectLease,
+    ObjectState, PreparedBatchAccept, PreparedRecordAccept, RecordAdmissionState, RecordBodyV1,
+    RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RefScope, RetentionPin, RetentionRef,
+    SignedRecordV1, SubkeyClaimV1, WritePolicy, validate_external_payload_retention,
+    validate_genesis_retention_refs, validate_no_compression_flag,
 };
 pub use ceremony::{
     CeremonySecret, DomainBootstrapBundle, DomainInvitationV1, GrantAudience, INVITATION_ALPN,
@@ -43,6 +44,10 @@ pub use ceremony::{
     PairingBundleV1, PairingOfferV1, PairingWireReq, PairingWireResp, RECOVERY_ALPN,
     RecoveryAssistBundleV1, RecoveryWireReq, RecoveryWireResp, open_pairing_bootstrap,
     seal_pairing_bootstrap,
+};
+pub use checkpoint::{
+    ColdRecordMeta, KernelCheckpointV1, ObjectCheckpointV1, cold_record_fingerprint,
+    xor_digest_in_place,
 };
 pub use domain::{
     ChildTakeoverGrant, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainState,

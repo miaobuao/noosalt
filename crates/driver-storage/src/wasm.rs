@@ -1070,6 +1070,65 @@ impl RawStorePort for WasmIdbRawStore {
         })
     }
 
+    fn delete_range(
+        &self,
+        ns: KvNamespace,
+        start_inclusive: Vec<u8>,
+        end_inclusive: Vec<u8>,
+    ) -> HalFuture<'_, Result<u64, HalError>> {
+        let fut = SendWrapper::new(async move {
+            if start_inclusive > end_inclusive {
+                let guard = self
+                    .mirror
+                    .lock()
+                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+                let _ = guard.active()?;
+                return Ok(0);
+            }
+            let _write_guard = self.write_gate.lock().await;
+            let keys_to_delete: Vec<Vec<u8>> = {
+                let guard = self
+                    .mirror
+                    .lock()
+                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+                let mirror = guard.active()?;
+                mirror
+                    .kv
+                    .range((ns, start_inclusive)..=(ns, end_inclusive))
+                    .map(|((_, k), _)| k.clone())
+                    .collect()
+            };
+            if keys_to_delete.is_empty() {
+                return Ok(0);
+            }
+            let idb_keys: Vec<String> = keys_to_delete
+                .iter()
+                .map(|k| encode_kv_idb_key(ns, k))
+                .collect();
+            run_strict_write_tx(&self.db, STORE_KV, move |tx| {
+                let store = tx.object_store(STORE_KV)?;
+                for key_str in idb_keys {
+                    let k = JsValue::from_str(&key_str);
+                    let _req = store.delete(&k)?;
+                }
+                Ok(())
+            })
+            .await?;
+
+            let count = keys_to_delete.len() as u64;
+            let mut guard = self
+                .mirror
+                .lock()
+                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
+            let mirror = guard.active_mut()?;
+            for k in keys_to_delete {
+                mirror.kv.remove(&(ns, k));
+            }
+            Ok(count)
+        });
+        Box::pin(fut)
+    }
+
     fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>> {
         self.put_blob_chunks(vec![(id, bytes)])
     }

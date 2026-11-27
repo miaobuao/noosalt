@@ -19,6 +19,10 @@ use protocol_core::{
 };
 
 use crate::blob::BlobRef;
+use crate::checkpoint::{
+    ColdRecordMeta, KernelCheckpointV1, ObjectCheckpointV1, cold_record_fingerprint,
+    xor_digest_in_place,
+};
 use crate::domain::{DomainControlRecordV1, DomainState};
 use crate::error::KernelError;
 use crate::identity::{DeviceIdentity, UserControlRecordV1, UserControlState};
@@ -383,6 +387,31 @@ impl WireValue for RetentionRef {
 pub enum RefScope {
     Object,
     Subkey(SubkeyId),
+}
+
+impl WireValue for RefScope {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::Object => {
+                encoder.array(1);
+                encoder.unsigned(0);
+            }
+            Self::Subkey(sid) => {
+                encoder.array(2);
+                encoder.unsigned(1);
+                sid.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(2)?;
+        match (decoder.unsigned()?, len) {
+            (0, 1) => Ok(Self::Object),
+            (1, 2) => Ok(Self::Subkey(SubkeyId::decode(decoder)?)),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
 }
 
 /// Validated non-empty inline record payload (`1..=MAX_INLINE_RECORD_BYTES`).
@@ -910,6 +939,23 @@ impl LocalWorkEntry {
     }
 }
 
+impl WireValue for LocalWorkEntry {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        self.reason.encode(encoder);
+        self.record.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        let reason = LocalWorkReason::decode(decoder)?;
+        let record = SignedRecordV1::decode(decoder)?;
+        Ok(Self { reason, record })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AcceptOutcome {
     Admitted {
@@ -936,8 +982,12 @@ pub struct ObjectState {
     admitted_records: BTreeMap<RecordId, (SignedRecordV1, RecordPlaintextV1, RefScope)>,
     tips: BTreeSet<RecordId>,
     causal_height: BTreeMap<RecordId, u64>,
-    /// Native L1 Same-Scope active retained refs: `(scope, record_id) -> retained_refs`.
+    /// Native Same-Scope active retained refs: `(scope, record_id) -> retained_refs`.
     active_refs: BTreeMap<(RefScope, RecordId), Vec<RetentionRef>>,
+    /// Number of superseded historical records evicted from hot RAM into cold storage.
+    cold_record_count: u64,
+    /// Order-independent XOR-BLAKE3 digest committing to all evicted cold `RecordId`s.
+    cold_records_digest: [u8; 32],
 }
 
 impl ObjectState {
@@ -955,6 +1005,69 @@ impl ObjectState {
 
     pub const fn genesis_record_ids(&self) -> &BTreeSet<RecordId> {
         &self.genesis_record_ids
+    }
+
+    pub const fn cold_record_count(&self) -> u64 {
+        self.cold_record_count
+    }
+
+    pub const fn cold_records_digest(&self) -> [u8; 32] {
+        self.cold_records_digest
+    }
+
+    pub const fn has_cold_records(&self) -> bool {
+        self.cold_record_count > 0
+    }
+
+    pub fn total_admitted_count(&self) -> u64 {
+        (self.admitted_records.len() as u64).saturating_add(self.cold_record_count)
+    }
+
+    /// Evicts oldest non-tip, non-genesis, non-active-ref records from hot RAM until
+    /// `admitted_records.len() <= hot_cap` or no evictable records remain.
+    /// Returns metadata of evicted records so `Kernel` can prune secondary RAM indexes.
+    pub fn evict_cold_records(&mut self, hot_cap: usize) -> Vec<ColdRecordMeta> {
+        if self.admitted_records.len() <= hot_cap {
+            return Vec::new();
+        }
+        let protected_active: BTreeSet<RecordId> =
+            self.active_refs.keys().map(|(_, rid)| *rid).collect();
+        let mut candidates: Vec<(u64, RecordId)> = self
+            .admitted_records
+            .keys()
+            .filter(|rid| {
+                !self.tips.contains(rid)
+                    && !self.genesis_record_ids.contains(rid)
+                    && !protected_active.contains(rid)
+            })
+            .map(|&rid| (self.causal_height.get(&rid).copied().unwrap_or(0), rid))
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        candidates.sort_unstable();
+        let to_evict = self
+            .admitted_records
+            .len()
+            .saturating_sub(hot_cap)
+            .min(candidates.len());
+        let mut evicted = Vec::with_capacity(to_evict);
+        for (height, rid) in candidates.into_iter().take(to_evict) {
+            if let Some((rec, _pt, scope)) = self.admitted_records.remove(&rid) {
+                self.causal_height.remove(&rid);
+                self.cold_record_count = self.cold_record_count.saturating_add(1);
+                let fp = cold_record_fingerprint(rid);
+                xor_digest_in_place(&mut self.cold_records_digest, &fp);
+                evicted.push(ColdRecordMeta {
+                    record_id: rid,
+                    scope,
+                    causal_height: height,
+                    author: rec.context.author,
+                    policy_phase: rec.context.policy_phase,
+                });
+            }
+        }
+        evicted
     }
 
     pub const fn admitted_records(
@@ -1305,6 +1418,15 @@ pub fn validate_no_compression_flag(
     Ok(())
 }
 
+/// Cold-storage lookup request emitted by pure-sync admission when an object has cold-tiered
+/// historical records and needs disk metadata to verify duplicate or parent presence.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ColdLookupRequest {
+    pub domain: AccessDomainId,
+    pub object: ObjectId,
+    pub record_id: RecordId,
+}
+
 /// Validated zero-clone admission plan produced by [`Kernel::prepare_accept_record`] and
 /// committed atomically by [`Kernel::commit_prepared_accept`] after durable WAL persistence.
 #[derive(Clone, Debug)]
@@ -1312,8 +1434,53 @@ pub struct PreparedRecordAccept {
     kind: PreparedAcceptKind,
 }
 
+/// Validated zero-clone batch admission plan produced by [`Kernel::prepare_accept_batch`] and
+/// committed atomically by [`Kernel::commit_prepared_batch`] after a single durable WAL batch.
+#[derive(Clone, Debug)]
+pub struct PreparedBatchAccept {
+    items: Vec<PreparedRecordAccept>,
+}
+
+impl PreparedBatchAccept {
+    pub fn items(&self) -> &[PreparedRecordAccept] {
+        &self.items
+    }
+
+    pub fn preview_outcomes(&self) -> Vec<AcceptOutcome> {
+        self.items
+            .iter()
+            .map(PreparedRecordAccept::preview_outcome)
+            .collect()
+    }
+}
+
+/// Pure-sync result of [`Kernel::prepare_accept_batch`]: either requests batched cold metadata
+/// lookups from the substrate or returns a ready-to-persist atomic batch plan.
+#[derive(Clone, Debug)]
+pub enum BatchPrepareOutcome {
+    NeedsColdLookup(Vec<ColdLookupRequest>),
+    Ready(PreparedBatchAccept),
+}
+
+#[derive(Default)]
+struct StagedObjectOverlay {
+    genesis: Option<ObjectGenesisV1>,
+    genesis_ids: BTreeSet<RecordId>,
+    records: BTreeMap<RecordId, (RefScope, u64)>,
+}
+
+#[derive(Default)]
+struct BatchOverlay {
+    objects: BTreeMap<(AccessDomainId, ObjectId), StagedObjectOverlay>,
+    record_states: BTreeMap<RecordId, RecordAdmissionState>,
+}
+
 #[derive(Clone, Debug)]
 enum PreparedAcceptKind {
+    NeedsColdLookup {
+        record_id: RecordId,
+        requests: Vec<ColdLookupRequest>,
+    },
     AlreadyAdmitted {
         record_id: RecordId,
         scope: RefScope,
@@ -1348,16 +1515,31 @@ enum PreparedAcceptKind {
         record: Box<SignedRecordV1>,
         plaintext: Box<RecordPlaintextV1>,
         scope: RefScope,
+        causal_height: u64,
         superseded_parents: Vec<RecordId>,
         same_domain_refs: Vec<RetentionRef>,
     },
 }
 
 impl PreparedRecordAccept {
+    /// Returns cold-storage metadata lookups required before this record can be decided.
+    pub fn cold_lookup_requests(&self) -> Option<&[ColdLookupRequest]> {
+        match &self.kind {
+            PreparedAcceptKind::NeedsColdLookup { requests, .. } => Some(requests.as_slice()),
+            _ => None,
+        }
+    }
+
     /// Returns the exact `AcceptOutcome` that [`Kernel::commit_prepared_accept`] will produce,
     /// allowing durable WAL + side-table preparation before mutating in-memory `Kernel` state.
     pub fn preview_outcome(&self) -> AcceptOutcome {
         match &self.kind {
+            PreparedAcceptKind::NeedsColdLookup { record_id, .. } => {
+                AcceptOutcome::PendingDependency {
+                    record_id: *record_id,
+                    missing_parents: Vec::new(),
+                }
+            }
             PreparedAcceptKind::AlreadyAdmitted { record_id, scope } => AcceptOutcome::Admitted {
                 record_id: *record_id,
                 scope: *scope,
@@ -1453,6 +1635,47 @@ impl PreparedRecordAccept {
             PreparedAcceptKind::AdmitGenesisReplay { record, .. }
             | PreparedAcceptKind::AdmitGenesisNew { record, .. }
             | PreparedAcceptKind::AdmitAppend { record, .. } => Some(record),
+            _ => None,
+        }
+    }
+
+    /// Returns cold-tier index metadata for newly admitted records so `node-substrate` can mirror
+    /// them into `NS_COLD_RECORDS` within the same atomic durability batch.
+    pub fn admitted_cold_meta(&self) -> Option<(AccessDomainId, ObjectId, ColdRecordMeta)> {
+        match &self.kind {
+            PreparedAcceptKind::AdmitGenesisReplay {
+                record_id, record, ..
+            }
+            | PreparedAcceptKind::AdmitGenesisNew {
+                record_id, record, ..
+            } => Some((
+                record.context.domain,
+                record.context.object,
+                ColdRecordMeta {
+                    record_id: *record_id,
+                    scope: RefScope::Object,
+                    causal_height: 0,
+                    author: record.context.author,
+                    policy_phase: record.context.policy_phase,
+                },
+            )),
+            PreparedAcceptKind::AdmitAppend {
+                record_id,
+                record,
+                scope,
+                causal_height,
+                ..
+            } => Some((
+                record.context.domain,
+                record.context.object,
+                ColdRecordMeta {
+                    record_id: *record_id,
+                    scope: *scope,
+                    causal_height: *causal_height,
+                    author: record.context.author,
+                    policy_phase: record.context.policy_phase,
+                },
+            )),
             _ => None,
         }
     }
@@ -2098,16 +2321,196 @@ impl Kernel {
         record: SignedRecordV1,
         origin: AdmissionOrigin,
     ) -> PreparedRecordAccept {
+        self.prepare_accept_record_internal(record, origin, None, None, false)
+    }
+
+    /// Cold-tier-aware pure read-only admission preparation.
+    /// When `cold_meta` is `None` for a record or parent belonging to an object with evicted cold
+    /// records, emits `NeedsColdLookup` so the substrate can resolve cold metadata via `multi_get`
+    /// without breaking the synchronous, zero-I/O kernel boundary.
+    pub fn prepare_accept_record_with_cold_ctx(
+        &self,
+        record: SignedRecordV1,
+        origin: AdmissionOrigin,
+        cold_meta: Option<&BTreeMap<RecordId, Option<ColdRecordMeta>>>,
+    ) -> PreparedRecordAccept {
+        self.prepare_accept_record_internal(record, origin, None, cold_meta, true)
+    }
+
+    /// Zero-clone batch admission preparation using a lightweight per-batch overlay so causal
+    /// chains within a single sync/group-commit batch validate atomically without cloning `Kernel`.
+    pub fn prepare_accept_batch(
+        &self,
+        records: Vec<SignedRecordV1>,
+        origin: AdmissionOrigin,
+        cold_meta: Option<&BTreeMap<RecordId, Option<ColdRecordMeta>>>,
+    ) -> BatchPrepareOutcome {
+        let mut overlay = BatchOverlay::default();
+        let mut items = Vec::with_capacity(records.len());
+        let mut cold_requests = BTreeSet::new();
+
+        for record in records {
+            let prepared = self.prepare_accept_record_internal(
+                record,
+                origin,
+                Some(&overlay),
+                cold_meta,
+                true,
+            );
+            match &prepared.kind {
+                PreparedAcceptKind::NeedsColdLookup { requests, .. } => {
+                    for &req in requests {
+                        cold_requests.insert(req);
+                    }
+                }
+                PreparedAcceptKind::AdmitGenesisNew {
+                    record_id,
+                    record,
+                    plaintext,
+                    ..
+                } => {
+                    if let RecordBodyV1::Genesis { spec, .. } = plaintext.body() {
+                        let key = (record.context.domain, record.context.object);
+                        let entry = overlay.objects.entry(key).or_default();
+                        entry.genesis = Some(spec.clone());
+                        entry.genesis_ids.insert(*record_id);
+                        entry.records.insert(*record_id, (RefScope::Object, 0));
+                        overlay
+                            .record_states
+                            .insert(*record_id, RecordAdmissionState::Admitted);
+                    }
+                }
+                PreparedAcceptKind::AdmitGenesisReplay {
+                    record_id, record, ..
+                } => {
+                    let key = (record.context.domain, record.context.object);
+                    let entry = overlay.objects.entry(key).or_default();
+                    entry.genesis_ids.insert(*record_id);
+                    entry.records.insert(*record_id, (RefScope::Object, 0));
+                    overlay
+                        .record_states
+                        .insert(*record_id, RecordAdmissionState::Admitted);
+                }
+                PreparedAcceptKind::AdmitAppend {
+                    record_id,
+                    record,
+                    scope,
+                    causal_height,
+                    ..
+                } => {
+                    let key = (record.context.domain, record.context.object);
+                    let entry = overlay.objects.entry(key).or_default();
+                    entry.records.insert(*record_id, (*scope, *causal_height));
+                    overlay
+                        .record_states
+                        .insert(*record_id, RecordAdmissionState::Admitted);
+                }
+                PreparedAcceptKind::Rejected { record_id, .. } => {
+                    overlay
+                        .record_states
+                        .insert(*record_id, RecordAdmissionState::DeterministicallyRejected);
+                }
+                PreparedAcceptKind::PendingRecorded {
+                    record_id,
+                    domain,
+                    policy_phase,
+                    ..
+                } => {
+                    overlay.record_states.insert(
+                        *record_id,
+                        RecordAdmissionState::PendingDependency {
+                            domain: *domain,
+                            policy_phase: *policy_phase,
+                        },
+                    );
+                }
+                PreparedAcceptKind::AlreadyAdmitted { .. }
+                | PreparedAcceptKind::PendingTransient { .. }
+                | PreparedAcceptKind::LocalWork(_) => {}
+            }
+            items.push(prepared);
+        }
+
+        if !cold_requests.is_empty() {
+            return BatchPrepareOutcome::NeedsColdLookup(cold_requests.into_iter().collect());
+        }
+        BatchPrepareOutcome::Ready(PreparedBatchAccept { items })
+    }
+
+    fn prepare_accept_record_internal(
+        &self,
+        record: SignedRecordV1,
+        origin: AdmissionOrigin,
+        overlay: Option<&BatchOverlay>,
+        cold_meta: Option<&BTreeMap<RecordId, Option<ColdRecordMeta>>>,
+        allow_cold_lookup: bool,
+    ) -> PreparedRecordAccept {
         let record_id = record.record_id();
-        if self.record_states.get(&record_id) == Some(&RecordAdmissionState::Admitted) {
-            let scope = self
-                .objects
-                .get(&(record.context.domain, record.context.object))
-                .and_then(|o| o.admitted_records.get(&record_id))
-                .map_or(RefScope::Object, |(_, _, s)| *s);
+        let obj_key = (record.context.domain, record.context.object);
+        let state_of = |rid: RecordId| -> Option<RecordAdmissionState> {
+            overlay
+                .and_then(|ov| ov.record_states.get(&rid).copied())
+                .or_else(|| self.record_states.get(&rid).copied())
+        };
+        if state_of(record_id) == Some(RecordAdmissionState::Admitted) {
+            let scope = overlay
+                .and_then(|ov| ov.objects.get(&obj_key))
+                .and_then(|o| o.records.get(&record_id).map(|(s, _)| *s))
+                .or_else(|| {
+                    self.objects
+                        .get(&obj_key)
+                        .and_then(|o| o.admitted_records.get(&record_id))
+                        .map(|(_, _, s)| *s)
+                })
+                .unwrap_or(RefScope::Object);
             return PreparedRecordAccept {
                 kind: PreparedAcceptKind::AlreadyAdmitted { record_id, scope },
             };
+        }
+
+        // If this object has cold-tiered records, check whether `record_id` was already admitted
+        // and evicted into cold storage before re-verifying or duplicating it.
+        if let Some(obj) = self.objects.get(&obj_key)
+            && obj.has_cold_records()
+            && allow_cold_lookup
+        {
+            match cold_meta.and_then(|m| m.get(&record_id)) {
+                Some(Some(meta)) => {
+                    return PreparedRecordAccept {
+                        kind: PreparedAcceptKind::AlreadyAdmitted {
+                            record_id,
+                            scope: meta.scope,
+                        },
+                    };
+                }
+                Some(None) => {}
+                None => {
+                    let mut reqs = vec![ColdLookupRequest {
+                        domain: record.context.domain,
+                        object: record.context.object,
+                        record_id,
+                    }];
+                    for &p in record.context.parents.iter() {
+                        let in_hot = obj.admitted_records.contains_key(&p)
+                            || overlay
+                                .and_then(|ov| ov.objects.get(&obj_key))
+                                .is_some_and(|o| o.records.contains_key(&p));
+                        if !in_hot && !cold_meta.is_some_and(|m| m.contains_key(&p)) {
+                            reqs.push(ColdLookupRequest {
+                                domain: record.context.domain,
+                                object: record.context.object,
+                                record_id: p,
+                            });
+                        }
+                    }
+                    return PreparedRecordAccept {
+                        kind: PreparedAcceptKind::NeedsColdLookup {
+                            record_id,
+                            requests: reqs,
+                        },
+                    };
+                }
+            }
         }
 
         // 1. Outer signature check
@@ -2285,7 +2688,6 @@ impl Kernel {
             }
         };
 
-        let obj_key = (record.context.domain, record.context.object);
         let phase = record.context.policy_phase;
 
         // Evaluate WriteGrant against the per-phase snapshot for order-independent replay!
@@ -2294,6 +2696,11 @@ impl Kernel {
                 g.object == record.context.object && g.grantee == record.context.author.user
             })
         });
+
+        let obj_exists = self.objects.contains_key(&obj_key)
+            || overlay
+                .and_then(|ov| ov.objects.get(&obj_key))
+                .is_some_and(|o| o.genesis.is_some());
 
         match plaintext.body() {
             RecordBodyV1::Genesis {
@@ -2349,7 +2756,7 @@ impl Kernel {
                     };
                 }
 
-                if self.objects.contains_key(&obj_key) {
+                if obj_exists {
                     return PreparedRecordAccept {
                         kind: PreparedAcceptKind::AdmitGenesisReplay {
                             record_id,
@@ -2410,10 +2817,12 @@ impl Kernel {
                 // If ANY referenced parent is already deterministically rejected (e.g., evicted
                 // by `HistorySeal` or invalid), this append can never be admitted: reject
                 // fail-closed instead of wedging `PendingDependency` and paralyzing GC.
-                if record.context.parents.iter().any(|p| {
-                    self.record_states.get(p)
-                        == Some(&RecordAdmissionState::DeterministicallyRejected)
-                }) {
+                if record
+                    .context
+                    .parents
+                    .iter()
+                    .any(|&p| state_of(p) == Some(RecordAdmissionState::DeterministicallyRejected))
+                {
                     return PreparedRecordAccept {
                         kind: PreparedAcceptKind::Rejected {
                             record_id,
@@ -2422,7 +2831,12 @@ impl Kernel {
                     };
                 }
 
-                let Some(obj) = self.objects.get(&obj_key) else {
+                let existing_obj = self.objects.get(&obj_key);
+                let overlay_obj = overlay.and_then(|ov| ov.objects.get(&obj_key));
+                let Some(genesis) = existing_obj
+                    .map(|o| &o.genesis)
+                    .or_else(|| overlay_obj.and_then(|o| o.genesis.as_ref()))
+                else {
                     let missing = record.context.parents.as_slice().to_vec();
                     return PreparedRecordAccept {
                         kind: PreparedAcceptKind::PendingRecorded {
@@ -2436,7 +2850,7 @@ impl Kernel {
 
                 // Immutable `NO_COMPRESSION` enforcement on every Append!
                 if let Err(err) = validate_no_compression_flag(
-                    obj.genesis.flags,
+                    genesis.flags,
                     Some(payload),
                     plaintext.retained_refs().as_slice(),
                 ) {
@@ -2445,7 +2859,7 @@ impl Kernel {
                     };
                 }
 
-                if record.context.parents.len() > obj.genesis.dag_policy.max_parents() {
+                if record.context.parents.len() > genesis.dag_policy.max_parents() {
                     return PreparedRecordAccept {
                         kind: PreparedAcceptKind::Rejected {
                             record_id,
@@ -2455,7 +2869,7 @@ impl Kernel {
                 }
 
                 // Strict `WritePolicy <-> subkey <-> RefScope` bijection + O(1) self-certified SubkeyClaimV1.
-                let scope = match obj.genesis.write_policy {
+                let scope = match genesis.write_policy {
                     WritePolicy::Direct(base) => {
                         if plaintext.subkey().is_some() {
                             return PreparedRecordAccept {
@@ -2471,7 +2885,7 @@ impl Kernel {
                             parent_domain,
                             base,
                             record.context.author.user,
-                            obj.genesis.creator_user,
+                            genesis.creator_user,
                         );
                         if !base_ok && !has_valid_grant {
                             return PreparedRecordAccept {
@@ -2498,7 +2912,7 @@ impl Kernel {
                             parent_domain,
                             base,
                             record.context.author.user,
-                            obj.genesis.creator_user,
+                            genesis.creator_user,
                         );
                         let is_admin = domain
                             .effective_role_at_phase(
@@ -2523,14 +2937,57 @@ impl Kernel {
                     }
                 };
 
-                // Check all parents exist -> else PendingDependency (non-blocking).
-                let missing_parents: Vec<RecordId> = record
-                    .context
-                    .parents
-                    .iter()
-                    .filter(|p| !obj.admitted_records.contains_key(p))
-                    .copied()
-                    .collect();
+                // Resolve every parent across hot RAM, current batch overlay, and cold metadata.
+                let has_cold = existing_obj.is_some_and(ObjectState::has_cold_records);
+                let mut missing_parents = Vec::new();
+                let mut need_cold_parents = Vec::new();
+                let mut max_parent_height = 0u64;
+                let mut superseded_parents = Vec::new();
+
+                for &p in record.context.parents.iter() {
+                    if let Some((p_scope, p_height)) = overlay_obj
+                        .and_then(|o| o.records.get(&p).copied())
+                        .or_else(|| {
+                            existing_obj.and_then(|o| {
+                                o.admitted_records.get(&p).map(|(_, _, s)| {
+                                    (*s, o.causal_height.get(&p).copied().unwrap_or(0))
+                                })
+                            })
+                        })
+                    {
+                        max_parent_height = max_parent_height.max(p_height);
+                        if p_scope == scope {
+                            superseded_parents.push(p);
+                        }
+                    } else if has_cold && allow_cold_lookup {
+                        match cold_meta.and_then(|m| m.get(&p)) {
+                            Some(Some(meta)) => {
+                                max_parent_height = max_parent_height.max(meta.causal_height);
+                                if meta.scope == scope {
+                                    superseded_parents.push(p);
+                                }
+                            }
+                            Some(None) => missing_parents.push(p),
+                            None => need_cold_parents.push(ColdLookupRequest {
+                                domain: record.context.domain,
+                                object: record.context.object,
+                                record_id: p,
+                            }),
+                        }
+                    } else {
+                        missing_parents.push(p);
+                    }
+                }
+
+                if !need_cold_parents.is_empty() {
+                    return PreparedRecordAccept {
+                        kind: PreparedAcceptKind::NeedsColdLookup {
+                            record_id,
+                            requests: need_cold_parents,
+                        },
+                    };
+                }
+
                 if !missing_parents.is_empty() {
                     return PreparedRecordAccept {
                         kind: PreparedAcceptKind::PendingRecorded {
@@ -2542,15 +2999,9 @@ impl Kernel {
                     };
                 }
 
-                let mut superseded_parents = Vec::new();
-                for &p in record.context.parents.iter() {
-                    if let Some((_, _, p_scope)) = obj.admitted_records.get(&p)
-                        && *p_scope == scope
-                    {
-                        superseded_parents.push(p);
-                    }
-                }
-                if scope == RefScope::Object {
+                if scope == RefScope::Object
+                    && let Some(obj) = existing_obj
+                {
                     for &gid in &obj.genesis_record_ids {
                         if obj.active_refs.contains_key(&(RefScope::Object, gid))
                             && !superseded_parents.contains(&gid)
@@ -2576,6 +3027,7 @@ impl Kernel {
                         record: Box::new(record),
                         plaintext: Box::new(plaintext),
                         scope,
+                        causal_height: max_parent_height.saturating_add(1),
                         superseded_parents,
                         same_domain_refs,
                     },
@@ -2587,6 +3039,12 @@ impl Kernel {
     /// Commits a previously prepared record admission plan in-place with zero `Kernel` cloning.
     pub fn commit_prepared_accept(&mut self, prepared: PreparedRecordAccept) -> AcceptOutcome {
         match prepared.kind {
+            PreparedAcceptKind::NeedsColdLookup { record_id, .. } => {
+                AcceptOutcome::PendingDependency {
+                    record_id,
+                    missing_parents: Vec::new(),
+                }
+            }
             PreparedAcceptKind::AlreadyAdmitted { record_id, scope } => AcceptOutcome::Admitted {
                 record_id,
                 scope,
@@ -2641,7 +3099,7 @@ impl Kernel {
                         .insert(record_id, (record, plaintext, RefScope::Object));
                     existing.causal_height.insert(record_id, 0);
                     let has_non_genesis =
-                        existing.admitted_records.len() > existing.genesis_record_ids.len();
+                        existing.total_admitted_count() > existing.genesis_record_ids.len() as u64;
                     if !has_non_genesis {
                         existing.tips.clear();
                         if let Some(&canonical_gid) = existing.genesis_record_ids.iter().next() {
@@ -2708,6 +3166,8 @@ impl Kernel {
                         tips,
                         causal_height,
                         active_refs,
+                        cold_record_count: 0,
+                        cold_records_digest: [0u8; 32],
                     },
                 );
                 self.record_index.insert((obj_key.0, record_id), obj_key.1);
@@ -2728,7 +3188,8 @@ impl Kernel {
                 record,
                 plaintext,
                 scope,
-                superseded_parents: _,
+                causal_height,
+                superseded_parents,
                 same_domain_refs,
             } => {
                 let record = *record;
@@ -2739,25 +3200,18 @@ impl Kernel {
                     return AcceptOutcome::DeterministicallyRejected(KernelError::UnknownObject);
                 };
 
-                let mut max_parent_height = 0u64;
-                let mut superseded_parents = Vec::new();
                 for &p in record.context.parents.iter() {
                     obj.tips.remove(&p);
-                    if let Some(&h) = obj.causal_height.get(&p) {
-                        max_parent_height = max_parent_height.max(h);
-                    }
-                    if let Some((_, _, p_scope)) = obj.admitted_records.get(&p)
-                        && *p_scope == scope
-                    {
-                        if let Some(removed_refs) = obj.active_refs.remove(&(scope, p)) {
-                            adjust_domain_blob_refs(
-                                &mut self.domain_blob_refcounts,
-                                obj_key.0,
-                                &removed_refs,
-                                false,
-                            );
-                        }
-                        superseded_parents.push(p);
+                }
+                let mut final_superseded = superseded_parents;
+                for &p in &final_superseded {
+                    if let Some(removed_refs) = obj.active_refs.remove(&(scope, p)) {
+                        adjust_domain_blob_refs(
+                            &mut self.domain_blob_refcounts,
+                            obj_key.0,
+                            &removed_refs,
+                            false,
+                        );
                     }
                 }
                 // Any non-genesis Append causally supersedes all alternate encapsulations of the
@@ -2773,8 +3227,8 @@ impl Kernel {
                             &removed_refs,
                             false,
                         );
-                        if !superseded_parents.contains(&gid) {
-                            superseded_parents.push(gid);
+                        if !final_superseded.contains(&gid) {
+                            final_superseded.push(gid);
                         }
                     }
                 }
@@ -2790,8 +3244,7 @@ impl Kernel {
                         .insert((scope, record_id), same_domain_refs.clone());
                 }
                 obj.tips.insert(record_id);
-                obj.causal_height
-                    .insert(record_id, max_parent_height.saturating_add(1));
+                obj.causal_height.insert(record_id, causal_height);
                 obj.admitted_records
                     .insert(record_id, (record, plaintext, scope));
                 self.record_index.insert((obj_key.0, record_id), obj_key.1);
@@ -2803,12 +3256,244 @@ impl Kernel {
                 AcceptOutcome::Admitted {
                     record_id,
                     scope,
-                    superseded_parents,
+                    superseded_parents: final_superseded,
                     new_refs: same_domain_refs,
                     is_genesis_idempotent_replay: false,
                 }
             }
         }
+    }
+
+    /// Commits a previously prepared batch admission plan in exact order.
+    pub fn commit_prepared_batch(&mut self, batch: PreparedBatchAccept) -> Vec<AcceptOutcome> {
+        batch
+            .items
+            .into_iter()
+            .map(|item| self.commit_prepared_accept(item))
+            .collect()
+    }
+
+    /// Evicts oldest superseded non-tip, non-active-ref records from `(domain, object)` down to
+    /// `hot_cap` and prunes their RAM entries from `record_index` and `record_states`.
+    pub fn evict_cold_records(
+        &mut self,
+        domain: AccessDomainId,
+        object: ObjectId,
+        hot_cap: usize,
+    ) -> usize {
+        let Some(obj) = self.objects.get_mut(&(domain, object)) else {
+            return 0;
+        };
+        let evicted = obj.evict_cold_records(hot_cap);
+        let count = evicted.len();
+        for meta in evicted {
+            self.record_index.remove(&(domain, meta.record_id));
+            self.record_states.remove(&meta.record_id);
+        }
+        count
+    }
+
+    /// Evicts excess cold records across all objects in RAM down to `hot_cap` per object.
+    pub fn evict_all_cold_records(&mut self, hot_cap: usize) -> usize {
+        let keys: Vec<(AccessDomainId, ObjectId)> = self
+            .objects
+            .iter()
+            .filter_map(|(&k, obj)| (obj.admitted_records.len() > hot_cap).then_some(k))
+            .collect();
+        let mut total = 0usize;
+        for (domain, object) in keys {
+            total = total.saturating_add(self.evict_cold_records(domain, object, hot_cap));
+        }
+        total
+    }
+
+    /// Exports an authoritative, self-verifiable [`KernelCheckpointV1`] at `commit_seq`.
+    /// Root domains are emitted strictly before child domains so restoration satisfies parent anchors.
+    pub fn export_checkpoint(&self, commit_seq: u64) -> KernelCheckpointV1 {
+        let mut users = Vec::new();
+        for st in self.users.values() {
+            users.extend(st.records().iter().cloned());
+        }
+
+        let mut domains = Vec::new();
+        for dom in self.domains.values() {
+            if dom.genesis().parent_domain().is_none() {
+                domains.extend(dom.control_records().cloned());
+            }
+        }
+        for dom in self.domains.values() {
+            if dom.genesis().parent_domain().is_some() {
+                domains.extend(dom.control_records().cloned());
+            }
+        }
+
+        let mut objects = Vec::with_capacity(self.objects.len());
+        for obj in self.objects.values() {
+            objects.push(ObjectCheckpointV1 {
+                domain: obj.domain,
+                object: obj.object,
+                genesis: obj.genesis.clone(),
+                genesis_record_ids: obj.genesis_record_ids.iter().copied().collect(),
+                hot_records: obj
+                    .admitted_records
+                    .values()
+                    .map(|(rec, _, _)| rec.clone())
+                    .collect(),
+                tips: obj.tips.iter().copied().collect(),
+                causal_heights: obj.causal_height.iter().map(|(&r, &h)| (r, h)).collect(),
+                active_refs: obj
+                    .active_refs
+                    .iter()
+                    .map(|(&(scope, rid), refs)| (scope, rid, refs.clone()))
+                    .collect(),
+                cold_record_count: obj.cold_record_count,
+                cold_records_digest: obj.cold_records_digest,
+            });
+        }
+
+        KernelCheckpointV1 {
+            commit_seq,
+            users,
+            domains,
+            objects,
+            local_works: self.local_works.clone(),
+            history_retained_chunks: self.history_retained_chunks.iter().copied().collect(),
+        }
+    }
+
+    /// Restores `Kernel` from a [`KernelCheckpointV1`], cryptographically re-verifying every
+    /// `UserControlRecordV1`, `DomainControlRecordV1`, `PhaseSecret` commitment, and (when
+    /// `unlock_objects` is true) every hot `SignedRecordV1` signature, AEAD plaintext, genesis
+    /// binding, tip membership, and active retention reference.
+    pub fn restore_from_checkpoint(
+        cp: KernelCheckpointV1,
+        phase_secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret>,
+        unlock_objects: bool,
+    ) -> Result<Self, KernelError> {
+        let mut kernel = Self::default();
+        for uc in cp.users {
+            kernel.apply_user_control(uc)?;
+        }
+        for dc in cp.domains {
+            let _ = kernel.apply_domain_control(dc)?;
+        }
+        for lw in cp.local_works {
+            kernel.restore_local_work(lw);
+        }
+        for cid in cp.history_retained_chunks {
+            kernel.insert_history_retained_chunk(cid);
+        }
+
+        if !unlock_objects {
+            return Ok(kernel);
+        }
+
+        for ((domain, phase), secret) in phase_secrets {
+            kernel.register_phase_secret(domain, phase, secret)?;
+        }
+
+        for ocp in cp.objects {
+            if !kernel.domains.contains_key(&ocp.domain) {
+                return Err(KernelError::UnknownDomain);
+            }
+            if ocp.genesis.derive_object_id(ocp.domain) != ocp.object {
+                return Err(KernelError::InvalidGenesisBinding);
+            }
+            if ocp.genesis_record_ids.is_empty() || ocp.hot_records.is_empty() {
+                return Err(KernelError::InvalidControlChain);
+            }
+
+            let mut admitted_records = BTreeMap::new();
+            for rec in ocp.hot_records {
+                if rec.context.domain != ocp.domain || rec.context.object != ocp.object {
+                    return Err(KernelError::InvalidControlChain);
+                }
+                rec.verify_outer_signature()?;
+                let secret = kernel
+                    .phase_secrets
+                    .get(&(ocp.domain, rec.context.policy_phase))
+                    .ok_or(KernelError::MissingPhaseSecret)?;
+                let pt = rec.open_plaintext(secret)?;
+                let scope = match pt.subkey() {
+                    Some(claim) => RefScope::Subkey(claim.subkey_id(ocp.domain, ocp.object)),
+                    None => RefScope::Object,
+                };
+                let rid = rec.record_id();
+                kernel.record_index.insert((ocp.domain, rid), ocp.object);
+                kernel
+                    .record_states
+                    .insert(rid, RecordAdmissionState::Admitted);
+                admitted_records.insert(rid, (rec, pt, scope));
+            }
+
+            let mut genesis_record_ids = BTreeSet::new();
+            for gid in ocp.genesis_record_ids {
+                let Some((_, pt, _)) = admitted_records.get(&gid) else {
+                    return Err(KernelError::InvalidGenesisBinding);
+                };
+                match pt.body() {
+                    RecordBodyV1::Genesis { spec, .. } if *spec == ocp.genesis => {}
+                    _ => return Err(KernelError::InvalidGenesisBinding),
+                }
+                genesis_record_ids.insert(gid);
+            }
+
+            let mut tips = BTreeSet::new();
+            for tip in ocp.tips {
+                if !admitted_records.contains_key(&tip) {
+                    return Err(KernelError::InvalidControlChain);
+                }
+                tips.insert(tip);
+            }
+
+            let mut causal_height = BTreeMap::new();
+            for (rid, h) in ocp.causal_heights {
+                if !admitted_records.contains_key(&rid) {
+                    return Err(KernelError::InvalidControlChain);
+                }
+                causal_height.insert(rid, h);
+            }
+
+            let mut active_refs = BTreeMap::new();
+            for (scope, rid, refs) in ocp.active_refs {
+                let Some((_, _, actual_scope)) = admitted_records.get(&rid) else {
+                    return Err(KernelError::InvalidControlChain);
+                };
+                if *actual_scope != scope {
+                    return Err(KernelError::InvalidControlChain);
+                }
+                for r in &refs {
+                    let ref_dom = match r {
+                        RetentionRef::Object { domain, .. } => *domain,
+                        RetentionRef::Blob(b) => b.domain(),
+                    };
+                    if ref_dom != ocp.domain {
+                        return Err(KernelError::CrossDomainBlobForbidden);
+                    }
+                }
+                adjust_domain_blob_refs(&mut kernel.domain_blob_refcounts, ocp.domain, &refs, true);
+                active_refs.insert((scope, rid), refs);
+            }
+
+            kernel.objects.insert(
+                (ocp.domain, ocp.object),
+                ObjectState {
+                    domain: ocp.domain,
+                    object: ocp.object,
+                    genesis: ocp.genesis,
+                    genesis_record_ids,
+                    admitted_records,
+                    tips,
+                    causal_height,
+                    active_refs,
+                    cold_record_count: ocp.cold_record_count,
+                    cold_records_digest: ocp.cold_records_digest,
+                },
+            );
+        }
+
+        kernel.bump_retention_gen();
+        Ok(kernel)
     }
 
     /// Unique semantic admission entry (`Kernel::accept_record`).
@@ -3580,6 +4265,8 @@ mod tests {
                                 tips: BTreeSet::new(),
                                 causal_height: BTreeMap::new(),
                                 active_refs: BTreeMap::new(),
+                                cold_record_count: 0,
+                                cold_records_digest: [0u8; 32],
                             };
                             obj.rebuild_derived_state();
                             let live = obj.live_blob_chunks();

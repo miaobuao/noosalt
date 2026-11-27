@@ -9,7 +9,7 @@ use protocol_core::{
     ChunkFingerprint, ChunkLogicalLen, DecodeError, Decoder, DomainControlId, DomainIndexKey,
     Encoder, MAX_AEAD_CIPHERTEXT_BYTES, ObjectNonce, SchemaVersion, SymmetricKey, WireValue,
     aead_decrypt_detached, aead_encrypt, compress_blob_chunk, decompress_blob_chunk_exact_owned,
-    derive_content_hash_wire,
+    derive_content_hash_parts,
 };
 use zeroize::Zeroizing;
 
@@ -273,7 +273,12 @@ impl CipherObjectV1 {
     }
 
     pub fn id(&self) -> BlobChunkId {
-        let hash = derive_content_hash_wire(self);
+        let mut prefix = Encoder::with_capacity(128);
+        prefix.array(3);
+        SchemaVersion.encode(&mut prefix);
+        self.header.encode(&mut prefix);
+        prefix.bytes_head(self.ciphertext.len() as u64);
+        let hash = derive_content_hash_parts(&[prefix.as_bytes(), &self.ciphertext]);
         BlobChunkId::from_bytes(*hash.as_bytes())
     }
 }

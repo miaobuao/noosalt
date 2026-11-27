@@ -32,10 +32,10 @@ pub use crypto::{
     AEAD_TAG_BYTES, AeadBox, DomainIndexKey, FastCdcSplit, HpkeBox, HpkeKeyPair,
     MAX_AEAD_CIPHERTEXT_BYTES, MAX_HPKE_CIPHERTEXT_BYTES, PhaseSecret, SigningKeyPair,
     SymmetricKey, aead_decrypt, aead_decrypt_detached, aead_encrypt, derive_content_hash,
-    derive_content_hash_wire, derive_object_id, derive_object_id_wire, derive_phase_secret_commit,
-    derive_record_aad, derive_record_aad_wire, derive_record_id, derive_record_id_wire,
-    derive_record_sig_msg, derive_record_sig_msg_wire, derive_subkey_id, derive_topic_keys,
-    domain_separated_hash, hpke_seal, split_fastcdc, verify_ed25519,
+    derive_content_hash_parts, derive_content_hash_wire, derive_object_id, derive_object_id_wire,
+    derive_phase_secret_commit, derive_record_aad, derive_record_aad_wire, derive_record_id,
+    derive_record_id_wire, derive_record_sig_msg, derive_record_sig_msg_wire, derive_subkey_id,
+    derive_topic_keys, domain_separated_hash, hpke_seal, split_fastcdc, verify_ed25519,
 };
 pub use error::{CoreError, DecodeError};
 pub use ids::{

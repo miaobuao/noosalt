@@ -485,10 +485,9 @@ pub fn derive_object_id(domain: AccessDomainId, canonical_genesis_cbor: &[u8]) -
 }
 
 pub fn derive_object_id_wire(domain: AccessDomainId, genesis: &impl WireValue) -> ObjectId {
-    let mut enc = Encoder::blake3_with_prefix(b"noosalt/object-id/v1");
-    enc.update_raw(domain.as_bytes());
+    let mut enc = Encoder::with_capacity(128);
     genesis.encode(&mut enc);
-    ObjectId::from_bytes(enc.finalize_blake3())
+    derive_object_id(domain, enc.as_bytes())
 }
 
 pub fn derive_record_aad(context_cbor: &[u8]) -> [u8; 32] {
@@ -499,9 +498,9 @@ pub fn derive_record_aad(context_cbor: &[u8]) -> [u8; 32] {
 }
 
 pub fn derive_record_aad_wire(context: &impl WireValue) -> [u8; 32] {
-    let mut enc = Encoder::blake3_with_prefix(b"noosalt/record-aad/v1");
+    let mut enc = Encoder::with_capacity(192);
     context.encode(&mut enc);
-    enc.finalize_blake3()
+    derive_record_aad(enc.as_bytes())
 }
 
 pub fn derive_record_sig_msg(context_cbor: &[u8], ciphertext_cbor: &[u8]) -> [u8; 32] {
@@ -516,10 +515,13 @@ pub fn derive_record_sig_msg_wire(
     context: &impl WireValue,
     ciphertext: &impl WireValue,
 ) -> [u8; 32] {
-    let mut enc = Encoder::blake3_with_prefix(b"noosalt/record-sig/v1");
+    let mut h = blake3::Hasher::new();
+    h.update(b"noosalt/record-sig/v1");
+    let mut enc = Encoder::with_capacity(256);
     context.encode(&mut enc);
     ciphertext.encode(&mut enc);
-    enc.finalize_blake3()
+    h.update(enc.as_bytes());
+    *h.finalize().as_bytes()
 }
 
 pub fn derive_record_id(signed_record_cbor: &[u8]) -> RecordId {
@@ -530,9 +532,9 @@ pub fn derive_record_id(signed_record_cbor: &[u8]) -> RecordId {
 }
 
 pub fn derive_record_id_wire(signed_record: &impl WireValue) -> RecordId {
-    let mut enc = Encoder::blake3_with_prefix(b"noosalt/record-id/v1");
+    let mut enc = Encoder::with_capacity(256);
     signed_record.encode(&mut enc);
-    RecordId::from_bytes(enc.finalize_blake3())
+    derive_record_id(enc.as_bytes())
 }
 
 pub fn derive_subkey_id(
@@ -558,9 +560,20 @@ pub fn derive_content_hash(payload_bytes: &[u8]) -> ContentHash {
 }
 
 pub fn derive_content_hash_wire(value: &impl WireValue) -> ContentHash {
-    let mut enc = Encoder::blake3_with_prefix(b"noosalt/content-root/v1");
+    let mut enc = Encoder::with_capacity(256);
     value.encode(&mut enc);
-    ContentHash::from_bytes(enc.finalize_blake3())
+    derive_content_hash(enc.as_bytes())
+}
+
+/// Streaming content-hash over multiple contiguous slices (avoids multi-MiB temporary buffers
+/// for large `CipherObjectV1` chunks while producing the exact same digest as `derive_content_hash`).
+pub fn derive_content_hash_parts(parts: &[&[u8]]) -> ContentHash {
+    let mut h = blake3::Hasher::new();
+    h.update(b"noosalt/content-root/v1");
+    for part in parts {
+        h.update(part);
+    }
+    ContentHash::from_bytes(*h.finalize().as_bytes())
 }
 
 fn derive_chunk_fingerprint(

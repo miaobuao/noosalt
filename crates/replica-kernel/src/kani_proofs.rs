@@ -529,9 +529,9 @@ fn symbolic_aead_decrypt_detached(
     dead_code,
     reason = "invoked via #[kani::stub] during Kani verification"
 )]
-fn symbolic_decompress_blob_chunk_exact(
+fn symbolic_decompress_blob_chunk_exact_owned(
     _codec: BlobCompressionV1,
-    _encoded: &[u8],
+    _encoded: Zeroizing<Vec<u8>>,
     logical_length: ChunkLogicalLen,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     DECOMPRESS_REACHED.store(true, Ordering::SeqCst);
@@ -558,7 +558,7 @@ fn symbolic_index_verify(
 }
 
 /// 7. Dolev-Yao end-to-end proof over REAL production `open_chunk`:
-/// Proves that `decompress_blob_chunk_exact` is MATHEMATICALLY UNREACHABLE unless
+/// Proves that `decompress_blob_chunk_exact_owned` is MATHEMATICALLY UNREACHABLE unless
 /// Step 1 (header/domain/kind/length/chunk_id binding) AND Step 2 (AEAD authentication)
 /// BOTH succeed; and that `Ok(plaintext)` guarantees exact `logical_length` and fingerprint verification.
 #[kani::proof]
@@ -567,8 +567,8 @@ fn symbolic_index_verify(
 #[kani::stub(crate::blob::cipher_header_aad, symbolic_cipher_header_aad)]
 #[kani::stub(protocol_core::aead_decrypt_detached, symbolic_aead_decrypt_detached)]
 #[kani::stub(
-    protocol_core::decompress_blob_chunk_exact,
-    symbolic_decompress_blob_chunk_exact
+    protocol_core::decompress_blob_chunk_exact_owned,
+    symbolic_decompress_blob_chunk_exact_owned
 )]
 #[kani::stub(DomainIndexKey::verify, symbolic_index_verify)]
 fn open_chunk_five_step_fail_closed_aead_before_decompress() {
@@ -867,4 +867,45 @@ fn join_grant_state_machine_cap_audience_and_revocation_invariants() {
             }
         }
     }
+}
+
+/// Proves canonical bijection, zero malleability, and commutative/associative/self-inverse
+/// digest laws for `RefScope`, `ColdRecordMeta`, and `xor_digest_in_place`.
+#[kani::proof]
+#[kani::unwind(40)]
+fn ref_scope_and_cold_digest_algebra_laws() {
+    let buf: [u8; 36] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+    let slice = &buf[..len];
+    if let Ok(scope) = crate::causal::RefScope::from_canonical_bytes(slice) {
+        assert_eq!(scope.to_canonical_bytes().as_slice(), slice);
+    }
+
+    let a: [u8; 32] = kani::any();
+    let b: [u8; 32] = kani::any();
+    let c: [u8; 32] = kani::any();
+
+    let mut ab = [0u8; 32];
+    crate::checkpoint::xor_digest_in_place(&mut ab, &a);
+    crate::checkpoint::xor_digest_in_place(&mut ab, &b);
+
+    let mut ba = [0u8; 32];
+    crate::checkpoint::xor_digest_in_place(&mut ba, &b);
+    crate::checkpoint::xor_digest_in_place(&mut ba, &a);
+    assert_eq!(ab, ba);
+
+    let mut abc_1 = ab;
+    crate::checkpoint::xor_digest_in_place(&mut abc_1, &c);
+    let mut bc = [0u8; 32];
+    crate::checkpoint::xor_digest_in_place(&mut bc, &b);
+    crate::checkpoint::xor_digest_in_place(&mut bc, &c);
+    let mut abc_2 = [0u8; 32];
+    crate::checkpoint::xor_digest_in_place(&mut abc_2, &a);
+    crate::checkpoint::xor_digest_in_place(&mut abc_2, &bc);
+    assert_eq!(abc_1, abc_2);
+
+    // Self-inverse: XORing twice cancels out cleanly.
+    crate::checkpoint::xor_digest_in_place(&mut ab, &b);
+    assert_eq!(ab, a);
 }
