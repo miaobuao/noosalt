@@ -138,6 +138,7 @@ export function App() {
     Record<string, ConversationReactionEvent[]>
   >({});
   const [openPickerMsgId, setOpenPickerMsgId] = createSignal<string | null>(null);
+  const [insertMenuOpen, setInsertMenuOpen] = createSignal(false);
   const [recording, setRecording] = createSignal(false);
   const [recordingElapsedMs, setRecordingElapsedMs] = createSignal(0);
   const [recordingLevels, setRecordingLevels] = createSignal<number[]>([]);
@@ -801,6 +802,7 @@ export function App() {
       cancelVoiceRecording();
     }
     setOpenPickerMsgId(null);
+    setInsertMenuOpen(false);
     setActiveId(convId);
     setMobilePane("thread");
     try {
@@ -1419,20 +1421,28 @@ export function App() {
       flushAllPendingComposerDrafts();
     };
     const handleDocumentClick = (e: MouseEvent) => {
-      if (!openPickerMsgId()) return;
       const target = e.target;
-      if (
-        target instanceof Element &&
-        (target.closest(".emoji-popover") ||
-          target.closest("[data-reaction-picker-trigger]"))
-      ) {
-        return;
+      if (openPickerMsgId()) {
+        if (
+          !(
+            target instanceof Element &&
+            (target.closest(".emoji-popover") ||
+              target.closest("[data-reaction-picker-trigger]"))
+          )
+        ) {
+          setOpenPickerMsgId(null);
+        }
       }
-      setOpenPickerMsgId(null);
+      if (insertMenuOpen()) {
+        if (!(target instanceof Element && target.closest(".composer-insert-wrap"))) {
+          setInsertMenuOpen(false);
+        }
+      }
     };
     const handleDocumentKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && openPickerMsgId()) {
-        setOpenPickerMsgId(null);
+      if (e.key === "Escape") {
+        if (openPickerMsgId()) setOpenPickerMsgId(null);
+        if (insertMenuOpen()) setInsertMenuOpen(false);
       }
     };
     window.addEventListener("pagehide", handlePageHide);
@@ -1524,6 +1534,7 @@ export function App() {
     if (spaceHex.toLowerCase() === activeSpaceHex().toLowerCase()) return;
     cancelVoiceRecording();
     setOpenPickerMsgId(null);
+    setInsertMenuOpen(false);
     setSelectedSpaceHex(spaceHex);
     setActiveId(null);
     setConversations([]);
@@ -2370,63 +2381,140 @@ export function App() {
                   when={recording()}
                   fallback={
                     <div class="composer-bar">
-                      <button
-                        type="button"
-                        class="ns-icon-btn"
-                        id="attachBtn"
-                        title={dict().attachFile}
-                        aria-label={dict().attachFile}
-                        disabled={!canSendInActive() || sending()}
-                        onClick={() => {
-                          pickAttachment().catch(() => {});
-                        }}
-                      >
-                        <svg
-                          width="18"
-                          height="18"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
+                      <div class="composer-insert-wrap">
+                        <Show when={insertMenuOpen()}>
+                          <div
+                            class="composer-insert-menu"
+                            data-testid="composer-insert-menu"
+                            role="menu"
+                            aria-label={dict().insertMenuLabel}
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              class="composer-insert-item"
+                              id="attachBtn"
+                              data-testid="insert-attach-file-btn"
+                              disabled={!canSendInActive() || sending()}
+                              onClick={() => {
+                                setInsertMenuOpen(false);
+                                pickAttachment().catch(() => {});
+                              }}
+                            >
+                              <span class="composer-insert-icon" aria-hidden="true">
+                                <svg
+                                  width="16"
+                                  height="16"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  stroke-width="2"
+                                  stroke-linecap="round"
+                                  stroke-linejoin="round"
+                                >
+                                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                                </svg>
+                              </span>
+                              <span>{dict().insertAttachFile}</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              class="composer-insert-item"
+                              id="recordVoiceBtn"
+                              data-testid="record-voice-btn"
+                              disabled={!canSendInActive() || sending()}
+                              onClick={() => {
+                                setInsertMenuOpen(false);
+                                startVoiceRecording().catch(() => {});
+                              }}
+                            >
+                              <span class="composer-insert-icon" aria-hidden="true">
+                                <svg
+                                  width="16"
+                                  height="16"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  stroke-width="2"
+                                  stroke-linecap="round"
+                                  stroke-linejoin="round"
+                                >
+                                  <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                                  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                                  <line x1="12" x2="12" y1="19" y2="22" />
+                                </svg>
+                              </span>
+                              <span>{dict().insertRecordVoice}</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              class="composer-insert-item"
+                              id="newBoardBtn"
+                              data-testid="new-board-btn"
+                              disabled={!canSendInActive() || sending()}
+                              onClick={() => {
+                                setInsertMenuOpen(false);
+                                setCreateModal({
+                                  kind: "board",
+                                  title: "",
+                                  background: "dot",
+                                  busy: false,
+                                });
+                              }}
+                            >
+                              <span class="composer-insert-icon" aria-hidden="true">
+                                <svg
+                                  width="16"
+                                  height="16"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  stroke-width="2"
+                                  stroke-linecap="round"
+                                  stroke-linejoin="round"
+                                >
+                                  <path d="M12 19l7-7 3 3-7 7-3-3z" />
+                                  <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z" />
+                                  <path d="M2 2l7.586 7.586" />
+                                  <circle cx="11" cy="11" r="2" />
+                                </svg>
+                              </span>
+                              <span>{dict().insertNewBoard}</span>
+                            </button>
+                          </div>
+                        </Show>
+                        <button
+                          type="button"
+                          class={`ns-icon-btn composer-plus-btn${insertMenuOpen() ? " open" : ""}`}
+                          id="composerPlusBtn"
+                          data-testid="composer-plus-btn"
+                          title={dict().insertMenuLabel}
+                          aria-label={dict().insertMenuLabel}
+                          aria-haspopup="menu"
+                          aria-expanded={insertMenuOpen()}
+                          disabled={!canSendInActive() || sending()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setInsertMenuOpen((v) => !v);
+                          }}
                         >
-                          <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-                        </svg>
-                      </button>
-                      <button
-                        type="button"
-                        class="ns-icon-btn composer-board-btn"
-                        id="newBoardBtn"
-                        data-testid="new-board-btn"
-                        title={dict().newBoard}
-                        aria-label={dict().newBoard}
-                        disabled={!canSendInActive() || sending()}
-                        onClick={() =>
-                          setCreateModal({
-                            kind: "board",
-                            title: "",
-                            background: "dot",
-                            busy: false,
-                          })
-                        }
-                      >
-                        <svg
-                          width="17"
-                          height="17"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                        >
-                          <path d="M12 19l7-7 3 3-7 7-3-3z" />
-                          <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z" />
-                          <path d="M2 2l7.586 7.586" />
-                          <circle cx="11" cy="11" r="2" />
-                        </svg>
-                      </button>
+                          <svg
+                            width="18"
+                            height="18"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2.2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                          >
+                            <line x1="12" y1="5" x2="12" y2="19" />
+                            <line x1="5" y1="12" x2="19" y2="12" />
+                          </svg>
+                        </button>
+                      </div>
                       <textarea
                         id="composerInput"
                         class="composer-input"
@@ -2442,33 +2530,6 @@ export function App() {
                           }
                         }}
                       />
-                      <button
-                        type="button"
-                        class="ns-icon-btn composer-mic-btn"
-                        id="recordVoiceBtn"
-                        data-testid="record-voice-btn"
-                        title={dict().recordVoice}
-                        aria-label={dict().recordVoice}
-                        disabled={!canSendInActive() || sending()}
-                        onClick={() => {
-                          startVoiceRecording().catch(() => {});
-                        }}
-                      >
-                        <svg
-                          width="17"
-                          height="17"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                        >
-                          <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
-                          <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-                          <line x1="12" x2="12" y1="19" y2="22" />
-                        </svg>
-                      </button>
                       <button
                         type="button"
                         class="composer-send-btn"
