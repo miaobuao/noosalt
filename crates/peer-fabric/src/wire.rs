@@ -7,8 +7,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 use node_substrate::{
     AccessDomainId, BlobChunkId, CanonicalSet, ContentHash, DecodeError, Decoder, DeviceIdentity,
     DeviceRef, DomainControlId, DomainControlRecordV1, Ed25519Signature, Encoder, HpkeBox,
-    ObjectId, RecordId, SchemaVersion, SignedRecordV1, UserControlRecordV1, WireValue,
-    verify_ed25519,
+    ObjectId, ReconcileMessageV1, RecordId, SchemaVersion, SignedRecordV1, UserControlRecordV1,
+    WireValue, verify_ed25519,
 };
 
 use crate::drop::{
@@ -801,13 +801,28 @@ impl WireValue for VerifiedDurableAck {
     }
 }
 
+/// Maximum control records carried in a single paginated `SyncControls` frame.
+pub const MAX_SYNC_CONTROL_PAGE_ITEMS: usize = 256;
+
+/// Maximum records carried in a single `PushRecords` / `FetchRecords` frame.
+pub const MAX_SYNC_RECORD_BATCH_ITEMS: usize = 512;
+
+/// Maximum record IDs returned in `PeerLinkResp::Reconcile` (`request_ids` / `offer_ids`).
+pub const MAX_RECONCILE_RESP_IDS: usize = 2_048;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PeerLinkReq {
-    Sync {
+    /// Paginated domain/parent/member control chain exchange + AOI negotiation (no 2,048 cap).
+    SyncControls {
         domain: AccessDomainId,
         aoi: ObjectScope,
-        known_record_ids: CanonicalSet<RecordId>,
-        offered_records: Vec<SignedRecordV1>,
+        known_domain_head: Option<DomainControlId>,
+        known_parent_head: Option<DomainControlId>,
+        domain_control_offset: u64,
+        user_control_offset: u64,
+        /// When true, responder only ingests offered controls and returns an empty ack without
+        /// disclosing any local state (allows multi-page control push before membership check).
+        push_only: bool,
         offered_domain_controls: Vec<DomainControlRecordV1>,
         offered_user_controls: Vec<UserControlRecordV1>,
     },
@@ -825,29 +840,55 @@ pub enum PeerLinkReq {
         parent_domain: AccessDomainId,
         subscriptions: Vec<DropSubscribeCursor>,
     },
+    /// One Negentropy / RBSR range-reconciliation round over `domain` within `aoi`.
+    Reconcile {
+        domain: AccessDomainId,
+        aoi: ObjectScope,
+        message: ReconcileMessageV1,
+    },
+    /// Pushes a bounded batch of missing records identified by RBSR to the responder.
+    PushRecords {
+        domain: AccessDomainId,
+        records: Vec<SignedRecordV1>,
+    },
+    /// Fetches a bounded batch of missing records identified by RBSR from the responder.
+    FetchRecords {
+        domain: AccessDomainId,
+        aoi: ObjectScope,
+        record_ids: Vec<RecordId>,
+    },
+    /// Finalizes sync after RBSR + record transfer + blob closure, returning exact scoped root
+    /// and honest `RetentionPin`-backed `DurableAckV1`.
+    FinalizeSync {
+        domain: AccessDomainId,
+        aoi: ObjectScope,
+    },
 }
 
 impl WireValue for PeerLinkReq {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
-            Self::Sync {
+            Self::SyncControls {
                 domain,
                 aoi,
-                known_record_ids,
-                offered_records,
+                known_domain_head,
+                known_parent_head,
+                domain_control_offset,
+                user_control_offset,
+                push_only,
                 offered_domain_controls,
                 offered_user_controls,
             } => {
-                encoder.array(8);
+                encoder.array(11);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 domain.encode(encoder);
                 aoi.encode(encoder);
-                known_record_ids.encode(encoder);
-                encoder.array(offered_records.len() as u64);
-                for r in offered_records {
-                    r.encode(encoder);
-                }
+                encoder.option(known_domain_head.as_ref());
+                encoder.option(known_parent_head.as_ref());
+                encoder.unsigned(*domain_control_offset);
+                encoder.unsigned(*user_control_offset);
+                encoder.boolean(*push_only);
                 encoder.array(offered_domain_controls.len() as u64);
                 for c in offered_domain_controls {
                     c.encode(encoder);
@@ -894,38 +935,84 @@ impl WireValue for PeerLinkReq {
                     sub.encode(encoder);
                 }
             }
+            Self::Reconcile {
+                domain,
+                aoi,
+                message,
+            } => {
+                encoder.array(5);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(4);
+                domain.encode(encoder);
+                aoi.encode(encoder);
+                message.encode(encoder);
+            }
+            Self::PushRecords { domain, records } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(5);
+                domain.encode(encoder);
+                encoder.array(records.len() as u64);
+                for r in records {
+                    r.encode(encoder);
+                }
+            }
+            Self::FetchRecords {
+                domain,
+                aoi,
+                record_ids,
+            } => {
+                encoder.array(5);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(6);
+                domain.encode(encoder);
+                aoi.encode(encoder);
+                encoder.array(record_ids.len() as u64);
+                for id in record_ids {
+                    id.encode(encoder);
+                }
+            }
+            Self::FinalizeSync { domain, aoi } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(7);
+                domain.encode(encoder);
+                aoi.encode(encoder);
+            }
         }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(8)?;
+        let len = decoder.bounded_array_len_max(11)?;
         SchemaVersion::decode(decoder)?;
         let tag = decoder.unsigned()?;
         match (tag, len) {
-            (0, 8) => {
+            (0, 11) => {
                 let domain = AccessDomainId::decode(decoder)?;
                 let aoi = ObjectScope::decode(decoder)?;
-                let known_record_ids = CanonicalSet::decode(decoder)?;
-                let nr = decoder.bounded_array_len_max(2048)?;
-                let mut offered_records = Vec::new();
-                for _ in 0..nr {
-                    offered_records.push(SignedRecordV1::decode(decoder)?);
-                }
-                let nc = decoder.bounded_array_len_max(2048)?;
+                let known_domain_head = decoder.option()?;
+                let known_parent_head = decoder.option()?;
+                let domain_control_offset = decoder.unsigned()?;
+                let user_control_offset = decoder.unsigned()?;
+                let push_only = decoder.boolean()?;
+                let nc = decoder.bounded_array_len_max(MAX_SYNC_CONTROL_PAGE_ITEMS)?;
                 let mut offered_domain_controls = Vec::new();
                 for _ in 0..nc {
                     offered_domain_controls.push(DomainControlRecordV1::decode(decoder)?);
                 }
-                let nu = decoder.bounded_array_len_max(2048)?;
+                let nu = decoder.bounded_array_len_max(MAX_SYNC_CONTROL_PAGE_ITEMS)?;
                 let mut offered_user_controls = Vec::new();
                 for _ in 0..nu {
                     offered_user_controls.push(UserControlRecordV1::decode(decoder)?);
                 }
-                Ok(Self::Sync {
+                Ok(Self::SyncControls {
                     domain,
                     aoi,
-                    known_record_ids,
-                    offered_records,
+                    known_domain_head,
+                    known_parent_head,
+                    domain_control_offset,
+                    user_control_offset,
+                    push_only,
                     offered_domain_controls,
                     offered_user_controls,
                 })
@@ -957,16 +1044,58 @@ impl WireValue for PeerLinkReq {
                     subscriptions,
                 })
             }
+            (4, 5) => Ok(Self::Reconcile {
+                domain: AccessDomainId::decode(decoder)?,
+                aoi: ObjectScope::decode(decoder)?,
+                message: ReconcileMessageV1::decode(decoder)?,
+            }),
+            (5, 4) => {
+                let domain = AccessDomainId::decode(decoder)?;
+                let n = decoder.bounded_array_len_max(MAX_SYNC_RECORD_BATCH_ITEMS)?;
+                let mut records = Vec::new();
+                for _ in 0..n {
+                    records.push(SignedRecordV1::decode(decoder)?);
+                }
+                Ok(Self::PushRecords { domain, records })
+            }
+            (6, 5) => {
+                let domain = AccessDomainId::decode(decoder)?;
+                let aoi = ObjectScope::decode(decoder)?;
+                let n = decoder.bounded_array_len_max(MAX_SYNC_RECORD_BATCH_ITEMS)?;
+                let mut record_ids = Vec::new();
+                for _ in 0..n {
+                    record_ids.push(RecordId::decode(decoder)?);
+                }
+                Ok(Self::FetchRecords {
+                    domain,
+                    aoi,
+                    record_ids,
+                })
+            }
+            (7, 4) => Ok(Self::FinalizeSync {
+                domain: AccessDomainId::decode(decoder)?,
+                aoi: ObjectScope::decode(decoder)?,
+            }),
             _ => Err(DecodeError::InvalidValue),
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SyncResponsePayload {
+pub struct SyncControlsResponsePayload {
     pub user_controls: Vec<UserControlRecordV1>,
+    pub has_more_user_controls: bool,
     pub domain_controls: Vec<DomainControlRecordV1>,
-    pub missing_records: Vec<SignedRecordV1>,
+    pub has_more_domain_controls: bool,
+    pub remote_control_head: Option<DomainControlId>,
+    pub shared_objects: ObjectScope,
+    pub remote_aoi_version: u64,
+    /// HPKE-sealed `PhaseSecret` envelopes bound strictly to `(domain, phase, recipient_device)`.
+    pub phase_secret_envelopes: Vec<(DomainControlId, HpkeBox)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FinalizeSyncResponsePayload {
     pub remote_control_head: Option<DomainControlId>,
     pub shared_scope_hash: ContentHash,
     pub shared_scope_root: ContentHash,
@@ -974,15 +1103,12 @@ pub struct SyncResponsePayload {
     pub peer_aoi_digest: ContentHash,
     pub remote_aoi_version: u64,
     pub durable_ack: Option<DurableAckV1>,
-    /// HPKE-sealed `PhaseSecret` envelopes bound strictly to `(domain, phase, recipient_device)` (S3).
     pub phase_secret_envelopes: Vec<(DomainControlId, HpkeBox)>,
-    /// True when responder truncated `missing_records` to stay within per-round Sync frame limits.
-    pub has_more_records: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PeerLinkResp {
-    Sync(Box<SyncResponsePayload>),
+    SyncControls(Box<SyncControlsResponsePayload>),
     FetchChunks {
         chunks: Vec<(BlobChunkId, Vec<u8>)>,
     },
@@ -994,41 +1120,47 @@ pub enum PeerLinkResp {
     },
     DropQuotaExceeded,
     DropRejected,
+    Reconcile {
+        message: Option<ReconcileMessageV1>,
+        request_ids: Vec<RecordId>,
+        offer_ids: Vec<RecordId>,
+    },
+    PushRecordsAck {
+        admitted: u32,
+    },
+    FetchRecords {
+        records: Vec<SignedRecordV1>,
+        phase_secret_envelopes: Vec<(DomainControlId, HpkeBox)>,
+    },
+    FinalizeSync(Box<FinalizeSyncResponsePayload>),
 }
 
 impl WireValue for PeerLinkResp {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
-            Self::Sync(payload) => {
-                encoder.array(14);
+            Self::SyncControls(payload) => {
+                encoder.array(10);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 encoder.array(payload.user_controls.len() as u64);
                 for u in &payload.user_controls {
                     u.encode(encoder);
                 }
+                encoder.boolean(payload.has_more_user_controls);
                 encoder.array(payload.domain_controls.len() as u64);
                 for c in &payload.domain_controls {
                     c.encode(encoder);
                 }
-                encoder.array(payload.missing_records.len() as u64);
-                for r in &payload.missing_records {
-                    r.encode(encoder);
-                }
+                encoder.boolean(payload.has_more_domain_controls);
                 encoder.option(payload.remote_control_head.as_ref());
-                payload.shared_scope_hash.encode(encoder);
-                payload.shared_scope_root.encode(encoder);
                 payload.shared_objects.encode(encoder);
-                payload.peer_aoi_digest.encode(encoder);
                 encoder.unsigned(payload.remote_aoi_version);
-                encoder.option(payload.durable_ack.as_ref());
                 encoder.array(payload.phase_secret_envelopes.len() as u64);
                 for (cid, boxed) in &payload.phase_secret_envelopes {
                     encoder.array(2);
                     cid.encode(encoder);
                     boxed.encode(encoder);
                 }
-                encoder.boolean(payload.has_more_records);
             }
             Self::FetchChunks { chunks } => {
                 encoder.array(3);
@@ -1068,37 +1200,90 @@ impl WireValue for PeerLinkResp {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(5);
             }
+            Self::Reconcile {
+                message,
+                request_ids,
+                offer_ids,
+            } => {
+                encoder.array(5);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(6);
+                encoder.option(message.as_ref());
+                encoder.array(request_ids.len() as u64);
+                for id in request_ids {
+                    id.encode(encoder);
+                }
+                encoder.array(offer_ids.len() as u64);
+                for id in offer_ids {
+                    id.encode(encoder);
+                }
+            }
+            Self::PushRecordsAck { admitted } => {
+                encoder.array(3);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(7);
+                encoder.unsigned(u64::from(*admitted));
+            }
+            Self::FetchRecords {
+                records,
+                phase_secret_envelopes,
+            } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(8);
+                encoder.array(records.len() as u64);
+                for r in records {
+                    r.encode(encoder);
+                }
+                encoder.array(phase_secret_envelopes.len() as u64);
+                for (cid, boxed) in phase_secret_envelopes {
+                    encoder.array(2);
+                    cid.encode(encoder);
+                    boxed.encode(encoder);
+                }
+            }
+            Self::FinalizeSync(payload) => {
+                encoder.array(10);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(9);
+                encoder.option(payload.remote_control_head.as_ref());
+                payload.shared_scope_hash.encode(encoder);
+                payload.shared_scope_root.encode(encoder);
+                payload.shared_objects.encode(encoder);
+                payload.peer_aoi_digest.encode(encoder);
+                encoder.unsigned(payload.remote_aoi_version);
+                encoder.option(payload.durable_ack.as_ref());
+                encoder.array(payload.phase_secret_envelopes.len() as u64);
+                for (cid, boxed) in &payload.phase_secret_envelopes {
+                    encoder.array(2);
+                    cid.encode(encoder);
+                    boxed.encode(encoder);
+                }
+            }
         }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(14)?;
+        let len = decoder.bounded_array_len_max(10)?;
         SchemaVersion::decode(decoder)?;
         let tag = decoder.unsigned()?;
         match (tag, len) {
-            (0, 14) => {
-                let nu = decoder.bounded_array_len_max(2048)?;
+            (0, 10) => {
+                let nu = decoder.bounded_array_len_max(MAX_SYNC_CONTROL_PAGE_ITEMS)?;
                 let mut user_controls = Vec::new();
                 for _ in 0..nu {
                     user_controls.push(UserControlRecordV1::decode(decoder)?);
                 }
-                let nc = decoder.bounded_array_len_max(2048)?;
+                let has_more_user_controls = decoder.boolean()?;
+                let nc = decoder.bounded_array_len_max(MAX_SYNC_CONTROL_PAGE_ITEMS)?;
                 let mut domain_controls = Vec::new();
                 for _ in 0..nc {
                     domain_controls.push(DomainControlRecordV1::decode(decoder)?);
                 }
-                let nr = decoder.bounded_array_len_max(2048)?;
-                let mut missing_records = Vec::new();
-                for _ in 0..nr {
-                    missing_records.push(SignedRecordV1::decode(decoder)?);
-                }
+                let has_more_domain_controls = decoder.boolean()?;
                 let remote_control_head = decoder.option()?;
-                let shared_scope_hash = ContentHash::decode(decoder)?;
-                let shared_scope_root = ContentHash::decode(decoder)?;
                 let shared_objects = ObjectScope::decode(decoder)?;
-                let peer_aoi_digest = ContentHash::decode(decoder)?;
                 let remote_aoi_version = decoder.unsigned()?;
-                let durable_ack = decoder.option()?;
                 let ne = decoder.bounded_array_len_max(512)?;
                 let mut phase_secret_envelopes = Vec::new();
                 for _ in 0..ne {
@@ -1110,23 +1295,15 @@ impl WireValue for PeerLinkResp {
                     }
                     phase_secret_envelopes.push((cid, boxed));
                 }
-                let has_more_records = decoder.boolean()?;
-                if has_more_records && missing_records.is_empty() {
-                    return Err(DecodeError::InvalidValue);
-                }
-                Ok(Self::Sync(Box::new(SyncResponsePayload {
+                Ok(Self::SyncControls(Box::new(SyncControlsResponsePayload {
                     user_controls,
+                    has_more_user_controls,
                     domain_controls,
-                    missing_records,
+                    has_more_domain_controls,
                     remote_control_head,
-                    shared_scope_hash,
-                    shared_scope_root,
                     shared_objects,
-                    peer_aoi_digest,
                     remote_aoi_version,
-                    durable_ack,
                     phase_secret_envelopes,
-                    has_more_records,
                 })))
             }
             (1, 3) => {
@@ -1149,6 +1326,81 @@ impl WireValue for PeerLinkResp {
             }),
             (4, 2) => Ok(Self::DropQuotaExceeded),
             (5, 2) => Ok(Self::DropRejected),
+            (6, 5) => {
+                let message = decoder.option()?;
+                let nr = decoder.bounded_array_len_max(MAX_RECONCILE_RESP_IDS)?;
+                let mut request_ids = Vec::new();
+                for _ in 0..nr {
+                    request_ids.push(RecordId::decode(decoder)?);
+                }
+                let no = decoder.bounded_array_len_max(MAX_RECONCILE_RESP_IDS)?;
+                let mut offer_ids = Vec::new();
+                for _ in 0..no {
+                    offer_ids.push(RecordId::decode(decoder)?);
+                }
+                Ok(Self::Reconcile {
+                    message,
+                    request_ids,
+                    offer_ids,
+                })
+            }
+            (7, 3) => {
+                let admitted =
+                    u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+                Ok(Self::PushRecordsAck { admitted })
+            }
+            (8, 4) => {
+                let nr = decoder.bounded_array_len_max(MAX_SYNC_RECORD_BATCH_ITEMS)?;
+                let mut records = Vec::new();
+                for _ in 0..nr {
+                    records.push(SignedRecordV1::decode(decoder)?);
+                }
+                let ne = decoder.bounded_array_len_max(512)?;
+                let mut phase_secret_envelopes = Vec::new();
+                for _ in 0..ne {
+                    decoder.array(2)?;
+                    let cid = DomainControlId::decode(decoder)?;
+                    let boxed = HpkeBox::decode(decoder)?;
+                    if boxed.ciphertext().len() > 128 {
+                        return Err(DecodeError::LimitExceeded);
+                    }
+                    phase_secret_envelopes.push((cid, boxed));
+                }
+                Ok(Self::FetchRecords {
+                    records,
+                    phase_secret_envelopes,
+                })
+            }
+            (9, 10) => {
+                let remote_control_head = decoder.option()?;
+                let shared_scope_hash = ContentHash::decode(decoder)?;
+                let shared_scope_root = ContentHash::decode(decoder)?;
+                let shared_objects = ObjectScope::decode(decoder)?;
+                let peer_aoi_digest = ContentHash::decode(decoder)?;
+                let remote_aoi_version = decoder.unsigned()?;
+                let durable_ack = decoder.option()?;
+                let ne = decoder.bounded_array_len_max(512)?;
+                let mut phase_secret_envelopes = Vec::new();
+                for _ in 0..ne {
+                    decoder.array(2)?;
+                    let cid = DomainControlId::decode(decoder)?;
+                    let boxed = HpkeBox::decode(decoder)?;
+                    if boxed.ciphertext().len() > 128 {
+                        return Err(DecodeError::LimitExceeded);
+                    }
+                    phase_secret_envelopes.push((cid, boxed));
+                }
+                Ok(Self::FinalizeSync(Box::new(FinalizeSyncResponsePayload {
+                    remote_control_head,
+                    shared_scope_hash,
+                    shared_scope_root,
+                    shared_objects,
+                    peer_aoi_digest,
+                    remote_aoi_version,
+                    durable_ack,
+                    phase_secret_envelopes,
+                })))
+            }
             _ => Err(DecodeError::InvalidValue),
         }
     }

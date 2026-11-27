@@ -19,6 +19,7 @@ pub mod error;
 pub mod ids;
 #[cfg(kani)]
 mod kani_proofs;
+pub mod reconcile;
 
 pub use blob_compression::{
     BLOB_MIN_COMPRESS_BYTES, BLOB_MIN_SAVINGS_BYTES, BLOB_PROBE_MAX_RATIO_PERCENT,
@@ -45,4 +46,11 @@ pub use ids::{
     ObjectId, ObjectNonce, OperationId, PairingCeremonyId, ProtocolProfileId, RecordId,
     RecoveryCardId, RecoveryPublicKey, SpaceId, StorageEpoch, SubkeyId, TopicId, TypeId, UserId,
     WriteGrantId,
+};
+pub use reconcile::{
+    MAX_RECONCILE_IDS_PER_RANGE, MAX_RECONCILE_OFFER_IDS_PER_STEP, MAX_RECONCILE_RANGES_PER_FRAME,
+    MAX_RECONCILE_TOTAL_IDS_PER_FRAME, RECONCILE_ID_LIST_THRESHOLD, RECONCILE_SPLIT_FACTOR,
+    RangeFingerprint, ReconcileAccumulator, ReconcileBound, ReconcileIndex, ReconcileMessageV1,
+    ReconcileRangePayload, ReconcileRangeV1, ReconcileStepOutput, add_u256_mod, reconcile_step,
+    record_id_to_u256, sub_u256_mod,
 };

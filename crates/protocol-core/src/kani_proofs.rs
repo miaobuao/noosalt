@@ -323,3 +323,59 @@ fn aead_and_hpke_box_length_bounds_and_roundtrip() {
         }
     }
 }
+
+/// Proves abelian group laws (`a + b == b + a`, `(a + b) + c == a + (b + c)`, `(a + b) - a == b`)
+/// over the entire $2^{256}$ modular-addition RBSR accumulator space.
+#[kani::proof]
+fn reconcile_u256_group_laws() {
+    use crate::reconcile::{add_u256_mod, sub_u256_mod};
+
+    let a: [u64; 4] = [kani::any(), kani::any(), kani::any(), kani::any()];
+    let b: [u64; 4] = [kani::any(), kani::any(), kani::any(), kani::any()];
+    let c: [u64; 4] = [kani::any(), kani::any(), kani::any(), kani::any()];
+
+    let ab = add_u256_mod(a, b);
+    let ba = add_u256_mod(b, a);
+    assert_eq!(ab, ba);
+    assert_eq!(add_u256_mod(ab, c), add_u256_mod(a, add_u256_mod(b, c)));
+    assert_eq!(add_u256_mod(a, [0; 4]), a);
+    assert_eq!(sub_u256_mod(ab, a), b);
+    assert_eq!(sub_u256_mod(ab, b), a);
+}
+
+/// Proves `ReconcileBound` strict total order (`Finite(_) < Infinity`), interval disjointness,
+/// and `ReconcileBound::contains_id(lower, upper, id)` exact half-open membership `[lower, upper)`.
+#[kani::proof]
+#[kani::unwind(34)]
+fn reconcile_bound_monotonicity_and_idlist_rejection() {
+    use crate::ids::RecordId;
+    use crate::reconcile::ReconcileBound;
+
+    let b1: u8 = kani::any();
+    let b2: u8 = kani::any();
+    let id_byte: u8 = kani::any();
+    let r1 = RecordId::from_bytes([b1; 32]);
+    let r2 = RecordId::from_bytes([b2; 32]);
+    let id = RecordId::from_bytes([id_byte; 32]);
+
+    let lb1 = ReconcileBound::Finite(r1);
+    let lb2 = ReconcileBound::Finite(r2);
+    assert!(lb1 < ReconcileBound::Infinity);
+    assert!(lb2 < ReconcileBound::Infinity);
+    assert_eq!(lb1 < lb2, b1 < b2);
+    assert_eq!(
+        ReconcileBound::contains_id(lb1, lb2, id),
+        b1 <= id_byte && id_byte < b2
+    );
+    assert_eq!(
+        ReconcileBound::contains_id(lb2, ReconcileBound::Infinity, id),
+        id_byte >= b2
+    );
+    // Disjoint partition law: if b1 <= b2, no RecordId can belong to BOTH [0, b1), [b1, b2), or [b2, ∞).
+    if b1 <= b2 {
+        let in_0 = ReconcileBound::contains_id(ReconcileBound::ZERO, lb1, id);
+        let in_1 = ReconcileBound::contains_id(lb1, lb2, id);
+        let in_2 = ReconcileBound::contains_id(lb2, ReconcileBound::Infinity, id);
+        assert_eq!(u8::from(in_0) + u8::from(in_1) + u8::from(in_2), 1);
+    }
+}

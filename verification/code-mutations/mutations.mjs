@@ -473,4 +473,46 @@ export const CODE_SECURITY_MUTATIONS = [
       'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
     ],
   },
+  {
+    id: 'rbsr-idlist-bounds-validation-bypass',
+    layer: 'L0',
+    invariant: 'ReconcileMessageV1 MUST reject IdList entries falling outside their range [lower, upper)',
+    file: 'crates/protocol-core/src/reconcile.rs',
+    before: `                    if !ReconcileBound::contains_id(prev_upper, range.upper, id) {
+                        return Err(DecodeError::InvalidValue);
+                    }`,
+    after: `                    if false && !ReconcileBound::contains_id(prev_upper, range.upper, id) {
+                        return Err(DecodeError::InvalidValue);
+                    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'rbsr_sync_adversarial',
+      'rbsr_adversarial_malformed_bounds_dos_and_unauthorized_isolation',
+    ],
+  },
+  {
+    id: 'rbsr-fetch-records-aoi-scope-bypass',
+    layer: 'L3',
+    invariant: 'PeerLinkReq::FetchRecords MUST strictly enforce shared AOI intersection before serving records',
+    file: 'crates/peer-fabric/src/engine.rs',
+    before: `                        if !shared_s.contains(&rec.context.object) {
+                            continue;
+                        }`,
+    after: `                        if false && !shared_s.contains(&rec.context.object) {
+                            continue;
+                        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'rbsr_sync_adversarial',
+      'rbsr_adversarial_malformed_bounds_dos_and_unauthorized_isolation',
+    ],
+  },
 ];
