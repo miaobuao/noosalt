@@ -1,6 +1,30 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="18" fill="#E0E7FF"/>
-  <rect x="10" y="15.5" width="44" height="33" rx="10.5" fill="#3730A3"/>
-  <path d="M18 39.5V24.5L24.5 33L31 24.5V39.5" stroke="#FFFFFF" stroke-width="3.7" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M42 24.2V39M42 39L37.1 34.1M42 39L46.9 34.1" stroke="#A5B4FC" stroke-width="3.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <defs>
+    <linearGradient id="md-bg" x1="8" y1="4" x2="56" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E4E6FF"/>
+      <stop offset="100%" stop-color="#C5CAFF"/>
+    </linearGradient>
+    <linearGradient id="md-back" x1="12" y1="15" x2="40" y2="49" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="md-doc" x1="16" y1="11" x2="49" y2="53" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5B52F0"/>
+      <stop offset="52%" stop-color="#4338CA"/>
+      <stop offset="100%" stop-color="#312E81"/>
+    </linearGradient>
+    <linearGradient id="md-fold" x1="38" y1="11" x2="50" y2="23" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C7D2FE"/>
+      <stop offset="100%" stop-color="#A5B4FC"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="18" fill="url(#md-bg)"/>
+  <rect x="0.5" y="0.5" width="63" height="63" rx="17.5" stroke="#4338CA" stroke-opacity="0.16"/>
+  <ellipse cx="32" cy="53.4" rx="16.5" ry="2.1" fill="#312E81" fill-opacity="0.18"/>
+  <rect x="12" y="16" width="31" height="34.5" rx="7" fill="url(#md-back)" fill-opacity="0.62"/>
+  <path d="M16 17.5C16 13.91 18.91 11 22.5 11H38.2C39.6 11 40.95 11.56 41.94 12.55L49.95 20.56C50.94 21.55 51.5 22.9 51.5 24.3V45.5C51.5 49.09 48.59 52 45 52H22.5C18.91 52 16 49.09 16 45.5V17.5Z" fill="url(#md-doc)"/>
+  <path d="M39.2 22.8H51.5V26.4L41.8 23.6C40.4 23.2 39.2 22.8 39.2 22.8Z" fill="#1E1B4B" fill-opacity="0.32"/>
+  <path d="M38.4 11.1V18.2C38.4 20.96 40.64 23.2 43.4 23.2H51.4C51.2 22.15 50.7 21.18 49.95 20.43L42.07 12.55C41.07 11.55 39.8 11.1 38.4 11.1Z" fill="url(#md-fold)"/>
+  <path d="M21.8 43.2V28.6L27.7 36.2L33.6 28.6V43.2" stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M42.8 28.4V42.4M42.8 42.4L38.4 38M42.8 42.4L47.2 38" stroke="#C7D2FE" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

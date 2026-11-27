@@ -242,7 +242,7 @@ export function createPaneSession(options: PaneSessionOptions): PaneSession {
       const rows = Math.max(4, term.rows || 24);
       const cols = Math.max(20, term.cols || 80);
       const opened = await noosalt.shell.ptyOpen({
-        initialCwd: options.initialCwd ?? "/space",
+        initialCwd: options.initialCwd ?? "/spaces",
         rows,
         cols,
       });

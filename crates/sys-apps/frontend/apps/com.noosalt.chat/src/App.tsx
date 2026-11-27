@@ -15,6 +15,7 @@ import {
   type PickedFilePayload,
   type PubsubServiceConnection,
   type PubsubServiceEvent,
+  type SpaceStatusSummary,
 } from "@noosalt/sdk";
 import { useLocale, useNoosaltEnv } from "@noosalt/sdk-solid";
 import { EmptyState, PromptModal } from "@noosalt/ui";
@@ -82,6 +83,8 @@ export function App() {
   const env = useNoosaltEnv();
   const dict = createMemo(() => getChatDict(locale()));
 
+  const [spaces, setSpaces] = createSignal<SpaceStatusSummary[]>([]);
+  const [selectedSpaceHex, setSelectedSpaceHex] = createSignal<string>("");
   const [conversations, setConversations] = createSignal<ConversationSummary[]>([]);
   const [members, setMembers] = createSignal<MemberInfo[]>([]);
   const [activeId, setActiveId] = createSignal<string | null>(null);
@@ -126,6 +129,27 @@ export function App() {
   const lifecycleAbort = new AbortController();
   let vfsReady = false;
   let disposed = false;
+
+  const activeSpace = createMemo<SpaceStatusSummary | null>(() => {
+    const list = spaces();
+    const cur = selectedSpaceHex().trim().toLowerCase();
+    if (cur) {
+      const matched = list.find((s) => s.spaceHex.toLowerCase() === cur);
+      if (matched) return matched;
+    }
+    return list.find((s) => !s.isPersonal) ?? list[0] ?? null;
+  });
+  const activeSpaceHex = createMemo(
+    () => activeSpace()?.spaceHex ?? env().spaceHex ?? "",
+  );
+  const canWriteActiveSpace = createMemo(() => {
+    const sp = activeSpace();
+    return sp ? sp.canWrite : env().canWriteSpace;
+  });
+  const activeChannelsRoot = createMemo(() => {
+    const hex = activeSpaceHex().trim().toLowerCase();
+    return hex ? `/spaces/${hex}/channels` : "/data/channels";
+  });
 
   const selfHex = createMemo(() =>
     String(env().userHex || "").trim().toLowerCase(),
@@ -184,7 +208,7 @@ export function App() {
     const conv = activeConv();
     if (!conv) return false;
     if (isConversationBlocked(conv)) return false;
-    if (conv.kind === "SpaceChannel" && !env().canWriteSpace) return false;
+    if (conv.kind === "SpaceChannel" && !canWriteActiveSpace()) return false;
     return true;
   });
 
@@ -443,19 +467,21 @@ export function App() {
       .catch(() => {})
       .then(async () => {
         if (!pubsubConn || disposed) return;
-        const childDomains = Array.from(
-          new Set(
-            items.flatMap((c) =>
-              c.kind !== "SpaceChannel" && c.domainHex ? [c.domainHex] : [],
-            ),
-          ),
-        );
-        const newlyAdded = childDomains.filter((d) => !watchedChildDomains.has(d));
+        const spHex = activeSpaceHex().trim().toLowerCase();
+        const domainSet = new Set<string>();
+        if (spHex) domainSet.add(spHex);
+        for (const c of items) {
+          if (c.kind !== "SpaceChannel" && c.domainHex) {
+            domainSet.add(c.domainHex.trim().toLowerCase());
+          }
+        }
+        const targetDomains = Array.from(domainSet);
+        const newlyAdded = targetDomains.filter((d) => !watchedChildDomains.has(d));
         if (newlyAdded.length === 0) return;
         try {
           await pubsubConn.call("watch", {
-            includeParent: true,
-            domains: childDomains,
+            includeParent: false,
+            domains: targetDomains,
           });
         } catch {
           return;
@@ -478,8 +504,17 @@ export function App() {
 
   async function refreshAll(quiet = false) {
     if (!domainsConn || disposed) return;
+    const spHex = activeSpaceHex().trim();
+    if (!spHex) {
+      setConversations([]);
+      setMembers([]);
+      setLoading(false);
+      return;
+    }
     try {
-      const memberList = await noosalt.members.list().catch(() => [] as MemberInfo[]);
+      const memberList = await noosalt.members
+        .list({ spaceHex: spHex })
+        .catch(() => [] as MemberInfo[]);
       if (disposed) return;
       const safeMembers = Array.isArray(memberList) ? memberList : [];
       setMembers(safeMembers);
@@ -487,9 +522,10 @@ export function App() {
       const items = await listAllConversations({
         vfs: noosalt.vfs,
         domainsConn,
-        spaceHex: env().spaceHex || "",
-        canWriteSpace: env().canWriteSpace,
+        spaceHex: spHex,
+        canWriteSpace: canWriteActiveSpace(),
         members: safeMembers,
+        channelsRoot: activeChannelsRoot(),
       });
       if (disposed) return;
       setConversations(items);
@@ -584,7 +620,9 @@ export function App() {
         class: "Presence",
         ...(conv.kind !== "SpaceChannel" && conv.domainHex
           ? { domainHex: conv.domainHex }
-          : {}),
+          : activeSpaceHex()
+            ? { domainHex: activeSpaceHex() }
+            : {}),
         payload,
       })
       .catch(() => {});
@@ -632,9 +670,10 @@ export function App() {
     try {
       const created = await createSpaceChannel({
         vfs: noosalt.vfs,
-        spaceHex: env().spaceHex || "",
+        spaceHex: activeSpaceHex(),
         rawTitle,
         members: members(),
+        channelsRoot: activeChannelsRoot(),
       });
       setCreateModal({ kind: "none" });
       await refreshAll(true);
@@ -668,7 +707,7 @@ export function App() {
       const created = await createPrivateConversation({
         vfs: noosalt.vfs,
         domainsConn,
-        spaceHex: env().spaceHex || "",
+        spaceHex: activeSpaceHex(),
         kind: "Dm",
         participantUserHexes: [peerUserHex],
       });
@@ -720,7 +759,7 @@ export function App() {
       const created = await createPrivateConversation({
         vfs: noosalt.vfs,
         domainsConn,
-        spaceHex: env().spaceHex || "",
+        spaceHex: activeSpaceHex(),
         kind: "PrivateGroup",
         title: cleanTitle || null,
         participantUserHexes: modal.selectedPeers,
@@ -972,6 +1011,17 @@ export function App() {
     const offSpace = noosalt.onSpaceChange(() => {
       scheduleRefresh();
     });
+    const offSpacesList = noosalt.spaces.subscribe((nextSpaces) => {
+      setSpaces(nextSpaces);
+      const cur = selectedSpaceHex().trim().toLowerCase();
+      if (!cur || !nextSpaces.some((s) => s.spaceHex.toLowerCase() === cur)) {
+        const next = nextSpaces.find((s) => !s.isPersonal) ?? nextSpaces[0];
+        if (next) {
+          setSelectedSpaceHex(next.spaceHex);
+        }
+      }
+      scheduleRefresh();
+    });
 
     typingCleanupTimer = setInterval(() => {
       const now = Date.now();
@@ -1001,18 +1051,26 @@ export function App() {
       .then(async () => {
         if (disposed) return;
         vfsReady = true;
-        const [dConn, pConn, persisted] = await Promise.all([
+        const [dConn, pConn, persisted, spaceList] = await Promise.all([
           noosalt.connect(SRV_DOMAINS, "1"),
           noosalt.connect(SRV_PUBSUB, "1"),
           loadAllPersistedDrafts(noosalt.vfs).catch(() => ({
             composerByConv: {},
             failedDrafts: [],
           })),
+          noosalt.spaces.list().catch(() => [] as SpaceStatusSummary[]),
         ]);
         if (disposed) {
           dConn.close().catch(() => {});
           pConn.close().catch(() => {});
           return;
+        }
+        const safeSpaces = Array.isArray(spaceList) ? spaceList : [];
+        setSpaces(safeSpaces);
+        const preferred =
+          safeSpaces.find((s) => !s.isPersonal) ?? safeSpaces[0] ?? null;
+        if (preferred) {
+          setSelectedSpaceHex(preferred.spaceHex);
         }
         setDraftsByConv((prev) => {
           const merged: Record<string, ConversationDraft> = { ...prev };
@@ -1037,8 +1095,6 @@ export function App() {
         domainsConn = dConn;
         pubsubConn = pConn;
         offPubsubEvent = pConn.onEvent(handlePubsubEvent);
-        await pConn.call("watch", { includeParent: true }).catch(() => {});
-        await pConn.call("subscribe", { channel: "chat.typing" }).catch(() => {});
         await refreshAll(false);
       })
       .catch((err) => {
@@ -1056,6 +1112,7 @@ export function App() {
       if (refreshTimer) clearTimeout(refreshTimer);
       if (typingCleanupTimer) clearInterval(typingCleanupTimer);
       offSpace();
+      offSpacesList();
       offPubsubEvent?.();
       domainsConn?.close().catch(() => {});
       pubsubConn?.close().catch(() => {});
@@ -1064,11 +1121,54 @@ export function App() {
     });
   });
 
+  function switchChatSpace(spaceHex: string) {
+    if (spaceHex.toLowerCase() === activeSpaceHex().toLowerCase()) return;
+    setSelectedSpaceHex(spaceHex);
+    setActiveId(null);
+    setConversations([]);
+    setMembers([]);
+    setMobilePane("list");
+    refreshAll(false).catch(() => {});
+  }
+
   return (
     <div class="chat-shell" data-mobile-pane={mobilePane()}>
+      <Show when={spaces().length > 1}>
+        <nav
+          class="chat-space-rail"
+          data-testid="chat-space-rail"
+          aria-label="Spaces"
+        >
+          <For each={spaces()}>
+            {(sp) => {
+              const selected = () =>
+                sp.spaceHex.toLowerCase() === activeSpaceHex().toLowerCase();
+              const monogram = () =>
+                (sp.name.trim().slice(0, 1) || "S").toUpperCase();
+              return (
+                <button
+                  type="button"
+                  data-testid={`chat-space-${sp.spaceHex.slice(0, 8)}`}
+                  data-space-name={sp.name}
+                  class={`chat-space-pill${selected() ? " active" : ""}`}
+                  title={sp.name}
+                  aria-label={sp.name}
+                  aria-pressed={selected()}
+                  onClick={() => switchChatSpace(sp.spaceHex)}
+                >
+                  <span>{monogram()}</span>
+                </button>
+              );
+            }}
+          </For>
+        </nav>
+      </Show>
+
       <aside class="chat-sidebar">
         <div class="ns-bar">
-          <span class="bar-title">{dict().title}</span>
+          <span class="bar-title ns-truncate">
+            {activeSpace()?.name || dict().title}
+          </span>
           <span class="bar-spacer" />
           <button
             type="button"
@@ -1100,7 +1200,7 @@ export function App() {
           <div class="chat-section">
             <div class="chat-section-head">
               <span class="chat-section-label">{dict().channelsSection}</span>
-              <Show when={env().canWriteSpace}>
+              <Show when={canWriteActiveSpace()}>
                 <button
                   type="button"
                   class="chat-mini-btn"
@@ -1340,7 +1440,7 @@ export function App() {
               </Show>
 
               <Show
-                when={conv().kind === "SpaceChannel" && !env().canWriteSpace}
+                when={conv().kind === "SpaceChannel" && !canWriteActiveSpace()}
               >
                 <div class="ns-banner">{dict().viewerReadOnly}</div>
               </Show>

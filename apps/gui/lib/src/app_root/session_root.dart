@@ -227,10 +227,15 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
 
   @override
   Future<SaveAsResult?> showSaveAs({String? suggestedName}) {
+    final writableSpaces = widget.controller.spaces
+        .where((s) => s.role != null && s.role != MemberRoleDto.viewer)
+        .toList();
     return _runHostModal(
       () => showSaveAsModal(
         context,
         suggestedName: suggestedName ?? 'untitled.txt',
+        writableSpaces: writableSpaces,
+        initialSpaceHex: widget.controller.selectedSpace?.spaceHex,
       ),
     );
   }

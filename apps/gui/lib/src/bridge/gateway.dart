@@ -234,6 +234,7 @@ abstract interface class ClientGateway {
     required String dirSubpath,
     required String fileName,
     required List<int> data,
+    String? targetSpaceHex,
   });
 
   Future<SaveAsStreamSessionDto> sysBeginSaveAs({
@@ -242,6 +243,7 @@ abstract interface class ClientGateway {
     required String dirSubpath,
     required String fileName,
     BigInt? totalSize,
+    String? targetSpaceHex,
   });
 
   Future<VfsWriteChunkAckDto> sysWriteSaveAsChunk({
@@ -522,6 +524,7 @@ abstract interface class ClientGateway {
   Future<List<MemberDto>> membersList({
     required BigInt nodeId,
     required BigInt pid,
+    String? spaceHex,
   });
 
   Future<InvitationCreatedDto> membersCreateInvitation({
@@ -530,17 +533,20 @@ abstract interface class ClientGateway {
     required GrantableRoleDto role,
     required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
+    String? spaceHex,
   });
 
   Future<List<SpaceGrantDto>> membersListGrants({
     required BigInt nodeId,
     required BigInt pid,
+    String? spaceHex,
   });
 
   Future<ManagementActionResultDto> membersRevokeGrant({
     required BigInt nodeId,
     required BigInt pid,
     required String grantIdHex,
+    String? spaceHex,
   });
 
   Future<AccountsWorkspaceDto> openAccountsWorkspace({
@@ -1097,6 +1103,7 @@ class FrbClientGateway implements ClientGateway {
     required String dirSubpath,
     required String fileName,
     required List<int> data,
+    String? targetSpaceHex,
   }) =>
       frb.sysCommitSaveAs(
         nodeId: nodeId,
@@ -1104,6 +1111,7 @@ class FrbClientGateway implements ClientGateway {
         dirSubpath: dirSubpath,
         fileName: fileName,
         data: data,
+        targetSpaceHex: targetSpaceHex,
       );
 
   @override
@@ -1113,6 +1121,7 @@ class FrbClientGateway implements ClientGateway {
     required String dirSubpath,
     required String fileName,
     BigInt? totalSize,
+    String? targetSpaceHex,
   }) =>
       frb.sysBeginSaveAs(
         nodeId: nodeId,
@@ -1120,6 +1129,7 @@ class FrbClientGateway implements ClientGateway {
         dirSubpath: dirSubpath,
         fileName: fileName,
         totalSize: totalSize,
+        targetSpaceHex: targetSpaceHex,
       );
 
   @override
@@ -1628,8 +1638,9 @@ class FrbClientGateway implements ClientGateway {
   Future<List<MemberDto>> membersList({
     required BigInt nodeId,
     required BigInt pid,
+    String? spaceHex,
   }) =>
-      frb.membersList(nodeId: nodeId, pid: pid);
+      frb.membersList(nodeId: nodeId, pid: pid, spaceHex: spaceHex);
 
   @override
   Future<InvitationCreatedDto> membersCreateInvitation({
@@ -1638,6 +1649,7 @@ class FrbClientGateway implements ClientGateway {
     required GrantableRoleDto role,
     required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
+    String? spaceHex,
   }) =>
       frb.membersCreateInvitation(
         nodeId: nodeId,
@@ -1645,25 +1657,29 @@ class FrbClientGateway implements ClientGateway {
         role: role,
         audience: audience,
         expiresAtUnixSecs: expiresAtUnixSecs,
+        spaceHex: spaceHex,
       );
 
   @override
   Future<List<SpaceGrantDto>> membersListGrants({
     required BigInt nodeId,
     required BigInt pid,
+    String? spaceHex,
   }) =>
-      frb.membersListGrants(nodeId: nodeId, pid: pid);
+      frb.membersListGrants(nodeId: nodeId, pid: pid, spaceHex: spaceHex);
 
   @override
   Future<ManagementActionResultDto> membersRevokeGrant({
     required BigInt nodeId,
     required BigInt pid,
     required String grantIdHex,
+    String? spaceHex,
   }) =>
       frb.membersRevokeGrant(
         nodeId: nodeId,
         pid: pid,
         grantIdHex: grantIdHex,
+        spaceHex: spaceHex,
       );
 
   @override

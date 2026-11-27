@@ -31,7 +31,7 @@ use super::manifest::{
     CAP_DOMAINS_READ, CAP_INTENT_OPEN, CAP_INTENT_SAVE_AS, CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ,
     CAP_NET_HTTP, CAP_PKG_MANAGE, CAP_PKG_READ, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH,
     CAP_SERVICE_BACKGROUND, CAP_SHELL_EXEC, CAP_SPACES_MOUNT_APPS, CAP_SPACES_MOUNT_FILES,
-    CAP_SPACES_READ, CAP_WM, CONTRACT_SURFACE_WORKBENCH, ContextDomain, DomainKind, LaunchType,
+    CAP_SPACES_MOUNT_OWN_DATA, CAP_SPACES_READ, CAP_WM, CONTRACT_SURFACE_WORKBENCH, ContextDomain, DomainKind, LaunchType,
     PKG_AGENT, PKG_WORKBENCH, PackageRef, RequestedMount, UnitActivation, UnitKind, UnitSpec,
     UnitSubject, UnitTrigger, collect_tree_entries, guess_bundle_mime, http_host_matches_pattern,
     is_reserved_system_package, load_safe_icon_data_url, topic_pattern_matches,
@@ -220,6 +220,7 @@ impl ProcessStreamingWriteTarget {
 }
 
 pub struct SaveAsStreamTarget {
+    pub target_space: SpaceId,
     pub space_backend: Arc<SpaceVfsBackend>,
     pub target_space_path: VfsPath,
     pub file_name: VfsSegment,
@@ -1106,6 +1107,7 @@ impl VfsBackend for NamespaceReadBridge {
 enum CrossSpaceMountMode {
     Files,
     Apps,
+    OwnData,
 }
 
 impl CrossSpaceMountMode {
@@ -1114,15 +1116,18 @@ impl CrossSpaceMountMode {
             Some(Self::Files)
         } else if caps.contains(CAP_SPACES_MOUNT_APPS) {
             Some(Self::Apps)
+        } else if caps.contains(CAP_SPACES_MOUNT_OWN_DATA) {
+            Some(Self::OwnData)
         } else {
             None
         }
     }
 
-    fn partition_path(self) -> &'static str {
+    fn partition_path(self, data_key: &str) -> String {
         match self {
-            Self::Files => "/files",
-            Self::Apps => "/apps",
+            Self::Files => "/files".to_owned(),
+            Self::Apps => "/apps".to_owned(),
+            Self::OwnData => format!("/data/{data_key}"),
         }
     }
 
@@ -1130,6 +1135,7 @@ impl CrossSpaceMountMode {
         match self {
             Self::Files => "spaces-files",
             Self::Apps => "spaces-apps",
+            Self::OwnData => "spaces-data",
         }
     }
 }
@@ -1329,7 +1335,8 @@ impl ProcessManager {
     }
 
     /// Synchronizes `/spaces/<spaceHex>` mounts on all active processes holding
-    /// `com.noosalt.spaces@1:mount_files` or `com.noosalt.spaces@1:mount_apps`.
+    /// `com.noosalt.spaces@1:mount_files`, `com.noosalt.spaces@1:mount_apps`,
+    /// or `com.noosalt.spaces@1:mount_own_data`.
     /// Returns the PIDs whose mount table changed so callers can prune ephemeral/streaming state.
     pub async fn refresh_cross_space_mounts(&self) -> Result<Vec<u64>, VfsError> {
         let targets: Vec<(Arc<AppProcess>, CrossSpaceMountMode)> = {
@@ -1353,17 +1360,32 @@ impl ProcessManager {
         let ready_spaces = self.list_ready_root_spaces_with_access().await?;
         let mut updated_pids = Vec::new();
         for (proc_ref, mode) in targets {
-            let partition = VfsPath::parse(mode.partition_path())?;
+            let data_key = proc_ref.package_ref.domain_local_key();
+            let partition_str = mode.partition_path(&data_key);
+            let partition = VfsPath::parse(&partition_str)?;
             let desired: BTreeMap<String, (SpaceId, bool)> = ready_spaces
                 .iter()
                 .map(|&(sp, files_w, apps_w)| {
                     let writable = match mode {
-                        CrossSpaceMountMode::Files => files_w,
+                        CrossSpaceMountMode::Files | CrossSpaceMountMode::OwnData => files_w,
                         CrossSpaceMountMode::Apps => apps_w,
                     };
                     (format!("/spaces/{}", hex::encode(sp.as_bytes())), (sp, writable))
                 })
                 .collect();
+
+            if mode == CrossSpaceMountMode::OwnData {
+                for &(sp, writable) in desired.values() {
+                    if writable {
+                        match ensure_app_data_dir(&self.fabric, sp.default_domain(), &data_key)
+                            .await
+                        {
+                            Ok(_) | Err(VfsError::ReadOnly | VfsError::PermissionDenied) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
 
             let mut sm = proc_ref
                 .space_mounts
@@ -1434,7 +1456,7 @@ impl ProcessManager {
                         sm.push(BoundSpaceMount {
                             backend: space_backend,
                             mount_point: mp_str,
-                            space_subpath: mode.partition_path().to_owned(),
+                            space_subpath: partition_str.clone(),
                             writable,
                         });
                         changed = true;
@@ -1778,13 +1800,21 @@ impl ProcessManager {
         }
 
         if let Some(cross_mode) = CrossSpaceMountMode::from_caps(&granted_caps) {
-            let partition = VfsPath::parse(cross_mode.partition_path())?;
+            let data_key = package_ref.domain_local_key();
+            let partition_str = cross_mode.partition_path(&data_key);
+            let partition = VfsPath::parse(&partition_str)?;
             let ready_spaces = self.list_ready_root_spaces_with_access().await?;
             for (sp, files_w, apps_w) in ready_spaces {
                 let writable = match cross_mode {
-                    CrossSpaceMountMode::Files => files_w,
+                    CrossSpaceMountMode::Files | CrossSpaceMountMode::OwnData => files_w,
                     CrossSpaceMountMode::Apps => apps_w,
                 };
+                if cross_mode == CrossSpaceMountMode::OwnData && writable {
+                    match ensure_app_data_dir(&self.fabric, sp.default_domain(), &data_key).await {
+                        Ok(_) | Err(VfsError::ReadOnly | VfsError::PermissionDenied) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 let sp_hex = hex::encode(sp.as_bytes());
                 let mp_str = format!("/spaces/{sp_hex}");
                 let mp = VfsPath::parse(&mp_str)?;
@@ -1812,7 +1842,7 @@ impl ProcessManager {
                 effective_mounts.push(BoundSpaceMount {
                     backend: space_backend,
                     mount_point: mp_str,
-                    space_subpath: cross_mode.partition_path().to_owned(),
+                    space_subpath: partition_str.clone(),
                     writable,
                 });
             }
@@ -3023,7 +3053,12 @@ impl ProcessManager {
             .await
             .map_err(map_fabric_err)?
             .ok_or(VfsError::NotFound)?;
-        if info.parent_domain != Some(own_space.default_domain()) {
+        let allowed_parent = info.parent_domain == Some(own_space.default_domain())
+            || (proc_ref.has_capability(CAP_SPACES_MOUNT_OWN_DATA)
+                && info
+                    .parent_domain
+                    .is_some_and(|parent| proc_ref.has_domain_mount(parent, false)));
+        if !allowed_parent {
             return Err(VfsError::PermissionDenied);
         }
         let expected_tag = proc_ref.package_ref.domain_local_key();
@@ -3510,24 +3545,40 @@ impl ProcessManager {
         })
     }
 
+    fn resolve_target_space_opt(
+        caller: &AppProcess,
+        target_space_hex: Option<&str>,
+    ) -> Result<SpaceId, VfsError> {
+        if let Some(raw) = target_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            let bytes = hex::decode(raw)
+                .map_err(|_| VfsError::InvalidInput("invalid target_space_hex".into()))?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| VfsError::InvalidInput("target_space_hex must be 32 bytes".into()))?;
+            return Ok(SpaceId::from_bytes(arr));
+        }
+        caller.require_space()
+    }
+
     pub async fn commit_save_as(
         &self,
         caller_pid: u64,
         dir_subpath: &str,
         file_name: &str,
         data: &[u8],
+        target_space_hex: Option<&str>,
     ) -> Result<OpenTargetInfo, VfsError> {
         let caller = self.process(caller_pid)?;
         if !caller.has_capability(CAP_INTENT_SAVE_AS) {
             return Err(VfsError::PermissionDenied);
         }
-        let caller_space = caller.require_space()?;
-        if !self.space_is_writable(caller_space).await? {
+        let target_space = Self::resolve_target_space_opt(&caller, target_space_hex)?;
+        if !self.space_is_writable(target_space).await? {
             return Err(VfsError::ReadOnly);
         }
         let space_backend = Arc::new(SpaceVfsBackend::for_space(
             Arc::clone(&self.fabric),
-            caller_space,
+            target_space,
         ));
         let requested_dir = VfsPath::parse(dir_subpath)?;
         let dir_path = anchor_files_subpath(&requested_dir)?;
@@ -3549,7 +3600,15 @@ impl ProcessManager {
 
         let content = sniff_content_type(file_seg.as_str(), data);
         let display_rel = requested_dir.join_validated_segment(&file_seg);
-        let display_path = format!("/space{}", display_rel.as_str());
+        let display_path = if caller.space == Some(target_space) && target_space_hex.is_none() {
+            format!("/space{}", display_rel.as_str())
+        } else {
+            format!(
+                "/spaces/{}{}",
+                hex::encode(target_space.as_bytes()),
+                display_rel.as_str()
+            )
+        };
         caller.bind_single_file_handle(BindSingleFileParams {
             source: BindFileSource::Space {
                 space_path: target_space_path,
@@ -3569,18 +3628,19 @@ impl ProcessManager {
         caller_pid: u64,
         dir_subpath: &str,
         file_name: &str,
+        target_space_hex: Option<&str>,
     ) -> Result<SaveAsStreamTarget, VfsError> {
         let caller = self.process(caller_pid)?;
         if !caller.has_capability(CAP_INTENT_SAVE_AS) {
             return Err(VfsError::PermissionDenied);
         }
-        let caller_space = caller.require_space()?;
-        if !self.space_is_writable(caller_space).await? {
+        let target_space = Self::resolve_target_space_opt(&caller, target_space_hex)?;
+        if !self.space_is_writable(target_space).await? {
             return Err(VfsError::ReadOnly);
         }
         let space_backend = Arc::new(SpaceVfsBackend::for_space(
             Arc::clone(&self.fabric),
-            caller_space,
+            target_space,
         ));
         let requested_dir = VfsPath::parse(dir_subpath)?;
         let dir_path = anchor_files_subpath(&requested_dir)?;
@@ -3594,6 +3654,7 @@ impl ProcessManager {
             .begin_streaming_write(&target_space_path, None, BlobCompressionPolicy::default())
             .await?;
         Ok(SaveAsStreamTarget {
+            target_space,
             space_backend,
             target_space_path,
             file_name: file_seg,
@@ -3609,13 +3670,13 @@ impl ProcessManager {
         caller_pid: u64,
         target: SaveAsStreamTarget,
     ) -> Result<OpenTargetInfo, VfsError> {
+        let target_space = target.target_space;
         let preflight = async {
             let caller = self.process(caller_pid)?;
             if !caller.has_capability(CAP_INTENT_SAVE_AS) {
                 return Err(VfsError::PermissionDenied);
             }
-            let caller_space = caller.require_space()?;
-            if !self.space_is_writable(caller_space).await? {
+            if !self.space_is_writable(target_space).await? {
                 return Err(VfsError::ReadOnly);
             }
             Ok(caller)
@@ -3633,6 +3694,7 @@ impl ProcessManager {
             }
         };
         let SaveAsStreamTarget {
+            target_space,
             space_backend,
             target_space_path,
             file_name,
@@ -3652,7 +3714,15 @@ impl ProcessManager {
         let display_rel = target_space_path
             .strip_prefix(&VfsPath::parse("/files")?)
             .unwrap_or_else(|| target_space_path.clone());
-        let display_path = format!("/space{}", display_rel.as_str());
+        let display_path = if caller.space == Some(target_space) {
+            format!("/space{}", display_rel.as_str())
+        } else {
+            format!(
+                "/spaces/{}{}",
+                hex::encode(target_space.as_bytes()),
+                display_rel.as_str()
+            )
+        };
         caller.bind_single_file_handle(BindSingleFileParams {
             source: BindFileSource::Space {
                 space_path: target_space_path,
@@ -3719,9 +3789,33 @@ impl ProcessManager {
 
     /// Authoritative kernel guard for external member invitations: requires `CAP_MEMBERS_MANAGE`
     /// and unconditionally forbids inviting external members into the actor's default personal volume.
-    pub fn ensure_invitable_space(&self, pid: u64) -> Result<SpaceId, VfsError> {
+    pub fn resolve_members_space(
+        &self,
+        proc_ref: &AppProcess,
+        target_space_hex: Option<&str>,
+    ) -> Result<SpaceId, VfsError> {
+        if let Some(raw) = target_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            let bytes = hex::decode(raw)
+                .map_err(|_| VfsError::InvalidInput("invalid space_hex".into()))?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| VfsError::InvalidInput("space_hex must be 32 bytes".into()))?;
+            let space = SpaceId::from_bytes(arr);
+            if proc_ref.space != Some(space) && !proc_ref.has_capability(CAP_SPACES_READ) {
+                return Err(VfsError::PermissionDenied);
+            }
+            return Ok(space);
+        }
+        proc_ref.require_space()
+    }
+
+    pub fn ensure_invitable_space(
+        &self,
+        pid: u64,
+        target_space_hex: Option<&str>,
+    ) -> Result<SpaceId, VfsError> {
         let proc_ref = self.ensure_members_manage(pid)?;
-        let space = proc_ref.require_space()?;
+        let space = self.resolve_members_space(&proc_ref, target_space_hex)?;
         if space == SpaceId::personal(proc_ref.actor) {
             return Err(VfsError::PermissionDenied);
         }

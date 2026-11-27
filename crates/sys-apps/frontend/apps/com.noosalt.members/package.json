@@ -8,7 +8,7 @@
     "schemaVersion": 1,
     "displayName": "Members",
     "icon": "assets/icon.svg",
-    "scope": "space",
+    "scope": "home",
     "units": [
       {
         "id": "main",
@@ -17,6 +17,10 @@
         "uiKit": true,
         "launchType": "singleton",
         "capabilities": [
+          {
+            "id": "com.noosalt.spaces@1:read",
+            "reason": "List joined collaborative Spaces to manage members and invitations"
+          },
           {
             "id": "com.noosalt.members@1:read"
           },

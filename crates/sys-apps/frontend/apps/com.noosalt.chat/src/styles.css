@@ -19,17 +19,67 @@
 .chat-shell {
   flex: 1;
   min-height: 0;
-  display: grid;
-  grid-template-columns: 268px minmax(0, 1fr);
+  display: flex;
   background: var(--ns-surface);
 }
 
+.chat-space-rail {
+  width: 52px;
+  flex-shrink: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 6px;
+  overflow-y: auto;
+  background: var(--ns-surface-container);
+  border-right: 1px solid var(--ns-border);
+}
+
+.chat-space-pill {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: 14px;
+  border: 1px solid var(--ns-border);
+  background: var(--ns-surface);
+  color: var(--ns-ink);
+  font-size: 13px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-radius 140ms ease, background 140ms ease, color 140ms ease;
+}
+
+.chat-space-pill:hover {
+  border-radius: 11px;
+  background: var(--ns-surface-high);
+}
+
+.chat-space-pill.active {
+  border-radius: 11px;
+  border-color: transparent;
+  background: var(--ns-primary);
+  color: var(--ns-on-primary);
+}
+
 .chat-sidebar {
+  width: 248px;
+  flex-shrink: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
   background: var(--ns-surface-low);
   border-right: 1px solid var(--ns-border);
+}
+
+.chat-thread {
+  flex: 1;
+  min-width: 0;
 }
 
 .chat-sidebar-scroll {
@@ -436,12 +486,29 @@
 }
 
 @media (max-width: 760px) {
-  .chat-shell {
-    grid-template-columns: minmax(0, 1fr);
+  .chat-space-rail {
+    width: 46px;
+    padding: 8px 5px;
   }
+  .chat-space-pill {
+    width: 34px;
+    height: 34px;
+  }
+  .chat-sidebar {
+    width: 184px;
+  }
+}
+
+@media (max-width: 520px) {
   .chat-shell[data-mobile-pane="list"] .chat-thread {
     display: none;
   }
+  .chat-shell[data-mobile-pane="list"] .chat-sidebar {
+    flex: 1;
+    width: auto;
+    border-right: 0;
+  }
+  .chat-shell[data-mobile-pane="thread"] .chat-space-rail,
   .chat-shell[data-mobile-pane="thread"] .chat-sidebar {
     display: none;
   }

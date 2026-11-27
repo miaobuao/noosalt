@@ -27,6 +27,7 @@ export const CAP_COMPOSITOR = "com.noosalt.compositor@1" as const;
 export const CAP_SPACES_READ = "com.noosalt.spaces@1:read" as const;
 export const CAP_SPACES_MOUNT_FILES = "com.noosalt.spaces@1:mount_files" as const;
 export const CAP_SPACES_MOUNT_APPS = "com.noosalt.spaces@1:mount_apps" as const;
+export const CAP_SPACES_MOUNT_OWN_DATA = "com.noosalt.spaces@1:mount_own_data" as const;
 export const CAP_ACTIONS_INVOKE = "com.noosalt.actions@1:invoke" as const;
 export const CAP_PKG_READ = "com.noosalt.pkg@1:read" as const;
 export const CAP_PKG_MANAGE = "com.noosalt.pkg@1:manage" as const;

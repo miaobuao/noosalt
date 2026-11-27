@@ -845,7 +845,7 @@ export type PubsubServiceEvent = ServiceEvent<PubsubWatchEvent>;
 
 export interface DomainsServiceMethods {
   listChildren: {
-    params?: { appTag?: string | null };
+    params?: { appTag?: string | null; spaceHex?: string | null };
     result: { domains: DomainInfoEntry[] };
   };
   createChild: {
@@ -855,6 +855,7 @@ export interface DomainsServiceMethods {
       memberUserHexes?: string[];
       mount?: boolean;
       mountPoint?: string | null;
+      spaceHex?: string | null;
     };
     result: DomainInfoEntry;
   };
@@ -863,6 +864,7 @@ export interface DomainsServiceMethods {
       domainHex: string;
       mountPoint?: string | null;
       writable?: boolean;
+      spaceHex?: string | null;
     };
     result: { domainHex: string; mountPoint: string; writable: boolean };
   };
@@ -875,19 +877,20 @@ export interface DomainsServiceMethods {
       domainHex: string;
       role?: "manager" | "editor" | "viewer";
       memberUserHexes: string[];
+      spaceHex?: string | null;
     };
     result: DomainInfoEntry;
   };
   removeMember: {
-    params: { domainHex: string; userHex: string };
+    params: { domainHex: string; userHex: string; spaceHex?: string | null };
     result: { removed: boolean };
   };
   advanceParentAnchor: {
-    params: { domainHex: string };
+    params: { domainHex: string; spaceHex?: string | null };
     result: { controlHex: string };
   };
   syncDomains: {
-    params?: Record<string, never>;
+    params?: { spaceHex?: string | null };
     result: { domains: DomainInfoEntry[] };
   };
 }
@@ -1325,14 +1328,18 @@ export interface NoosaltApi {
     ) => Promise<HttpStreamMeta>;
   };
   members: {
-    list: (opts?: CallOptions) => Promise<MemberInfo[]>;
+    list: (opts?: CallOptions & { spaceHex?: string }) => Promise<MemberInfo[]>;
     createInvite: (opts: {
       role: GrantableRole;
       audience: GrantAudienceInput;
       expiresAtUnixSecs?: number | null;
+      spaceHex?: string;
       signal?: AbortSignal;
     }) => Promise<InviteCreateResult>;
-    listGrants: (opts?: CallOptions) => Promise<SpaceGrantInfo[]>;
-    revokeGrant: (grantIdHex: string, opts?: CallOptions) => Promise<GrantRevokeResult>;
+    listGrants: (opts?: CallOptions & { spaceHex?: string }) => Promise<SpaceGrantInfo[]>;
+    revokeGrant: (
+      grantIdHex: string,
+      opts?: CallOptions & { spaceHex?: string },
+    ) => Promise<GrantRevokeResult>;
   };
 }

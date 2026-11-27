@@ -40,6 +40,8 @@ export const membersEn = {
   copyId: "Copy identity ID",
   copied: "Copied",
   noMembers: "No members found.",
+  spacesTitle: "Spaces",
+  noCollaborativeSpaces: "Create or join a collaborative Space to manage members and invitations.",
   inviteCreated: (shortId: string) => `Invitation created · #${shortId}`,
   loadFailed: "Unable to load members.",
   inviteFailed: "Unable to create invitation.",

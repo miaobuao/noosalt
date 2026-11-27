@@ -273,6 +273,7 @@ class _RecordingClientGateway implements ClientGateway {
   Future<List<SpaceGrantDto>> membersListGrants({
     required BigInt nodeId,
     required BigInt pid,
+    String? spaceHex,
   }) async => List<SpaceGrantDto>.of(grants);
 
   @override
@@ -280,6 +281,7 @@ class _RecordingClientGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
     required String grantIdHex,
+    String? spaceHex,
   }) async {
     revokedGrantIds.add(grantIdHex);
     grants = grants
@@ -445,6 +447,7 @@ class _RecordingClientGateway implements ClientGateway {
   Future<List<MemberDto>> membersList({
     required BigInt nodeId,
     required BigInt pid,
+    String? spaceHex,
   }) async => const [
     MemberDto(userHex: _ownerHex, role: MemberRoleDto.owner),
     MemberDto(userHex: _editorHex, role: MemberRoleDto.editor),
@@ -457,6 +460,7 @@ class _RecordingClientGateway implements ClientGateway {
     required GrantableRoleDto role,
     required GrantAudienceSpecDto audience,
     BigInt? expiresAtUnixSecs,
+    String? spaceHex,
   }) async {
     inviteCalls.add((
       pid: pid,

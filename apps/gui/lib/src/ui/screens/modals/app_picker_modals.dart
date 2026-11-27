@@ -386,28 +386,42 @@ class _OpenWithChooserDialogState extends State<_OpenWithChooserDialog> {
 class SaveAsResult {
   final String dirSubpath;
   final String fileName;
+  final String? spaceHex;
 
   const SaveAsResult({
     required this.dirSubpath,
     required this.fileName,
+    this.spaceHex,
   });
 }
 
 Future<SaveAsResult?> showSaveAsModal(
   BuildContext context, {
   required String suggestedName,
+  List<SpaceSummaryDto> writableSpaces = const [],
+  String? initialSpaceHex,
 }) {
   return showDialog<SaveAsResult>(
     context: context,
     barrierDismissible: false,
-    builder: (ctx) => _SaveAsDialog(suggestedName: suggestedName),
+    builder: (ctx) => _SaveAsDialog(
+      suggestedName: suggestedName,
+      writableSpaces: writableSpaces,
+      initialSpaceHex: initialSpaceHex,
+    ),
   );
 }
 
 class _SaveAsDialog extends StatefulWidget {
   final String suggestedName;
+  final List<SpaceSummaryDto> writableSpaces;
+  final String? initialSpaceHex;
 
-  const _SaveAsDialog({required this.suggestedName});
+  const _SaveAsDialog({
+    required this.suggestedName,
+    this.writableSpaces = const [],
+    this.initialSpaceHex,
+  });
 
   @override
   State<_SaveAsDialog> createState() => _SaveAsDialogState();
@@ -416,6 +430,7 @@ class _SaveAsDialog extends StatefulWidget {
 class _SaveAsDialogState extends State<_SaveAsDialog> {
   late final TextEditingController _dirController;
   late final TextEditingController _nameController;
+  String? _selectedSpaceHex;
 
   @override
   void initState() {
@@ -424,6 +439,19 @@ class _SaveAsDialogState extends State<_SaveAsDialog> {
     _nameController = TextEditingController(text: widget.suggestedName);
     _dirController.addListener(() => setState(() {}));
     _nameController.addListener(() => setState(() {}));
+    if (widget.writableSpaces.isNotEmpty) {
+      final preferred = widget.initialSpaceHex?.toLowerCase();
+      final matched = preferred == null
+          ? null
+          : widget.writableSpaces
+                .where((s) => s.spaceHex.toLowerCase() == preferred)
+                .firstOrNull;
+      final nonPersonal = widget.writableSpaces
+          .where((s) => !s.isPersonal)
+          .firstOrNull;
+      _selectedSpaceHex =
+          (matched ?? nonPersonal ?? widget.writableSpaces.first).spaceHex;
+    }
   }
 
   @override
@@ -504,6 +532,38 @@ class _SaveAsDialogState extends State<_SaveAsDialog> {
                   ],
                 ),
                 const SizedBox(height: 16),
+                if (widget.writableSpaces.length > 1) ...[
+                  Text(
+                    l10n.standaloneSelectSpaceLabel,
+                    style: TextStyle(
+                      color: cs.onSurfaceVariant,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  DropdownButtonFormField<String>(
+                    key: const ValueKey('save_as_space_select'),
+                    initialValue: _selectedSpaceHex,
+                    items: [
+                      for (final sp in widget.writableSpaces)
+                        DropdownMenuItem<String>(
+                          value: sp.spaceHex,
+                          child: Text(
+                            sp.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                    ],
+                    onChanged: (next) {
+                      if (next != null) {
+                        setState(() => _selectedSpaceHex = next);
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 14),
+                ],
                 Text(
                   l10n.saveAsDirectoryLabel,
                   style: TextStyle(
@@ -563,6 +623,7 @@ class _SaveAsDialogState extends State<_SaveAsDialog> {
                                     _dirController.text,
                                   ),
                                   fileName: _nameController.text.trim(),
+                                  spaceHex: _selectedSpaceHex,
                                 ),
                               ),
                       child: Text(l10n.saveAsAction),

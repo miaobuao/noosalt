@@ -172,10 +172,11 @@ function parseLogEventToMessage(
 async function ensureGeneralChannel(
   vfs: ChatVfs,
   canWriteSpace: boolean,
+  channelsRoot = SPACE_CHANNELS_ROOT,
 ): Promise<void> {
   if (!canWriteSpace) return;
-  await ensureDir(vfs, SPACE_CHANNELS_ROOT);
-  const genDir = `${SPACE_CHANNELS_ROOT}/general`;
+  await ensureDir(vfs, channelsRoot);
+  const genDir = `${channelsRoot}/general`;
   await ensureDir(vfs, genDir);
   try {
     await vfs.readText(`${genDir}/meta.json`);
@@ -198,16 +199,18 @@ export async function listAllConversations(params: {
   spaceHex: string;
   canWriteSpace: boolean;
   members: MemberInfo[];
+  channelsRoot?: string;
 }): Promise<ConversationSummary[]> {
   const { vfs, domainsConn, spaceHex, canWriteSpace, members } = params;
-  await ensureGeneralChannel(vfs, canWriteSpace);
+  const channelsRoot = params.channelsRoot ?? SPACE_CHANNELS_ROOT;
+  await ensureGeneralChannel(vfs, canWriteSpace, channelsRoot);
 
   const memberHexes = members.map((m) => m.userHex.trim().toLowerCase());
   const out: ConversationSummary[] = [];
 
-  // 1. Space Channels under /data/channels/<slug>/
+  // 1. Space Channels under <channelsRoot>/<slug>/
   try {
-    const entries = await vfs.readdir(SPACE_CHANNELS_ROOT);
+    const entries = await vfs.readdir(channelsRoot);
     for (const entry of entries) {
       if (entry.kind !== "Directory") continue;
       if (
@@ -220,7 +223,7 @@ export async function listAllConversations(params: {
       ) {
         continue;
       }
-      const rootPath = `${SPACE_CHANNELS_ROOT}/${entry.name}`;
+      const rootPath = `${channelsRoot}/${entry.name}`;
       let title = `#${entry.name}`;
       let createdAtMs = 0;
       const conversationId = `channel:${entry.name}`;
@@ -256,6 +259,7 @@ export async function listAllConversations(params: {
   const mountCache = getMountedChildCache(domainsConn);
   const res = await domainsConn.call("listChildren", {
     appTag: CHAT_APP_TAG,
+    ...(spaceHex ? { spaceHex } : {}),
   });
   const children = Array.isArray(res?.domains) ? res.domains : [];
   for (const child of children) {
@@ -269,6 +273,7 @@ export async function listAllConversations(params: {
         const mounted = await domainsConn.call("mountChild", {
           domainHex,
           writable: desiredWritable,
+          ...(spaceHex ? { spaceHex } : {}),
         });
         if (mounted?.mountPoint) {
           mountPoint = mounted.mountPoint;
@@ -345,12 +350,14 @@ export async function createSpaceChannel(params: {
   spaceHex: string;
   rawTitle: string;
   members: MemberInfo[];
+  channelsRoot?: string;
 }): Promise<SpaceChannelSummary> {
   const { vfs, spaceHex, rawTitle, members } = params;
+  const channelsRoot = params.channelsRoot ?? SPACE_CHANNELS_ROOT;
   const slug = slugifyChannelName(rawTitle);
   const title = rawTitle.trim().startsWith("#") ? rawTitle.trim() : `#${rawTitle.trim() || slug}`;
-  await ensureDir(vfs, SPACE_CHANNELS_ROOT);
-  const rootPath = `${SPACE_CHANNELS_ROOT}/${slug}`;
+  await ensureDir(vfs, channelsRoot);
+  const rootPath = `${channelsRoot}/${slug}`;
   await ensureDir(vfs, rootPath);
   let createdAtMs = Date.now();
   const conversationId = `channel:${slug}`;
@@ -412,6 +419,7 @@ export async function createPrivateConversation(params: {
     appTag: CHAT_APP_TAG,
     memberUserHexes: participantUserHexes,
     mount: true,
+    ...(spaceHex ? { spaceHex } : {}),
   });
   const domainHex = String(snap.domainHex || "").trim().toLowerCase();
   const rootPath = snap.mountPoint || `/domains/${domainHex}`;

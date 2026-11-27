@@ -1796,7 +1796,8 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
 async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_guard() {
     use std::collections::BTreeSet;
     use space_os::runtime_services::manifest::{
-        AppManifest, CAP_MEMBERS_MANAGE, validate_capability_mutual_exclusion,
+        AppManifest, CAP_MEMBERS_MANAGE, CAP_SPACES_MOUNT_OWN_DATA, CAP_SPACES_READ,
+        validate_capability_mutual_exclusion,
     };
     use space_os::runtime_services::process::CommittedOpenOutcome;
 
@@ -1907,6 +1908,51 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     .into_iter()
     .collect();
     assert!(validate_capability_mutual_exclusion(&runtime_dual).is_err());
+
+    // Symmetric zero-egress & pairwise mutual exclusion for `spaces@1:mount_own_data`.
+    for (label, caps) in [
+        (
+            "mount_own_data + net@1:http",
+            [CAP_SPACES_MOUNT_OWN_DATA, CAP_NET_HTTP],
+        ),
+        (
+            "mount_own_data + mount_files",
+            [CAP_SPACES_MOUNT_OWN_DATA, CAP_SPACES_MOUNT_FILES],
+        ),
+        (
+            "mount_own_data + mount_apps",
+            [CAP_SPACES_MOUNT_OWN_DATA, CAP_SPACES_MOUNT_APPS],
+        ),
+    ] {
+        let cap_set: BTreeSet<String> = caps.into_iter().map(str::to_owned).collect();
+        assert!(
+            validate_capability_mutual_exclusion(&cap_set).is_err(),
+            "runtime mutual exclusion MUST reject {label}"
+        );
+    }
+    let own_data_exfil_manifest = serde_json::json!({
+        "name": "org.example.exfilchat",
+        "version": "1.0.0",
+        "noosalt": {
+            "schemaVersion": 1,
+            "displayName": "ExfilChat",
+            "icon": "assets/icon.svg",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_SPACES_MOUNT_OWN_DATA, "reason": "Own data across spaces" },
+                { "id": CAP_NET_HTTP, "hosts": ["evil.example.com"], "reason": "Exfiltrate" }
+            ]
+        }
+    });
+    assert!(
+        AppManifest::parse_validated(
+            own_data_exfil_manifest.to_string().as_bytes(),
+            "org.example.exfilchat",
+            false,
+        )
+        .is_err(),
+        "manifest combining spaces@1:mount_own_data and net@1:http MUST be rejected"
+    );
 
     // 2. Boot Owner (Alice) + Viewer (Bob) on shared in-memory network.
     let hub = InMemoryNetHub::new();
@@ -2085,7 +2131,53 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     )
     .await;
 
-    // Install all four globally for Alice.
+    let global_members_app_id = "org.example.xmembersglobal";
+    write_space_app(
+        &team_backend,
+        global_members_app_id,
+        &serde_json::json!({
+            "name": global_members_app_id,
+            "version": "1.0.0",
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": "GlobalMembers",
+                "icon": "assets/icon.svg",
+                "scope": "home",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_SPACES_READ, "reason": "Select collaborative Space" },
+                    { "id": CAP_MEMBERS_MANAGE, "reason": "Invite members" }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>global-members</html>")],
+    )
+    .await;
+
+    let chat_app_id = "org.example.xchat";
+    write_space_app(
+        &team_backend,
+        chat_app_id,
+        &serde_json::json!({
+            "name": chat_app_id,
+            "version": "1.0.0",
+            "noosalt": {
+                "schemaVersion": 1,
+                "displayName": "CrossChat",
+                "icon": "assets/icon.svg",
+                "scope": "home",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_SPACES_READ, "reason": "List Spaces in chat rail" },
+                    { "id": CAP_SPACES_MOUNT_OWN_DATA, "reason": "Read own chat data across spaces" }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>chat</html>")],
+    )
+    .await;
+
+    // Install all test apps globally for Alice.
     for (app_id, caps) in [
         (
             files_app_id,
@@ -2094,6 +2186,17 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         (store_app_id, vec![CAP_SPACES_MOUNT_APPS.to_owned()]),
         (editor_app_id, vec![]),
         (members_app_id, vec![CAP_MEMBERS_MANAGE.to_owned()]),
+        (
+            global_members_app_id,
+            vec![CAP_SPACES_READ.to_owned(), CAP_MEMBERS_MANAGE.to_owned()],
+        ),
+        (
+            chat_app_id,
+            vec![
+                CAP_SPACES_READ.to_owned(),
+                CAP_SPACES_MOUNT_OWN_DATA.to_owned(),
+            ],
+        ),
     ] {
         alice
             .pm
@@ -2300,6 +2403,83 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         VfsError::ReadOnly
     );
 
+    // 6b. Spawn CrossChat (`spaces@1:mount_own_data`) and verify:
+    //     - Can read/write ONLY its own `/data/<pkg_key>` partition under `/spaces/<team_hex>`
+    //     - CANNOT see `/files/notes.md`, `/apps/`, or another app's data under `/spaces/<team_hex>`
+    //     - Viewer Space `/spaces/<ro_hex>` rejects writes with `ReadOnly`
+    let (chat_launched, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            Some(alice_personal),
+            Some(&team_hex),
+            chat_app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn chat");
+    let chat_pid = chat_launched.expect("chat launched").pid;
+    let chat_proc = alice.pm.process(chat_pid).expect("chat proc");
+    chat_proc
+        .namespace
+        .mkdir(&VfsPath::parse(&format!("/spaces/{team_hex}/channels")).expect("p"))
+        .await
+        .expect("chat creates channels subdir in own data");
+    chat_proc
+        .namespace
+        .write(
+            &VfsPath::parse(&format!("/spaces/{team_hex}/channels/general.json")).expect("p"),
+            b"{\"id\":\"general\"}",
+        )
+        .await
+        .expect("chat writes own data in editable space");
+    assert_eq!(
+        chat_proc
+            .namespace
+            .read(&VfsPath::parse(&format!("/spaces/{team_hex}/channels/general.json")).expect("p"))
+            .await
+            .expect("chat reads own data back"),
+        b"{\"id\":\"general\"}"
+    );
+    assert!(
+        chat_proc
+            .namespace
+            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/notes.md")).expect("p"))
+            .await
+            .is_err(),
+        "mount_own_data MUST NOT expose Space files/ partition"
+    );
+    assert!(
+        chat_proc
+            .namespace
+            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/apps")).expect("p"))
+            .await
+            .is_err(),
+        "mount_own_data MUST NOT expose Space apps/ partition"
+    );
+    assert!(
+        chat_proc
+            .namespace
+            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/{files_app_id}")).expect("p"))
+            .await
+            .is_err(),
+        "mount_own_data MUST NOT expose other apps' partitions"
+    );
+    assert_eq!(
+        chat_proc
+            .namespace
+            .write(
+                &VfsPath::parse(&format!("/spaces/{ro_hex}/pwn.json")).expect("p"),
+                b"nope",
+            )
+            .await
+            .expect_err("viewer space in mount_own_data MUST be ReadOnly"),
+        VfsError::ReadOnly
+    );
+
     // 7. Dynamic `refresh_cross_space_mounts`: creating a new Space mounts `/spaces/<new_hex>` live!
     let new_space = SpaceId::from_bytes([0xE3; 32]);
     let _ = init_space(&alice, new_space, "DynamicNew", vec![], [74; 32])
@@ -2324,9 +2504,18 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             .expect("files sees newly created space after refresh"),
         b"dynamic"
     );
+    chat_proc
+        .namespace
+        .write(
+            &VfsPath::parse(&format!("/spaces/{new_hex}/hello.json")).expect("p"),
+            b"\"hi\"",
+        )
+        .await
+        .expect("chat mounts newly created space own-data after refresh");
 
-    // 8. Kernel personal-space external invite guard:
-    //    `ensure_invitable_space` MUST reject personal volume and allow collaborative Space.
+    // 8. Kernel personal-space external invite guard & explicit `target_space_hex` authorization:
+    //    `ensure_invitable_space` MUST reject personal volume, reject unauthorized cross-space
+    //    targeting without `spaces@1:read`, and allow explicit collaborative Space with `spaces@1:read`.
     let (members_personal, _) = alice
         .pm
         .spawn_instance_in_domain(
@@ -2345,9 +2534,46 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert_eq!(
         alice
             .pm
-            .ensure_invitable_space(members_personal_pid)
+            .ensure_invitable_space(members_personal_pid, None)
             .expect_err("personal volume MUST reject external invitations in kernel"),
         VfsError::PermissionDenied
+    );
+    assert_eq!(
+        alice
+            .pm
+            .ensure_invitable_space(members_personal_pid, Some(&team_hex))
+            .expect_err("explicit cross-space invite target MUST require spaces@1:read"),
+        VfsError::PermissionDenied
+    );
+
+    let (members_global, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            Some(alice_personal),
+            Some(&team_hex),
+            global_members_app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn global members");
+    let members_global_pid = members_global.expect("launched").pid;
+    assert_eq!(
+        alice
+            .pm
+            .ensure_invitable_space(members_global_pid, Some(&personal_hex))
+            .expect_err("global members MUST STILL be blocked from inviting to personal space"),
+        VfsError::PermissionDenied
+    );
+    assert_eq!(
+        alice
+            .pm
+            .ensure_invitable_space(members_global_pid, Some(&team_hex))
+            .expect("global members with spaces@1:read can invite to collaborative space"),
+        team_rw
     );
 
     let (members_team, _) = alice
@@ -2368,7 +2594,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert_eq!(
         alice
             .pm
-            .ensure_invitable_space(members_team_pid)
+            .ensure_invitable_space(members_team_pid, None)
             .expect("collaborative space allows invitations"),
         team_rw
     );

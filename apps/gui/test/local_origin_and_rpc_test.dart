@@ -572,6 +572,7 @@ class _RpcTestGateway implements ClientGateway {
     required String dirSubpath,
     required String fileName,
     required List<int> data,
+    String? targetSpaceHex,
   }) async {
     final path = '/space/$fileName';
     files[path] = Uint8List.fromList(data);
@@ -593,6 +594,7 @@ class _RpcTestGateway implements ClientGateway {
     required String dirSubpath,
     required String fileName,
     BigInt? totalSize,
+    String? targetSpaceHex,
   }) async {
     final sessionId = 'saveas_${_srvSeq++}';
     _saveAsSessions[sessionId] = (fileName: fileName, buffer: <int>[]);

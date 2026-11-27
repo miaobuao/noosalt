@@ -380,12 +380,14 @@ Future<OpenTargetDto> sysCommitSaveAs({
   required String dirSubpath,
   required String fileName,
   required List<int> data,
+  String? targetSpaceHex,
 }) => GuiBridgeLib.instance.api.crateApiSysCommitSaveAs(
   nodeId: nodeId,
   callerPid: callerPid,
   dirSubpath: dirSubpath,
   fileName: fileName,
   data: data,
+  targetSpaceHex: targetSpaceHex,
 );
 
 Future<SaveAsStreamSessionDto> sysBeginSaveAs({
@@ -394,12 +396,14 @@ Future<SaveAsStreamSessionDto> sysBeginSaveAs({
   required String dirSubpath,
   required String fileName,
   BigInt? totalSize,
+  String? targetSpaceHex,
 }) => GuiBridgeLib.instance.api.crateApiSysBeginSaveAs(
   nodeId: nodeId,
   callerPid: callerPid,
   dirSubpath: dirSubpath,
   fileName: fileName,
   totalSize: totalSize,
+  targetSpaceHex: targetSpaceHex,
 );
 
 Future<VfsWriteChunkAckDto> sysWriteSaveAsChunk({
@@ -898,7 +902,12 @@ Future<void> shellReset({required BigInt nodeId, required BigInt pid}) =>
 Future<List<MemberDto>> membersList({
   required BigInt nodeId,
   required BigInt pid,
-}) => GuiBridgeLib.instance.api.crateApiMembersList(nodeId: nodeId, pid: pid);
+  String? spaceHex,
+}) => GuiBridgeLib.instance.api.crateApiMembersList(
+  nodeId: nodeId,
+  pid: pid,
+  spaceHex: spaceHex,
+);
 
 Future<InvitationCreatedDto> membersCreateInvitation({
   required BigInt nodeId,
@@ -906,30 +915,36 @@ Future<InvitationCreatedDto> membersCreateInvitation({
   required GrantableRoleDto role,
   required GrantAudienceSpecDto audience,
   BigInt? expiresAtUnixSecs,
+  String? spaceHex,
 }) => GuiBridgeLib.instance.api.crateApiMembersCreateInvitation(
   nodeId: nodeId,
   pid: pid,
   role: role,
   audience: audience,
   expiresAtUnixSecs: expiresAtUnixSecs,
+  spaceHex: spaceHex,
 );
 
 Future<List<SpaceGrantDto>> membersListGrants({
   required BigInt nodeId,
   required BigInt pid,
+  String? spaceHex,
 }) => GuiBridgeLib.instance.api.crateApiMembersListGrants(
   nodeId: nodeId,
   pid: pid,
+  spaceHex: spaceHex,
 );
 
 Future<ManagementActionResultDto> membersRevokeGrant({
   required BigInt nodeId,
   required BigInt pid,
   required String grantIdHex,
+  String? spaceHex,
 }) => GuiBridgeLib.instance.api.crateApiMembersRevokeGrant(
   nodeId: nodeId,
   pid: pid,
   grantIdHex: grantIdHex,
+  spaceHex: spaceHex,
 );
 
 Future<AccountsWorkspaceDto> openAccountsWorkspace({

@@ -35,6 +35,7 @@ pub const CAP_COMPOSITOR: &str = "com.noosalt.compositor@1";
 pub const CAP_SPACES_READ: &str = "com.noosalt.spaces@1:read";
 pub const CAP_SPACES_MOUNT_FILES: &str = "com.noosalt.spaces@1:mount_files";
 pub const CAP_SPACES_MOUNT_APPS: &str = "com.noosalt.spaces@1:mount_apps";
+pub const CAP_SPACES_MOUNT_OWN_DATA: &str = "com.noosalt.spaces@1:mount_own_data";
 pub const CAP_PKG_READ: &str = "com.noosalt.pkg@1:read";
 pub const CAP_PKG_MANAGE: &str = "com.noosalt.pkg@1:manage";
 pub const CAP_BINDINGS_MANAGE: &str = "com.noosalt.bindings@1";
@@ -169,6 +170,7 @@ pub fn capability_tier(id: &str) -> Option<CapabilityTier> {
         | CAP_SPACES_READ
         | CAP_SPACES_MOUNT_FILES
         | CAP_SPACES_MOUNT_APPS
+        | CAP_SPACES_MOUNT_OWN_DATA
         | CAP_ACTIONS_INVOKE
         | CAP_HOST_SETTINGS_READ
         | CAP_HOST_SETTINGS_WRITE
@@ -180,17 +182,33 @@ pub fn capability_tier(id: &str) -> Option<CapabilityTier> {
 
 /// Enforces hard capability mutual-exclusion invariants shared across manifest validation
 /// and runtime process creation:
-/// - `spaces@1:mount_files` (cross-space plaintext files) MUST NEVER coexist with `net@1:http`.
-/// - `spaces@1:mount_files` MUST NEVER coexist with `spaces@1:mount_apps` (distinct `/spaces/*` roots).
+/// - `spaces@1:mount_files` and `spaces@1:mount_own_data` MUST NEVER coexist with `net@1:http`.
+/// - `spaces@1:mount_files`, `spaces@1:mount_apps`, and `spaces@1:mount_own_data` are pairwise
+///   mutually exclusive (each exclusively owns the `/spaces/*` mount root).
 pub fn validate_capability_mutual_exclusion(cap_ids: &BTreeSet<String>) -> Result<(), VfsError> {
     if cap_ids.contains(CAP_SPACES_MOUNT_FILES) && cap_ids.contains(CAP_NET_HTTP) {
         return Err(VfsError::InvalidInput(format!(
             "cannot combine '{CAP_SPACES_MOUNT_FILES}' with '{CAP_NET_HTTP}'"
         )));
     }
-    if cap_ids.contains(CAP_SPACES_MOUNT_FILES) && cap_ids.contains(CAP_SPACES_MOUNT_APPS) {
+    if cap_ids.contains(CAP_SPACES_MOUNT_OWN_DATA) && cap_ids.contains(CAP_NET_HTTP) {
         return Err(VfsError::InvalidInput(format!(
-            "cannot combine '{CAP_SPACES_MOUNT_FILES}' with '{CAP_SPACES_MOUNT_APPS}'"
+            "cannot combine '{CAP_SPACES_MOUNT_OWN_DATA}' with '{CAP_NET_HTTP}'"
+        )));
+    }
+    let mount_roots = [
+        CAP_SPACES_MOUNT_FILES,
+        CAP_SPACES_MOUNT_APPS,
+        CAP_SPACES_MOUNT_OWN_DATA,
+    ];
+    let present: Vec<&str> = mount_roots
+        .into_iter()
+        .filter(|cap| cap_ids.contains(*cap))
+        .collect();
+    if present.len() > 1 {
+        return Err(VfsError::InvalidInput(format!(
+            "cannot combine '{}' with '{}'",
+            present[0], present[1]
         )));
     }
     Ok(())

@@ -2222,6 +2222,12 @@ abstract class AppLocalizations {
   /// **'Open trusted host dialogs for spaces, devices, and accounts'**
   String get capHostSecurityAction;
 
+  /// No description provided for @capSpacesMountOwnData.
+  ///
+  /// In en, this message translates to:
+  /// **'Access this app\'s own data across your Spaces (offline only)'**
+  String get capSpacesMountOwnData;
+
   /// No description provided for @httpHostApprovalTitle.
   ///
   /// In en, this message translates to:
