@@ -1486,3 +1486,100 @@ test("streamUploadAttachment extracts imageMeta from PNG bytes and chatStore per
   });
   assert.equal(loaded[0].content.attachments[1].imageMeta, undefined);
 });
+
+test("lazy default channel materialization uses localized title once and never overwrites existing metadata", async () => {
+  const alice = "aa".repeat(32);
+  const spaceHex = "22".repeat(32);
+  const vfs = createMemoryChatVfs(alice);
+  const domainsConn = {
+    serviceId: "com.noosalt.domains@1",
+    connectionId: "dom-locale",
+    onEvent: () => () => {},
+    close: async () => {},
+    async call(method) {
+      if (method === "listChildren") return { domains: [] };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const members = [{ userHex: alice, role: "Owner" }];
+
+  // First writable load in Chinese materializes meta.json with localized title
+  const zhInitial = await listAllConversations({
+    vfs,
+    domainsConn,
+    spaceHex,
+    canWriteSpace: true,
+    members,
+    defaultChannelTitle: "综合",
+  });
+  assert.equal(zhInitial.length, 1);
+  assert.equal(zhInitial[0].conversationId, "channel:general");
+  assert.equal(zhInitial[0].title, "#综合");
+
+  // Subsequent load in English keeps the already materialized channel title
+  const enReload = await listAllConversations({
+    vfs,
+    domainsConn,
+    spaceHex,
+    canWriteSpace: true,
+    members,
+    defaultChannelTitle: "#general",
+  });
+  assert.equal(enReload.length, 1);
+  assert.equal(enReload[0].conversationId, "channel:general");
+  assert.equal(enReload[0].title, "#综合");
+
+  // Non-NotFound read error must not overwrite existing meta.json
+  let writeCount = 0;
+  const guardedVfs = {
+    ...vfs,
+    async readText(path) {
+      if (path.endsWith("/general/meta.json")) {
+        throw new Error("PermissionDenied: transient read failure");
+      }
+      return vfs.readText(path);
+    },
+    async writeText(path, text) {
+      writeCount += 1;
+      return vfs.writeText(path, text);
+    },
+  };
+  await listAllConversations({
+    vfs: guardedVfs,
+    domainsConn,
+    spaceHex,
+    canWriteSpace: true,
+    members,
+    defaultChannelTitle: "#general",
+  });
+  assert.equal(writeCount, 0);
+  const storedMeta = JSON.parse(await vfs.readText("/data/channels/general/meta.json"));
+  assert.equal(storedMeta.title, "#综合");
+});
+
+test("resolveConversationDisplayTitle formats unnamed DM peers with custom peer formatter", () => {
+  const selfHex = "aa".repeat(32);
+  const peerHex = "b1c2d3" + "00".repeat(29);
+  const dm = {
+    conversationId: "priv:1",
+    kind: "Dm",
+    domainHex: "cc".repeat(32),
+    parentSpaceHex: "11".repeat(32),
+    rootPath: "/domains/cc",
+    title: "Direct Message",
+    participantUserHexes: [selfHex, peerHex],
+    createdAtMs: 100,
+    parentAccessBlocked: false,
+    removedParticipantHexes: [],
+  };
+  assert.equal(
+    resolveConversationDisplayTitle(
+      dm,
+      selfHex,
+      "Direct Message",
+      "Private Group",
+      (hex) => `Alice · ${hex.slice(0, 6)}`,
+    ),
+    "Alice · b1c2d3",
+  );
+});

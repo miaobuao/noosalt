@@ -158,6 +158,10 @@ impl From<model::SpaceInfo> for SpaceSummaryDto {
 pub struct MemberDto {
     pub user_hex: String,
     pub role: MemberRoleDto,
+    pub display_name: Option<String>,
+    pub profile_name: Option<String>,
+    pub local_alias: Option<String>,
+    pub has_space_override: bool,
 }
 
 impl From<model::MemberInfo> for MemberDto {
@@ -165,6 +169,27 @@ impl From<model::MemberInfo> for MemberDto {
         Self {
             user_hex: v.user_hex,
             role: v.role.into(),
+            display_name: v.display_name,
+            profile_name: v.profile_name,
+            local_alias: v.local_alias,
+            has_space_override: v.has_space_override,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelfProfileDto {
+    pub default_display_name: Option<String>,
+    pub space_display_name: Option<String>,
+    pub has_space_override: bool,
+}
+
+impl From<model::SelfProfileInfo> for SelfProfileDto {
+    fn from(v: model::SelfProfileInfo) -> Self {
+        Self {
+            default_display_name: v.default_display_name,
+            space_display_name: v.space_display_name,
+            has_space_override: v.has_space_override,
         }
     }
 }

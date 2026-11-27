@@ -1536,6 +1536,28 @@ impl ProcessManager {
         Ok(to_kill)
     }
 
+    pub fn kill_processes_for_space(&self, space: SpaceId) -> Result<Vec<u64>, VfsError> {
+        let domain = space.default_domain();
+        let pids: Vec<u64> = {
+            let map = self
+                .processes
+                .read()
+                .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+            map.values()
+                .filter(|p| {
+                    p.app_id != PKG_WORKBENCH
+                        && (p.space == Some(space) || p.context_domain == domain)
+                })
+                .map(|p| p.pid)
+                .collect()
+        };
+        let mut killed = Vec::new();
+        for pid in pids {
+            killed.extend(self.kill_process(pid)?);
+        }
+        Ok(killed)
+    }
+
     pub fn list_processes(&self, space: SpaceId) -> Result<Vec<ProcessSummary>, VfsError> {
         let map = self
             .processes
@@ -3780,6 +3802,17 @@ impl ProcessManager {
     pub fn ensure_members_manage(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_capability(CAP_MEMBERS_MANAGE) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(proc_ref)
+    }
+
+    /// Guard for mutating user-global Personal Space identity data (default profile, private aliases):
+    /// requires BOTH `CAP_MEMBERS_MANAGE` and `DomainKind::Home` (`home`-scoped process) so
+    /// Space-scoped third-party apps cannot tamper with cross-Space identity state.
+    pub fn ensure_personal_members_manage(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let proc_ref = self.ensure_members_manage(pid)?;
+        if proc_ref.domain_kind != DomainKind::Home {
             return Err(VfsError::PermissionDenied);
         }
         Ok(proc_ref)

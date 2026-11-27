@@ -2,6 +2,7 @@ import type { MemberRole } from "@noosalt/sdk";
 
 export const chatEn = {
   title: "Chat",
+  defaultChannelTitle: "#general",
   channelsSection: "Channels",
   dmsSection: "Direct Messages",
   groupsSection: "Private Groups",

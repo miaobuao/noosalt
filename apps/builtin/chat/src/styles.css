@@ -828,9 +828,47 @@
 }
 
 .msg-author {
-  font-family: var(--ui-font-mono);
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
   font-weight: 600;
   color: var(--ui-ink);
+}
+
+.msg-author-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg-author-fp {
+  flex-shrink: 0;
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--ui-muted);
+}
+
+.modal-member-identity {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.modal-member-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--ui-ink);
+}
+
+.modal-member-fp {
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  color: var(--ui-muted);
 }
 
 .msg-bubble {

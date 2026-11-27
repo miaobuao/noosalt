@@ -28,6 +28,7 @@ import {
 import {
   SRV_DOMAINS,
   SRV_PUBSUB,
+  formatMemberDisplayParts,
   noosalt,
   type DomainsServiceConnection,
   type MemberInfo,
@@ -349,11 +350,24 @@ export function App() {
     };
   });
 
+  const membersByHex = createMemo(() => {
+    const map = new Map<string, MemberInfo>();
+    for (const m of members()) {
+      map.set(String(m.userHex || "").trim().toLowerCase(), m);
+    }
+    return map;
+  });
+
+  function memberDisplay(userHex: string) {
+    const key = String(userHex || "").trim().toLowerCase();
+    return formatMemberDisplayParts(key, membersByHex().get(key));
+  }
+
   function formatMessageSenderMeta(msg: ConversationMessage): string {
     const isSelf =
       Boolean(selfHex()) &&
       msg.authorUserHex.trim().toLowerCase() === selfHex();
-    const who = isSelf ? dict().you : shortHex(msg.authorUserHex);
+    const who = isSelf ? dict().you : memberDisplay(msg.authorUserHex).fullLabel;
     const time = formatMessageTime(msg.sentAtMs);
     return time ? `${who} · ${time}` : who;
   }
@@ -577,6 +591,7 @@ export function App() {
       selfHex(),
       d.directMessageFallback,
       d.privateGroupFallback,
+      (peerHex) => memberDisplay(peerHex).fullLabel,
     );
   }
 
@@ -776,6 +791,7 @@ export function App() {
         canWriteSpace: canWriteActiveSpace(),
         members: safeMembers,
         channelsRoot: activeChannelsRoot(),
+        defaultChannelTitle: dict().defaultChannelTitle,
       });
       if (disposed) return;
       setConversations(items);
@@ -1579,7 +1595,7 @@ export function App() {
     const users = activeTypingUsers();
     if (users.length === 0) return "";
     if (users.length === 1) {
-      return dict().typingOne(shortHex(users[0] || ""));
+      return dict().typingOne(memberDisplay(users[0] || "").fullLabel);
     }
     return dict().typingMany;
   }
@@ -2125,9 +2141,24 @@ export function App() {
                           <Show when={!isGrouped()}>
                             <div class="msg-meta">
                               <Show when={!isOwn()}>
-                                <span class="msg-author">
-                                  {shortHex(msg.authorUserHex)}
-                                </span>
+                                {(() => {
+                                  const parts = () => memberDisplay(msg.authorUserHex);
+                                  return (
+                                    <span class="msg-author" title={msg.authorUserHex}>
+                                      <Show
+                                        when={parts().name}
+                                        fallback={
+                                          <span class="ns-mono">{parts().fingerprint}</span>
+                                        }
+                                      >
+                                        <bdi class="msg-author-name">{parts().name}</bdi>
+                                        <span class="msg-author-fp ns-mono">
+                                          · {parts().fingerprint}
+                                        </span>
+                                      </Show>
+                                    </span>
+                                  );
+                                })()}
                               </Show>
                               <span>{formatMessageTime(msg.sentAtMs)}</span>
                             </div>
@@ -2949,7 +2980,19 @@ export function App() {
                           openOrCreateDm(m.userHex).catch(() => {});
                         }}
                       >
-                        <span class="ns-mono">{shortHex(m.userHex)}</span>
+                        <span class="modal-member-identity">
+                          <Show
+                            when={memberDisplay(m.userHex).name}
+                            fallback={<span class="ns-mono">{shortHex(m.userHex)}</span>}
+                          >
+                            <span class="modal-member-name">
+                              {memberDisplay(m.userHex).name}
+                            </span>
+                            <span class="modal-member-fp ns-mono">
+                              · {memberDisplay(m.userHex).fingerprint}
+                            </span>
+                          </Show>
+                        </span>
                         <span class="ns-pill">
                           {dict().roleLabels[m.role] || m.role}
                         </span>
@@ -3017,7 +3060,19 @@ export function App() {
                             class={`modal-member-row${isSelected() ? " selected" : ""}`}
                             onClick={() => toggleGroupPeer(m.userHex)}
                           >
-                            <span class="ns-mono">{shortHex(m.userHex)}</span>
+                            <span class="modal-member-identity">
+                          <Show
+                            when={memberDisplay(m.userHex).name}
+                            fallback={<span class="ns-mono">{shortHex(m.userHex)}</span>}
+                          >
+                            <span class="modal-member-name">
+                              {memberDisplay(m.userHex).name}
+                            </span>
+                            <span class="modal-member-fp ns-mono">
+                              · {memberDisplay(m.userHex).fingerprint}
+                            </span>
+                          </Show>
+                        </span>
                             <span class="ns-pill">
                               {dict().roleLabels[m.role] || m.role}
                             </span>

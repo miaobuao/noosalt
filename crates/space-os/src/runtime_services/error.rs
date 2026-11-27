@@ -85,6 +85,7 @@ impl ClientError {
             RecoveryError::UnsupportedRecoveryCardType => ClientErrorCode::UnsupportedCardType,
             RecoveryError::WeakRecoveryPassword
             | RecoveryError::HintTooLong
+            | RecoveryError::DisplayNameTooLong
             | RecoveryError::InvalidRecoveryCard
             | RecoveryError::InvalidWordCount
             | RecoveryError::InvalidMnemonic

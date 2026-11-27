@@ -264,23 +264,36 @@ function parseLogEventToMessage(
   }
 }
 
+function normalizeDefaultChannelTitle(raw?: string): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "#general";
+  return trimmed.startsWith("#") ? trimmed : `#${trimmed}`;
+}
+
 async function ensureGeneralChannel(
   vfs: ChatVfs,
   canWriteSpace: boolean,
   channelsRoot = SPACE_CHANNELS_ROOT,
+  defaultChannelTitle?: string,
 ): Promise<void> {
   if (!canWriteSpace) return;
   await ensureDir(vfs, channelsRoot);
   const genDir = `${channelsRoot}/general`;
   await ensureDir(vfs, genDir);
+  let shouldWriteMeta = false;
   try {
     await vfs.readText(`${genDir}/meta.json`);
-  } catch {
+  } catch (err) {
+    if (isNotFoundError(err)) {
+      shouldWriteMeta = true;
+    }
+  }
+  if (shouldWriteMeta) {
     const meta: ChannelMetaV1 = {
       schema_version: 1,
       conversationId: "channel:general",
       kind: "SpaceChannel",
-      title: "#general",
+      title: normalizeDefaultChannelTitle(defaultChannelTitle),
       createdAtMs: Date.now(),
     };
     await vfs.writeText(`${genDir}/meta.json`, JSON.stringify(meta)).catch(() => {});
@@ -295,10 +308,11 @@ export async function listAllConversations(params: {
   canWriteSpace: boolean;
   members: MemberInfo[];
   channelsRoot?: string;
+  defaultChannelTitle?: string;
 }): Promise<ConversationSummary[]> {
-  const { vfs, domainsConn, spaceHex, canWriteSpace, members } = params;
+  const { vfs, domainsConn, spaceHex, canWriteSpace, members, defaultChannelTitle } = params;
   const channelsRoot = params.channelsRoot ?? SPACE_CHANNELS_ROOT;
-  await ensureGeneralChannel(vfs, canWriteSpace, channelsRoot);
+  await ensureGeneralChannel(vfs, canWriteSpace, channelsRoot, defaultChannelTitle);
 
   const memberHexes = members.map((m) => m.userHex.trim().toLowerCase());
   const out: ConversationSummary[] = [];

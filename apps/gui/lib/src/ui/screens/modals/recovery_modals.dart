@@ -81,6 +81,7 @@ final class _ExportPreparedPhase extends _HandoverPhase {
 
 class _RecoveryCardHandoverModalState
     extends State<_RecoveryCardHandoverModal> {
+  final TextEditingController _displayNameController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
   final TextEditingController _confirmController = TextEditingController();
   final TextEditingController _hintController = TextEditingController();
@@ -101,6 +102,10 @@ class _RecoveryCardHandoverModalState
   @override
   void initState() {
     super.initState();
+    final initialLabel = widget.controller.activeAccount?.label?.trim() ?? '';
+    if (initialLabel.isNotEmpty) {
+      _displayNameController.text = initialLabel;
+    }
     _passwordController.addListener(_onFormChanged);
     _confirmController.addListener(_onFormChanged);
   }
@@ -121,6 +126,7 @@ class _RecoveryCardHandoverModalState
     }
     _passwordController.removeListener(_onFormChanged);
     _confirmController.removeListener(_onFormChanged);
+    _displayNameController.dispose();
     _passwordController.dispose();
     _confirmController.dispose();
     _hintController.dispose();
@@ -143,10 +149,12 @@ class _RecoveryCardHandoverModalState
       _phase = const _SetupPasswordPhase(generating: true);
       _localError = null;
     });
+    final displayNameText = _displayNameController.text.trim();
     final hintText = _hintController.text.trim();
     final prepared = await widget.controller.prepareEncryptedRecoveryCard(
       password: password,
       hint: hintText.isEmpty ? null : hintText,
+      displayName: displayNameText.isEmpty ? null : displayNameText,
     );
     if (!mounted) {
       if (prepared != null) {
@@ -430,6 +438,18 @@ class _RecoveryCardHandoverModalState
                             mainAxisSize: MainAxisSize.min,
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
+                              TextField(
+                                key: const ValueKey('setup_display_name_field'),
+                                controller: _displayNameController,
+                                enabled: !generating,
+                                maxLength: 64,
+                                textInputAction: TextInputAction.next,
+                                decoration: InputDecoration(
+                                  labelText: l10n.identityDisplayNameLabel,
+                                  helperText: l10n.identityDisplayNameHelper,
+                                ),
+                              ),
+                              const SizedBox(height: 12),
                               TextField(
                                 key: const ValueKey(
                                   'setup_recovery_password_field',
