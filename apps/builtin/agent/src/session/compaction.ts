@@ -455,6 +455,23 @@ export interface CompactionOutput {
   usage: Usage;
 }
 
+export type CompactionErrorCode =
+  | "no_content"
+  | "aborted"
+  | "llm_failed"
+  | "output_cap"
+  | "empty_summary";
+
+export class CompactionError extends Error {
+  readonly code: CompactionErrorCode;
+
+  constructor(code: CompactionErrorCode, message: string) {
+    super(message);
+    this.name = "CompactionError";
+    this.code = code;
+  }
+}
+
 export async function runCompaction(
   preparation: CompactionPreparation,
   model: Model<Api>,
@@ -467,7 +484,10 @@ export async function runCompaction(
     edits,
   );
   if (!conversationText.trim()) {
-    throw new Error("No conversation content available to compact.");
+    throw new CompactionError(
+      "no_content",
+      "No conversation content available to compact.",
+    );
   }
 
   let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
@@ -503,16 +523,29 @@ export async function runCompaction(
     options.signal,
   );
 
-  if (response.stopReason === "aborted") throw new Error("Compaction aborted");
+  if (response.stopReason === "aborted") {
+    throw new CompactionError("aborted", "Compaction aborted");
+  }
   if (response.stopReason === "error") {
-    throw new Error(response.errorMessage || "Compaction LLM call failed");
+    throw new CompactionError(
+      "llm_failed",
+      response.errorMessage || "Compaction LLM call failed",
+    );
   }
   if (response.stopReason === "length") {
-    throw new Error("Compaction failed: summary generation hit the output token cap.");
+    throw new CompactionError(
+      "output_cap",
+      "Compaction failed: summary generation hit the output token cap.",
+    );
   }
 
   const baseSummary = contentText(response.content, "").trim();
-  if (!baseSummary) throw new Error("Compaction produced an empty summary.");
+  if (!baseSummary) {
+    throw new CompactionError(
+      "empty_summary",
+      "Compaction produced an empty summary.",
+    );
+  }
 
   const fileOpsBlock = formatFileOperations(
     preparation.fileDetails.readFiles,

@@ -102,6 +102,10 @@ export const markdownEn = {
   prefsSourceLineNumbers: "Line Numbers in Code Mode",
   copyHash: "Copy version hash",
   copiedHash: "Copied",
+  loadFailed: "Unable to open document.",
+  saveFailed: "Unable to save document.",
+  statusBarAriaLabel: "Markdown status",
+  formatToolbarAriaLabel: "Markdown formatting",
 };
 
 export type MarkdownDict = typeof markdownEn;

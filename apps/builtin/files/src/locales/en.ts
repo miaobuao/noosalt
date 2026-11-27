@@ -130,6 +130,15 @@ export const filesEn = {
   noHandlerBody: (mime?: string | null) =>
     `No installed app handles "${mime || "unknown"}" files. Install a compatible app from the App Store.`,
   opFailed: "Operation failed",
+  transferInvalidPath: "Invalid source or destination path.",
+  transferVolumeRoot: "Cannot copy or move a Space volume root.",
+  transferInvalidName: "Invalid destination name.",
+  transferIntoSelf: "Cannot copy or move an item into itself.",
+  transferAlreadyExists: (name: string) => `Destination already exists: ${name}`,
+  transferUnresolvedConflict:
+    "Resolve file conflicts before moving this file across Spaces so sibling versions are not lost.",
+  transferPartialMove: (detail: string) =>
+    `Copied to destination, but could not remove all source items (${detail}).`,
   folderAccessLabel: "Edit permission",
   policyEditors: "All members (default)",
   policyAuthor: "Author only",

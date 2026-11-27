@@ -1,6 +1,13 @@
 import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
-import { createJsonPrefsStore, getSpaceKernel, type VfsMountInfo } from "@spacekernel/sdk";
-import { useSpaceKernelMeta } from "@spacekernel/sdk-solid";
+import {
+  createJsonPrefsStore,
+  getSpaceKernel,
+  localizeError,
+  localizeSpaceKernelErrorCode,
+  type SpaceKernelErrorCode,
+  type VfsMountInfo,
+} from "@spacekernel/sdk";
+import { useLocale, useSpaceKernelMeta } from "@spacekernel/sdk-solid";
 import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 import {
   extractImageContentsFromAttachments,
@@ -45,7 +52,11 @@ import {
 import { compileWireTranscript } from "../runtime/wireCompiler";
 import { STATIC_SYSTEM_PROMPT } from "../context/workspaceContext";
 import type { ModelsDevCatalogMap } from "../query/queryClient";
-import { estimateContextTokens } from "../session/compaction";
+import { ConfigError } from "../plugins/core/configPlugin";
+import {
+  CompactionError,
+  estimateContextTokens,
+} from "../session/compaction";
 import { resolveAgentLayoutTier } from "../threads/threadUiHelpers";
 import {
   discoverWorkspaceProjectInstructions,
@@ -195,7 +206,37 @@ function slugify(name: string, fallbackHex: string): string {
 export function useAgentState() {
   const api = getSpaceKernel();
   const meta = useSpaceKernelMeta();
+  const locale = useLocale();
   const t = useMessages();
+
+  const formatAgentError = (err: unknown, fallback?: string): string => {
+    const msg = t();
+    if (err instanceof ConfigError) {
+      switch (err.code) {
+        case "no_enabled_providers":
+          return msg.noEnabledProvidersHint;
+        case "provider_not_found":
+          return msg.providerNotFound(err.providerName ?? "");
+        case "provider_no_model":
+          return msg.providerNoModel(err.providerName ?? "");
+      }
+    }
+    if (err instanceof CompactionError) {
+      switch (err.code) {
+        case "no_content":
+          return msg.compactionNoContent;
+        case "aborted":
+          return msg.compactionAborted;
+        case "llm_failed":
+          return msg.compactionLlmFailed;
+        case "output_cap":
+          return msg.compactionOutputCap;
+        case "empty_summary":
+          return msg.compactionEmptySummary;
+      }
+    }
+    return localizeError(err, locale(), fallback);
+  };
 
   const [kernel, setKernel] = createSignal<Kernel | null>(null);
   const [providers, setProviders] = createSignal<LlmProviderProfile[]>([]);
@@ -1043,7 +1084,7 @@ export function useAgentState() {
         liveView: k.require(TOKENS.liveStream).getThreadView(threadId),
       });
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     }
   };
 
@@ -1060,7 +1101,7 @@ export function useAgentState() {
       );
       await openThreadInContext(side.id);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     }
   };
 
@@ -1110,7 +1151,7 @@ export function useAgentState() {
         });
       }
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     }
   };
 
@@ -1161,7 +1202,7 @@ export function useAgentState() {
     try {
       await k.require(TOKENS.threads).delete(id, storage);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     } finally {
       setPendingDeleteIds((prev) => {
         if (!prev.has(id)) return prev;
@@ -1204,7 +1245,7 @@ export function useAgentState() {
       try {
         await k.require(TOKENS.threads).patchMeta(cur.shell.id, { archived: false });
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : String(err));
+        setErrorBanner(formatAgentError(err));
       }
     }
   };
@@ -1242,7 +1283,7 @@ export function useAgentState() {
       }, 5500);
       setUndoToast({ id, action: "delete", shell: thread, previousActiveId, timer });
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     }
   };
 
@@ -1256,7 +1297,7 @@ export function useAgentState() {
         titleSource: "user",
       });
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     }
   };
 
@@ -1267,7 +1308,7 @@ export function useAgentState() {
     try {
       await k.require(TOKENS.threads).patchMeta(thread.id, { pinned: !thread.pinned });
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     }
   };
 
@@ -1293,7 +1334,7 @@ export function useAgentState() {
         });
       }
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     }
   };
 
@@ -1315,7 +1356,7 @@ export function useAgentState() {
       setInfoNotice(t().forkedNotice);
       composerHandle?.focus();
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     }
   };
 
@@ -1327,7 +1368,7 @@ export function useAgentState() {
         .require(TOKENS.permissions)
         .stagePolicyChange(currentThread().id, { runtimeMode: mode }, { immediate: true });
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     }
   };
 
@@ -1346,7 +1387,7 @@ export function useAgentState() {
         .require(TOKENS.permissions)
         .stagePolicyChange(currentThread().id, { interactionMode: mode });
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     }
   };
 
@@ -1366,7 +1407,7 @@ export function useAgentState() {
       await k.require(TOKENS.permissions).resolveRequest(requestId, resolution);
       setPendingRequests(k.require(TOKENS.threads).listPendingRequests());
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     }
   };
 
@@ -1426,9 +1467,7 @@ export function useAgentState() {
         feedApi?.scrollToBottom(true);
       }
     } catch (err) {
-      setErrorBanner(
-        `Compaction failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      setErrorBanner(t().compactionFailed(formatAgentError(err)));
     }
   };
 
@@ -1439,7 +1478,7 @@ export function useAgentState() {
     try {
       await k.require(TOKENS.agentLoop).retryErroredMessage(currentThread().id, failedEventId);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     }
   };
 
@@ -1529,7 +1568,7 @@ export function useAgentState() {
       });
       feedApi?.scrollToBottom(true);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     }
   };
 
@@ -1733,7 +1772,7 @@ export function useAgentState() {
       }
       composerHandle?.focus();
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     } finally {
       insertion?.dispose();
       setIsAttachingFiles(false);
@@ -1756,7 +1795,7 @@ export function useAgentState() {
       await stageAndInsertFiles(payloads, capturedInsertion);
     } catch (err) {
       capturedInsertion?.dispose();
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatAgentError(err));
     }
   };
 
@@ -2088,11 +2127,11 @@ export function useAgentState() {
             return;
           }
           if (code === "cmd.compact.failed") {
-            setErrorBanner(
+            const reason =
               typeof payload.reason === "string" && payload.reason
                 ? payload.reason
-                : message,
-            );
+                : message;
+            setErrorBanner(msg.compactionFailed(reason));
             return;
           }
           if (code === "cmd.stop.aborted") {
@@ -2114,8 +2153,17 @@ export function useAgentState() {
             return;
           }
 
-          if (level === "error") setErrorBanner(message);
-          else showComposerNotice(message, level === "warn" ? "warn" : "info");
+          if (level === "error") {
+            const errCode =
+              typeof payload.errorCode === "string"
+                ? (payload.errorCode as SpaceKernelErrorCode)
+                : null;
+            setErrorBanner(
+              errCode
+                ? localizeSpaceKernelErrorCode(errCode, locale())
+                : message,
+            );
+          } else showComposerNotice(message, level === "warn" ? "warn" : "info");
         }),
         bus.on("agent:message_end", () => {
           setSpeedVersion((v) => v + 1);

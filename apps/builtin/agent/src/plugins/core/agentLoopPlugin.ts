@@ -32,6 +32,7 @@ import type {
   ToolRunContext,
   UserItemSource,
 } from "../../domain/types.ts";
+import { isSpaceKernelError } from "@spacekernel/sdk";
 import type { Plugin } from "../../kernel/kernel.ts";
 import { TOKENS } from "../../kernel/tokens.ts";
 import { STATIC_SYSTEM_PROMPT } from "../../context/workspaceContext.ts";
@@ -1300,6 +1301,9 @@ export const agentLoopPlugin: Plugin = {
               bus.emit("ui:notify", {
                 level: "error",
                 message: err instanceof Error ? err.message : String(err),
+                ...(isSpaceKernelError(err)
+                  ? { data: { errorCode: err.code } }
+                  : {}),
               });
             });
           }

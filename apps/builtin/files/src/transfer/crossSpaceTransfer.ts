@@ -13,6 +13,33 @@ import {
 
 export type TransferMode = "copy" | "move";
 
+export type TransferErrorCode =
+  | "invalid_path"
+  | "volume_root"
+  | "invalid_name"
+  | "into_self"
+  | "already_exists"
+  | "unresolved_conflict"
+  | "partial_move";
+
+export class TransferError extends Error {
+  readonly code: TransferErrorCode;
+  readonly targetName?: string;
+  readonly causeError?: unknown;
+
+  constructor(
+    code: TransferErrorCode,
+    message: string,
+    opts?: { targetName?: string; causeError?: unknown },
+  ) {
+    super(message);
+    this.name = "TransferError";
+    this.code = code;
+    this.targetName = opts?.targetName;
+    this.causeError = opts?.causeError;
+  }
+}
+
 export interface ParsedVolumePath {
   spaceHex: string;
   mountRoot: string;
@@ -202,17 +229,23 @@ export async function transferCrossSpaceEntry(
   const canonicalSource = canonicalizeVfsPath(params.sourcePath);
   const canonicalTargetDir = canonicalizeVfsPath(params.targetDir);
   if (!canonicalSource || !canonicalTargetDir) {
-    throw new Error("Invalid source or destination path.");
+    throw new TransferError(
+      "invalid_path",
+      "Invalid source or destination path.",
+    );
   }
 
   const srcVol = parseVolumePath(canonicalSource);
   if (srcVol && srcVol.relativePath === "/") {
-    throw new Error("Cannot copy or move a Space volume root.");
+    throw new TransferError(
+      "volume_root",
+      "Cannot copy or move a Space volume root.",
+    );
   }
 
   const name = params.targetName !== undefined ? params.targetName.trim() : baseName(canonicalSource);
   if (!isSafeSegment(name)) {
-    throw new Error("Invalid destination name.");
+    throw new TransferError("invalid_name", "Invalid destination name.");
   }
 
   const destinationPath = joinPath(canonicalTargetDir, name);
@@ -220,7 +253,10 @@ export async function transferCrossSpaceEntry(
     destinationPath === canonicalSource ||
     destinationPath.startsWith(`${canonicalSource}/`)
   ) {
-    throw new Error("Cannot copy or move an item into itself.");
+    throw new TransferError(
+      "into_self",
+      "Cannot copy or move an item into itself.",
+    );
   }
 
   if (!params.overwrite) {
@@ -232,7 +268,11 @@ export async function transferCrossSpaceEntry(
       destExists = false;
     }
     if (destExists) {
-      throw new Error(`Destination already exists: ${name}`);
+      throw new TransferError(
+        "already_exists",
+        `Destination already exists: ${name}`,
+        { targetName: name },
+      );
     }
   }
 
@@ -247,7 +287,8 @@ export async function transferCrossSpaceEntry(
     if (srcStat.kind === "File") {
       const tips = await vfs.readTips(canonicalSource, { signal }).catch(() => []);
       if (tips.length > 1) {
-        throw new Error(
+        throw new TransferError(
+          "unresolved_conflict",
           "Resolve file conflicts before moving this file across Spaces so sibling versions are not lost.",
         );
       }
@@ -308,8 +349,10 @@ export async function transferCrossSpaceEntry(
       await removeRecursive(canonicalSource);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      throw new Error(
+      throw new TransferError(
+        "partial_move",
         `Copied to destination, but could not remove all source items (${detail}).`,
+        { causeError: err },
       );
     }
   }

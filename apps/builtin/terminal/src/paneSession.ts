@@ -114,6 +114,7 @@ export interface PaneSessionOptions {
   onKeyEvent?: (ev: KeyboardEvent, paneId: string) => boolean;
   getUnsupportedMessage: () => string;
   getOpenErrorMessage: () => string;
+  formatError?: (err: unknown, fallback: string) => string;
 }
 
 export interface PaneSession {
@@ -210,7 +211,11 @@ export function createPaneSession(options: PaneSessionOptions): PaneSession {
       }
     } catch (err) {
       if (!disposed) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = options.formatError
+          ? options.formatError(err, options.getOpenErrorMessage())
+          : err instanceof Error
+            ? err.message
+            : String(err);
         setStatus((prev) =>
           prev.kind === "ready"
             ? { kind: "ready", ptyId: prev.ptyId, lastWriteError: message }
@@ -265,9 +270,11 @@ export function createPaneSession(options: PaneSessionOptions): PaneSession {
       if (disposed) return;
       const message = isSpaceKernelError(err, "Unsupported")
         ? options.getUnsupportedMessage()
-        : err instanceof Error && err.message
-          ? err.message
-          : options.getOpenErrorMessage();
+        : options.formatError
+          ? options.formatError(err, options.getOpenErrorMessage())
+          : err instanceof Error && err.message
+            ? err.message
+            : options.getOpenErrorMessage();
       setStatus({ kind: "error", message });
     }
   }

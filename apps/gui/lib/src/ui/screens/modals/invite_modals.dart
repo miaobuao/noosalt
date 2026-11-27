@@ -138,8 +138,11 @@ class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
       });
     } catch (e) {
       if (!mounted) return;
+      final l10n = AppLocalizations.of(context)!;
       setState(() {
-        _state = _InviteConfirming(errorMessage: e.toString());
+        _state = _InviteConfirming(
+          errorMessage: localizeClientError(l10n, null, e.toString()),
+        );
       });
     }
   }

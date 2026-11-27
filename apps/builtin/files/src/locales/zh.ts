@@ -131,6 +131,14 @@ export const filesZh: FilesDict = {
   noHandlerBody: (mime?: string | null) =>
     `暂无已安装应用可处理「${mime || "未知类型"}」文件，请先从应用商店安装对应应用。`,
   opFailed: "操作失败",
+  transferInvalidPath: "源路径或目标路径无效。",
+  transferVolumeRoot: "无法复制或移动空间根目录。",
+  transferInvalidName: "目标名称无效。",
+  transferIntoSelf: "无法将项目复制或移动到自身内部。",
+  transferAlreadyExists: (name: string) => `目标位置已存在同名项目：${name}`,
+  transferUnresolvedConflict: "请先解决文件冲突后再跨空间移动，以免丢失并发版本。",
+  transferPartialMove: (detail: string) =>
+    `已复制到目标位置，但部分源项目未能移除（${detail}）。`,
   folderAccessLabel: "编辑权限",
   policyEditors: "所有成员（默认）",
   policyAuthor: "仅创建者本人",

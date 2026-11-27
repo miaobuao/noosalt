@@ -61,6 +61,7 @@ export const membersEn = {
   loadFailed: "Unable to load members.",
   inviteFailed: "Unable to create invitation.",
   revokeFailed: "Unable to revoke invitation.",
+  spacesAriaLabel: "Spaces",
   roles: {
     Owner: "Owner",
     Manager: "Manager",

@@ -20,6 +20,7 @@ import {
 } from "@spacekernel/editor-core";
 import {
   isSpaceKernelError,
+  localizeError,
   spacekernel,
   type FileVersion,
   type OpenTarget,
@@ -418,7 +419,10 @@ export function App() {
           }
         }, 1000);
       } else {
-        setDocState({ kind: "error", message: msg });
+        setDocState({
+          kind: "error",
+          message: localizeError(err, locale(), dict().loadFailed),
+        });
       }
     }
   }
@@ -492,7 +496,7 @@ export function App() {
       } else {
         setBanner({
           kind: "save-error",
-          message: err instanceof Error ? err.message : String(err),
+          message: localizeError(err, locale(), dict().saveFailed),
         });
       }
     } finally {
@@ -1028,7 +1032,7 @@ export function App() {
       <Show when={isEditorVisible()}>
         <footer
           class="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-ui-border bg-ui-surface-low px-2.5 text-[0.7188rem] text-ui-muted select-none"
-          aria-label="Markdown status"
+          aria-label={dict().statusBarAriaLabel}
         >
           <div class="flex min-w-0 items-center gap-1">
             <span class="px-1.5 font-mono whitespace-nowrap tabular-nums">

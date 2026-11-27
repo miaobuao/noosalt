@@ -28,6 +28,32 @@ const MAX_PUBLISH_DIRS = 128;
 const MAX_PUBLISH_DEPTH = 12;
 export const MAX_PUBLISH_TOTAL_BYTES = 64 * 1024 * 1024;
 
+export type PublishPackageErrorCode =
+  | "invalid_space_id"
+  | "same_space"
+  | "invalid_dir_name"
+  | "already_exists"
+  | "size_limit_exceeded"
+  | "depth_limit_exceeded"
+  | "dir_limit_exceeded"
+  | "file_limit_exceeded";
+
+export class PublishPackageError extends Error {
+  readonly code: PublishPackageErrorCode;
+  readonly dirName?: string;
+
+  constructor(
+    code: PublishPackageErrorCode,
+    message: string,
+    opts?: { dirName?: string },
+  ) {
+    super(message);
+    this.name = "PublishPackageError";
+    this.code = code;
+    this.dirName = opts?.dirName;
+  }
+}
+
 export interface SyncedInstalledApp {
   key: string;
   appId: string;
@@ -670,13 +696,22 @@ export async function publishPackageBetweenSpaces(
   const dstHex = input.targetSpaceHex.trim().toLowerCase();
   const dirName = input.sourceDirName.trim().replace(/^\/+|\/+$/g, "");
   if (!isValidSpaceHex(srcHex) || !isValidSpaceHex(dstHex)) {
-    throw new Error("invalid space identifier");
+    throw new PublishPackageError(
+      "invalid_space_id",
+      "invalid space identifier",
+    );
   }
   if (srcHex === dstHex) {
-    throw new Error("source and destination spaces must differ");
+    throw new PublishPackageError(
+      "same_space",
+      "source and destination spaces must differ",
+    );
   }
   if (!SAFE_SEGMENT_RE.test(dirName) || dirName === "." || dirName === "..") {
-    throw new Error("invalid package directory name");
+    throw new PublishPackageError(
+      "invalid_dir_name",
+      "invalid package directory name",
+    );
   }
 
   const maxTotalBytes = Math.max(
@@ -692,7 +727,11 @@ export async function publishPackageBetweenSpaces(
   if (!input.overwrite) {
     const existingTargetEntries = await vfs.readdir(`/spaces/${dstHex}`, opts);
     if (existingTargetEntries.some((e) => e.name === dirName)) {
-      throw new Error(`package '${dirName}' already exists in target space`);
+      throw new PublishPackageError(
+        "already_exists",
+        `package '${dirName}' already exists in target space`,
+        { dirName },
+      );
     }
   }
 
@@ -706,7 +745,10 @@ export async function publishPackageBetweenSpaces(
     sizeHint: number,
   ): Promise<void> {
     if (sizeHint > 0 && bytesCopied + sizeHint > maxTotalBytes) {
-      throw new Error("package total size limit exceeded");
+      throw new PublishPackageError(
+        "size_limit_exceeded",
+        "package total size limit exceeded",
+      );
     }
     const handleId = await vfs.open(srcFile, {
       writable: false,
@@ -731,7 +773,10 @@ export async function publishPackageBetweenSpaces(
         const chunk = await vfs.readRange(handleId, offset, chunkSize, opts);
         if (chunk.data.byteLength > 0) {
           if (bytesCopied + chunk.data.byteLength > maxTotalBytes) {
-            throw new Error("package total size limit exceeded");
+            throw new PublishPackageError(
+              "size_limit_exceeded",
+              "package total size limit exceeded",
+            );
           }
           await vfs.writeChunk(session.sessionId, offset, chunk.data, opts);
           offset += chunk.data.byteLength;
@@ -758,10 +803,16 @@ export async function publishPackageBetweenSpaces(
     depth: number,
   ): Promise<void> {
     if (depth > MAX_PUBLISH_DEPTH) {
-      throw new Error("package directory nesting limit exceeded");
+      throw new PublishPackageError(
+        "depth_limit_exceeded",
+        "package directory nesting limit exceeded",
+      );
     }
     if (dirsCreated >= MAX_PUBLISH_DIRS) {
-      throw new Error("package directory count limit exceeded");
+      throw new PublishPackageError(
+        "dir_limit_exceeded",
+        "package directory count limit exceeded",
+      );
     }
     // Read source directory FIRST so missing/unreadable source never leaves an orphan destination dir.
     const entries = await vfs.readdir(srcDir, opts);
@@ -790,7 +841,10 @@ export async function publishPackageBetweenSpaces(
         await copyDir(nextSrc, nextDst, depth + 1);
       } else if (entry.kind === "File") {
         if (filesCopied >= MAX_PUBLISH_FILES) {
-          throw new Error("package file count limit exceeded");
+          throw new PublishPackageError(
+            "file_limit_exceeded",
+            "package file count limit exceeded",
+          );
         }
         await copyFileStreaming(nextSrc, nextDst, entry.size || 0);
       }

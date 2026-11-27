@@ -322,6 +322,20 @@ export const en = {
   mcpDirectExposeHint: "Off by default (loads on demand via load_tools / codemode to save KV prefix).",
   paletteOpenSideChat: "Open side chat from active thread",
   paletteTogglePlan: "Toggle Plan mode",
+  compactionFailed: (reason: string) => `Compaction failed: ${reason}`,
+  compactionNoContent: "No conversation content available to compact.",
+  compactionAborted: "Compaction aborted.",
+  compactionLlmFailed: "Compaction summary request failed.",
+  compactionOutputCap: "Summary generation hit the output token limit.",
+  compactionEmptySummary: "Compaction produced an empty summary.",
+  providerNotFound: (name: string) => `Provider "${name}" is not enabled or not found.`,
+  providerNoModel: (name: string) => `Provider "${name}" has no configured model.`,
+  assistantRunFailed: "Assistant run failed.",
+  probeFailed: "Connection failed",
+  settingsSectionsAriaLabel: "Agent settings sections",
+  prevPendingApproval: "Previous pending approval",
+  nextPendingApproval: "Next pending approval",
+  toggleChildThreads: "Toggle child threads",
 };
 
 export type AgentMessages = typeof en;

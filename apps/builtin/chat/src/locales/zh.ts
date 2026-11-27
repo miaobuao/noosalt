@@ -144,4 +144,5 @@ export const chatZh: ChatDict = {
   previewUnavailable: "此文件类型暂不支持行内预览。",
   loadFailed: "无法加载会话列表。",
   actionFailed: "操作失败。",
+  spacesAriaLabel: "空间列表",
 };

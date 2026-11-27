@@ -478,7 +478,7 @@ export function ThreadTree(props: ThreadTreeProps) {
                 type="button"
                 tabIndex={-1}
                 class="relative z-10 inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-[4px] border-none bg-transparent p-0 text-ui-muted transition hover:bg-ui-ink/10 hover:text-ui-ink"
-                aria-label="Toggle child threads"
+                aria-label={props.t().toggleChildThreads}
                 aria-expanded={isExpanded()}
                 onClick={(ev) => {
                   ev.stopPropagation();

@@ -59,6 +59,7 @@ export const membersZh: MembersDict = {
   loadFailed: "无法加载成员列表。",
   inviteFailed: "生成邀请失败。",
   revokeFailed: "撤销邀请失败。",
+  spacesAriaLabel: "空间列表",
   roles: {
     Owner: "所有者",
     Manager: "管理员",

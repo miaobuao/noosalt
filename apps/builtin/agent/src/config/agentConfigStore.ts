@@ -6,7 +6,7 @@
  * Uses `vfs.readTips` + `vfs.mergeWrite` for deterministic multi-device merge
  * (last-writer-wins per record id by `updatedAtMs` + tombstone preservation).
  */
-import type { SpaceKernelApi } from "@spacekernel/sdk";
+import { isSpaceKernelError, type SpaceKernelApi, type SpaceKernelErrorCode } from "@spacekernel/sdk";
 import { readMergedSpaceFile, writeMergedSpaceFile } from "../storage/spaceSyncedFile.ts";
 
 export type LlmApiKind =
@@ -617,6 +617,7 @@ export type ProviderProbeResult =
       ok: false;
       latencyMs: number;
       error: string;
+      errorCode?: SpaceKernelErrorCode;
     };
 
 export function buildProviderAuthHeaders(
@@ -725,6 +726,7 @@ export async function probeProviderModels(
       ok: false,
       latencyMs: Math.max(1, Math.round(performance.now() - started)),
       error: err instanceof Error ? err.message : String(err),
+      ...(isSpaceKernelError(err) ? { errorCode: err.code } : {}),
     };
   }
 }

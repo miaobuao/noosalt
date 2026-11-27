@@ -129,6 +129,7 @@ export interface RunUploadBatchParams {
   resolveConflict: (info: UploadConflictInfo) => Promise<ConflictResolution>;
   onProgress: (patch: UploadBatchPatch) => void;
   onShouldRefresh?: () => void;
+  formatError?: (err: unknown) => string;
   vfs?: UploadVfsAdapter;
 }
 
@@ -314,7 +315,10 @@ export async function runUploadBatch(
     resolveConflict,
     onProgress,
     onShouldRefresh,
+    formatError,
   } = params;
+  const toErrorMessage = (err: unknown): string =>
+    formatError ? formatError(err) : err instanceof Error ? err.message : String(err);
   const vfs: UploadVfsAdapter = params.vfs ?? spacekernel.vfs;
 
   const orderedDirs = collectOrderedDirectories(params.directories, files);
@@ -524,14 +528,11 @@ export async function runUploadBatch(
           return false;
         } catch (statErr) {
           if (isCancelledError(statErr, signal)) throw statErr;
-          const msg =
-            statErr instanceof Error ? statErr.message : String(statErr);
-          failDirTask(relDir, msg);
+          failDirTask(relDir, toErrorMessage(statErr));
           return false;
         }
       }
-      const msg = err instanceof Error ? err.message : String(err);
-      failDirTask(relDir, msg);
+      failDirTask(relDir, toErrorMessage(err));
       return false;
     }
   };
@@ -703,7 +704,7 @@ export async function runUploadBatch(
           markRemainingCancelled();
           return "cancelled";
         }
-        const message = err instanceof Error ? err.message : String(err);
+        const message = toErrorMessage(err);
         failedFiles++;
         committedHandledBytes += itemSize;
         updateTaskById(taskId, { status: "failed", percent: 100, error: message });
@@ -723,7 +724,7 @@ export async function runUploadBatch(
     }
     errors.push({
       path: "",
-      message: err instanceof Error ? err.message : String(err),
+      message: toErrorMessage(err),
     });
     triggerRefresh(true);
     emitProgress({ phase: "error", currentName: "" });

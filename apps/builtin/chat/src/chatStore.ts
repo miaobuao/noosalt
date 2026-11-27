@@ -3,12 +3,13 @@ import {
   type BoardBackground,
 } from "@spacekernel/board";
 import { sanitizeImageMeta } from "@spacekernel/media-viewer";
-import type {
-  CallOptions,
-  DomainsServiceConnection,
-  MemberInfo,
-  SpaceKernelApi,
-  VfsLogEvent,
+import {
+  SpaceKernelError,
+  type CallOptions,
+  type DomainsServiceConnection,
+  type MemberInfo,
+  type SpaceKernelApi,
+  type VfsLogEvent,
 } from "@spacekernel/sdk";
 import { sanitizeAudioMeta } from "./audioCodec.ts";
 import {
@@ -628,7 +629,7 @@ export async function appendConversationMessage(
     const shardDir = boardShardDir(root, sentAtMs);
     const bundleDir = boardBundlePath(root, sentAtMs, boardId);
     if (!bundleDir) {
-      throw new Error("Invalid board bundle path");
+      throw new SpaceKernelError("InvalidInput", "Invalid board bundle path");
     }
     await ensureDir(vfs, `${root}/boards`);
     await ensureDir(vfs, shardDir);
@@ -922,7 +923,7 @@ export async function upsertConversationReaction(
     targetMessageId,
   );
   if (!reaction || !targetMessageId || !shardPath) {
-    throw new Error("Invalid reaction target or token");
+    throw new SpaceKernelError("InvalidInput", "Invalid reaction target or token");
   }
   const rKey = reactionTokenKey(reaction);
   const sentAtMs = Date.now();

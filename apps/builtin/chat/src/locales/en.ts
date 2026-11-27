@@ -145,6 +145,7 @@ export const chatEn = {
   previewUnavailable: "No inline preview available for this file type.",
   loadFailed: "Unable to load conversations.",
   actionFailed: "Unable to complete action.",
+  spacesAriaLabel: "Spaces",
 };
 
 export type ChatDict = typeof chatEn;

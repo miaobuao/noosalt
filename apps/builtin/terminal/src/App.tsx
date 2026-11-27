@@ -6,7 +6,7 @@ import {
   onCleanup,
   onMount,
 } from "solid-js";
-import { spacekernel } from "@spacekernel/sdk";
+import { localizeError, spacekernel } from "@spacekernel/sdk";
 import { useLocale } from "@spacekernel/sdk-solid";
 import {
   CompressIcon,
@@ -83,6 +83,7 @@ export function App() {
       onKeyEvent: (ev, sourcePaneId) => handleShortcut(ev, sourcePaneId),
       getUnsupportedMessage: () => dict().unsupportedError,
       getOpenErrorMessage: () => dict().openError,
+      formatError: (err, fallback) => localizeError(err, locale(), fallback),
     });
     sessions.set(paneId, session);
     return paneId;

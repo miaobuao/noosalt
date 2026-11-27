@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
+  localizeError,
   spacekernel,
   type SpaceStatusSummary,
   type VfsDirEntry,
@@ -66,6 +67,7 @@ import {
   type PlacesDocument,
 } from "./storage/placesStore";
 import {
+  TransferError,
   parseVolumePath,
   shouldWarnTrustBoundary,
   transferCrossSpaceEntry,
@@ -415,10 +417,35 @@ export function App() {
     });
   }
 
+  function formatFilesError(err: unknown, fallback?: string): string {
+    const d = dict();
+    if (err instanceof TransferError) {
+      switch (err.code) {
+        case "invalid_path":
+          return d.transferInvalidPath;
+        case "volume_root":
+          return d.transferVolumeRoot;
+        case "invalid_name":
+          return d.transferInvalidName;
+        case "into_self":
+          return d.transferIntoSelf;
+        case "already_exists":
+          return d.transferAlreadyExists(err.targetName ?? "");
+        case "unresolved_conflict":
+          return d.transferUnresolvedConflict;
+        case "partial_move":
+          return d.transferPartialMove(
+            formatFilesError(err.causeError ?? err.message),
+          );
+      }
+    }
+    return localizeError(err, locale(), fallback ?? d.opFailed);
+  }
+
   async function showError(err: unknown) {
     await showAlert({
       title: dict().opFailed,
-      body: err instanceof Error ? err.message : String(err),
+      body: formatFilesError(err),
       confirmLabel: dict().ok,
     });
   }
@@ -886,6 +913,7 @@ export function App() {
             refreshDir().catch(() => {});
           }
         },
+        formatError: (err) => formatFilesError(err),
       });
 
       const finalState = uploadProgress();
@@ -1036,8 +1064,7 @@ export function App() {
                   : [
                       {
                         path: "",
-                        message:
-                          err instanceof Error ? err.message : String(err),
+                        message: formatFilesError(err),
                       },
                     ],
               }

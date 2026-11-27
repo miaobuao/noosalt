@@ -20,7 +20,7 @@ export function FormatToolbar(props: FormatToolbarProps) {
       <div
         class="relative flex h-9 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-ui-border bg-ui-surface-low px-3 pr-5 [mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         role="toolbar"
-        aria-label="Markdown formatting"
+        aria-label={props.dict.formatToolbarAriaLabel}
       >
         <button
           type="button"

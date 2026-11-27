@@ -17,6 +17,8 @@ import type {
   ToolCall,
   ToolResultMessage,
 } from "@earendil-works/pi-ai";
+import { localizeSpaceKernelErrorCode } from "@spacekernel/sdk";
+import { useLocale } from "@spacekernel/sdk-solid";
 import {
   BranchIcon,
   CheckIcon,
@@ -922,7 +924,16 @@ export function ConversationFeed(props: ConversationFeedProps) {
         <Show when={msg.errorMessage}>
           <div class="rounded-[9px] bg-ui-error-container px-2.5 py-2 text-[0.75rem] text-ui-on-error-container">
             <span>
-              {props.t().errorPrefix} {msg.errorMessage}
+              {props.t().errorPrefix}{" "}
+              {(() => {
+                const raw = (msg.errorMessage ?? "").trim();
+                const d = props.t();
+                if (raw === "Assistant run failed") return d.assistantRunFailed;
+                if (raw === "Aborted" || raw === "Cancelled") {
+                  return localizeSpaceKernelErrorCode("Cancelled", useLocale()());
+                }
+                return raw;
+              })()}
             </span>
             <Show
               when={

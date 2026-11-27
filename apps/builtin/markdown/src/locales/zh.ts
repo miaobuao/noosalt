@@ -101,4 +101,8 @@ export const markdownZh: MarkdownDict = {
   prefsSourceLineNumbers: "源码模式显示行号",
   copyHash: "复制版本哈希",
   copiedHash: "已复制",
+  loadFailed: "无法打开文档。",
+  saveFailed: "保存文档失败。",
+  statusBarAriaLabel: "Markdown 状态栏",
+  formatToolbarAriaLabel: "Markdown 格式工具栏",
 };

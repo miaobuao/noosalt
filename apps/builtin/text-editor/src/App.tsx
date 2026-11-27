@@ -22,6 +22,7 @@ import {
 } from "@spacekernel/editor-core";
 import {
   isSpaceKernelError,
+  localizeError,
   spacekernel,
   type FileVersion,
   type OpenTarget,
@@ -358,7 +359,10 @@ export function App() {
           }
         }, 1000);
       } else {
-        setDocState({ kind: "error", message: msg });
+        setDocState({
+          kind: "error",
+          message: localizeError(err, locale(), dict().loadFailed),
+        });
       }
     }
   }
@@ -434,7 +438,7 @@ export function App() {
       } else {
         setBanner({
           kind: "save-error",
-          message: err instanceof Error ? err.message : String(err),
+          message: localizeError(err, locale(), dict().saveFailed),
         });
       }
     } finally {

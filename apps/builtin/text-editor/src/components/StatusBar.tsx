@@ -55,7 +55,7 @@ export function StatusBar(props: StatusBarProps) {
   return (
     <footer
       class="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-ui-border bg-ui-surface-low px-2.5 text-[0.7188rem] text-ui-muted select-none max-[560px]:h-6 max-[560px]:px-1.5 max-[560px]:text-[0.6875rem]"
-      aria-label="Editor status"
+      aria-label={props.dict.statusBarAriaLabel}
     >
       <div class="flex min-w-0 items-center gap-1">
         <button

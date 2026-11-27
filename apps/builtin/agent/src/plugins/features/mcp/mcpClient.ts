@@ -12,7 +12,12 @@ import {
   type JsonSchemaValidator,
   type jsonSchemaValidator,
 } from "@modelcontextprotocol/client";
-import type { HttpRequest, SpaceKernelApi } from "@spacekernel/sdk";
+import {
+  isSpaceKernelError,
+  type HttpRequest,
+  type SpaceKernelApi,
+  type SpaceKernelErrorCode,
+} from "@spacekernel/sdk";
 import type { McpServerProfile } from "../../../config/agentConfigStore.ts";
 
 export interface McpToolAnnotations {
@@ -39,6 +44,7 @@ export type McpListToolsResult =
       ok: false;
       latencyMs: number;
       error: string;
+      errorCode?: SpaceKernelErrorCode;
     };
 
 export type McpCallToolResult =
@@ -50,6 +56,7 @@ export type McpCallToolResult =
   | {
       ok: false;
       error: string;
+      errorCode?: SpaceKernelErrorCode;
     };
 
 const piSchemaMcpValidator: jsonSchemaValidator = {
@@ -207,6 +214,7 @@ export async function mcpListRemoteTools(
       ok: false,
       latencyMs: Math.max(1, Math.round(performance.now() - started)),
       error: err instanceof Error ? err.message : String(err),
+      ...(isSpaceKernelError(err) ? { errorCode: err.code } : {}),
     };
   }
 }
@@ -237,6 +245,7 @@ export async function mcpCallRemoteTool(
     return {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
+      ...(isSpaceKernelError(err) ? { errorCode: err.code } : {}),
     };
   }
 }

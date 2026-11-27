@@ -88,6 +88,9 @@ export const textEditorEn = {
   prefsIncreaseFont: "Increase font size",
   copyHash: "Copy version hash",
   copiedHash: "Copied",
+  loadFailed: "Unable to open file.",
+  saveFailed: "Unable to save file.",
+  statusBarAriaLabel: "Editor status",
 };
 
 export type TextEditorDict = typeof textEditorEn;
