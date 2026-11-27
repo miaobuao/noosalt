@@ -48,6 +48,10 @@
           },
           {
             "id": "com.noosalt.intent@1:save_as"
+          },
+          {
+            "id": "com.noosalt.media@1:microphone",
+            "reason": "Record voice messages saved as WAV attachments"
           }
         ]
       }

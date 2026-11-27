@@ -465,7 +465,7 @@ async function testMultiTabWebLocks(browser, baseUrl) {
   const ctx = await browser.newContext({
     locale: "en-US",
     viewport: { width: 1280, height: 800 },
-    permissions: ["clipboard-read", "clipboard-write"],
+    permissions: ["clipboard-read", "clipboard-write", "microphone"],
   });
   try {
     const profileUrl = `${baseUrl}/?profile=pw-multitab`;
@@ -751,7 +751,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
   const ctx = await browser.newContext({
     locale: "en-US",
     viewport: { width: 1280, height: 800 },
-    permissions: ["clipboard-read", "clipboard-write"],
+    permissions: ["clipboard-read", "clipboard-write", "microphone"],
   });
   try {
     const page = await ctx.newPage();
@@ -999,7 +999,9 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       await sleep(150);
     }
 
-    // 5c. Launch global Discord-style Chat app -> verify multi-Space rail, #general channel, and capture screenshot.
+    // 5c. Launch global Discord-style Chat app -> verify least-privilege microphone policy,
+    //     multi-Space rail, live WAV voice recording, pre-send preview, Universal Audio Card,
+    //     and AppendLog reactions end-to-end.
     const { appIframeEl: chatIframeEl, appFrame: chatFrame } = await launchApp(
       page,
       workbenchFrame,
@@ -1010,13 +1012,127 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       "Chat sys-app iframe must stay sandboxed with allow-scripts only",
     );
     assert(
+      (await chatIframeEl.getAttribute("allow")) === "microphone 'none'",
+      `All sandboxed guest iframes must deny direct microphone access (host-mediated only), got: ${await chatIframeEl.getAttribute("allow")}`,
+    );
+    const filesAllowAttr = await page
+      .locator('iframe[data-role="window"][data-app-id="com.noosalt.files"]')
+      .first()
+      .getAttribute("allow");
+    assert(
+      filesAllowAttr === "microphone 'none'",
+      `Files sys-app iframe without media@1:microphone must deny microphone, got: ${filesAllowAttr}`,
+    );
+    assert(
       sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.chat/assets/main.js")),
       `Expected Chat main.js to be lazily fetched on launch, saw: ${JSON.stringify(sysAppRequests)}`,
     );
     await chatFrame.locator('[data-testid="chat-space-rail"]').waitFor({ state: "visible", timeout: 15000 });
     await chatFrame.locator('[data-conv-id="channel:general"]').waitFor({ state: "visible", timeout: 15000 });
+
+    // Send a text message and add reactions via quick-bar & picker
+    await chatFrame.locator("#composerInput").fill("Syncing the voice note design — listen below!");
+    await chatFrame.locator("#sendBtn").click();
+    const firstMsg = chatFrame.locator(".msg-row").first();
+    await firstMsg.waitFor({ state: "visible", timeout: 15000 });
+
+    // Start real Web Audio recording via Chromium fake media device
+    await chatFrame.locator('[data-testid="record-voice-btn"]').click();
+    await chatFrame.locator('[data-testid="voice-recording-bar"]').waitFor({ state: "visible", timeout: 15000 });
+    await sleep(1100);
+    if (screenshotsDir) {
+      await page.screenshot({ path: path.join(screenshotsDir, "desktop-chat-recording-1280x800.png") });
+    }
+    await chatFrame.locator('[data-testid="stop-recording-btn"]').click();
+
+    // Verify pre-send Voice WAV preview card appears with zero horizontal overflow
+    const previewCard = chatFrame.locator('[data-testid="voice-preview-card"]');
+    await previewCard.waitFor({ state: "visible", timeout: 15000 });
+    const previewOverflow = await previewCard.evaluate((el) => ({
+      cardOverflow: el.scrollWidth - el.clientWidth,
+      waveOverflow:
+        (el.querySelector(".wave-bars")?.scrollWidth ?? 0) -
+        (el.querySelector(".wave-bars")?.clientWidth ?? 0),
+    }));
+    assert(
+      previewOverflow.cardOverflow <= 1 && previewOverflow.waveOverflow <= 1,
+      `Voice preview card must never overflow horizontally: ${JSON.stringify(previewOverflow)}`,
+    );
     if (screenshotsDir) {
       await sleep(150);
+      await page.screenshot({ path: path.join(screenshotsDir, "desktop-chat-preview-1280x800.png") });
+    }
+
+    // Send the recorded WAV voice attachment
+    await chatFrame.locator("#sendBtn").click();
+    const sentAudioCard = chatFrame.locator('[data-testid="audio-card"]').first();
+    await sentAudioCard.waitFor({ state: "visible", timeout: 15000 });
+    assert(
+      (await sentAudioCard.getAttribute("data-file-name") || "").endsWith(".wav"),
+      "Sent voice note must be stored and displayed as a .wav attachment",
+    );
+    const sentCardOverflow = await sentAudioCard.evaluate((el) => {
+      const bubble = el.closest(".msg-bubble");
+      const thread = el.closest(".thread-messages");
+      const bRect = bubble?.getBoundingClientRect();
+      const tRect = thread?.getBoundingClientRect();
+      return {
+        cardOverflow: el.scrollWidth - el.clientWidth,
+        waveOverflow:
+          (el.querySelector(".wave-bars")?.scrollWidth ?? 0) -
+          (el.querySelector(".wave-bars")?.clientWidth ?? 0),
+        leftGapPx: bRect && tRect ? Math.round(bRect.left - tRect.left) : 0,
+      };
+    });
+    assert(
+      sentCardOverflow.cardOverflow <= 1 &&
+        sentCardOverflow.waveOverflow <= 1 &&
+        sentCardOverflow.leftGapPx >= 20,
+      `Sent AudioCard must stay cleanly bounded inside thread with breathing room: ${JSON.stringify(sentCardOverflow)}`,
+    );
+
+    // Exercise Universal Audio Card controls (speed toggle + waveform scrub + play/pause)
+    const speedBtn = sentAudioCard.locator('[data-testid="audio-speed-btn"]');
+    assert((await speedBtn.innerText()).trim() === "1×", "Initial audio speed should be 1×");
+    await speedBtn.click();
+    assert((await speedBtn.innerText()).trim() === "1.5×", "Audio speed should cycle to 1.5×");
+    const waveStage = sentAudioCard.locator('[data-testid="audio-wave-stage"]');
+    const waveBox = await waveStage.boundingBox();
+    assert(waveBox && waveBox.width > 40, "Waveform stage must have measurable width");
+    await page.mouse.click(waveBox.x + waveBox.width * 0.45, waveBox.y + waveBox.height * 0.5);
+    await sentAudioCard.locator('[data-testid="audio-play-btn"]').click();
+    await sleep(200);
+    await sentAudioCard.locator('[data-testid="audio-play-btn"]').click();
+
+    // Add reactions to both messages + toggle off & back on (proving mutateLog in-place Edit!)
+    await firstMsg.hover();
+    await firstMsg.locator('[data-testid="quick-react-👍"]').click();
+    await firstMsg.locator('[data-testid="reaction-pill-👍"]').waitFor({ state: "visible", timeout: 10000 });
+    await firstMsg.locator('[data-testid="reaction-pill-👍"]').click();
+    await firstMsg.locator('[data-testid="reaction-pill-👍"]').waitFor({ state: "hidden", timeout: 10000 });
+    await firstMsg.hover();
+    await firstMsg.locator('[data-testid="quick-react-👍"]').click();
+    await firstMsg.locator('[data-testid="reaction-pill-👍"]').waitFor({ state: "visible", timeout: 10000 });
+
+    const voiceMsg = chatFrame.locator(".msg-row").nth(1);
+    await voiceMsg.hover();
+    await voiceMsg.locator('[data-testid="open-reaction-picker-btn"]').click();
+    await voiceMsg.locator('[data-testid="reaction-emoji-popover"]').waitFor({ state: "visible", timeout: 10000 });
+    await voiceMsg.locator('[data-testid="picker-react-🔥"]').click();
+    await voiceMsg.locator('[data-testid="reaction-pill-🔥"]').waitFor({ state: "visible", timeout: 10000 });
+    await voiceMsg.hover();
+    await voiceMsg.locator('[data-testid="quick-react-👍"]').click();
+    await voiceMsg.locator('[data-testid="reaction-pill-👍"]').waitFor({ state: "visible", timeout: 10000 });
+
+    // Refresh Chat and confirm both WAV card and sharded/mutated AppendLog reactions persisted
+    await chatFrame.locator("#refreshChatsBtn").click();
+    await sleep(300);
+    await chatFrame.locator('[data-testid="audio-card"]').first().waitFor({ state: "visible", timeout: 10000 });
+    await chatFrame.locator('[data-testid="reaction-pill-🔥"]').first().waitFor({ state: "visible", timeout: 10000 });
+    await chatFrame.locator('[data-testid="reaction-pill-👍"]').first().waitFor({ state: "visible", timeout: 10000 });
+    await voiceMsg.hover();
+    if (screenshotsDir) {
+      await sleep(180);
       await page.screenshot({ path: path.join(screenshotsDir, "desktop-chat-1280x800.png") });
     }
     const closeChatBtn = workbenchFrame
@@ -1268,7 +1384,7 @@ async function testMultiAccountSwitchingAndIsolation(browser, baseUrl) {
   const ctx = await browser.newContext({
     locale: "en-US",
     viewport: { width: 1280, height: 800 },
-    permissions: ["clipboard-read", "clipboard-write"],
+    permissions: ["clipboard-read", "clipboard-write", "microphone"],
   });
   try {
     const page = await ctx.newPage();
@@ -1430,7 +1546,7 @@ async function testWebHttpEgressAndRedirectGuards(browser, baseUrl) {
   const ctx = await browser.newContext({
     locale: "en-US",
     viewport: { width: 1280, height: 800 },
-    permissions: ["clipboard-read", "clipboard-write"],
+    permissions: ["clipboard-read", "clipboard-write", "microphone"],
   });
   try {
     const page = await ctx.newPage();
@@ -1562,13 +1678,27 @@ async function main() {
 
   try {
     if (onlyEgress) {
-      browser = await chromium.launch({ executablePath, headless: true });
+      browser = await chromium.launch({
+      executablePath,
+      headless: true,
+      args: [
+        "--use-fake-device-for-media-stream",
+        "--use-fake-ui-for-media-stream",
+      ],
+    });
       await testWebHttpEgressAndRedirectGuards(browser, baseUrl);
       console.log("Playwright Web HTTP egress check passed.");
       return;
     }
 
-    browser = await chromium.launch({ executablePath, headless: true });
+    browser = await chromium.launch({
+      executablePath,
+      headless: true,
+      args: [
+        "--use-fake-device-for-media-stream",
+        "--use-fake-ui-for-media-stream",
+      ],
+    });
     await testMultiTabWebLocks(browser, baseUrl);
     await testCrossTabIdbBlocked(browser, baseUrl);
     await browser.close();
@@ -1576,7 +1706,14 @@ async function main() {
 
     await testSigkillCrashRecovery(chromium, executablePath, baseUrl);
 
-    browser = await chromium.launch({ executablePath, headless: true });
+    browser = await chromium.launch({
+      executablePath,
+      headless: true,
+      args: [
+        "--use-fake-device-for-media-stream",
+        "--use-fake-ui-for-media-stream",
+      ],
+    });
     await testDualBrowserRelaySync(browser, baseUrl);
     await testOsKernelAppStoreAndOpenWith(browser, baseUrl);
     await testEncryptedCardColdRecoveryAndDevices(browser, baseUrl);

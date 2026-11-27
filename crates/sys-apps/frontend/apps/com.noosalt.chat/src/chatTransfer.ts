@@ -5,11 +5,17 @@ import {
   type OpenTarget,
   type PickedFilePayload,
 } from "@noosalt/sdk";
+import {
+  parseWavMeta,
+  sanitizeAudioMeta,
+  type ConversationAudioMeta,
+} from "./audioCodec.ts";
 import type { ConversationAttachmentRef } from "./chatModel.ts";
 import { isSafeConversationAttachmentPath } from "./chatStore.ts";
 
 const DEFAULT_CHUNK_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_PLAYBACK_BYTES = 32 * 1024 * 1024;
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
@@ -50,7 +56,7 @@ export async function streamUploadAttachment(
   conversationRootPath: string,
   clientMessageId: string,
   attachment: PickedFilePayload,
-  opts?: CallOptions,
+  opts?: CallOptions & { audioMeta?: ConversationAudioMeta },
 ): Promise<ConversationAttachmentRef> {
   throwIfAborted(opts?.signal);
   const root = conversationRootPath.replace(/\/+$/, "");
@@ -63,6 +69,15 @@ export async function streamUploadAttachment(
   const safeName = sanitizeAttachmentFileName(attachment.name);
   const destPath = `${attachmentsDir}/${clientMessageId}_${safeName}`;
   const totalSize = attachment.bytes.byteLength;
+  const resolvedAudioMeta =
+    sanitizeAudioMeta(opts?.audioMeta) ??
+    (() => {
+      if (!attachment.name.toLowerCase().endsWith(".wav")) return undefined;
+      const parsed = parseWavMeta(attachment.bytes);
+      return parsed
+        ? { durationMs: parsed.durationMs, peaks: parsed.peaks }
+        : undefined;
+    })();
   const session = await vfs.beginWrite(destPath, {
     totalSize,
     ...(opts?.signal ? { signal: opts.signal } : {}),
@@ -88,6 +103,7 @@ export async function streamUploadAttachment(
       name: attachment.name,
       path: destPath,
       size: totalSize,
+      ...(resolvedAudioMeta ? { audioMeta: resolvedAudioMeta } : {}),
     };
   } catch (err) {
     if (!committed) {
@@ -187,6 +203,73 @@ export async function streamSaveAttachment(
       await sys.abortSaveAs(session.sessionId).catch(() => {});
     }
     throw err;
+  } finally {
+    await vfs.close(handleId).catch(() => {});
+  }
+}
+
+/**
+ * Streams an attachment from VFS (`open`/`readRange`/`close`) into memory for
+ * inline media playback (e.g. Universal Audio Card), strictly enforcing safe
+ * conversation attachment paths and a bounded byte limit.
+ */
+export async function streamReadAttachmentBytes(
+  vfs: AttachmentDownloadVfs,
+  params: {
+    path: string;
+    conversationRootPath?: string;
+    maxBytes?: number;
+  },
+  opts?: CallOptions,
+): Promise<Uint8Array> {
+  throwIfAborted(opts?.signal);
+  validateAttachmentReadPath(params.path, params.conversationRootPath);
+  const maxBytes = Math.max(
+    1,
+    Math.floor(params.maxBytes ?? DEFAULT_MAX_PLAYBACK_BYTES),
+  );
+  const handleId = await vfs.open(params.path, {
+    writable: false,
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+  try {
+    const chunks: Uint8Array[] = [];
+    let offset = 0;
+    while (true) {
+      throwIfAborted(opts?.signal);
+      const chunk = await vfs.readRange(
+        handleId,
+        offset,
+        DEFAULT_CHUNK_BYTES,
+        opts,
+      );
+      if (chunk.data.byteLength > 0) {
+        if (offset + chunk.data.byteLength > maxBytes) {
+          throw new NoosaltError(
+            "InvalidInput",
+            "audio attachment exceeds inline playback size limit",
+          );
+        }
+        chunks.push(new Uint8Array(chunk.data));
+        offset += chunk.data.byteLength;
+      }
+      if (chunk.eof) {
+        break;
+      }
+      if (chunk.data.byteLength === 0) {
+        throw new NoosaltError(
+          "Internal",
+          "attachment range read returned empty non-EOF chunk",
+        );
+      }
+    }
+    const merged = new Uint8Array(offset);
+    let pos = 0;
+    for (const part of chunks) {
+      merged.set(part, pos);
+      pos += part.byteLength;
+    }
+    return merged;
   } finally {
     await vfs.close(handleId).catch(() => {});
   }
