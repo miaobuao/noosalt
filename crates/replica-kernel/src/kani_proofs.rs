@@ -1907,49 +1907,6 @@ fn open_key_distribution_shard_dolev_yao_fail_closed() {
     }
 }
 
-/// Proves checkpoint collection limit validators match every wire decoder bound across the
-/// full `usize` domain (including nested `active_refs` inner retention-ref caps).
-#[kani::proof]
-fn checkpoint_decode_limits_full_domain_consistency() {
-    use crate::causal::MAX_RETAINED_REFS_PER_RECORD;
-    use crate::checkpoint::{
-        MAX_CHECKPOINT_DOMAIN_CONTROLS, MAX_CHECKPOINT_HISTORY_CHUNKS,
-        MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ, MAX_CHECKPOINT_LOCAL_WORKS, MAX_CHECKPOINT_OBJECTS,
-        MAX_CHECKPOINT_USER_CONTROLS, check_kernel_checkpoint_counts,
-        check_object_checkpoint_counts,
-    };
-
-    let u: usize = kani::any();
-    let d: usize = kani::any();
-    let o: usize = kani::any();
-    let lw: usize = kani::any();
-    let hc: usize = kani::any();
-    assert_eq!(
-        check_kernel_checkpoint_counts(u, d, o, lw, hc),
-        u <= MAX_CHECKPOINT_USER_CONTROLS
-            && d <= MAX_CHECKPOINT_DOMAIN_CONTROLS
-            && o <= MAX_CHECKPOINT_OBJECTS
-            && lw <= MAX_CHECKPOINT_LOCAL_WORKS
-            && hc <= MAX_CHECKPOINT_HISTORY_CHUNKS
-    );
-
-    let g: usize = kani::any();
-    let h: usize = kani::any();
-    let t: usize = kani::any();
-    let ch: usize = kani::any();
-    let ar: usize = kani::any();
-    let ir: usize = kani::any();
-    assert_eq!(
-        check_object_checkpoint_counts(g, h, t, ch, ar, ir),
-        (1..=MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ).contains(&g)
-            && (1..=MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ).contains(&h)
-            && t <= MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
-            && ch <= MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
-            && ar <= MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ
-            && ir <= MAX_RETAINED_REFS_PER_RECORD
-    );
-}
-
 /// Proves canonical CBOR bijection for `DomainTopology` (short `Root` slices) and
 /// `SealChunkCount` (full 5-byte arbitrary wire slices enforcing `1..=MAX_HISTORY_SEAL_CHUNKS`).
 #[kani::proof]

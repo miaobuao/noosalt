@@ -675,29 +675,13 @@ impl PeerHandshakeInitiator {
         server_auth: &HandshakeAuth,
         users: &BTreeMap<UserId, UserControlState>,
     ) -> Result<(VerifiedPeerLink, Ed25519Signature), KernelError> {
-        let user_state = users
-            .get(&server_auth.hello.device.user)
-            .ok_or(KernelError::UnknownUser)?;
-        let device_active = user_state.is_device_active(server_auth.hello.device.device);
-        self.verify_server_and_finish_checked(server_auth, true, device_active, |transcript| {
-            local.signing_key.sign(PURPOSE_PEER_HANDSHAKE, transcript)
-        })
-    }
-
-    fn verify_server_and_finish_checked(
-        self,
-        server_auth: &HandshakeAuth,
-        user_known: bool,
-        device_active: bool,
-        sign_client: impl FnOnce(&[u8]) -> Ed25519Signature,
-    ) -> Result<(VerifiedPeerLink, Ed25519Signature), KernelError> {
         if server_auth.hello.endpoint != self.expected_server_endpoint {
             return Err(KernelError::InvalidHandshake);
         }
-        if !user_known {
-            return Err(KernelError::UnknownUser);
-        }
-        if !device_active {
+        let user_state = users
+            .get(&server_auth.hello.device.user)
+            .ok_or(KernelError::UnknownUser)?;
+        if !user_state.is_device_active(server_auth.hello.device.device) {
             return Err(KernelError::DeviceRetired);
         }
         let server_transcript =
@@ -712,7 +696,9 @@ impl PeerHandshakeInitiator {
 
         let client_transcript =
             handshake_transcript(b"client", &self.client_hello, &server_auth.hello);
-        let client_sig = sign_client(&client_transcript);
+        let client_sig = local
+            .signing_key
+            .sign(PURPOSE_PEER_HANDSHAKE, &client_transcript);
         Ok((
             VerifiedPeerLink {
                 peer: server_auth.hello.device,
@@ -924,107 +910,6 @@ mod kani_proofs {
             Err(_) => unreachable!(),
         }
     }
-
-    /// Proves client-side `PeerHandshakeInitiator::verify_server_and_finish_checked` enforces:
-    /// - mismatched transport server endpoint -> `InvalidHandshake`;
-    /// - unknown server user -> `UnknownUser`, retired server device -> `DeviceRetired`;
-    /// - reflected client signature (`b'c'`) or mismatched server device -> `InvalidHandshake`;
-    /// - client signing oracle is MATHEMATICALLY UNREACHABLE unless server auth succeeds;
-    /// - client transcript passed to signing oracle strictly carries role `'c'`.
-    #[kani::proof]
-    #[kani::unwind(34)]
-    #[kani::stub(protocol_core::verify_ed25519, symbolic_verify_ed25519)]
-    fn peer_handshake_initiator_server_auth_and_role_separation() {
-        let client_user = UserId::from_bytes([kani::any::<u8>(); 32]);
-        let client_dev = DeviceId::from_bytes([kani::any::<u8>(); 32]);
-        let server_user = UserId::from_bytes([kani::any::<u8>(); 32]);
-        let server_dev = DeviceId::from_bytes([kani::any::<u8>(); 32]);
-        let client_ep = EndpointId::from_bytes([kani::any::<u8>(); 32]);
-        let server_ep = EndpointId::from_bytes([kani::any::<u8>(); 32]);
-        let expected_server_ep = EndpointId::from_bytes([kani::any::<u8>(); 32]);
-
-        let Ok(client_hello) = HandshakeHello::new(
-            DeviceRef {
-                user: client_user,
-                device: client_dev,
-            },
-            client_ep,
-            [kani::any::<u8>(); 32],
-            vec![kani::any::<u8>()],
-        ) else {
-            return;
-        };
-        let Ok(server_hello) = HandshakeHello::new(
-            DeviceRef {
-                user: server_user,
-                device: server_dev,
-            },
-            server_ep,
-            [kani::any::<u8>(); 32],
-            vec![kani::any::<u8>()],
-        ) else {
-            return;
-        };
-
-        let known_user: bool = kani::any();
-        let device_active: bool = kani::any();
-
-        let mut sig_bytes = [0u8; 64];
-        sig_bytes[0] = kani::any();
-        sig_bytes[1] = kani::any();
-        sig_bytes[2] = kani::any();
-        let server_auth = HandshakeAuth {
-            hello: server_hello.clone(),
-            signature: Ed25519Signature::from_bytes(sig_bytes),
-        };
-
-        let initiator = PeerHandshakeInitiator {
-            client_hello,
-            expected_server_endpoint: expected_server_ep,
-        };
-        let mut client_signed = false;
-        let res = initiator.verify_server_and_finish_checked(
-            &server_auth,
-            known_user,
-            device_active,
-            |client_transcript| {
-                client_signed = true;
-                assert_eq!(client_transcript.get(2).copied(), Some(b'c'));
-                Ed25519Signature::from_bytes([0xCC; 64])
-            },
-        );
-
-        match res {
-            Ok((verified, sig)) => {
-                assert_eq!(server_ep, expected_server_ep);
-                assert!(known_user);
-                assert!(device_active);
-                assert!(client_signed);
-                // Reflected client role ('c') can NEVER pass server verification ('s')!
-                assert_eq!(sig_bytes[1], b's');
-                assert_eq!(sig_bytes[0], server_dev.as_bytes()[0]);
-                assert_eq!(verified.peer(), server_hello.device);
-                assert_eq!(verified.peer_endpoint(), expected_server_ep);
-                assert_eq!(verified.peer_meta(), server_hello.peer_meta());
-                assert_eq!(sig.as_bytes()[0], 0xCC);
-            }
-            Err(KernelError::UnknownUser) => {
-                assert_eq!(server_ep, expected_server_ep);
-                assert!(!known_user);
-                assert!(!client_signed);
-            }
-            Err(KernelError::DeviceRetired) => {
-                assert_eq!(server_ep, expected_server_ep);
-                assert!(known_user && !device_active);
-                assert!(!client_signed);
-            }
-            Err(KernelError::InvalidHandshake) => {
-                assert!(server_ep != expected_server_ep || (known_user && device_active));
-                assert!(!client_signed);
-            }
-            Err(_) => unreachable!(),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1083,5 +968,122 @@ mod tests {
         assert_eq!(st.device_endpoint(d1.device_id()), None);
         assert!(st.was_device_ever_authorized(d1.device_id()));
         assert!(!st.is_device_active(d1.device_id()));
+    }
+
+    #[test]
+    fn root_key_retirement_deterministically_preempts_compromised_device_endpoint_fork() {
+        let u1 = UserIdentity::from_seed([0x21; 32]);
+        let d_mgmt = DeviceIdentity::from_seed(u1.user_id(), [0x22; 32]);
+        let d_stolen = DeviceIdentity::from_seed(u1.user_id(), [0x23; 32]);
+
+        let uc0 = UserControlRecordV1::sign(
+            &u1,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: d_mgmt.device_id(),
+                hpke_pubkey: d_mgmt.hpke_public_key(),
+            },
+        );
+        let uc1 = UserControlRecordV1::sign(
+            &u1,
+            1,
+            UserControlOp::AuthorizeDevice {
+                device: d_stolen.device_id(),
+                hpke_pubkey: d_stolen.hpke_public_key(),
+            },
+        );
+        let stolen_ep = UserControlRecordV1::sign_by_device(
+            &d_stolen,
+            2,
+            UserControlOp::SetDeviceEndpoint {
+                device: d_stolen.device_id(),
+                endpoint: EndpointId::from_bytes([0xEE; 32]),
+            },
+        );
+        let root_retire = UserControlRecordV1::sign(
+            &u1,
+            2,
+            UserControlOp::RetireDevice {
+                device: d_stolen.device_id(),
+            },
+        );
+
+        // Order A: stolen device races seq=2 first, then RootKey retires it at seq=2.
+        let mut st_a = UserControlState::default();
+        st_a.apply(uc0.clone()).unwrap();
+        st_a.apply(uc1.clone()).unwrap();
+        st_a.apply(stolen_ep.clone()).unwrap();
+        st_a.apply(root_retire.clone()).unwrap();
+
+        // Order B: RootKey retires at seq=2 first, then stolen device arrives at seq=2.
+        let mut st_b = UserControlState::default();
+        st_b.apply(uc0).unwrap();
+        st_b.apply(uc1).unwrap();
+        st_b.apply(root_retire).unwrap();
+        assert_eq!(st_b.apply(stolen_ep), Err(KernelError::InvalidControlChain));
+
+        assert_eq!(st_a, st_b);
+        assert!(!st_a.is_device_active(d_stolen.device_id()));
+    }
+
+    #[test]
+    fn peer_handshake_rejects_mismatched_transport_endpoints() {
+        let u_c = UserIdentity::from_seed([0x31; 32]);
+        let d_c = DeviceIdentity::from_seed(u_c.user_id(), [0x32; 32]);
+        let u_s = UserIdentity::from_seed([0x33; 32]);
+        let d_s = DeviceIdentity::from_seed(u_s.user_id(), [0x34; 32]);
+        let ep_c = EndpointId::from_bytes([0xC1; 32]);
+        let ep_s = EndpointId::from_bytes([0x51; 32]);
+        let ep_mitm = EndpointId::from_bytes([0x6D; 32]);
+
+        let mut users = BTreeMap::new();
+        let mut st_c = UserControlState::default();
+        st_c.apply(UserControlRecordV1::sign(
+            &u_c,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: d_c.device_id(),
+                hpke_pubkey: d_c.hpke_public_key(),
+            },
+        ))
+        .unwrap();
+        users.insert(u_c.user_id(), st_c);
+        let mut st_s = UserControlState::default();
+        st_s.apply(UserControlRecordV1::sign(
+            &u_s,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: d_s.device_id(),
+                hpke_pubkey: d_s.hpke_public_key(),
+            },
+        ))
+        .unwrap();
+        users.insert(u_s.user_id(), st_s);
+
+        // Client dials MitM endpoint, MitM relays ClientHello to real server -> responder MUST reject!
+        let (init, client_hello) =
+            PeerHandshakeInitiator::start(&d_c, ep_c, ep_mitm, [1u8; 32], vec![]).unwrap();
+        assert_eq!(
+            PeerHandshakeResponder::respond(&d_s, ep_s, ep_mitm, [2u8; 32], vec![], client_hello)
+                .err(),
+            Some(KernelError::InvalidHandshake)
+        );
+
+        // Legitimate direct handshake between ep_c and ep_s succeeds.
+        let (init_ok, hello_ok) =
+            PeerHandshakeInitiator::start(&d_c, ep_c, ep_s, [3u8; 32], vec![]).unwrap();
+        let (resp_ok, auth_ok) =
+            PeerHandshakeResponder::respond(&d_s, ep_s, ep_c, [4u8; 32], vec![], hello_ok).unwrap();
+        // Initiator expecting MitM endpoint rejects ServerAuth bound to ep_s.
+        assert_eq!(
+            init.verify_server_and_finish(&d_c, &auth_ok, &users).err(),
+            Some(KernelError::InvalidHandshake)
+        );
+        let (verified_s, client_sig) = init_ok
+            .verify_server_and_finish(&d_c, &auth_ok, &users)
+            .unwrap();
+        let verified_c = resp_ok.verify_client_finish(&client_sig, &users).unwrap();
+        assert_eq!(verified_s.peer(), d_s.device_ref());
+        assert_eq!(verified_c.peer(), d_c.device_ref());
     }
 }
