@@ -9,7 +9,7 @@
 //! 3. Multi-page `SyncControls` (> 300 controls exceeding `MAX_SYNC_CONTROL_PAGE_ITEMS = 256`).
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,10 +24,10 @@ use node_substrate::{
     CompactionPolicy, DagPolicy, DeviceIdentity, DomainControlOp, DomainControlRecordV1,
     DomainGenesisV1, DomainTopology, DomainVisibility, EndpointId, GrantableRole, InlinePayload,
     LocalNode, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1,
-    ObjectNonce, PhaseSecret, ReconcileBound, ReconcileMessageV1, ReconcileRangePayload,
-    ReconcileRangeV1, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
-    SignedRecordV1, StorageEpoch, TopicId, TypeId, UserControlOp, UserControlRecordV1,
-    UserIdentity, WireValue, WritePolicy,
+    ObjectNonce, PhaseSecret, RangeFingerprint, ReconcileBound, ReconcileIndex, ReconcileMessageV1,
+    ReconcileRangePayload, ReconcileRangeV1, RecordContextV1, RecordId, RecordPayloadV1,
+    RecordPlaintextV1, SignedRecordV1, StorageEpoch, TopicId, TypeId, UserControlOp,
+    UserControlRecordV1, UserIdentity, WireValue, WritePolicy, reconcile_step,
 };
 use peer_fabric::{
     AreaOfInterest, FabricFacade, FabricNode, ObjectScope, PeerCaps, PeerLinkReq, PeerLinkResp,
@@ -753,4 +753,373 @@ async fn paginated_control_sync_converges_over_300_controls_across_multiple_page
         t.abort();
     }
     let _ = alice_fab;
+}
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_usize(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            0
+        } else {
+            usize::try_from(self.next_u64() % (bound as u64)).expect("fits usize")
+        }
+    }
+
+    fn next_record_id(&mut self, prefix_lock: Option<u8>) -> RecordId {
+        let mut b = [0u8; 32];
+        for chunk in b.chunks_mut(8) {
+            chunk.copy_from_slice(&self.next_u64().to_le_bytes());
+        }
+        if let Some(p) = prefix_lock {
+            b[0] = p;
+            b[1] = p;
+        }
+        RecordId::from_bytes(b)
+    }
+}
+
+#[tokio::test]
+async fn rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz() {
+    // 1. Seeded randomized property fuzzing across 120 (A, B) pairs (sizes 0..=1,600),
+    //    verifying exact symmetric diff convergence AND strict offer budget cap on EVERY step!
+    let mut rng = SplitMix64(0x000B_5EED_CAFE_2026);
+    for case in 0..120usize {
+        let prefix_lock = (case % 5 == 0).then_some(u8::try_from(case & 0xFF).expect("u8"));
+        let shared_n = match case {
+            0 => 0,
+            1 => 1,
+            2 => 1_500,
+            _ => rng.next_usize(900),
+        };
+        let a_only_n = if case == 1 { 0 } else { rng.next_usize(350) };
+        let b_only_n = if case == 0 { 0 } else { rng.next_usize(350) };
+
+        let mut set_a = BTreeSet::new();
+        let mut set_b = BTreeSet::new();
+        for _ in 0..shared_n {
+            let id = rng.next_record_id(prefix_lock);
+            set_a.insert(id);
+            set_b.insert(id);
+        }
+        for _ in 0..a_only_n {
+            set_a.insert(rng.next_record_id(prefix_lock));
+        }
+        for _ in 0..b_only_n {
+            set_b.insert(rng.next_record_id(prefix_lock));
+        }
+
+        const MAX_OFFER_IDS_PER_STEP: usize = 1_024;
+        let idx_a = ReconcileIndex::from_ids(set_a.iter().copied().collect());
+        let idx_b = ReconcileIndex::from_ids(set_b.iter().copied().collect());
+        let mut a_missing = BTreeSet::new();
+        let mut b_missing = BTreeSet::new();
+        let mut next_msg = Some(idx_a.initial_message());
+        let mut turn_b = true;
+        let mut rounds = 0usize;
+        while let Some(msg) = next_msg {
+            rounds += 1;
+            assert!(
+                rounds <= 64,
+                "RBSR case {case} failed to converge within 64 rounds"
+            );
+            let wire = msg.to_canonical_bytes();
+            let decoded = ReconcileMessageV1::from_canonical_bytes(&wire).expect("canonical wire");
+            assert_eq!(decoded, msg);
+
+            let step = if turn_b {
+                reconcile_step(&idx_b, &decoded).expect("step b")
+            } else {
+                reconcile_step(&idx_a, &decoded).expect("step a")
+            };
+            assert!(
+                step.have_for_peer.len() <= MAX_OFFER_IDS_PER_STEP,
+                "case {case} round {rounds} exceeded MAX_OFFER_IDS_PER_STEP: {}",
+                step.have_for_peer.len()
+            );
+            if turn_b {
+                b_missing.extend(step.need_from_peer);
+                a_missing.extend(step.have_for_peer);
+            } else {
+                a_missing.extend(step.need_from_peer);
+                b_missing.extend(step.have_for_peer);
+            }
+            next_msg = step.response;
+            turn_b = !turn_b;
+        }
+
+        let expected_a_missing: BTreeSet<RecordId> = set_b.difference(&set_a).copied().collect();
+        let expected_b_missing: BTreeSet<RecordId> = set_a.difference(&set_b).copied().collect();
+        assert_eq!(
+            a_missing, expected_a_missing,
+            "case {case}: A missing set mismatch"
+        );
+        assert_eq!(
+            b_missing, expected_b_missing,
+            "case {case}: B missing set mismatch"
+        );
+    }
+
+    // 2. Budget exhaustion & low-slot DoS regression:
+    //    511 bogus Fingerprint ranges + 1 empty IdList against a 3,000-ID index MUST NOT bypass
+    //    the 1,024 offer budget and MUST produce a valid canonical response!
+    const MAX_OFFER_IDS_PER_STEP: usize = 1_024;
+    let mut big_ids = Vec::with_capacity(3_000);
+    for i in 0u32..3_000 {
+        let mut b = [0u8; 32];
+        b[0..4].copy_from_slice(&(i.saturating_add(1)).to_be_bytes());
+        big_ids.push(RecordId::from_bytes(b));
+    }
+    let big_idx = ReconcileIndex::from_ids(big_ids.clone());
+    let mut hostile_ranges = Vec::with_capacity(512);
+    for i in 1u32..=511 {
+        let mut b = [0u8; 32];
+        b[0..4].copy_from_slice(&(i * 2).to_be_bytes());
+        hostile_ranges.push(ReconcileRangeV1 {
+            upper: ReconcileBound::Finite(RecordId::from_bytes(b)),
+            payload: ReconcileRangePayload::Fingerprint(RangeFingerprint::from_bytes([0xAB; 16])),
+        });
+    }
+    hostile_ranges.push(ReconcileRangeV1 {
+        upper: ReconcileBound::Infinity,
+        payload: ReconcileRangePayload::IdList(Vec::new()),
+    });
+    let hostile_msg = ReconcileMessageV1::new(hostile_ranges).expect("valid hostile msg");
+    let step = reconcile_step(&big_idx, &hostile_msg).expect("must not fail or OOM");
+    assert!(
+        step.have_for_peer.len() <= MAX_OFFER_IDS_PER_STEP,
+        "available_slots < 2 bypass leaked {} offered IDs!",
+        step.have_for_peer.len()
+    );
+    if let Some(ref resp) = step.response {
+        let wire = resp.to_canonical_bytes();
+        assert!(ReconcileMessageV1::from_canonical_bytes(&wire).is_ok());
+    }
+
+    // 3. Zero-width split edge case: exhaust `offer_budget` (`1,024`) on range 0, then hit a trailing
+    //    1-element range where `local_slice[0] == lower` -> MUST succeed (zero `InvalidValue` error)!
+    let mut edge_ids = Vec::with_capacity(1_025);
+    for i in 0u32..1_025 {
+        let mut b = [0u8; 32];
+        b[0..4].copy_from_slice(&(i + 1).to_be_bytes());
+        edge_ids.push(RecordId::from_bytes(b));
+    }
+    let last_id = edge_ids[1_024];
+    let edge_idx = ReconcileIndex::from_ids(edge_ids);
+    let edge_msg = ReconcileMessageV1::new(vec![
+        ReconcileRangeV1 {
+            upper: ReconcileBound::Finite(last_id),
+            payload: ReconcileRangePayload::IdList(Vec::new()),
+        },
+        ReconcileRangeV1 {
+            upper: ReconcileBound::Infinity,
+            payload: ReconcileRangePayload::IdList(Vec::new()),
+        },
+    ])
+    .expect("valid edge msg");
+    let edge_step = reconcile_step(&edge_idx, &edge_msg)
+        .expect("offer_budget==0 with 1 element == lower must succeed");
+    assert_eq!(edge_step.have_for_peer.len(), MAX_OFFER_IDS_PER_STEP);
+    let edge_wire = edge_step
+        .response
+        .expect("trailing range needs follow-up")
+        .to_canonical_bytes();
+    assert!(ReconcileMessageV1::from_canonical_bytes(&edge_wire).is_ok());
+
+    // 4. Live PeerLinkReq::Reconcile AOI isolation + SyncControls { push_only: true } unauthorized
+    //    UserControl injection rejection!
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(108, 1_700_000_000_000));
+    let (alice_u, alice_d, alice_ep, _, alice_node, alice_fab, alice_tasks) =
+        boot_metered_peer(&hub, &env, [11; 32], [111; 32], [121; 32], [211; 32]).await;
+    let (bob_u, _bob_d, _bob_ep, _, bob_node, _bob_fab, bob_tasks) =
+        boot_metered_peer(&hub, &env, [12; 32], [112; 32], [122; 32], [212; 32]).await;
+    let (eve_u, _eve_d, _eve_ep, _, eve_node, _eve_fab, eve_tasks) =
+        boot_metered_peer(&hub, &env, [13; 32], [113; 32], [123; 32], [213; 32]).await;
+
+    for (src, dst) in [
+        (&alice_node, &bob_node),
+        (&bob_node, &alice_node),
+        (&alice_node, &eve_node),
+        (&eve_node, &alice_node),
+    ] {
+        for uc in src
+            .user_control_records(src.local_device().expect("d").user_id())
+            .expect("uc")
+        {
+            dst.apply_user_control(uc).await.expect("apply uc");
+        }
+    }
+
+    let dom = AccessDomainId::from_bytes([0x59; 32]);
+    let secret = PhaseSecret::from_bytes([0x69; 32]);
+    let mut members = BTreeMap::new();
+    members.insert(bob_u.user_id(), GrantableRole::Editor);
+    let d_gen = DomainControlRecordV1::sign(
+        dom,
+        None,
+        0,
+        0,
+        None,
+        DomainControlOp::Genesis {
+            spec: DomainGenesisV1 {
+                domain: dom,
+                visibility: DomainVisibility::PrivateEncrypted,
+                topology: DomainTopology::Root,
+                founder: alice_u.user_id(),
+            },
+            initial_members: members,
+        },
+        &alice_d,
+    );
+    let phase_id = d_gen.control_id();
+    let _ = alice_node
+        .apply_domain_control(d_gen.clone())
+        .await
+        .expect("a dom");
+    alice_node
+        .register_phase_secret(dom, phase_id, secret.clone())
+        .await
+        .expect("a sec");
+    let _ = bob_node.apply_domain_control(d_gen).await.expect("b dom");
+    bob_node
+        .register_phase_secret(dom, phase_id, secret.clone())
+        .await
+        .expect("b sec");
+
+    let (obj_allowed, chain_allowed) =
+        make_genesis_and_chain(dom, phase_id, &secret, &alice_d, 0x31, 2);
+    let (_obj_secret, chain_secret) =
+        make_genesis_and_chain(dom, phase_id, &secret, &alice_d, 0x32, 2);
+    let allowed_ids: BTreeSet<RecordId> = chain_allowed.iter().map(|r| r.record_id()).collect();
+    let secret_ids: BTreeSet<RecordId> = chain_secret.iter().map(|r| r.record_id()).collect();
+    let _ = alice_node
+        .admit_record_batch(chain_allowed, AdmissionOrigin::Local, Vec::new())
+        .await
+        .expect("admit allowed");
+    let _ = alice_node
+        .admit_record_batch(chain_secret, AdmissionOrigin::Local, Vec::new())
+        .await
+        .expect("admit secret");
+
+    alice_fab
+        .set_area_of_interest(AreaOfInterest {
+            domain: dom,
+            scope: ObjectScope::Subset(CanonicalSet::new(vec![obj_allowed])),
+        })
+        .await
+        .expect("set alice aoi");
+
+    // Helper for raw authenticated PeerLink RPC
+    let send_raw_rpc = |client: Arc<LocalNode>, req: PeerLinkReq| async move {
+        let alpn = AlpnId::try_from_bytes(peer_fabric::PEER_LINK_ALPN).expect("alpn");
+        let stream = client
+            .raw_net()
+            .open_raw_stream(alice_ep, alpn)
+            .await
+            .expect("open stream");
+        let caps = PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(256 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        );
+        let (init, hello) = client
+            .start_handshake(caps.to_canonical_bytes())
+            .expect("hello");
+        stream
+            .send_frame(Bytes::from(hello.to_canonical_bytes()))
+            .await
+            .expect("send hello");
+        let resp_bytes = stream.recv_frame().await.expect("recv").expect("some");
+        let resp_auth =
+            node_substrate::HandshakeAuth::from_canonical_bytes(&resp_bytes).expect("auth");
+        let (_, client_sig) = client
+            .finish_initiator_handshake(init, &resp_auth)
+            .expect("finish");
+        stream
+            .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
+            .await
+            .expect("send sig");
+        stream
+            .send_frame(Bytes::from(req.to_canonical_bytes()))
+            .await
+            .expect("send req");
+        let reply_bytes = stream.recv_frame().await.expect("recv").expect("some");
+        stream.close().await;
+        PeerLinkResp::from_canonical_bytes(&reply_bytes).expect("decode resp")
+    };
+
+    // 4a. Bob probes PeerLinkReq::Reconcile with ObjectScope::All and empty IdList -> Alice MUST
+    //     only offer `allowed_ids` and NEVER leak `secret_ids`!
+    let reconcile_probe = PeerLinkReq::Reconcile {
+        domain: dom,
+        aoi: ObjectScope::All,
+        message: ReconcileMessageV1::new(vec![ReconcileRangeV1 {
+            upper: ReconcileBound::Infinity,
+            payload: ReconcileRangePayload::IdList(Vec::new()),
+        }])
+        .expect("empty idlist"),
+    };
+    let rec_reply = send_raw_rpc(Arc::clone(&bob_node), reconcile_probe).await;
+    match rec_reply {
+        PeerLinkResp::Reconcile { offer_ids, .. } => {
+            let offered_set: BTreeSet<RecordId> = offer_ids.into_iter().collect();
+            assert_eq!(
+                offered_set, allowed_ids,
+                "Reconcile MUST enforce AOI intersection and never disclose out-of-AOI record IDs"
+            );
+            assert!(offered_set.is_disjoint(&secret_ids));
+        }
+        other => panic!("expected Reconcile response, got {other:?}"),
+    }
+
+    // 4b. Non-member Eve sends `SyncControls { push_only: true }` carrying an unrelated stranger's
+    //     UserControlRecord -> Alice MUST return `Unauthorized` AND MUST NOT persist stranger's UCR!
+    let stranger = UserIdentity::from_seed([0xEE; 32]);
+    let stranger_dev = DeviceIdentity::from_seed(stranger.user_id(), [0xEF; 32]);
+    let stranger_uc = UserControlRecordV1::sign(
+        &stranger,
+        0,
+        UserControlOp::AuthorizeDevice {
+            device: stranger_dev.device_id(),
+            hpke_pubkey: stranger_dev.hpke_public_key(),
+        },
+    );
+    let push_attack = PeerLinkReq::SyncControls {
+        domain: dom,
+        aoi: ObjectScope::All,
+        known_domain_head: None,
+        known_parent_head: None,
+        domain_control_offset: 0,
+        user_control_offset: 0,
+        push_only: true,
+        offered_domain_controls: Vec::new(),
+        offered_user_controls: vec![stranger_uc],
+    };
+    let attack_resp = send_raw_rpc(Arc::clone(&eve_node), push_attack).await;
+    assert_eq!(
+        attack_resp,
+        PeerLinkResp::Unauthorized,
+        "non-member SyncControls push_only MUST return Unauthorized"
+    );
+    assert!(
+        alice_node
+            .user_control_records(stranger.user_id())
+            .expect("query stranger")
+            .is_empty(),
+        "unauthenticated push_only MUST NOT persist foreign UserControl records into victim store!"
+    );
+
+    let _ = eve_u;
+    for t in alice_tasks.into_iter().chain(bob_tasks).chain(eve_tasks) {
+        t.abort();
+    }
 }

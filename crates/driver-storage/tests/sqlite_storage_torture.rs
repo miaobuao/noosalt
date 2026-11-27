@@ -448,3 +448,164 @@ async fn sqlite_corruption_foreign_db_and_truncated_wal_torture() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[tokio::test]
+async fn sqlite_delete_range_differential_bounds_and_reopen_torture() {
+    let namespaces = [
+        KvNamespace::Kernel(1),
+        KvNamespace::Kernel(5),
+        KvNamespace::Fabric(0),
+    ];
+    let key_pool: Vec<Vec<u8>> = vec![
+        vec![],
+        vec![0x00],
+        vec![0x00, 0x00],
+        vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+        vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02],
+        vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05],
+        vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09],
+        vec![0x00, 0xFF],
+        vec![0x01, 0x00],
+        vec![0x01, 0xFF],
+        vec![0x7F, 0xFF],
+        vec![0xFE],
+        vec![0xFF],
+        vec![0xFF, 0x00],
+        vec![0xFF, 0xFF],
+    ];
+
+    for seed in 1u64..=10 {
+        let mut rng = XorShift64::new(seed * 0xA24B_AED4 + 17);
+        let dir = fresh_temp_dir("del-range");
+        let mut sqlite = SqliteRawStore::open(&dir).expect("open sqlite");
+        let mem = InMemoryRawStore::new();
+
+        for step in 0..60u32 {
+            match rng.next_usize(4) {
+                0 | 1 => {
+                    // Populate keys across multiple namespaces
+                    let n = 1 + rng.next_usize(6);
+                    let mut ops = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let ns = namespaces[rng.next_usize(namespaces.len())];
+                        let key = key_pool[rng.next_usize(key_pool.len())].clone();
+                        let val =
+                            Bytes::from(vec![u8::try_from(rng.next_u64() & 0xFF).expect("u8"); 12]);
+                        ops.push(KvWriteOp::Put {
+                            ns,
+                            key,
+                            value: val,
+                        });
+                    }
+                    sqlite.commit_batch(ops.clone()).await.expect("sql put");
+                    mem.commit_batch(ops).await.expect("mem put");
+                }
+                2 => {
+                    // Differential inclusive delete_range (including start == end and start > end!)
+                    let ns = namespaces[rng.next_usize(namespaces.len())];
+                    let start = key_pool[rng.next_usize(key_pool.len())].clone();
+                    let end = key_pool[rng.next_usize(key_pool.len())].clone();
+                    let s_del = sqlite
+                        .delete_range(ns, start.clone(), end.clone())
+                        .await
+                        .expect("sql delete_range");
+                    let m_del = mem
+                        .delete_range(ns, start.clone(), end.clone())
+                        .await
+                        .expect("mem delete_range");
+                    assert_eq!(
+                        s_del, m_del,
+                        "delete_range count mismatch (seed={seed}, step={step}, ns={ns:?}, start={start:?}, end={end:?})"
+                    );
+                }
+                _ => {
+                    // Flush durable + close + reopen SQLite to verify range deletes persisted cleanly
+                    sqlite.flush_durable().await.expect("sql flush");
+                    mem.flush_durable().await.expect("mem flush");
+                    drop(sqlite);
+                    sqlite = SqliteRawStore::open(&dir).expect("reopen sqlite");
+                }
+            }
+
+            if step % 10 == 9 {
+                for &ns in &namespaces {
+                    let s_all = scan_all(&sqlite, ns, Vec::new(), 3).await;
+                    let m_all = scan_all(&mem, ns, Vec::new(), 3).await;
+                    assert_eq!(
+                        s_all, m_all,
+                        "post-delete_range scan mismatch (seed={seed}, step={step}, ns={ns:?})"
+                    );
+                }
+            }
+        }
+
+        // Explicit boundary check: start > end is a zero-deletion no-op, start == end deletes single key,
+        // and cross-namespace siblings remain completely untouched.
+        let k_a = vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let k_b = vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let setup = vec![
+            KvWriteOp::Put {
+                ns: KvNamespace::Kernel(1),
+                key: k_a.clone(),
+                value: Bytes::from_static(b"wal-1"),
+            },
+            KvWriteOp::Put {
+                ns: KvNamespace::Kernel(1),
+                key: k_b.clone(),
+                value: Bytes::from_static(b"wal-2"),
+            },
+            KvWriteOp::Put {
+                ns: KvNamespace::Kernel(5),
+                key: k_a.clone(),
+                value: Bytes::from_static(b"cold-1"),
+            },
+        ];
+        sqlite.commit_batch(setup.clone()).await.expect("setup sql");
+        mem.commit_batch(setup).await.expect("setup mem");
+
+        assert_eq!(
+            sqlite
+                .delete_range(KvNamespace::Kernel(1), k_b.clone(), k_a.clone())
+                .await
+                .expect("inverted sql"),
+            0
+        );
+        assert_eq!(
+            mem.delete_range(KvNamespace::Kernel(1), k_b.clone(), k_a.clone())
+                .await
+                .expect("inverted mem"),
+            0
+        );
+        assert_eq!(
+            sqlite
+                .delete_range(KvNamespace::Kernel(1), k_a.clone(), k_a.clone())
+                .await
+                .expect("single sql"),
+            1
+        );
+        assert_eq!(
+            mem.delete_range(KvNamespace::Kernel(1), k_a.clone(), k_a.clone())
+                .await
+                .expect("single mem"),
+            1
+        );
+        sqlite.flush_durable().await.expect("flush");
+        drop(sqlite);
+        let reopened = SqliteRawStore::open(&dir).expect("reopen");
+        assert_eq!(
+            reopened.get(KvNamespace::Kernel(1), &k_a).await.expect("g"),
+            None
+        );
+        assert_eq!(
+            reopened.get(KvNamespace::Kernel(1), &k_b).await.expect("g"),
+            Some(Bytes::from_static(b"wal-2"))
+        );
+        assert_eq!(
+            reopened.get(KvNamespace::Kernel(5), &k_a).await.expect("g"),
+            Some(Bytes::from_static(b"cold-1"))
+        );
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

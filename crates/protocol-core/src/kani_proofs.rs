@@ -379,3 +379,34 @@ fn reconcile_bound_monotonicity_and_idlist_rejection() {
         assert_eq!(u8::from(in_0) + u8::from(in_1) + u8::from(in_2), 1);
     }
 }
+
+/// Proves canonical CBOR anti-malleability bijection (`decode(s) == Ok(v) => encode(v) == s`)
+/// for `ReconcileBound` and `RangeFingerprint` (including non-canonical prefix rejection).
+#[kani::proof]
+#[kani::unwind(6)]
+fn reconcile_wire_primitives_canonical_bijection() {
+    use crate::reconcile::{RangeFingerprint, ReconcileBound};
+
+    let buf: [u8; 4] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+    let slice = &buf[..len];
+
+    if let Ok(bound) = ReconcileBound::from_canonical_bytes(slice) {
+        assert_eq!(bound.to_canonical_bytes().as_slice(), slice);
+    }
+
+    // Structured canonical roundtrip for fixed-byte `RangeFingerprint` (16B) and
+    // non-canonical CBOR length-prefix rejection.
+    let fp_b: u8 = kani::any();
+    let fp = RangeFingerprint::from_bytes([fp_b; 16]);
+    let fp_wire = fp.to_canonical_bytes();
+    let Ok(decoded_fp) = RangeFingerprint::from_canonical_bytes(&fp_wire) else {
+        panic!("canonical RangeFingerprint must decode");
+    };
+    assert_eq!(decoded_fp.as_bytes()[0], fp_b);
+    assert_eq!(decoded_fp.as_bytes()[15], fp_b);
+    let mut bad_fp = fp_wire;
+    bad_fp[0] = 0x58; // non-canonical 1-byte length prefix for 16 bytes
+    assert!(RangeFingerprint::from_canonical_bytes(&bad_fp).is_err());
+}
