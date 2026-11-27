@@ -1181,6 +1181,12 @@ pub fn seal_manifest_branch(
     Ok((object, branch_ref))
 }
 
+pub(crate) fn decode_manifest_branch_node(
+    bytes: &[u8],
+) -> Result<ManifestBranchNodeV1, DecodeError> {
+    ManifestBranchNodeV1::from_canonical_bytes(bytes)
+}
+
 /// Fail-closed AEAD-before-decode pipeline for `CipherKind::ManifestBranch`:
 /// 1. Validates header/domain/kind/length/chunk_id binding strictly BEFORE AEAD;
 /// 2. Verifies & decrypts XChaCha20-Poly1305 ciphertext strictly BEFORE CBOR parsing;
@@ -1212,7 +1218,7 @@ pub fn open_manifest_branch(
             protocol_core::CoreError::AeadDecryptFailed,
         ));
     }
-    let node = ManifestBranchNodeV1::from_canonical_bytes(&opened)?;
+    let node = decode_manifest_branch_node(&opened)?;
     let (actual_height, sum_logical, sum_physical, actual_all_uncompressed) =
         node.summarize(expected_domain)?;
     if actual_height != branch_ref.height()

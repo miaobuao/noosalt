@@ -578,7 +578,7 @@ pub fn reconcile_step(
             ReconcileRangePayload::IdList(remote_ids) => {
                 let offer_budget =
                     MAX_RECONCILE_OFFER_IDS_PER_STEP.saturating_sub(have_for_peer.len());
-                if local_slice.len() <= offer_budget || available_slots < 2 {
+                if local_slice.len() <= offer_budget {
                     diff_sorted_slices(
                         local_slice,
                         remote_ids,
@@ -592,11 +592,12 @@ pub fn reconcile_step(
                             payload: ReconcileRangePayload::Skip,
                         },
                     );
-                } else {
-                    // Local range is larger than single-step offer budget (e.g., cold initial sync):
-                    // consume a bounded prefix `[lower, split_id)` now and emit a `Fingerprint` tail
-                    // `[split_id, upper)` so the peer pulls the next slice cleanly on the next round!
-                    let take_n = offer_budget.max(1).min(local_slice.len().saturating_sub(1));
+                } else if offer_budget > 0 && available_slots >= 2 && local_slice.len() >= 2 {
+                    // Local range exceeds remaining single-step offer budget (e.g., cold initial sync):
+                    // consume a bounded non-empty prefix `[lower, split_id)` now (`1 <= take_n < len`,
+                    // guaranteeing `split_id > local_slice[0] >= lower`) and emit a `Fingerprint` tail
+                    // `[split_id, upper)` so the peer pulls the next slice cleanly on the next round.
+                    let take_n = offer_budget.min(local_slice.len().saturating_sub(1));
                     let split_id = local_slice[take_n];
                     let remote_split = remote_ids.partition_point(|id| *id < split_id);
                     diff_sorted_slices(
@@ -619,6 +620,16 @@ pub fn reconcile_step(
                             payload: ReconcileRangePayload::Fingerprint(
                                 index.fingerprint(lo + take_n, hi),
                             ),
+                        },
+                    );
+                } else {
+                    // Remaining offer budget or output range slots are exhausted: defer this range
+                    // via its exact `Fingerprint` so `have_for_peer` NEVER breaches single-step caps!
+                    push_range_coalesced(
+                        &mut out_ranges,
+                        ReconcileRangeV1 {
+                            upper,
+                            payload: ReconcileRangePayload::Fingerprint(index.fingerprint(lo, hi)),
                         },
                     );
                 }
