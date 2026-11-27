@@ -537,14 +537,46 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
+    id: 'peer-link-member-gate-bypass',
+    layer: 'L3',
+    invariant: 'PeerLink unified pre-dispatch domain membership gate MUST reject non-members on all domain RPCs',
+    file: 'crates/peer-fabric/src/engine.rs',
+    before: `        if let Some(target_domain) = req.member_gated_domain()
+            && self
+                .node
+                .effective_role(target_domain, peer.user)?
+                .is_none()
+        {
+            return Ok(PeerLinkResp::Unauthorized);
+        }`,
+    after: `        if false
+            && let Some(target_domain) = req.member_gated_domain()
+            && self
+                .node
+                .effective_role(target_domain, peer.user)?
+                .is_none()
+        {
+            return Ok(PeerLinkResp::Unauthorized);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'rbsr_sync_adversarial',
+      'rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz',
+    ],
+  },
+  {
     id: 'fetch-key-shard-self-only-bypass',
     layer: 'L3',
-    invariant: 'PeerLinkReq::FetchKeyShard MUST enforce self-only user scope and active membership to block cross-user enumeration',
+    invariant: 'PeerLinkReq::FetchKeyShard MUST enforce self-only user scope to block cross-user enumeration',
     file: 'crates/peer-fabric/src/engine.rs',
-    before: `                if peer.user != user || self.node.effective_role(domain, peer.user)?.is_none() {
+    before: `                if peer.user != user {
                     return Ok(PeerLinkResp::Unauthorized);
                 }`,
-    after: `                if false && (peer.user != user || self.node.effective_role(domain, peer.user)?.is_none()) {
+    after: `                if false && peer.user != user {
                     return Ok(PeerLinkResp::Unauthorized);
                 }`,
     cargoArgs: [
@@ -791,23 +823,72 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
-    id: 'cold-record-digest-verification-bypass',
+    id: 'cold-record-count-verification-bypass',
     layer: 'L2',
-    invariant: 'object_records_async MUST verify cold_record_count and cold_records_digest to detect missing or injected cold rows',
+    invariant: 'load_verified_cold_rows_for_object MUST verify cold_record_count to detect missing or injected cold rows',
     file: 'crates/node-substrate/src/engine.rs',
-    before: `            if observed_cold_count != expected_cold_count
-                || !ct_eq_32(&observed_cold_digest, &expected_cold_digest)
-            {
+    before: `        if observed_cold_count != expected_cold_count
+            || !ct_eq_32(&observed_cold_digest, &expected_cold_digest)
+        {
+            return Err(NodeError::Hal(HalError::Store(
+                "cold record set digest mismatch (missing or injected cold row)".into(),
+            )));
+        }`,
+    after: `        if false && observed_cold_count != expected_cold_count {
+            return Err(NodeError::Hal(HalError::Store(
+                "cold record set digest mismatch (missing or injected cold row)".into(),
+            )));
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'checkpoint_cold_group_commit_fuzz',
+      'checkpoint_barriers_slot_swap_aad_lock_unlock_subkey_and_cold_tamper',
+    ],
+  },
+  {
+    id: 'cold-record-xor-digest-verification-bypass',
+    layer: 'L2',
+    invariant: 'load_verified_cold_rows_for_object MUST verify cold_records_digest to detect count-preserving 1-for-1 cold row swaps',
+    file: 'crates/node-substrate/src/engine.rs',
+    before: `        if observed_cold_count != expected_cold_count
+            || !ct_eq_32(&observed_cold_digest, &expected_cold_digest)
+        {
+            return Err(NodeError::Hal(HalError::Store(
+                "cold record set digest mismatch (missing or injected cold row)".into(),
+            )));
+        }`,
+    after: `        if observed_cold_count != expected_cold_count {
+            return Err(NodeError::Hal(HalError::Store(
+                "cold record set digest mismatch (missing or injected cold row)".into(),
+            )));
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'checkpoint_cold_group_commit_fuzz',
+      'checkpoint_barriers_slot_swap_aad_lock_unlock_subkey_and_cold_tamper',
+    ],
+  },
+  {
+    id: 'cold-record-object-key-binding-bypass',
+    layer: 'L2',
+    invariant: 'load_verified_cold_rows_for_object MUST bind every cold row KV key to (domain, object, entry.meta.record_id)',
+    file: 'crates/node-substrate/src/engine.rs',
+    before: `            if key != cold_record_key(domain, object, entry.meta.record_id) {
                 return Err(NodeError::Hal(HalError::Store(
-                    "cold record set digest mismatch (missing or injected cold row)".into(),
+                    "corrupt cold record key mismatch".into(),
                 )));
             }`,
-    after: `            if false
-                && (observed_cold_count != expected_cold_count
-                    || !ct_eq_32(&observed_cold_digest, &expected_cold_digest))
-            {
+    after: `            if false && key != cold_record_key(domain, object, entry.meta.record_id) {
                 return Err(NodeError::Hal(HalError::Store(
-                    "cold record set digest mismatch (missing or injected cold row)".into(),
+                    "corrupt cold record key mismatch".into(),
                 )));
             }`,
     cargoArgs: [
@@ -839,6 +920,164 @@ export const CODE_SECURITY_MUTATIONS = [
       '--test',
       'sharded_key_distribution_scale',
       'sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_bootstrap',
+    ],
+  },
+  {
+    id: 'open-grant-phase-access-commit-bypass',
+    layer: 'L1',
+    invariant: 'open_grant_phase_access_envelope MUST verify decrypted PhaseSecret against expected_commit when present',
+    file: 'crates/replica-kernel/src/key_distribution.rs',
+    before: `    if let Some(commit) = expected_commit
+        && protocol_core::derive_phase_secret_commit(domain, &secret) != commit
+    {
+        return Err(KernelError::ContentRootMismatch);
+    }`,
+    after: `    if false
+        && let Some(commit) = expected_commit
+        && protocol_core::derive_phase_secret_commit(domain, &secret) != commit
+    {
+        return Err(KernelError::ContentRootMismatch);
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sharded_key_distribution_scale',
+      'sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_bootstrap',
+    ],
+  },
+  {
+    id: 'domain-key-dist-requires-commit-bypass',
+    layer: 'L1',
+    invariant: 'DomainControlRecordV1 MUST reject key_distribution without a matching phase_secret_commit',
+    file: 'crates/replica-kernel/src/domain.rs',
+    before: `        if self.key_distribution.is_some() && self.phase_secret_commit.is_none() {
+            return Err(DecodeError::InvalidValue);
+        }`,
+    after: `        if false && self.key_distribution.is_some() && self.phase_secret_commit.is_none() {
+            return Err(DecodeError::InvalidValue);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sharded_key_distribution_scale',
+      'owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants',
+    ],
+  },
+  {
+    id: 'finish-gc-sweep-tree-expansion-bypass',
+    layer: 'L2',
+    invariant: 'finish_gc_sweep MUST re-expand live Merkle B-tree manifests under write_sweep_gate to block Mark->Sweep TOCTOU',
+    file: 'crates/node-substrate/src/engine.rs',
+    before: `        if !manifest_roots.is_empty() {
+            let Some(tree_protected) = self.expand_manifest_roots_for_gc(&manifest_roots).await?
+            else {
+                return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
+            };
+            final_reclaimable.retain(|cid| !tree_protected.contains(cid));`,
+    after: `        if false && !manifest_roots.is_empty() {
+            let Some(tree_protected) = self.expand_manifest_roots_for_gc(&manifest_roots).await?
+            else {
+                return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
+            };
+            final_reclaimable.retain(|cid| !tree_protected.contains(cid));`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'blob_merkle_btree_fuzz',
+      'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
+    ],
+  },
+  {
+    id: 'finalize-sync-tree-blob-downgrade-bypass',
+    layer: 'L3',
+    invariant: 'FinalizeSync MUST downgrade DurableAckV1 to RecordsOnly when any live Merkle B-tree branch or chunk is missing',
+    file: 'crates/peer-fabric/src/engine.rs',
+    before: `                let durable_ack = if self.caps.storage_class == StorageClass::Ephemeral {
+                    None
+                } else if all_blobs_present {`,
+    after: `                let durable_ack = if self.caps.storage_class == StorageClass::Ephemeral {
+                    None
+                } else if true || all_blobs_present {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blob_merkle_btree_sync',
+      'multi_peer_merkle_btree_recursive_backfill_converges_end_to_end',
+    ],
+  },
+  {
+    id: 'read-blob-range-plan-chunks-cap-bypass',
+    layer: 'L2',
+    invariant: 'LocalNode::read_blob_range MUST enforce MAX_READ_BLOB_PLAN_CHUNKS against sub-64 MiB DAG chunk amplification',
+    file: 'crates/node-substrate/src/engine.rs',
+    before: `                        if plan.len() >= MAX_READ_BLOB_PLAN_CHUNKS {
+                            return Err(KernelError::QuotaExceeded.into());
+                        }`,
+    after: `                        if false && plan.len() >= MAX_READ_BLOB_PLAN_CHUNKS {
+                            return Err(KernelError::QuotaExceeded.into());
+                        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'blob_merkle_btree_fuzz',
+      'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
+    ],
+  },
+  {
+    id: 'read-blob-range-branch-visits-cap-bypass',
+    layer: 'L2',
+    invariant: 'LocalNode::read_blob_range MUST enforce MAX_READ_BLOB_BRANCH_VISITS against sub-64 MiB DAG branch amplification',
+    file: 'crates/node-substrate/src/engine.rs',
+    before: `                    if branch_visits > MAX_READ_BLOB_BRANCH_VISITS {
+                        return Err(KernelError::QuotaExceeded.into());
+                    }`,
+    after: `                    if false && branch_visits > MAX_READ_BLOB_BRANCH_VISITS {
+                        return Err(KernelError::QuotaExceeded.into());
+                    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'blob_merkle_btree_fuzz',
+      'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
+    ],
+  },
+  {
+    id: 'sync-controls-uc-scope-bypass',
+    layer: 'L3',
+    invariant: 'PeerLinkReq::SyncControls MUST reject offered UserControl records for users outside the domain scope',
+    file: 'crates/peer-fabric/src/engine.rs',
+    before: `                    if !allowed_uc_users.contains(&uc.user) {
+                        continue;
+                    }`,
+    after: `                    if false && !allowed_uc_users.contains(&uc.user) {
+                        continue;
+                    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'rbsr_sync_adversarial',
+      'rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz',
     ],
   },
 ];

@@ -770,5 +770,202 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
             oom_res.is_err(),
             "DAG-amplified >64 MiB read_blob_range MUST fail closed without OOM"
         );
+
+        // 5. Sub-64 MiB Merkle DAG amplification DoS protection:
+        //    5a. Exceed `MAX_READ_BLOB_PLAN_CHUNKS` (16,384) while `total_logical_length < 64 MiB`!
+        //        160-byte data chunk x 128 (Leaf) x 128 (h=2) x 2 (h=3) = 32,768 chunks (~5 MiB < 64 MiB).
+        let tiny_pt = vec![0x42u8; 160];
+        let tiny_sealed = seal_chunk(
+            &index,
+            phase_id,
+            &tiny_pt,
+            BlobCompressionPolicy::Off,
+            |_| None,
+            [0xE1; 32],
+            ObjectNonce::from_bytes([0xE1; 24]),
+        )
+        .expect("seal tiny");
+        let (Some(tiny_obj), tiny_desc) = tiny_sealed.into_parts() else {
+            panic!("fresh tiny");
+        };
+        store
+            .put_blob_chunk(
+                tiny_desc.chunk_id(),
+                Bytes::from(tiny_obj.to_canonical_bytes()),
+            )
+            .await
+            .expect("put tiny");
+        let (tiny_l1_obj, tiny_l1_ref) = seal_manifest_branch(
+            dom,
+            &ManifestBranchNodeV1::Leaf(vec![tiny_desc.clone(); 128]),
+            [0xE2; 32],
+            ObjectNonce::from_bytes([0xE2; 24]),
+        )
+        .expect("tiny l1");
+        let (tiny_h2_obj, tiny_h2_ref) = seal_manifest_branch(
+            dom,
+            &ManifestBranchNodeV1::Internal(vec![tiny_l1_ref.clone(); 128]),
+            [0xE3; 32],
+            ObjectNonce::from_bytes([0xE3; 24]),
+        )
+        .expect("tiny h2");
+        let (tiny_h3_obj, tiny_h3_ref) = seal_manifest_branch(
+            dom,
+            &ManifestBranchNodeV1::Internal(vec![tiny_h2_ref.clone(); 2]),
+            [0xE4; 32],
+            ObjectNonce::from_bytes([0xE4; 24]),
+        )
+        .expect("tiny h3");
+        for (o, r) in [
+            (&tiny_l1_obj, &tiny_l1_ref),
+            (&tiny_h2_obj, &tiny_h2_ref),
+            (&tiny_h3_obj, &tiny_h3_ref),
+        ] {
+            store
+                .put_blob_chunk(r.chunk_id(), Bytes::from(o.to_canonical_bytes()))
+                .await
+                .expect("put tiny branch");
+        }
+        let plan_cap_blob = BlobRef::from_tree(dom, tiny_h3_ref.clone()).expect("plan cap blob");
+        assert!(plan_cap_blob.total_logical_length() < 64 * 1024 * 1024);
+        let plan_cap_node_err = node
+            .read_blob_range(&plan_cap_blob, 0, plan_cap_blob.total_logical_length())
+            .await
+            .map(|b| b.len())
+            .expect_err("sub-64 MiB >16384-chunk DAG MUST fail QuotaExceeded in LocalNode");
+        assert!(
+            matches!(
+                plan_cap_node_err,
+                node_substrate::NodeError::Kernel(KernelError::QuotaExceeded)
+            ),
+            "expected QuotaExceeded on plan chunks cap, got {plan_cap_node_err:?}"
+        );
+        // Verify pure replica_kernel::read_blob_range ALSO enforces the exact same cap!
+        let mut branch_map = BTreeMap::new();
+        branch_map.insert(tiny_desc.chunk_id(), tiny_obj.clone());
+        branch_map.insert(tiny_l1_ref.chunk_id(), tiny_l1_obj);
+        branch_map.insert(tiny_h2_ref.chunk_id(), tiny_h2_obj);
+        branch_map.insert(tiny_h3_ref.chunk_id(), tiny_h3_obj);
+        let plan_cap_kernel_err = replica_kernel::read_blob_range(
+            &plan_cap_blob,
+            0,
+            plan_cap_blob.total_logical_length(),
+            |_| Some(index.clone()),
+            |cid| branch_map.get(&cid).cloned(),
+        )
+        .map(|b| b.len())
+        .expect_err("sub-64 MiB >16384-chunk DAG MUST fail QuotaExceeded in replica_kernel");
+        assert_eq!(plan_cap_kernel_err, KernelError::QuotaExceeded);
+
+        //    5b. Exceed `MAX_READ_BLOB_BRANCH_VISITS` (4,096) while chunk count (5,120) < 16,384
+        //        and total_logical_length (~819 KiB) << 64 MiB!
+        //        1-chunk Leaf x 128 (h=2) x 40 (h=3) = 5,120 leaf branch visits > 4,096.
+        let (single_l1_obj, single_l1_ref) = seal_manifest_branch(
+            dom,
+            &ManifestBranchNodeV1::Leaf(vec![tiny_desc.clone()]),
+            [0xE5; 32],
+            ObjectNonce::from_bytes([0xE5; 24]),
+        )
+        .expect("single l1");
+        let (visit_h2_obj, visit_h2_ref) = seal_manifest_branch(
+            dom,
+            &ManifestBranchNodeV1::Internal(vec![single_l1_ref.clone(); 128]),
+            [0xE6; 32],
+            ObjectNonce::from_bytes([0xE6; 24]),
+        )
+        .expect("visit h2");
+        let (visit_h3_obj, visit_h3_ref) = seal_manifest_branch(
+            dom,
+            &ManifestBranchNodeV1::Internal(vec![visit_h2_ref.clone(); 40]),
+            [0xE7; 32],
+            ObjectNonce::from_bytes([0xE7; 24]),
+        )
+        .expect("visit h3");
+        for (o, r) in [
+            (&single_l1_obj, &single_l1_ref),
+            (&visit_h2_obj, &visit_h2_ref),
+            (&visit_h3_obj, &visit_h3_ref),
+        ] {
+            store
+                .put_blob_chunk(r.chunk_id(), Bytes::from(o.to_canonical_bytes()))
+                .await
+                .expect("put visit branch");
+        }
+        let visit_cap_blob = BlobRef::from_tree(dom, visit_h3_ref.clone()).expect("visit cap blob");
+        assert!(visit_cap_blob.total_logical_length() < 1024 * 1024);
+        let visit_cap_node_err = node
+            .read_blob_range(&visit_cap_blob, 0, visit_cap_blob.total_logical_length())
+            .await
+            .map(|b| b.len())
+            .expect_err("sub-64 MiB >4096 branch visits MUST fail QuotaExceeded in LocalNode");
+        assert!(
+            matches!(
+                visit_cap_node_err,
+                node_substrate::NodeError::Kernel(KernelError::QuotaExceeded)
+            ),
+            "expected QuotaExceeded on branch visits cap, got {visit_cap_node_err:?}"
+        );
+        branch_map.insert(single_l1_ref.chunk_id(), single_l1_obj);
+        branch_map.insert(visit_h2_ref.chunk_id(), visit_h2_obj);
+        branch_map.insert(visit_h3_ref.chunk_id(), visit_h3_obj);
+        let visit_cap_kernel_err = replica_kernel::read_blob_range(
+            &visit_cap_blob,
+            0,
+            visit_cap_blob.total_logical_length(),
+            |_| Some(index.clone()),
+            |cid| branch_map.get(&cid).cloned(),
+        )
+        .map(|b| b.len())
+        .expect_err("sub-64 MiB >4096 branch visits MUST fail QuotaExceeded in replica_kernel");
+        assert_eq!(visit_cap_kernel_err, KernelError::QuotaExceeded);
+
+        // 6. Real `finish_gc_sweep` Mark->Sweep TOCTOU protection:
+        //    Run `step_gc_mark_only` cleanly while `tree_blob` is intact, THEN delete live
+        //    `leaf1_ref` before calling `finish_gc_sweep` -> MUST abort fail-closed and keep ALL chunks!
+        let toctou_orphan = BlobChunkId::from_bytes([0xFA; 32]);
+        store
+            .put_blob_chunk(toctou_orphan, Bytes::from_static(b"toctou-orphan"))
+            .await
+            .expect("put toctou orphan");
+        let mark_out = node.step_gc_mark_only(64).await.expect("mark only");
+        let reclaimable = match mark_out {
+            GcStepOutcome::Complete { reclaimable, .. } => {
+                assert!(reclaimable.contains(&toctou_orphan));
+                reclaimable
+            }
+            other => panic!("expected Complete from step_gc_mark_only, got {other:?}"),
+        };
+        // Delete live ManifestBranch between Mark and Sweep!
+        store
+            .delete_blob_chunks(&[leaf1_ref.chunk_id()])
+            .await
+            .expect("delete leaf1 between mark and sweep");
+        let sweep_out = node
+            .finish_gc_sweep(&reclaimable)
+            .await
+            .expect("finish_gc_sweep");
+        assert_eq!(
+            sweep_out,
+            GcStepOutcome::ConservativeAbortPendingDeps,
+            "finish_gc_sweep MUST re-expand tree manifests and abort fail-closed when a live branch vanishes!"
+        );
+        assert!(
+            store
+                .get_blob_chunk(toctou_orphan)
+                .await
+                .expect("get orphan")
+                .is_some(),
+            "aborted finish_gc_sweep MUST NOT delete any chunk"
+        );
+        for desc in &data_descs {
+            assert!(
+                store
+                    .get_blob_chunk(desc.chunk_id())
+                    .await
+                    .expect("get data")
+                    .is_some(),
+                "aborted finish_gc_sweep MUST preserve all live data chunks"
+            );
+        }
     });
 }

@@ -4,12 +4,13 @@
 
 use node_substrate::{
     AccessDomainId, BlobChunkId, BlobRef, ChunkDescriptor, ChunkEncoding, ChunkFingerprint,
-    ChunkKey, ChunkLogicalLen, CipherObjectV1, DeviceId, DeviceRef, DomainControlId, HpkeKeyPair,
-    InvitationWireReq, InvitationWireResp, KeyDistributionPayloadV1, KeyShardEntryV1,
-    KeyShardInclusionProofV1, KeyShardProofLevelV1, KeyShardV1, ManifestBranchNodeV1,
-    ManifestBranchRef, ObjectNonce, PairingWireReq, PairingWireResp, PhaseSecret, RangeFingerprint,
-    RangeNodeDigest, ReconcileBound, ReconcileMessageV1, ReconcileRangePayload, ReconcileRangeV1,
-    RecordId, RecoveryWireReq, RecoveryWireResp, UserId, derive_phase_secret_commit,
+    ChunkKey, ChunkLogicalLen, CipherObjectV1, ColdRecordMeta, DeviceId, DeviceRef,
+    DomainControlId, HpkeKeyPair, InvitationWireReq, InvitationWireResp, KernelCheckpointV1,
+    KeyDistributionPayloadV1, KeyShardEntryV1, KeyShardInclusionProofV1, KeyShardProofLevelV1,
+    KeyShardV1, LocalWorkEntry, ManifestBranchNodeV1, ManifestBranchRef, ObjectCheckpointV1,
+    ObjectNonce, PairingWireReq, PairingWireResp, PhaseSecret, RangeFingerprint, RangeNodeDigest,
+    ReconcileBound, ReconcileMessageV1, ReconcileRangePayload, ReconcileRangeV1, RecordId,
+    RecoveryWireReq, RecoveryWireResp, RefScope, UserId, derive_phase_secret_commit,
     seal_manifest_branch, seal_sharded_key_distribution,
 };
 use peer_fabric::{
@@ -94,6 +95,8 @@ fn check_all_wire_decoders(data: &[u8]) {
     assert_canonical_bijection::<DropUserEnvelopeV1>(data);
     assert_canonical_bijection::<ReconcileBound>(data);
     assert_canonical_bijection::<RangeFingerprint>(data);
+    assert_canonical_bijection::<ReconcileRangePayload>(data);
+    assert_canonical_bijection::<ReconcileRangeV1>(data);
     assert_canonical_bijection::<ReconcileMessageV1>(data);
     assert_canonical_bijection::<ManifestBranchRef>(data);
     assert_canonical_bijection::<ManifestBranchNodeV1>(data);
@@ -104,6 +107,11 @@ fn check_all_wire_decoders(data: &[u8]) {
     assert_canonical_bijection::<KeyShardProofLevelV1>(data);
     assert_canonical_bijection::<KeyShardInclusionProofV1>(data);
     assert_canonical_bijection::<KeyDistributionPayloadV1>(data);
+    assert_canonical_bijection::<RefScope>(data);
+    assert_canonical_bijection::<LocalWorkEntry>(data);
+    assert_canonical_bijection::<ColdRecordMeta>(data);
+    assert_canonical_bijection::<ObjectCheckpointV1>(data);
+    assert_canonical_bijection::<KernelCheckpointV1>(data);
 }
 
 #[test]

@@ -1132,26 +1132,64 @@ fn checkpoint_barriers_slot_swap_aad_lock_unlock_subkey_and_cold_tamper() {
         .expect("admit g");
 
     // Emit a RefScope::Subkey chain (8 records) so early subkey parents are evicted to NS_COLD_RECORDS,
-    // plus one record retaining `blob_ref` (which must NEVER be evicted while active_refs holds it!).
+    // PLUS a second distinct non-superseded SubkeyClaim retaining `blob_ref` so `active_refs` genuinely
+    // pins that record in hot RAM across cold eviction + checkpoint + GC!
     let subkey = SubkeyClaimV1 {
         owner_user: dev.user_id(),
         nonce: [0x55; 32],
     };
+    let subkey_pinned = SubkeyClaimV1 {
+        owner_user: dev.user_id(),
+        nonce: [0x56; 32],
+    };
+    let pinned_pt = RecordPlaintextV1::append(
+        StorageEpoch(1),
+        Some(subkey_pinned),
+        RecordPayloadV1::Inline(
+            InlinePayload::new(b"pinned-active-ref-subkey".to_vec()).expect("in"),
+        ),
+        BoundedCanonicalSet::<_, MAX_RETAINED_REFS_PER_RECORD>::try_new(vec![RetentionRef::Blob(
+            blob_ref.clone(),
+        )])
+        .expect("refs"),
+    )
+    .expect("pinned pt");
+    rng.fill_bytes(&mut n);
+    let pinned_rec = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain,
+            object: obj_id,
+            author: dev.device_ref(),
+            policy_phase: phase,
+            parents: BoundedCanonicalSet::<_, { MAX_MERGEABLE_PARENTS as usize }>::try_new(vec![
+                g_rid,
+            ])
+            .expect("p"),
+            write_grant: None,
+        },
+        &pinned_pt,
+        &secret,
+        ObjectNonce::from_bytes(n),
+        &dev,
+    )
+    .expect("sign pinned");
+    let pinned_rid = pinned_rec.record_id();
+    let _ = ref_kernel.accept_record(pinned_rec.clone(), AdmissionOrigin::Local);
+    let pinned_out =
+        block_on(node.admit_record_with_fabric_ops(pinned_rec, AdmissionOrigin::Local, Vec::new()))
+            .expect("admit pinned");
+    assert!(matches!(pinned_out, AcceptOutcome::Admitted { .. }));
+
     let mut prev = g_rid;
     let mut subkey_rids = Vec::new();
     for i in 0..8usize {
-        let retained = if i == 1 {
-            vec![RetentionRef::Blob(blob_ref.clone())]
-        } else {
-            Vec::new()
-        };
         let pt = RecordPlaintextV1::append(
             StorageEpoch(1),
             Some(subkey),
             RecordPayloadV1::Inline(
                 InlinePayload::new(format!("subkey-step-{i}").into_bytes()).expect("in"),
             ),
-            BoundedCanonicalSet::<_, MAX_RETAINED_REFS_PER_RECORD>::try_new(retained)
+            BoundedCanonicalSet::<_, MAX_RETAINED_REFS_PER_RECORD>::try_new(Vec::new())
                 .expect("refs"),
         )
         .expect("pt");
@@ -1232,10 +1270,52 @@ fn checkpoint_barriers_slot_swap_aad_lock_unlock_subkey_and_cold_tamper() {
     // 1. Multi-compaction slot alternation: Slot 1 -> Slot 0 -> Slot 1!
     assert!(block_on(node.compact_checkpoint()).expect("compact slot 1"));
     let slot_ns = KvNamespace::Kernel(4);
+    let cold_ns_check = KvNamespace::Kernel(5);
     assert!(
         block_on(raw_store.get(slot_ns, &[1u8]))
             .expect("g")
             .is_some()
+    );
+    // Verify `pinned_rid` (which holds `blob_ref` in `active_refs` via distinct `subkey_pinned`)
+    // stayed HOT in RAM (never counted as cold!) AND keeps `blob_ref` alive under conservative GC:
+    // deleting its write-through cold row MUST NOT break `object_records_async` (since hot records
+    // are read from RAM, not cold_records_digest), whereas cold-evicted `subkey_rids[0]` IS in cold!
+    let mut pinned_cold_key = Vec::with_capacity(96);
+    pinned_cold_key.extend_from_slice(domain.as_bytes());
+    pinned_cold_key.extend_from_slice(obj_id.as_bytes());
+    pinned_cold_key.extend_from_slice(pinned_rid.as_bytes());
+    let saved_pinned_cold =
+        block_on(raw_store.get(cold_ns_check, &pinned_cold_key)).expect("get pinned cold");
+    block_on(raw_store.commit_batch(vec![KvWriteOp::Delete {
+        ns: cold_ns_check,
+        key: pinned_cold_key.clone(),
+    }]))
+    .expect("del pinned cold row");
+    block_on(raw_store.flush_durable()).expect("flush");
+    let hot_check_recs = block_on(node.object_records_async(domain, obj_id)).expect(
+        "pinned_rid MUST be hot in RAM so deleting its cold row does NOT trip cold digest!",
+    );
+    assert!(
+        hot_check_recs.iter().any(|r| r.record_id == pinned_rid),
+        "pinned_rid must still be served directly from hot RAM!"
+    );
+    if let Some(orig) = saved_pinned_cold {
+        block_on(raw_store.commit_batch(vec![KvWriteOp::Put {
+            ns: cold_ns_check,
+            key: pinned_cold_key,
+            value: orig,
+        }]))
+        .expect("restore pinned cold row");
+        block_on(raw_store.flush_durable()).expect("flush");
+    }
+    let gc_pinned = block_on(node.step_conservative_gc(64)).expect("gc pinned");
+    assert!(matches!(
+        gc_pinned,
+        node_substrate::GcStepOutcome::Complete { .. }
+    ));
+    assert_eq!(
+        block_on(node.read_blob_range(&blob_ref, 0, 30)).expect("pinned blob intact after gc"),
+        b"pinned-by-active-ref-in-hot-ram"[..30]
     );
 
     // Append one more record and compact -> flips to Slot 0!
@@ -1536,12 +1616,135 @@ fn checkpoint_barriers_slot_swap_aad_lock_unlock_subkey_and_cold_tamper() {
         "expected cold record set digest mismatch, got: {digest_err}"
     );
 
-    // Restore cold row and confirm clean read resumes.
+    // 6c. Cross-object cold-row key-binding attack:
+    //     Put `orig_cold_row` under a mismatched 96-byte key (different record_id suffix) while keeping
+    //     the row's MAC completely intact -> MUST fail closed on exact `key == cold_record_key` binding!
+    let mut mismatched_key = cold_key.clone();
+    mismatched_key[95] ^= 0xFF;
     block_on(after_b3_store.commit_batch(vec![KvWriteOp::Put {
         ns: cold_ns,
-        key: cold_key,
-        value: orig_cold_row,
+        key: mismatched_key.clone(),
+        value: orig_cold_row.clone(),
     }]))
+    .expect("put mismatched key cold row");
+    block_on(after_b3_store.flush_durable()).expect("flush");
+    let key_bind_err = block_on(node_after_b3.object_records_async(domain, obj_id))
+        .expect_err("mismatched cold row key MUST fail closed even with valid MAC");
+    assert!(
+        key_bind_err.to_string().contains("key mismatch"),
+        "expected cold record key mismatch, got: {key_bind_err}"
+    );
+    // Clean up mismatched key.
+    block_on(after_b3_store.commit_batch(vec![KvWriteOp::Delete {
+        ns: cold_ns,
+        key: mismatched_key,
+    }]))
+    .expect("del mismatched");
+    block_on(after_b3_store.flush_durable()).expect("flush");
+
+    // 6d. Count-preserving 1-for-1 cold-row swap (isolates XOR `cold_records_digest` from `cold_record_count`!):
+    //     Fork `after_b3_store` (same `store_id` & `master_key`!), admit & compact 4 extra records so
+    //     a BRAND NEW validly MAC'd cold row (`swap_key`, `swap_row`) is minted for `obj_id`, then
+    //     swap `cold_key` 1-for-1 with `swap_key` in `after_b3_store` so `observed_cold_count == expected_cold_count`
+    //     while `observed_cold_digest != expected_cold_digest`!
+    let fork_store = Arc::new(after_b3_store.crash_and_recover());
+    let fork_node = block_on(LocalNode::boot_from_store(
+        dev.clone(),
+        Arc::clone(&net) as _,
+        Arc::clone(&fork_store) as _,
+        Arc::clone(&key) as _,
+        Arc::clone(&env) as _,
+    ))
+    .expect("boot fork");
+    fork_node
+        .set_compaction_policy(CompactionPolicy {
+            wal_compaction_interval: 0,
+            hot_record_cap: 3,
+        })
+        .expect("fork pol");
+    let mut fork_prev = rec_b2.record_id();
+    let mut extra_rids = Vec::new();
+    for j in 0u8..4 {
+        let pt_x = RecordPlaintextV1::append(
+            StorageEpoch(1),
+            Some(subkey),
+            RecordPayloadV1::Inline(InlinePayload::new(vec![0xCC, j]).expect("in")),
+            BoundedCanonicalSet::<_, MAX_RETAINED_REFS_PER_RECORD>::try_new(Vec::new())
+                .expect("refs"),
+        )
+        .expect("pt_x");
+        rng.fill_bytes(&mut n);
+        let rx = SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain,
+                object: obj_id,
+                author: dev.device_ref(),
+                policy_phase: phase,
+                parents: BoundedCanonicalSet::<_, { MAX_MERGEABLE_PARENTS as usize }>::try_new(
+                    vec![fork_prev],
+                )
+                .expect("p"),
+                write_grant: None,
+            },
+            &pt_x,
+            &secret,
+            ObjectNonce::from_bytes(n),
+            &dev,
+        )
+        .expect("sign x");
+        fork_prev = rx.record_id();
+        extra_rids.push(fork_prev);
+        let _ = block_on(fork_node.admit_record_with_fabric_ops(
+            rx,
+            AdmissionOrigin::Local,
+            Vec::new(),
+        ))
+        .expect("admit x");
+    }
+    let _ = block_on(fork_node.compact_checkpoint()).expect("fork compact");
+    let swap_rid = extra_rids[0];
+    let mut swap_key = Vec::with_capacity(96);
+    swap_key.extend_from_slice(domain.as_bytes());
+    swap_key.extend_from_slice(obj_id.as_bytes());
+    swap_key.extend_from_slice(swap_rid.as_bytes());
+    let swap_row = block_on(fork_store.get(cold_ns, &swap_key))
+        .expect("get swap")
+        .expect("extra_rids[0] was evicted to cold in fork");
+    // Delete `cold_key` and insert `swap_key` in `after_b3_store` (exact same count, valid MAC, valid key!).
+    block_on(after_b3_store.commit_batch(vec![
+        KvWriteOp::Delete {
+            ns: cold_ns,
+            key: cold_key.clone(),
+        },
+        KvWriteOp::Put {
+            ns: cold_ns,
+            key: swap_key.clone(),
+            value: swap_row,
+        },
+    ]))
+    .expect("swap 1-for-1");
+    block_on(after_b3_store.flush_durable()).expect("flush swap");
+    let xor_err = block_on(node_after_b3.object_records_async(domain, obj_id))
+        .expect_err("count-preserving 1-for-1 cold row swap MUST fail XOR cold_records_digest!");
+    assert!(
+        xor_err
+            .to_string()
+            .contains("cold record set digest mismatch"),
+        "expected cold record set digest mismatch on 1-for-1 swap, got: {xor_err}"
+    );
+
+    // Restore cold row (remove swap_key, restore cold_key) and confirm clean read resumes.
+    block_on(after_b3_store.commit_batch(vec![
+        KvWriteOp::Delete {
+            ns: cold_ns,
+            key: swap_key,
+        },
+        KvWriteOp::Put {
+            ns: cold_ns,
+            key: cold_key,
+            value: orig_cold_row,
+        },
+    ]))
     .expect("restore cold row");
     block_on(after_b3_store.flush_durable()).expect("flush");
     assert_eq!(
@@ -1566,4 +1769,493 @@ fn checkpoint_barriers_slot_swap_aad_lock_unlock_subkey_and_cold_tamper() {
         !cp.fits_decode_limits(),
         "checkpoint exceeding MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ MUST report fits_decode_limits() == false"
     );
+}
+
+/// Fault wrapper supporting N-th `commit_batch` failure and next `put_blob_chunk` failure for
+/// mixed-origin Group Commit error isolation and durable blob/shard write gate tests.
+struct CountingFaultStore {
+    inner: Arc<InMemoryRawStore>,
+    fail_commit_on_call: std::sync::atomic::AtomicUsize,
+    commit_calls: std::sync::atomic::AtomicUsize,
+    fail_next_put_blob_chunk: std::sync::atomic::AtomicBool,
+}
+
+impl CountingFaultStore {
+    fn new(inner: Arc<InMemoryRawStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fail_commit_on_call: std::sync::atomic::AtomicUsize::new(0),
+            commit_calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_next_put_blob_chunk: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn arm_fail_commit_on_call(&self, one_based_call: usize) {
+        self.commit_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.fail_commit_on_call
+            .store(one_based_call, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn arm_fail_next_put_blob(&self) {
+        self.fail_next_put_blob_chunk
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl RawStorePort for CountingFaultStore {
+    fn commit_batch(&self, ops: Vec<KvWriteOp>) -> HalFuture<'_, Result<(), HalError>> {
+        let target = self
+            .fail_commit_on_call
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if target > 0 {
+            let n = self
+                .commit_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if n == target {
+                self.fail_commit_on_call
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                return Box::pin(async {
+                    Err(HalError::Store("injected nth commit_batch failure".into()))
+                });
+            }
+        }
+        self.inner.commit_batch(ops)
+    }
+
+    fn flush_durable(&self) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.flush_durable()
+    }
+
+    fn get(&self, ns: KvNamespace, key: &[u8]) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+        self.inner.get(ns, key)
+    }
+
+    fn multi_get(
+        &self,
+        ns: KvNamespace,
+        keys: &[Vec<u8>],
+    ) -> HalFuture<'_, Result<Vec<Option<Bytes>>, HalError>> {
+        self.inner.multi_get(ns, keys)
+    }
+
+    fn scan_range(
+        &self,
+        ns: KvNamespace,
+        range: KeyRange,
+        cursor: Option<PageCursor>,
+        limit: std::num::NonZeroU32,
+    ) -> HalFuture<'_, Result<KvPage, HalError>> {
+        self.inner.scan_range(ns, range, cursor, limit)
+    }
+
+    fn delete_range(
+        &self,
+        ns: KvNamespace,
+        start_inclusive: Vec<u8>,
+        end_inclusive: Vec<u8>,
+    ) -> HalFuture<'_, Result<u64, HalError>> {
+        self.inner.delete_range(ns, start_inclusive, end_inclusive)
+    }
+
+    fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>> {
+        if self
+            .fail_next_put_blob_chunk
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async {
+                Err(HalError::Store("injected put_blob_chunk failure".into()))
+            });
+        }
+        self.inner.put_blob_chunk(id, bytes)
+    }
+
+    fn put_blob_chunks(
+        &self,
+        chunks: Vec<(BlobChunkId, Bytes)>,
+    ) -> HalFuture<'_, Result<(), HalError>> {
+        if self
+            .fail_next_put_blob_chunk
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async {
+                Err(HalError::Store("injected put_blob_chunks failure".into()))
+            });
+        }
+        self.inner.put_blob_chunks(chunks)
+    }
+
+    fn get_blob_chunk(&self, id: BlobChunkId) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+        self.inner.get_blob_chunk(id)
+    }
+
+    fn has_blob_chunks(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> HalFuture<'_, Result<BTreeSet<BlobChunkId>, HalError>> {
+        self.inner.has_blob_chunks(ids)
+    }
+
+    fn delete_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.delete_blob_chunks(ids)
+    }
+
+    fn list_blob_chunk_ids(&self) -> HalFuture<'_, Result<Vec<BlobChunkId>, HalError>> {
+        self.inner.list_blob_chunk_ids()
+    }
+}
+
+#[test]
+fn history_seal_cold_eviction_mixed_group_commit_and_blob_write_gate() {
+    let mut rng = SplitMix64(0x5EA1_C01D);
+    let (dev, domain, secret, phase, ucs, dom_gen, mut ref_kernel) = setup_domain_and_kernel(404);
+    let hub = InMemoryNetHub::new();
+    let ep = EndpointId::from_bytes([0x44; 32]);
+    let net = hub.register_endpoint(ep);
+    let raw_store = Arc::new(InMemoryRawStore::new());
+    let fault_store = CountingFaultStore::new(Arc::clone(&raw_store));
+    let key = Arc::new(InMemoryKey::from_seed([0x51; 32]));
+    let env = Arc::new(DeterministicEnv::new(404, 1_700_000_000_000));
+
+    let node = block_on(LocalNode::boot_from_store(
+        dev.clone(),
+        Arc::clone(&net) as _,
+        Arc::clone(&fault_store) as _,
+        Arc::clone(&key) as _,
+        Arc::clone(&env) as _,
+    ))
+    .expect("boot");
+    node.set_compaction_policy(CompactionPolicy {
+        wal_compaction_interval: 0,
+        hot_record_cap: 3,
+    })
+    .expect("pol");
+
+    for uc in &ucs {
+        block_on(node.apply_user_control(uc.clone())).expect("uc");
+    }
+    let _ = block_on(node.apply_domain_control(dom_gen)).expect("dom_gen");
+    block_on(node.register_phase_secret(domain, phase, secret.clone())).expect("secret");
+
+    // 1. Build an object with two branches:
+    //    - Good branch: G -> A1 -> A2 -> A3 -> A4 -> A5 (early G/A1/A2 evicted to cold!)
+    //    - Bad branch (excluded from HistorySeal!): G -> B1_cold -> B2_cold -> B3_hot_child
+    //    - Plus a hot-only bad leaf B_hot_only off A5!
+    let spec = ObjectGenesisV1 {
+        type_id: TypeId::new("core.seal_cold@1").expect("type"),
+        write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+        dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dag"),
+        flags: ObjectFlags::default(),
+        creator_user: dev.user_id(),
+        creation_nonce: [0x88; 32],
+        initial_content_root: None,
+    };
+    let obj_id = spec.derive_object_id(domain);
+    let mut n = [0u8; 24];
+    rng.fill_bytes(&mut n);
+    let g_rec = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain,
+            object: obj_id,
+            author: dev.device_ref(),
+            policy_phase: phase,
+            parents: BoundedCanonicalSet::<_, { MAX_MERGEABLE_PARENTS as usize }>::try_new(
+                Vec::new(),
+            )
+            .expect("p"),
+            write_grant: None,
+        },
+        &RecordPlaintextV1::genesis(
+            StorageEpoch(1),
+            spec,
+            None,
+            BoundedCanonicalSet::<_, MAX_RETAINED_REFS_PER_RECORD>::try_new(Vec::new())
+                .expect("refs"),
+        )
+        .expect("g pt"),
+        &secret,
+        ObjectNonce::from_bytes(n),
+        &dev,
+    )
+    .expect("sign g");
+    let g_rid = g_rec.record_id();
+    let _ = ref_kernel.accept_record(g_rec.clone(), AdmissionOrigin::Local);
+    let _ = block_on(node.admit_record_with_fabric_ops(g_rec, AdmissionOrigin::Local, Vec::new()))
+        .expect("admit g");
+
+    let mut append_rec = |parent: RecordId, label: &str| -> RecordId {
+        rng.fill_bytes(&mut n);
+        let rec = SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain,
+                object: obj_id,
+                author: dev.device_ref(),
+                policy_phase: phase,
+                parents: BoundedCanonicalSet::<_, { MAX_MERGEABLE_PARENTS as usize }>::try_new(
+                    vec![parent],
+                )
+                .expect("p"),
+                write_grant: None,
+            },
+            &RecordPlaintextV1::append(
+                StorageEpoch(1),
+                None,
+                RecordPayloadV1::Inline(InlinePayload::new(label.as_bytes().to_vec()).expect("in")),
+                BoundedCanonicalSet::<_, MAX_RETAINED_REFS_PER_RECORD>::try_new(Vec::new())
+                    .expect("refs"),
+            )
+            .expect("pt"),
+            &secret,
+            ObjectNonce::from_bytes(n),
+            &dev,
+        )
+        .expect("sign");
+        let rid = rec.record_id();
+        let _ = ref_kernel.accept_record(rec.clone(), AdmissionOrigin::Local);
+        let out =
+            block_on(node.admit_record_with_fabric_ops(rec, AdmissionOrigin::Local, Vec::new()))
+                .expect("admit");
+        assert!(matches!(out, AcceptOutcome::Admitted { .. }));
+        rid
+    };
+
+    let b1_cold = append_rec(g_rid, "B1-cold-excluded");
+    let b2_cold = append_rec(b1_cold, "B2-cold-excluded");
+    let a1 = append_rec(g_rid, "A1-good");
+    let a2 = append_rec(a1, "A2-good");
+    let a3 = append_rec(a2, "A3-good");
+    let a4 = append_rec(a3, "A4-good");
+    let a5 = append_rec(a4, "A5-good");
+    // Compact so G, B1_cold, B2_cold, A1, A2 are evicted to NS_COLD_RECORDS!
+    assert!(block_on(node.compact_checkpoint()).expect("compact before seal"));
+    let cold_ns = KvNamespace::Kernel(5);
+    let make_cold_key = |rid: RecordId| {
+        let mut k = Vec::with_capacity(96);
+        k.extend_from_slice(domain.as_bytes());
+        k.extend_from_slice(obj_id.as_bytes());
+        k.extend_from_slice(rid.as_bytes());
+        k
+    };
+    assert!(
+        block_on(raw_store.get(cold_ns, &make_cold_key(b1_cold)))
+            .expect("g")
+            .is_some(),
+        "precondition: B1_cold MUST be in NS_COLD_RECORDS before HistorySeal"
+    );
+
+    // Now append a HOT child of B2_cold AND a HOT excluded leaf off A5!
+    let b3_hot_child = append_rec(b2_cold, "B3-hot-child-of-cold-excluded");
+    let b_hot_only = append_rec(a5, "B-hot-only-excluded");
+
+    // Apply `RotatePhase` carrying `HistorySealV1::Inline` containing ONLY `{G, A1..A5}`!
+    let kept_set: BTreeSet<RecordId> = [g_rid, a1, a2, a3, a4, a5].into_iter().collect();
+    let seal = node_substrate::HistorySealV1::Inline(
+        BoundedCanonicalSet::try_new(kept_set.iter().copied().collect()).expect("seal set"),
+    );
+    let next_secret = PhaseSecret::from_bytes([0x99; 32]);
+    let rot_dc = DomainControlRecordV1::sign_with_seal_and_commit(
+        domain,
+        Some(phase),
+        1,
+        0,
+        None,
+        DomainControlOp::RotatePhase,
+        Some(seal),
+        Some(node_substrate::derive_phase_secret_commit(
+            domain,
+            &next_secret,
+        )),
+        &dev,
+    );
+    let _ = ref_kernel
+        .apply_domain_control(rot_dc.clone())
+        .expect("ref seal");
+    let _ = block_on(node.apply_domain_control(rot_dc)).expect("node seal");
+
+    // Verify IMMEDIATELY (before compaction!) that EVERY read surface excludes ALL 4 evicted records
+    // (cold + hot transitive descendants) AND preserves exact `causal_height` of hot records with cold parents!
+    let verify_node_matches_ref = |n_ref: &LocalNode, stage: &str| {
+        let obj_recs = block_on(n_ref.object_records_async(domain, obj_id)).expect("obj recs");
+        let dom_recs = block_on(n_ref.domain_records_async(domain)).expect("dom recs");
+        let scope_ids =
+            block_on(n_ref.domain_record_ids_in_scope_async(domain, None)).expect("scope ids");
+        let unsealed_ids = block_on(n_ref.admitted_records_in_unsealed_phases_async(domain, None))
+            .expect("unsealed");
+        assert!(
+            unsealed_ids.is_empty(),
+            "{stage}: phase 0 is sealed so unsealed set must be empty"
+        );
+        assert_eq!(obj_recs.len(), kept_set.len(), "{stage}: obj_recs len");
+        assert_eq!(dom_recs.len(), kept_set.len(), "{stage}: dom_recs len");
+        assert_eq!(scope_ids, kept_set, "{stage}: scope_ids");
+        let ref_obj = ref_kernel.object(domain, obj_id).expect("ref obj");
+        for r in &obj_recs {
+            assert!(kept_set.contains(&r.record_id), "{stage}: kept only");
+            assert_eq!(
+                r.causal_height,
+                ref_obj.causal_height(r.record_id).unwrap_or(0),
+                "{stage}: causal_height must NOT reset to 1 for hot records with cold parents!"
+            );
+        }
+        for evicted in [b1_cold, b2_cold, b3_hot_child, b_hot_only] {
+            assert!(
+                block_on(n_ref.get_record_async(domain, evicted))
+                    .expect("get evicted")
+                    .is_none(),
+                "{stage}: evicted record {evicted:?} MUST NOT resurrect on get_record_async!"
+            );
+        }
+    };
+    verify_node_matches_ref(&node, "pre-compaction");
+
+    // Simulate power-loss crash BEFORE compaction -> reboot replays WAL HistorySeal idempotently!
+    let pre_compact_crash = Arc::new(raw_store.crash_and_recover());
+    let reboot_pre = block_on(LocalNode::boot_from_store(
+        dev.clone(),
+        Arc::clone(&net) as _,
+        Arc::clone(&pre_compact_crash) as _,
+        Arc::clone(&key) as _,
+        Arc::clone(&env) as _,
+    ))
+    .expect("reboot pre-compaction");
+    verify_node_matches_ref(&reboot_pre, "crash-before-compaction");
+
+    // Now compact checkpoint on `node` -> Barrier 2 atomically deletes evicted cold rows from NS_COLD_RECORDS!
+    assert!(block_on(node.compact_checkpoint()).expect("compact after seal"));
+    assert!(
+        block_on(raw_store.get(cold_ns, &make_cold_key(b1_cold)))
+            .expect("check b1 deleted")
+            .is_none(),
+        "Barrier 2 MUST atomically purge evicted cold row B1_cold from NS_COLD_RECORDS!"
+    );
+    assert!(
+        block_on(raw_store.get(cold_ns, &make_cold_key(b2_cold)))
+            .expect("check b2 deleted")
+            .is_none(),
+        "Barrier 2 MUST atomically purge evicted cold row B2_cold from NS_COLD_RECORDS!"
+    );
+
+    // Reboot from compacted checkpoint -> ZERO bricking, ZERO resurrection!
+    let post_compact_crash = Arc::new(raw_store.crash_and_recover());
+    let reboot_post = block_on(LocalNode::boot_from_store(
+        dev.clone(),
+        Arc::clone(&net) as _,
+        Arc::clone(&post_compact_crash) as _,
+        Arc::clone(&key) as _,
+        Arc::clone(&env) as _,
+    ))
+    .expect("reboot post-compaction");
+    verify_node_matches_ref(&reboot_post, "reboot-after-compaction");
+
+    // 2. Mixed-origin (`Local` + `Remote`) concurrent Group Commit error isolation:
+    //    Register `next_secret` for the new phase so we can admit records in phase 1.
+    let phase1 = node.domain_state(domain).expect("st").expect("dom").head();
+    block_on(node.register_phase_secret(domain, phase1, next_secret.clone())).expect("reg p1");
+    let make_p1_rec = |label: &str, nonce_byte: u8| {
+        SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain,
+                object: obj_id,
+                author: dev.device_ref(),
+                policy_phase: phase1,
+                parents: BoundedCanonicalSet::<_, { MAX_MERGEABLE_PARENTS as usize }>::try_new(
+                    vec![a5],
+                )
+                .expect("p"),
+                write_grant: None,
+            },
+            &RecordPlaintextV1::append(
+                StorageEpoch(2),
+                None,
+                RecordPayloadV1::Inline(InlinePayload::new(label.as_bytes().to_vec()).expect("in")),
+                BoundedCanonicalSet::<_, MAX_RETAINED_REFS_PER_RECORD>::try_new(Vec::new())
+                    .expect("refs"),
+            )
+            .expect("pt"),
+            &next_secret,
+            ObjectNonce::from_bytes([nonce_byte; 24]),
+            &dev,
+        )
+        .expect("sign p1")
+    };
+    let local_rec = make_p1_rec("mixed-local-ok", 0xF1);
+    let remote_rec = make_p1_rec("mixed-remote-fail", 0xF2);
+    let local_rid = local_rec.record_id();
+    // Fail the 2nd `commit_batch` call (the `Remote` item in the heterogeneous batch)!
+    fault_store.arm_fail_commit_on_call(2);
+    type AdmitFut<'a> = Pin<Box<dyn Future<Output = Result<AcceptOutcome, NodeError>> + 'a>>;
+    let mixed_futs: Vec<AdmitFut<'_>> = vec![
+        Box::pin(node.admit_record_with_fabric_ops(local_rec, AdmissionOrigin::Local, Vec::new())),
+        Box::pin(node.admit_record_with_fabric_ops(
+            remote_rec,
+            AdmissionOrigin::Remote,
+            Vec::new(),
+        )),
+    ];
+    let mixed_results = poll_all(mixed_futs);
+    assert!(
+        matches!(mixed_results[0], Ok(AcceptOutcome::Admitted { .. })),
+        "item 0 (already committed) MUST NOT be falsely failed by item 1's error: {:?}",
+        mixed_results[0]
+    );
+    assert!(
+        mixed_results[1].is_err(),
+        "item 1 (whose commit_batch failed) MUST return Err: {:?}",
+        mixed_results[1]
+    );
+    assert!(
+        node.is_commit_indeterminate(),
+        "failed item 1 commit MUST latch IndeterminateCommit"
+    );
+    block_on(node.recover_from_store()).expect("recover after mixed commit fail");
+    assert!(
+        block_on(node.get_record_async(domain, local_rid))
+            .expect("get local")
+            .is_some(),
+        "item 0 MUST remain durably persisted after recovery"
+    );
+
+    // 3. `IndeterminateCommit` latch on `put_raw_blob_chunk` & `store_key_distribution_shards`!
+    let index = node_substrate::DomainIndexKey::derive_from_phase_secret(domain, &next_secret);
+    let sealed_chunk = node_substrate::seal_chunk(
+        &index,
+        phase1,
+        b"blob-write-gate-test",
+        BlobCompressionPolicy::Off,
+        |_| None,
+        [0xC1; 32],
+        ObjectNonce::from_bytes([0xC2; 24]),
+    )
+    .expect("seal chunk");
+    let (Some(c_obj), c_desc) = sealed_chunk.into_parts() else {
+        panic!("fresh");
+    };
+    fault_store.arm_fail_next_put_blob();
+    let blob_err = block_on(
+        node.put_raw_blob_chunk(c_desc.chunk_id(), Bytes::from(c_obj.to_canonical_bytes())),
+    )
+    .expect_err("put_raw_blob_chunk failure MUST fail closed");
+    assert!(matches!(blob_err, NodeError::IndeterminateCommit(_)));
+    assert!(node.is_commit_indeterminate());
+    block_on(node.recover_from_store()).expect("recover after blob fail");
+    assert!(!node.is_commit_indeterminate());
+
+    let sealed_kd = node_substrate::seal_sharded_key_distribution(
+        domain,
+        1,
+        0,
+        &next_secret,
+        node_substrate::derive_phase_secret_commit(domain, &next_secret),
+        &[(dev.device_ref(), dev.hpke_public_key())],
+        || [0xC3; 32],
+    )
+    .expect("seal kd");
+    fault_store.arm_fail_commit_on_call(1);
+    let kd_err = block_on(node.store_key_distribution_shards(domain, phase1, &sealed_kd.shards))
+        .expect_err("store_key_distribution_shards failure MUST latch IndeterminateCommit");
+    assert!(matches!(kd_err, NodeError::IndeterminateCommit(_)));
+    assert!(node.is_commit_indeterminate());
+    block_on(node.recover_from_store()).expect("recover after kd fail");
+    assert!(!node.is_commit_indeterminate());
 }

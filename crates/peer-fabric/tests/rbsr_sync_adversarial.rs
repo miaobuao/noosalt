@@ -1118,8 +1118,743 @@ async fn rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz() {
         "unauthenticated push_only MUST NOT persist foreign UserControl records into victim store!"
     );
 
+    // 4c. Non-member Eve probing EVERY post-SyncControls domain RPC directly over authenticated
+    //     PeerLink MUST receive `PeerLinkResp::Unauthorized` from the unified pre-dispatch gate!
+    let dummy_rec_id = RecordId::from_bytes([0xAB; 32]);
+    let dummy_chunk_id = node_substrate::BlobChunkId::from_bytes([0xCD; 32]);
+    let unauthorized_probes = [
+        PeerLinkReq::Reconcile {
+            domain: dom,
+            aoi: ObjectScope::All,
+            message: ReconcileMessageV1::new(vec![ReconcileRangeV1 {
+                upper: ReconcileBound::Infinity,
+                payload: ReconcileRangePayload::Skip,
+            }])
+            .expect("skip"),
+        },
+        PeerLinkReq::PushRecords {
+            domain: dom,
+            records: Vec::new(),
+        },
+        PeerLinkReq::FetchRecords {
+            domain: dom,
+            aoi: ObjectScope::All,
+            record_ids: vec![dummy_rec_id],
+        },
+        PeerLinkReq::FinalizeSync {
+            domain: dom,
+            aoi: ObjectScope::All,
+        },
+        PeerLinkReq::FetchChunks {
+            domain: dom,
+            chunk_ids: vec![dummy_chunk_id],
+        },
+    ];
+    for probe in unauthorized_probes {
+        let resp = send_raw_rpc(Arc::clone(&eve_node), probe.clone()).await;
+        assert_eq!(
+            resp,
+            PeerLinkResp::Unauthorized,
+            "non-member direct RPC {probe:?} MUST fail closed with Unauthorized"
+        );
+    }
+
     let _ = eve_u;
     for t in alice_tasks.into_iter().chain(bob_tasks).chain(eve_tasks) {
         t.abort();
     }
+}
+
+/// Custom adversarial RawNetPort wrapper that intercepts outbound `PEER_LINK_ALPN` streams to a
+/// specific target endpoint and runs a scripted Byzantine responder after completing a real
+/// authenticated handshake!
+struct ByzantineResponderNet {
+    inner: Arc<dyn RawNetPort>,
+    victim_ep: EndpointId,
+    responder_node: Arc<LocalNode>,
+    mode: Arc<std::sync::Mutex<ByzantineMode>>,
+}
+
+#[derive(Clone, Copy)]
+enum ByzantineMode {
+    EmptyPageHasMore,
+    InfiniteControlPages,
+    NonConvergingRbsr,
+    FetchRecordsFirstEmptySecondValid,
+    InfiniteFetchRecordsRounds,
+    UnauthorizedOnPushOnly,
+}
+
+impl RawNetPort for ByzantineResponderNet {
+    fn local_endpoint_id(&self) -> EndpointId {
+        self.inner.local_endpoint_id()
+    }
+
+    fn max_mesh_frame_bytes(&self) -> usize {
+        self.inner.max_mesh_frame_bytes()
+    }
+
+    fn join_topic(
+        &self,
+        topic: TopicId,
+        bootstrap_peers: Vec<EndpointId>,
+    ) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.join_topic(topic, bootstrap_peers)
+    }
+
+    fn leave_topic(&self, topic: TopicId) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.leave_topic(topic)
+    }
+
+    fn broadcast(&self, topic: TopicId, frame: Bytes) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.broadcast(topic, frame)
+    }
+
+    fn next_mesh_event(&self) -> HalFuture<'_, Option<MeshEvent>> {
+        self.inner.next_mesh_event()
+    }
+
+    fn open_raw_stream(
+        &self,
+        peer: EndpointId,
+        alpn: AlpnId,
+    ) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>> {
+        if peer == self.victim_ep && alpn.as_bytes() == peer_fabric::PEER_LINK_ALPN {
+            let mode = *self.mode.lock().expect("mode");
+            let resp_node = Arc::clone(&self.responder_node);
+            return Box::pin(async move {
+                let (client_tx, mut server_rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+                let (server_tx, client_rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+                tokio::spawn(async move {
+                    // Complete authentic bidirectional Ed25519 PeerLink handshake first.
+                    let Some(hello_bytes) = server_rx.recv().await else {
+                        return;
+                    };
+                    let Ok(hello) =
+                        node_substrate::HandshakeHello::from_canonical_bytes(&hello_bytes)
+                    else {
+                        return;
+                    };
+                    let caps = PeerCaps::new(
+                        StorageClass::Durable,
+                        NonZeroU32::new(256 * 1024).expect("nz"),
+                        ProtocolFlags::V1,
+                    );
+                    let Ok((resp_state, resp_auth)) =
+                        resp_node.respond_handshake(caps.to_canonical_bytes(), hello)
+                    else {
+                        return;
+                    };
+                    if server_tx
+                        .send(Bytes::from(resp_auth.to_canonical_bytes()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let Some(sig_bytes) = server_rx.recv().await else {
+                        return;
+                    };
+                    let Ok(client_sig) =
+                        node_substrate::Ed25519Signature::from_canonical_bytes(&sig_bytes)
+                    else {
+                        return;
+                    };
+                    if resp_node
+                        .finish_responder_handshake(resp_state, &client_sig)
+                        .is_err()
+                    {
+                        return;
+                    }
+
+                    // Scripted Byzantine RPC responses!
+                    let empty_sync_resp = |has_more_uc: bool, ucs: Vec<UserControlRecordV1>| {
+                        PeerLinkResp::SyncControls(Box::new(
+                            peer_fabric::SyncControlsResponsePayload {
+                                user_controls: ucs,
+                                has_more_user_controls: has_more_uc,
+                                domain_controls: Vec::new(),
+                                has_more_domain_controls: false,
+                                remote_control_head: None,
+                                shared_objects: ObjectScope::All,
+                                remote_aoi_version: 0,
+                                phase_secret_envelopes: Vec::new(),
+                            },
+                        ))
+                    };
+                    let mut fetch_call = 0usize;
+                    let mut rbsr_call = 0u32;
+                    while let Some(req_bytes) = server_rx.recv().await {
+                        let Ok(req) = PeerLinkReq::from_canonical_bytes(&req_bytes) else {
+                            break;
+                        };
+                        let resp = match (mode, req) {
+                            (
+                                ByzantineMode::EmptyPageHasMore,
+                                PeerLinkReq::SyncControls { push_only, .. },
+                            ) => empty_sync_resp(!push_only, Vec::new()),
+                            (
+                                ByzantineMode::InfiniteControlPages,
+                                PeerLinkReq::SyncControls { push_only, .. },
+                            ) => {
+                                if push_only {
+                                    empty_sync_resp(false, Vec::new())
+                                } else {
+                                    let uc = resp_node
+                                        .user_control_records(
+                                            resp_node.local_device().expect("d").user_id(),
+                                        )
+                                        .expect("ucs");
+                                    empty_sync_resp(true, uc)
+                                }
+                            }
+                            (
+                                ByzantineMode::UnauthorizedOnPushOnly,
+                                PeerLinkReq::SyncControls {
+                                    push_only: true, ..
+                                },
+                            ) => PeerLinkResp::Unauthorized,
+                            (
+                                ByzantineMode::NonConvergingRbsr,
+                                PeerLinkReq::SyncControls { .. },
+                            ) => empty_sync_resp(false, Vec::new()),
+                            (ByzantineMode::NonConvergingRbsr, PeerLinkReq::Reconcile { .. }) => {
+                                PeerLinkResp::Reconcile {
+                                    message: Some(
+                                        ReconcileMessageV1::new(vec![ReconcileRangeV1 {
+                                            upper: ReconcileBound::Infinity,
+                                            payload: ReconcileRangePayload::Fingerprint(
+                                                RangeFingerprint::from_bytes([0xEE; 16]),
+                                            ),
+                                        }])
+                                        .expect("fp"),
+                                    ),
+                                    request_ids: Vec::new(),
+                                    offer_ids: Vec::new(),
+                                }
+                            }
+                            (
+                                ByzantineMode::InfiniteFetchRecordsRounds,
+                                PeerLinkReq::SyncControls { .. },
+                            ) => empty_sync_resp(false, Vec::new()),
+                            (
+                                ByzantineMode::InfiniteFetchRecordsRounds,
+                                PeerLinkReq::Reconcile { .. },
+                            ) => {
+                                // Offer 2,048 unique IDs per round across 33 rounds = 67,584 IDs ->
+                                // 67,584 / 256 = 264 FetchRecords rounds > MAX_FETCH_RECORDS_ROUNDS (256)!
+                                rbsr_call += 1;
+                                let mut offers = Vec::with_capacity(2_048);
+                                for j in 0u32..2_048 {
+                                    let mut b = [0u8; 32];
+                                    b[..4].copy_from_slice(&rbsr_call.to_be_bytes());
+                                    b[4..8].copy_from_slice(&j.to_be_bytes());
+                                    offers.push(RecordId::from_bytes(b));
+                                }
+                                let next_msg = if rbsr_call < 33 {
+                                    Some(
+                                        ReconcileMessageV1::new(vec![ReconcileRangeV1 {
+                                            upper: ReconcileBound::Infinity,
+                                            payload: ReconcileRangePayload::Fingerprint(
+                                                RangeFingerprint::from_bytes([0xDD; 16]),
+                                            ),
+                                        }])
+                                        .expect("fp"),
+                                    )
+                                } else {
+                                    None
+                                };
+                                PeerLinkResp::Reconcile {
+                                    message: next_msg,
+                                    request_ids: Vec::new(),
+                                    offer_ids: offers,
+                                }
+                            }
+                            (
+                                ByzantineMode::InfiniteFetchRecordsRounds,
+                                PeerLinkReq::FetchRecords { .. },
+                            ) => PeerLinkResp::FetchRecords {
+                                records: Vec::new(),
+                                phase_secret_envelopes: Vec::new(),
+                            },
+                            (
+                                ByzantineMode::FetchRecordsFirstEmptySecondValid,
+                                PeerLinkReq::SyncControls { .. },
+                            ) => empty_sync_resp(false, Vec::new()),
+                            (
+                                ByzantineMode::FetchRecordsFirstEmptySecondValid,
+                                PeerLinkReq::Reconcile { domain, .. },
+                            ) => {
+                                // Offer 256 missing synthetic IDs starting with 0x00 (so BTreeSet puts
+                                // all 256 in FetchRecords batch 1!) + 10 real records from Alice (batch 2!).
+                                let all_local = resp_node
+                                    .domain_record_ids_in_scope_async(domain, None)
+                                    .await
+                                    .expect("ids");
+                                let mut offered = Vec::with_capacity(266);
+                                for i in 0u32..256 {
+                                    let mut b = [0x00; 32];
+                                    b[28..32].copy_from_slice(&(i + 1).to_be_bytes());
+                                    offered.push(RecordId::from_bytes(b));
+                                }
+                                offered.extend(all_local);
+                                PeerLinkResp::Reconcile {
+                                    message: None,
+                                    request_ids: Vec::new(),
+                                    offer_ids: offered,
+                                }
+                            }
+                            (
+                                ByzantineMode::FetchRecordsFirstEmptySecondValid,
+                                PeerLinkReq::FetchRecords {
+                                    domain, record_ids, ..
+                                },
+                            ) => {
+                                fetch_call += 1;
+                                if fetch_call == 1 {
+                                    // Batch 1: ALL missing/evicted -> returns EMPTY records!
+                                    PeerLinkResp::FetchRecords {
+                                        records: Vec::new(),
+                                        phase_secret_envelopes: Vec::new(),
+                                    }
+                                } else {
+                                    // Batch 2: returns real valid records!
+                                    let mut recs = Vec::new();
+                                    for rid in record_ids {
+                                        if let Ok(Some((signed, _, _, _))) =
+                                            resp_node.get_record_async(domain, rid).await
+                                        {
+                                            recs.push(signed);
+                                        }
+                                    }
+                                    PeerLinkResp::FetchRecords {
+                                        records: recs,
+                                        phase_secret_envelopes: Vec::new(),
+                                    }
+                                }
+                            }
+                            (
+                                ByzantineMode::FetchRecordsFirstEmptySecondValid,
+                                PeerLinkReq::FinalizeSync { .. },
+                            ) => PeerLinkResp::FinalizeSync(Box::new(
+                                peer_fabric::FinalizeSyncResponsePayload {
+                                    remote_control_head: None,
+                                    shared_scope_hash: node_substrate::ContentHash::from_bytes(
+                                        [0; 32],
+                                    ),
+                                    shared_scope_root: node_substrate::ContentHash::from_bytes(
+                                        [0; 32],
+                                    ),
+                                    shared_objects: ObjectScope::All,
+                                    peer_aoi_digest: node_substrate::ContentHash::from_bytes(
+                                        [0; 32],
+                                    ),
+                                    remote_aoi_version: 0,
+                                    durable_ack: None,
+                                    phase_secret_envelopes: Vec::new(),
+                                },
+                            )),
+                            _ => PeerLinkResp::Unauthorized,
+                        };
+                        if server_tx
+                            .send(Bytes::from(resp.to_canonical_bytes()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+
+                struct ChanStream {
+                    tx: tokio::sync::mpsc::Sender<Bytes>,
+                    rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Bytes>>,
+                }
+                impl ByteStream for ChanStream {
+                    fn send_frame(&self, frame: Bytes) -> HalFuture<'_, Result<(), HalError>> {
+                        Box::pin(async move {
+                            self.tx
+                                .send(frame)
+                                .await
+                                .map_err(|_| HalError::Net("closed".into()))
+                        })
+                    }
+                    fn recv_frame(&self) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+                        Box::pin(async move { Ok(self.rx.lock().await.recv().await) })
+                    }
+                    fn close(&self) -> HalFuture<'_, ()> {
+                        Box::pin(async {})
+                    }
+                }
+                Ok(Box::new(ChanStream {
+                    tx: client_tx,
+                    rx: tokio::sync::Mutex::new(client_rx),
+                }) as Box<dyn ByteStream>)
+            });
+        }
+        self.inner.open_raw_stream(peer, alpn)
+    }
+
+    fn accept_raw_stream(&self) -> HalFuture<'_, Option<InboundRawStream>> {
+        self.inner.accept_raw_stream()
+    }
+
+    fn disconnect_endpoint(&self, peer: EndpointId) -> HalFuture<'_, ()> {
+        self.inner.disconnect_endpoint(peer)
+    }
+}
+
+#[tokio::test]
+async fn paginated_sync_controls_cross_page_ucr_ordering_multi_batch_and_byzantine_guards() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(0xBC, 1_700_000_000_000));
+    let (alice_u, alice_d, alice_ep, _, alice_node, alice_fab, alice_tasks) =
+        boot_metered_peer(&hub, &env, [41; 32], [141; 32], [241; 32], [71; 32]).await;
+    let (bob_u, _bob_d, bob_ep, _, bob_node, bob_fab, bob_tasks) =
+        boot_metered_peer(&hub, &env, [42; 32], [142; 32], [242; 32], [72; 32]).await;
+
+    for (src, dst) in [(&alice_node, &bob_node), (&bob_node, &alice_node)] {
+        for uc in src
+            .user_control_records(src.local_device().expect("d").user_id())
+            .expect("uc")
+        {
+            dst.apply_user_control(uc).await.expect("apply uc");
+        }
+    }
+
+    // 1. Cross-page UCR/DC ordering (>256 UCRs!):
+    //    Generate 25 distinct users, sort ascending by UserId, pick the HIGHEST UserId as Manager
+    //    `zebra_u`, and give the lowest 20 users 15 UCRs each (300 UCRs total, ALL sorting strictly
+    //    before `zebra_u`, pushing `zebra_u`'s UCR onto page 1 while `zebra_u`'s DC is on page 0!).
+    let mut extra_users: Vec<(UserIdentity, DeviceIdentity)> = Vec::new();
+    for i in 0u64..25 {
+        let mut us = [0u8; 32];
+        let mut ds = [0u8; 32];
+        us[0] = 0x71;
+        us[1..9].copy_from_slice(&i.to_le_bytes());
+        ds[0] = 0x72;
+        ds[1..9].copy_from_slice(&i.to_le_bytes());
+        let u = UserIdentity::from_seed(us);
+        let d = DeviceIdentity::from_seed(u.user_id(), ds);
+        extra_users.push((u, d));
+    }
+    extra_users.sort_by_key(|(u, _)| u.user_id());
+    let (zebra_u, zebra_d) = extra_users.last().expect("last").clone();
+
+    let mut initial_members = BTreeMap::new();
+    initial_members.insert(bob_u.user_id(), GrantableRole::Editor);
+    initial_members.insert(zebra_u.user_id(), GrantableRole::Manager);
+    let zebra_uc0 = UserControlRecordV1::sign(
+        &zebra_u,
+        0,
+        UserControlOp::AuthorizeDevice {
+            device: zebra_d.device_id(),
+            hpke_pubkey: zebra_d.hpke_public_key(),
+        },
+    );
+    alice_node
+        .apply_user_control(zebra_uc0)
+        .await
+        .expect("alice zebra uc");
+    for (u, d) in extra_users.iter().take(20) {
+        let uc0 = UserControlRecordV1::sign(
+            u,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: d.device_id(),
+                hpke_pubkey: d.hpke_public_key(),
+            },
+        );
+        alice_node.apply_user_control(uc0).await.expect("uc0");
+        for seq in 1u64..15 {
+            let mut ep_b = [0u8; 32];
+            ep_b[..8].copy_from_slice(&seq.to_le_bytes());
+            let uc = UserControlRecordV1::sign(
+                u,
+                seq,
+                UserControlOp::SetDeviceEndpoint {
+                    device: d.device_id(),
+                    endpoint: EndpointId::from_bytes(ep_b),
+                },
+            );
+            alice_node.apply_user_control(uc).await.expect("uc seq");
+        }
+        initial_members.insert(u.user_id(), GrantableRole::Viewer);
+    }
+
+    let dom = AccessDomainId::from_bytes([0xD5; 32]);
+    let secret = PhaseSecret::from_bytes([0xD6; 32]);
+    let d_gen = DomainControlRecordV1::sign(
+        dom,
+        None,
+        0,
+        0,
+        None,
+        DomainControlOp::Genesis {
+            spec: DomainGenesisV1 {
+                domain: dom,
+                visibility: DomainVisibility::PrivateEncrypted,
+                topology: DomainTopology::Root,
+                founder: alice_u.user_id(),
+            },
+            initial_members,
+        },
+        &alice_d,
+    );
+    let phase_id = d_gen.control_id();
+    let _ = alice_node
+        .apply_domain_control(d_gen.clone())
+        .await
+        .expect("a dom");
+    alice_node
+        .register_phase_secret(dom, phase_id, secret.clone())
+        .await
+        .expect("a sec");
+    // Zebra (whose UCR is on page 1!) authors DC seq=1 (which arrives on page 0!).
+    let zebra_dc = DomainControlRecordV1::sign(
+        dom,
+        Some(phase_id),
+        1,
+        0,
+        None,
+        DomainControlOp::IssueJoinGrant {
+            grant: node_substrate::JoinGrantSpec {
+                grant_id: node_substrate::InvitationId::from_bytes([0x55; 32]),
+                issuer: zebra_d.device_ref(),
+                role: GrantableRole::Viewer,
+                include_history: false,
+                audience: node_substrate::GrantAudience::Open { max_uses: None },
+                expires_at_unix_secs: None,
+            },
+        },
+        &zebra_d,
+    );
+    let zebra_head = alice_node
+        .apply_domain_control(zebra_dc)
+        .await
+        .expect("zebra dc");
+
+    // Bob starts with ONLY genesis (NO extra_users UCRs, NO Zebra UCR!) and syncs from Alice!
+    let _ = bob_node.apply_domain_control(d_gen).await.expect("b dom");
+    bob_node
+        .register_phase_secret(dom, phase_id, secret.clone())
+        .await
+        .expect("b sec");
+    bob_fab
+        .sync_with_peer(alice_ep, dom)
+        .await
+        .expect("cross-page UCR/DC sync MUST succeed without UnknownUser drops");
+    assert_eq!(
+        bob_node
+            .domain_state(dom)
+            .expect("st")
+            .expect("some")
+            .head(),
+        zebra_head,
+        "Bob MUST apply page-0 DC authored by page-2 Zebra after staging all UCR pages first!"
+    );
+
+    // 2. Multi-batch `PushRecords` (> MAX_SYNC_RECORD_BATCH_ITEMS = 512):
+    //    Alice admits 530 records and pushes to Bob via `alice_fab.sync_with_peer(bob_ep, dom)`.
+    let (_, big_chain) = make_genesis_and_chain(dom, phase_id, &secret, &alice_d, 0xE1, 530);
+    for chunk in big_chain.chunks(265) {
+        let _ = alice_node
+            .admit_record_batch(chunk.to_vec(), AdmissionOrigin::Local, Vec::new())
+            .await
+            .expect("alice admit 530");
+    }
+    alice_fab
+        .sync_with_peer(bob_ep, dom)
+        .await
+        .expect("multi-batch PushRecords (>512) MUST converge cleanly");
+    let bob_ids = bob_node
+        .domain_record_ids_in_scope_async(dom, None)
+        .await
+        .expect("bob ids");
+    assert_eq!(
+        bob_ids.len(),
+        530,
+        "Bob must receive all 530 records across >= 2 PushRecords batches"
+    );
+
+    // 3. Client-side Byzantine DoS guards & FetchRecords empty-first-batch continuation:
+    let (carol_u, carol_d, carol_ep) = {
+        let u = UserIdentity::from_seed([43; 32]);
+        let d = DeviceIdentity::from_seed(u.user_id(), [143; 32]);
+        (u, d, EndpointId::from_bytes([243; 32]))
+    };
+    let mode_lock = Arc::new(std::sync::Mutex::new(ByzantineMode::EmptyPageHasMore));
+    let byz_net = Arc::new(ByzantineResponderNet {
+        inner: hub.register_endpoint(carol_ep),
+        victim_ep: alice_ep,
+        responder_node: Arc::clone(&alice_node),
+        mode: Arc::clone(&mode_lock),
+    });
+    let carol_node = LocalNode::boot_from_store(
+        carol_d.clone(),
+        Arc::clone(&byz_net) as Arc<dyn RawNetPort>,
+        Arc::new(InMemoryRawStore::new()),
+        Arc::new(InMemoryKey::from_seed([73; 32])),
+        Arc::clone(&env) as Arc<dyn node_substrate::EnvPort>,
+    )
+    .await
+    .expect("boot carol");
+    let carol_uc = UserControlRecordV1::sign(
+        &carol_u,
+        0,
+        UserControlOp::AuthorizeDevice {
+            device: carol_d.device_id(),
+            hpke_pubkey: carol_d.hpke_public_key(),
+        },
+    );
+    carol_node
+        .apply_user_control(carol_uc.clone())
+        .await
+        .expect("c uc");
+    alice_node
+        .apply_user_control(carol_uc)
+        .await
+        .expect("a apply c uc");
+    for uc in alice_node
+        .user_control_records(alice_u.user_id())
+        .expect("a uc")
+    {
+        carol_node.apply_user_control(uc).await.expect("c apply a");
+    }
+    // Give Carol the domain controls + secret so Carol can test FetchRecords & push_only!
+    for uc in alice_node
+        .user_control_records(zebra_u.user_id())
+        .expect("z uc")
+    {
+        carol_node.apply_user_control(uc).await.expect("c apply z");
+    }
+    for dc in alice_node.domain_control_records(dom).expect("a dcs") {
+        carol_node
+            .apply_domain_control(dc)
+            .await
+            .expect("c apply dc");
+    }
+    carol_node
+        .register_phase_secret(dom, phase_id, secret.clone())
+        .await
+        .expect("c sec");
+    let carol_fab = FabricNode::boot(
+        Arc::clone(&carol_node),
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(256 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
+    )
+    .await
+    .expect("carol fab");
+
+    // 3a. Empty page with `has_more = true` -> MUST fail Transport immediately!
+    *mode_lock.lock().expect("m") = ByzantineMode::EmptyPageHasMore;
+    let err = carol_fab
+        .sync_with_peer(alice_ep, dom)
+        .await
+        .expect_err("empty SyncControls page with has_more=true MUST fail");
+    assert!(
+        matches!(err, peer_fabric::FabricError::Transport(_)),
+        "expected Transport on empty has_more page, got {err:?}"
+    );
+
+    // 3b. `MAX_CONTROL_SYNC_PAGES` (512) exhaustion -> MUST fail Transport!
+    *mode_lock.lock().expect("m") = ByzantineMode::InfiniteControlPages;
+    let err = carol_fab
+        .sync_with_peer(alice_ep, dom)
+        .await
+        .expect_err("infinite SyncControls pages MUST fail");
+    assert!(
+        matches!(err, peer_fabric::FabricError::Transport(_)),
+        "expected Transport on >512 control pages, got {err:?}"
+    );
+
+    // 3c. `MAX_RBSR_ROUNDS` (64) non-convergence -> MUST fail Transport!
+    *mode_lock.lock().expect("m") = ByzantineMode::NonConvergingRbsr;
+    let err = carol_fab
+        .sync_with_peer(alice_ep, dom)
+        .await
+        .expect_err("non-converging RBSR >64 rounds MUST fail");
+    assert!(
+        matches!(err, peer_fabric::FabricError::Transport(_)),
+        "expected Transport on >64 RBSR rounds, got {err:?}"
+    );
+
+    // 3d. `MAX_FETCH_RECORDS_ROUNDS` (256) exhaustion -> MUST fail Transport!
+    *mode_lock.lock().expect("m") = ByzantineMode::InfiniteFetchRecordsRounds;
+    let err = carol_fab
+        .sync_with_peer(alice_ep, dom)
+        .await
+        .expect_err("infinite FetchRecords has_more=true MUST fail");
+    assert!(
+        matches!(err, peer_fabric::FabricError::Transport(_)),
+        "expected Transport on >256 FetchRecords rounds, got {err:?}"
+    );
+
+    // 3e. `FetchRecords`: batch 1 returns empty `records: []` (all evicted), batch 2 returns valid
+    //     records -> initiator MUST NOT abort early and MUST fetch batch 2's records!
+    *mode_lock.lock().expect("m") = ByzantineMode::FetchRecordsFirstEmptySecondValid;
+    carol_fab
+        .sync_with_peer(alice_ep, dom)
+        .await
+        .expect("FetchRecords MUST continue past an empty first batch to fetch batch 2");
+    assert!(
+        !carol_node
+            .domain_record_ids_in_scope_async(dom, None)
+            .await
+            .expect("c ids")
+            .is_empty(),
+        "Carol MUST have received valid records from batch 2 after batch 1 returned empty!"
+    );
+
+    // 3f. Multi-page initiator `push_only` receiving `PeerLinkResp::Unauthorized` -> MUST abort
+    //     with `FabricError::Unauthorized` (not silently swallow)!
+    //     Add 270 local UCRs on Carol so Carol's push_only loop actually fires!
+    for seq in 1u64..=270 {
+        let mut ep_b = [0u8; 32];
+        ep_b[..8].copy_from_slice(&seq.to_le_bytes());
+        let uc = UserControlRecordV1::sign(
+            &carol_u,
+            seq,
+            UserControlOp::SetDeviceEndpoint {
+                device: carol_d.device_id(),
+                endpoint: EndpointId::from_bytes(ep_b),
+            },
+        );
+        carol_node.apply_user_control(uc).await.expect("c push uc");
+    }
+    // Make Carol a member of `dom` locally so `domain_member_user_controls` includes Carol's 271 UCRs!
+    let st_c = alice_node.domain_state(dom).expect("s").expect("some");
+    let add_carol_dc = DomainControlRecordV1::sign(
+        dom,
+        Some(st_c.head()),
+        st_c.control_count() as u64,
+        st_c.owner_epoch(),
+        None,
+        DomainControlOp::SetMemberRole {
+            user: carol_u.user_id(),
+            role: GrantableRole::Viewer,
+        },
+        &alice_d,
+    );
+    carol_node
+        .apply_domain_control(add_carol_dc)
+        .await
+        .expect("c add self");
+    *mode_lock.lock().expect("m") = ByzantineMode::UnauthorizedOnPushOnly;
+    let err = carol_fab
+        .sync_with_peer(alice_ep, dom)
+        .await
+        .expect_err("push_only receiving Unauthorized MUST abort with Unauthorized");
+    assert!(
+        matches!(err, peer_fabric::FabricError::Unauthorized),
+        "expected Unauthorized on push_only rejection, got {err:?}"
+    );
+
+    for t in alice_tasks.into_iter().chain(bob_tasks) {
+        t.abort();
+    }
+    let _ = (alice_fab, bob_fab);
 }
