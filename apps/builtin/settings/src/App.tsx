@@ -10,9 +10,10 @@ import {
 import {
   getNoosalt,
   resolveWallpaperMedia,
+  type HostNodeStatus,
   type HostPreferencesPatch,
+  type HostPreferencesState,
   type HostSecurityAction,
-  type HostSettingsState,
   type HostThemeMode,
   type HostUiScaleMode,
   type HostWallpaperFit,
@@ -104,7 +105,8 @@ export function App() {
   const dict = createMemo(() => getSettingsDict(locale()));
 
   const [section, setSection] = createSignal<SectionId>("appearance");
-  const [state, setState] = createSignal<HostSettingsState | null>(null);
+  const [prefs, setPrefs] = createSignal<HostPreferencesState | null>(null);
+  const [nodeStatus, setNodeStatus] = createSignal<HostNodeStatus | null>(null);
   const [spaces, setSpaces] = createSignal<SpaceStatusSummary[]>([]);
   const [copiedKey, setCopiedKey] = createSignal<string | null>(null);
   const [scaleDraftPct, setScaleDraftPct] = createSignal<number | null>(null);
@@ -119,29 +121,48 @@ export function App() {
   let copyResetTimer: number | null = null;
   let scaleCommitTimer: number | null = null;
   const glassCommitTimers: Partial<Record<GlassNumericKey, number>> = {};
-  let refreshSeq = 0;
+  let prefsRefreshSeq = 0;
+  let nodeRefreshSeq = 0;
   let wallpaperLoadSeq = 0;
   let wallpaperLoadAbort: AbortController | null = null;
 
-  async function refreshState(refreshDevices = false): Promise<void> {
-    const seq = ++refreshSeq;
+  async function refreshPreferences(): Promise<void> {
+    const seq = ++prefsRefreshSeq;
     try {
-      const [nextState, nextSpaces] = await Promise.all([
-        api.host.getSettingsState({ refreshDevices }),
-        api.spaces.list().catch(() => spaces()),
-      ]);
-      if (seq !== refreshSeq) return;
-      setState(nextState);
-      setSpaces(nextSpaces);
+      const nextPrefs = await api.host.getPreferences();
+      if (seq !== prefsRefreshSeq) return;
+      setPrefs(nextPrefs);
     } catch {
-      // Keep cached settings snapshot on transient failure.
+      // Keep cached preferences snapshot on transient failure.
     }
+  }
+
+  async function refreshNodeStatus(refreshDevices = false): Promise<void> {
+    const seq = ++nodeRefreshSeq;
+    try {
+      const nextNode = await api.host.getNodeStatus({ refreshDevices });
+      if (seq !== nodeRefreshSeq) return;
+      setNodeStatus(nextNode);
+    } catch {
+      // Keep cached node status snapshot on transient failure.
+    }
+  }
+
+  async function refreshAll(refreshDevices = false): Promise<void> {
+    await Promise.all([
+      refreshPreferences(),
+      refreshNodeStatus(refreshDevices),
+      api.spaces
+        .list()
+        .then((nextSpaces) => setSpaces(nextSpaces))
+        .catch(() => {}),
+    ]);
   }
 
   async function updatePrefs(patch: HostPreferencesPatch): Promise<void> {
     try {
       const res = await api.host.updatePreferences(patch);
-      setState((prev) =>
+      setPrefs((prev) =>
         prev
           ? {
               ...prev,
@@ -218,7 +239,7 @@ export function App() {
       const first = picked[0];
       if (!first || !first.name || !(first.bytes instanceof Uint8Array)) return;
       const updated = await api.host.setWallpaperBytes(first.name, first.bytes);
-      setState((prev) => (prev ? { ...prev, wallpaper: updated.wallpaper } : prev));
+      setPrefs((prev) => (prev ? { ...prev, wallpaper: updated.wallpaper } : prev));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (
@@ -241,7 +262,7 @@ export function App() {
     setWallpaperBusy(true);
     try {
       await api.host.clearWallpaper();
-      setState((prev) => (prev ? { ...prev, wallpaper: null } : prev));
+      setPrefs((prev) => (prev ? { ...prev, wallpaper: null } : prev));
     } catch {
       setWallpaperError(dict().wallpaperErrorGeneric);
     } finally {
@@ -277,7 +298,7 @@ export function App() {
   ): Promise<void> {
     try {
       await api.host.openSecurityAction(action, opts);
-      await refreshState(action === "devices_pairing");
+      await refreshAll(action === "devices_pairing");
     } catch {
       // Host modal handles its own errors.
     }
@@ -298,7 +319,7 @@ export function App() {
   }
 
   createEffect(() => {
-    const rev = state()?.wallpaper?.revision ?? null;
+    const rev = prefs()?.wallpaper?.revision ?? null;
     wallpaperLoadAbort?.abort();
     if (!rev) {
       setWallpaperMedia((prev) => {
@@ -327,7 +348,7 @@ export function App() {
   onMount(() => {
     const offHost = api.onHostUpdate((meta) => {
       const env = meta.env;
-      setState((prev) => {
+      setPrefs((prev) => {
         if (!prev) return prev;
         return {
           ...prev,
@@ -357,16 +378,16 @@ export function App() {
           wallpaper: env.wallpaper !== undefined ? env.wallpaper : prev.wallpaper,
         };
       });
-      void refreshState(false);
+      void refreshPreferences();
     });
     const offSpace = api.onSpaceChange(() => {
-      void refreshState(false);
+      void refreshAll(false);
     });
     const offSpaces = api.spaces.subscribe((next) => {
       setSpaces(next);
     });
     const onFocus = () => {
-      void refreshState(false);
+      void refreshAll(false);
     };
     window.addEventListener("focus", onFocus);
 
@@ -385,7 +406,7 @@ export function App() {
       wallpaperMedia()?.revoke();
     });
 
-    void api.ready().then(() => refreshState(true));
+    void api.ready().then(() => refreshAll(true));
   });
 
   const navItems = createMemo<Array<{ id: SectionId; label: string; badge?: number }>>(() => [
@@ -394,17 +415,17 @@ export function App() {
     {
       id: "devices",
       label: dict().navDevices,
-      badge: state()?.pendingPairingsCount ?? 0,
+      badge: nodeStatus()?.pendingPairingsCount ?? 0,
     },
     { id: "spaces", label: dict().navSpaces },
     { id: "storage", label: dict().navStorage },
   ]);
 
   const connectionLabel = createMemo(() => {
-    const s = state();
-    if (!s) return dict().offlineStatus;
-    if (s.syncing) return dict().syncingStatus;
-    return s.online ? dict().onlineStatus : dict().offlineStatus;
+    const n = nodeStatus();
+    if (!n) return dict().offlineStatus;
+    if (n.syncing) return dict().syncingStatus;
+    return n.online ? dict().onlineStatus : dict().offlineStatus;
   });
 
   function renderThemePreview(mode: HostThemeMode) {
@@ -471,7 +492,7 @@ export function App() {
                   onClick={() => {
                     setSection(item.id);
                     if (item.id === "devices") {
-                      void refreshState(true);
+                      void refreshNodeStatus(true);
                     }
                   }}
                 >
@@ -487,16 +508,16 @@ export function App() {
           </For>
         </nav>
 
-        <Show when={state()}>
-          {(s) => (
+        <Show when={nodeStatus()}>
+          {(n) => (
             <div class="mt-auto flex items-center gap-2.5 border-t border-ui-border/70 pt-3 max-[640px]:hidden">
               <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ui-primary-container text-xs font-bold text-ui-on-primary-container">
-                {monogram(s().accountLabel, s().userHex)}
+                {monogram(n().accountLabel, n().userHex)}
               </div>
               <div class="min-w-0 flex-1">
                 <div class="truncate text-[0.8125rem] font-semibold text-ui-ink">
-                  {s().accountLabel?.trim() ||
-                    (s().userHex ? shortHex(s().userHex!) : dict().unnamedAccount)}
+                  {n().accountLabel?.trim() ||
+                    (n().userHex ? shortHex(n().userHex!) : dict().unnamedAccount)}
                 </div>
                 <div class="truncate text-[0.6875rem] text-ui-muted">
                   {connectionLabel()}
@@ -510,19 +531,18 @@ export function App() {
       {/* Main Content */}
       <main class="min-h-0 min-w-0 flex-1 overflow-y-auto px-8 py-6 max-[640px]:px-4 max-[640px]:py-4">
         <div class="mx-auto w-full max-w-[46rem] space-y-6">
-          <Show
-            when={state()}
-            fallback={
-              <div class="py-12 text-center text-xs text-ui-muted">
-                {dict().loading}
-              </div>
-            }
-          >
-            {(s) => (
-              <>
-                {/* 1. Appearance & Language */}
-                <Show when={section() === "appearance"}>
-                  <section class="space-y-5">
+          {/* 1. Appearance & Language */}
+          <Show when={section() === "appearance"}>
+            <Show
+              when={prefs()}
+              fallback={
+                <div class="py-12 text-center text-xs text-ui-muted">
+                  {dict().loading}
+                </div>
+              }
+            >
+              {(s) => (
+                <section class="space-y-5">
                     <div class="space-y-2.5">
                       <h2 class="text-[0.75rem] font-semibold tracking-wide text-ui-muted uppercase">
                         {dict().themeLabel}
@@ -1155,12 +1175,23 @@ export function App() {
                         </div>
                       );
                     })()}
-                  </section>
-                </Show>
+                </section>
+              )}
+            </Show>
+          </Show>
 
-                {/* 2. Account */}
-                <Show when={section() === "account"}>
-                  <section class="space-y-4">
+          {/* 2. Account */}
+          <Show when={section() === "account"}>
+            <Show
+              when={nodeStatus()}
+              fallback={
+                <div class="py-12 text-center text-xs text-ui-muted">
+                  {dict().loading}
+                </div>
+              }
+            >
+              {(s) => (
+                <section class="space-y-4">
                     <div class="flex items-center gap-4 rounded-2xl border border-ui-border bg-ui-surface-low/60 p-4">
                       <div class="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-ui-primary-container text-base font-bold text-ui-on-primary-container">
                         {monogram(s().accountLabel, s().userHex)}
@@ -1242,12 +1273,23 @@ export function App() {
                         {dict().removeAccount}
                       </NsButton>
                     </div>
-                  </section>
-                </Show>
+                </section>
+              )}
+            </Show>
+          </Show>
 
-                {/* 3. Devices & Pairing */}
-                <Show when={section() === "devices"}>
-                  <section class="space-y-4">
+          {/* 3. Devices & Pairing */}
+          <Show when={section() === "devices"}>
+            <Show
+              when={nodeStatus()}
+              fallback={
+                <div class="py-12 text-center text-xs text-ui-muted">
+                  {dict().loading}
+                </div>
+              }
+            >
+              {(s) => (
+                <section class="space-y-4">
                     <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-ui-border bg-ui-surface-low/60 p-4">
                       <div class="min-w-0 flex-1 space-y-1">
                         <div class="flex items-center gap-2">
@@ -1317,12 +1359,14 @@ export function App() {
                         </For>
                       </Show>
                     </div>
-                  </section>
-                </Show>
+                </section>
+              )}
+            </Show>
+          </Show>
 
-                {/* 4. Spaces */}
-                <Show when={section() === "spaces"}>
-                  <section class="space-y-4">
+          {/* 4. Spaces */}
+          <Show when={section() === "spaces"}>
+            <section class="space-y-4">
                     <div class="flex flex-wrap items-center justify-between gap-2">
                       <h2 class="text-[0.9063rem] font-semibold text-ui-ink">
                         {dict().spacesTitle}
@@ -1421,12 +1465,21 @@ export function App() {
                         </For>
                       </div>
                     </Show>
-                  </section>
-                </Show>
+            </section>
+          </Show>
 
-                {/* 5. Storage & Node */}
-                <Show when={section() === "storage"}>
-                  <section class="space-y-4">
+          {/* 5. Storage & Node */}
+          <Show when={section() === "storage"}>
+            <Show
+              when={nodeStatus()}
+              fallback={
+                <div class="py-12 text-center text-xs text-ui-muted">
+                  {dict().loading}
+                </div>
+              }
+            >
+              {(s) => (
+                <section class="space-y-4">
                     <div class="divide-y divide-ui-border/60 rounded-2xl border border-ui-border bg-ui-surface-low/50">
                       <div class="flex items-start justify-between gap-3 px-4 py-3">
                         <div class="min-w-0 flex-1">
@@ -1537,10 +1590,9 @@ export function App() {
                         <div class="text-xs text-ui-muted">{dict().aboutSummary}</div>
                       </div>
                     </div>
-                  </section>
-                </Show>
-              </>
-            )}
+                </section>
+              )}
+            </Show>
           </Show>
         </div>
       </main>

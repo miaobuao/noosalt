@@ -101,6 +101,14 @@ class _FakeHostGateway implements TrustedHostGateway {
   final List<int> crashedPids = [];
   final List<String> closedInstances = [];
   final List<String> openedSecurityActions = [];
+  final List<String> listInstalledInDomainCalls = [];
+  final List<String> kernelRpcMethods = [];
+  List<String> workbenchCapabilities = const [
+    'com.noosalt.wm@1',
+    'com.noosalt.compositor@1',
+    'com.noosalt.spaces@1:read',
+  ];
+  List<String> childCapabilities = const [];
 
   final StreamController<Map<String, Object?>> _hostUpdates =
       StreamController<Map<String, Object?>>.broadcast();
@@ -115,6 +123,7 @@ class _FakeHostGateway implements TrustedHostGateway {
 
   void emitHostModal(bool active) => _hostModal.add(active);
   void emitLocked() => _locked.add(null);
+  void emitSpaces(List<HostSpaceSummary> spaces) => _spacesUpdates.add(spaces);
 
   @override
   Map<String, String> get currentTokens => const {'--ui-bg': '#ffffff'};
@@ -163,11 +172,7 @@ class _FakeHostGateway implements TrustedHostGateway {
       entryHtml: '<!doctype html><html><head></head><body>wb</body></html>',
       appFiles: const [],
       mounts: const [],
-      capabilities: const [
-        'com.noosalt.wm@1',
-        'com.noosalt.compositor@1',
-        'com.noosalt.spaces@1:read',
-      ],
+      capabilities: List<String>.of(workbenchCapabilities),
       httpHosts: const [],
     );
   }
@@ -208,7 +213,7 @@ class _FakeHostGateway implements TrustedHostGateway {
         entryHtml: '<!doctype html><html><head></head><body>app</body></html>',
         appFiles: const [],
         mounts: const [],
-        capabilities: const [],
+        capabilities: List<String>.of(childCapabilities),
         httpHosts: const [],
       ),
     );
@@ -256,7 +261,10 @@ class _FakeHostGateway implements TrustedHostGateway {
   Future<List<Map<String, Object?>>> listInstalledInDomain({
     required int workbenchPid,
     required String domainHex,
-  }) async => const [];
+  }) async {
+    listInstalledInDomainCalls.add('$workbenchPid:$domainHex');
+    return const [];
+  }
 
   @override
   Future<List<int>> killProcess({required int pid}) async => [pid];
@@ -267,7 +275,10 @@ class _FakeHostGateway implements TrustedHostGateway {
     required String method,
     required Map<String, dynamic> params,
     String? connectionId,
-  }) async => null;
+  }) async {
+    kernelRpcMethods.add('$pid:$method');
+    return null;
+  }
 
   @override
   void notifyFocusedPid(int? pid) {}
@@ -646,6 +657,134 @@ void main() {
         } finally {
           await ctrl.dispose();
           await gw.dispose();
+        }
+      },
+    );
+
+    test(
+      'CompositorController enforces explicit capabilities on active workbench for compositor.*, wm.*, cross-space pkg.listInstalled, and spaces-changed broadcasts',
+      () async {
+        // 1. Active workbench lacking compositor@1 and spaces@1:read (holding only wm@1)
+        final gw1 = _FakeHostGateway()
+          ..workbenchCapabilities = const ['com.noosalt.wm@1']
+          ..childCapabilities = const ['com.noosalt.spaces@1:read'];
+        final backend1 = _FakeStageBackend();
+        final ctrl1 = CompositorController(gateway: gw1, backend: backend1);
+        try {
+          await ctrl1.start();
+          final wbPid = ctrl1.workbenchPid!;
+
+          for (final method in const [
+            'compositor.getViewport',
+            'compositor.commitFrame',
+            'compositor.registerGlobalShortcuts',
+            'compositor.setCanHandleBack',
+          ]) {
+            await expectLater(
+              ctrl1.dispatchRpc(wbPid, method, const <String, dynamic>{}),
+              throwsA(
+                isA<CompositorRpcError>().having(
+                  (e) => e.code,
+                  'code',
+                  'PermissionDenied',
+                ),
+              ),
+              reason: '$method must require com.noosalt.compositor@1',
+            );
+          }
+
+          // Launch a child holding spaces@1:read via wm.launch (allowed by wm@1)
+          await ctrl1.dispatchRpc(wbPid, 'wm.launch', <String, dynamic>{
+            'appId': 'org.example.reader',
+            'domainHex': '11' * 32,
+          });
+          final childPid = backend1.mounted
+              .firstWhere((m) => m.surfaceId != 'workbench')
+              .pid;
+
+          // Emit spaces update: ONLY the child with spaces@1:read receives spaces-changed,
+          // NEVER the active workbench lacking spaces@1:read.
+          gw1.emitSpaces([
+            HostSpaceSummary(
+              spaceHex: '22' * 32,
+              name: 'Team',
+              role: 'Owner',
+              canWrite: true,
+              isPersonal: false,
+              memberCount: 2,
+              syncState: 'synced',
+            ),
+          ]);
+          await Future<void>.delayed(Duration.zero);
+
+          expect(
+            backend1.events.any(
+              (e) => e.pid == wbPid && e.eventName == 'spaces-changed',
+            ),
+            isFalse,
+          );
+          expect(
+            backend1.events.any(
+              (e) => e.pid == childPid && e.eventName == 'spaces-changed',
+            ),
+            isTrue,
+          );
+        } finally {
+          await ctrl1.dispose();
+          await gw1.dispose();
+        }
+
+        // 2. Active workbench lacking wm@1 (holding only compositor@1)
+        final gw2 = _FakeHostGateway()
+          ..workbenchCapabilities = const ['com.noosalt.compositor@1'];
+        final backend2 = _FakeStageBackend();
+        final ctrl2 = CompositorController(gateway: gw2, backend: backend2);
+        try {
+          await ctrl2.start();
+          final wbPid = ctrl2.workbenchPid!;
+
+          // compositor.getViewport succeeds with compositor@1
+          expect(
+            await ctrl2.dispatchRpc(
+              wbPid,
+              'compositor.getViewport',
+              const <String, dynamic>{},
+            ),
+            isA<Map<String, Object?>>(),
+          );
+
+          // wm.* RPCs MUST fail without wm@1
+          for (final method in const [
+            'wm.snapshot',
+            'wm.launch',
+            'wm.close',
+            'wm.resume',
+          ]) {
+            await expectLater(
+              ctrl2.dispatchRpc(wbPid, method, const <String, dynamic>{
+                'appId': 'com.noosalt.files',
+                'instanceId': 'inst-1',
+              }),
+              throwsA(
+                isA<CompositorRpcError>().having(
+                  (e) => e.code,
+                  'code',
+                  'PermissionDenied',
+                ),
+              ),
+              reason: '$method must require com.noosalt.wm@1',
+            );
+          }
+
+          // Cross-space pkg.listInstalled MUST NOT route to listInstalledInDomain without wm@1
+          await ctrl2.dispatchRpc(wbPid, 'pkg.listInstalled', <String, dynamic>{
+            'spaceHex': '11' * 32,
+          });
+          expect(gw2.listInstalledInDomainCalls, isEmpty);
+          expect(gw2.kernelRpcMethods, contains('$wbPid:pkg.listInstalled'));
+        } finally {
+          await ctrl2.dispose();
+          await gw2.dispose();
         }
       },
     );

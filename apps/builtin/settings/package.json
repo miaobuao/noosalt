@@ -32,17 +32,24 @@
         "exported": true,
         "capabilities": [
           {
-            "id": "com.noosalt.host.settings@1:read",
+            "id": "com.noosalt.host.preferences@1:read",
             "reason": {
-              "en": "Display appearance preferences, device status, and local storage details",
-              "zh": "展示外观偏好、设备状态与本地存储详情"
+              "en": "Display client appearance, language, display scale, and wallpaper preferences",
+              "zh": "展示客户端外观、语言、缩放与壁纸偏好"
             }
           },
           {
-            "id": "com.noosalt.host.settings@1:write",
+            "id": "com.noosalt.host.preferences@1:write",
             "reason": {
-              "en": "Update client theme mode and display language preferences",
-              "zh": "更新客户端主题模式与界面语言偏好"
+              "en": "Update client appearance, language, display scale, and wallpaper preferences",
+              "zh": "更新客户端外观、语言、缩放与壁纸偏好"
+            }
+          },
+          {
+            "id": "com.noosalt.host.node@1:read",
+            "reason": {
+              "en": "Display account overview, paired devices, and local node details",
+              "zh": "展示账号概览、已配对设备与本地节点信息"
             }
           },
           {

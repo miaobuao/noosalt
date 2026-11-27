@@ -1173,11 +1173,16 @@ class AppLocalizationsEn extends AppLocalizations {
   String get capNetHttp => 'Send outbound HTTP requests via Host proxy';
 
   @override
-  String get capHostSettingsRead =>
-      'Read client settings, devices, and node status';
+  String get capHostPreferencesRead =>
+      'Read client appearance, language, and wallpaper preferences';
 
   @override
-  String get capHostSettingsWrite => 'Update client theme and display language';
+  String get capHostPreferencesWrite =>
+      'Update client appearance, language, and wallpaper preferences';
+
+  @override
+  String get capHostNodeRead =>
+      'Read local account summary, paired devices, and node details';
 
   @override
   String get capHostSecurityAction =>

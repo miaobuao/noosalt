@@ -439,7 +439,7 @@ export interface HostDeviceSummary {
   status: "active" | "management_host" | "retired";
 }
 
-export interface HostSettingsState {
+export interface HostPreferencesState {
   themeMode: HostThemeMode;
   locale: HostLocalePref;
   uiScaleMode: HostUiScaleMode;
@@ -454,6 +454,9 @@ export interface HostSettingsState {
   wallpaper: HostWallpaperInfo | null;
   viewportWidth?: number | null;
   viewportHeight?: number | null;
+}
+
+export interface HostNodeStatus {
   accountLabel: string | null;
   userHex: string | null;
   localAccountCount: number;
@@ -1402,9 +1405,10 @@ export interface NoosaltApi {
       action: HostSecurityAction,
       opts?: ({ spaceHex?: string } & CallOptions),
     ) => Promise<void>;
-    getSettingsState: (
+    getPreferences: (opts?: CallOptions) => Promise<HostPreferencesState>;
+    getNodeStatus: (
       opts?: { refreshDevices?: boolean } & CallOptions,
-    ) => Promise<HostSettingsState>;
+    ) => Promise<HostNodeStatus>;
     updatePreferences: (
       patch: HostPreferencesPatch,
       opts?: CallOptions,

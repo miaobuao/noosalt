@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 use super::content_type::{has_known_extension, sniff_content_type};
 use super::error::{ClientError, ClientErrorCode};
 use super::manifest::{
-    CAP_COMPOSITOR, CAP_HOST_SETTINGS_READ, CAP_HOST_SETTINGS_WRITE, CAP_INTENT_SET_WALLPAPER,
+    CAP_COMPOSITOR, CAP_HOST_PREFERENCES_READ, CAP_HOST_PREFERENCES_WRITE, CAP_INTENT_SET_WALLPAPER,
 };
 use super::model::{VfsReadChunkInfo, WallpaperInfo, WallpaperMediaKind, WallpaperSourceInfo};
 use super::process::ProcessManager;
@@ -157,12 +157,13 @@ fn ensure_can_read_wallpaper(pm: &ProcessManager, pid: u64) -> Result<(), Client
     let proc_ref = pm
         .process(pid)
         .map_err(|e| ClientError::from_vfs("wallpaper read pid", &e))?;
-    if proc_ref.has_capability(CAP_HOST_SETTINGS_READ) || proc_ref.has_capability(CAP_COMPOSITOR) {
+    if proc_ref.has_capability(CAP_HOST_PREFERENCES_READ) || proc_ref.has_capability(CAP_COMPOSITOR)
+    {
         Ok(())
     } else {
         Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
-            "permission denied: wallpaper read requires host.settings:read or compositor",
+            "permission denied: wallpaper read requires host.preferences:read or compositor",
         ))
     }
 }
@@ -171,12 +172,12 @@ fn ensure_can_write_host_wallpaper(pm: &ProcessManager, pid: u64) -> Result<(), 
     let proc_ref = pm
         .process(pid)
         .map_err(|e| ClientError::from_vfs("wallpaper write pid", &e))?;
-    if proc_ref.has_capability(CAP_HOST_SETTINGS_WRITE) {
+    if proc_ref.has_capability(CAP_HOST_PREFERENCES_WRITE) {
         Ok(())
     } else {
         Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
-            "permission denied: com.noosalt.host.settings@1:write required",
+            "permission denied: com.noosalt.host.preferences@1:write required",
         ))
     }
 }
@@ -186,7 +187,7 @@ fn ensure_can_submit_wallpaper_intent(pm: &ProcessManager, pid: u64) -> Result<(
         .process(pid)
         .map_err(|e| ClientError::from_vfs("wallpaper intent pid", &e))?;
     if proc_ref.has_capability(CAP_INTENT_SET_WALLPAPER)
-        || proc_ref.has_capability(CAP_HOST_SETTINGS_WRITE)
+        || proc_ref.has_capability(CAP_HOST_PREFERENCES_WRITE)
     {
         Ok(())
     } else {

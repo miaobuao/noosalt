@@ -1545,7 +1545,7 @@ impl ProcessManager {
                 .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
             map.values()
                 .filter(|p| {
-                    p.app_id != PKG_WORKBENCH
+                    !p.has_capability(CAP_COMPOSITOR)
                         && (p.space == Some(space) || p.context_domain == domain)
                 })
                 .map(|p| p.pid)
@@ -2752,9 +2752,7 @@ impl ProcessManager {
                 .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
             map.values()
                 .filter(|p| {
-                    p.app_id == app_id
-                        && p.app_id != PKG_WORKBENCH
-                        && source_space.is_none_or(|src| p.source_space == Some(src))
+                    p.app_id == app_id && source_space.is_none_or(|src| p.source_space == Some(src))
                 })
                 .map(|p| p.pid)
                 .collect()
