@@ -31,12 +31,12 @@ use super::manifest::{
     CAP_DOMAINS_READ, CAP_INTENT_OPEN, CAP_INTENT_SAVE_AS, CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ,
     CAP_NET_HTTP, CAP_PKG_MANAGE, CAP_PKG_READ, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH,
     CAP_SERVICE_BACKGROUND, CAP_SHELL_EXEC, CAP_SPACES_MOUNT_APPS, CAP_SPACES_MOUNT_FILES,
-    CAP_SPACES_MOUNT_OWN_DATA, CAP_SPACES_READ, CAP_WM, CONTRACT_SURFACE_WORKBENCH, ContextDomain, DomainKind, LaunchType,
-    PKG_WORKBENCH, PackageRef, RequestedMount, UnitActivation, UnitKind, UnitSpec,
-    UnitSubject, UnitTrigger, collect_tree_entries, guess_bundle_mime, http_host_matches_pattern,
-    is_reserved_system_package, load_safe_icon_data_url, topic_pattern_matches,
-    validate_app_mount_point, validate_capability_mutual_exclusion, validate_event_topic,
-    validate_package_id,
+    CAP_SPACES_MOUNT_OWN_DATA, CAP_SPACES_READ, CAP_WM, CONTRACT_SURFACE_WORKBENCH, ContextDomain,
+    DomainKind, LaunchType, PKG_WORKBENCH, PackageRef, RequestedMount, UnitActivation, UnitKind,
+    UnitSpec, UnitSubject, UnitTrigger, collect_tree_entries, guess_bundle_mime,
+    http_host_matches_pattern, is_reserved_system_package, load_safe_icon_data_url,
+    topic_pattern_matches, validate_app_mount_point, validate_capability_mutual_exclusion,
+    validate_event_topic, validate_package_id,
 };
 use super::model::{ApprovedHttpHostInfo, HttpHostPolicyDecision};
 use super::open::{
@@ -1311,7 +1311,9 @@ impl ProcessManager {
             .is_some_and(|info| info.crypto_ready && !info.domain_roots.is_empty())
     }
 
-    async fn list_ready_root_spaces_with_access(&self) -> Result<Vec<(SpaceId, bool, bool)>, VfsError> {
+    async fn list_ready_root_spaces_with_access(
+        &self,
+    ) -> Result<Vec<(SpaceId, bool, bool)>, VfsError> {
         let domains = self.fabric.list_domains().await.map_err(map_fabric_err)?;
         let mut ready = Vec::new();
         for domain in domains {
@@ -1370,7 +1372,10 @@ impl ProcessManager {
                         CrossSpaceMountMode::Files | CrossSpaceMountMode::OwnData => files_w,
                         CrossSpaceMountMode::Apps => apps_w,
                     };
-                    (format!("/spaces/{}", hex::encode(sp.as_bytes())), (sp, writable))
+                    (
+                        format!("/spaces/{}", hex::encode(sp.as_bytes())),
+                        (sp, writable),
+                    )
                 })
                 .collect();
 
@@ -1431,10 +1436,8 @@ impl ProcessManager {
                     continue;
                 }
                 let mp = VfsPath::parse(&mp_str)?;
-                let space_backend = Arc::new(SpaceVfsBackend::for_space(
-                    Arc::clone(&self.fabric),
-                    sp,
-                ));
+                let space_backend =
+                    Arc::new(SpaceVfsBackend::for_space(Arc::clone(&self.fabric), sp));
                 let sub: Arc<dyn VfsBackend> = if writable {
                     Arc::new(SubtreeBackend::new(
                         Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
@@ -1818,10 +1821,8 @@ impl ProcessManager {
                 let sp_hex = hex::encode(sp.as_bytes());
                 let mp_str = format!("/spaces/{sp_hex}");
                 let mp = VfsPath::parse(&mp_str)?;
-                let space_backend = Arc::new(SpaceVfsBackend::for_space(
-                    Arc::clone(&self.fabric),
-                    sp,
-                ));
+                let space_backend =
+                    Arc::new(SpaceVfsBackend::for_space(Arc::clone(&self.fabric), sp));
                 let sub: Arc<dyn VfsBackend> = if writable {
                     Arc::new(SubtreeBackend::new(
                         Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
@@ -2212,7 +2213,8 @@ impl ProcessManager {
 
         let unit_id = unit.id.clone();
         let launch_type = unit.launch_type;
-        let title = super::manifest::resolve_localized_text(&resolved.manifest.name, "en").to_owned();
+        let title =
+            super::manifest::resolve_localized_text(&resolved.manifest.name, "en").to_owned();
         let app_id_owned = resolved.app_id.clone();
         let (_, launched) = self
             .build_and_register_process(
@@ -3517,12 +3519,7 @@ impl ProcessManager {
             None
         };
         if let Ok(mut guard) = self.instances.write() {
-            let reg_space_hex = hex::encode(
-                target_proc
-                    .space
-                    .unwrap_or(target_space)
-                    .as_bytes(),
-            );
+            let reg_space_hex = hex::encode(target_proc.space.unwrap_or(target_space).as_bytes());
             let _ = guard.register_new_running(
                 launched.pid,
                 reg_space_hex,
@@ -3796,8 +3793,8 @@ impl ProcessManager {
         target_space_hex: Option<&str>,
     ) -> Result<SpaceId, VfsError> {
         if let Some(raw) = target_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
-            let bytes = hex::decode(raw)
-                .map_err(|_| VfsError::InvalidInput("invalid space_hex".into()))?;
+            let bytes =
+                hex::decode(raw).map_err(|_| VfsError::InvalidInput("invalid space_hex".into()))?;
             let arr: [u8; 32] = bytes
                 .try_into()
                 .map_err(|_| VfsError::InvalidInput("space_hex must be 32 bytes".into()))?;

@@ -600,7 +600,16 @@ async fn snapshot_verified_source_tree(
     source_backend: Arc<SpaceVfsBackend>,
     app_src: &VfsPath,
     app_id: &str,
-) -> Result<(Arc<MemoryBackend>, AppManifest, String, Option<String>, String), VfsError> {
+) -> Result<
+    (
+        Arc<MemoryBackend>,
+        AppManifest,
+        String,
+        Option<String>,
+        String,
+    ),
+    VfsError,
+> {
     let apps_dir = VfsPath::parse("/apps")?;
     let Some(rel_under_apps) = app_src.strip_prefix(&apps_dir) else {
         return Err(VfsError::PermissionDenied);
@@ -614,7 +623,8 @@ async fn snapshot_verified_source_tree(
     for seg in app_src.segments() {
         cur = cur.join_segment(seg)?;
         let st = source_backend.stat(&cur).await?;
-        if st.kind != VfsNodeKind::Directory || st.write_policy != Some(VfsWritePolicy::ManagersOnly)
+        if st.kind != VfsNodeKind::Directory
+            || st.write_policy != Some(VfsWritePolicy::ManagersOnly)
         {
             return Err(VfsError::PermissionDenied);
         }
@@ -1093,12 +1103,14 @@ pub(crate) async fn update_if_not_expanded(
         let icon = load_installed_icon(local_fs, &existing)
             .await
             .or(Some(source_icon));
-        return Ok(UpdateIfNotExpandedOutcome::Unchanged(summary_from_installed(
-            &existing,
-            Some((&manifest, &source_hash)),
-            icon,
-            &target_hex,
-        )));
+        return Ok(UpdateIfNotExpandedOutcome::Unchanged(
+            summary_from_installed(
+                &existing,
+                Some((&manifest, &source_hash)),
+                icon,
+                &target_hex,
+            ),
+        ));
     }
 
     let (out_mem, _) = build_app_sandboxed(src_mem, &VfsPath::root(), &manifest).await?;
@@ -1138,8 +1150,11 @@ pub(crate) async fn update_if_not_expanded(
             .get(&target_hex)
             .unwrap_or(&empty_mounts)
     };
-    let permission_set_hash_hex =
-        manifest.compute_permission_set_hash(&source_hash, &granted_caps, effective_mounts_for_hash);
+    let permission_set_hash_hex = manifest.compute_permission_set_hash(
+        &source_hash,
+        &granted_caps,
+        effective_mounts_for_hash,
+    );
 
     let record = InstalledPackageRecord {
         schema_version: SchemaVersionV1,
