@@ -13,6 +13,8 @@
 //! Strictly domain-agnostic: zero identity handshakes, zero `PeerCaps`, zero `AccessDomain`,
 //! zero hardcoded L3 ALPNs, and zero business or replication protocol knowledge.
 
+mod relay_config;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
@@ -32,6 +34,10 @@ use n0_future::task::{AbortOnDropHandle, spawn};
 use node_substrate::hal::{
     AlpnId, ByteStream, EndpointId, HalError, HalFuture, InboundRawStream, MeshEvent, RawNetPort,
     TopicId,
+};
+pub use relay_config::{
+    CustomRelayPolicy, ENV_CUSTOM_IROH_RELAY_AUTH_TOKEN, ENV_CUSTOM_IROH_RELAY_INCLUDE_DEFAULT,
+    ENV_CUSTOM_IROH_RELAY_URLS, RelayAuthToken, RelayPolicy,
 };
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use zeroize::Zeroizing;
@@ -83,10 +89,13 @@ impl fmt::Debug for EndpointSecretSeed {
 
 /// Native transport binding mode for [`IrohDriverConfig`].
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IrohTransportMode {
     /// Relay-assisted + direct IP transport (default production mode).
-    RelayEnabled { bind_addr: Option<SocketAddr> },
+    RelayEnabled {
+        bind_addr: Option<SocketAddr>,
+        relay_policy: RelayPolicy,
+    },
     /// Direct IP / loopback only with relays disabled (deterministic local/LAN tests).
     DirectOnly { bind_addr: Option<SocketAddr> },
 }
@@ -94,7 +103,10 @@ pub enum IrohTransportMode {
 #[cfg(not(target_arch = "wasm32"))]
 impl Default for IrohTransportMode {
     fn default() -> Self {
-        Self::RelayEnabled { bind_addr: None }
+        Self::RelayEnabled {
+            bind_addr: None,
+            relay_policy: RelayPolicy::CompileEnv,
+        }
     }
 }
 
@@ -109,6 +121,9 @@ pub struct IrohDriverConfig {
     /// Native transport relay & socket binding mode.
     #[cfg(not(target_arch = "wasm32"))]
     pub transport_mode: IrohTransportMode,
+    /// Web/WASM relay selection policy (browsers always require relay transport).
+    #[cfg(target_arch = "wasm32")]
+    pub relay_policy: RelayPolicy,
 }
 
 impl IrohDriverConfig {
@@ -132,6 +147,8 @@ impl IrohDriverConfig {
             secret_key_bytes: Some(EndpointSecretSeed::from_zeroizing(secret_key_bytes)),
             #[cfg(not(target_arch = "wasm32"))]
             transport_mode: IrohTransportMode::default(),
+            #[cfg(target_arch = "wasm32")]
+            relay_policy: RelayPolicy::CompileEnv,
         };
         cfg.ensure_alpns(required_alpns)?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -150,6 +167,7 @@ impl IrohDriverConfig {
             } else {
                 IrohTransportMode::RelayEnabled {
                     bind_addr: parsed_addr,
+                    relay_policy: RelayPolicy::from_compile_env()?,
                 }
             };
         }
@@ -161,6 +179,7 @@ impl IrohDriverConfig {
                     "Web runtime requires relay connectivity".into(),
                 ));
             }
+            cfg.relay_policy = RelayPolicy::from_compile_env()?;
         }
         Ok(cfg)
     }
@@ -240,8 +259,14 @@ impl IrohNetDriver {
                         .bind_addr(bind)
                         .map_err(|e| HalError::Net(format!("iroh bind_addr: {e}")))?
                 }
-                IrohTransportMode::RelayEnabled { bind_addr } => {
+                IrohTransportMode::RelayEnabled {
+                    bind_addr,
+                    ref relay_policy,
+                } => {
                     let mut b = Endpoint::builder(presets::N0);
+                    if let Some(relay_mode) = relay_policy.resolve_iroh_relay_mode()? {
+                        b = b.relay_mode(relay_mode);
+                    }
                     if let Some(bind) = bind_addr {
                         b = b
                             .clear_ip_transports()
@@ -260,6 +285,9 @@ impl IrohNetDriver {
         #[cfg(target_arch = "wasm32")]
         let builder = {
             let mut b = Endpoint::builder(presets::N0);
+            if let Some(relay_mode) = config.relay_policy.resolve_iroh_relay_mode()? {
+                b = b.relay_mode(relay_mode);
+            }
             if let Some(ref secret) = config.secret_key_bytes {
                 b = b.secret_key(SecretKey::from_bytes(secret.expose_secret()));
             }
@@ -1087,5 +1115,109 @@ mod tests {
         let rendered = format!("{cfg:?}");
         assert!(rendered.contains("<redacted>"));
         assert!(!rendered.contains("171"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "live network test: run with CUSTOM_IROH_RELAY_URLS=https://... cargo test -p driver-iroh -- --ignored --nocapture"]
+    #[allow(
+        clippy::print_stderr,
+        reason = "manual ignored live-network smoke test prints observed home relay URLs"
+    )]
+    async fn live_custom_relay_end_to_end_stream_and_fallback_selection() {
+        let policy = RelayPolicy::from_compile_env().expect("compile env relay policy");
+        let RelayPolicy::Custom(ref custom) = policy else {
+            panic!(
+                "set {ENV_CUSTOM_IROH_RELAY_URLS} at compile time before running this ignored live test"
+            );
+        };
+        let expected_custom = custom.custom_urls()[0].to_string();
+        let test_alpn = AlpnId::try_from_bytes(b"test/live-relay-smoke/1").expect("alpn");
+
+        // 1. Verify native iroh latency-based selection with CompileEnv (custom + default fallback).
+        let probe_cfg = IrohDriverConfig {
+            alpns: BTreeSet::from([test_alpn.clone()]),
+            secret_key_bytes: None,
+            transport_mode: IrohTransportMode::RelayEnabled {
+                bind_addr: None,
+                relay_policy: RelayPolicy::CompileEnv,
+            },
+        };
+        let a = IrohNetDriver::bind(probe_cfg.clone())
+            .await
+            .expect("bind a");
+        let b = IrohNetDriver::bind(probe_cfg).await.expect("bind b");
+
+        // Wait up to 10s for both endpoints to establish a home relay.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let (mut a_relays, mut b_relays) = (Vec::new(), Vec::new());
+        while tokio::time::Instant::now() < deadline {
+            a_relays = a
+                .local_addrs()
+                .into_iter()
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .collect();
+            b_relays = b
+                .local_addrs()
+                .into_iter()
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .collect();
+            if !a_relays.is_empty() && !b_relays.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            !a_relays.is_empty() && !b_relays.is_empty(),
+            "endpoints must connect to a home relay; a={a_relays:?}, b={b_relays:?}"
+        );
+        eprintln!(
+            "LIVE_HOME_RELAYS: expected_custom={expected_custom} a={a_relays:?} b={b_relays:?}"
+        );
+
+        // 2. Force relay-only dialing by providing ONLY the custom relay URL (zero direct IP addrs).
+        a.add_peer_addrs(b.local_endpoint_id(), vec![expected_custom.clone()]);
+        b.add_peer_addrs(a.local_endpoint_id(), vec![expected_custom]);
+
+        let stream = tokio::time::timeout(
+            Duration::from_secs(15),
+            a.open_raw_stream(b.local_endpoint_id(), test_alpn),
+        )
+        .await
+        .expect("open_raw_stream timeout")
+        .expect("open_raw_stream over relay");
+
+        stream
+            .send_frame(Bytes::from_static(b"ping-over-custom-relay"))
+            .await
+            .expect("send frame");
+
+        let inbound = tokio::time::timeout(Duration::from_secs(10), b.accept_raw_stream())
+            .await
+            .expect("accept timeout")
+            .expect("inbound stream");
+        let received = tokio::time::timeout(Duration::from_secs(5), inbound.stream.recv_frame())
+            .await
+            .expect("recv timeout")
+            .expect("recv result");
+        assert_eq!(
+            received,
+            Some(Bytes::from_static(b"ping-over-custom-relay"))
+        );
+
+        inbound
+            .stream
+            .send_frame(Bytes::from_static(b"pong-over-custom-relay"))
+            .await
+            .expect("echo frame");
+        let echoed = tokio::time::timeout(Duration::from_secs(5), stream.recv_frame())
+            .await
+            .expect("echo recv timeout")
+            .expect("echo recv result");
+        assert_eq!(echoed, Some(Bytes::from_static(b"pong-over-custom-relay")));
+
+        stream.close().await;
+        inbound.stream.close().await;
+        a.close().await;
+        b.close().await;
     }
 }
