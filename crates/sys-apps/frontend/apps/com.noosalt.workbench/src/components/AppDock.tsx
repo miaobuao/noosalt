@@ -249,10 +249,10 @@ export function AppDock(props: AppDockProps) {
                   data-testid={testId()}
                   data-active={isActive() ? "true" : "false"}
                   class={cn(
-                    "relative flex h-9 w-9 items-center justify-center rounded-[11px] transition-all duration-150",
+                    "relative flex h-9 w-9 items-center justify-center rounded-[12px] transition-all duration-150 hover:scale-[1.06] active:scale-[0.95]",
                     isActive()
-                      ? "bg-[var(--ns-secondary-container)] text-[var(--ns-on-secondary-container)] shadow-[var(--ns-shadow-xs)]"
-                      : "text-[var(--ns-ink)] hover:bg-[var(--ns-surface-high)]",
+                      ? "bg-[var(--ns-primary-container)]/55 ring-1 ring-[var(--ns-primary)]/35"
+                      : "hover:bg-[var(--ns-surface-high)]/70",
                   )}
                   title={labelForPin(pin)}
                   aria-label={labelForPin(pin)}
@@ -269,7 +269,7 @@ export function AppDock(props: AppDockProps) {
                   <AppIcon
                     appId={pin.appId}
                     iconDataUrl={inst()?.iconDataUrl ?? pkg()?.iconDataUrl}
-                    size={20}
+                    size={28}
                   />
                   <Show when={space()}>
                     {(sp) => (
@@ -315,10 +315,10 @@ export function AppDock(props: AppDockProps) {
                     data-testid={`dock-running-${inst.appId}`}
                     data-active={isActive() ? "true" : "false"}
                     class={cn(
-                      "relative flex h-9 w-9 items-center justify-center rounded-[11px] transition-all duration-150",
+                      "relative flex h-9 w-9 items-center justify-center rounded-[12px] transition-all duration-150 hover:scale-[1.06] active:scale-[0.95]",
                       isActive()
-                        ? "bg-[var(--ns-secondary-container)] text-[var(--ns-on-secondary-container)] shadow-[var(--ns-shadow-xs)]"
-                        : "text-[var(--ns-muted)] hover:bg-[var(--ns-surface-high)] hover:text-[var(--ns-ink)]",
+                        ? "bg-[var(--ns-primary-container)]/55 ring-1 ring-[var(--ns-primary)]/35"
+                        : "hover:bg-[var(--ns-surface-high)]/70",
                     )}
                     title={label()}
                     aria-label={label()}
@@ -331,7 +331,7 @@ export function AppDock(props: AppDockProps) {
                       })
                     }
                   >
-                    <AppIcon appId={inst.appId} iconDataUrl={inst.iconDataUrl} size={19} />
+                    <AppIcon appId={inst.appId} iconDataUrl={inst.iconDataUrl} size={28} />
                     <Show when={space()}>
                       {(sp) => (
                         <span

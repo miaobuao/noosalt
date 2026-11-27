@@ -1,20 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <defs>
-    <linearGradient id="chat-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6366F1"/>
-      <stop offset="55%" stop-color="#4F46E5"/>
-      <stop offset="100%" stop-color="#3730A3"/>
-    </linearGradient>
-    <linearGradient id="chat-fg" x1="14" y1="15" x2="48" y2="49" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#E0E7FF"/>
-    </linearGradient>
-  </defs>
-  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#chat-bg)"/>
-  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.26" stroke-width="1.5"/>
-  <path d="M26 19C26 16.239 28.239 14 31 14H46C48.761 14 51 16.239 51 19V30C51 32.761 48.761 35 46 35H43V40L36.5 35H31C28.239 35 26 32.761 26 30V19Z" fill="#C7D2FE" fill-opacity="0.58"/>
-  <path d="M13 24C13 20.686 15.686 18 19 18H38C41.314 18 44 20.686 44 24V37C44 40.314 41.314 43 38 43H25L17 49.5V43H19C15.686 43 13 40.314 13 37V24Z" fill="url(#chat-fg)"/>
-  <circle cx="22.5" cy="30.5" r="2.2" fill="#4F46E5"/>
-  <circle cx="28.5" cy="30.5" r="2.2" fill="#4F46E5"/>
-  <circle cx="34.5" cy="30.5" r="2.2" fill="#4F46E5"/>
+  <rect width="64" height="64" rx="18" fill="#CCFBF1"/>
+  <path d="M26 18.5C26 15.186 28.686 12.5 32 12.5H45.5C48.814 12.5 51.5 15.186 51.5 18.5V28.5C51.5 31.814 48.814 34.5 45.5 34.5H44V40.5L37.2 34.5H32C28.686 34.5 26 31.814 26 28.5V18.5Z" fill="#2DD4BF"/>
+  <path d="M12.5 24.5C12.5 20.358 15.858 17 20 17H37.5C41.642 17 45 20.358 45 24.5V36C45 40.142 41.642 43.5 37.5 43.5H25.2L16.5 51V43.5H20C15.858 43.5 12.5 40.142 12.5 36V24.5Z" fill="#0F766E"/>
+  <circle cx="22.25" cy="30.25" r="2.7" fill="#CCFBF1"/>
+  <circle cx="28.75" cy="30.25" r="2.7" fill="#CCFBF1"/>
+  <circle cx="35.25" cy="30.25" r="2.7" fill="#CCFBF1"/>
 </svg>

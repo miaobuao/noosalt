@@ -1,19 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <defs>
-    <linearGradient id="mem-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#34D399"/>
-      <stop offset="55%" stop-color="#10B981"/>
-      <stop offset="100%" stop-color="#047857"/>
-    </linearGradient>
-    <linearGradient id="mem-fg" x1="16" y1="16" x2="48" y2="50" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#D1FAE5"/>
-    </linearGradient>
-  </defs>
-  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#mem-bg)"/>
-  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.26" stroke-width="1.5"/>
-  <circle cx="40.5" cy="24" r="6" fill="#A7F3D0" fill-opacity="0.72"/>
-  <path d="M34 45.5C34 39.701 38.701 35 44.5 35C48.2 35 51.4 36.9 53 39.8V45.5H34Z" fill="#A7F3D0" fill-opacity="0.72"/>
-  <circle cx="25.5" cy="23.5" r="7.5" fill="url(#mem-fg)"/>
-  <path d="M13 46C13 39.096 18.596 33.5 25.5 33.5C32.404 33.5 38 39.096 38 46V48H13V46Z" fill="url(#mem-fg)"/>
+  <rect width="64" height="64" rx="18" fill="#D1FAE5"/>
+  <circle cx="41.5" cy="23.5" r="6.2" fill="#34D399"/>
+  <path d="M33.5 45.5C33.5 39.5 38 35.5 43.2 35.5C48.2 35.5 52 38.9 52.5 43.7C52.65 45.1 51.55 46.2 50.15 46.2H33.5V45.5Z" fill="#34D399"/>
+  <circle cx="25" cy="23" r="7.8" fill="#047857"/>
+  <path d="M12 45C12 38.4 17.6 33.5 25 33.5C32.4 33.5 38 38.4 38 45C38 47 36.4 48.5 34.4 48.5H15.6C13.6 48.5 12 47 12 45Z" fill="#047857"/>
 </svg>

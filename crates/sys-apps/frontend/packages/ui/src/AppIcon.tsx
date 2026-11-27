@@ -33,16 +33,16 @@ export interface AppIconProps {
 }
 
 const BUILTIN_ACCENTS: Record<string, string> = {
-  [PKG_WORKBENCH]: "#3145D2",
-  [PKG_FILES]: "#2563EB",
-  [PKG_CHAT]: "#4F46E5",
-  [PKG_MEMBERS]: "#10B981",
-  [PKG_APP_STORE]: "#7C3AED",
-  [PKG_TERMINAL]: "#0F172A",
-  [PKG_MARKDOWN]: "#6366F1",
-  [PKG_TEXT_EDITOR]: "#F59E0B",
-  [PKG_AGENT]: "#6366F1",
-  [PKG_SETTINGS]: "#475569",
+  [PKG_WORKBENCH]: "#2563EB",
+  [PKG_FILES]: "#1A73E8",
+  [PKG_CHAT]: "#0F766E",
+  [PKG_MEMBERS]: "#047857",
+  [PKG_APP_STORE]: "#6750A4",
+  [PKG_TERMINAL]: "#1E2430",
+  [PKG_MARKDOWN]: "#3730A3",
+  [PKG_TEXT_EDITOR]: "#EA580C",
+  [PKG_AGENT]: "#7C3AED",
+  [PKG_SETTINGS]: "#334155",
 };
 
 const PALETTES: ReadonlyArray<readonly [string, string]> = [

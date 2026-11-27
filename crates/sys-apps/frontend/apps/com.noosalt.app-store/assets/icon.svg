@@ -1,19 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <defs>
-    <linearGradient id="store-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#A78BFA"/>
-      <stop offset="55%" stop-color="#7C3AED"/>
-      <stop offset="100%" stop-color="#5B21B6"/>
-    </linearGradient>
-    <linearGradient id="store-amber" x1="34" y1="14" x2="50" y2="30" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FDE047"/>
-      <stop offset="100%" stop-color="#F97316"/>
-    </linearGradient>
-  </defs>
-  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#store-bg)"/>
-  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.26" stroke-width="1.5"/>
-  <rect x="14" y="14" width="16" height="16" rx="5" fill="#FFFFFF"/>
-  <rect x="34" y="14" width="16" height="16" rx="5" fill="url(#store-amber)"/>
-  <rect x="14" y="34" width="16" height="16" rx="5" fill="#DDD6FE" fill-opacity="0.9"/>
-  <rect x="34" y="34" width="16" height="16" rx="5" fill="#FFFFFF"/>
+  <rect width="64" height="64" rx="18" fill="#F0DBFF"/>
+  <rect x="13" y="13" width="17" height="17" rx="6" fill="#6750A4"/>
+  <circle cx="42.5" cy="21.5" r="8.5" fill="#E11D8F"/>
+  <path d="M21.5 34C26.2 34 30 37.8 30 42.5C30 47.2 26.2 51 21.5 51C16.8 51 13 47.2 13 42.5C13 37.8 16.8 34 21.5 34Z" fill="#9A82DB"/>
+  <rect x="34" y="34" width="17" height="17" rx="6" fill="#4F378B"/>
+  <path d="M42.5 38.7V46.3M38.7 42.5H46.3" stroke="#F0DBFF" stroke-width="2.9" stroke-linecap="round"/>
 </svg>

@@ -230,12 +230,17 @@ export function AppDrawer(props: AppDrawerProps) {
             props.onToggleDockPin(pinSpec);
           }}
         >
-          <span class="relative flex h-11 w-11 items-center justify-center rounded-[14px] bg-[var(--ns-surface-high)] shadow-[var(--ns-shadow-xs)] transition-transform group-hover:scale-[1.03]">
-            <AppIcon appId={app.appId} iconDataUrl={app.iconDataUrl} size={24} />
+          <span class="relative inline-flex items-center justify-center transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)] group-hover:scale-[1.06] group-active:scale-[0.95]">
+            <AppIcon
+              appId={app.appId}
+              iconDataUrl={app.iconDataUrl}
+              size={props.mode === "mobile" ? 50 : 46}
+              class="shadow-[0_2px_8px_rgba(15,23,42,0.08)]"
+            />
             <Show when={props.mode === "overlay" && isPinned()}>
               <span
                 aria-hidden="true"
-                class="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-[var(--ns-primary)] ring-2 ring-[var(--ns-surface)]"
+                class="absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-[var(--ns-primary)] ring-2 ring-[var(--ns-surface)]"
               />
             </Show>
           </span>

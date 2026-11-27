@@ -1,19 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <defs>
-    <linearGradient id="te-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FCD34D"/>
-      <stop offset="52%" stop-color="#F59E0B"/>
-      <stop offset="100%" stop-color="#EA580C"/>
-    </linearGradient>
-    <linearGradient id="te-paper" x1="16" y1="12" x2="48" y2="52" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#FEF3C7"/>
-    </linearGradient>
-  </defs>
-  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#te-bg)"/>
-  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="1.5"/>
-  <rect x="16" y="13" width="32" height="38" rx="6" fill="url(#te-paper)"/>
-  <path d="M23 23H41M23 30H41M23 37H33" stroke="#D97706" stroke-opacity="0.55" stroke-width="2.6" stroke-linecap="round"/>
-  <path d="M36.5 41.5L47 31L51 35L40.5 45.5L35 47L36.5 41.5Z" fill="#1E293B"/>
-  <path d="M45 33L49 37" stroke="#FCD34D" stroke-width="1.6"/>
+  <rect width="64" height="64" rx="18" fill="#FEF0C7"/>
+  <rect x="13.5" y="12" width="32.5" height="40" rx="8.5" fill="#FFFFFF"/>
+  <rect x="20.5" y="20.5" width="18.5" height="3.8" rx="1.9" fill="#F59E0B"/>
+  <rect x="20.5" y="28.2" width="18.5" height="3.8" rx="1.9" fill="#FBBF24"/>
+  <rect x="20.5" y="35.9" width="11.5" height="3.8" rx="1.9" fill="#FCD34D"/>
+  <path d="M36.2 41.8L47.8 30.2C49 29 51 29 52.2 30.2L52.8 30.8C54 32 54 34 52.8 35.2L41.2 46.8L34 49L36.2 41.8Z" fill="#EA580C"/>
+  <path d="M45.2 32.8L50.2 37.8" stroke="#FEF0C7" stroke-width="2.1" stroke-linecap="round"/>
 </svg>
