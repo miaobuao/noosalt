@@ -1379,7 +1379,7 @@ impl FabricNode {
                     if !seen.insert(id) {
                         continue;
                     }
-                    if self.node.domain_owns_blob_chunk(domain, id)?
+                    if self.node.domain_owns_blob_chunk_async(domain, id).await?
                         && let Some(raw) = self.node.get_raw_blob_chunk(id).await?
                     {
                         let next_bytes = total_bytes.saturating_add(raw.len()).saturating_add(64);
@@ -1410,13 +1410,12 @@ impl FabricNode {
         domain: AccessDomainId,
         scope_objects: Option<&CanonicalSet<ObjectId>>,
     ) -> Result<(bool, BTreeSet<BlobChunkId>), FabricError> {
+        let missing = self
+            .node
+            .missing_blob_chunks_for_domain(domain, scope_objects)
+            .await?;
         let needed = self.node.domain_live_blob_chunks(domain, scope_objects)?;
-        if needed.is_empty() {
-            return Ok((true, needed));
-        }
-        let ids: Vec<BlobChunkId> = needed.iter().copied().collect();
-        let present = self.node.has_blob_chunks(&ids).await?;
-        Ok((needed.iter().all(|id| present.contains(id)), needed))
+        Ok((missing.is_empty(), needed))
     }
 
     pub(crate) async fn open_authenticated_peer_stream(
@@ -1722,23 +1721,15 @@ impl FabricNode {
         let shared_subset_valid = shared_objects.is_subset_of(&local_aoi);
 
         // Pull ALL missing live Blob chunks referenced in `shared_objects` (or `local_aoi`),
-        // not just from newly received `missing_records`, so Gossip/Drop blob gaps always converge!
+        // Pull missing Blob chunks (including recursive Merkle B-tree manifest branches + leaves)
+        // for ALL live BlobRefs in the shared scope, so Gossip/Drop blob gaps always converge!
         let blob_scope = if shared_subset_valid {
             shared_objects.as_subset()
         } else {
             local_aoi.as_subset()
         };
-        let live_chunks = self.node.domain_live_blob_chunks(domain, blob_scope)?;
-        if !live_chunks.is_empty() {
-            let ids: Vec<BlobChunkId> = live_chunks.into_iter().collect();
-            let present = self.node.has_blob_chunks(&ids).await?;
-            let missing_chunks: Vec<BlobChunkId> =
-                ids.into_iter().filter(|id| !present.contains(id)).collect();
-            if !missing_chunks.is_empty() {
-                self.fetch_chunks_from_peer(peer, domain, missing_chunks)
-                    .await?;
-            }
-        }
+        self.fetch_blob_closure_from_peer(peer, domain, blob_scope)
+            .await?;
 
         // Update Shared AOI intersection $S$ convergence cache ONLY when root_A(S) == root_B(S) AND S ⊆ local_aoi!
         let (_, local_shared_root_after) =
@@ -1830,14 +1821,55 @@ impl FabricNode {
         Ok((has_more_records, offered_more))
     }
 
+    /// Fetches missing blob chunks layer-by-layer (up to `MAX_MANIFEST_DEPTH + 1` rounds)
+    /// so both encrypted `ManifestBranch` trees and leaf `DataChunk`s converge completely.
+    async fn fetch_blob_closure_from_peer(
+        &self,
+        peer: EndpointId,
+        domain: AccessDomainId,
+        scope_objects: Option<&CanonicalSet<ObjectId>>,
+    ) -> Result<(), FabricError> {
+        let max_rounds = usize::from(node_substrate::MAX_MANIFEST_DEPTH).saturating_add(1);
+        for _ in 0..max_rounds {
+            let missing = self
+                .node
+                .missing_blob_chunks_for_domain(domain, scope_objects)
+                .await?;
+            if missing.is_empty() {
+                break;
+            }
+            let ids: Vec<BlobChunkId> = missing.into_iter().collect();
+            let fetched = self
+                .fetch_chunks_from_peer_counted(peer, domain, ids)
+                .await?;
+            if fetched == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn fetch_chunks_from_peer(
         &self,
         peer: EndpointId,
         domain: AccessDomainId,
         chunk_ids: Vec<BlobChunkId>,
     ) -> Result<(), FabricError> {
+        let _ = self
+            .fetch_chunks_from_peer_counted(peer, domain, chunk_ids)
+            .await?;
+        Ok(())
+    }
+
+    async fn fetch_chunks_from_peer_counted(
+        &self,
+        peer: EndpointId,
+        domain: AccessDomainId,
+        chunk_ids: Vec<BlobChunkId>,
+    ) -> Result<usize, FabricError> {
         // Deduplicate requested IDs, batch requests to stay well under the 8 MiB frame cap,
         // and verify every returned chunk ID was actually requested!
+        let mut total_received = 0usize;
         let mut remaining: Vec<BlobChunkId> = chunk_ids
             .into_iter()
             .collect::<BTreeSet<_>>()
@@ -1866,6 +1898,7 @@ impl FabricNode {
                 }
                 self.node.put_raw_blob_chunk(id, Bytes::from(raw)).await?;
                 received.insert(id);
+                total_received = total_received.saturating_add(1);
             }
             // If server capped the response byte budget and returned a strict non-empty subset of
             // `expected`, re-queue the unreturned IDs for a follow-up batch!
@@ -1877,7 +1910,7 @@ impl FabricNode {
                 }
             }
         }
-        Ok(())
+        Ok(total_received)
     }
 
     /// Reconciles all pending durable `SyncObligation`s and persisted Drop gap-recovery domains
@@ -1933,6 +1966,11 @@ impl FabricNode {
                     reason = "best-effort eager fetch on gossip push; sync reconciles on failure"
                 )]
                 let _ = self.fetch_chunks_from_peer(peer, domain, chunk_ids).await;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort recursive Merkle B-tree branch/leaf closure on gossip push"
+                )]
+                let _ = self.fetch_blob_closure_from_peer(peer, domain, None).await;
             }
         }
     }
@@ -1984,6 +2022,13 @@ impl FabricNode {
                         reason = "best-effort background mesh chunk fetch"
                     )]
                     let _ = fabric.fetch_chunks_from_peer(peer, domain, chunk_ids).await;
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort recursive Merkle B-tree branch/leaf closure"
+                    )]
+                    let _ = fabric
+                        .fetch_blob_closure_from_peer(peer, domain, None)
+                        .await;
                 });
             }
         }

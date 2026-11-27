@@ -14,8 +14,9 @@ use zeroize::Zeroizing;
 
 use crate::blob::{
     BlobRef, ChunkDescriptor, ChunkEncoding, ChunkKey, CipherHeaderV1, CipherKind, CipherObjectV1,
+    MAX_ENCODED_CHUNK_BYTES, MAX_MANIFEST_DEPTH, ManifestBranchNodeV1, ManifestBranchRef,
     compute_chunk_overlap, is_dedup_candidate_allowed, open_chunk, read_blob_range,
-    verify_chunk_header_binding,
+    verify_chunk_header_binding, verify_manifest_branch_header_binding,
 };
 use crate::causal::{
     BaseWritePolicy, DagPolicy, InlinePayload, LocalWorkReason, MAX_LOG_PARENTS,
@@ -908,4 +909,121 @@ fn ref_scope_and_cold_digest_algebra_laws() {
     // Self-inverse: XORing twice cancels out cleanly.
     crate::checkpoint::xor_digest_in_place(&mut ab, &b);
     assert_eq!(ab, a);
+}
+
+/// Proves `ManifestBranchRef` height/length/nonzero bounds, `verify_manifest_branch_header_binding`
+/// kind/domain/length separation (zero DataChunk/ManifestBranch confusion), `BlobRef::from_tree`
+/// cross-domain rejection & `NO_COMPRESSION` flag propagation, and 64-bit overflow rejection in
+/// `ManifestBranchNodeV1::summarize`.
+#[kani::proof]
+#[kani::unwind(6)]
+fn manifest_branch_bounds_header_binding_and_summary_conservation() {
+    let dom_a = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
+    let dom_b = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
+    let height: u8 = kani::any();
+    let encoded_len: u64 = kani::any();
+    let sub_log: u64 = kani::any();
+    let sub_phys: u64 = kani::any();
+    let all_uncompressed: bool = kani::any();
+
+    match ManifestBranchRef::new(
+        BlobChunkId::from_bytes([1; 32]),
+        dom_a,
+        height,
+        encoded_len,
+        sub_log,
+        sub_phys,
+        all_uncompressed,
+        ChunkKey::from_bytes([2; 32]),
+    ) {
+        Ok(bref) => {
+            assert!(height >= 1 && height <= MAX_MANIFEST_DEPTH);
+            assert!(encoded_len >= 1 && encoded_len <= u64::from(MAX_ENCODED_CHUNK_BYTES));
+            assert!(sub_log > 0 && sub_phys > 0);
+
+            // Header binding must reject DataChunk, cross-domain, encoded_len mismatch, or bad tag len.
+            let hdr_kind = if kani::any::<bool>() {
+                CipherKind::ManifestBranch
+            } else {
+                CipherKind::DataChunk
+            };
+            let hdr_enc: u64 = kani::any();
+            let ct_len: usize = kani::any();
+            if let Ok(hdr) =
+                CipherHeaderV1::new(hdr_kind, dom_b, hdr_enc, ObjectNonce::from_bytes([3; 24]))
+            {
+                let expected_dom = if kani::any::<bool>() { dom_a } else { dom_b };
+                let bind = verify_manifest_branch_header_binding(expected_dom, &bref, &hdr, ct_len);
+                let should_pass = hdr_kind == CipherKind::ManifestBranch
+                    && dom_a == dom_b
+                    && expected_dom == dom_a
+                    && hdr_enc == encoded_len
+                    && (ct_len as u64) == bref.physical_length();
+                assert_eq!(bind.is_ok(), should_pass);
+            }
+
+            // BlobRef::from_tree enforces domain equality and inductive NO_COMPRESSION flag.
+            match BlobRef::from_tree(dom_b, bref.clone()) {
+                Ok(blob) => {
+                    assert_eq!(dom_a, dom_b);
+                    assert_eq!(blob.total_logical_length(), sub_log);
+                    assert_eq!(blob.total_physical_length(), sub_phys);
+                    assert_eq!(blob.has_compressed_chunks(), !all_uncompressed);
+                    let no_comp = validate_no_compression_flag(
+                        ObjectFlags::NO_COMPRESSION,
+                        Some(&RecordPayloadV1::External(blob)),
+                        &[],
+                    );
+                    assert_eq!(no_comp.is_ok(), all_uncompressed);
+                }
+                Err(_) => {
+                    assert_ne!(dom_a, dom_b);
+                }
+            }
+
+            // Internal node summary enforces uniform child height, height < MAX_MANIFEST_DEPTH,
+            // same domain, and checked 64-bit length sums.
+            let h2: u8 = kani::any();
+            let l2: u64 = kani::any();
+            let p2: u64 = kani::any();
+            let u2: bool = kani::any();
+            if let Ok(bref2) = ManifestBranchRef::new(
+                BlobChunkId::from_bytes([4; 32]),
+                dom_b,
+                h2,
+                16,
+                l2,
+                p2,
+                u2,
+                ChunkKey::from_bytes([5; 32]),
+            ) {
+                let node = ManifestBranchNodeV1::Internal(vec![bref, bref2]);
+                let res = node.summarize(dom_a);
+                let log_sum = sub_log.checked_add(l2);
+                let phys_sum = sub_phys.checked_add(p2);
+                let valid = height < MAX_MANIFEST_DEPTH
+                    && h2 == height
+                    && dom_b == dom_a
+                    && log_sum.is_some()
+                    && phys_sum.is_some();
+                assert_eq!(res.is_ok(), valid);
+                if let Ok((out_h, out_l, out_p, out_uncomp)) = res {
+                    assert_eq!(out_h, height + 1);
+                    assert_eq!(Some(out_l), log_sum);
+                    assert_eq!(Some(out_p), phys_sum);
+                    assert_eq!(out_uncomp, all_uncompressed && u2);
+                }
+            }
+        }
+        Err(_) => {
+            assert!(
+                height == 0
+                    || height > MAX_MANIFEST_DEPTH
+                    || encoded_len == 0
+                    || encoded_len > u64::from(MAX_ENCODED_CHUNK_BYTES)
+                    || sub_log == 0
+                    || sub_phys == 0
+            );
+        }
+    }
 }

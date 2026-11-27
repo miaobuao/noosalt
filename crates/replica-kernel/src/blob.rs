@@ -20,8 +20,19 @@ pub const MAX_ENCODED_CHUNK_BYTES: u32 = 5 * 1024 * 1024 - 16;
 const _: () =
     assert!(MAX_ENCODED_CHUNK_BYTES as usize == MAX_AEAD_CIPHERTEXT_BYTES - AEAD_TAG_BYTES);
 
-/// Maximum number of chunks permitted in a single `BlobRef`.
+/// Maximum number of chunks permitted in a legacy flat scan constant.
 pub const MAX_BLOB_CHUNKS: usize = 16_384;
+
+/// Maximum fanout per Merkle B-tree manifest branch (`Leaf` descriptors or `Internal` child refs).
+/// Depth 1 = 128 chunks (~128 MiB), depth 2 = 16,384 (~16 GiB), depth 3 = 2,097,152 (~2 TiB),
+/// depth 4 = 268,435,456 (~256 TiB).
+pub const MANIFEST_BRANCH_FANOUT: usize = 128;
+
+/// Maximum number of data chunk descriptors stored inline in `BlobManifestV1::Inline`.
+pub const MAX_INLINE_BLOB_CHUNKS: usize = MANIFEST_BRANCH_FANOUT;
+
+/// Maximum Merkle B-tree height (`1` = Leaf branch, `2..=4` = Internal branches).
+pub const MAX_MANIFEST_DEPTH: u8 = 4;
 
 /// Per-chunk 32-byte Data Encryption Key (DEK): zeroized on drop, redacted in `Debug`,
 /// and constant-time equality compared via `SymmetricKey`.
@@ -420,20 +431,299 @@ impl WireValue for ChunkDescriptor {
     }
 }
 
+/// Authenticated pointer to an encrypted `CipherKind::ManifestBranch` node stored in chunk storage.
+/// Structurally enforces:
+/// - `1 <= height <= MAX_MANIFEST_DEPTH` (`1` = `Leaf`, `2..=4` = `Internal`)
+/// - `1 <= encoded_length <= MAX_ENCODED_CHUNK_BYTES` (ManifestBranch is NEVER compressed)
+/// - `subtree_logical_length > 0` and `subtree_physical_length > 0`
+/// - `all_uncompressed` inductively binds whether every descendant data chunk has `BlobCompressionV1::None`
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ManifestBranchRef {
+    chunk_id: BlobChunkId,
+    domain_id: AccessDomainId,
+    height: u8,
+    encoded_length: NonZeroU32,
+    subtree_logical_length: u64,
+    subtree_physical_length: u64,
+    all_uncompressed: bool,
+    key: ChunkKey,
+}
+
+impl ManifestBranchRef {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "validated constructor binding all authenticated branch invariants atomically"
+    )]
+    pub fn new(
+        chunk_id: BlobChunkId,
+        domain_id: AccessDomainId,
+        height: u8,
+        encoded_length: u64,
+        subtree_logical_length: u64,
+        subtree_physical_length: u64,
+        all_uncompressed: bool,
+        key: ChunkKey,
+    ) -> Result<Self, KernelError> {
+        if height == 0 || height > MAX_MANIFEST_DEPTH {
+            return Err(KernelError::InvalidBlobRange);
+        }
+        let raw_encoded = u32::try_from(encoded_length)
+            .map_err(|_| KernelError::Core(protocol_core::CoreError::InvalidChunkLength))?;
+        if raw_encoded == 0 || raw_encoded > MAX_ENCODED_CHUNK_BYTES {
+            return Err(KernelError::Core(
+                protocol_core::CoreError::InvalidChunkLength,
+            ));
+        }
+        let encoded_length = NonZeroU32::new(raw_encoded).ok_or(KernelError::Core(
+            protocol_core::CoreError::InvalidChunkLength,
+        ))?;
+        if subtree_logical_length == 0 || subtree_physical_length == 0 {
+            return Err(KernelError::InvalidBlobRange);
+        }
+        Ok(Self {
+            chunk_id,
+            domain_id,
+            height,
+            encoded_length,
+            subtree_logical_length,
+            subtree_physical_length,
+            all_uncompressed,
+            key,
+        })
+    }
+
+    pub const fn chunk_id(&self) -> BlobChunkId {
+        self.chunk_id
+    }
+
+    pub const fn domain_id(&self) -> AccessDomainId {
+        self.domain_id
+    }
+
+    pub const fn height(&self) -> u8 {
+        self.height
+    }
+
+    pub const fn encoded_length(&self) -> u64 {
+        self.encoded_length.get() as u64
+    }
+
+    pub const fn physical_length(&self) -> u64 {
+        self.encoded_length() + (AEAD_TAG_BYTES as u64)
+    }
+
+    pub const fn subtree_logical_length(&self) -> u64 {
+        self.subtree_logical_length
+    }
+
+    pub const fn subtree_physical_length(&self) -> u64 {
+        self.subtree_physical_length
+    }
+
+    pub const fn all_uncompressed(&self) -> bool {
+        self.all_uncompressed
+    }
+
+    pub const fn key(&self) -> &ChunkKey {
+        &self.key
+    }
+}
+
+impl WireValue for ManifestBranchRef {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(9);
+        SchemaVersion.encode(encoder);
+        self.chunk_id.encode(encoder);
+        self.domain_id.encode(encoder);
+        encoder.unsigned(u64::from(self.height));
+        encoder.unsigned(self.encoded_length());
+        encoder.unsigned(self.subtree_logical_length);
+        encoder.unsigned(self.subtree_physical_length);
+        encoder.boolean(self.all_uncompressed);
+        encoder.bytes(self.key.expose_secret());
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(9)?;
+        SchemaVersion::decode(decoder)?;
+        let chunk_id = BlobChunkId::decode(decoder)?;
+        let domain_id = AccessDomainId::decode(decoder)?;
+        let height = u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        let encoded_length = decoder.unsigned()?;
+        let subtree_logical_length = decoder.unsigned()?;
+        let subtree_physical_length = decoder.unsigned()?;
+        let all_uncompressed = decoder.boolean()?;
+        let key_bytes: [u8; 32] = decoder.fixed_bytes()?;
+        Self::new(
+            chunk_id,
+            domain_id,
+            height,
+            encoded_length,
+            subtree_logical_length,
+            subtree_physical_length,
+            all_uncompressed,
+            ChunkKey::from_bytes(key_bytes),
+        )
+        .map_err(|_| DecodeError::InvalidValue)
+    }
+}
+
+/// Plaintext body encrypted inside a `CipherKind::ManifestBranch` chunk (never Zstd-compressed).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ManifestBranchNodeV1 {
+    /// Height 1: leaf branch containing `1..=MANIFEST_BRANCH_FANOUT` data chunk descriptors.
+    Leaf(Vec<ChunkDescriptor>),
+    /// Height `2..=MAX_MANIFEST_DEPTH`: internal branch containing `1..=MANIFEST_BRANCH_FANOUT`
+    /// uniform-height child `ManifestBranchRef`s.
+    Internal(Vec<ManifestBranchRef>),
+}
+
+impl ManifestBranchNodeV1 {
+    /// Validates fanout, uniform child domain/height, 64-bit length sum conservation,
+    /// and returns `(height, subtree_logical_length, subtree_physical_length, all_uncompressed)`.
+    pub fn summarize(
+        &self,
+        expected_domain: AccessDomainId,
+    ) -> Result<(u8, u64, u64, bool), KernelError> {
+        match self {
+            Self::Leaf(chunks) => {
+                if chunks.is_empty() || chunks.len() > MANIFEST_BRANCH_FANOUT {
+                    return Err(KernelError::InvalidBlobRange);
+                }
+                let mut sum_logical: u64 = 0;
+                let mut sum_physical: u64 = 0;
+                let mut all_uncompressed = true;
+                for chunk in chunks {
+                    if chunk.domain_id() != expected_domain {
+                        return Err(KernelError::CrossDomainBlobForbidden);
+                    }
+                    if chunk.compression() != BlobCompressionV1::None {
+                        all_uncompressed = false;
+                    }
+                    sum_logical = sum_logical
+                        .checked_add(chunk.logical_length())
+                        .ok_or(KernelError::InvalidBlobRange)?;
+                    sum_physical = sum_physical
+                        .checked_add(chunk.physical_length())
+                        .ok_or(KernelError::InvalidBlobRange)?;
+                }
+                Ok((1, sum_logical, sum_physical, all_uncompressed))
+            }
+            Self::Internal(children) => {
+                if children.is_empty() || children.len() > MANIFEST_BRANCH_FANOUT {
+                    return Err(KernelError::InvalidBlobRange);
+                }
+                let child_height = children[0].height();
+                if child_height == 0 || child_height >= MAX_MANIFEST_DEPTH {
+                    return Err(KernelError::InvalidBlobRange);
+                }
+                let mut sum_logical: u64 = 0;
+                let mut sum_physical: u64 = 0;
+                let mut all_uncompressed = true;
+                for child in children {
+                    if child.domain_id() != expected_domain {
+                        return Err(KernelError::CrossDomainBlobForbidden);
+                    }
+                    if child.height() != child_height {
+                        return Err(KernelError::InvalidBlobRange);
+                    }
+                    if !child.all_uncompressed() {
+                        all_uncompressed = false;
+                    }
+                    sum_logical = sum_logical
+                        .checked_add(child.subtree_logical_length())
+                        .ok_or(KernelError::InvalidBlobRange)?;
+                    sum_physical = sum_physical
+                        .checked_add(child.subtree_physical_length())
+                        .ok_or(KernelError::InvalidBlobRange)?;
+                }
+                Ok((
+                    child_height.saturating_add(1),
+                    sum_logical,
+                    sum_physical,
+                    all_uncompressed,
+                ))
+            }
+        }
+    }
+}
+
+impl WireValue for ManifestBranchNodeV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        match self {
+            Self::Leaf(chunks) => {
+                encoder.unsigned(0);
+                encoder.array(chunks.len() as u64);
+                for chunk in chunks {
+                    chunk.encode(encoder);
+                }
+            }
+            Self::Internal(children) => {
+                encoder.unsigned(1);
+                encoder.array(children.len() as u64);
+                for child in children {
+                    child.encode(encoder);
+                }
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        match decoder.unsigned()? {
+            0 => {
+                let count = decoder.bounded_array_len_max(MANIFEST_BRANCH_FANOUT)?;
+                if count == 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let mut chunks = Vec::new();
+                for _ in 0..count {
+                    chunks.push(ChunkDescriptor::decode(decoder)?);
+                }
+                Ok(Self::Leaf(chunks))
+            }
+            1 => {
+                let count = decoder.bounded_array_len_max(MANIFEST_BRANCH_FANOUT)?;
+                if count == 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let mut children = Vec::new();
+                for _ in 0..count {
+                    children.push(ManifestBranchRef::decode(decoder)?);
+                }
+                Ok(Self::Internal(children))
+            }
+            _ => Err(DecodeError::UnsupportedProfile),
+        }
+    }
+}
+
+/// Self-contained Blob manifest representation:
+/// - `Inline`: `0..=MAX_INLINE_BLOB_CHUNKS` direct chunk descriptors (zero extra hops for small blobs).
+/// - `Tree`: root pointer to an encrypted Merkle B-tree of `CipherKind::ManifestBranch` chunks.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum BlobManifestV1 {
+    Inline(Vec<ChunkDescriptor>),
+    Tree(ManifestBranchRef),
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct BlobRef {
     domain: AccessDomainId,
     total_logical_length: u64,
     total_physical_length: u64,
-    chunks: Vec<ChunkDescriptor>,
+    manifest: BlobManifestV1,
 }
 
 impl BlobRef {
-    /// Constructs a validated `BlobRef`, deriving `total_logical_length` and
-    /// `total_physical_length` directly from `chunks` and rejecting cross-domain
-    /// or oversized chunk lists.
+    /// Constructs a validated inline `BlobRef` (`0..=MAX_INLINE_BLOB_CHUNKS`), deriving
+    /// `total_logical_length` and `total_physical_length` directly from `chunks` and rejecting
+    /// cross-domain or oversized inline chunk lists.
     pub fn new(domain: AccessDomainId, chunks: Vec<ChunkDescriptor>) -> Result<Self, KernelError> {
-        if chunks.len() > MAX_BLOB_CHUNKS {
+        if chunks.len() > MAX_INLINE_BLOB_CHUNKS {
             return Err(KernelError::InvalidBlobRange);
         }
         let mut total_logical_length: u64 = 0;
@@ -453,7 +743,25 @@ impl BlobRef {
             domain,
             total_logical_length,
             total_physical_length,
-            chunks,
+            manifest: BlobManifestV1::Inline(chunks),
+        })
+    }
+
+    /// Constructs a validated Merkle B-tree `BlobRef` rooted at `root`.
+    pub fn from_tree(domain: AccessDomainId, root: ManifestBranchRef) -> Result<Self, KernelError> {
+        if root.domain_id() != domain {
+            return Err(KernelError::CrossDomainBlobForbidden);
+        }
+        if root.height() == 0 || root.height() > MAX_MANIFEST_DEPTH {
+            return Err(KernelError::InvalidBlobRange);
+        }
+        let total_logical_length = root.subtree_logical_length();
+        let total_physical_length = root.subtree_physical_length();
+        Ok(Self {
+            domain,
+            total_logical_length,
+            total_physical_length,
+            manifest: BlobManifestV1::Tree(root),
         })
     }
 
@@ -469,60 +777,131 @@ impl BlobRef {
         self.total_physical_length
     }
 
+    pub const fn manifest(&self) -> &BlobManifestV1 {
+        &self.manifest
+    }
+
+    /// Returns the inline chunk descriptors (empty slice for `Tree` manifests).
     pub fn chunks(&self) -> &[ChunkDescriptor] {
-        &self.chunks
+        match &self.manifest {
+            BlobManifestV1::Inline(chunks) => chunks,
+            BlobManifestV1::Tree(_) => &[],
+        }
+    }
+
+    pub const fn tree_root(&self) -> Option<&ManifestBranchRef> {
+        match &self.manifest {
+            BlobManifestV1::Inline(_) => None,
+            BlobManifestV1::Tree(root) => Some(root),
+        }
+    }
+
+    pub fn has_compressed_chunks(&self) -> bool {
+        match &self.manifest {
+            BlobManifestV1::Inline(chunks) => chunks
+                .iter()
+                .any(|c| c.compression() != BlobCompressionV1::None),
+            BlobManifestV1::Tree(root) => !root.all_uncompressed(),
+        }
     }
 
     pub fn validate(&self) -> Result<(), KernelError> {
-        let mut sum_logical: u64 = 0;
-        let mut sum_physical: u64 = 0;
-        for chunk in &self.chunks {
-            if chunk.domain_id != self.domain {
-                return Err(KernelError::CrossDomainBlobForbidden);
+        match &self.manifest {
+            BlobManifestV1::Inline(chunks) => {
+                if chunks.len() > MAX_INLINE_BLOB_CHUNKS {
+                    return Err(KernelError::InvalidBlobRange);
+                }
+                let mut sum_logical: u64 = 0;
+                let mut sum_physical: u64 = 0;
+                for chunk in chunks {
+                    if chunk.domain_id != self.domain {
+                        return Err(KernelError::CrossDomainBlobForbidden);
+                    }
+                    sum_logical = sum_logical
+                        .checked_add(chunk.logical_length())
+                        .ok_or(KernelError::InvalidBlobRange)?;
+                    sum_physical = sum_physical
+                        .checked_add(chunk.physical_length())
+                        .ok_or(KernelError::InvalidBlobRange)?;
+                }
+                if sum_logical != self.total_logical_length
+                    || sum_physical != self.total_physical_length
+                {
+                    return Err(KernelError::InvalidBlobRange);
+                }
+                Ok(())
             }
-            sum_logical = sum_logical
-                .checked_add(chunk.logical_length())
-                .ok_or(KernelError::InvalidBlobRange)?;
-            sum_physical = sum_physical
-                .checked_add(chunk.physical_length())
-                .ok_or(KernelError::InvalidBlobRange)?;
+            BlobManifestV1::Tree(root) => {
+                if root.domain_id() != self.domain {
+                    return Err(KernelError::CrossDomainBlobForbidden);
+                }
+                if root.height() == 0
+                    || root.height() > MAX_MANIFEST_DEPTH
+                    || root.subtree_logical_length() != self.total_logical_length
+                    || root.subtree_physical_length() != self.total_physical_length
+                {
+                    return Err(KernelError::InvalidBlobRange);
+                }
+                Ok(())
+            }
         }
-        if sum_logical != self.total_logical_length || sum_physical != self.total_physical_length {
-            return Err(KernelError::InvalidBlobRange);
-        }
-        Ok(())
     }
 
+    /// Returns the immediate root chunk IDs referenced directly by this `BlobRef`
+    /// (all inline data chunk IDs for `Inline`, or `[root.chunk_id()]` for `Tree`).
     pub fn chunk_ids(&self) -> Vec<BlobChunkId> {
-        self.chunks.iter().map(ChunkDescriptor::chunk_id).collect()
+        match &self.manifest {
+            BlobManifestV1::Inline(chunks) => {
+                chunks.iter().map(ChunkDescriptor::chunk_id).collect()
+            }
+            BlobManifestV1::Tree(root) => vec![root.chunk_id()],
+        }
     }
 }
 
 impl WireValue for BlobRef {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(5);
+        encoder.array(6);
         SchemaVersion.encode(encoder);
         self.domain.encode(encoder);
         encoder.unsigned(self.total_logical_length);
         encoder.unsigned(self.total_physical_length);
-        encoder.array(self.chunks.len() as u64);
-        for chunk in &self.chunks {
-            chunk.encode(encoder);
+        match &self.manifest {
+            BlobManifestV1::Inline(chunks) => {
+                encoder.unsigned(0);
+                encoder.array(chunks.len() as u64);
+                for chunk in chunks {
+                    chunk.encode(encoder);
+                }
+            }
+            BlobManifestV1::Tree(root) => {
+                encoder.unsigned(1);
+                root.encode(encoder);
+            }
         }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(5)?;
+        decoder.array(6)?;
         SchemaVersion::decode(decoder)?;
         let domain = AccessDomainId::decode(decoder)?;
         let declared_logical = decoder.unsigned()?;
         let declared_physical = decoder.unsigned()?;
-        let count = decoder.bounded_array_len_max(MAX_BLOB_CHUNKS)?;
-        let mut chunks = Vec::new();
-        for _ in 0..count {
-            chunks.push(ChunkDescriptor::decode(decoder)?);
-        }
-        let blob = Self::new(domain, chunks).map_err(|_| DecodeError::InvalidValue)?;
+        let blob = match decoder.unsigned()? {
+            0 => {
+                let count = decoder.bounded_array_len_max(MAX_INLINE_BLOB_CHUNKS)?;
+                let mut chunks = Vec::new();
+                for _ in 0..count {
+                    chunks.push(ChunkDescriptor::decode(decoder)?);
+                }
+                Self::new(domain, chunks).map_err(|_| DecodeError::InvalidValue)?
+            }
+            1 => {
+                let root = ManifestBranchRef::decode(decoder)?;
+                Self::from_tree(domain, root).map_err(|_| DecodeError::InvalidValue)?
+            }
+            _ => return Err(DecodeError::UnsupportedProfile),
+        };
         if blob.total_logical_length != declared_logical
             || blob.total_physical_length != declared_physical
         {
@@ -739,9 +1118,118 @@ pub fn open_chunk(
     Ok(plaintext)
 }
 
-/// Reads an arbitrary logical byte range `[offset, offset + len)` by decrypting & decompressing
-/// ONLY the intersecting FastCDC chunks, resolving each chunk's exact `DomainIndexKey` from its
-/// recorded `chunk.index_phase()`.
+/// Pre-AEAD binding check for `CipherKind::ManifestBranch` chunks:
+/// enforces kind separation (`ManifestBranch != DataChunk`), domain isolation,
+/// encoded length binding, and exact AEAD tag overhead strictly BEFORE decryption.
+pub fn verify_manifest_branch_header_binding(
+    expected_domain: AccessDomainId,
+    branch_ref: &ManifestBranchRef,
+    header: &CipherHeaderV1,
+    ciphertext_len: usize,
+) -> Result<(), KernelError> {
+    if header.kind() != CipherKind::ManifestBranch
+        || header.domain_id() != branch_ref.domain_id()
+        || branch_ref.domain_id() != expected_domain
+        || header.encoded_length() != branch_ref.encoded_length()
+    {
+        return Err(KernelError::Core(
+            protocol_core::CoreError::AeadDecryptFailed,
+        ));
+    }
+    if ciphertext_len as u64 != branch_ref.physical_length() {
+        return Err(KernelError::Core(
+            protocol_core::CoreError::AeadDecryptFailed,
+        ));
+    }
+    Ok(())
+}
+
+/// Seals a `ManifestBranchNodeV1` into an uncompressed, XChaCha20-Poly1305 authenticated
+/// `CipherKind::ManifestBranch` chunk and returns `(CipherObjectV1, ManifestBranchRef)`.
+pub fn seal_manifest_branch(
+    domain: AccessDomainId,
+    node: &ManifestBranchNodeV1,
+    dek_bytes: [u8; 32],
+    nonce: ObjectNonce,
+) -> Result<(CipherObjectV1, ManifestBranchRef), KernelError> {
+    let (height, subtree_logical, subtree_physical, all_uncompressed) = node.summarize(domain)?;
+    let encoded = node.to_canonical_bytes();
+    let encoded_len = encoded.len() as u64;
+    if encoded_len == 0 || encoded_len > u64::from(MAX_ENCODED_CHUNK_BYTES) {
+        return Err(KernelError::Core(
+            protocol_core::CoreError::InvalidChunkLength,
+        ));
+    }
+    let header = CipherHeaderV1::new(CipherKind::ManifestBranch, domain, encoded_len, nonce)?;
+    let aad = cipher_header_aad(&header);
+    let chunk_key = ChunkKey::from_bytes(dek_bytes);
+    let sym_key = chunk_key.to_symmetric_key();
+    let boxed = aead_encrypt(&sym_key, nonce, &aad, &encoded)?;
+    let (_, ciphertext) = boxed.into_parts();
+    let object = CipherObjectV1::new(header, ciphertext)?;
+    let chunk_id = object.id();
+    let branch_ref = ManifestBranchRef::new(
+        chunk_id,
+        domain,
+        height,
+        encoded_len,
+        subtree_logical,
+        subtree_physical,
+        all_uncompressed,
+        chunk_key,
+    )?;
+    Ok((object, branch_ref))
+}
+
+/// Fail-closed AEAD-before-decode pipeline for `CipherKind::ManifestBranch`:
+/// 1. Validates header/domain/kind/length/chunk_id binding strictly BEFORE AEAD;
+/// 2. Verifies & decrypts XChaCha20-Poly1305 ciphertext strictly BEFORE CBOR parsing;
+/// 3. Decodes canonical CBOR `ManifestBranchNodeV1` (zero compression);
+/// 4. Verifies exact height match, child domain isolation, 64-bit length sum conservation,
+///    and inductive `all_uncompressed` integrity.
+pub fn open_manifest_branch(
+    expected_domain: AccessDomainId,
+    branch_ref: &ManifestBranchRef,
+    object: &CipherObjectV1,
+) -> Result<ManifestBranchNodeV1, KernelError> {
+    verify_manifest_branch_header_binding(
+        expected_domain,
+        branch_ref,
+        object.header(),
+        object.ciphertext().len(),
+    )?;
+    if object.id() != branch_ref.chunk_id() {
+        return Err(KernelError::Core(
+            protocol_core::CoreError::AeadDecryptFailed,
+        ));
+    }
+    let aad = cipher_header_aad(object.header());
+    let sym_key = branch_ref.key().to_symmetric_key();
+    let opened =
+        aead_decrypt_detached(&sym_key, object.header().nonce(), object.ciphertext(), &aad)?;
+    if opened.len() as u64 != branch_ref.encoded_length() {
+        return Err(KernelError::Core(
+            protocol_core::CoreError::AeadDecryptFailed,
+        ));
+    }
+    let node = ManifestBranchNodeV1::from_canonical_bytes(&opened)?;
+    let (actual_height, sum_logical, sum_physical, actual_all_uncompressed) =
+        node.summarize(expected_domain)?;
+    if actual_height != branch_ref.height()
+        || sum_logical != branch_ref.subtree_logical_length()
+        || sum_physical != branch_ref.subtree_physical_length()
+    {
+        return Err(KernelError::InvalidBlobRange);
+    }
+    if branch_ref.all_uncompressed() && !actual_all_uncompressed {
+        return Err(KernelError::CompressionForbiddenForObject);
+    }
+    Ok(node)
+}
+
+/// Reads an arbitrary logical byte range `[offset, offset + len)` by traversing ONLY
+/// intersecting Merkle B-tree manifest branches (when `Tree`) and decrypting/decompressing
+/// ONLY intersecting FastCDC data chunks.
 pub fn read_blob_range<F, I>(
     blob: &BlobRef,
     offset: u64,
@@ -753,6 +1241,7 @@ where
     F: FnMut(BlobChunkId) -> Option<CipherObjectV1>,
     I: FnMut(DomainControlId) -> Option<DomainIndexKey>,
 {
+    blob.validate()?;
     let end = offset
         .checked_add(len)
         .ok_or(KernelError::InvalidBlobRange)?;
@@ -768,38 +1257,88 @@ where
             .map_err(|_| KernelError::InvalidBlobRange)?;
     }
     let mut cached_index: Option<(DomainControlId, DomainIndexKey)> = None;
-    let mut cursor: u64 = 0;
-    for chunk in blob.chunks() {
-        let chunk_start = cursor;
-        if chunk_start >= end {
-            break;
-        }
-        let chunk_end = chunk_start
-            .checked_add(chunk.logical_length())
-            .ok_or(KernelError::InvalidBlobRange)?;
-        cursor = chunk_end;
 
-        if let Some((sel_start, sel_end)) =
-            compute_chunk_overlap(chunk_start, chunk.logical_len(), offset, end)?
-        {
-            let phase = chunk.index_phase();
-            let index = match &cached_index {
-                Some((p, idx)) if *p == phase => idx,
-                _ => {
-                    let idx = index_for_phase(phase).ok_or(KernelError::MissingPhaseSecret)?;
-                    cached_index = Some((phase, idx));
-                    match &cached_index {
-                        Some((_, idx)) => idx,
-                        None => return Err(KernelError::MissingPhaseSecret),
+    let mut read_leaf_slice =
+        |leaf_start: u64, chunks: &[ChunkDescriptor], fetch: &mut F| -> Result<(), KernelError> {
+            let mut cursor = leaf_start;
+            for chunk in chunks {
+                let chunk_start = cursor;
+                if chunk_start >= end {
+                    break;
+                }
+                let chunk_end = chunk_start
+                    .checked_add(chunk.logical_length())
+                    .ok_or(KernelError::InvalidBlobRange)?;
+                cursor = chunk_end;
+
+                if let Some((sel_start, sel_end)) =
+                    compute_chunk_overlap(chunk_start, chunk.logical_len(), offset, end)?
+                {
+                    let phase = chunk.index_phase();
+                    let index = match &cached_index {
+                        Some((p, idx)) if *p == phase => idx,
+                        _ => {
+                            let idx =
+                                index_for_phase(phase).ok_or(KernelError::MissingPhaseSecret)?;
+                            cached_index = Some((phase, idx));
+                            match &cached_index {
+                                Some((_, idx)) => idx,
+                                None => return Err(KernelError::MissingPhaseSecret),
+                            }
+                        }
+                    };
+                    let obj = fetch(chunk.chunk_id()).ok_or(KernelError::MissingBlobChunk)?;
+                    let plain = open_chunk(index, chunk, &obj)?;
+                    let slice = plain
+                        .get(sel_start..sel_end)
+                        .ok_or(KernelError::InvalidBlobRange)?;
+                    out.extend_from_slice(slice);
+                }
+            }
+            Ok(())
+        };
+
+    match blob.manifest() {
+        BlobManifestV1::Inline(chunks) => {
+            read_leaf_slice(0, chunks, &mut fetch_chunk)?;
+        }
+        BlobManifestV1::Tree(root) => {
+            // Iterative depth-first traversal (bounded by MAX_MANIFEST_DEPTH = 4).
+            let mut stack: Vec<(u64, ManifestBranchRef)> = vec![(0, root.clone())];
+            while let Some((node_start, branch_ref)) = stack.pop() {
+                let node_end = node_start
+                    .checked_add(branch_ref.subtree_logical_length())
+                    .ok_or(KernelError::InvalidBlobRange)?;
+                if node_start >= end || node_end <= offset {
+                    continue;
+                }
+                let obj =
+                    fetch_chunk(branch_ref.chunk_id()).ok_or(KernelError::MissingBlobChunk)?;
+                let node = open_manifest_branch(blob.domain(), &branch_ref, &obj)?;
+                match node {
+                    ManifestBranchNodeV1::Leaf(chunks) => {
+                        read_leaf_slice(node_start, &chunks, &mut fetch_chunk)?;
+                    }
+                    ManifestBranchNodeV1::Internal(children) => {
+                        let mut child_spans: Vec<(u64, ManifestBranchRef)> = Vec::new();
+                        let mut cursor = node_start;
+                        for child in children {
+                            let c_start = cursor;
+                            let c_end = c_start
+                                .checked_add(child.subtree_logical_length())
+                                .ok_or(KernelError::InvalidBlobRange)?;
+                            cursor = c_end;
+                            if c_start < end && c_end > offset {
+                                child_spans.push((c_start, child));
+                            }
+                        }
+                        // Push in reverse so the stack pops strictly left-to-right.
+                        for span in child_spans.into_iter().rev() {
+                            stack.push(span);
+                        }
                     }
                 }
-            };
-            let obj = fetch_chunk(chunk.chunk_id()).ok_or(KernelError::MissingBlobChunk)?;
-            let plain = open_chunk(index, chunk, &obj)?;
-            let slice = plain
-                .get(sel_start..sel_end)
-                .ok_or(KernelError::InvalidBlobRange)?;
-            out.extend_from_slice(slice);
+            }
         }
     }
     Ok(out)

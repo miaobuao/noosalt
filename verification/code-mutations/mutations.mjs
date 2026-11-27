@@ -427,4 +427,50 @@ export const CODE_SECURITY_MUTATIONS = [
       'checkpoint_tamper_slot_swap_and_crash_fault_injection_fuzz',
     ],
   },
+  {
+    id: 'manifest-branch-kind-confusion-bypass',
+    layer: 'L1',
+    invariant: 'open_manifest_branch MUST reject CipherKind::DataChunk substituted for ManifestBranch',
+    file: 'crates/replica-kernel/src/blob.rs',
+    before: `    if header.kind() != CipherKind::ManifestBranch
+        || header.domain_id() != branch_ref.domain_id()
+        || branch_ref.domain_id() != expected_domain
+        || header.encoded_length() != branch_ref.encoded_length()
+    {`,
+    after: `    if false && header.kind() != CipherKind::ManifestBranch
+        || header.domain_id() != branch_ref.domain_id()
+        || branch_ref.domain_id() != expected_domain
+        || header.encoded_length() != branch_ref.encoded_length()
+    {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'blob_merkle_btree_fuzz',
+      'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
+    ],
+  },
+  {
+    id: 'manifest-branch-all-uncompressed-bypass',
+    layer: 'L1',
+    invariant: 'open_manifest_branch MUST enforce inductive all_uncompressed integrity to prevent NO_COMPRESSION bypass',
+    file: 'crates/replica-kernel/src/blob.rs',
+    before: `    if branch_ref.all_uncompressed() && !actual_all_uncompressed {
+        return Err(KernelError::CompressionForbiddenForObject);
+    }`,
+    after: `    if false && branch_ref.all_uncompressed() && !actual_all_uncompressed {
+        return Err(KernelError::CompressionForbiddenForObject);
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'blob_merkle_btree_fuzz',
+      'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
+    ],
+  },
 ];

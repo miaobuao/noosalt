@@ -1,0 +1,575 @@
+//! Stateful fuzzing & adversarial security test suite for Merkle B-tree Blob manifests
+//! (`BlobManifestV1::{Inline, Tree}`, `CipherKind::ManifestBranch`, constant-memory streaming
+//! writer, O(log_128 N) random range reader, kind confusion, `NO_COMPRESSION`, and fail-closed GC).
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+use bytes::Bytes;
+use node_substrate::hal::RawStorePort;
+use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
+use node_substrate::{
+    AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobChunkId,
+    BlobCompressionPolicy, BlobCompressionPreset, BlobManifestV1, BlobRef, BoundedCanonicalSet,
+    ChunkDescriptor, ChunkKey, CipherHeaderV1, CipherKind, CipherObjectV1, DagPolicy,
+    DeviceIdentity, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
+    DomainIndexKey, DomainTopology, DomainVisibility, EndpointId, GcStepOutcome, KernelError,
+    LocalNode, MANIFEST_BRANCH_FANOUT, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD,
+    ManifestBranchNodeV1, ManifestBranchRef, ObjectFlags, ObjectGenesisV1, ObjectNonce,
+    PhaseSecret, RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RetentionRef, SignedRecordV1,
+    StorageEpoch, SymmetricKey, TypeId, UserControlOp, UserControlRecordV1, UserIdentity,
+    WireValue, WritePolicy, aead_encrypt, open_manifest_branch, seal_manifest_branch,
+};
+use replica_kernel::seal_chunk;
+
+struct Rng(u64);
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn next_usize(&mut self, bound: usize) -> usize {
+        usize::try_from(self.next_u64() % (bound as u64)).expect("usize")
+    }
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut pinned = Box::pin(fut);
+    for _ in 0..500_000 {
+        if let Poll::Ready(out) = pinned.as_mut().poll(&mut cx) {
+            return out;
+        }
+    }
+    panic!("deterministic LocalNode future did not resolve");
+}
+
+async fn boot_node_with_domain(
+    seed: u8,
+) -> (
+    Arc<LocalNode>,
+    Arc<InMemoryRawStore>,
+    DeviceIdentity,
+    AccessDomainId,
+    DomainControlId,
+    PhaseSecret,
+) {
+    let store = Arc::new(InMemoryRawStore::new());
+    let key_port = Arc::new(InMemoryKey::from_seed([seed; 32]));
+    let env = Arc::new(DeterministicEnv::new(
+        u64::from(seed) + 10,
+        1_700_000_000_000,
+    ));
+    let hub = InMemoryNetHub::new();
+    let user = UserIdentity::from_seed([seed.wrapping_add(1); 32]);
+    let dev = DeviceIdentity::from_seed(user.user_id(), [seed.wrapping_add(2); 32]);
+    let ep = EndpointId::from_bytes([seed.wrapping_add(3); 32]);
+    let net = hub.register_endpoint(ep);
+
+    let node = LocalNode::boot_from_store(
+        dev.clone(),
+        net,
+        Arc::clone(&store) as Arc<dyn RawStorePort>,
+        key_port,
+        env,
+    )
+    .await
+    .expect("boot node");
+
+    let uc = UserControlRecordV1::sign(
+        &user,
+        0,
+        UserControlOp::AuthorizeDevice {
+            device: dev.device_id(),
+            hpke_pubkey: dev.hpke_public_key(),
+        },
+    );
+    node.apply_user_control(uc).await.expect("u_gen");
+
+    let dom = AccessDomainId::from_bytes([seed.wrapping_add(20); 32]);
+    let phase_secret = PhaseSecret::from_bytes([seed.wrapping_add(10); 32]);
+    let d_gen = DomainControlRecordV1::sign(
+        dom,
+        None,
+        0,
+        0,
+        None,
+        DomainControlOp::Genesis {
+            spec: DomainGenesisV1 {
+                domain: dom,
+                visibility: DomainVisibility::PrivateEncrypted,
+                topology: DomainTopology::Root,
+                founder: user.user_id(),
+            },
+            initial_members: BTreeMap::new(),
+        },
+        &dev,
+    );
+    let phase_id = d_gen.control_id();
+    let _ = node
+        .apply_domain_control(d_gen)
+        .await
+        .expect("apply domain control");
+    node.register_phase_secret(dom, phase_id, phase_secret.clone())
+        .await
+        .expect("register phase secret");
+
+    (node, store, dev, dom, phase_id, phase_secret)
+}
+
+fn make_object_with_blob(
+    dev: &DeviceIdentity,
+    dom: AccessDomainId,
+    phase_id: DomainControlId,
+    phase_secret: &PhaseSecret,
+    flags: ObjectFlags,
+    blob: BlobRef,
+    salt: u8,
+) -> SignedRecordV1 {
+    let payload = RecordPayloadV1::External(blob.clone());
+    let genesis = ObjectGenesisV1 {
+        type_id: TypeId::new("com.noosalt.blobtest").expect("type id"),
+        creator_user: dev.user_id(),
+        dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dag"),
+        write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+        flags,
+        initial_content_root: Some(payload.content_root()),
+        creation_nonce: [salt; 32],
+    };
+    let obj_id = genesis.derive_object_id(dom);
+    let ctx = RecordContextV1 {
+        domain: dom,
+        object: obj_id,
+        author: dev.device_ref(),
+        policy_phase: phase_id,
+        parents: BoundedCanonicalSet::<_, { MAX_MERGEABLE_PARENTS as usize }>::try_new(Vec::new())
+            .expect("parents"),
+        write_grant: None,
+    };
+    let refs =
+        BoundedCanonicalSet::<_, MAX_RETAINED_REFS_PER_RECORD>::try_new(vec![RetentionRef::Blob(
+            blob,
+        )])
+        .expect("refs");
+    let pt = RecordPlaintextV1::genesis(StorageEpoch(1), genesis, Some(payload), refs)
+        .expect("plaintext");
+    SignedRecordV1::seal_and_sign(
+        ctx,
+        &pt,
+        phase_secret,
+        ObjectNonce::from_bytes([salt.wrapping_add(1); 24]),
+        dev,
+    )
+    .expect("seal record")
+}
+
+#[test]
+fn streaming_merkle_btree_blob_sizes_random_ranges_and_compression_fuzz() {
+    block_on(async {
+        let (node, _store, _dev, dom, _phase_id, _secret) = boot_node_with_domain(11).await;
+
+        // 1. 0-byte blob stays Inline([]).
+        let s0 = node
+            .begin_blob_write(
+                dom,
+                BlobCompressionPolicy::Auto(BlobCompressionPreset::Fast),
+            )
+            .expect("begin 0");
+        let (b0, l0) = node.commit_blob_write(s0).await.expect("commit 0");
+        assert!(matches!(b0.manifest(), BlobManifestV1::Inline(v) if v.is_empty()));
+        assert_eq!(
+            node.read_blob_range(&b0, 0, 0).await.expect("read 0"),
+            Vec::<u8>::new()
+        );
+        let _ = node.release_object_lease(l0);
+
+        // 2. Small multi-chunk blob (<= 128 chunks) stays Inline.
+        let s_small = node
+            .begin_blob_write(
+                dom,
+                BlobCompressionPolicy::Auto(BlobCompressionPreset::Fast),
+            )
+            .expect("begin small");
+        let mut small_data = Vec::with_capacity(6 * 1024 * 1024);
+        for i in 0u8..6 {
+            let mut block = vec![i.wrapping_mul(31); 1024 * 1024];
+            block[..4].copy_from_slice(&u32::from(i).to_le_bytes());
+            small_data.extend_from_slice(&block);
+        }
+        node.write_blob_chunk(s_small, &small_data)
+            .await
+            .expect("write small");
+        let (b_small, l_small) = node.commit_blob_write(s_small).await.expect("commit small");
+        assert!(matches!(b_small.manifest(), BlobManifestV1::Inline(_)));
+        assert_eq!(b_small.total_logical_length(), small_data.len() as u64);
+        assert_eq!(
+            node.read_blob_range(&b_small, 123_456, 789_012)
+                .await
+                .expect("read small range"),
+            small_data[123_456..(123_456 + 789_012)]
+        );
+        let _ = node.release_object_lease(l_small);
+
+        // 3. Large streaming blob (> 128 FastCDC chunks) promotes to BlobManifestV1::Tree!
+        // Stream 140 x 4 MiB = 560 MiB logical bytes of distinct compressible blocks so
+        // FastCDC emits >= 140 chunks (exceeding MANIFEST_BRANCH_FANOUT = 128) while Zstd
+        // shrinks storage to a few KB.
+        let s_tree = node
+            .begin_blob_write(
+                dom,
+                BlobCompressionPolicy::Auto(BlobCompressionPreset::Fast),
+            )
+            .expect("begin tree");
+        let block_len = 4 * 1024 * 1024usize;
+        let num_blocks = 140usize; // 560 MiB logical length -> >= 140 FastCDC chunks!
+        let mut block_buf = vec![0u8; block_len];
+        let mut block_tags: Vec<[u8; 8]> = Vec::with_capacity(num_blocks);
+        let mut rng = Rng(0xDEADBEEF_CAFEBABE);
+        for idx in 0..num_blocks {
+            let tag = rng.next_u64().to_le_bytes();
+            block_tags.push(tag);
+            let idx_u32 = u32::try_from(idx).expect("idx u32");
+            let fill_byte = (idx_u32.to_le_bytes()[0]).wrapping_mul(17).wrapping_add(3);
+            block_buf.fill(fill_byte);
+            for stripe in 0..16usize {
+                let stripe_u32 = u32::try_from(stripe).expect("stripe u32");
+                let off = stripe * (256 * 1024);
+                block_buf[off..off + 8].copy_from_slice(&tag);
+                block_buf[off + 8..off + 12].copy_from_slice(&idx_u32.to_le_bytes());
+                block_buf[off + 12..off + 16].copy_from_slice(&stripe_u32.to_le_bytes());
+            }
+            node.write_blob_chunk(s_tree, &block_buf)
+                .await
+                .expect("write tree block");
+        }
+        let (b_tree, l_tree) = node.commit_blob_write(s_tree).await.expect("commit tree");
+        let expected_total = (num_blocks * block_len) as u64;
+        assert_eq!(b_tree.total_logical_length(), expected_total);
+        let root = b_tree
+            .tree_root()
+            .expect("560 MiB stream MUST promote to BlobManifestV1::Tree");
+        assert!(
+            root.height() >= 2,
+            "expected height >= 2, got {}",
+            root.height()
+        );
+        assert!(
+            b_tree.to_canonical_bytes().len() < 256,
+            "Tree BlobRef wire encoding must stay O(1) compact"
+        );
+
+        // Random range reads across start, middle, cross-branch boundaries, and end!
+        let mut read_rng = Rng(0x1234_5678_9ABC_DEF0);
+        for _ in 0..24 {
+            let b_idx = read_rng.next_usize(num_blocks);
+            let stripe = read_rng.next_usize(16);
+            let b_idx_u32 = u32::try_from(b_idx).expect("b_idx u32");
+            let stripe_u32 = u32::try_from(stripe).expect("stripe u32");
+            let offset = (b_idx * block_len + stripe * (256 * 1024)) as u64;
+            let got = node
+                .read_blob_range(&b_tree, offset, 16)
+                .await
+                .expect("read tree range");
+            assert_eq!(&got[..8], &block_tags[b_idx]);
+            assert_eq!(&got[8..12], &b_idx_u32.to_le_bytes());
+            assert_eq!(&got[12..16], &stripe_u32.to_le_bytes());
+        }
+        let cross_off = (129 * block_len - 32) as u64;
+        let cross = node
+            .read_blob_range(&b_tree, cross_off, 64)
+            .await
+            .expect("read cross-block");
+        assert_eq!(&cross[32..40], &block_tags[129]);
+        assert_eq!(&cross[40..44], &129u32.to_le_bytes());
+
+        // Out-of-bounds & overflow ranges must fail closed.
+        assert!(
+            node.read_blob_range(&b_tree, expected_total, 1)
+                .await
+                .is_err()
+        );
+        assert!(
+            node.read_blob_range(&b_tree, u64::MAX - 4, 10)
+                .await
+                .is_err()
+        );
+        let _ = node.release_object_lease(l_tree);
+    });
+}
+
+#[test]
+fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
+    block_on(async {
+        let (node, store, dev, dom, phase_id, phase_secret) = boot_node_with_domain(33).await;
+        let index = DomainIndexKey::derive_from_phase_secret(dom, &phase_secret);
+
+        let mut data_descs: Vec<ChunkDescriptor> = Vec::new();
+        let mut data_plaintexts: Vec<Vec<u8>> = Vec::new();
+        for i in 0u8..6 {
+            let mut pt = vec![b'A' + i; 4096];
+            pt[..2].copy_from_slice(&u16::from(i).to_le_bytes());
+            let policy = if i == 3 {
+                BlobCompressionPolicy::Auto(BlobCompressionPreset::Fast)
+            } else {
+                BlobCompressionPolicy::Off
+            };
+            let sealed = seal_chunk(
+                &index,
+                phase_id,
+                &pt,
+                policy,
+                |_| None,
+                [i + 1; 32],
+                ObjectNonce::from_bytes([i + 10; 24]),
+            )
+            .expect("seal data chunk");
+            let (Some(obj), desc) = sealed.into_parts() else {
+                panic!("expected fresh chunk");
+            };
+            store
+                .put_blob_chunk(desc.chunk_id(), Bytes::from(obj.to_canonical_bytes()))
+                .await
+                .expect("put data chunk");
+            data_descs.push(desc);
+            data_plaintexts.push(pt);
+        }
+
+        let (leaf0_obj, leaf0_ref) = seal_manifest_branch(
+            dom,
+            &ManifestBranchNodeV1::Leaf(data_descs[0..3].to_vec()),
+            [0xA1; 32],
+            ObjectNonce::from_bytes([0xB1; 24]),
+        )
+        .expect("seal leaf0");
+        let (leaf1_obj, leaf1_ref) = seal_manifest_branch(
+            dom,
+            &ManifestBranchNodeV1::Leaf(data_descs[3..6].to_vec()),
+            [0xA2; 32],
+            ObjectNonce::from_bytes([0xB2; 24]),
+        )
+        .expect("seal leaf1");
+        assert!(leaf0_ref.all_uncompressed());
+        assert!(!leaf1_ref.all_uncompressed());
+
+        let (mid_obj, mid_ref) = seal_manifest_branch(
+            dom,
+            &ManifestBranchNodeV1::Internal(vec![leaf0_ref.clone(), leaf1_ref.clone()]),
+            [0xA3; 32],
+            ObjectNonce::from_bytes([0xB3; 24]),
+        )
+        .expect("seal mid");
+        let (root_obj, root_ref) = seal_manifest_branch(
+            dom,
+            &ManifestBranchNodeV1::Internal(vec![mid_ref.clone()]),
+            [0xA4; 32],
+            ObjectNonce::from_bytes([0xB4; 24]),
+        )
+        .expect("seal root");
+        assert_eq!(root_ref.height(), 3);
+        assert!(!root_ref.all_uncompressed());
+
+        for (obj, bref) in [
+            (&leaf0_obj, &leaf0_ref),
+            (&leaf1_obj, &leaf1_ref),
+            (&mid_obj, &mid_ref),
+            (&root_obj, &root_ref),
+        ] {
+            store
+                .put_blob_chunk(bref.chunk_id(), Bytes::from(obj.to_canonical_bytes()))
+                .await
+                .expect("put branch");
+        }
+
+        // Attack 1: Kind confusion (DataChunk substituted for ManifestBranch).
+        let leaf0_bytes =
+            ManifestBranchNodeV1::Leaf(data_descs[0..3].to_vec()).to_canonical_bytes();
+        let bogus_hdr = CipherHeaderV1::new(
+            CipherKind::DataChunk,
+            dom,
+            leaf0_bytes.len() as u64,
+            ObjectNonce::from_bytes([0xC1; 24]),
+        )
+        .expect("bogus hdr");
+        let bogus_aad = bogus_hdr.to_canonical_bytes();
+        let bogus_key = SymmetricKey::from_bytes([0xD1; 32]);
+        let (_, bogus_ct) = aead_encrypt(&bogus_key, bogus_hdr.nonce(), &bogus_aad, &leaf0_bytes)
+            .expect("enc")
+            .into_parts();
+        let bogus_obj = CipherObjectV1::new(bogus_hdr, bogus_ct).expect("bogus obj");
+        let bogus_ref = ManifestBranchRef::new(
+            bogus_obj.id(),
+            dom,
+            1,
+            leaf0_bytes.len() as u64,
+            leaf0_ref.subtree_logical_length(),
+            leaf0_ref.subtree_physical_length(),
+            true,
+            ChunkKey::from_bytes([0xD1; 32]),
+        )
+        .expect("bogus ref");
+        assert!(
+            open_manifest_branch(dom, &bogus_ref, &bogus_obj).is_err(),
+            "DataChunk MUST NEVER open as ManifestBranch"
+        );
+
+        // Attack 2: Tampered ciphertext fails AEAD strictly before CBOR decode.
+        let mut tampered_ct = leaf0_obj.ciphertext().to_vec();
+        tampered_ct[0] ^= 0xFF;
+        let tampered_obj =
+            CipherObjectV1::new(leaf0_obj.header().clone(), tampered_ct).expect("obj");
+        assert!(open_manifest_branch(dom, &leaf0_ref, &tampered_obj).is_err());
+
+        // Attack 3: Forged `all_uncompressed = true` on a branch containing a Zstd chunk.
+        let forged_leaf1_ref = ManifestBranchRef::new(
+            leaf1_ref.chunk_id(),
+            dom,
+            1,
+            leaf1_ref.encoded_length(),
+            leaf1_ref.subtree_logical_length(),
+            leaf1_ref.subtree_physical_length(),
+            true,
+            leaf1_ref.key().clone(),
+        )
+        .expect("forged ref");
+        assert_eq!(
+            open_manifest_branch(dom, &forged_leaf1_ref, &leaf1_obj),
+            Err(KernelError::CompressionForbiddenForObject),
+            "forged all_uncompressed=true MUST fail closed"
+        );
+
+        // Attack 4: NO_COMPRESSION object rejects compressed Tree BlobRef structurally at construction.
+        let tree_blob = BlobRef::from_tree(dom, root_ref.clone()).expect("tree blob");
+        let no_comp_payload = RecordPayloadV1::External(tree_blob.clone());
+        let no_comp_genesis = ObjectGenesisV1 {
+            type_id: TypeId::new("com.noosalt.blobtest").expect("type id"),
+            creator_user: dev.user_id(),
+            dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).expect("dag"),
+            write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+            flags: ObjectFlags::NO_COMPRESSION,
+            initial_content_root: Some(no_comp_payload.content_root()),
+            creation_nonce: [0x51; 32],
+        };
+        let no_comp_refs = BoundedCanonicalSet::<_, MAX_RETAINED_REFS_PER_RECORD>::try_new(vec![
+            RetentionRef::Blob(tree_blob.clone()),
+        ])
+        .expect("refs");
+        assert_eq!(
+            RecordPlaintextV1::genesis(
+                StorageEpoch(1),
+                no_comp_genesis,
+                Some(no_comp_payload),
+                no_comp_refs,
+            ),
+            Err(KernelError::CompressionForbiddenForObject)
+        );
+
+        // Normal admission + full height-3 read verification.
+        let normal_rec = make_object_with_blob(
+            &dev,
+            dom,
+            phase_id,
+            &phase_secret,
+            ObjectFlags::default(),
+            tree_blob.clone(),
+            0x52,
+        );
+        assert!(matches!(
+            node.admit_record_with_fabric_ops(normal_rec, AdmissionOrigin::Local, Vec::new())
+                .await
+                .expect("admit"),
+            AcceptOutcome::Admitted { .. }
+        ));
+        let full_expected: Vec<u8> = data_plaintexts.concat();
+        assert_eq!(
+            node.read_blob_range(&tree_blob, 0, full_expected.len() as u64)
+                .await
+                .expect("read full height-3 tree"),
+            full_expected
+        );
+        assert_eq!(
+            node.read_blob_range(&tree_blob, 3 * 4096 + 10, 500)
+                .await
+                .expect("read Zstd leaf slice"),
+            full_expected[(3 * 4096 + 10)..(3 * 4096 + 510)]
+        );
+
+        // Domain ownership check covers root, internal, leaf branches, AND leaf data chunks.
+        for cid in [
+            root_ref.chunk_id(),
+            mid_ref.chunk_id(),
+            leaf0_ref.chunk_id(),
+            leaf1_ref.chunk_id(),
+            data_descs[0].chunk_id(),
+            data_descs[5].chunk_id(),
+        ] {
+            assert!(
+                node.domain_owns_blob_chunk_async(dom, cid)
+                    .await
+                    .expect("owns"),
+                "domain must own every branch & leaf chunk in live tree"
+            );
+        }
+
+        // Conservative GC preserves ALL branches + leaves while reclaiming ONLY orphan chunks.
+        let orphan_id = BlobChunkId::from_bytes([0xEE; 32]);
+        store
+            .put_blob_chunk(orphan_id, Bytes::from_static(b"orphan-garbage"))
+            .await
+            .expect("put orphan");
+        let gc_out = node.step_conservative_gc(64).await.expect("gc");
+        match gc_out {
+            GcStepOutcome::Complete { reclaimable, .. } => {
+                assert_eq!(reclaimable, vec![orphan_id]);
+            }
+            other => panic!("expected Complete reclaiming only orphan, got {other:?}"),
+        }
+        assert!(
+            store
+                .get_blob_chunk(orphan_id)
+                .await
+                .expect("get")
+                .is_none()
+        );
+        assert_eq!(
+            node.read_blob_range(&tree_blob, 0, full_expected.len() as u64)
+                .await
+                .expect("tree intact after gc"),
+            full_expected
+        );
+
+        // Fail-Closed GC: deleting 1 ManifestBranch chunk MUST abort GC & keep ALL data chunks!
+        let orphan2_id = BlobChunkId::from_bytes([0xEF; 32]);
+        store
+            .put_blob_chunk(orphan2_id, Bytes::from_static(b"orphan-2"))
+            .await
+            .expect("put orphan2");
+        store
+            .delete_blob_chunks(&[leaf1_ref.chunk_id()])
+            .await
+            .expect("delete leaf1 branch");
+        let gc_fail_closed = node.step_conservative_gc(64).await.expect("gc fail-closed");
+        assert_eq!(
+            gc_fail_closed,
+            GcStepOutcome::ConservativeAbortPendingDeps,
+            "missing ManifestBranch MUST fail closed and abort GC"
+        );
+        for desc in &data_descs {
+            assert!(
+                store
+                    .get_blob_chunk(desc.chunk_id())
+                    .await
+                    .expect("get data")
+                    .is_some(),
+                "fail-closed GC MUST NOT reclaim any data chunk when a branch is missing"
+            );
+        }
+        assert_eq!(MANIFEST_BRANCH_FANOUT, 128);
+    });
+}

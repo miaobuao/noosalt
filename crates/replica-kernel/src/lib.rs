@@ -24,8 +24,11 @@ mod kani_proofs;
 pub mod recovery;
 
 pub use blob::{
-    BlobRef, ChunkDescriptor, ChunkEncoding, ChunkKey, CipherHeaderV1, CipherKind, CipherObjectV1,
-    MAX_BLOB_CHUNKS, MAX_ENCODED_CHUNK_BYTES, SealedChunk, open_chunk, read_blob_range, seal_chunk,
+    BlobManifestV1, BlobRef, ChunkDescriptor, ChunkEncoding, ChunkKey, CipherHeaderV1, CipherKind,
+    CipherObjectV1, MANIFEST_BRANCH_FANOUT, MAX_BLOB_CHUNKS, MAX_ENCODED_CHUNK_BYTES,
+    MAX_INLINE_BLOB_CHUNKS, MAX_MANIFEST_DEPTH, ManifestBranchNodeV1, ManifestBranchRef,
+    SealedChunk, open_chunk, open_manifest_branch, read_blob_range, seal_chunk,
+    seal_manifest_branch, verify_manifest_branch_header_binding,
 };
 pub use causal::{
     AcceptOutcome, AdmissionOrigin, BaseWritePolicy, BatchPrepareOutcome, ColdLookupRequest,
