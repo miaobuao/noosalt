@@ -8,7 +8,7 @@ import 'common.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 class AccountIdentityDto {
   final String userHex;
@@ -118,12 +118,24 @@ class ClientPreferencesDto {
   final ClientLocaleDto locale;
   final ClientUiScaleModeDto uiScaleMode;
   final int uiScalePct;
+  final int dockOpacityPct;
+  final int dockBlurPx;
+  final int windowOpacityPct;
+  final int windowBlurPx;
+  final WallpaperFitDto wallpaperFit;
+  final int wallpaperDimPct;
 
   const ClientPreferencesDto({
     required this.themeMode,
     required this.locale,
     required this.uiScaleMode,
     required this.uiScalePct,
+    required this.dockOpacityPct,
+    required this.dockBlurPx,
+    required this.windowOpacityPct,
+    required this.windowBlurPx,
+    required this.wallpaperFit,
+    required this.wallpaperDimPct,
   });
 
   static Future<ClientPreferencesDto> default_() => GuiBridgeLib.instance.api
@@ -134,7 +146,13 @@ class ClientPreferencesDto {
       themeMode.hashCode ^
       locale.hashCode ^
       uiScaleMode.hashCode ^
-      uiScalePct.hashCode;
+      uiScalePct.hashCode ^
+      dockOpacityPct.hashCode ^
+      dockBlurPx.hashCode ^
+      windowOpacityPct.hashCode ^
+      windowBlurPx.hashCode ^
+      wallpaperFit.hashCode ^
+      wallpaperDimPct.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -144,7 +162,13 @@ class ClientPreferencesDto {
           themeMode == other.themeMode &&
           locale == other.locale &&
           uiScaleMode == other.uiScaleMode &&
-          uiScalePct == other.uiScalePct;
+          uiScalePct == other.uiScalePct &&
+          dockOpacityPct == other.dockOpacityPct &&
+          dockBlurPx == other.dockBlurPx &&
+          windowOpacityPct == other.windowOpacityPct &&
+          windowBlurPx == other.windowBlurPx &&
+          wallpaperFit == other.wallpaperFit &&
+          wallpaperDimPct == other.wallpaperDimPct;
 }
 
 enum ClientThemeModeDto {
@@ -218,12 +242,14 @@ class NodeInitDto {
   final String userHex;
   final String deviceHex;
   final String endpointHex;
+  final String? displayName;
 
   const NodeInitDto({
     required this.storeHex,
     required this.userHex,
     required this.deviceHex,
     required this.endpointHex,
+    this.displayName,
   });
 
   @override
@@ -231,7 +257,8 @@ class NodeInitDto {
       storeHex.hashCode ^
       userHex.hashCode ^
       deviceHex.hashCode ^
-      endpointHex.hashCode;
+      endpointHex.hashCode ^
+      displayName.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -241,7 +268,8 @@ class NodeInitDto {
           storeHex == other.storeHex &&
           userHex == other.userHex &&
           deviceHex == other.deviceHex &&
-          endpointHex == other.endpointHex;
+          endpointHex == other.endpointHex &&
+          displayName == other.displayName;
 }
 
 class NodeStatusDto {
@@ -352,4 +380,78 @@ class RecoveryCardPreviewDto {
           cardType == other.cardType &&
           userHex == other.userHex &&
           hint == other.hint;
+}
+
+enum WallpaperFitDto {
+  cover,
+  contain,
+  center;
+
+  static Future<WallpaperFitDto> default_() =>
+      GuiBridgeLib.instance.api.crateApiDtoAccountsWallpaperFitDtoDefault();
+}
+
+class WallpaperInfoDto {
+  final BigInt revision;
+  final String fileName;
+  final String mime;
+  final WallpaperMediaKindDto kind;
+  final BigInt sizeBytes;
+
+  const WallpaperInfoDto({
+    required this.revision,
+    required this.fileName,
+    required this.mime,
+    required this.kind,
+    required this.sizeBytes,
+  });
+
+  @override
+  int get hashCode =>
+      revision.hashCode ^
+      fileName.hashCode ^
+      mime.hashCode ^
+      kind.hashCode ^
+      sizeBytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is WallpaperInfoDto &&
+          runtimeType == other.runtimeType &&
+          revision == other.revision &&
+          fileName == other.fileName &&
+          mime == other.mime &&
+          kind == other.kind &&
+          sizeBytes == other.sizeBytes;
+}
+
+enum WallpaperMediaKindDto { image, video }
+
+class WallpaperSourceInfoDto {
+  final String fileName;
+  final String mime;
+  final WallpaperMediaKindDto kind;
+  final BigInt sizeBytes;
+
+  const WallpaperSourceInfoDto({
+    required this.fileName,
+    required this.mime,
+    required this.kind,
+    required this.sizeBytes,
+  });
+
+  @override
+  int get hashCode =>
+      fileName.hashCode ^ mime.hashCode ^ kind.hashCode ^ sizeBytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is WallpaperSourceInfoDto &&
+          runtimeType == other.runtimeType &&
+          fileName == other.fileName &&
+          mime == other.mime &&
+          kind == other.kind &&
+          sizeBytes == other.sizeBytes;
 }

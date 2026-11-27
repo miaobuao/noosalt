@@ -36,6 +36,7 @@ use super::error::{ClientError, ClientErrorCode};
 use super::manifest::{
     ApprovedMount, CAP_INTENT_SAVE_AS, DomainKind, LaunchType, UnitActivation, UnitKind,
 };
+use super::member_profiles;
 use super::model::*;
 use super::open::{MatchTier, OpenDecision as CoreOpenDecision};
 use super::package::{
@@ -57,6 +58,7 @@ use super::streaming::{
     STREAMING_SESSION_IDLE_TIMEOUT_MS, SaveAsWriteSession, StreamingSessionRegistry,
     VfsWriteSession,
 };
+use super::wallpaper;
 use crate::projectors::SpaceName;
 use crate::vfs::SpaceVfsBackend;
 
@@ -1277,6 +1279,7 @@ fn ensure_path_outside_dir(target: &Path, dir: &Path) -> Result<(), ClientError>
 fn generate_prepared_encrypted_recovery_card(
     password: Zeroizing<String>,
     hint: Option<String>,
+    display_name: Option<String>,
 ) -> Result<(PreparedEncryptedRecoveryCard, Zeroizing<Vec<u8>>), ClientError> {
     let operation = OperationId::from_bytes(rand_32()?);
     let entropy_32 = rand_32()?;
@@ -1285,8 +1288,13 @@ fn generate_prepared_encrypted_recovery_card(
     let mut nonce = [0u8; 24];
     getrandom::fill(&mut salt).map_err(|_| ClientError::internal("OS entropy unavailable"))?;
     getrandom::fill(&mut nonce).map_err(|_| ClientError::internal("OS entropy unavailable"))?;
-    let card = RecoveryCard::generate(operation, CLIENT_IDENTITY_PROFILE, entropy_32)
-        .map_err(|e| ClientError::from_recovery("generate recovery card", &e))?;
+    let card = RecoveryCard::generate_with_display_name(
+        operation,
+        CLIENT_IDENTITY_PROFILE,
+        entropy_32,
+        display_name.as_deref(),
+    )
+    .map_err(|e| ClientError::from_recovery("generate recovery card", &e))?;
     let encrypted = EncryptedRecoveryCard::seal(&card, &password, hint.as_deref(), salt, nonce)
         .map_err(|e| ClientError::from_recovery("encrypt recovery card", &e))?;
     let preparation_id = hex::encode(&prep_rand[..16]);
@@ -1308,6 +1316,7 @@ fn generate_prepared_encrypted_recovery_card(
 pub async fn prepare_encrypted_recovery_card(
     password: String,
     hint: Option<String>,
+    display_name: Option<String>,
 ) -> Result<PreparedEncryptedRecoveryCard, ClientError> {
     let password = Zeroizing::new(password);
     let hint = hint.and_then(|s| {
@@ -1318,12 +1327,13 @@ pub async fn prepare_encrypted_recovery_card(
             Some(trimmed.to_owned())
         }
     });
+    let display_name = member_profiles::normalize_member_name(display_name.as_deref())?;
     let (prepared, raw_bytes) = {
         #[cfg(not(target_arch = "wasm32"))]
         {
             run_on_runtime(async move {
                 tokio::task::spawn_blocking(move || {
-                    generate_prepared_encrypted_recovery_card(password, hint)
+                    generate_prepared_encrypted_recovery_card(password, hint, display_name)
                 })
                 .await
                 .map_err(|e| ClientError::internal(format!("prepare recovery task failed: {e}")))?
@@ -1332,7 +1342,7 @@ pub async fn prepare_encrypted_recovery_card(
         }
         #[cfg(target_arch = "wasm32")]
         {
-            generate_prepared_encrypted_recovery_card(password, hint)?
+            generate_prepared_encrypted_recovery_card(password, hint, display_name)?
         }
     };
     let mut guard = prepared_identities_map()
@@ -1530,6 +1540,7 @@ pub async fn initialize_node_identity_from_prepared(
         ));
     }
     let preview_user = card.binding().user;
+    let initial_display_name = card.display_name().map(str::to_owned);
     let user_identity = card.user_identity();
     let device_seed = rand_32()?;
     let init = run_on_runtime(async move {
@@ -1542,6 +1553,9 @@ pub async fn initialize_node_identity_from_prepared(
             .map_err(|e| ClientError::from_fabric("initialize identity", &e))?;
         let personal = SpaceId::personal(subject.user);
         let _ = ensure_root_space_initialized(&fabric, personal, "Personal", subject.user).await?;
+        if let Some(ref name) = initial_display_name {
+            member_profiles::write_self_profile_file(&fabric, Some(name), now_epoch_ms()).await?;
+        }
         record_bound_identity(node_id, subject).await?;
         mark_recorded_subject(node_id, subject)?;
         let status = fabric
@@ -1553,6 +1567,7 @@ pub async fn initialize_node_identity_from_prepared(
             user_hex: hex::encode(subject.user.as_bytes()),
             device_hex: hex::encode(subject.device.as_bytes()),
             endpoint_hex: hex::encode(status.endpoint.as_bytes()),
+            display_name: initial_display_name,
         })
     })
     .await?;
@@ -1594,12 +1609,25 @@ pub async fn recover_node_identity(
             .open(&password)
             .map_err(|e| ClientError::from_recovery("decrypt recovery card", &e))?;
 
+        let card_display_name = recovery_card.display_name().map(str::to_owned);
         let fabric = get_node(node_id)?;
         stop_enrollee_pairing_poller(node_id)?;
         let subject = fabric
             .recover_identity_from_peer(recovery_card.user_identity(), assist)
             .await
             .map_err(|e| ClientError::from_fabric("recover identity", &e))?;
+        let existing_profile_name = member_profiles::read_self_profile_file(&fabric)
+            .await
+            .ok()
+            .and_then(|p| p.display_name);
+        if existing_profile_name.is_none()
+            && let Some(ref name) = card_display_name
+        {
+            drop(
+                member_profiles::write_self_profile_file(&fabric, Some(name), now_epoch_ms()).await,
+            );
+        }
+        let resolved_display_name = existing_profile_name.or(card_display_name);
         record_bound_identity(node_id, subject).await?;
         mark_recorded_subject(node_id, subject)?;
         let status = fabric
@@ -1611,6 +1639,7 @@ pub async fn recover_node_identity(
             user_hex: hex::encode(subject.user.as_bytes()),
             device_hex: hex::encode(subject.device.as_bytes()),
             endpoint_hex: hex::encode(status.endpoint.as_bytes()),
+            display_name: resolved_display_name,
         })
     })
     .await
@@ -2029,6 +2058,32 @@ pub async fn create_space(node_id: u64, name: String) -> Result<SpaceInfo, Clien
     .await
 }
 
+pub async fn remove_space(node_id: u64, space_hex: String) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
+        let (_, pm) = get_node_vfs(node_id)?;
+        let owner = fabric
+            .local_user()
+            .await
+            .map_err(|e| ClientError::from_fabric("remove space local_user", &e))?;
+        if space == SpaceId::personal(owner) {
+            return Err(ClientError::invalid_input(
+                "personal home space cannot be removed",
+            ));
+        }
+        let _ = pm.kill_processes_for_space(space);
+        icon_cache.invalidate(space);
+        fabric
+            .forget_domain_tree(space.default_domain())
+            .await
+            .map_err(|e| ClientError::from_fabric("remove space forget_domain_tree", &e))?;
+        refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
+        Ok(())
+    })
+    .await
+}
+
 async fn require_space_icon_maintainer(
     fabric: &Arc<dyn FabricFacade>,
     space_hex: &str,
@@ -2196,26 +2251,156 @@ pub async fn members_list(
         let space = pm
             .resolve_members_space(&proc_ref, space_hex.as_deref())
             .map_err(|e| ClientError::from_vfs("members list", &e))?;
-        let domain = space.default_domain();
-        let info = fabric
-            .domain_info(domain)
-            .await
-            .map_err(|e| ClientError::from_fabric("members list", &e))?
-            .ok_or_else(|| ClientError::not_found("unknown space domain"))?;
-        if info.local_role.is_none() || info.parent_access_blocked {
+        let include_private_aliases = proc_ref.domain_kind == DomainKind::Home;
+        member_profiles::list_resolved_space_members_with_scope(
+            &fabric,
+            space,
+            now_epoch_ms(),
+            include_private_aliases,
+        )
+        .await
+    })
+    .await
+}
+
+pub async fn get_self_profile(
+    node_id: u64,
+    space_hex: Option<String>,
+) -> Result<SelfProfileInfo, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let space = match space_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(hex_str) => Some(SpaceId::from_bytes(parse_hex_32(hex_str, "space_hex")?)),
+            None => None,
+        };
+        member_profiles::get_self_profile_info(&fabric, space).await
+    })
+    .await
+}
+
+pub async fn set_self_profile(
+    node_id: u64,
+    display_name: Option<String>,
+) -> Result<SelfProfileInfo, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        member_profiles::set_self_profile_and_propagate(
+            &fabric,
+            display_name.as_deref(),
+            now_epoch_ms(),
+        )
+        .await
+    })
+    .await
+}
+
+pub async fn members_get_self_profile(
+    node_id: u64,
+    pid: u64,
+    space_hex: Option<String>,
+) -> Result<SelfProfileInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .ensure_members_read(pid)
+            .map_err(|e| ClientError::from_vfs("members getSelfProfile", &e))?;
+        let space = match space_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(_) => Some(
+                pm.resolve_members_space(&proc_ref, space_hex.as_deref())
+                    .map_err(|e| ClientError::from_vfs("members getSelfProfile", &e))?,
+            ),
+            None => pm.resolve_members_space(&proc_ref, None).ok(),
+        };
+        let mut info = member_profiles::get_self_profile_info(&fabric, space).await?;
+        if proc_ref.domain_kind != DomainKind::Home {
+            info.default_display_name = None;
+        }
+        Ok(info)
+    })
+    .await
+}
+
+pub async fn members_set_self_profile(
+    node_id: u64,
+    pid: u64,
+    display_name: Option<String>,
+) -> Result<SelfProfileInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let _ = pm
+            .ensure_personal_members_manage(pid)
+            .map_err(|e| ClientError::from_vfs("members setSelfProfile", &e))?;
+        member_profiles::set_self_profile_and_propagate(
+            &fabric,
+            display_name.as_deref(),
+            now_epoch_ms(),
+        )
+        .await
+    })
+    .await
+}
+
+pub async fn members_set_space_profile(
+    node_id: u64,
+    pid: u64,
+    space_hex: Option<String>,
+    display_name: Option<String>,
+) -> Result<SelfProfileInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .ensure_members_manage(pid)
+            .map_err(|e| ClientError::from_vfs("members setSpaceProfile", &e))?;
+        let space = pm
+            .resolve_members_space(&proc_ref, space_hex.as_deref())
+            .map_err(|e| ClientError::from_vfs("members setSpaceProfile", &e))?;
+        if space == SpaceId::personal(proc_ref.actor) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
-                "local user is not an active member of this space",
+                "cannot set a Space-specific nickname on Personal Space; update default profile instead",
             ));
         }
-        Ok(info
-            .members
-            .into_iter()
-            .map(|(user, role)| MemberInfo {
-                user_hex: hex::encode(user.as_bytes()),
-                role: map_role(role),
-            })
-            .collect())
+        let mut info = member_profiles::set_space_member_profile(
+            &fabric,
+            space,
+            display_name.as_deref(),
+            now_epoch_ms(),
+        )
+        .await?;
+        if proc_ref.domain_kind != DomainKind::Home {
+            info.default_display_name = None;
+        }
+        Ok(info)
+    })
+    .await
+}
+
+pub async fn members_set_alias(
+    node_id: u64,
+    pid: u64,
+    target_user_hex: String,
+    alias: Option<String>,
+) -> Result<Option<String>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let _ = pm
+            .ensure_personal_members_manage(pid)
+            .map_err(|e| ClientError::from_vfs("members setAlias", &e))?;
+        member_profiles::set_member_alias(
+            &fabric,
+            &target_user_hex,
+            alias.as_deref(),
+            now_epoch_ms(),
+        )
+        .await
     })
     .await
 }
@@ -4121,6 +4306,75 @@ pub async fn vfs_read_log(
             events: page.events.into_iter().map(map_log_event).collect(),
             next_cursor: page.next_cursor,
         })
+    })
+    .await
+}
+
+pub async fn sys_inspect_wallpaper_source(
+    node_id: u64,
+    caller_pid: u64,
+    path: String,
+) -> Result<WallpaperSourceInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        wallpaper::inspect_wallpaper_source(&pm, caller_pid, &path).await
+    })
+    .await
+}
+
+pub async fn sys_commit_wallpaper_from_vfs(
+    node_id: u64,
+    caller_pid: u64,
+    path: String,
+) -> Result<WallpaperInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        wallpaper::commit_wallpaper_from_vfs(&fabric, &pm, caller_pid, &path).await
+    })
+    .await
+}
+
+pub async fn host_set_wallpaper_bytes(
+    node_id: u64,
+    caller_pid: u64,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<WallpaperInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        wallpaper::set_wallpaper_bytes(&fabric, &pm, caller_pid, &file_name, &bytes).await
+    })
+    .await
+}
+
+pub async fn host_clear_wallpaper(node_id: u64, caller_pid: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        wallpaper::clear_wallpaper(&fabric, &pm, caller_pid).await
+    })
+    .await
+}
+
+pub async fn host_get_wallpaper_info(
+    node_id: u64,
+    caller_pid: u64,
+) -> Result<Option<WallpaperInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        wallpaper::get_wallpaper_info(&fabric, &pm, caller_pid).await
+    })
+    .await
+}
+
+pub async fn host_read_wallpaper_range(
+    node_id: u64,
+    caller_pid: u64,
+    offset: u64,
+    len: u64,
+) -> Result<VfsReadChunkInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        wallpaper::read_wallpaper_range(&fabric, &pm, caller_pid, offset, len).await
     })
     .await
 }

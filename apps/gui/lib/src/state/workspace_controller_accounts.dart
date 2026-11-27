@@ -72,13 +72,35 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
     ClientLocaleDto? locale,
     ClientUiScaleModeDto? uiScaleMode,
     int? uiScalePct,
+    int? dockOpacityPct,
+    int? dockBlurPx,
+    int? windowOpacityPct,
+    int? windowBlurPx,
+    WallpaperFitDto? wallpaperFit,
+    int? wallpaperDimPct,
   }) async {
     final nextPct = (uiScalePct ?? _preferences.uiScalePct).clamp(75, 160);
+    final nextDockOpacity =
+        (dockOpacityPct ?? _preferences.dockOpacityPct).clamp(0, 100);
+    final nextDockBlur =
+        (dockBlurPx ?? _preferences.dockBlurPx).clamp(0, 40);
+    final nextWindowOpacity =
+        (windowOpacityPct ?? _preferences.windowOpacityPct).clamp(20, 100);
+    final nextWindowBlur =
+        (windowBlurPx ?? _preferences.windowBlurPx).clamp(0, 40);
+    final nextWallpaperDim =
+        (wallpaperDimPct ?? _preferences.wallpaperDimPct).clamp(0, 60);
     final next = ClientPreferencesDto(
       themeMode: themeMode ?? _preferences.themeMode,
       locale: locale ?? _preferences.locale,
       uiScaleMode: uiScaleMode ?? _preferences.uiScaleMode,
       uiScalePct: nextPct,
+      dockOpacityPct: nextDockOpacity,
+      dockBlurPx: nextDockBlur,
+      windowOpacityPct: nextWindowOpacity,
+      windowBlurPx: nextWindowBlur,
+      wallpaperFit: wallpaperFit ?? _preferences.wallpaperFit,
+      wallpaperDimPct: nextWallpaperDim,
     );
     if (_disposed || next == _preferences) {
       return;
@@ -201,11 +223,25 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
         accountId: accountId,
         label: label,
       );
+      AccountSession? target;
       for (final s in _sessions) {
         if (s.accountId == accountId) {
           s.label = normalized;
+          target = s;
           break;
         }
+      }
+      final targetNodeId = target?.nodeId;
+      if (target != null &&
+          targetNodeId != null &&
+          target.status?.identityState == NodeIdentityStateDto.unlocked) {
+        try {
+          await gateway.setSelfProfile(
+            nodeId: targetNodeId,
+            displayName: normalized,
+          );
+          target.spaceEventSeq++;
+        } catch (_) {}
       }
       return normalized;
     });
@@ -304,6 +340,7 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
   Future<PreparedEncryptedRecoveryCardDto?> prepareEncryptedRecoveryCard({
     required String password,
     String? hint,
+    String? displayName,
   }) async {
     final session = activeAccount;
     session?.error = null;
@@ -313,6 +350,7 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
       return await gateway.prepareEncryptedRecoveryCard(
         password: password,
         hint: hint,
+        displayName: displayName,
       );
     } catch (e) {
       _captureError(e, session: session);
@@ -350,12 +388,23 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
     }
     var created = false;
     await _runSessionBusy(session, () async {
-      await gateway.initializeNodeIdentityFromPrepared(
+      final init = await gateway.initializeNodeIdentityFromPrepared(
         nodeId: activeNodeId,
         preparationId: preparationId,
       );
       if (_disposed || session.disposed || session.nodeId != activeNodeId) {
         return;
+      }
+      final initName = init.displayName?.trim();
+      if (initName != null && initName.isNotEmpty) {
+        try {
+          final normalized = await gateway.renameAccount(
+            rootDir: dataDir,
+            accountId: session.accountId,
+            label: initName,
+          );
+          session.label = normalized;
+        } catch (_) {}
       }
       await _refreshSession(session);
       if (_disposed || session.disposed || session.nodeId != activeNodeId) {
@@ -390,7 +439,7 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
     }
     var recovered = false;
     await _runSessionBusy(session, () async {
-      await gateway.recoverNodeIdentity(
+      final init = await gateway.recoverNodeIdentity(
         nodeId: activeNodeId,
         cardInput: cardInput,
         password: password,
@@ -398,6 +447,17 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
       );
       if (_disposed || session.disposed || session.nodeId != activeNodeId) {
         return;
+      }
+      final initName = init.displayName?.trim();
+      if (initName != null && initName.isNotEmpty) {
+        try {
+          final normalized = await gateway.renameAccount(
+            rootDir: dataDir,
+            accountId: session.accountId,
+            label: initName,
+          );
+          session.label = normalized;
+        } catch (_) {}
       }
       await _refreshSession(session);
       if (_disposed || session.disposed || session.nodeId != activeNodeId) {

@@ -623,6 +623,13 @@ class AppLocalizationsEn extends AppLocalizations {
       'Set a password to encrypt your recovery card. It is never stored on this device.';
 
   @override
+  String get identityDisplayNameLabel => 'Display Name (Optional)';
+
+  @override
+  String get identityDisplayNameHelper =>
+      'Shown to members in Spaces and encrypted inside your recovery card.';
+
+  @override
   String get recoveryPasswordLabel => 'Recovery Password';
 
   @override
@@ -1238,4 +1245,42 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get capPubsubEphemeral =>
       'Exchange real-time encrypted presence and edit signals';
+
+  @override
+  String get removeSpaceAction => 'Remove Space';
+
+  @override
+  String removeSpaceConfirmTitle(String name) {
+    return 'Remove Space \"$name\"?';
+  }
+
+  @override
+  String get removeSpaceConfirmBody =>
+      'This removes the Space from your list, deletes all local Space data and cache on this device, and disconnects from other members so you will no longer receive updates. It does not affect other members or rotate Space keys. To rejoin later, you will need a new invitation or another signed-in device.';
+
+  @override
+  String get capSysSetWallpaper =>
+      'Request setting a media file as your desktop wallpaper';
+
+  @override
+  String get setWallpaperConfirmTitle => 'Set as desktop wallpaper?';
+
+  @override
+  String setWallpaperConfirmBody(
+    String app,
+    String fileName,
+    String kind,
+    String size,
+  ) {
+    return '$app wants to set \"$fileName\" ($kind, $size) as the desktop wallpaper on this device.';
+  }
+
+  @override
+  String get setWallpaperKindImage => 'Image';
+
+  @override
+  String get setWallpaperKindVideo => 'Video';
+
+  @override
+  String get setWallpaperConfirmAction => 'Set wallpaper';
 }

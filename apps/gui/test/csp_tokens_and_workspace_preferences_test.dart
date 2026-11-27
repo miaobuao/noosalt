@@ -25,6 +25,12 @@ class _RegressionFakeGateway implements ClientGateway {
     locale: ClientLocaleDto.system,
     uiScaleMode: ClientUiScaleModeDto.auto,
     uiScalePct: 100,
+    dockOpacityPct: 84,
+    dockBlurPx: 20,
+    windowOpacityPct: 100,
+    windowBlurPx: 20,
+    wallpaperFit: WallpaperFitDto.cover,
+    wallpaperDimPct: 0,
   );
 
   int spawnDesktopCalls = 0;
@@ -222,6 +228,49 @@ void main() {
       expect(css, isNot(contains('--ns-legacy')));
       expect(css, isNot(contains('evil.test')));
     });
+
+    testWidgets(
+      'buildDesignTokens emits dock/window glass tokens and alpha-modulates translucent windows',
+      (tester) async {
+        late BuildContext darkCtx;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.dark(),
+            home: Builder(
+              builder: (ctx) {
+                darkCtx = ctx;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        );
+        final solidTokens = buildDesignTokens(
+          darkCtx,
+          dockOpacityPct: 72,
+          dockBlurPx: 24,
+          windowOpacityPct: 100,
+          windowBlurPx: 18,
+        );
+        expect(solidTokens['--ui-dock-opacity'], '0.72');
+        expect(solidTokens['--ui-dock-blur'], '24px');
+        expect(solidTokens['--ui-window-opacity'], '1.00');
+        expect(solidTokens['--ui-window-blur'], '18px');
+        expect(solidTokens['--ui-surface'], solidTokens['--ui-surface-solid']);
+
+        final glassTokens = buildDesignTokens(
+          darkCtx,
+          dockOpacityPct: 60,
+          dockBlurPx: 30,
+          windowOpacityPct: 75,
+          windowBlurPx: 26,
+        );
+        expect(glassTokens['--ui-window-opacity'], '0.75');
+        expect(glassTokens['--ui-window-blur'], '26px');
+        expect(glassTokens['--ui-surface'], startsWith('rgba('));
+        expect(glassTokens['--ui-surface'], endsWith(', 0.75)'));
+        expect(glassTokens['--ui-surface-solid'], startsWith('#'));
+      },
+    );
 
     test('computeAdaptiveUiScale and resolveEffectiveUiScale follow desktop ergonomics', () {
       expect(computeAdaptiveUiScale(const Size(390, 844)), 1.0);
@@ -579,6 +628,12 @@ void main() {
             locale: ClientLocaleDto.zhCn,
             uiScaleMode: ClientUiScaleModeDto.auto,
             uiScalePct: 100,
+            dockOpacityPct: 84,
+            dockBlurPx: 20,
+            windowOpacityPct: 100,
+            windowBlurPx: 20,
+            wallpaperFit: WallpaperFitDto.cover,
+            wallpaperDimPct: 0,
           ),
         );
 
@@ -588,6 +643,12 @@ void main() {
             locale: ClientLocaleDto.system,
             uiScaleMode: ClientUiScaleModeDto.auto,
             uiScalePct: 100,
+            dockOpacityPct: 84,
+            dockBlurPx: 20,
+            windowOpacityPct: 100,
+            windowBlurPx: 20,
+            wallpaperFit: WallpaperFitDto.cover,
+            wallpaperDimPct: 0,
           ),
         );
 
@@ -600,6 +661,12 @@ void main() {
             locale: ClientLocaleDto.zhCn,
             uiScaleMode: ClientUiScaleModeDto.auto,
             uiScalePct: 100,
+            dockOpacityPct: 84,
+            dockBlurPx: 20,
+            windowOpacityPct: 100,
+            windowBlurPx: 20,
+            wallpaperFit: WallpaperFitDto.cover,
+            wallpaperDimPct: 0,
           ),
         );
         expect(recordedWrites.length, 2);
@@ -610,6 +677,12 @@ void main() {
             locale: ClientLocaleDto.zhCn,
             uiScaleMode: ClientUiScaleModeDto.auto,
             uiScalePct: 100,
+            dockOpacityPct: 84,
+            dockBlurPx: 20,
+            windowOpacityPct: 100,
+            windowBlurPx: 20,
+            wallpaperFit: WallpaperFitDto.cover,
+            wallpaperDimPct: 0,
           ),
         );
 

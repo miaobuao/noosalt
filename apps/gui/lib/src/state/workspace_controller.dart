@@ -77,7 +77,14 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     locale: ClientLocaleDto.system,
     uiScaleMode: ClientUiScaleModeDto.auto,
     uiScalePct: 100,
+    dockOpacityPct: 84,
+    dockBlurPx: 20,
+    windowOpacityPct: 100,
+    windowBlurPx: 20,
+    wallpaperFit: WallpaperFitDto.cover,
+    wallpaperDimPct: 0,
   );
+  WallpaperInfoDto? _wallpaperInfo;
   int _prefsEpoch = 0;
   Future<void> _prefsWriteQueue = Future<void>.value();
 
@@ -109,6 +116,20 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
   ClientUiScaleModeDto get uiScaleMode => _preferences.uiScaleMode;
 
   int get uiScalePct => _preferences.uiScalePct;
+
+  int get dockOpacityPct => _preferences.dockOpacityPct;
+
+  int get dockBlurPx => _preferences.dockBlurPx;
+
+  int get windowOpacityPct => _preferences.windowOpacityPct;
+
+  int get windowBlurPx => _preferences.windowBlurPx;
+
+  WallpaperFitDto get wallpaperFit => _preferences.wallpaperFit;
+
+  int get wallpaperDimPct => _preferences.wallpaperDimPct;
+
+  WallpaperInfoDto? get wallpaperInfo => _wallpaperInfo;
 
   ThemeMode get themeMode => switch (_preferences.themeMode) {
         ClientThemeModeDto.system => ThemeMode.system,
@@ -366,6 +387,28 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     session.spaces = nextSpaces;
     session.pairings = nextPairings;
     session.devices = nextDevices;
+
+    if (session.label == null) {
+      try {
+        final profile = await gateway.getSelfProfile(nodeId: id);
+        final syncedName = profile.defaultDisplayName?.trim();
+        if (syncedName != null &&
+            syncedName.isNotEmpty &&
+            !_disposed &&
+            !session.disposed &&
+            session.nodeId == id &&
+            session.label == null) {
+          final normalized = await gateway.renameAccount(
+            rootDir: dataDir,
+            accountId: session.accountId,
+            label: syncedName,
+          );
+          session.label = normalized;
+        }
+      } catch (_) {
+        // Personal Space may not have synced self_profile.json yet.
+      }
+    }
 
     final nextDomainHexes = nextSpaces.map((s) => s.domainHex).toSet();
     session.pendingInvitations = nextPending

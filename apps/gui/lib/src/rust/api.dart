@@ -40,9 +40,11 @@ Future<void> discardPreparedRecoveryCard({required String preparationId}) =>
 Future<PreparedEncryptedRecoveryCardDto> prepareEncryptedRecoveryCard({
   required String password,
   String? hint,
+  String? displayName,
 }) => GuiBridgeLib.instance.api.crateApiPrepareEncryptedRecoveryCard(
   password: password,
   hint: hint,
+  displayName: displayName,
 );
 
 Future<void> exportRecoveryCardFile({
@@ -106,6 +108,12 @@ Future<SpaceSummaryDto> createSpace({
   required BigInt nodeId,
   required String name,
 }) => GuiBridgeLib.instance.api.crateApiCreateSpace(nodeId: nodeId, name: name);
+
+Future<void> removeSpace({required BigInt nodeId, required String spaceHex}) =>
+    GuiBridgeLib.instance.api.crateApiRemoveSpace(
+      nodeId: nodeId,
+      spaceHex: spaceHex,
+    );
 
 Future<SpaceSummaryDto> setSpaceIcon({
   required BigInt nodeId,
@@ -438,6 +446,66 @@ Future<void> sysAbortSaveAs({
   nodeId: nodeId,
   callerPid: callerPid,
   sessionId: sessionId,
+);
+
+Future<WallpaperSourceInfoDto> sysInspectWallpaperSource({
+  required BigInt nodeId,
+  required BigInt callerPid,
+  required String path,
+}) => GuiBridgeLib.instance.api.crateApiSysInspectWallpaperSource(
+  nodeId: nodeId,
+  callerPid: callerPid,
+  path: path,
+);
+
+Future<WallpaperInfoDto> sysCommitWallpaperFromVfs({
+  required BigInt nodeId,
+  required BigInt callerPid,
+  required String path,
+}) => GuiBridgeLib.instance.api.crateApiSysCommitWallpaperFromVfs(
+  nodeId: nodeId,
+  callerPid: callerPid,
+  path: path,
+);
+
+Future<WallpaperInfoDto> hostSetWallpaperBytes({
+  required BigInt nodeId,
+  required BigInt callerPid,
+  required String fileName,
+  required List<int> bytes,
+}) => GuiBridgeLib.instance.api.crateApiHostSetWallpaperBytes(
+  nodeId: nodeId,
+  callerPid: callerPid,
+  fileName: fileName,
+  bytes: bytes,
+);
+
+Future<void> hostClearWallpaper({
+  required BigInt nodeId,
+  required BigInt callerPid,
+}) => GuiBridgeLib.instance.api.crateApiHostClearWallpaper(
+  nodeId: nodeId,
+  callerPid: callerPid,
+);
+
+Future<WallpaperInfoDto?> hostGetWallpaperInfo({
+  required BigInt nodeId,
+  required BigInt callerPid,
+}) => GuiBridgeLib.instance.api.crateApiHostGetWallpaperInfo(
+  nodeId: nodeId,
+  callerPid: callerPid,
+);
+
+Future<VfsReadChunkDto> hostReadWallpaperRange({
+  required BigInt nodeId,
+  required BigInt callerPid,
+  required BigInt offset,
+  required BigInt len,
+}) => GuiBridgeLib.instance.api.crateApiHostReadWallpaperRange(
+  nodeId: nodeId,
+  callerPid: callerPid,
+  offset: offset,
+  len: len,
 );
 
 Future<List<BindingEntryDto>> bindingsList({
@@ -907,6 +975,66 @@ Future<List<MemberDto>> membersList({
   nodeId: nodeId,
   pid: pid,
   spaceHex: spaceHex,
+);
+
+Future<SelfProfileDto> getSelfProfile({
+  required BigInt nodeId,
+  String? spaceHex,
+}) => GuiBridgeLib.instance.api.crateApiGetSelfProfile(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+);
+
+Future<SelfProfileDto> setSelfProfile({
+  required BigInt nodeId,
+  String? displayName,
+}) => GuiBridgeLib.instance.api.crateApiSetSelfProfile(
+  nodeId: nodeId,
+  displayName: displayName,
+);
+
+Future<SelfProfileDto> membersGetSelfProfile({
+  required BigInt nodeId,
+  required BigInt pid,
+  String? spaceHex,
+}) => GuiBridgeLib.instance.api.crateApiMembersGetSelfProfile(
+  nodeId: nodeId,
+  pid: pid,
+  spaceHex: spaceHex,
+);
+
+Future<SelfProfileDto> membersSetSelfProfile({
+  required BigInt nodeId,
+  required BigInt pid,
+  String? displayName,
+}) => GuiBridgeLib.instance.api.crateApiMembersSetSelfProfile(
+  nodeId: nodeId,
+  pid: pid,
+  displayName: displayName,
+);
+
+Future<SelfProfileDto> membersSetSpaceProfile({
+  required BigInt nodeId,
+  required BigInt pid,
+  String? spaceHex,
+  String? displayName,
+}) => GuiBridgeLib.instance.api.crateApiMembersSetSpaceProfile(
+  nodeId: nodeId,
+  pid: pid,
+  spaceHex: spaceHex,
+  displayName: displayName,
+);
+
+Future<String?> membersSetAlias({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String targetUserHex,
+  String? alias,
+}) => GuiBridgeLib.instance.api.crateApiMembersSetAlias(
+  nodeId: nodeId,
+  pid: pid,
+  targetUserHex: targetUserHex,
+  alias: alias,
 );
 
 Future<InvitationCreatedDto> membersCreateInvitation({

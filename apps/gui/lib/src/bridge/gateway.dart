@@ -7,6 +7,7 @@ abstract interface class ClientGateway {
   Future<PreparedEncryptedRecoveryCardDto> prepareEncryptedRecoveryCard({
     required String password,
     String? hint,
+    String? displayName,
   });
 
   Future<void> discardPreparedRecoveryCard({required String preparationId});
@@ -59,6 +60,11 @@ abstract interface class ClientGateway {
   Future<SpaceSummaryDto> createSpace({
     required BigInt nodeId,
     required String name,
+  });
+
+  Future<void> removeSpace({
+    required BigInt nodeId,
+    required String spaceHex,
   });
 
   Future<SpaceSummaryDto> setSpaceIcon({
@@ -264,6 +270,42 @@ abstract interface class ClientGateway {
     required BigInt nodeId,
     required BigInt callerPid,
     required String sessionId,
+  });
+
+  Future<WallpaperSourceInfoDto> sysInspectWallpaperSource({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String path,
+  });
+
+  Future<WallpaperInfoDto> sysCommitWallpaperFromVfs({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String path,
+  });
+
+  Future<WallpaperInfoDto> hostSetWallpaperBytes({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String fileName,
+    required List<int> bytes,
+  });
+
+  Future<void> hostClearWallpaper({
+    required BigInt nodeId,
+    required BigInt callerPid,
+  });
+
+  Future<WallpaperInfoDto?> hostGetWallpaperInfo({
+    required BigInt nodeId,
+    required BigInt callerPid,
+  });
+
+  Future<VfsReadChunkDto> hostReadWallpaperRange({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required BigInt offset,
+    required BigInt len,
   });
 
   Future<List<BindingEntryDto>> bindingsList({
@@ -527,6 +569,42 @@ abstract interface class ClientGateway {
     String? spaceHex,
   });
 
+  Future<SelfProfileDto> getSelfProfile({
+    required BigInt nodeId,
+    String? spaceHex,
+  });
+
+  Future<SelfProfileDto> setSelfProfile({
+    required BigInt nodeId,
+    String? displayName,
+  });
+
+  Future<SelfProfileDto> membersGetSelfProfile({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? spaceHex,
+  });
+
+  Future<SelfProfileDto> membersSetSelfProfile({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? displayName,
+  });
+
+  Future<SelfProfileDto> membersSetSpaceProfile({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? spaceHex,
+    String? displayName,
+  });
+
+  Future<String?> membersSetAlias({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String targetUserHex,
+    String? alias,
+  });
+
   Future<InvitationCreatedDto> membersCreateInvitation({
     required BigInt nodeId,
     required BigInt pid,
@@ -713,7 +791,12 @@ class FrbClientGateway implements ClientGateway {
   Future<PreparedEncryptedRecoveryCardDto> prepareEncryptedRecoveryCard({
     required String password,
     String? hint,
-  }) => frb.prepareEncryptedRecoveryCard(password: password, hint: hint);
+    String? displayName,
+  }) => frb.prepareEncryptedRecoveryCard(
+    password: password,
+    hint: hint,
+    displayName: displayName,
+  );
 
   @override
   Future<void> discardPreparedRecoveryCard({required String preparationId}) =>
@@ -799,6 +882,13 @@ class FrbClientGateway implements ClientGateway {
     required String name,
   }) =>
       frb.createSpace(nodeId: nodeId, name: name);
+
+  @override
+  Future<void> removeSpace({
+    required BigInt nodeId,
+    required String spaceHex,
+  }) =>
+      frb.removeSpace(nodeId: nodeId, spaceHex: spaceHex);
 
   @override
   Future<SpaceSummaryDto> setSpaceIcon({
@@ -1170,6 +1260,72 @@ class FrbClientGateway implements ClientGateway {
         nodeId: nodeId,
         callerPid: callerPid,
         sessionId: sessionId,
+      );
+
+  @override
+  Future<WallpaperSourceInfoDto> sysInspectWallpaperSource({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String path,
+  }) =>
+      frb.sysInspectWallpaperSource(
+        nodeId: nodeId,
+        callerPid: callerPid,
+        path: path,
+      );
+
+  @override
+  Future<WallpaperInfoDto> sysCommitWallpaperFromVfs({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String path,
+  }) =>
+      frb.sysCommitWallpaperFromVfs(
+        nodeId: nodeId,
+        callerPid: callerPid,
+        path: path,
+      );
+
+  @override
+  Future<WallpaperInfoDto> hostSetWallpaperBytes({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String fileName,
+    required List<int> bytes,
+  }) =>
+      frb.hostSetWallpaperBytes(
+        nodeId: nodeId,
+        callerPid: callerPid,
+        fileName: fileName,
+        bytes: bytes,
+      );
+
+  @override
+  Future<void> hostClearWallpaper({
+    required BigInt nodeId,
+    required BigInt callerPid,
+  }) =>
+      frb.hostClearWallpaper(nodeId: nodeId, callerPid: callerPid);
+
+  @override
+  Future<WallpaperInfoDto?> hostGetWallpaperInfo({
+    required BigInt nodeId,
+    required BigInt callerPid,
+  }) =>
+      frb.hostGetWallpaperInfo(nodeId: nodeId, callerPid: callerPid);
+
+  @override
+  Future<VfsReadChunkDto> hostReadWallpaperRange({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required BigInt offset,
+    required BigInt len,
+  }) =>
+      frb.hostReadWallpaperRange(
+        nodeId: nodeId,
+        callerPid: callerPid,
+        offset: offset,
+        len: len,
       );
 
   @override
@@ -1641,6 +1797,62 @@ class FrbClientGateway implements ClientGateway {
     String? spaceHex,
   }) =>
       frb.membersList(nodeId: nodeId, pid: pid, spaceHex: spaceHex);
+
+  @override
+  Future<SelfProfileDto> getSelfProfile({
+    required BigInt nodeId,
+    String? spaceHex,
+  }) => frb.getSelfProfile(nodeId: nodeId, spaceHex: spaceHex);
+
+  @override
+  Future<SelfProfileDto> setSelfProfile({
+    required BigInt nodeId,
+    String? displayName,
+  }) => frb.setSelfProfile(nodeId: nodeId, displayName: displayName);
+
+  @override
+  Future<SelfProfileDto> membersGetSelfProfile({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? spaceHex,
+  }) => frb.membersGetSelfProfile(nodeId: nodeId, pid: pid, spaceHex: spaceHex);
+
+  @override
+  Future<SelfProfileDto> membersSetSelfProfile({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? displayName,
+  }) => frb.membersSetSelfProfile(
+    nodeId: nodeId,
+    pid: pid,
+    displayName: displayName,
+  );
+
+  @override
+  Future<SelfProfileDto> membersSetSpaceProfile({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? spaceHex,
+    String? displayName,
+  }) => frb.membersSetSpaceProfile(
+    nodeId: nodeId,
+    pid: pid,
+    spaceHex: spaceHex,
+    displayName: displayName,
+  );
+
+  @override
+  Future<String?> membersSetAlias({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String targetUserHex,
+    String? alias,
+  }) => frb.membersSetAlias(
+    nodeId: nodeId,
+    pid: pid,
+    targetUserHex: targetUserHex,
+    alias: alias,
+  );
 
   @override
   Future<InvitationCreatedDto> membersCreateInvitation({

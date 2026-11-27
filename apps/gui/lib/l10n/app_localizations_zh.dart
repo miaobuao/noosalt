@@ -600,6 +600,12 @@ class AppLocalizationsZh extends AppLocalizations {
       '为恢复卡片设置加密密码。该密码不会保存在本地设备，请妥善记忆或存入密码管理器。';
 
   @override
+  String get identityDisplayNameLabel => '显示名称（可选）';
+
+  @override
+  String get identityDisplayNameHelper => '在协作空间中向成员展示，并加密保存在恢复卡片内。';
+
+  @override
   String get recoveryPasswordLabel => '恢复密码';
 
   @override
@@ -1174,4 +1180,41 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get capPubsubEphemeral => '收发实时端到端加密在线状态与协作信令';
+
+  @override
+  String get removeSpaceAction => '移除空间';
+
+  @override
+  String removeSpaceConfirmTitle(String name) {
+    return '移除空间「$name」？';
+  }
+
+  @override
+  String get removeSpaceConfirmBody =>
+      '此操作会将该空间从你的列表中移除，清除本设备上该空间的本地缓存与数据，并断开与空间其他成员的同步连接（不再接收该空间消息）。这不会影响空间中的其他成员或触发密钥轮换；如需再次加入，需要通过新的邀请或另一台已登录设备重新加入。';
+
+  @override
+  String get capSysSetWallpaper => '请求将媒体文件设为本机桌面壁纸';
+
+  @override
+  String get setWallpaperConfirmTitle => '设为桌面壁纸？';
+
+  @override
+  String setWallpaperConfirmBody(
+    String app,
+    String fileName,
+    String kind,
+    String size,
+  ) {
+    return '「$app」请求将「$fileName」（$kind，$size）设为当前设备的桌面壁纸。';
+  }
+
+  @override
+  String get setWallpaperKindImage => '图片';
+
+  @override
+  String get setWallpaperKindVideo => '视频';
+
+  @override
+  String get setWallpaperConfirmAction => '设为壁纸';
 }

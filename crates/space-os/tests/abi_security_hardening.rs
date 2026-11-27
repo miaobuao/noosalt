@@ -18,16 +18,23 @@ use peer_fabric::{
     StorageClass, TipsPageLimit, WireValue,
 };
 use space_os::projectors::{DirEntryName, DirOpV1, NodeFlags, NodeKind};
+use space_os::runtime_services::error::ClientErrorCode;
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
     ApprovedMount, CAP_BINDINGS_MANAGE, CAP_COMPOSITOR, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ,
-    CAP_INTENT_OPEN, CAP_MEMBERS_READ, CAP_NET_HTTP, CAP_SERVICE_BACKGROUND, CAP_SPACES_MOUNT_APPS,
+    CAP_HOST_SETTINGS_READ, CAP_HOST_SETTINGS_WRITE, CAP_INTENT_OPEN, CAP_INTENT_SET_WALLPAPER,
+    CAP_MEMBERS_READ, CAP_NET_HTTP, CAP_SERVICE_BACKGROUND, CAP_SPACES_MOUNT_APPS,
     CAP_SPACES_MOUNT_FILES, CAP_WM, CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WORKBENCH,
     PKG_WORKBENCH,
 };
+use space_os::runtime_services::model::WallpaperMediaKind;
 use space_os::runtime_services::package::{PackageAvailabilityScope, UpdateIfNotExpandedOutcome};
 use space_os::runtime_services::process::{ProcessManager, TargetKind};
 use space_os::runtime_services::sys_tree::SysTree;
+use space_os::runtime_services::wallpaper::{
+    WALLPAPER_CHUNK_BYTES, clear_wallpaper, commit_wallpaper_from_vfs, get_wallpaper_info,
+    inspect_wallpaper_source, read_wallpaper_range, set_wallpaper_bytes,
+};
 use space_os::vfs::{LocalFsBackend, SpaceVfsBackend};
 use space_os::{SpaceOs, SpaceOsError};
 use space_vfs::{MemoryBackend, VfsBackend, VfsError, VfsPath, VfsWritePolicy};
@@ -2667,4 +2674,352 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         &bob.local,
         &bob.fabric,
     );
+}
+
+#[tokio::test]
+async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(42, 1_740_000_000_000));
+    let alice = boot_harness(&hub, Arc::clone(&env), 0xA1, 0xA2, 0xA3).await;
+
+    let space = SpaceId::from_bytes([0x51; 32]);
+    let _root_dir = init_space(&alice, space, "Wallpaper Space", vec![], [0x52; 32])
+        .await
+        .expect("init space");
+    let space_hex = hex::encode(space.as_bytes());
+    let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
+
+    // 1. Install three apps:
+    //    - untrusted: zero wallpaper/settings capabilities
+    //    - gallery: CAP_INTENT_SET_WALLPAPER + space files mount
+    //    - settings_app: CAP_HOST_SETTINGS_READ + CAP_HOST_SETTINGS_WRITE
+    let untrusted_manifest = serde_json::json!({
+        "name": "org.test.untrusted",
+        "version": "1.0.0",
+        "noosalt": {
+            "schemaVersion": 1,
+            "scope": "space",
+            "displayName": { "en": "Untrusted" },
+            "icon": "assets/icon.svg",
+            "units": [{
+                "id": "main",
+                "kind": "surface",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_SPACES_MOUNT_FILES, "reason": { "en": "Read space files" } }
+                ]
+            }]
+        }
+    });
+    let gallery_manifest = serde_json::json!({
+        "name": "org.test.gallery",
+        "version": "1.0.0",
+        "noosalt": {
+            "schemaVersion": 1,
+            "scope": "space",
+            "displayName": { "en": "Gallery" },
+            "icon": "assets/icon.svg",
+            "units": [{
+                "id": "main",
+                "kind": "surface",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_SPACES_MOUNT_FILES, "reason": { "en": "Read space files" } },
+                    { "id": CAP_INTENT_SET_WALLPAPER }
+                ]
+            }]
+        }
+    });
+    let settings_manifest = serde_json::json!({
+        "name": "org.test.settings",
+        "version": "1.0.0",
+        "noosalt": {
+            "schemaVersion": 1,
+            "scope": "space",
+            "displayName": { "en": "Settings" },
+            "icon": "assets/icon.svg",
+            "units": [{
+                "id": "main",
+                "kind": "surface",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_HOST_SETTINGS_READ, "reason": { "en": "Read settings" } },
+                    { "id": CAP_HOST_SETTINGS_WRITE, "reason": { "en": "Write settings" } }
+                ]
+            }]
+        }
+    });
+
+    for (app_id, manifest) in [
+        ("org.test.untrusted", &untrusted_manifest),
+        ("org.test.gallery", &gallery_manifest),
+        ("org.test.settings", &settings_manifest),
+    ] {
+        write_space_app(
+            &backend,
+            app_id,
+            manifest,
+            &[
+                ("assets/icon.svg", TEST_ICON_SVG),
+                ("index.html", b"<html><body>app</body></html>"),
+            ],
+        )
+        .await;
+    }
+
+    // Write a >2 MiB MP4 video file into the Space files partition so it spans 2 chunks.
+    let mut video_bytes = vec![0x5Au8; WALLPAPER_CHUNK_BYTES + 123_456];
+    video_bytes[0..12].copy_from_slice(b"\x00\x00\x00\x18ftypisom");
+    // Put recognizable markers right across the chunk boundary.
+    video_bytes[WALLPAPER_CHUNK_BYTES - 4..WALLPAPER_CHUNK_BYTES + 4].copy_from_slice(b"BOUNDARY");
+    backend
+        .write(
+            &VfsPath::parse("/files/backdrop.mp4").expect("p"),
+            &video_bytes,
+        )
+        .await
+        .expect("write video");
+    backend
+        .write(
+            &VfsPath::parse("/files/readme.txt").expect("p"),
+            b"not media",
+        )
+        .await
+        .expect("write txt");
+
+    let workbench = alice
+        .pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("spawn workbench");
+
+    alice
+        .pm
+        .install_from_source(
+            space,
+            Some(space),
+            "org.test.untrusted",
+            vec![],
+            vec![CAP_SPACES_MOUNT_FILES.to_owned()],
+            PackageAvailabilityScope::SpaceScoped,
+            1_740_000_000_000,
+        )
+        .await
+        .expect("install untrusted");
+    alice
+        .pm
+        .install_from_source(
+            space,
+            Some(space),
+            "org.test.gallery",
+            vec![],
+            vec![
+                CAP_SPACES_MOUNT_FILES.to_owned(),
+                CAP_INTENT_SET_WALLPAPER.to_owned(),
+            ],
+            PackageAvailabilityScope::SpaceScoped,
+            1_740_000_000_000,
+        )
+        .await
+        .expect("install gallery");
+    alice
+        .pm
+        .install_from_source(
+            space,
+            Some(space),
+            "org.test.settings",
+            vec![],
+            vec![
+                CAP_HOST_SETTINGS_READ.to_owned(),
+                CAP_HOST_SETTINGS_WRITE.to_owned(),
+            ],
+            PackageAvailabilityScope::SpaceScoped,
+            1_740_000_000_000,
+        )
+        .await
+        .expect("install settings");
+
+    let (untrusted_opt, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            Some(space),
+            Some(&space_hex),
+            "org.test.untrusted",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn untrusted");
+    let untrusted = untrusted_opt.expect("untrusted launched");
+    let (gallery_opt, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            Some(space),
+            Some(&space_hex),
+            "org.test.gallery",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn gallery");
+    let gallery = gallery_opt.expect("gallery launched");
+    let (settings_opt, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            Some(space),
+            Some(&space_hex),
+            "org.test.settings",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn settings");
+    let settings_app = settings_opt.expect("settings launched");
+
+    let video_vfs_path = format!("/spaces/{space_hex}/backdrop.mp4");
+    let txt_vfs_path = format!("/spaces/{space_hex}/readme.txt");
+
+    // 2. Capability isolation checks.
+    assert_eq!(
+        inspect_wallpaper_source(&alice.pm, untrusted.pid, &video_vfs_path)
+            .await
+            .expect_err("untrusted cannot inspect wallpaper")
+            .code,
+        ClientErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        commit_wallpaper_from_vfs(&alice.facade, &alice.pm, untrusted.pid, &video_vfs_path)
+            .await
+            .expect_err("untrusted cannot commit wallpaper")
+            .code,
+        ClientErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        set_wallpaper_bytes(
+            &alice.facade,
+            &alice.pm,
+            untrusted.pid,
+            "a.png",
+            b"\x89PNG\r\n\x1a\n"
+        )
+        .await
+        .expect_err("untrusted cannot set wallpaper bytes")
+        .code,
+        ClientErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        get_wallpaper_info(&alice.facade, &alice.pm, untrusted.pid)
+            .await
+            .expect_err("untrusted cannot read wallpaper metadata")
+            .code,
+        ClientErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        clear_wallpaper(&alice.facade, &alice.pm, gallery.pid)
+            .await
+            .expect_err("intent-only app cannot clear wallpaper")
+            .code,
+        ClientErrorCode::PermissionDenied
+    );
+
+    // 3. Reject unsupported file types even with capability.
+    assert_eq!(
+        inspect_wallpaper_source(&alice.pm, gallery.pid, &txt_vfs_path)
+            .await
+            .expect_err("non-media rejected")
+            .code,
+        ClientErrorCode::InvalidInput
+    );
+
+    // 4. Portal inspect + streaming multi-chunk commit from VFS.
+    let inspected = inspect_wallpaper_source(&alice.pm, gallery.pid, &video_vfs_path)
+        .await
+        .expect("inspect mp4");
+    assert_eq!(inspected.file_name, "backdrop.mp4");
+    assert_eq!(inspected.mime, "video/mp4");
+    assert_eq!(inspected.kind, WallpaperMediaKind::Video);
+    assert_eq!(inspected.size_bytes, video_bytes.len() as u64);
+
+    let info = commit_wallpaper_from_vfs(&alice.facade, &alice.pm, gallery.pid, &video_vfs_path)
+        .await
+        .expect("commit mp4");
+    assert_eq!(info.revision, 1);
+    assert_eq!(info.kind, WallpaperMediaKind::Video);
+    assert_eq!(info.size_bytes, video_bytes.len() as u64);
+
+    // Workbench (CAP_COMPOSITOR) reads a cross-chunk slice right across the 2 MiB boundary.
+    let boundary_chunk = read_wallpaper_range(
+        &alice.facade,
+        &alice.pm,
+        workbench.pid,
+        (WALLPAPER_CHUNK_BYTES - 4) as u64,
+        8,
+    )
+    .await
+    .expect("cross-chunk read");
+    assert_eq!(boundary_chunk.data, b"BOUNDARY");
+    assert_eq!(boundary_chunk.total_size, video_bytes.len() as u64);
+    assert!(!boundary_chunk.eof);
+
+    // Tail read hits exact EOF.
+    let tail = read_wallpaper_range(
+        &alice.facade,
+        &alice.pm,
+        settings_app.pid,
+        (video_bytes.len() - 16) as u64,
+        64,
+    )
+    .await
+    .expect("tail read");
+    assert_eq!(tail.data.len(), 16);
+    assert!(tail.eof);
+
+    // 5. Settings replaces wallpaper with a PNG image -> revision increments & old data replaced.
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
+    let info2 = set_wallpaper_bytes(
+        &alice.facade,
+        &alice.pm,
+        settings_app.pid,
+        "hero.png",
+        png_bytes,
+    )
+    .await
+    .expect("set png");
+    assert_eq!(info2.revision, 2);
+    assert_eq!(info2.kind, WallpaperMediaKind::Image);
+    assert_eq!(info2.mime, "image/png");
+    let png_read = read_wallpaper_range(&alice.facade, &alice.pm, workbench.pid, 0, 1024)
+        .await
+        .expect("read png");
+    assert_eq!(png_read.data, png_bytes);
+    assert!(png_read.eof);
+
+    // 6. Clear removes metadata and chunks cleanly.
+    clear_wallpaper(&alice.facade, &alice.pm, settings_app.pid)
+        .await
+        .expect("clear wallpaper");
+    assert!(
+        get_wallpaper_info(&alice.facade, &alice.pm, workbench.pid)
+            .await
+            .expect("get after clear")
+            .is_none()
+    );
+    assert_eq!(
+        read_wallpaper_range(&alice.facade, &alice.pm, workbench.pid, 0, 16)
+            .await
+            .expect_err("read after clear")
+            .code,
+        ClientErrorCode::NotFound
+    );
+
+    let _ = (alice.endpoint, &alice.local, &alice.fabric);
 }

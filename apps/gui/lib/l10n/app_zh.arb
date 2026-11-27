@@ -247,6 +247,8 @@
   "closeTabTooltip": "关闭窗口",
   "setRecoveryPasswordTitle": "设置恢复密码",
   "setRecoveryPasswordBody": "为恢复卡片设置加密密码。该密码不会保存在本地设备，请妥善记忆或存入密码管理器。",
+  "identityDisplayNameLabel": "显示名称（可选）",
+  "identityDisplayNameHelper": "在协作空间中向成员展示，并加密保存在恢复卡片内。",
   "recoveryPasswordLabel": "恢复密码",
   "recoveryPasswordConfirmLabel": "确认恢复密码",
   "recoveryPasswordMinHint": "至少 8 位字符",
@@ -555,5 +557,37 @@
   "capDomainsRead": "读取当前空间下的加密子域",
   "capDomainsManage": "创建并管理当前空间下的加密子域",
   "capPubsubWatch": "订阅空间与文件的实时变更通知",
-  "capPubsubEphemeral": "收发实时端到端加密在线状态与协作信令"
+  "capPubsubEphemeral": "收发实时端到端加密在线状态与协作信令",
+  "removeSpaceAction": "移除空间",
+  "removeSpaceConfirmTitle": "移除空间「{name}」？",
+  "@removeSpaceConfirmTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "removeSpaceConfirmBody": "此操作会将该空间从你的列表中移除，清除本设备上该空间的本地缓存与数据，并断开与空间其他成员的同步连接（不再接收该空间消息）。这不会影响空间中的其他成员或触发密钥轮换；如需再次加入，需要通过新的邀请或另一台已登录设备重新加入。",
+  "capSysSetWallpaper": "请求将媒体文件设为本机桌面壁纸",
+  "setWallpaperConfirmTitle": "设为桌面壁纸？",
+  "setWallpaperConfirmBody": "「{app}」请求将「{fileName}」（{kind}，{size}）设为当前设备的桌面壁纸。",
+  "@setWallpaperConfirmBody": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      },
+      "fileName": {
+        "type": "String"
+      },
+      "kind": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "setWallpaperKindImage": "图片",
+  "setWallpaperKindVideo": "视频",
+  "setWallpaperConfirmAction": "设为壁纸"
 }

@@ -459,4 +459,88 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         pid: pid,
         connectionId: connectionId,
       );
+
+  Future<WallpaperSourceInfoDto> sysInspectWallpaperSource({
+    required BigInt callerPid,
+    required String path,
+    BigInt? nodeId,
+  }) => gateway.sysInspectWallpaperSource(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    callerPid: callerPid,
+    path: path,
+  );
+
+  Future<WallpaperInfoDto> sysCommitWallpaperFromVfs({
+    required BigInt callerPid,
+    required String path,
+    BigInt? nodeId,
+  }) async {
+    final info = await gateway.sysCommitWallpaperFromVfs(
+      nodeId: nodeId ?? _requireActiveNodeId(),
+      callerPid: callerPid,
+      path: path,
+    );
+    _wallpaperInfo = info;
+    _safeNotify();
+    return info;
+  }
+
+  Future<WallpaperInfoDto> hostSetWallpaperBytes({
+    required BigInt callerPid,
+    required String fileName,
+    required List<int> bytes,
+    BigInt? nodeId,
+  }) async {
+    final info = await gateway.hostSetWallpaperBytes(
+      nodeId: nodeId ?? _requireActiveNodeId(),
+      callerPid: callerPid,
+      fileName: fileName,
+      bytes: bytes,
+    );
+    _wallpaperInfo = info;
+    _safeNotify();
+    return info;
+  }
+
+  Future<void> hostClearWallpaper({
+    required BigInt callerPid,
+    BigInt? nodeId,
+  }) async {
+    await gateway.hostClearWallpaper(
+      nodeId: nodeId ?? _requireActiveNodeId(),
+      callerPid: callerPid,
+    );
+    if (_wallpaperInfo != null) {
+      _wallpaperInfo = null;
+      _safeNotify();
+    }
+  }
+
+  Future<WallpaperInfoDto?> hostGetWallpaperInfo({
+    required BigInt callerPid,
+    BigInt? nodeId,
+    bool updateCache = true,
+  }) async {
+    final info = await gateway.hostGetWallpaperInfo(
+      nodeId: nodeId ?? _requireActiveNodeId(),
+      callerPid: callerPid,
+    );
+    if (updateCache && info != _wallpaperInfo) {
+      _wallpaperInfo = info;
+      _safeNotify();
+    }
+    return info;
+  }
+
+  Future<VfsReadChunkDto> hostReadWallpaperRange({
+    required BigInt callerPid,
+    required BigInt offset,
+    required BigInt len,
+    BigInt? nodeId,
+  }) => gateway.hostReadWallpaperRange(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    callerPid: callerPid,
+    offset: offset,
+    len: len,
+  );
 }

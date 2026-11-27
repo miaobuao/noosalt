@@ -49,9 +49,25 @@ fn mime_from_extension(ext: &str) -> Option<&'static str> {
         ".js" | ".mjs" | ".cjs" | ".ts" | ".tsx" | ".jsx" => Some("application/javascript"),
         ".svg" => Some("image/svg+xml"),
         ".png" => Some("image/png"),
-        ".jpg" | ".jpeg" => Some("image/jpeg"),
+        ".jpg" | ".jpeg" | ".jfif" => Some("image/jpeg"),
         ".gif" => Some("image/gif"),
         ".webp" => Some("image/webp"),
+        ".avif" => Some("image/avif"),
+        ".bmp" => Some("image/bmp"),
+        ".ico" => Some("image/x-icon"),
+        ".mp4" | ".m4v" => Some("video/mp4"),
+        ".webm" => Some("video/webm"),
+        ".mov" => Some("video/quicktime"),
+        ".ogv" => Some("video/ogg"),
+        ".mkv" => Some("video/x-matroska"),
+        ".avi" => Some("video/x-msvideo"),
+        ".mp3" => Some("audio/mpeg"),
+        ".wav" => Some("audio/wav"),
+        ".ogg" => Some("audio/ogg"),
+        ".flac" => Some("audio/flac"),
+        ".m4a" => Some("audio/mp4"),
+        ".aac" => Some("audio/aac"),
+        ".opus" => Some("audio/opus"),
         ".pdf" => Some("application/pdf"),
         ".zip" => Some("application/zip"),
         _ => None,
@@ -88,6 +104,20 @@ pub fn sniff_content_type(file_name: &str, prefix_bytes: &[u8]) -> ContentTypeIn
         "image/png"
     } else if sample.starts_with(&[0xff, 0xd8, 0xff]) {
         "image/jpeg"
+    } else if sample.starts_with(b"GIF87a") || sample.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if sample.len() >= 12 && &sample[..4] == b"RIFF" && &sample[8..12] == b"WEBP" {
+        "image/webp"
+    } else if sample.len() >= 14 && sample.starts_with(b"BM") && sample[6..10] == [0, 0, 0, 0] {
+        "image/bmp"
+    } else if sample.len() >= 12 && &sample[4..8] == b"ftyp" {
+        "video/mp4"
+    } else if sample.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        "video/webm"
+    } else if sample.starts_with(b"OggS") {
+        "video/ogg"
+    } else if sample.len() >= 12 && &sample[..4] == b"RIFF" && &sample[8..12] == b"AVI " {
+        "video/x-msvideo"
     } else if sample.starts_with(b"%PDF-") {
         "application/pdf"
     } else if sample.starts_with(b"PK\x03\x04") {
@@ -114,6 +144,9 @@ mod tests {
             sniff_content_type("config.json", b"").mime,
             "application/json"
         );
+        assert_eq!(sniff_content_type("0754186.bmp", b"").mime, "image/bmp");
+        assert_eq!(sniff_content_type("clip.mp4", b"").mime, "video/mp4");
+        assert_eq!(sniff_content_type("voice.wav", b"").mime, "audio/wav");
         assert_eq!(sniff_content_type("README", b"hello\n").mime, "text/plain");
         assert_eq!(
             sniff_content_type("Makefile", b"all:\n\techo hi\n").extension,
@@ -126,6 +159,14 @@ mod tests {
         assert_eq!(
             sniff_content_type("img.dat", b"\x89PNG\r\n\x1a\n\x00").mime,
             "image/png"
+        );
+        assert_eq!(
+            sniff_content_type(
+                "pic.dat",
+                b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00"
+            )
+            .mime,
+            "image/bmp"
         );
         let mut buf = vec![b'a'; 4095];
         buf.extend_from_slice("你".as_bytes());

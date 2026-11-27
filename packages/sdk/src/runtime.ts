@@ -588,6 +588,10 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       root.lang = env.locale.startsWith("zh") ? "zh-CN" : "en";
     }
     root.dataset.pointer = env.pointer;
+    root.dataset.surfaceMaterial =
+      typeof env.windowOpacityPct === "number" && env.windowOpacityPct < 100
+        ? "translucent"
+        : "solid";
 
     const css = tokensToCss(tokens, env);
     let styleEl = doc.getElementById("noosalt-tokens");
@@ -1839,6 +1843,8 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           bytes: toUint8Array((f as unknown as { bytes?: unknown }).bytes),
         }));
       },
+      setWallpaper: (path, opts) =>
+        call("sys.setWallpaper", { path }, undefined, opts),
       launchTarget: () => sessionMeta.launchTarget,
     },
     pkg: {
@@ -2038,10 +2044,48 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
             ...(patch.locale !== undefined ? { locale: patch.locale } : {}),
             ...(patch.uiScaleMode !== undefined ? { uiScaleMode: patch.uiScaleMode } : {}),
             ...(patch.uiScalePct !== undefined ? { uiScalePct: patch.uiScalePct } : {}),
+            ...(patch.dockOpacityPct !== undefined
+              ? { dockOpacityPct: patch.dockOpacityPct }
+              : {}),
+            ...(patch.dockBlurPx !== undefined ? { dockBlurPx: patch.dockBlurPx } : {}),
+            ...(patch.windowOpacityPct !== undefined
+              ? { windowOpacityPct: patch.windowOpacityPct }
+              : {}),
+            ...(patch.windowBlurPx !== undefined
+              ? { windowBlurPx: patch.windowBlurPx }
+              : {}),
+            ...(patch.wallpaperFit !== undefined
+              ? { wallpaperFit: patch.wallpaperFit }
+              : {}),
+            ...(patch.wallpaperDimPct !== undefined
+              ? { wallpaperDimPct: patch.wallpaperDimPct }
+              : {}),
           },
           undefined,
           opts,
         ),
+      getWallpaper: (opts) => call("host.getWallpaper", {}, undefined, opts),
+      readWallpaperRange: async (offset, len, opts) => {
+        const res = await call<Record<string, unknown>>(
+          "host.readWallpaperRange",
+          { offset, len },
+          undefined,
+          opts,
+        );
+        return {
+          data: toUint8Array(res.data),
+          totalSize: Number(res.totalSize ?? 0),
+          eof: Boolean(res.eof),
+        };
+      },
+      setWallpaperBytes: (fileName, bytes, opts) =>
+        call(
+          "host.setWallpaperBytes",
+          { fileName, bytes: toUint8Array(bytes).slice() },
+          undefined,
+          opts,
+        ),
+      clearWallpaper: (opts) => call<void>("host.clearWallpaper", {}, undefined, opts),
     },
     shell: {
       exec: (cwd, command, opts) =>
@@ -2150,6 +2194,27 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         );
         return call("members.list", rest, undefined, callOpts);
       },
+      getSelfProfile: (opts) => {
+        const { rest, callOpts } = stripCallOptions(
+          (opts ?? {}) as Record<string, unknown>,
+        );
+        return call("members.getSelfProfile", rest, undefined, callOpts);
+      },
+      setSelfProfile: (displayName, opts) =>
+        call("members.setSelfProfile", { displayName }, undefined, opts),
+      setSpaceProfile: (displayName, opts) => {
+        const { rest, callOpts } = stripCallOptions(
+          (opts ?? {}) as Record<string, unknown>,
+        );
+        return call(
+          "members.setSpaceProfile",
+          { displayName, ...rest },
+          undefined,
+          callOpts,
+        );
+      },
+      setAlias: (targetUserHex, alias, opts) =>
+        call("members.setAlias", { targetUserHex, alias }, undefined, opts),
       createInvite: (opts) => {
         const { rest, callOpts } = stripCallOptions(
           opts as unknown as Record<string, unknown>,

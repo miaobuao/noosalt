@@ -15,6 +15,7 @@ body,
 }
 
 .wb-shell {
+  position: relative;
   width: 100%;
   height: 100%;
   display: flex;
@@ -23,14 +24,35 @@ body,
   background: transparent;
 }
 
+.wb-shell > :not(.wb-wallpaper-layer):not(.wb-overlay-backdrop) {
+  position: relative;
+  z-index: 1;
+}
+
 .wb-rail {
-  background: var(--ui-bg, #eef0f6);
+  background: var(--ui-bg-solid, var(--ui-bg, #eef0f6));
   border-color: var(--ui-border, rgba(128, 128, 128, 0.2));
+  z-index: 20 !important;
+}
+
+.wb-shell[data-has-wallpaper="true"] .wb-rail {
+  background: color-mix(
+    in srgb,
+    var(--ui-bg-solid, #eef0f6) calc(var(--ui-dock-opacity, 0.84) * 100%),
+    transparent
+  );
+  -webkit-backdrop-filter: blur(var(--ui-dock-blur, 20px)) saturate(135%);
+  backdrop-filter: blur(var(--ui-dock-blur, 20px)) saturate(135%);
 }
 
 .wb-chrome {
   background: var(--ui-surface-low, #f6f7fb);
   border-color: var(--ui-border, rgba(128, 128, 128, 0.2));
+}
+
+.wb-shell[data-has-wallpaper="true"][data-window-frosted="true"] .wb-chrome {
+  -webkit-backdrop-filter: blur(var(--ui-window-blur, 20px)) saturate(130%);
+  backdrop-filter: blur(var(--ui-window-blur, 20px)) saturate(130%);
 }
 
 .wb-surface-card {
@@ -43,9 +65,28 @@ body,
   pointer-events: none;
 }
 
+.wb-window-blur-plane {
+  position: absolute;
+  pointer-events: none;
+  background: rgba(128, 128, 128, 0.004);
+  -webkit-backdrop-filter: blur(var(--ui-window-blur, 20px)) saturate(130%);
+  backdrop-filter: blur(var(--ui-window-blur, 20px)) saturate(130%);
+}
+
 .wb-slot-interactive {
   background: var(--ui-surface, #ffffff);
   pointer-events: auto;
+}
+
+.wb-empty-canvas-wallpaper {
+  background: transparent;
+  pointer-events: auto;
+}
+
+.wb-empty-card-wallpaper {
+  background: color-mix(in srgb, var(--ui-surface-solid, #ffffff) 74%, transparent);
+  -webkit-backdrop-filter: blur(20px) saturate(135%);
+  backdrop-filter: blur(20px) saturate(135%);
 }
 
 .wb-divider-h {

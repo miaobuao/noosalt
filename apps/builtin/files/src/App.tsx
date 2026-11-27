@@ -734,6 +734,20 @@ export function App() {
     }
   }
 
+  async function setFileAsWallpaper(fullPath: string) {
+    try {
+      const res = await noosalt.sys.setWallpaper(fullPath);
+      if (res.status === "applied") {
+        setTransferStatus(dict().wallpaperUpdated);
+        window.setTimeout(() => {
+          setTransferStatus((cur) => (cur === dict().wallpaperUpdated ? null : cur));
+        }, 2500);
+      }
+    } catch (err) {
+      await showError(err);
+    }
+  }
+
   async function promptNewFile() {
     const name = await showPrompt({
       title: dict().newFile,
@@ -1718,6 +1732,9 @@ export function App() {
         }}
         onOpenFile={(p, force) => {
           void openWithSystem(p, force);
+        }}
+        onSetWallpaper={(p) => {
+          void setFileAsWallpaper(p);
         }}
         onResolveConflict={(it, p) => {
           setFileConflict({ fullPath: p, name: it.name });

@@ -413,6 +413,25 @@ export type HostSecurityAction =
 export type HostThemeMode = "system" | "light" | "dark";
 export type HostLocalePref = "system" | "en_US" | "zh_CN";
 export type HostUiScaleMode = "auto" | "manual";
+export type HostWallpaperFit = "cover" | "contain" | "center";
+export type HostWallpaperMediaKind = "image" | "video";
+
+export interface HostWallpaperInfo {
+  revision: number;
+  fileName: string;
+  mime: string;
+  kind: HostWallpaperMediaKind;
+  sizeBytes: number;
+}
+
+export interface HostWallpaperSnapshot {
+  wallpaper: HostWallpaperInfo | null;
+  mediaUrl: string | null;
+}
+
+export type SysSetWallpaperResult =
+  | { status: "applied"; wallpaper: HostWallpaperInfo }
+  | { status: "cancelled" };
 
 export interface HostDeviceSummary {
   deviceHex: string;
@@ -426,6 +445,13 @@ export interface HostSettingsState {
   uiScaleMode: HostUiScaleMode;
   uiScalePct: number;
   effectiveUiScale: number;
+  dockOpacityPct: number;
+  dockBlurPx: number;
+  windowOpacityPct: number;
+  windowBlurPx: number;
+  wallpaperFit: HostWallpaperFit;
+  wallpaperDimPct: number;
+  wallpaper: HostWallpaperInfo | null;
   viewportWidth?: number | null;
   viewportHeight?: number | null;
   accountLabel: string | null;
@@ -446,6 +472,25 @@ export interface HostPreferencesPatch {
   locale?: HostLocalePref;
   uiScaleMode?: HostUiScaleMode;
   uiScalePct?: number;
+  dockOpacityPct?: number;
+  dockBlurPx?: number;
+  windowOpacityPct?: number;
+  windowBlurPx?: number;
+  wallpaperFit?: HostWallpaperFit;
+  wallpaperDimPct?: number;
+}
+
+export interface HostPreferencesSnapshot {
+  themeMode: HostThemeMode;
+  locale: HostLocalePref;
+  uiScaleMode: HostUiScaleMode;
+  uiScalePct: number;
+  dockOpacityPct: number;
+  dockBlurPx: number;
+  windowOpacityPct: number;
+  windowBlurPx: number;
+  wallpaperFit: HostWallpaperFit;
+  wallpaperDimPct: number;
 }
 
 export interface CapturedAudioResult {
@@ -511,6 +556,13 @@ export interface AppEnv {
   uiScale?: number;
   uiScaleMode?: HostUiScaleMode;
   uiScalePct?: number;
+  dockOpacityPct?: number;
+  dockBlurPx?: number;
+  windowOpacityPct?: number;
+  windowBlurPx?: number;
+  wallpaperFit?: HostWallpaperFit;
+  wallpaperDimPct?: number;
+  wallpaper?: HostWallpaperInfo | null;
   viewportWidth?: number;
   viewportHeight?: number;
   spaceHex: string;
@@ -786,6 +838,16 @@ export interface BindingEntry {
 export interface MemberInfo {
   userHex: string;
   role: MemberRole;
+  displayName?: string | null;
+  profileName?: string | null;
+  localAlias?: string | null;
+  hasSpaceOverride?: boolean;
+}
+
+export interface SelfProfileInfo {
+  defaultDisplayName: string | null;
+  spaceDisplayName: string | null;
+  hasSpaceOverride: boolean;
 }
 
 export interface PickedFilePayload {
@@ -1234,6 +1296,7 @@ export interface NoosaltApi {
     }) => Promise<VfsMountInfo[]>;
     revokeMount: (mountPoint: string, opts?: CallOptions) => Promise<VfsMountInfo[]>;
     pickFiles: (opts?: CallOptions) => Promise<PickedFilePayload[]>;
+    setWallpaper: (path: string, opts?: CallOptions) => Promise<SysSetWallpaperResult>;
     launchTarget: () => OpenTarget | null;
   };
   pkg: {
@@ -1345,12 +1408,19 @@ export interface NoosaltApi {
     updatePreferences: (
       patch: HostPreferencesPatch,
       opts?: CallOptions,
-    ) => Promise<{
-      themeMode: HostThemeMode;
-      locale: HostLocalePref;
-      uiScaleMode: HostUiScaleMode;
-      uiScalePct: number;
-    }>;
+    ) => Promise<HostPreferencesSnapshot>;
+    getWallpaper: (opts?: CallOptions) => Promise<HostWallpaperSnapshot>;
+    readWallpaperRange: (
+      offset: number,
+      len: number,
+      opts?: CallOptions,
+    ) => Promise<VfsReadChunk>;
+    setWallpaperBytes: (
+      fileName: string,
+      bytes: Uint8Array,
+      opts?: CallOptions,
+    ) => Promise<HostWallpaperSnapshot>;
+    clearWallpaper: (opts?: CallOptions) => Promise<void>;
   };
   shell: {
     exec: (
@@ -1392,6 +1462,22 @@ export interface NoosaltApi {
   };
   members: {
     list: (opts?: CallOptions & { spaceHex?: string }) => Promise<MemberInfo[]>;
+    getSelfProfile: (
+      opts?: CallOptions & { spaceHex?: string },
+    ) => Promise<SelfProfileInfo>;
+    setSelfProfile: (
+      displayName: string | null,
+      opts?: CallOptions,
+    ) => Promise<SelfProfileInfo>;
+    setSpaceProfile: (
+      displayName: string | null,
+      opts?: CallOptions & { spaceHex?: string },
+    ) => Promise<SelfProfileInfo>;
+    setAlias: (
+      targetUserHex: string,
+      alias: string | null,
+      opts?: CallOptions,
+    ) => Promise<{ alias: string | null }>;
     createInvite: (opts: {
       role: GrantableRole;
       audience: GrantAudienceInput;

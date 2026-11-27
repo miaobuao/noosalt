@@ -1,14 +1,19 @@
 @import "@noosalt/ui/tailwind.css";
 
-html,
-body,
-#root {
-  margin: 0;
-  padding: 0;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-  background: var(--ui-surface, #ffffff);
-  color: var(--ui-ink, #1c1b1f);
-  font-family: var(--ui-font-sans, system-ui, -apple-system, sans-serif);
+@layer base {
+  html,
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    color: var(--ui-ink, #1c1b1f);
+    font-family: var(--ui-font-sans, system-ui, -apple-system, sans-serif);
+  }
+
+  #root {
+    background: transparent;
+  }
 }

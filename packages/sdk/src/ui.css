@@ -7,8 +7,15 @@
   --ui-scale: 1;
 
   --ui-bg: #f2f4f7;
+  --ui-bg-solid: #f2f4f7;
   --ui-surface: #ffffff;
+  --ui-surface-solid: #ffffff;
   --ui-surface-low: #f7f8fa;
+  --ui-surface-low-solid: #f7f8fa;
+  --ui-dock-opacity: 0.84;
+  --ui-dock-blur: 20px;
+  --ui-window-opacity: 1;
+  --ui-window-blur: 20px;
   --ui-surface-container: #f2f4f7;
   --ui-surface-high: #eaedf2;
   --ui-surface-highest: #e2e5ec;
@@ -86,8 +93,11 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
   --ui-bg: #101218;
+  --ui-bg-solid: #101218;
   --ui-surface: #14161d;
+  --ui-surface-solid: #14161d;
   --ui-surface-low: #191c25;
+  --ui-surface-low-solid: #191c25;
   --ui-surface-container: #101218;
   --ui-surface-high: #212532;
   --ui-surface-highest: #2a2f3e;
@@ -125,8 +135,11 @@
   :root:not([data-theme="light"]) {
     color-scheme: dark;
     --ui-bg: #101218;
+    --ui-bg-solid: #101218;
     --ui-surface: #14161d;
+    --ui-surface-solid: #14161d;
     --ui-surface-low: #191c25;
+    --ui-surface-low-solid: #191c25;
     --ui-surface-container: #101218;
     --ui-surface-high: #212532;
     --ui-surface-highest: #2a2f3e;
@@ -177,6 +190,11 @@ body {
   font-size: var(--ui-text-md);
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
+}
+
+:root[data-surface-material="translucent"],
+:root[data-surface-material="translucent"] body {
+  background: transparent !important;
 }
 
 .ns-mono {

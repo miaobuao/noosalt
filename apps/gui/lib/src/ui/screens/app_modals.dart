@@ -14,6 +14,7 @@ export 'modals/app_picker_modals.dart'
         OpenWithChoiceResult,
         SaveAsResult,
         showOpenWithChooserModal,
-        showSaveAsModal;
+        showSaveAsModal,
+        showSetWallpaperConfirmModal;
 export 'modals/invite_modals.dart'
     show TrustedInviteResult, showTrustedInviteModal;

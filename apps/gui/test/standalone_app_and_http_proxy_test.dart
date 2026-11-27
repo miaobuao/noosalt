@@ -86,6 +86,12 @@ class _NoopUiDelegate implements HostUiDelegate {
   }) async => null;
 
   @override
+  Future<bool> showSetWallpaperConfirm({
+    required String appName,
+    required WallpaperSourceInfoDto source,
+  }) async => false;
+
+  @override
   Future<void> openSecurityAction(String action, {String? spaceHex}) async {}
 }
 
@@ -144,6 +150,12 @@ class _StandaloneTestGateway implements ClientGateway {
   }
 
   @override
+  Future<WallpaperInfoDto?> hostGetWallpaperInfo({
+    required BigInt nodeId,
+    required BigInt callerPid,
+  }) async => null;
+
+  @override
   Future<AccountsWorkspaceDto> openAccountsWorkspace({
     required String rootDir,
     String? keyFile,
@@ -170,6 +182,12 @@ class _StandaloneTestGateway implements ClientGateway {
       locale: ClientLocaleDto.system,
       uiScaleMode: ClientUiScaleModeDto.auto,
       uiScalePct: 100,
+      dockOpacityPct: 84,
+      dockBlurPx: 20,
+      windowOpacityPct: 100,
+      windowBlurPx: 20,
+      wallpaperFit: WallpaperFitDto.cover,
+      wallpaperDimPct: 0,
     ),
   );
 

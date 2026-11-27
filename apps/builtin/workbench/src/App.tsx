@@ -3,15 +3,18 @@ import {
   CONTRACT_SURFACE_WORKBENCH,
   getNoosalt,
   isNoosaltError,
+  resolveWallpaperMedia,
   type CompositorEvent,
   type CompositorFrameCommit,
   type CompositorViewportInfo,
   type FocusIntent,
   type HostSecurityAction,
+  type HostWallpaperFit,
   type InstanceRecord,
   type InstanceWmEvent,
   type OverlaySession,
   type PackageSummary,
+  type ResolvedWallpaperMedia,
   type SpaceStatusSummary,
   type SurfaceFrameSpec,
 } from "@noosalt/sdk";
@@ -20,8 +23,10 @@ import { AppDock } from "./components/AppDock";
 import { AppDrawer } from "./components/AppDrawer";
 import { PinnedPane } from "./components/PinnedPane";
 import { QuickSwitcher } from "./components/QuickSwitcher";
-import { WorkspaceCanvas } from "./components/WorkspaceCanvas";
+import { WallpaperLayer } from "./components/WallpaperLayer";
+import { WorkspaceCanvas, type DragPreviewTarget } from "./components/WorkspaceCanvas";
 import {
+  DROP_PLACEHOLDER_SURFACE_ID,
   closeSurface,
   compactPopBack,
   createEmptySpaceState,
@@ -30,12 +35,12 @@ import {
   moveSurfaceToDropZone,
   openInActiveLeaf,
   planOpen,
+  previewMoveSurfaceToDropZone,
   projectDesktopLayout,
   setSplitRatio,
 } from "./layout/bspTree";
 import { resolveInstanceTitle } from "./layout/instanceTitle";
 import {
-  clampPinnedPaneWidth,
   createEmptyPinnedPane,
   focusPinnedSurface,
   isSurfacePinned,
@@ -70,14 +75,16 @@ import {
   type DockPinSpec,
   type WorkbenchPrefsDocument,
 } from "./storage/workbenchPrefs";
+import {
+  buildPersistedSession,
+  collectReferencedSurfaceIds,
+  parsePersistedSession,
+  remapPersistedSession,
+  type PersistedWorkbenchSession,
+} from "./storage/workbenchSession";
 
 const LAYOUT_STORE_PATH = "/var/workbench-layout.json";
 const GLOBAL_WORKSPACE_ID = "global";
-
-interface PersistedWorkbenchLayout {
-  pinnedPane: GlobalPinnedPaneState;
-  workspace: SpaceWorkspaceState;
-}
 
 function defaultViewport(): CompositorViewportInfo {
   const width = typeof window !== "undefined" ? window.innerWidth : 1280;
@@ -138,10 +145,18 @@ export default function App() {
   const [dockMenuOpen, setDockMenuOpen] = createSignal(false);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = createSignal(false);
   const [dragActive, setDragActive] = createSignal(false);
+  const [dragPreview, setDragPreview] = createSignal<DragPreviewTarget | null>(null);
   const [activeTarget, setActiveTarget] = createSignal<SurfaceId | "workbench" | "host" | null>(
     "workbench",
   );
   const [netRect, setNetRect] = createSignal<Rect>({ x: 0, y: 0, width: 1024, height: 720 });
+  const [wallpaperMedia, setWallpaperMedia] = createSignal<ResolvedWallpaperMedia | null>(null);
+  const [visibleSurfaceRects, setVisibleSurfaceRects] = createSignal<Rect[]>([]);
+  const [sdkReady, setSdkReady] = createSignal(false);
+
+  let wallpaperAbort: AbortController | null = null;
+  let wallpaperLoadSeq = 0;
+  let loadedWallpaperRevision: number | null = null;
 
   let wmSeqWatermark = 0;
   let frameRevision = 0;
@@ -152,6 +167,7 @@ export default function App() {
   let pendingActiveWindowInst: InstanceRecord | null | undefined = undefined;
   let commitRaf: number | null = null;
   let persistTimer: number | null = null;
+  let restoringSession = false;
   let prefsWriteQueue: Promise<void> = Promise.resolve();
   let workspaceCanvasEl: HTMLDivElement | undefined;
   let pinnedContainerEl: HTMLElement | undefined;
@@ -223,20 +239,47 @@ export default function App() {
     return null;
   });
 
+  const displayWorkspace = createMemo<SpaceWorkspaceState>(() => {
+    const base = workspace();
+    const dp = dragPreview();
+    if (!dp || compact()) return base;
+    return (
+      previewMoveSurfaceToDropZone(
+        base,
+        dp.surfaceId,
+        dp.targetLeafId,
+        dp.zone,
+        netRect(),
+      ) ?? base
+    );
+  });
+
+  function persistSessionNow(): void {
+    if (restoringSession) return;
+    if (persistTimer !== null) {
+      window.clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    const payload = buildPersistedSession(
+      workspace(),
+      pinnedPane(),
+      instancesBySurface(),
+      activeSurfaceId(),
+    );
+    api.vfs
+      .writeText(LAYOUT_STORE_PATH, JSON.stringify(payload))
+      .catch(() => {});
+  }
+
   function schedulePersist(): void {
+    if (restoringSession) return;
     if (persistTimer !== null) {
       window.clearTimeout(persistTimer);
     }
     persistTimer = window.setTimeout(() => {
       persistTimer = null;
-      const payload: PersistedWorkbenchLayout = {
-        pinnedPane: pinnedPane(),
-        workspace: workspace(),
-      };
-      api.vfs
-        .writeText(LAYOUT_STORE_PATH, JSON.stringify(payload))
-        .catch(() => {});
-    }, 300);
+      persistSessionNow();
+    }, 250);
   }
 
   function updateWorkspace(
@@ -345,11 +388,12 @@ export default function App() {
         }
       }
     } else {
-      const ws = workspace();
+      const ws = displayWorkspace();
       const proj = projectDesktopLayout(ws, netRect());
       let z = 10;
       for (const item of proj.visibleLeaves) {
         const sid = item.leaf.activeTab;
+        if (sid === DROP_PLACEHOLDER_SURFACE_ID) continue;
         const el = resolveSlotElement(sid);
         if (!el) continue;
         const r = el.getBoundingClientRect();
@@ -447,6 +491,10 @@ export default function App() {
       focusIntent: intent,
       surfaces,
     };
+    const nextVisibleRects = surfaces
+      .filter((s) => s.visible && s.rect.width > 0 && s.rect.height > 0)
+      .map((s) => s.rect);
+    setVisibleSurfaceRects(nextVisibleRects);
 
     let resolvedActiveTarget: SurfaceId | "workbench" | "host" | null = null;
     try {
@@ -723,6 +771,7 @@ export default function App() {
     wmSeqWatermark = ev.seq;
 
     if (ev.kind === "instance_created" || ev.kind === "instance_updated") {
+      if (restoringSession) return;
       applyInstanceUpsert(ev.instance, ev.grantId, ev.controlEpoch);
     } else if (ev.kind === "instance_state_changed") {
       setInstancesById((prev) => {
@@ -1056,7 +1105,15 @@ export default function App() {
         setQuickSwitcherOpen((prev) => !prev);
       }
     };
+    const onPageHide = () => {
+      persistSessionNow();
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) persistSessionNow();
+    };
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("pagehide", onPageHide);
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     resizeObserver = new ResizeObserver(() => {
       measureCanvasRect();
@@ -1071,46 +1128,31 @@ export default function App() {
       offSpaceChange();
       offPkgs();
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("pagehide", onPageHide);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       resizeObserver?.disconnect();
+      wallpaperAbort?.abort();
+      wallpaperMedia()?.revoke();
       if (commitRaf !== null) window.cancelAnimationFrame(commitRaf);
       if (persistTimer !== null) window.clearTimeout(persistTimer);
     });
 
     await api.ready();
-
-    try {
-      const raw = await api.vfs.readText(LAYOUT_STORE_PATH);
-      const parsed = JSON.parse(raw) as Partial<PersistedWorkbenchLayout>;
-      if (parsed && typeof parsed === "object") {
-        if (parsed.pinnedPane && typeof parsed.pinnedPane === "object") {
-          setPinnedPane({
-            open: Boolean(parsed.pinnedPane.open),
-            widthPx: clampPinnedPaneWidth(
-              Number(parsed.pinnedPane.widthPx ?? 360),
-              viewport().width,
-            ),
-            tabs: Array.isArray(parsed.pinnedPane.tabs)
-              ? parsed.pinnedPane.tabs.filter((x): x is string => typeof x === "string")
-              : [],
-            activeTab:
-              typeof parsed.pinnedPane.activeTab === "string"
-                ? parsed.pinnedPane.activeTab
-                : null,
-          });
-        }
-        if (parsed.workspace && typeof parsed.workspace === "object") {
-          setWorkspace(parsed.workspace);
-        }
-      }
-    } catch {
-      // Fresh workbench layout on first boot.
-    }
+    setSdkReady(true);
 
     try {
       const vp = await api.compositor.getViewport();
       setViewport(vp);
     } catch {
       // Keep window-measured viewport fallback.
+    }
+
+    let persisted: PersistedWorkbenchSession | null = null;
+    try {
+      const raw = await api.vfs.readText(LAYOUT_STORE_PATH);
+      persisted = parsePersistedSession(JSON.parse(raw), viewport().width);
+    } catch {
+      // Fresh workbench layout on first boot.
     }
 
     await api.compositor
@@ -1127,43 +1169,130 @@ export default function App() {
     try {
       const snap = await api.wm.snapshot();
       wmSeqWatermark = snap.wmSeq;
-      const map = new Map<string, InstanceRecord>();
-      const liveSurfaceIds = new Set<SurfaceId>();
-      for (const inst of snap.instances) {
-        map.set(inst.instanceId, inst);
-        liveSurfaceIds.add(inst.surfaceId);
-      }
-      setInstancesById(map);
-      setPinnedPane((prev) => prunePinnedPane(prev, liveSurfaceIds));
-      setWorkspace((prev) => {
-        let cleaned = prev;
-        const visited = new Set<SurfaceId>();
-        const stack: Array<SpaceWorkspaceState["root"]> = [prev.root];
-        while (stack.length > 0) {
-          const node = stack.pop();
-          if (!node) continue;
-          if (node.kind === "leaf") {
-            for (const t of node.tabs) visited.add(t);
-          } else {
-            stack.push(node.first, node.second);
-          }
-        }
-        for (const e of prev.navStack) visited.add(e.surfaceId);
-        for (const sid of visited) {
-          if (!liveSurfaceIds.has(sid) || isSurfacePinned(pinnedPane(), sid)) {
-            cleaned = closeSurface(cleaned, sid, compact()).state;
-          }
-        }
-        return cleaned;
-      });
-      for (const inst of snap.instances) {
-        if (inst.role !== "window") continue;
-        if (isSurfacePinned(pinnedPane(), inst.surfaceId)) continue;
-        updateWorkspace((ws) =>
-          findLeafContainingSurface(ws.root, inst.surfaceId)
-            ? ws
-            : openInActiveLeaf(ws, inst.surfaceId),
+      const liveWindows = snap.instances.filter((inst) => inst.role === "window");
+
+      if (liveWindows.length === 0 && persisted) {
+        const referenced = collectReferencedSurfaceIds(
+          persisted.workspace,
+          persisted.pinnedPane,
         );
+        const toRestore = referenced.filter((sid) => Boolean(persisted!.windows[sid]));
+        if (toRestore.length > 0) {
+          restoringSession = true;
+          try {
+            const surfaceRemap = new Map<SurfaceId, SurfaceId>();
+            const launchedById = new Map<string, InstanceRecord>();
+            const currentSpaces = spacesByHex();
+            const fallbackHomeHex = personalSpaceHex();
+            for (const oldSid of toRestore) {
+              const desc = persisted.windows[oldSid];
+              if (!desc) continue;
+              if (desc.domainKind === "space") {
+                if (!currentSpaces.has(desc.domainId.toLowerCase())) continue;
+              }
+              const domainHex =
+                desc.domainKind === "space" ? desc.domainId : fallbackHomeHex;
+              if (!domainHex) continue;
+              try {
+                const res = await api.wm.launch({
+                  appId: desc.appId,
+                  domainHex,
+                  ...(desc.sourceSpaceHex ? { sourceSpaceHex: desc.sourceSpaceHex } : {}),
+                  focus: false,
+                });
+                surfaceRemap.set(oldSid, res.instance.surfaceId);
+                launchedById.set(res.instance.instanceId, res.instance);
+              } catch {
+                // Skip unavailable or uninstalled app during session restore.
+              }
+            }
+            const postSnap = await api.wm.snapshot();
+            wmSeqWatermark = postSnap.wmSeq;
+            const restoredMap = new Map<string, InstanceRecord>(launchedById);
+            for (const inst of postSnap.instances) {
+              const existing = restoredMap.get(inst.instanceId);
+              restoredMap.set(
+                inst.instanceId,
+                existing
+                  ? {
+                      ...existing,
+                      lifecycle: inst.lifecycle,
+                      activeTarget: inst.activeTarget ?? existing.activeTarget,
+                    }
+                  : inst,
+              );
+            }
+            setInstancesById(restoredMap);
+            const remapped = remapPersistedSession(
+              persisted,
+              surfaceRemap,
+              compact(),
+            );
+            setPinnedPane(remapped.pinnedPane);
+            setWorkspace(remapped.workspace);
+            const focusSid = remapped.activeSurfaceId;
+            if (focusSid) {
+              const focusInst = Array.from(restoredMap.values()).find(
+                (i) => i.surfaceId === focusSid,
+              );
+              if (focusInst) {
+                syncActiveWindow(focusInst);
+                pendingFocusIntent = {
+                  kind: "activate",
+                  target: focusSid,
+                  grantId: "",
+                  controlEpoch: viewport().controlEpoch,
+                };
+              }
+            }
+          } finally {
+            restoringSession = false;
+          }
+          persistSessionNow();
+        }
+      } else {
+        if (persisted) {
+          setPinnedPane(persisted.pinnedPane);
+          setWorkspace(persisted.workspace);
+        }
+        const map = new Map<string, InstanceRecord>();
+        const liveSurfaceIds = new Set<SurfaceId>();
+        for (const inst of snap.instances) {
+          map.set(inst.instanceId, inst);
+          liveSurfaceIds.add(inst.surfaceId);
+        }
+        setInstancesById(map);
+        setPinnedPane((prev) => prunePinnedPane(prev, liveSurfaceIds));
+        setWorkspace((prev) => {
+          let cleaned = prev;
+          const visited = new Set<SurfaceId>();
+          const stack: Array<SpaceWorkspaceState["root"]> = [prev.root];
+          while (stack.length > 0) {
+            const node = stack.pop();
+            if (!node) continue;
+            if (node.kind === "leaf") {
+              for (const t of node.tabs) visited.add(t);
+            } else {
+              stack.push(node.first, node.second);
+            }
+          }
+          for (const e of prev.navStack) visited.add(e.surfaceId);
+          for (const sid of visited) {
+            if (!liveSurfaceIds.has(sid) || isSurfacePinned(pinnedPane(), sid)) {
+              cleaned = closeSurface(cleaned, sid, compact()).state;
+            }
+          }
+          return cleaned;
+        });
+        for (const inst of snap.instances) {
+          if (inst.role !== "window") continue;
+          if (isSurfacePinned(pinnedPane(), inst.surfaceId)) continue;
+          updateWorkspace((ws) =>
+            findLeafContainingSurface(ws.root, inst.surfaceId)
+              ? ws
+              : openInActiveLeaf(ws, inst.surfaceId),
+          );
+        }
       }
     } catch {
       // Empty initial snapshot.
@@ -1172,12 +1301,94 @@ export default function App() {
     scheduleFrameCommit();
   });
 
+  createEffect(() => {
+    if (!sdkReady()) return;
+    const meta = env().wallpaper;
+    const rev = meta ? meta.revision : null;
+    if (rev === loadedWallpaperRevision && (rev === null || wallpaperMedia() !== null)) {
+      return;
+    }
+    wallpaperAbort?.abort();
+    const ac = new AbortController();
+    wallpaperAbort = ac;
+    const seq = ++wallpaperLoadSeq;
+
+    if (rev === null) {
+      loadedWallpaperRevision = null;
+      setWallpaperMedia((prev) => {
+        prev?.revoke();
+        return null;
+      });
+      return;
+    }
+
+    void resolveWallpaperMedia(api, { signal: ac.signal })
+      .then((resolved) => {
+        if (seq !== wallpaperLoadSeq || ac.signal.aborted) {
+          resolved?.revoke();
+          return;
+        }
+        loadedWallpaperRevision = resolved?.info.revision ?? null;
+        setWallpaperMedia((prev) => {
+          prev?.revoke();
+          return resolved;
+        });
+      })
+      .catch(() => {
+        // Keep current wallpaper on transient read failure.
+      });
+  });
+
   const showMobileHome = createMemo(
     () => compact() && compactActiveSurfaceId() === null,
   );
+  const hasWallpaper = createMemo(() => wallpaperMedia() !== null);
+  const wallpaperFit = createMemo<HostWallpaperFit>(
+    () => (env().wallpaperFit as HostWallpaperFit | undefined) ?? "cover",
+  );
+  const wallpaperDimPct = createMemo(() => env().wallpaperDimPct ?? 0);
+  const windowOpacityPct = createMemo(() => env().windowOpacityPct ?? 100);
+  const windowBlurPx = createMemo(() => env().windowBlurPx ?? 20);
+  const dockOpacityPct = createMemo(() => env().dockOpacityPct ?? 84);
+  const windowFrosted = createMemo(
+    () => windowOpacityPct() < 100 && windowBlurPx() > 0,
+  );
+  const overlayActive = createMemo(
+    () => quickSwitcherOpen() || appDrawerOpen() || dockMenuOpen() || dragActive(),
+  );
+  const wallpaperBlurRects = createMemo(() =>
+    windowFrosted() && !overlayActive() ? visibleSurfaceRects() : [],
+  );
+  const wallpaperCutoutRects = createMemo(() =>
+    overlayActive() ? visibleSurfaceRects() : [],
+  );
+  const wallpaperOccluded = createMemo(
+    () =>
+      windowOpacityPct() >= 100 &&
+      (compact() || dockOpacityPct() >= 100) &&
+      visibleSurfaceRects().length > 0 &&
+      !overlayActive() &&
+      !showMobileHome(),
+  );
 
   return (
-    <div data-testid="workbench-root" class="wb-shell">
+    <div
+      data-testid="workbench-root"
+      data-has-wallpaper={hasWallpaper() ? "true" : "false"}
+      data-window-frosted={windowFrosted() ? "true" : "false"}
+      data-overlay-active={overlayActive() ? "true" : "false"}
+      class="wb-shell"
+    >
+      <WallpaperLayer
+        media={wallpaperMedia()}
+        fit={wallpaperFit()}
+        dimPct={wallpaperDimPct()}
+        occluded={wallpaperOccluded()}
+        blurRects={wallpaperBlurRects()}
+        cutoutRects={wallpaperCutoutRects()}
+        viewportWidth={viewport().width}
+        viewportHeight={viewport().height}
+      />
       <Show when={!compact()}>
         <AppDock
           dict={dict()}
@@ -1224,7 +1435,11 @@ export default function App() {
               setAppDrawerOpen(false);
             }
             setDockMenuOpen(open);
-            scheduleFrameCommit();
+            if (open) {
+              flushFrameCommitSoon();
+            } else {
+              scheduleFrameCommit();
+            }
           }}
           onHostAction={handleHostAction}
         />
@@ -1256,7 +1471,9 @@ export default function App() {
         <WorkspaceCanvas
           dict={dict()}
           hasSpaces={spaces().length > 0}
+          hasWallpaper={hasWallpaper()}
           workspace={workspace()}
+          previewWorkspace={displayWorkspace() !== workspace() ? displayWorkspace() : null}
           spacesByHex={spacesByHex()}
           instancesBySurface={instancesBySurface()}
           activeSurfaceId={activeSurfaceId()}
@@ -1274,9 +1491,18 @@ export default function App() {
           onCompactBack={() => updateWorkspace((ws) => compactPopBack(ws))}
           onSetSplitRatio={handleSetSplitRatio}
           onMoveSurfaceToDropZone={handleMoveSurfaceToDropZone}
+          onDragPreviewChange={(preview) => {
+            setDragPreview(preview);
+            scheduleFrameCommit();
+          }}
           onDragSessionChange={(active) => {
             setDragActive(active);
-            scheduleFrameCommit();
+            if (!active) setDragPreview(null);
+            if (active) {
+              flushFrameCommitSoon();
+            } else {
+              scheduleFrameCommit();
+            }
           }}
           onWorkspaceCanvasRef={(el) => {
             workspaceCanvasEl = el;

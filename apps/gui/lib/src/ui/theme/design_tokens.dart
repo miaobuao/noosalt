@@ -9,6 +9,18 @@ import 'app_theme.dart';
 const int kMinUiScalePct = 75;
 const int kMaxUiScalePct = 160;
 const int kDefaultUiScalePct = 100;
+const int kMinDockOpacityPct = 0;
+const int kMaxDockOpacityPct = 100;
+const int kDefaultDockOpacityPct = 84;
+const int kMaxDockBlurPx = 40;
+const int kDefaultDockBlurPx = 20;
+const int kMinWindowOpacityPct = 20;
+const int kMaxWindowOpacityPct = 100;
+const int kDefaultWindowOpacityPct = 100;
+const int kMaxWindowBlurPx = 40;
+const int kDefaultWindowBlurPx = 20;
+const int kMaxWallpaperDimPct = 60;
+const int kDefaultWallpaperDimPct = 0;
 const double kAdaptiveBaseWidth = 1600.0;
 const double kAdaptiveBaseHeight = 960.0;
 const double kMaxAdaptiveUiScale = 1.45;
@@ -84,9 +96,30 @@ String _scaleModeWire(ClientUiScaleModeDto mode) => switch (mode) {
   ClientUiScaleModeDto.manual => 'manual',
 };
 
+String _wallpaperFitWire(WallpaperFitDto fit) => switch (fit) {
+  WallpaperFitDto.cover => 'cover',
+  WallpaperFitDto.contain => 'contain',
+  WallpaperFitDto.center => 'center',
+};
+
+Map<String, Object?>? wallpaperInfoToWireMap(WallpaperInfoDto? info) {
+  if (info == null) return null;
+  return <String, Object?>{
+    'revision': info.revision.toInt(),
+    'fileName': info.fileName,
+    'mime': info.mime,
+    'kind': info.kind == WallpaperMediaKindDto.video ? 'video' : 'image',
+    'sizeBytes': info.sizeBytes.toInt(),
+  };
+}
+
 Map<String, String> buildDesignTokens(
   BuildContext context, {
   double uiScale = 1.0,
+  int dockOpacityPct = kDefaultDockOpacityPct,
+  int dockBlurPx = kDefaultDockBlurPx,
+  int windowOpacityPct = kDefaultWindowOpacityPct,
+  int windowBlurPx = kDefaultWindowBlurPx,
 }) {
   final theme = Theme.of(context);
   final cs = theme.colorScheme;
@@ -95,17 +128,47 @@ Map<String, String> buildDesignTokens(
   final clampedScale = uiScale.isFinite
       ? uiScale.clamp(kMinUiScalePct / 100.0, kMaxUiScalePct / 100.0)
       : 1.0;
+  final clampedDockOpacity =
+      dockOpacityPct.clamp(kMinDockOpacityPct, kMaxDockOpacityPct);
+  final clampedDockBlur = dockBlurPx.clamp(0, kMaxDockBlurPx);
+  final clampedWinOpacity =
+      windowOpacityPct.clamp(kMinWindowOpacityPct, kMaxWindowOpacityPct);
+  final clampedWinBlur = windowBlurPx.clamp(0, kMaxWindowBlurPx);
+  final isTranslucent = clampedWinOpacity < 100;
+  final winAlpha = clampedWinOpacity / 100.0;
+
+  String surfaceColor(Color base, {double alphaBoost = 0.0}) {
+    if (!isTranslucent) return _colorToCss(base);
+    return _rgbaToCss(base, (winAlpha + alphaBoost).clamp(0.0, 1.0));
+  }
+
+  final recessedColor =
+      isDark ? const Color(0xFF0F1016) : const Color(0xFFF1F2F7);
+  final elevatedColor =
+      isDark ? const Color(0xFF1E202B) : const Color(0xFFFFFFFF);
+  final floatingColor =
+      isDark ? const Color(0xFF242736) : const Color(0xFFFFFFFF);
 
   return <String, String>{
-    '--ui-bg': _colorToCss(cs.surfaceContainer),
-    '--ui-surface': _colorToCss(cs.surface),
-    '--ui-surface-low': _colorToCss(cs.surfaceContainerLow),
-    '--ui-surface-container': _colorToCss(cs.surfaceContainer),
-    '--ui-surface-high': _colorToCss(cs.surfaceContainerHigh),
-    '--ui-surface-highest': _colorToCss(cs.surfaceContainerHighest),
-    '--ui-surface-recessed': isDark ? '#0f1016' : '#f1f2f7',
-    '--ui-surface-elevated': isDark ? '#1e202b' : '#ffffff',
-    '--ui-surface-floating': isDark ? '#242736' : '#ffffff',
+    '--ui-bg': surfaceColor(cs.surfaceContainer),
+    '--ui-bg-solid': _colorToCss(cs.surfaceContainer),
+    '--ui-surface': surfaceColor(cs.surface),
+    '--ui-surface-solid': _colorToCss(cs.surface),
+    '--ui-surface-low': surfaceColor(cs.surfaceContainerLow),
+    '--ui-surface-low-solid': _colorToCss(cs.surfaceContainerLow),
+    '--ui-surface-container': surfaceColor(cs.surfaceContainer),
+    '--ui-surface-high': surfaceColor(cs.surfaceContainerHigh, alphaBoost: 0.06),
+    '--ui-surface-highest': surfaceColor(
+      cs.surfaceContainerHighest,
+      alphaBoost: 0.10,
+    ),
+    '--ui-surface-recessed': surfaceColor(recessedColor),
+    '--ui-surface-elevated': surfaceColor(elevatedColor, alphaBoost: 0.14),
+    '--ui-surface-floating': surfaceColor(floatingColor, alphaBoost: 0.16),
+    '--ui-dock-opacity': (clampedDockOpacity / 100.0).toStringAsFixed(2),
+    '--ui-dock-blur': '${clampedDockBlur}px',
+    '--ui-window-opacity': winAlpha.toStringAsFixed(2),
+    '--ui-window-blur': '${clampedWinBlur}px',
     '--ui-highlight-top': isDark
         ? 'inset 0 1px 0 rgba(255, 255, 255, 0.08)'
         : 'inset 0 1px 0 rgba(255, 255, 255, 0.92)',
@@ -228,6 +291,13 @@ Map<String, Object?> buildStandaloneAppEnv(
   ClientUiScaleModeDto uiScaleMode = ClientUiScaleModeDto.auto,
   int uiScalePct = kDefaultUiScalePct,
   double? effectiveUiScale,
+  int dockOpacityPct = kDefaultDockOpacityPct,
+  int dockBlurPx = kDefaultDockBlurPx,
+  int windowOpacityPct = kDefaultWindowOpacityPct,
+  int windowBlurPx = kDefaultWindowBlurPx,
+  WallpaperFitDto wallpaperFit = WallpaperFitDto.cover,
+  int wallpaperDimPct = kDefaultWallpaperDimPct,
+  WallpaperInfoDto? wallpaper,
 }) {
   final theme = Theme.of(context);
   final locale = Localizations.localeOf(context).languageCode;
@@ -259,6 +329,16 @@ Map<String, Object?> buildStandaloneAppEnv(
     'uiScale': scale,
     'uiScaleMode': _scaleModeWire(uiScaleMode),
     'uiScalePct': uiScalePct.clamp(kMinUiScalePct, kMaxUiScalePct),
+    'dockOpacityPct': dockOpacityPct.clamp(kMinDockOpacityPct, kMaxDockOpacityPct),
+    'dockBlurPx': dockBlurPx.clamp(0, kMaxDockBlurPx),
+    'windowOpacityPct': windowOpacityPct.clamp(
+      kMinWindowOpacityPct,
+      kMaxWindowOpacityPct,
+    ),
+    'windowBlurPx': windowBlurPx.clamp(0, kMaxWindowBlurPx),
+    'wallpaperFit': _wallpaperFitWire(wallpaperFit),
+    'wallpaperDimPct': wallpaperDimPct.clamp(0, kMaxWallpaperDimPct),
+    'wallpaper': wallpaperInfoToWireMap(wallpaper),
     'viewportWidth': viewportSize.width.round(),
     'viewportHeight': viewportSize.height.round(),
     'spaceHex': activeSpace?.spaceHex ?? '',

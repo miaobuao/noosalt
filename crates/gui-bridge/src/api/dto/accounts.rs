@@ -99,6 +99,7 @@ pub struct NodeInitDto {
     pub user_hex: String,
     pub device_hex: String,
     pub endpoint_hex: String,
+    pub display_name: Option<String>,
 }
 
 impl From<model::NodeInit> for NodeInitDto {
@@ -108,6 +109,7 @@ impl From<model::NodeInit> for NodeInitDto {
             user_hex: v.user_hex,
             device_hex: v.device_hex,
             endpoint_hex: v.endpoint_hex,
+            display_name: v.display_name,
         }
     }
 }
@@ -288,12 +290,101 @@ impl From<ClientUiScaleModeDto> for model::ClientUiScaleMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WallpaperFitDto {
+    #[default]
+    Cover,
+    Contain,
+    Center,
+}
+
+impl From<model::WallpaperFit> for WallpaperFitDto {
+    fn from(v: model::WallpaperFit) -> Self {
+        match v {
+            model::WallpaperFit::Cover => Self::Cover,
+            model::WallpaperFit::Contain => Self::Contain,
+            model::WallpaperFit::Center => Self::Center,
+        }
+    }
+}
+
+impl From<WallpaperFitDto> for model::WallpaperFit {
+    fn from(v: WallpaperFitDto) -> Self {
+        match v {
+            WallpaperFitDto::Cover => Self::Cover,
+            WallpaperFitDto::Contain => Self::Contain,
+            WallpaperFitDto::Center => Self::Center,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WallpaperMediaKindDto {
+    Image,
+    Video,
+}
+
+impl From<model::WallpaperMediaKind> for WallpaperMediaKindDto {
+    fn from(v: model::WallpaperMediaKind) -> Self {
+        match v {
+            model::WallpaperMediaKind::Image => Self::Image,
+            model::WallpaperMediaKind::Video => Self::Video,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WallpaperSourceInfoDto {
+    pub file_name: String,
+    pub mime: String,
+    pub kind: WallpaperMediaKindDto,
+    pub size_bytes: u64,
+}
+
+impl From<model::WallpaperSourceInfo> for WallpaperSourceInfoDto {
+    fn from(v: model::WallpaperSourceInfo) -> Self {
+        Self {
+            file_name: v.file_name,
+            mime: v.mime,
+            kind: v.kind.into(),
+            size_bytes: v.size_bytes,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WallpaperInfoDto {
+    pub revision: u64,
+    pub file_name: String,
+    pub mime: String,
+    pub kind: WallpaperMediaKindDto,
+    pub size_bytes: u64,
+}
+
+impl From<model::WallpaperInfo> for WallpaperInfoDto {
+    fn from(v: model::WallpaperInfo) -> Self {
+        Self {
+            revision: v.revision,
+            file_name: v.file_name,
+            mime: v.mime,
+            kind: v.kind.into(),
+            size_bytes: v.size_bytes,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClientPreferencesDto {
     pub theme_mode: ClientThemeModeDto,
     pub locale: ClientLocaleDto,
     pub ui_scale_mode: ClientUiScaleModeDto,
     pub ui_scale_pct: u16,
+    pub dock_opacity_pct: u8,
+    pub dock_blur_px: u8,
+    pub window_opacity_pct: u8,
+    pub window_blur_px: u8,
+    pub wallpaper_fit: WallpaperFitDto,
+    pub wallpaper_dim_pct: u8,
 }
 
 impl Default for ClientPreferencesDto {
@@ -303,6 +394,12 @@ impl Default for ClientPreferencesDto {
             locale: ClientLocaleDto::default(),
             ui_scale_mode: ClientUiScaleModeDto::Auto,
             ui_scale_pct: model::DEFAULT_UI_SCALE_PCT,
+            dock_opacity_pct: model::DEFAULT_DOCK_OPACITY_PCT,
+            dock_blur_px: model::DEFAULT_DOCK_BLUR_PX,
+            window_opacity_pct: model::DEFAULT_WINDOW_OPACITY_PCT,
+            window_blur_px: model::DEFAULT_WINDOW_BLUR_PX,
+            wallpaper_fit: WallpaperFitDto::default(),
+            wallpaper_dim_pct: model::DEFAULT_WALLPAPER_DIM_PCT,
         }
     }
 }
@@ -314,6 +411,12 @@ impl From<model::ClientPreferences> for ClientPreferencesDto {
             locale: v.locale.into(),
             ui_scale_mode: v.ui_scale_mode.into(),
             ui_scale_pct: v.ui_scale_pct,
+            dock_opacity_pct: v.dock_opacity_pct,
+            dock_blur_px: v.dock_blur_px,
+            window_opacity_pct: v.window_opacity_pct,
+            window_blur_px: v.window_blur_px,
+            wallpaper_fit: v.wallpaper_fit.into(),
+            wallpaper_dim_pct: v.wallpaper_dim_pct,
         }
     }
 }
@@ -325,6 +428,12 @@ impl From<ClientPreferencesDto> for model::ClientPreferences {
             locale: v.locale.into(),
             ui_scale_mode: v.ui_scale_mode.into(),
             ui_scale_pct: v.ui_scale_pct,
+            dock_opacity_pct: v.dock_opacity_pct,
+            dock_blur_px: v.dock_blur_px,
+            window_opacity_pct: v.window_opacity_pct,
+            window_blur_px: v.window_blur_px,
+            wallpaper_fit: v.wallpaper_fit.into(),
+            wallpaper_dim_pct: v.wallpaper_dim_pct,
         }
     }
 }

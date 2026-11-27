@@ -163,12 +163,26 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
     final viewportSize = MediaQuery.sizeOf(context);
     final uiScaleMode = widget.controller.uiScaleMode;
     final uiScalePct = widget.controller.uiScalePct;
+    final dockOpacityPct = widget.controller.dockOpacityPct;
+    final dockBlurPx = widget.controller.dockBlurPx;
+    final windowOpacityPct = widget.controller.windowOpacityPct;
+    final windowBlurPx = widget.controller.windowBlurPx;
+    final wallpaperFit = widget.controller.wallpaperFit;
+    final wallpaperDimPct = widget.controller.wallpaperDimPct;
+    final wallpaper = widget.controller.wallpaperInfo;
     final effectiveUiScale = resolveEffectiveUiScale(
       mode: uiScaleMode,
       manualPct: uiScalePct,
       viewportSize: viewportSize,
     );
-    final tokens = buildDesignTokens(context, uiScale: effectiveUiScale);
+    final tokens = buildDesignTokens(
+      context,
+      uiScale: effectiveUiScale,
+      dockOpacityPct: dockOpacityPct,
+      dockBlurPx: dockBlurPx,
+      windowOpacityPct: windowOpacityPct,
+      windowBlurPx: windowBlurPx,
+    );
     final space = widget.controller.selectedSpace ??
         (widget.controller.spaces.isNotEmpty
             ? widget.controller.spaces.first
@@ -181,6 +195,13 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
       uiScaleMode: uiScaleMode,
       uiScalePct: uiScalePct,
       effectiveUiScale: effectiveUiScale,
+      dockOpacityPct: dockOpacityPct,
+      dockBlurPx: dockBlurPx,
+      windowOpacityPct: windowOpacityPct,
+      windowBlurPx: windowBlurPx,
+      wallpaperFit: wallpaperFit,
+      wallpaperDimPct: wallpaperDimPct,
+      wallpaper: wallpaper,
     );
     gw.updateDesignState(
       tokens: tokens,
@@ -385,6 +406,21 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
       port: port,
     ),
   );
+
+  @override
+  Future<bool> showSetWallpaperConfirm({
+    required String appName,
+    required WallpaperSourceInfoDto source,
+  }) async {
+    final result = await _runHostModal(
+      () => showSetWallpaperConfirmModal(
+        context,
+        appName: appName,
+        source: source,
+      ),
+    );
+    return result == true;
+  }
 
   @override
   Widget build(BuildContext context) {

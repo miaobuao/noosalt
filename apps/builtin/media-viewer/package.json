@@ -26,6 +26,9 @@
         "capabilities": [
           {
             "id": "com.noosalt.intent@1:save_as"
+          },
+          {
+            "id": "com.noosalt.intent@1:set_wallpaper"
           }
         ],
         "triggers": [

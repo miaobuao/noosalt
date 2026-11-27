@@ -2,6 +2,7 @@ import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from
 import { noosalt, type OpenTarget } from "@noosalt/sdk";
 import { useLocale } from "@noosalt/sdk-solid";
 import {
+  CheckIcon,
   ContrastIcon,
   DownloadIcon,
   EmptyState,
@@ -128,6 +129,9 @@ export function App() {
     height?: number;
     durationSec?: number;
   }>({});
+  const [wallpaperBusy, setWallpaperBusy] = createSignal(false);
+  const [wallpaperApplied, setWallpaperApplied] = createSignal(false);
+  let wallpaperAppliedTimer: number | null = null;
 
   const activeMotionUrl = createMemo(() => {
     const s = state();
@@ -188,6 +192,29 @@ export function App() {
     if (!t || !activeMotionBytes) return;
     const outName = suggestMotionVideoFileName(t.name);
     await noosalt.sys.saveAs(outName, { bytes: activeMotionBytes }).catch(() => {});
+  }
+
+  async function setCurrentAsWallpaper() {
+    const t = target();
+    if (!t || wallpaperBusy()) return;
+    setWallpaperBusy(true);
+    try {
+      const res = await noosalt.sys.setWallpaper(t.path);
+      if (res.status === "applied") {
+        setWallpaperApplied(true);
+        if (wallpaperAppliedTimer !== null) {
+          window.clearTimeout(wallpaperAppliedTimer);
+        }
+        wallpaperAppliedTimer = window.setTimeout(() => {
+          setWallpaperApplied(false);
+          wallpaperAppliedTimer = null;
+        }, 2000);
+      }
+    } catch {
+      // Host modal handles rejections cleanly.
+    } finally {
+      setWallpaperBusy(false);
+    }
   }
 
   async function loadTarget(nextTarget: OpenTarget) {
@@ -340,6 +367,9 @@ export function App() {
     onCleanup(() => {
       window.removeEventListener("keydown", onKeyDown);
       offTarget();
+      if (wallpaperAppliedTimer !== null) {
+        window.clearTimeout(wallpaperAppliedTimer);
+      }
       loadAbort?.abort();
       revokeActiveMedia();
     });
@@ -582,6 +612,28 @@ export function App() {
 
           <Show when={target()}>
             <div class="mv-group">
+              <Show when={state().kind === "image" || state().kind === "video"}>
+                <button
+                  type="button"
+                  class={`mv-btn${wallpaperApplied() ? " active" : ""}`}
+                  title={
+                    wallpaperApplied() ? dict().wallpaperApplied : dict().setAsWallpaper
+                  }
+                  aria-label={dict().setAsWallpaper}
+                  disabled={wallpaperBusy()}
+                  data-testid="mv-set-wallpaper"
+                  onClick={() => {
+                    setCurrentAsWallpaper().catch(() => {});
+                  }}
+                >
+                  <Show when={wallpaperApplied()} fallback={<ImageIcon size={14} />}>
+                    <CheckIcon size={14} />
+                  </Show>
+                  <span class="mv-wallpaper-label">
+                    {wallpaperApplied() ? dict().wallpaperApplied : dict().setAsWallpaper}
+                  </span>
+                </button>
+              </Show>
               <Show when={inspectorMeta()}>
                 <button
                   type="button"
@@ -610,7 +662,7 @@ export function App() {
               </button>
             </div>
           </Show>
-          </div>
+        </div>
         </header>
       </Show>
 
