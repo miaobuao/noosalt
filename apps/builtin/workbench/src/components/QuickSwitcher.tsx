@@ -8,7 +8,20 @@ import {
 } from "@spacekernel/sdk";
 import { useLocale } from "@spacekernel/sdk-solid";
 import { AppIcon, SearchIcon, matchFuzzyFields, cn } from "@spacekernel/ui";
+import type { Rect } from "../layout/types";
 import type { WorkbenchDict } from "../locales";
+
+function rectFromEl(el: Element | null | undefined): Rect | undefined {
+  if (!el) return undefined;
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return undefined;
+  return {
+    x: Math.round(r.left),
+    y: Math.round(r.top),
+    width: Math.round(r.width),
+    height: Math.round(r.height),
+  };
+}
 
 export interface QuickSwitcherProps {
   open: boolean;
@@ -17,8 +30,8 @@ export interface QuickSwitcherProps {
   globalApps: PackageSummary[];
   spaceAppsByDomain: Record<string, PackageSummary[]>;
   instances: InstanceRecord[];
-  onLaunchApp: (appId: string, spaceHex: string | null) => void;
-  onFocusInstance: (inst: InstanceRecord) => void;
+  onLaunchApp: (appId: string, spaceHex: string | null, originRect?: Rect) => void;
+  onFocusInstance: (inst: InstanceRecord, originRect?: Rect) => void;
   onClose: () => void;
 }
 
@@ -150,11 +163,11 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
       .map((entry) => entry.item);
   });
 
-  function activate(item: SwitcherItem) {
+  function activate(item: SwitcherItem, originRect?: Rect) {
     if (item.kind === "app") {
-      props.onLaunchApp(item.appId, item.spaceHex);
+      props.onLaunchApp(item.appId, item.spaceHex, originRect);
     } else {
-      props.onFocusInstance(item.instance);
+      props.onFocusInstance(item.instance, originRect);
     }
     props.onClose();
   }
@@ -186,7 +199,10 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
             } else if (e.key === "Enter") {
               e.preventDefault();
               const chosen = list[selectedIndex()];
-              if (chosen) activate(chosen);
+              if (chosen) {
+                const selectedEl = e.currentTarget.querySelector("[data-qs-selected='true']");
+                activate(chosen, rectFromEl(selectedEl));
+              }
             }
           }}
         >
@@ -220,6 +236,7 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
                 {(item, idx) => (
                   <button
                     type="button"
+                    data-qs-selected={idx() === selectedIndex() ? "true" : "false"}
                     class={cn(
                       "flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-sm transition-colors",
                       idx() === selectedIndex()
@@ -227,7 +244,7 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
                         : "text-[var(--ui-ink)] hover:bg-[var(--ui-surface-high)]",
                     )}
                     onMouseEnter={() => setSelectedIndex(idx())}
-                    onClick={() => activate(item)}
+                    onClick={(e) => activate(item, rectFromEl(e.currentTarget))}
                   >
                     <span class="flex min-w-0 items-center gap-2.5">
                       <AppIcon

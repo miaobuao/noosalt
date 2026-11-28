@@ -21,9 +21,22 @@ import {
   cn,
   matchFuzzyFields,
 } from "@spacekernel/ui";
+import type { Rect } from "../layout/types";
 import type { WorkbenchDict } from "../locales";
 import { dockPinKey, type DockPinSpec } from "../storage/workbenchPrefs";
 import { resolveInstanceTitle } from "../layout/instanceTitle";
+
+function rectFromEl(el: Element | null | undefined): Rect | undefined {
+  if (!el) return undefined;
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return undefined;
+  return {
+    x: Math.round(r.left),
+    y: Math.round(r.top),
+    width: Math.round(r.width),
+    height: Math.round(r.height),
+  };
+}
 
 export interface AppDrawerProps {
   mode: "overlay" | "mobile";
@@ -38,12 +51,12 @@ export interface AppDrawerProps {
   onLaunchApp: (
     appId: string,
     spaceHex: string | null,
-    opts?: { split?: boolean; pin?: boolean },
+    opts?: { split?: boolean; pin?: boolean; originRect?: Rect },
   ) => void;
   onToggleDockPin: (pin: DockPinSpec) => void;
   onMoveSpace: (spaceHex: string, delta: -1 | 1) => void;
   onSetSpaceAlias: (spaceHex: string, alias: string | null) => void;
-  onFocusInstance?: (inst: InstanceRecord) => void;
+  onFocusInstance?: (inst: InstanceRecord, originRect?: Rect) => void;
   onCloseInstance?: (instanceId: string) => void;
   onHostAction?: (action: HostSecurityAction) => void;
   onClose?: () => void;
@@ -74,7 +87,36 @@ export function AppDrawer(props: AppDrawerProps) {
   const [collapsedSpaces, setCollapsedSpaces] = createSignal<Set<string>>(new Set());
   const [editingSpaceHex, setEditingSpaceHex] = createSignal<string | null>(null);
   const [aliasDraft, setAliasDraft] = createSignal("");
+  const [overlayMounted, setOverlayMounted] = createSignal(false);
+  const [overlayExiting, setOverlayExiting] = createSignal(false);
+  let exitTimer: number | null = null;
   let searchInputRef: HTMLInputElement | undefined;
+
+  createEffect(() => {
+    if (props.mode !== "overlay") return;
+    if (props.open) {
+      if (exitTimer !== null) {
+        window.clearTimeout(exitTimer);
+        exitTimer = null;
+      }
+      setOverlayExiting(false);
+      setOverlayMounted(true);
+    } else if (overlayMounted()) {
+      setOverlayExiting(true);
+      exitTimer = window.setTimeout(() => {
+        exitTimer = null;
+        setOverlayMounted(false);
+        setOverlayExiting(false);
+      }, 150);
+    }
+  });
+
+  onCleanup(() => {
+    if (exitTimer !== null) {
+      window.clearTimeout(exitTimer);
+      exitTimer = null;
+    }
+  });
 
   createEffect(() => {
     if (props.mode === "overlay" && props.open) {
@@ -232,8 +274,10 @@ export function AppDrawer(props: AppDrawerProps) {
           data-space-name={space?.name ?? ""}
           class="flex w-full flex-col items-center gap-1.5 rounded-2xl px-1.5 py-2.5 text-center transition-colors hover:bg-[var(--ui-surface-high)]/75 active:scale-[0.98]"
           onClick={(e) => {
+            const iconEl = e.currentTarget.querySelector("[data-origin-icon]") ?? e.currentTarget;
             props.onLaunchApp(app.appId, space?.spaceHex ?? null, {
               split: e.metaKey || e.ctrlKey,
+              originRect: rectFromEl(iconEl),
             });
             props.onClose?.();
           }}
@@ -243,7 +287,10 @@ export function AppDrawer(props: AppDrawerProps) {
             props.onToggleDockPin(pinSpec);
           }}
         >
-          <span class="relative inline-flex items-center justify-center transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)] group-hover:scale-[1.06] group-active:scale-[0.95]">
+          <span
+            data-origin-icon="true"
+            class="relative inline-flex items-center justify-center transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)] group-hover:scale-[1.06] group-active:scale-[0.95]"
+          >
             <AppIcon
               appId={app.appId}
               iconDataUrl={app.iconDataUrl}
@@ -594,7 +641,7 @@ export function AppDrawer(props: AppDrawerProps) {
   }
 
   return (
-    <Show when={props.mode === "mobile" || props.open}>
+    <Show when={props.mode === "mobile" || props.open || overlayMounted()}>
       <Show
         when={props.mode === "overlay"}
         fallback={
@@ -625,13 +672,19 @@ export function AppDrawer(props: AppDrawerProps) {
       >
         <div
           data-testid="app-drawer-overlay"
-          class="wb-overlay-backdrop !items-center !pt-0 p-4"
+          class={cn(
+            "wb-overlay-backdrop !items-center !pt-0 p-4 transition-opacity duration-150 ease-out",
+            overlayExiting() ? "pointer-events-none opacity-0" : "opacity-100",
+          )}
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) props.onClose?.();
           }}
         >
           <div
-            class="wb-surface-card ns-anim-dialog flex max-h-[min(82dvh,47.5rem)] w-[min(92vw,52.5rem)] flex-col overflow-hidden rounded-2xl border shadow-2xl"
+            class={cn(
+              "wb-surface-card ns-anim-dialog flex max-h-[min(82dvh,47.5rem)] w-[min(92vw,52.5rem)] flex-col overflow-hidden rounded-2xl border shadow-2xl transition-[transform,opacity] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]",
+              overlayExiting() ? "scale-[0.96] opacity-0" : "scale-100 opacity-100",
+            )}
           >
             <div class="flex items-center justify-between gap-2 border-b border-[var(--ui-border)] px-4 py-2.5">
               <span class="text-[0.875rem] font-semibold text-[var(--ui-ink)]">

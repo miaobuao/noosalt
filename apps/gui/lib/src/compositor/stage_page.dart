@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../host/trusted_host_gateway.dart';
+import 'stage_projection_script.dart';
 
 /// Strictly opaque Web child CSP:
 /// - `frame-src 'none'` blocks nested iframes & subframe navigations
@@ -56,12 +57,15 @@ String buildNativeStageHtml({
 (function(cfg) {
   'use strict';
   const stageRoot = document.getElementById('spacekernel-stage-root');
-  const frames = new Map(); // surfaceId -> { pid, role, iframe, loadCount, visible }
+  const frames = new Map(); // surfaceId -> { pid, role, iframe, loadCount, visible, lastRect }
   let activeSurfaceId = null;
   let currentColorScheme = '';
   let ws = null;
   let reconnectDelay = 100;
   let audioCapture = null; // { pid, stream, audioCtx, source, processor, muteGain, chunks, totalSamples, inputSampleRate, startedAtMs, timer }
+
+  $kStageProjectionEngineJs
+  const projection = createStageProjectionEngine();
 
   function encodePcm16WavBase64(chunks, totalSamples, inputRate) {
     const targetRate = 16000;
@@ -365,16 +369,34 @@ String buildNativeStageHtml({
       seen.add(sid);
       const entry = frames.get(sid);
       if (!entry) continue;
+      const wasVisible = entry.visible;
+      const prevRect = entry.lastRect;
       const visible = Boolean(spec.visible);
       const rect = spec.rect || { x: 0, y: 0, width: 0, height: 0 };
+      const originRect = projection.parseRect(spec.originRect);
       entry.visible = visible;
       if (!visible) {
+        entry.lastRect = null;
         entry.iframe.inert = true;
-        entry.iframe.style.display = 'none';
         if (document.activeElement === entry.iframe) {
           try { entry.iframe.blur(); } catch (_) {}
         }
+        if (wasVisible && prevRect) {
+          projection.playClose(sid, entry.iframe, prevRect, originRect, function() {
+            if (!entry.visible) entry.iframe.style.display = 'none';
+          });
+        } else {
+          projection.cancelPendingClose(sid);
+          entry.iframe.style.display = 'none';
+        }
       } else {
+        projection.cancelPendingClose(sid);
+        const nextRect = projection.parseRect({
+          x: Math.round(Number(rect.x || 0)),
+          y: Math.round(Number(rect.y || 0)),
+          width: Math.max(0, Math.round(Number(rect.width || 0))),
+          height: Math.max(0, Math.round(Number(rect.height || 0)))
+        });
         entry.iframe.inert = false;
         entry.iframe.style.display = 'block';
         entry.iframe.style.left = Math.round(Number(rect.x || 0)) + 'px';
@@ -382,12 +404,21 @@ String buildNativeStageHtml({
         entry.iframe.style.width = Math.max(0, Math.round(Number(rect.width || 0))) + 'px';
         entry.iframe.style.height = Math.max(0, Math.round(Number(rect.height || 0))) + 'px';
         entry.iframe.style.zIndex = String(10 + Math.max(0, Number(spec.zOrder || 0)));
+        if (nextRect) {
+          if (!wasVisible) {
+            projection.playOpen(sid, entry.iframe, nextRect, originRect);
+          } else if (prevRect) {
+            projection.playRelayoutFlip(entry.iframe, prevRect, nextRect);
+          }
+          entry.lastRect = nextRect;
+        }
       }
     }
 
     for (const [sid, entry] of frames.entries()) {
       if (seen.has(sid)) continue;
       entry.visible = false;
+      entry.lastRect = null;
       entry.iframe.inert = true;
       entry.iframe.style.display = 'none';
       if (document.activeElement === entry.iframe) {

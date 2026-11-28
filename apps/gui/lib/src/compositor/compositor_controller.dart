@@ -984,6 +984,31 @@ class CompositorController {
         final w = (rawRect['width'] as num?)?.toDouble() ?? 0;
         final h = (rawRect['height'] as num?)?.toDouble() ?? 0;
         final zOrder = (item['zOrder'] as num?)?.toInt() ?? 0;
+        Map<String, num>? wireOriginRect;
+        final rawOrigin = item['originRect'];
+        if (rawOrigin is Map) {
+          final ox = (rawOrigin['x'] as num?)?.toDouble();
+          final oy = (rawOrigin['y'] as num?)?.toDouble();
+          final ow = (rawOrigin['width'] as num?)?.toDouble();
+          final oh = (rawOrigin['height'] as num?)?.toDouble();
+          if (ox != null &&
+              oy != null &&
+              ow != null &&
+              oh != null &&
+              ox.isFinite &&
+              oy.isFinite &&
+              ow.isFinite &&
+              oh.isFinite &&
+              ow > 0 &&
+              oh > 0) {
+            wireOriginRect = <String, num>{
+              'x': ox,
+              'y': oy,
+              'width': ow,
+              'height': oh,
+            };
+          }
+        }
         placements.add(
           CompositorSurfacePlacement(
             surfaceId: sid,
@@ -996,6 +1021,7 @@ class CompositorController {
           'visible': visible,
           'zOrder': zOrder,
           'rect': <String, num>{'x': x, 'y': y, 'width': w, 'height': h},
+          'originRect': ?wireOriginRect,
         });
       }
     }
