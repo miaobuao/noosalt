@@ -19,10 +19,22 @@ import {
   XIcon,
   cn,
 } from "@spacekernel/ui";
-import type { SurfaceId } from "../layout/types";
+import type { Rect, SurfaceId } from "../layout/types";
 import type { WorkbenchDict } from "../locales";
 import { dockPinKey, type DockPinSpec } from "../storage/workbenchPrefs";
 import { resolveInstanceTitle } from "../layout/instanceTitle";
+
+function rectFromEl(el: Element | null | undefined): Rect | undefined {
+  if (!el) return undefined;
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return undefined;
+  return {
+    x: Math.round(r.left),
+    y: Math.round(r.top),
+    width: Math.round(r.width),
+    height: Math.round(r.height),
+  };
+}
 
 export interface AppDockProps {
   dict: WorkbenchDict;
@@ -38,8 +50,8 @@ export interface AppDockProps {
   menuOpen?: boolean;
   onToggleDrawer: () => void;
   onOpenQuickSwitcher: () => void;
-  onActivatePin: (pin: DockPinSpec) => void;
-  onFocusInstance: (inst: InstanceRecord) => void;
+  onActivatePin: (pin: DockPinSpec, originRect?: Rect) => void;
+  onFocusInstance: (inst: InstanceRecord, originRect?: Rect) => void;
   onPinToDock: (pin: DockPinSpec) => void;
   onUnpinFromDock: (pin: DockPinSpec) => void;
   onMoveDockPin: (pin: DockPinSpec, delta: -1 | 1) => void;
@@ -255,6 +267,8 @@ export function AppDock(props: AppDockProps) {
                 <button
                   type="button"
                   data-testid={testId()}
+                  data-dock-pin-key={dockPinKey(pin)}
+                  data-dock-surface-id={inst()?.surfaceId ?? ""}
                   data-active={isActive() ? "true" : "false"}
                   class={cn(
                     "relative flex h-[2.375rem] w-[2.375rem] items-center justify-center rounded-[0.625rem] transition-all duration-150 hover:scale-[1.06] active:scale-[0.95]",
@@ -264,7 +278,7 @@ export function AppDock(props: AppDockProps) {
                   )}
                   title={labelForPin(pin)}
                   aria-label={labelForPin(pin)}
-                  onClick={() => props.onActivatePin(pin)}
+                  onClick={(e) => props.onActivatePin(pin, rectFromEl(e.currentTarget))}
                   onContextMenu={(e) =>
                     openMenuFor(e, {
                       kind: "pinned",
@@ -321,6 +335,7 @@ export function AppDock(props: AppDockProps) {
                   <button
                     type="button"
                     data-testid={`dock-running-${inst.appId}`}
+                    data-dock-surface-id={inst.surfaceId}
                     data-active={isActive() ? "true" : "false"}
                     class={cn(
                       "relative flex h-[2.375rem] w-[2.375rem] items-center justify-center rounded-[0.625rem] transition-all duration-150 hover:scale-[1.06] active:scale-[0.95]",
@@ -330,7 +345,7 @@ export function AppDock(props: AppDockProps) {
                     )}
                     title={label()}
                     aria-label={label()}
-                    onClick={() => props.onFocusInstance(inst)}
+                    onClick={(e) => props.onFocusInstance(inst, rectFromEl(e.currentTarget))}
                     onContextMenu={(e) =>
                       openMenuFor(e, {
                         kind: "running",

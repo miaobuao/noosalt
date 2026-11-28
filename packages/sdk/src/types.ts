@@ -293,6 +293,7 @@ export interface SurfaceFrameSpec {
   rect: CompositorRect;
   visible: boolean;
   zOrder: number;
+  originRect?: CompositorRect;
 }
 
 export interface CompositorFrameCommit {

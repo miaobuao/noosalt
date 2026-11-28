@@ -173,8 +173,56 @@ export default function App() {
   let pinnedContainerEl: HTMLElement | undefined;
   const slotElements = new Map<SurfaceId, HTMLDivElement>();
   const pinnedSlotElements = new Map<SurfaceId, HTMLDivElement>();
+  const pendingOriginRects = new Map<SurfaceId, Rect>();
+  const lastOriginRectBySurface = new Map<SurfaceId, Rect>();
+  let pendingLaunchOrigin: {
+    appId: string;
+    spaceHex: string | null;
+    rect: Rect;
+    atMs: number;
+  } | null = null;
   let resizeObserver: ResizeObserver | null = null;
   let wasCompact = false;
+
+  function lookupMobileHomeOriginRect(inst: InstanceRecord | null | undefined): Rect | undefined {
+    if (!inst || typeof document === "undefined") return undefined;
+    const tile = document.querySelector<HTMLElement>(
+      `[data-testid="mobile-app-home"] [data-app-id="${CSS.escape(inst.appId)}"]`,
+    );
+    const el = tile?.querySelector("[data-origin-icon]") ?? tile;
+    if (!el) return undefined;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return undefined;
+    return {
+      x: Math.round(r.left),
+      y: Math.round(r.top),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+    };
+  }
+
+  function lookupDockOriginRect(inst: InstanceRecord | null | undefined): Rect | undefined {
+    if (!inst || typeof document === "undefined") return undefined;
+    const bySurface = document.querySelector<HTMLElement>(
+      `[data-dock-surface-id="${CSS.escape(inst.surfaceId)}"]`,
+    );
+    const pinKey = dockPinKey({
+      appId: inst.appId,
+      spaceHex: inst.domainKind === "space" ? inst.domainId.toLowerCase() : null,
+    });
+    const el =
+      bySurface ??
+      document.querySelector<HTMLElement>(`[data-dock-pin-key="${CSS.escape(pinKey)}"]`);
+    if (!el) return undefined;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return undefined;
+    return {
+      x: Math.round(r.left),
+      y: Math.round(r.top),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+    };
+  }
 
   const compact = createMemo(
     () => viewport().formFactor === "mobile" || Boolean(env().compactHost),
@@ -373,6 +421,7 @@ export default function App() {
           const inst = bySurface.get(activeSid);
           if (inst && r.width > 0 && r.height > 0) {
             seen.add(activeSid);
+            const originRect = pendingOriginRects.get(activeSid);
             specs.push({
               surfaceId: activeSid,
               rect: {
@@ -383,6 +432,7 @@ export default function App() {
               },
               visible: !isOverlayBlocking,
               zOrder: 10,
+              ...(originRect ? { originRect } : {}),
             });
           }
         }
@@ -400,6 +450,7 @@ export default function App() {
         const inst = bySurface.get(sid);
         if (inst && r.width > 0 && r.height > 0) {
           seen.add(sid);
+          const originRect = pendingOriginRects.get(sid);
           specs.push({
             surfaceId: sid,
             rect: {
@@ -410,6 +461,7 @@ export default function App() {
             },
             visible: true,
             zOrder: z++,
+            ...(originRect ? { originRect } : {}),
           });
         }
       }
@@ -423,6 +475,7 @@ export default function App() {
           const r = el.getBoundingClientRect();
           if (r.width > 0 && r.height > 0) {
             seen.add(sid);
+            const originRect = pendingOriginRects.get(sid);
             specs.push({
               surfaceId: sid,
               rect: {
@@ -433,6 +486,7 @@ export default function App() {
               },
               visible: true,
               zOrder: z++,
+              ...(originRect ? { originRect } : {}),
             });
           }
         }
@@ -441,11 +495,24 @@ export default function App() {
 
     for (const inst of instancesById().values()) {
       if (inst.role !== "window" || seen.has(inst.surfaceId)) continue;
+      const originRect = pendingOriginRects.get(inst.surfaceId);
       specs.push({
         surfaceId: inst.surfaceId,
         rect: { x: 0, y: 0, width: 0, height: 0 },
         visible: false,
         zOrder: 0,
+        ...(originRect ? { originRect } : {}),
+      });
+    }
+
+    for (const [sid, originRect] of pendingOriginRects.entries()) {
+      if (seen.has(sid) || specs.some((s) => s.surfaceId === sid)) continue;
+      specs.push({
+        surfaceId: sid,
+        rect: { x: 0, y: 0, width: 0, height: 0 },
+        visible: false,
+        zOrder: 0,
+        originRect,
       });
     }
 
@@ -455,6 +522,14 @@ export default function App() {
   async function commitCurrentFrame(): Promise<void> {
     measureCanvasRect();
     const surfaces = collectVisibleSurfaces();
+    for (const spec of surfaces) {
+      if (spec.originRect) {
+        if (spec.visible) {
+          lastOriginRectBySurface.set(spec.surfaceId, spec.originRect);
+        }
+        pendingOriginRects.delete(spec.surfaceId);
+      }
+    }
 
     const bySurface = instancesBySurface();
     for (const spec of surfaces) {
@@ -689,7 +764,7 @@ export default function App() {
     inst: InstanceRecord,
     grantId?: string | null,
     controlEpoch?: number | null,
-    opts?: { forceSplit?: boolean; pin?: boolean },
+    opts?: { forceSplit?: boolean; pin?: boolean; originRect?: Rect },
   ): void {
     setInstancesById((prev) => {
       const next = new Map(prev);
@@ -697,6 +772,36 @@ export default function App() {
       return next;
     });
     if (inst.role !== "window") return;
+    if (opts?.originRect) {
+      pendingOriginRects.set(inst.surfaceId, opts.originRect);
+    } else if (
+      !pendingOriginRects.has(inst.surfaceId) &&
+      pendingLaunchOrigin &&
+      pendingLaunchOrigin.appId === inst.appId &&
+      Date.now() - pendingLaunchOrigin.atMs < 3000
+    ) {
+      pendingOriginRects.set(inst.surfaceId, pendingLaunchOrigin.rect);
+      pendingLaunchOrigin = null;
+    } else if (
+      !pendingOriginRects.has(inst.surfaceId) &&
+      inst.launchOrigin?.kind === "derived_open"
+    ) {
+      const srcEl = resolveSlotElement(inst.launchOrigin.sourceSurfaceId);
+      if (srcEl) {
+        const sr = srcEl.getBoundingClientRect();
+        if (sr.width > 0 && sr.height > 0) {
+          pendingOriginRects.set(inst.surfaceId, {
+            x: Math.round(sr.left + sr.width * 0.42),
+            y: Math.round(sr.top + sr.height * 0.42),
+            width: Math.max(40, Math.round(sr.width * 0.16)),
+            height: Math.max(36, Math.round(sr.height * 0.12)),
+          });
+        }
+      }
+    } else if (!pendingOriginRects.has(inst.surfaceId)) {
+      const dockRect = lookupDockOriginRect(inst);
+      if (dockRect) pendingOriginRects.set(inst.surfaceId, dockRect);
+    }
     syncActiveWindow(inst);
 
     if (!compact() && (opts?.pin || isSurfacePinned(pinnedPane(), inst.surfaceId))) {
@@ -915,6 +1020,13 @@ export default function App() {
         setDockMenuOpen(false);
         scheduleFrameCommit();
       } else if (compact()) {
+        const leavingSid = compactActiveSurfaceId();
+        if (leavingSid) {
+          const leavingInst = instancesBySurface().get(leavingSid);
+          const origin =
+            lookupMobileHomeOriginRect(leavingInst) ?? lastOriginRectBySurface.get(leavingSid);
+          if (origin) pendingOriginRects.set(leavingSid, origin);
+        }
         updateWorkspace((ws) => compactPopBack(ws));
       }
     } else if (ev.kind === "surface_crashed") {
@@ -927,8 +1039,9 @@ export default function App() {
   async function handleLaunchApp(
     appId: string,
     spaceHex: string | null,
-    opts?: { split?: boolean; pin?: boolean },
+    opts?: { split?: boolean; pin?: boolean; originRect?: Rect },
   ): Promise<void> {
+    const originRect = opts?.originRect;
     setAppDrawerOpen(false);
     setDockMenuOpen(false);
     setQuickSwitcherOpen(false);
@@ -949,9 +1062,18 @@ export default function App() {
         );
       });
       if (existing) {
-        handleFocusSurface(existing.surfaceId);
+        handleFocusSurface(existing.surfaceId, originRect);
         return;
       }
+    }
+
+    if (originRect) {
+      pendingLaunchOrigin = {
+        appId,
+        spaceHex,
+        rect: originRect,
+        atMs: Date.now(),
+      };
     }
 
     try {
@@ -963,15 +1085,23 @@ export default function App() {
       applyInstanceUpsert(res.instance, res.grantId, res.controlEpoch, {
         forceSplit: Boolean(opts?.split),
         pin: Boolean(opts?.pin),
+        originRect,
       });
     } catch {
+      pendingLaunchOrigin = null;
       // Host surfaces any authorization/error UI.
     }
   }
 
-  function handleFocusSurface(surfaceId: SurfaceId): void {
+  function handleFocusSurface(surfaceId: SurfaceId, originRect?: Rect): void {
     const inst = instancesBySurface().get(surfaceId);
     if (!inst) return;
+    if (originRect) {
+      pendingOriginRects.set(surfaceId, originRect);
+    } else {
+      const dockRect = lookupDockOriginRect(inst);
+      if (dockRect) pendingOriginRects.set(surfaceId, dockRect);
+    }
     setAppDrawerOpen(false);
     setDockMenuOpen(false);
     setQuickSwitcherOpen(false);
@@ -1018,6 +1148,7 @@ export default function App() {
     const inst = instancesBySurface().get(surfaceId);
     if (!inst) return;
     applyInstanceClosed(inst.instanceId, surfaceId);
+    lastOriginRectBySurface.delete(surfaceId);
     try {
       await api.wm.close(inst.instanceId);
     } catch {
@@ -1029,6 +1160,7 @@ export default function App() {
     const inst = instancesById().get(instanceId);
     if (!inst) return;
     applyInstanceClosed(instanceId, inst.surfaceId);
+    lastOriginRectBySurface.delete(inst.surfaceId);
     try {
       await api.wm.close(instanceId);
     } catch {
@@ -1414,8 +1546,10 @@ export default function App() {
             setQuickSwitcherOpen(true);
             scheduleFrameCommit();
           }}
-          onActivatePin={(pin) => void handleLaunchApp(pin.appId, pin.spaceHex)}
-          onFocusInstance={(inst) => handleFocusSurface(inst.surfaceId)}
+          onActivatePin={(pin, originRect) =>
+            void handleLaunchApp(pin.appId, pin.spaceHex, { originRect })
+          }
+          onFocusInstance={(inst, originRect) => handleFocusSurface(inst.surfaceId, originRect)}
           onPinToDock={handlePinToDock}
           onUnpinFromDock={handleUnpinFromDock}
           onMoveDockPin={handleMoveDockPin}
@@ -1445,9 +1579,16 @@ export default function App() {
         />
       </Show>
 
-      <Show
-        when={!showMobileHome()}
-        fallback={
+      <Show when={compact()}>
+        <div
+          style={{ position: "absolute", inset: "0" }}
+          class={
+            showMobileHome()
+              ? "z-0 h-full w-full transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+              : "pointer-events-none z-0 h-full w-full scale-[0.95] opacity-70 transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+          }
+          aria-hidden={!showMobileHome()}
+        >
           <AppDrawer
             mode="mobile"
             open={true}
@@ -1462,12 +1603,14 @@ export default function App() {
             onToggleDockPin={handleToggleDockPin}
             onMoveSpace={handleMoveSpace}
             onSetSpaceAlias={handleSetSpaceAlias}
-            onFocusInstance={(inst) => handleFocusSurface(inst.surfaceId)}
+            onFocusInstance={(inst, originRect) => handleFocusSurface(inst.surfaceId, originRect)}
             onCloseInstance={(id) => void handleCloseInstance(id)}
             onHostAction={handleHostAction}
           />
-        }
-      >
+        </div>
+      </Show>
+
+      <Show when={!showMobileHome()}>
         <WorkspaceCanvas
           dict={dict()}
           hasSpaces={spaces().length > 0}
@@ -1488,7 +1631,16 @@ export default function App() {
           onFocusSurface={handleFocusSurface}
           onPinSurface={handlePinSurface}
           onCloseSurface={(sid) => void handleCloseSurface(sid)}
-          onCompactBack={() => updateWorkspace((ws) => compactPopBack(ws))}
+          onCompactBack={() => {
+            const leavingSid = compactActiveSurfaceId();
+            if (leavingSid) {
+              const leavingInst = instancesBySurface().get(leavingSid);
+              const origin =
+                lookupMobileHomeOriginRect(leavingInst) ?? lastOriginRectBySurface.get(leavingSid);
+              if (origin) pendingOriginRects.set(leavingSid, origin);
+            }
+            updateWorkspace((ws) => compactPopBack(ws));
+          }}
           onSetSplitRatio={handleSetSplitRatio}
           onMoveSurfaceToDropZone={handleMoveSurfaceToDropZone}
           onDragPreviewChange={(preview) => {
@@ -1603,8 +1755,10 @@ export default function App() {
         globalApps={globalApps()}
         spaceAppsByDomain={spaceAppsByDomain()}
         instances={windowInstances()}
-        onLaunchApp={(appId, spaceHex) => void handleLaunchApp(appId, spaceHex)}
-        onFocusInstance={(inst) => handleFocusSurface(inst.surfaceId)}
+        onLaunchApp={(appId, spaceHex, originRect) =>
+          void handleLaunchApp(appId, spaceHex, { originRect })
+        }
+        onFocusInstance={(inst, originRect) => handleFocusSurface(inst.surfaceId, originRect)}
         onClose={() => setQuickSwitcherOpen(false)}
       />
     </div>

@@ -13,6 +13,7 @@ import '../runtime/app_web_surface_driver.dart';
 import '../ui/theme/design_tokens.dart';
 import 'compositor_controller.dart';
 import 'stage_page.dart';
+import 'stage_projection_web.dart';
 
 const bool kCompositorUsesWebShell = true;
 
@@ -56,6 +57,7 @@ class _WebMountedSurface {
   final Map<String, Object?>? launchTarget;
   int loadCount = 0;
   bool visible;
+  StageRect? lastRect;
   JSObject? port;
 
   _WebMountedSurface({
@@ -117,6 +119,7 @@ class _CompositorStageWebState extends State<CompositorStage>
       <int, _WebMountedSurface>{};
   final Map<String, _WebMountedSurface> _pendingByNonce =
       <String, _WebMountedSurface>{};
+  final WebStageProjectionEngine _projection = WebStageProjectionEngine();
   List<Map<String, Object?>> _registeredShortcuts = const [];
 
   Uint8List? _sdkJsBytes;
@@ -178,6 +181,7 @@ class _CompositorStageWebState extends State<CompositorStage>
   void dispose() {
     _disposed = true;
     _teardownWebAudioCapture();
+    _projection.dispose();
     widget.onControllerReady?.call(null);
     _nestedFrameSweep?.cancel();
     unawaited(_modalSub?.cancel());
@@ -720,6 +724,7 @@ class _CompositorStageWebState extends State<CompositorStage>
     }
     final entry = _surfacesById.remove(surfaceId);
     _surfacesByPid.remove(pid);
+    _projection.cancelPendingClose(surfaceId);
     if (entry != null) {
       _pendingByNonce.remove(entry.attachNonce);
       try {
@@ -753,35 +758,78 @@ class _CompositorStageWebState extends State<CompositorStage>
       seen.add(sid);
       final entry = _surfacesById[sid];
       if (entry == null) continue;
+      final wasVisible = entry.visible;
+      final prevRect = entry.lastRect;
       final visible = spec['visible'] == true;
       final rawRect = spec['rect'] is Map
           ? spec['rect'] as Map<Object?, Object?>
           : const <Object?, Object?>{};
+      final originRect = StageRect.fromWire(spec['originRect']);
       final zOrder = (spec['zOrder'] as num?)?.toInt() ?? 0;
       final style = entry.iframe['style'] as JSObject;
       entry.visible = visible;
       if (!visible) {
+        entry.lastRect = null;
         entry.iframe['inert'] = true.toJS;
-        style['display'] = 'none'.toJS;
         try {
           entry.iframe.callMethod<JSAny?>('blur'.toJS);
         } catch (_) {}
+        if (wasVisible && prevRect != null) {
+          _projection.playClose(
+            surfaceId: sid,
+            iframe: entry.iframe,
+            fromRect: prevRect,
+            originRect: originRect,
+            onHideComplete: () {
+              if (!_disposed && !entry.visible) {
+                style['display'] = 'none'.toJS;
+              }
+            },
+          );
+        } else {
+          _projection.cancelPendingClose(sid);
+          style['display'] = 'none'.toJS;
+        }
       } else {
+        _projection.cancelPendingClose(sid);
+        final nextX = (rawRect['x'] as num? ?? 0).round().toDouble();
+        final nextY = (rawRect['y'] as num? ?? 0).round().toDouble();
+        final nextW = max(0, (rawRect['width'] as num? ?? 0).round()).toDouble();
+        final nextH = max(0, (rawRect['height'] as num? ?? 0).round()).toDouble();
+        final nextRect = StageRect(x: nextX, y: nextY, width: nextW, height: nextH);
+
         entry.iframe['inert'] = false.toJS;
         style['display'] = 'block'.toJS;
-        style['left'] = '${(rawRect['x'] as num? ?? 0).round()}px'.toJS;
-        style['top'] = '${(rawRect['y'] as num? ?? 0).round()}px'.toJS;
-        style['width'] =
-            '${max(0, (rawRect['width'] as num? ?? 0).round())}px'.toJS;
-        style['height'] =
-            '${max(0, (rawRect['height'] as num? ?? 0).round())}px'.toJS;
+        style['left'] = '${nextX.round()}px'.toJS;
+        style['top'] = '${nextY.round()}px'.toJS;
+        style['width'] = '${nextW.round()}px'.toJS;
+        style['height'] = '${nextH.round()}px'.toJS;
         style['zIndex'] = '${10 + max(0, zOrder)}'.toJS;
+
+        if (nextW > 0 && nextH > 0) {
+          if (!wasVisible) {
+            _projection.playOpen(
+              surfaceId: sid,
+              iframe: entry.iframe,
+              targetRect: nextRect,
+              originRect: originRect,
+            );
+          } else if (prevRect != null && !prevRect.approxEquals(nextRect)) {
+            _projection.playRelayoutFlip(
+              iframe: entry.iframe,
+              prevRect: prevRect,
+              nextRect: nextRect,
+            );
+          }
+        }
+        entry.lastRect = nextRect;
       }
     }
 
     for (final entry in _surfacesById.values) {
       if (seen.contains(entry.surfaceId)) continue;
       entry.visible = false;
+      entry.lastRect = null;
       entry.iframe['inert'] = true.toJS;
       (entry.iframe['style'] as JSObject)['display'] = 'none'.toJS;
       try {
