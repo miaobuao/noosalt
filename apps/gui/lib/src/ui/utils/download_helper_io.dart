@@ -1,19 +1,36 @@
-import 'dart:io';
-import 'dart:typed_data';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, Uint8List, defaultTargetPlatform;
 
-import 'package:file_selector/file_selector.dart';
+import 'download_helper_types.dart';
 
-bool get supportsRecoveryCardFileSave =>
-    !(Platform.isAndroid || Platform.isIOS);
+bool get supportsRecoveryCardFileSave => true;
 
-Future<String?> pickRecoveryCardSavePath(String fileName) async {
-  if (!supportsRecoveryCardFileSave) {
-    return null;
+bool get _isDesktopNative => switch (defaultTargetPlatform) {
+  TargetPlatform.linux ||
+  TargetPlatform.macOS ||
+  TargetPlatform.windows => true,
+  TargetPlatform.android ||
+  TargetPlatform.iOS ||
+  TargetPlatform.fuchsia => false,
+};
+
+Future<RecoveryCardSaveOutcome> saveRecoveryCardFile({
+  required Uint8List bytes,
+  required String fileName,
+  String? dialogTitle,
+}) async {
+  final savedUri = await FilePicker.saveFile(
+    fileName: fileName,
+    bytes: bytes,
+    mimeType: 'application/octet-stream',
+    dialogTitle: dialogTitle,
+  );
+  if (savedUri == null) {
+    return const RecoveryCardSaveCancelled();
   }
-  final location = await getSaveLocation(suggestedName: fileName);
-  return location?.path;
-}
-
-Future<bool> saveRecoveryCardBytes(Uint8List bytes, String fileName) async {
-  return false;
+  if (_isDesktopNative && savedUri.scheme == 'file') {
+    return RecoveryCardSaved(localPath: savedUri.toFilePath());
+  }
+  return const RecoveryCardSaved();
 }

@@ -3,17 +3,21 @@ import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
 
+import 'download_helper_types.dart';
+
 bool get supportsRecoveryCardFileSave => true;
 
-Future<String?> pickRecoveryCardSavePath(String fileName) async => null;
-
-Future<bool> saveRecoveryCardBytes(Uint8List bytes, String fileName) async {
+Future<RecoveryCardSaveOutcome> saveRecoveryCardFile({
+  required Uint8List bytes,
+  required String fileName,
+  String? dialogTitle,
+}) async {
   final doc = globalContext['document'] as JSObject?;
   final urlApi = globalContext['URL'] as JSObject?;
   final blobCtor = globalContext['Blob'] as JSFunction?;
   final body = doc?['body'] as JSObject?;
   if (doc == null || urlApi == null || blobCtor == null || body == null) {
-    return false;
+    return const RecoveryCardSaveFailed();
   }
 
   final parts = <JSAny>[bytes.toJS].toJS;
@@ -21,13 +25,13 @@ Future<bool> saveRecoveryCardBytes(Uint8List bytes, String fileName) async {
   final objectUrl =
       urlApi.callMethod<JSString?>('createObjectURL'.toJS, blob);
   if (objectUrl == null) {
-    return false;
+    return const RecoveryCardSaveFailed();
   }
 
   final anchor = doc.callMethod<JSObject?>('createElement'.toJS, 'a'.toJS);
   if (anchor == null) {
     urlApi.callMethod<JSAny?>('revokeObjectURL'.toJS, objectUrl);
-    return false;
+    return const RecoveryCardSaveFailed();
   }
 
   try {
@@ -39,7 +43,7 @@ Future<bool> saveRecoveryCardBytes(Uint8List bytes, String fileName) async {
     }
     body.callMethod<JSAny?>('appendChild'.toJS, anchor);
     anchor.callMethod<JSAny?>('click'.toJS);
-    return true;
+    return const RecoveryCardSaved();
   } finally {
     try {
       body.callMethod<JSAny?>('removeChild'.toJS, anchor);
