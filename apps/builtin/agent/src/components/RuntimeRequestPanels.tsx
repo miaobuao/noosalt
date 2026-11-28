@@ -69,7 +69,7 @@ export function ProposedPlanCard(props: {
       open={expanded()}
       onOpenChange={setExpanded}
       class={`my-1.5 flex flex-col gap-2.5 rounded-xl border border-ag-rim-strong border-l-[3px] bg-ag-card px-3.5 py-3 shadow-[var(--ag-shadow-xs)] ${
-        isApproved() ? "border-l-emerald-500" : "border-l-ns-primary"
+        isApproved() ? "border-l-emerald-500" : "border-l-ui-primary"
       }`}
       data-testid="proposed-plan-card"
     >

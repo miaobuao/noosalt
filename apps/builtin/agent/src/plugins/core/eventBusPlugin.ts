@@ -2,6 +2,7 @@ import mitt from "mitt";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
 import type {
+  AgentWorkspace,
   ApprovalRequestRecord,
   ApprovalResolution,
   ContextLayer,
@@ -47,6 +48,7 @@ export type AppEvents = {
   "tools:catalog_changed": { reason: string; pluginId?: string };
   "policy:changed": { threadId: string; policy: ThreadPolicy; staged?: boolean };
   "config:changed": { summary: ProviderSummary };
+  "workspaces:changed": { workspaces: AgentWorkspace[] };
   "skills:changed": { count: number };
   "extensions:changed": { count: number };
   "mcp:changed": { servers: McpServerProfile[] };

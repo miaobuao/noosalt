@@ -120,6 +120,7 @@ export async function discoverAllSkills(
   opts: {
     hasHomeMount: boolean;
     ctxMounts: VfsMountInfo[];
+    workspaceRoots?: ReadonlyArray<string>;
   },
 ): Promise<DiscoveredSkill[]> {
   const byName = new Map<string, DiscoveredSkill>();
@@ -142,12 +143,18 @@ export async function discoverAllSkills(
     ingest(await scanSkillsDir(vfs, "/data/skills", "home"));
   }
 
-  // Tier 3: Mounted workspace skills (/ctx/*/.pi/skills & .agents/skills)
-  const sortedMounts = opts.ctxMounts
-    .slice()
-    .sort((a, b) => a.mountPoint.localeCompare(b.mountPoint));
-  for (const m of sortedMounts) {
-    const root = m.mountPoint.replace(/\/+$/, "");
+  // Tier 3: Active workspace skills (<root>/.agents/skills & <root>/.pi/skills)
+  const scanRoots =
+    opts.workspaceRoots !== undefined
+      ? opts.workspaceRoots.map((r) => r.replace(/\/+$/, "")).filter(Boolean)
+      : opts.ctxMounts
+          .filter((m) => m.mountPoint.startsWith("/ctx/"))
+          .map((m) => m.mountPoint.replace(/\/+$/, ""))
+          .sort((a, b) => a.localeCompare(b));
+  const seenRoots = new Set<string>();
+  for (const root of scanRoots) {
+    if (seenRoots.has(root)) continue;
+    seenRoots.add(root);
     ingest(await scanSkillsDir(vfs, `${root}/.agents/skills`, "workspace"));
     ingest(await scanSkillsDir(vfs, `${root}/.pi/skills`, "workspace"));
   }

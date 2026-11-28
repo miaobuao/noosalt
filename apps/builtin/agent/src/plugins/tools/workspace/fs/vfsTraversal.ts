@@ -29,17 +29,22 @@ export function compileGlobMatcher(rawPattern: string): {
 }
 
 /**
- * Ensures all parent directories under a mounted /ctx/<mount>/... root exist
- * before writing a nested file.
+ * Ensures all parent directories under a mounted `/ctx/<mount>/...` or
+ * `/(data|var)/scratch/<dir>/...` root exist before writing a nested file.
  */
 export async function ensureParentDirs(
   vfs: Pick<SpaceKernelApi["vfs"], "mkdir">,
   targetPath: string,
 ): Promise<void> {
   const parts = targetPath.split("/").filter(Boolean);
-  if (parts.length <= 3) return;
-  let current = `/${parts[0]}/${parts[1]}`;
-  for (let i = 2; i < parts.length - 1; i += 1) {
+  // `/(data|var)/scratch/<dir>/<file>` needs `/(data|var)/scratch` and `/(data|var)/scratch/<dir>` created (start at idx 1);
+  // `/ctx/<mount>/<sub...>/<file>` starts below the mount point (idx 2).
+  const isScratch =
+    (parts[0] === "data" || parts[0] === "var") && parts[1] === "scratch";
+  const startIdx = isScratch ? 1 : 2;
+  if (parts.length <= startIdx + 1) return;
+  let current = `/${parts.slice(0, startIdx).join("/")}`;
+  for (let i = startIdx; i < parts.length - 1; i += 1) {
     current = `${current}/${parts[i]}`;
     try {
       await vfs.mkdir(current);

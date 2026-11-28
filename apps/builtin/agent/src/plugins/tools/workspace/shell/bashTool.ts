@@ -13,13 +13,15 @@ export type BashToolShell = Pick<SpaceKernelApi["shell"], "exec">;
 
 export interface BashToolOptions {
   readOnly?: boolean;
+  defaultCwd?: string | null;
+  ensureDir?: (dirPath: string) => Promise<void>;
 }
 
-export const BASH_TOOL_DESCRIPTION = `Execute a POSIX shell command (including ls, find, grep, cat, etc.) in the isolated namespace (sees mounted /ctx/* folders; /data and /var are hidden). Enforces a read-only VFS sandbox in plan and read-only modes. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first).`;
+export const BASH_TOOL_DESCRIPTION = `Execute a POSIX shell command (including ls, find, grep, cat, etc.) in the process namespace (defaults to the active workspace primary directory; sees mounted /ctx/*, /data/*, and /var/* folders). Enforces a read-only VFS sandbox in plan and read-only modes. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first).`;
 
 export const BASH_TOOL_PARAMETERS = obj({
   command: str({ description: "POSIX shell command to execute" }),
-  cwd: opt(str({ description: "Optional working directory under /ctx/..." })),
+  cwd: opt(str({ description: "Optional working directory under /ctx/..., /data/scratch/..., or /var/scratch/... (defaults to the active workspace primary folder)" })),
   timeout: opt(
     num({
       minimum: 1,
@@ -42,7 +44,19 @@ export function createBashTool(
     parameters: BASH_TOOL_PARAMETERS,
     async execute(_id, params, signal) {
       if (signal?.aborted) throw new Error("Operation aborted");
-      const cwd = params.cwd ? normalizeCtxPath(params.cwd) : null;
+      const rawCwd = params.cwd?.trim();
+      const cwd = rawCwd
+        ? normalizeCtxPath(rawCwd, options.defaultCwd)
+        : options.defaultCwd
+          ? normalizeCtxPath(options.defaultCwd)
+          : null;
+      if (
+        cwd &&
+        (cwd.startsWith("/data/scratch/") || cwd.startsWith("/var/scratch/")) &&
+        options.ensureDir
+      ) {
+        await options.ensureDir(cwd);
+      }
       const timeoutSec =
         typeof params.timeout === "number" &&
         Number.isFinite(params.timeout) &&

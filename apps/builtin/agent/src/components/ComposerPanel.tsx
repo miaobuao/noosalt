@@ -5,6 +5,7 @@ import {
   BrainIcon,
   CheckIcon,
   ChevronDownIcon,
+  CompressIcon,
   CpuIcon,
   FileTextIcon,
   NsPopover,
@@ -358,7 +359,12 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                   fallback={
                     <button
                       type="button"
-                      class="inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-dashed border-ui-primary bg-ui-primary/8 px-2.5 font-[inherit] text-[0.7188rem] font-semibold text-ui-primary"
+                      class={
+                        s().currentThread().messageCount === 0 &&
+                        s().currentTimeline().length === 0
+                          ? "inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-ag-rim-strong bg-transparent px-2.5 font-[inherit] text-[0.7188rem] font-medium text-ui-muted transition hover:border-ui-primary/50 hover:bg-ui-ink/5 hover:text-ui-ink"
+                          : "inline-flex h-7 cursor-pointer items-center gap-[5px] rounded-lg border border-dashed border-ui-primary bg-ui-primary/8 px-2.5 font-[inherit] text-[0.7188rem] font-semibold text-ui-primary transition hover:bg-ui-primary/14"
+                      }
                       data-testid="agent-configure-models-btn"
                       onClick={() => s().setSettingsOpen(true)}
                     >
@@ -551,8 +557,8 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                     type="button"
                     class={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2 font-mono text-[0.7188rem] font-medium transition disabled:cursor-default disabled:opacity-50 ${
                       s().contextUsage().pct >= 75
-                        ? "border-ui-error/50 bg-ui-error/12 text-ui-error opacity-100"
-                        : "cursor-pointer border-transparent bg-transparent text-ui-muted opacity-88 hover:bg-ui-ink/6 hover:text-ui-ink hover:opacity-100"
+                        ? "cursor-pointer border-ui-error/50 bg-ui-error/12 text-ui-error opacity-100 hover:bg-ui-error/18"
+                        : "cursor-pointer border-ag-rim bg-ag-card/75 text-ui-muted hover:border-ag-rim-strong hover:bg-ag-floating hover:text-ui-ink"
                     }`}
                     data-testid="agent-ctx-meter"
                     disabled={s().isCurrentThreadLive() || s().isCompacting()}
@@ -563,6 +569,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                     )}
                     onClick={() => void s().runManualCompaction()}
                   >
+                    <CompressIcon size={11} class="opacity-70" />
                     <span class="leading-[1.2]">
                       {s().contextUsage().pct === 0
                         ? "<1%"

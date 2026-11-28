@@ -88,7 +88,22 @@ export function createSkillsPlugin(
         ownerPluginId: "feature:skills",
         priority: 20,
         maxBytes: MAX_SKILLS_SECTION_BYTES,
-        render: () => formatSkillsContextXml(skills) || null,
+        render: async (ctx) => {
+          const resolved = workspace.resolveThreadWorkspace(ctx.workspaceId, ctx.scratchDir);
+          if (resolved.mountedRoots.length === 0 && resolved.isScratch && !ctx.scratchDir) {
+            return formatSkillsContextXml(skills) || null;
+          }
+          try {
+            const scoped = await discoverAllSkills(vfs, {
+              hasHomeMount: config.hasHomeMount(),
+              ctxMounts: workspace.getMounts(),
+              workspaceRoots: resolved.mountedRoots,
+            });
+            return formatSkillsContextXml(scoped) || null;
+          } catch {
+            return formatSkillsContextXml(skills) || null;
+          }
+        },
       });
 
       const offCmd = tools.registerCommand({

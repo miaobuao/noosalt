@@ -12,6 +12,7 @@ export function createShellToolsPlugin(shell: BashToolShell): Plugin {
     name: "Workspace Shell Toolset",
     setup(kernel) {
       const registry = kernel.require(TOKENS.tools);
+      const workspace = kernel.optional(TOKENS.workspace);
       const dispose = registry.registerTool({
         id: "tools:shell:bash",
         name: "bash",
@@ -22,12 +23,23 @@ export function createShellToolsPlugin(shell: BashToolShell): Plugin {
         readOnlyHint: false,
         supportsReadOnlySandbox: true,
         pluginId: "tools:shell",
-        create: (ctx) =>
-          createBashTool(shell, {
+        create: (ctx) => {
+          const resolved = workspace?.resolveThreadWorkspace(
+            ctx.workspaceId,
+            ctx.scratchDir,
+          );
+          return createBashTool(shell, {
             readOnly:
               ctx.policy.interactionMode === "plan" ||
               ctx.policy.runtimeMode === "read-only",
-          }),
+            defaultCwd: resolved?.primaryRoot ?? null,
+            ensureDir: workspace
+              ? async (dirPath) => {
+                  await workspace.ensureScratchDir(dirPath);
+                }
+              : undefined,
+          });
+        },
       });
       return () => dispose();
     },

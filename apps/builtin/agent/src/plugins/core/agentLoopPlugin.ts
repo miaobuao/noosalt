@@ -380,10 +380,25 @@ export const agentLoopPlugin: Plugin = {
       }
 
       // 2) Sync baseline or diff dual-layer ContextRegistry sections
+      const workspaceService = kernel.optional(TOKENS.workspace);
+      if (workspaceService) {
+        const resolvedWs = workspaceService.resolveThreadWorkspace(
+          state.workspaceId,
+          state.scratchDir,
+        );
+        for (const f of resolvedWs.folders) {
+          if (f.kind === "scratch" && f.mounted) {
+            await workspaceService.ensureScratchDir(f.path);
+          }
+        }
+      }
+
       const toolCtx: ToolRunContext = {
         threadId: state.id,
         originKind: state.origin.kind,
         policy: state.policy,
+        workspaceId: state.workspaceId,
+        scratchDir: state.scratchDir,
       };
 
       if (state.baseline === null) {
@@ -394,6 +409,8 @@ export const agentLoopPlugin: Plugin = {
             origin: state.origin,
             policy: state.policy,
             activePlan: state.activePlan,
+            workspaceId: state.workspaceId,
+            scratchDir: state.scratchDir,
           },
           initialLoadout.map((t) => ({
             name: t.name,
@@ -434,6 +451,8 @@ export const agentLoopPlugin: Plugin = {
           origin: state.origin,
           policy: state.policy,
           activePlan: state.activePlan,
+          workspaceId: state.workspaceId,
+          scratchDir: state.scratchDir,
         });
         if (opts?.extraInstructionPatches) {
           for (const [k, v] of Object.entries(opts.extraInstructionPatches)) {
@@ -491,6 +510,8 @@ export const agentLoopPlugin: Plugin = {
         threadId: state.id,
         originKind: state.origin.kind,
         policy: state.policy,
+        workspaceId: state.workspaceId,
+        scratchDir: state.scratchDir,
       };
       const resolved = tools.resolveThreadLoadout(state, ctx);
       if (requiresPlaceholder && resolved.length === 0) {

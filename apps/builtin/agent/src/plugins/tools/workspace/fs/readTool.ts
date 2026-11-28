@@ -20,15 +20,16 @@ export type ReadToolVfs = Pick<SpaceKernelApi["vfs"], "readText" | "readBytes">;
 
 export interface ReadToolOptions {
   threadId?: string;
+  defaultCwd?: string | null;
   observationTracker?: FsObservationTracker;
 }
 
-export const READ_TOOL_DESCRIPTION = `Read UTF-8 text or vision images from /ctx/* or staged attachments (/data/attachments/*, /var/attachments/*). Text output is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large text files.`;
+export const READ_TOOL_DESCRIPTION = `Read UTF-8 text or vision images from /ctx/*, /(data|var)/scratch/*, or staged attachments (/data/attachments/*, /var/attachments/*). Relative paths resolve against the active workspace primary folder. Text output is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large text files.`;
 
 export const READ_TOOL_PARAMETERS = obj({
   path: str({
     description:
-      "File path under /ctx/..., /data/attachments/..., or /var/attachments/...",
+      "File path under /ctx/..., /(data|var)/scratch/..., /data/attachments/..., /var/attachments/..., or relative to the active workspace primary folder",
   }),
   offset: opt(int({ minimum: 1, description: "1-indexed line number to start reading from" })),
   limit: opt(int({ minimum: 1, description: "Maximum number of lines to read" })),
@@ -46,7 +47,7 @@ export function createReadTool(
     parameters: READ_TOOL_PARAMETERS,
     async execute(_id, params, signal) {
       if (signal?.aborted) throw new Error("Operation aborted");
-      const target = normalizeReadablePath(params.path);
+      const target = normalizeReadablePath(params.path, options.defaultCwd);
       const inferredMime = inferMimeType(target);
       if (isSupportedVisionImageMime(inferredMime)) {
         const bytes = await vfs.readBytes(target);

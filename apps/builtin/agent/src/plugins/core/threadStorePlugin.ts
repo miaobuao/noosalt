@@ -1,32 +1,34 @@
 import type { Tool } from "@earendil-works/pi-ai";
 import type { SpaceKernelApi } from "@spacekernel/sdk";
-import type {
-  ActiveThreadRunStatus,
-  AgentThinkingLevel,
-  ApprovalResolution,
-  AttachmentRef,
-  CompactionRecord,
-  DelegationDelivery,
-  DelegationRecord,
-  DelegationRecordOutcome,
-  NewThreadEvent,
-  PlanApprovalResolution,
-  RuntimeRequestRecord,
-  RuntimeRequestResolution,
-  SessionStorageMode,
-  ThreadActor,
-  ThreadEvent,
-  ThreadMetaPatch,
-  ThreadOrigin,
-  ThreadPolicy,
-  ThreadRunRecord,
-  ThreadSearchMatch,
-  ThreadShell,
-  ThreadState,
-  ThreadStatus,
-  TimelineItem,
-  UserInputResolution,
+import {
+  SCRATCH_WORKSPACE_ID,
+  type ActiveThreadRunStatus,
+  type AgentThinkingLevel,
+  type ApprovalResolution,
+  type AttachmentRef,
+  type CompactionRecord,
+  type DelegationDelivery,
+  type DelegationRecord,
+  type DelegationRecordOutcome,
+  type NewThreadEvent,
+  type PlanApprovalResolution,
+  type RuntimeRequestRecord,
+  type RuntimeRequestResolution,
+  type SessionStorageMode,
+  type ThreadActor,
+  type ThreadEvent,
+  type ThreadMetaPatch,
+  type ThreadOrigin,
+  type ThreadPolicy,
+  type ThreadRunRecord,
+  type ThreadSearchMatch,
+  type ThreadShell,
+  type ThreadState,
+  type ThreadStatus,
+  type TimelineItem,
+  type UserInputResolution,
 } from "../../domain/types.ts";
+import { buildScratchDirPath } from "../../config/workspaceStore.ts";
 import type { Plugin } from "../../kernel/kernel.ts";
 import { TOKENS } from "../../kernel/tokens.ts";
 import { readMergedSpaceFile, writeMergedSpaceFile } from "../../storage/spaceSyncedFile.ts";
@@ -88,6 +90,9 @@ export function createThreadEvents(opts?: {
   createdBy?: ThreadActor;
   origin?: ThreadOrigin;
   policy?: ThreadPolicy;
+  workspaceId?: string;
+  scratchDir?: string | null;
+  scratchBase?: "data" | "var";
   providerId?: string;
   modelId?: string;
   thinkingLevel?: AgentThinkingLevel;
@@ -100,6 +105,13 @@ export function createThreadEvents(opts?: {
     rootThreadId: id,
   };
   const policy = opts?.policy ?? defaultPolicyForOrigin(createdBy, origin);
+  const workspaceId = opts?.workspaceId?.trim() || SCRATCH_WORKSPACE_ID;
+  const scratchDir =
+    opts?.scratchDir !== undefined
+      ? opts.scratchDir
+      : workspaceId === SCRATCH_WORKSPACE_ID
+        ? buildScratchDirPath(id, now, opts?.scratchBase ?? "data")
+        : null;
   const events: ThreadEvent[] = [
     {
       id: `ev_${generateUuid()}`,
@@ -110,6 +122,8 @@ export function createThreadEvents(opts?: {
       policy,
       title: opts?.title?.trim() ?? "",
       createdBy,
+      workspaceId,
+      scratchDir,
     },
   ];
   if (opts?.providerId || opts?.modelId || opts?.thinkingLevel) {
@@ -524,6 +538,8 @@ export function extractThreadShell(state: ThreadState): ThreadShell {
     createdBy: state.createdBy,
     origin: state.origin,
     policy: state.policy,
+    workspaceId: state.workspaceId,
+    scratchDir: state.scratchDir,
     pinned: state.pinned,
     archived: state.archived,
     settled: state.settled,
@@ -560,6 +576,8 @@ export function createEmptyThreadState(
     createdBy: "user",
     origin,
     policy: { runtimeMode: "approval-required", interactionMode: "default", maxDelegationDepth: 2 },
+    workspaceId: SCRATCH_WORKSPACE_ID,
+    scratchDir: null,
     pinned: false,
     archived: false,
     settled: false,
@@ -609,11 +627,20 @@ export function reduceThreadEvent(prev: ThreadState, ev: ThreadEvent): ThreadSta
 
   switch (ev.type) {
     case "thread.created": {
+      const workspaceId = ev.workspaceId?.trim() || SCRATCH_WORKSPACE_ID;
+      const scratchDir =
+        ev.scratchDir !== undefined
+          ? ev.scratchDir
+          : workspaceId === SCRATCH_WORKSPACE_ID
+            ? buildScratchDirPath(ev.threadId, ev.ts)
+            : null;
       return {
         ...prev,
         id: ev.threadId,
         origin: ev.origin,
         policy: ev.policy,
+        workspaceId,
+        scratchDir,
         title: ev.title,
         titleSource: ev.title ? "user" : prev.titleSource,
         createdAt: prev.createdAt > 0 ? Math.min(prev.createdAt, ev.ts) : ev.ts,
@@ -632,6 +659,8 @@ export function reduceThreadEvent(prev: ThreadState, ev: ThreadEvent): ThreadSta
         ...(p.pinned !== undefined ? { pinned: p.pinned } : {}),
         ...(p.archived !== undefined ? { archived: p.archived } : {}),
         ...(p.settled !== undefined ? { settled: p.settled } : {}),
+        ...(p.workspaceId !== undefined ? { workspaceId: p.workspaceId } : {}),
+        ...(p.scratchDir !== undefined ? { scratchDir: p.scratchDir } : {}),
         ...(p.policy !== undefined ? { policy: p.policy } : {}),
         ...(p.providerId !== undefined ? { providerId: p.providerId } : {}),
         ...(p.modelId !== undefined ? { modelId: p.modelId } : {}),
@@ -1616,7 +1645,10 @@ export function createThreadStorePlugin(
         },
 
         createDraft(opts) {
-          const events = createThreadEvents(opts);
+          const events = createThreadEvents({
+            ...opts,
+            scratchBase: opts?.scratchBase ?? (storageMode === "home" ? "data" : "var"),
+          });
           const created = events[0] as Extract<ThreadEvent, { type: "thread.created" }>;
           const id = created.threadId;
           const state = foldThreadEvents(id, events, {
@@ -1652,7 +1684,10 @@ export function createThreadStorePlugin(
         },
 
         async create(opts) {
-          const events = createThreadEvents(opts);
+          const events = createThreadEvents({
+            ...opts,
+            scratchBase: opts?.scratchBase ?? (storageMode === "home" ? "data" : "var"),
+          });
           const created = events[0] as Extract<ThreadEvent, { type: "thread.created" }>;
           const id = created.threadId;
           return withLock(id, async () => {

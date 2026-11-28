@@ -47,7 +47,7 @@ export function SyntheticEnvelopeCard(props: {
     const env = props.item;
     return (
       <div
-        class="w-full overflow-hidden rounded-xl border border-ag-rim border-l-[3px] border-l-ns-primary bg-ag-card"
+        class="w-full overflow-hidden rounded-xl border border-ag-rim border-l-[3px] border-l-ui-primary bg-ag-card"
         data-testid="synthetic-delegated-task-card"
       >
         <div class={CARD_HEAD_CLS}>
@@ -142,7 +142,7 @@ export function SyntheticEnvelopeCard(props: {
       <NsCollapsible
         open={expanded()}
         onOpenChange={setExpanded}
-        class="w-full overflow-hidden rounded-xl border border-ag-rim border-l-[3px] border-l-ns-primary bg-ag-card"
+        class="w-full overflow-hidden rounded-xl border border-ag-rim border-l-[3px] border-l-ui-primary bg-ag-card"
         data-testid="synthetic-side-chat-card"
       >
         <div class={CARD_HEAD_CLS}>

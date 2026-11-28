@@ -17,27 +17,41 @@ import {
   type StagedAttachment,
 } from "../attachments/attachmentStore";
 import { bootstrapAgentKernel } from "../bootstrap";
-import type {
-  AgentThinkingLevel,
-  ApprovalRequestRecord,
-  AttachmentRef,
-  DelegationRecord,
-  InteractionMode,
-  LlmProviderProfile,
-  McpServerProfile,
-  PlanApprovalRequestRecord,
-  QueuedInputItem,
-  RuntimeMode,
-  RuntimeRequestRecord,
-  RuntimeRequestResolution,
-  SessionStorageMode,
-  ThreadSearchMatch,
-  ThreadShell,
-  ThreadState,
-  TimelineItem,
-  TurnSpeedMetrics,
-  UserInputRequestRecord,
+import {
+  SCRATCH_WORKSPACE_ID,
+  type AgentThinkingLevel,
+  type AgentWorkspace,
+  type ApprovalRequestRecord,
+  type AttachmentRef,
+  type DelegationRecord,
+  type InteractionMode,
+  type LlmProviderProfile,
+  type McpServerProfile,
+  type PlanApprovalRequestRecord,
+  type QueuedInputItem,
+  type ResolvedThreadWorkspace,
+  type RuntimeMode,
+  type RuntimeRequestRecord,
+  type RuntimeRequestResolution,
+  type SessionStorageMode,
+  type ThreadSearchMatch,
+  type ThreadShell,
+  type ThreadState,
+  type TimelineItem,
+  type TurnSpeedMetrics,
+  type UserInputRequestRecord,
+  type WorkspaceFolderRef,
 } from "../domain/types";
+import {
+  buildScratchDirPath,
+  normalizeSpaceSubpath,
+} from "../config/workspaceStore";
+import type {
+  AvailableSpaceOption,
+  WorkspaceModalState,
+  WorkspaceModalSubmitPayload,
+} from "../components/WorkspaceModal";
+import { generateUuid } from "../utils/id";
 import type { Kernel } from "../kernel/kernel";
 import { TOKENS } from "../kernel/tokens";
 import { buildPiModel } from "../llm/modelCatalog";
@@ -149,7 +163,7 @@ export type SidePaneState =
   | { open: false }
   | { open: true; thread: ThreadState; liveView: LiveThreadView };
 
-export type ActivePopover = "none" | "sessions" | "model" | "palette";
+export type ActivePopover = "none" | "sessions" | "model" | "palette" | "workspace";
 
 const RUNTIME_MODE_ORDER: RuntimeMode[] = ["read-only", "approval-required", "auto"];
 const THINKING_CYCLE: AgentThinkingLevel[] = ["off", "minimal", "low", "medium", "high"];
@@ -159,6 +173,7 @@ function makeInitialDraftState(): ThreadState {
     createdBy: "user",
     origin: { kind: "root", rootThreadId: "" },
     policy: { runtimeMode: "approval-required", interactionMode: "default", maxDelegationDepth: 2 },
+    scratchBase: "var",
   });
   return foldThreadEvents("draft", events, { storage: "local" });
 }
@@ -251,8 +266,11 @@ export function useAgentState() {
   const [codemodeMode, setCodemodeMode] = createSignal<CodemodeMode>("on");
   const [commandsVersion, setCommandsVersion] = createSignal(0);
 
-  // Tier 1: Lightweight ThreadShell store
+  // Tier 1: Lightweight ThreadShell store & Named Workspaces
   const [threadShells, setThreadShells] = createSignal<ThreadShell[]>([]);
+  const [workspaces, setWorkspaces] = createSignal<AgentWorkspace[]>([]);
+  const [workspaceModalState, setWorkspaceModalState] =
+    createSignal<WorkspaceModalState>({ open: false });
 
   // Tier 2: Current Thread & strictly Object.is-stable QuietTimeline
   const initialDraft = makeInitialDraftState();
@@ -297,6 +315,8 @@ export function useAgentState() {
   const setModelMenuOpen = makePopoverSetter("model");
   const paletteOpen = createMemo(() => activePopover() === "palette");
   const setPaletteOpen = makePopoverSetter("palette");
+  const workspacePopoverOpen = createMemo(() => activePopover() === "workspace");
+  const setWorkspacePopoverOpen = makePopoverSetter("workspace");
   const [sidebarPrefOpen, setSidebarPrefOpen] = createSignal(true);
   const [viewportWidth, setViewportWidth] = createSignal(
     typeof window !== "undefined" ? window.innerWidth : 1280,
@@ -445,14 +465,66 @@ export function useAgentState() {
   );
   const mountsReady = createMemo(() => Array.isArray(meta().mounts));
   const hasHomeMount = createMemo(() =>
-    (meta().mounts ?? []).some((m) => m.mountPoint === "/data"),
+    (meta().mounts ?? []).some((m) => m.mountPoint === "/data" && m.writable),
   );
+  const hasScratchMount = createMemo(() =>
+    (meta().mounts ?? []).some(
+      (m) => (m.mountPoint === "/data" || m.mountPoint === "/var") && m.writable,
+    ),
+  );
+  const availableSpaces = createMemo<AvailableSpaceOption[]>(() => {
+    const map = new Map<string, AvailableSpaceOption>();
+    for (const s of meta().env?.availableSpaces ?? []) {
+      map.set(s.spaceHex, {
+        spaceHex: s.spaceHex,
+        name: s.name,
+        canWrite: s.canWrite,
+        isPersonal: s.isPersonal,
+      });
+    }
+    const active = meta().env?.activeSpace;
+    if (active && !map.has(active.spaceHex)) {
+      map.set(active.spaceHex, {
+        spaceHex: active.spaceHex,
+        name: active.name,
+        canWrite: active.canWrite,
+        isPersonal: active.isPersonal,
+      });
+    }
+    return Array.from(map.values());
+  });
   const spaceNamesByHex = createMemo<Record<string, string>>(() => {
     const map: Record<string, string> = {};
     for (const s of meta().env?.availableSpaces ?? []) map[s.spaceHex] = s.name;
     const active = meta().env?.activeSpace;
     if (active) map[active.spaceHex] = active.name;
     return map;
+  });
+  const activeWorkspace = createMemo<ResolvedThreadWorkspace>(() => {
+    // Subscribe reactively to workspaces, mounts, space names, and current thread
+    const _wsList = workspaces();
+    const _mounts = meta().mounts;
+    const _spaces = spaceNamesByHex();
+    void _wsList;
+    void _mounts;
+    void _spaces;
+    const cur = currentThread();
+    const k = kernel();
+    if (k) {
+      return k
+        .require(TOKENS.workspace)
+        .resolveThreadWorkspace(cur.workspaceId, cur.scratchDir);
+    }
+    return {
+      workspaceId: cur.workspaceId || SCRATCH_WORKSPACE_ID,
+      isScratch: !cur.workspaceId || cur.workspaceId === SCRATCH_WORKSPACE_ID,
+      name: t().scratchWorkspaceName,
+      folders: [],
+      primaryRoot: null,
+      mountedRoots: [],
+      missingSpaceFolders: [],
+      otherNamespaceMounts: [],
+    };
   });
   const activeSpaceToAttach = createMemo(() => {
     const active = meta().env?.activeSpace;
@@ -1008,7 +1080,21 @@ export function useAgentState() {
   };
 
   const scanMountedFilesAndInstructions = async (k = kernel()) => {
+    const allMounts = meta().mounts ?? [];
     const mounts = ctxMounts();
+    k?.optional(TOKENS.workspace)?.updateSnapshot(
+      {
+        mounts: allMounts.map((m) => ({
+          mountPoint: m.mountPoint,
+          writable: m.writable,
+          source: m.source,
+        })),
+        spaceNamesByHex: spaceNamesByHex(),
+        activeSpaceName: meta().env?.activeSpace?.name,
+      },
+      "ui:workspace_sync",
+    );
+
     const collected: string[] = [];
     const walk = async (dir: string, depth: number) => {
       if (depth > 3 || collected.length >= 160) return;
@@ -1029,13 +1115,18 @@ export function useAgentState() {
         // Ignore unreadable subdirectory
       }
     };
-    for (const m of mounts) await walk(m.mountPoint, 0);
+    const activeScratch = currentThread().scratchDir;
+    const scanRoots = new Set<string>(mounts.map((m) => m.mountPoint));
+    if (activeScratch && hasScratchMount()) {
+      scanRoots.add(activeScratch);
+    }
+    for (const root of scanRoots) await walk(root, 0);
     setMountedFiles(collected);
     const instr = await discoverWorkspaceProjectInstructions(api, mounts);
     setProjectInstructions(instr);
     k?.optional(TOKENS.workspace)?.updateSnapshot(
       {
-        mounts: mounts.map((m) => ({
+        mounts: allMounts.map((m) => ({
           mountPoint: m.mountPoint,
           writable: m.writable,
           source: m.source,
@@ -1056,8 +1147,29 @@ export function useAgentState() {
     setSidePane({ open: false });
   };
 
-  const startNewChat = (k = kernel()) => {
-    const next = k ? k.require(TOKENS.threads).createDraft() : makeInitialDraftState();
+  const startNewChatInWorkspace = (workspaceId: string, k = kernel()) => {
+    const ws =
+      workspaceId !== SCRATCH_WORKSPACE_ID
+        ? k?.optional(TOKENS.workspace)?.getWorkspace(workspaceId) ?? null
+        : null;
+    const effectiveWsId = ws ? ws.id : SCRATCH_WORKSPACE_ID;
+    const defaultPolicy = ws?.defaultPolicy
+      ? {
+          runtimeMode: ws.defaultPolicy.runtimeMode ?? "approval-required",
+          interactionMode: ws.defaultPolicy.interactionMode ?? "default",
+          maxDelegationDepth: 2,
+        }
+      : undefined;
+    const scratchBase: "data" | "var" = hasHomeMount() ? "data" : "var";
+    const next = k
+      ? k.require(TOKENS.threads).createDraft({
+          workspaceId: effectiveWsId,
+          scratchBase,
+          ...(defaultPolicy ? { policy: defaultPolicy } : {}),
+          ...(ws?.defaultProviderId ? { providerId: ws.defaultProviderId } : {}),
+          ...(ws?.defaultModelId ? { modelId: ws.defaultModelId } : {}),
+        })
+      : makeInitialDraftState();
     closeSideThread();
     setThreadSearchQuery("");
     setStagedInteractionMode(null);
@@ -1070,6 +1182,264 @@ export function useAgentState() {
     feedApi?.remeasureVisible();
     feedApi?.scrollToBottom(true);
     composerHandle?.focus();
+  };
+
+  const startNewChat = (k = kernel()) => {
+    const targetWsId = untrack(() => currentThread().workspaceId) || SCRATCH_WORKSPACE_ID;
+    startNewChatInWorkspace(targetWsId, k);
+  };
+
+  const startNewScratchChat = (k = kernel()) => {
+    startNewChatInWorkspace(SCRATCH_WORKSPACE_ID, k);
+  };
+
+  const openCreateWorkspaceModal = () => {
+    closeAllPopovers();
+    setWorkspaceModalState({ open: true, mode: "create" });
+  };
+
+  const openEditWorkspaceModal = (ws: AgentWorkspace) => {
+    closeAllPopovers();
+    setWorkspaceModalState({ open: true, mode: "edit", workspace: ws });
+  };
+
+  const openPromoteThreadModal = (thread = currentThread()) => {
+    closeAllPopovers();
+    setWorkspaceModalState({
+      open: true,
+      mode: "promote",
+      threadId: thread.id,
+      suggestedName: thread.title || "",
+      scratchDir: thread.scratchDir,
+    });
+  };
+
+  const closeWorkspaceModal = () => {
+    setWorkspaceModalState({ open: false });
+  };
+
+  const mountSpaceFolderForWorkspace = async (opts: {
+    spaceHex: string;
+    spaceName: string;
+    spaceSubpath: string;
+    writable: boolean;
+    existingMountPoints: string[];
+  }): Promise<WorkspaceFolderRef | null> => {
+    const k = kernel();
+    const cleanSubpath = normalizeSpaceSubpath(opts.spaceSubpath);
+    const subpathTail =
+      cleanSubpath === "/"
+        ? opts.spaceName
+        : cleanSubpath.split("/").filter(Boolean).pop() || opts.spaceName;
+    const wsSvc = k?.optional(TOKENS.workspace);
+    const existingAll = new Set<string>(opts.existingMountPoints);
+    for (const m of ctxMounts()) existingAll.add(m.mountPoint);
+    const mountPoint = wsSvc
+      ? wsSvc.allocateMountPoint(subpathTail, opts.spaceHex.slice(0, 6))
+      : `/ctx/${slugify(subpathTail, opts.spaceHex)}`;
+    try {
+      await api.sys.requestSpaceMount({
+        spaceHex: opts.spaceHex,
+        mountPoint,
+        spaceSubpath: cleanSubpath,
+        writable: opts.writable,
+      });
+      await scanMountedFilesAndInstructions(k);
+      const live = (meta().mounts ?? []).find(
+        (m) =>
+          m.mountPoint === mountPoint ||
+          m.source === `space:${opts.spaceHex}:${cleanSubpath}`,
+      );
+      return {
+        kind: "space",
+        id: `fld_${generateUuid()}`,
+        label:
+          cleanSubpath === "/"
+            ? opts.spaceName
+            : `${opts.spaceName} / ${subpathTail}`,
+        spaceHex: opts.spaceHex,
+        spaceSubpath: cleanSubpath,
+        mountPoint: live?.mountPoint ?? mountPoint,
+        writable: live?.writable ?? opts.writable,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const remountWorkspaceFolder = async (
+    folder: Extract<WorkspaceFolderRef, { kind: "space" }>,
+  ): Promise<boolean> => {
+    try {
+      await api.sys.requestSpaceMount({
+        spaceHex: folder.spaceHex,
+        mountPoint: folder.mountPoint,
+        spaceSubpath: normalizeSpaceSubpath(folder.spaceSubpath),
+        writable: folder.writable,
+      });
+      await scanMountedFilesAndInstructions(kernel());
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const remountMissingWorkspaceFolders = async (workspaceId: string) => {
+    const k = kernel();
+    if (!k) return;
+    const ws = k.require(TOKENS.workspace).getWorkspace(workspaceId);
+    if (!ws) return;
+    const resolved = k.require(TOKENS.workspace).resolveThreadWorkspace(ws.id, null);
+    for (const missing of resolved.missingSpaceFolders) {
+      const ref = ws.folders.find(
+        (f): f is Extract<WorkspaceFolderRef, { kind: "space" }> =>
+          f.kind === "space" && f.id === missing.id,
+      );
+      if (!ref) continue;
+      const ok = await remountWorkspaceFolder(ref);
+      if (!ok) break;
+    }
+  };
+
+  const moveThreadToWorkspace = async (
+    threadId: string,
+    targetWorkspaceId: string,
+  ) => {
+    const k = kernel();
+    if (!k) return;
+    const thr = k.require(TOKENS.threads);
+    if (runningThreadIds().has(threadId)) {
+      showComposerNotice(t().workspaceMoveBlockedRunning, "warn");
+      return;
+    }
+    const targetWs =
+      targetWorkspaceId === SCRATCH_WORKSPACE_ID
+        ? null
+        : k.require(TOKENS.workspace).getWorkspace(targetWorkspaceId);
+    const effectiveWsId = targetWs ? targetWs.id : SCRATCH_WORKSPACE_ID;
+    const cur =
+      thr.getDraft(threadId) ??
+      thr.getCachedState(threadId) ??
+      (await thr.get(threadId));
+    if (cur.workspaceId === effectiveWsId) return;
+
+    const scratchBase: "data" | "var" = hasHomeMount() ? "data" : "var";
+    const patch = {
+      workspaceId: effectiveWsId,
+      ...(effectiveWsId === SCRATCH_WORKSPACE_ID && !cur.scratchDir
+        ? {
+            scratchDir: buildScratchDirPath(
+              cur.id,
+              cur.createdAt || Date.now(),
+              scratchBase,
+            ),
+          }
+        : {}),
+    };
+    const updated = await thr.patchMeta(threadId, patch);
+    if (updated.id === currentThread().id) {
+      setActiveThreadProjection(updated);
+      void scanMountedFilesAndInstructions(k);
+    }
+    showComposerNotice(
+      t().workspaceMovedNotice(targetWs ? targetWs.name : t().scratchWorkspaceName),
+      "info",
+    );
+  };
+
+  const submitWorkspaceModal = async (payload: WorkspaceModalSubmitPayload) => {
+    const k = kernel();
+    if (!k) return;
+    const wsSvc = k.require(TOKENS.workspace);
+    const st = workspaceModalState();
+    if (!st.open) return;
+
+    const defaultPolicy =
+      payload.defaultRuntimeMode === null || payload.defaultRuntimeMode === undefined
+        ? undefined
+        : { runtimeMode: payload.defaultRuntimeMode };
+
+    if (st.mode === "create") {
+      const created = await wsSvc.createWorkspace({
+        name: payload.name,
+        folders: payload.folders,
+        primaryFolderId: payload.primaryFolderId,
+        defaultPolicy,
+      });
+      setWorkspaces(wsSvc.listWorkspaces());
+      startNewChatInWorkspace(created.id, k);
+      showComposerNotice(t().workspaceCreatedNotice(created.name), "info");
+      return;
+    }
+
+    if (st.mode === "edit") {
+      await wsSvc.updateWorkspace(st.workspace.id, {
+        name: payload.name,
+        folders: payload.folders,
+        primaryFolderId: payload.primaryFolderId,
+        defaultPolicy: defaultPolicy ?? null,
+      });
+      setWorkspaces(wsSvc.listWorkspaces());
+      void scanMountedFilesAndInstructions(k);
+      return;
+    }
+
+    if (st.mode === "promote") {
+      const created = await wsSvc.createWorkspace({
+        name: payload.name,
+        folders: payload.folders,
+        primaryFolderId: payload.primaryFolderId,
+        defaultPolicy,
+      });
+      setWorkspaces(wsSvc.listWorkspaces());
+      const thr = k.require(TOKENS.threads);
+      const updated = await thr.patchMeta(st.threadId, { workspaceId: created.id });
+      if (updated.id === currentThread().id) {
+        setActiveThreadProjection(updated);
+      }
+      void scanMountedFilesAndInstructions(k);
+      showComposerNotice(t().workspacePromotedNotice(created.name), "info");
+    }
+  };
+
+  const deleteWorkspaceById = async (workspaceId: string) => {
+    const k = kernel();
+    if (!k) return;
+    const wsSvc = k.require(TOKENS.workspace);
+    const existing = wsSvc.getWorkspace(workspaceId);
+    if (!existing) return;
+    const thr = k.require(TOKENS.threads);
+    // Preserve all conversations cleanly by moving them back to Scratch before deleting the workspace
+    const affected = thr
+      .listShells({ includeArchived: true, includeSubagents: true })
+      .filter((s) => s.workspaceId === workspaceId);
+    const scratchBase: "data" | "var" = hasHomeMount() ? "data" : "var";
+    for (const shell of affected) {
+      await thr.patchMeta(shell.id, {
+        workspaceId: SCRATCH_WORKSPACE_ID,
+        ...(shell.scratchDir
+          ? {}
+          : {
+              scratchDir: buildScratchDirPath(
+                shell.id,
+                shell.createdAt || Date.now(),
+                scratchBase,
+              ),
+            }),
+      });
+    }
+    await wsSvc.deleteWorkspace(workspaceId);
+    setWorkspaces(wsSvc.listWorkspaces());
+    if (currentThread().workspaceId === workspaceId) {
+      const updated = await thr.patchMeta(currentThread().id, {
+        workspaceId: SCRATCH_WORKSPACE_ID,
+        ...(currentThread().scratchDir
+          ? {}
+          : { scratchDir: buildScratchDirPath(currentThread().id, Date.now(), scratchBase) }),
+      });
+      setActiveThreadProjection(updated);
+    }
+    showComposerNotice(t().workspaceDeletedNotice(existing.name), "info");
   };
 
   const openSideThread = async (threadId: string) => {
@@ -1981,6 +2351,9 @@ export function useAgentState() {
         bus.on("threads:list", ({ shells }) => {
           setThreadShells(shells);
         }),
+        bus.on("workspaces:changed", ({ workspaces: nextWorkspaces }) => {
+          setWorkspaces(nextWorkspaces);
+        }),
         bus.on("thread:changed", (ev) => {
           setPendingRequests(thr.listPendingRequests());
           if (ev.kind === "deleted") {
@@ -2192,6 +2565,10 @@ export function useAgentState() {
       await scanMountedFilesAndInstructions(k);
       await Promise.all([
         k.require(TOKENS.config).refreshAll().then(() => syncConfigSignals(k)),
+        k
+          .require(TOKENS.workspace)
+          .reloadWorkspaces()
+          .then((list) => setWorkspaces(list)),
         refreshThreads(k),
         k.optional(TOKENS.skills)?.refresh(),
         k.optional(TOKENS.userExtensions)?.refresh(),
@@ -2606,6 +2983,25 @@ export function useAgentState() {
     // Composer / Statuses / Context / UI
     contextUsage,
     ctxMounts,
+    hasScratchMount,
+    availableSpaces,
+    workspaces,
+    activeWorkspace,
+    workspaceModalState,
+    openCreateWorkspaceModal,
+    openEditWorkspaceModal,
+    openPromoteThreadModal,
+    closeWorkspaceModal,
+    mountSpaceFolderForWorkspace,
+    remountWorkspaceFolder,
+    remountMissingWorkspaceFolders,
+    submitWorkspaceModal,
+    deleteWorkspaceById,
+    moveThreadToWorkspace,
+    startNewChatInWorkspace,
+    startNewScratchChat,
+    workspacePopoverOpen,
+    setWorkspacePopoverOpen,
     projectInstructions,
     activeSpaceToAttach,
     handleAttachActiveSpace,

@@ -46,7 +46,14 @@ export function createFsToolsPlugin(vfs: FsToolsVfs): Plugin {
     setup(kernel) {
       const registry = kernel.require(TOKENS.tools);
       const bus = kernel.optional(TOKENS.eventBus);
+      const workspace = kernel.optional(TOKENS.workspace);
       const observationTracker = new FsObservationTracker();
+
+      const resolveDefaultCwd = (ctx: {
+        workspaceId?: string;
+        scratchDir?: string | null;
+      }): string | null =>
+        workspace?.resolveThreadWorkspace(ctx.workspaceId, ctx.scratchDir).primaryRoot ?? null;
 
       const specs: ToolSpec[] = [
         {
@@ -62,6 +69,7 @@ export function createFsToolsPlugin(vfs: FsToolsVfs): Plugin {
           create: (ctx) =>
             createReadTool(vfs, {
               threadId: ctx.threadId,
+              defaultCwd: resolveDefaultCwd(ctx),
               observationTracker,
             }),
         },
@@ -77,9 +85,10 @@ export function createFsToolsPlugin(vfs: FsToolsVfs): Plugin {
           create: (ctx) =>
             createEditTool(vfs, {
               threadId: ctx.threadId,
+              defaultCwd: resolveDefaultCwd(ctx),
               observationTracker,
             }),
-          previewDiff: (args) => previewEditDiff(vfs, args),
+          previewDiff: (args, ctx) => previewEditDiff(vfs, args, resolveDefaultCwd(ctx)),
         },
         {
           id: "tools:fs:write",
@@ -93,9 +102,10 @@ export function createFsToolsPlugin(vfs: FsToolsVfs): Plugin {
           create: (ctx) =>
             createWriteTool(vfs, {
               threadId: ctx.threadId,
+              defaultCwd: resolveDefaultCwd(ctx),
               observationTracker,
             }),
-          previewDiff: (args) => previewWriteDiff(vfs, args),
+          previewDiff: (args, ctx) => previewWriteDiff(vfs, args, resolveDefaultCwd(ctx)),
         },
       ];
 
