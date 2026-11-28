@@ -48,7 +48,7 @@ export interface SplitTreeViewProps {
 }
 
 const paneMicroBtnClass =
-  "inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[5px] border-0 bg-transparent text-ui-muted transition-colors duration-100 hover:bg-ui-surface-high hover:text-ui-ink";
+  "inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-ui-muted transition-colors duration-100 hover:bg-ui-surface-high hover:text-ui-ink";
 
 interface PaneLeafViewProps {
   paneId: string;
@@ -118,7 +118,7 @@ function PaneLeafView(props: PaneLeafViewProps) {
       <Show when={showHeader()}>
         <div
           class={cn(
-            "ns-anim-slide-down flex h-[26px] shrink-0 items-center justify-between gap-2 border-b border-ui-border px-2.5 select-none transition-colors duration-100",
+            "ns-anim-slide-down flex h-7 shrink-0 items-center justify-between gap-2 border-b border-ui-border px-2.5 select-none transition-colors duration-100",
             isActive()
               ? "bg-ui-primary-container/25 text-ui-ink"
               : "bg-ui-surface-low/80 text-ui-muted",

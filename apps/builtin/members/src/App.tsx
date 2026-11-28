@@ -24,6 +24,8 @@ import {
   NsDialog,
   NsIconButton,
   RefreshCwIcon,
+  XIcon,
+  cn,
   type AvatarEditorLabels,
 } from "@spacekernel/ui";
 import {
@@ -659,7 +661,7 @@ export function App() {
 
   return (
     <div class="members-shell">
-      <Show when={collaborativeSpaces().length > 0}>
+      <Show when={collaborativeSpaces().length > 1}>
         <nav
           class="members-space-rail"
           data-testid="members-space-rail"
@@ -749,12 +751,23 @@ export function App() {
         <div
           class={
             errorMsg()
-              ? "ns-banner warn rounded-ui-md border border-ui-border"
+              ? "ns-banner warn flex items-center justify-between gap-2 rounded-ui-md border border-ui-border"
               : "hidden"
           }
           id="errorBanner"
         >
-          {errorMsg() || ""}
+          <span class="min-w-0 flex-1">{errorMsg() || ""}</span>
+          <Show when={errorMsg()}>
+            <button
+              type="button"
+              class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-current opacity-75 transition hover:bg-ui-ink/10 hover:opacity-100"
+              aria-label={dict().dismiss}
+              title={dict().dismiss}
+              onClick={() => setErrorMsg(null)}
+            >
+              <XIcon size={13} strokeWidth={2.2} />
+            </button>
+          </Show>
         </div>
 
         <InviteCard
@@ -785,7 +798,11 @@ export function App() {
             <div class="flex flex-col gap-2" id="grantsList">
               <Show
                 when={grants().length > 0}
-                fallback={<EmptyState title={dict().noGrants} />}
+                fallback={
+                  <div class="rounded-ui-md border border-dashed border-ui-border bg-ui-surface-low/50 px-3.5 py-2.5 text-[0.7813rem] text-ui-muted">
+                    {dict().noGrants}
+                  </div>
+                }
               >
                 <For each={grants()}>
                   {(g) => (
@@ -801,7 +818,18 @@ export function App() {
                           <span class="ns-pill">
                             {dict().roles[g.role] || g.role}
                           </span>
-                          <span class="ns-pill">
+                          <span
+                            class={cn(
+                              "ns-pill",
+                              g.lifecycle === "active" &&
+                                "!bg-ui-success/14 !text-ui-success",
+                              g.lifecycle === "revoked" &&
+                                "!bg-ui-error-container !text-ui-on-error-container",
+                              (g.lifecycle === "expired" ||
+                                g.lifecycle === "exhausted") &&
+                                "!bg-ui-surface-high !text-ui-muted",
+                            )}
+                          >
                             {grantStatusLabel(g)}
                           </span>
                         </div>

@@ -10,6 +10,7 @@ export const filesZh: FilesDict = {
   pinnedSection: "已固定",
   personalBadge: "个人",
   readOnlyBadge: "只读",
+  volumesCount: (n: number) => `${n} 个空间`,
   membersCount: (n: number) => `${n} 位成员`,
   togglePlaces: "展开/收起位置栏",
   noVolumes: "暂无可用空间卷",

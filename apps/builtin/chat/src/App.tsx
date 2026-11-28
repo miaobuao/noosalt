@@ -41,7 +41,14 @@ import {
   type SpaceStatusSummary,
 } from "@spacekernel/sdk";
 import { useLocale, useSpaceKernelEnv } from "@spacekernel/sdk-solid";
-import { EmptyState, MemberAvatar, PromptModal } from "@spacekernel/ui";
+import {
+  ArrowLeftIcon,
+  EmptyState,
+  MemberAvatar,
+  PromptModal,
+  UsersIcon,
+  XIcon,
+} from "@spacekernel/ui";
 import {
   DEFAULT_MESSAGE_PAGE_LIMIT,
   conversationDomainHex,
@@ -1878,6 +1885,7 @@ export function App() {
       if (e.key === "Escape") {
         if (openPickerMsgId()) setOpenPickerMsgId(null);
         if (insertMenuOpen()) setInsertMenuOpen(false);
+        if (createModal().kind !== "none") setCreateModal({ kind: "none" });
       }
     };
     window.addEventListener("pagehide", handlePageHide);
@@ -2155,7 +2163,13 @@ export function App() {
                         </span>
                       </Show>
                       <Show when={conv.parentAccessBlocked}>
-                        <span class="ns-pill ns-pill-warn">!</span>
+                        <span
+                          class="ns-pill ns-pill-warn"
+                          title={dict().parentBlockedBanner}
+                          aria-label={dict().parentBlockedBanner}
+                        >
+                          !
+                        </span>
                       </Show>
                     </span>
                   </button>
@@ -2206,8 +2220,13 @@ export function App() {
                           {dict().draftBadge}
                         </span>
                       </Show>
-                      <span class="ns-pill">
-                        {String((conv.participantUserHexes || []).length)}
+                      <span
+                        class="conv-member-count"
+                        title={dict().groupKindLabel((conv.participantUserHexes || []).length)}
+                        aria-label={dict().groupKindLabel((conv.participantUserHexes || []).length)}
+                      >
+                        <UsersIcon size={11} />
+                        <span>{String((conv.participantUserHexes || []).length)}</span>
                       </span>
                     </span>
                   </button>
@@ -2237,21 +2256,7 @@ export function App() {
                   title={dict().back}
                   onClick={() => setMobilePane("list")}
                 >
-                  <svg
-                    width="16"
-                    height="16"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    aria-hidden="true"
-                  >
-                    <line x1="4" y1="7" x2="20" y2="7" />
-                    <line x1="4" y1="12" x2="20" y2="12" />
-                    <line x1="4" y1="17" x2="14" y2="17" />
-                  </svg>
+                  <ArrowLeftIcon size={16} />
                 </button>
                 <div class="thread-header-meta">
                   <Show when={conv().kind === "Dm" ? dmPeerHex(conv()) : null}>
@@ -2293,7 +2298,20 @@ export function App() {
               </div>
 
               <Show when={errorMsg()}>
-                {(err) => <div class="ns-banner warn">{err()}</div>}
+                {(err) => (
+                  <div class="ns-banner warn chat-error-banner" role="alert">
+                    <span>{err()}</span>
+                    <button
+                      type="button"
+                      class="chat-banner-dismiss"
+                      title={dict().dismiss}
+                      aria-label={dict().dismiss}
+                      onClick={() => setErrorMsg(null)}
+                    >
+                      <XIcon size={13} />
+                    </button>
+                  </div>
+                )}
               </Show>
 
               <Show when={isConversationBlocked(conv())}>
@@ -2611,12 +2629,27 @@ export function App() {
                         placeholder={dict().composerPlaceholder}
                         disabled={!canSendInActive() || sending()}
                         value={composerText()}
-                        onInput={(e) => handleComposerInput(e.currentTarget.value)}
+                        onInput={(e) => {
+                          const el = e.currentTarget;
+                          el.style.height = "auto";
+                          el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
+                          handleComposerInput(el.value);
+                        }}
                         onPaste={handleComposerPaste}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter" && !e.shiftKey) {
+                          if (
+                            e.key === "Enter" &&
+                            !e.shiftKey &&
+                            !e.isComposing &&
+                            e.keyCode !== 229
+                          ) {
                             e.preventDefault();
-                            submitComposer().catch(() => {});
+                            const el = e.currentTarget;
+                            submitComposer()
+                              .then(() => {
+                                el.style.height = "auto";
+                              })
+                              .catch(() => {});
                           }
                         }}
                       />
@@ -2752,7 +2785,18 @@ export function App() {
             }}
           >
             <div class="ns-modal" role="dialog" aria-modal="true">
-              <h3 class="ns-modal-title">{dict().newDmTitle}</h3>
+              <div class="chat-modal-head">
+                <h3 class="ns-modal-title">{dict().newDmTitle}</h3>
+                <button
+                  type="button"
+                  class="ns-icon-btn"
+                  aria-label={dict().cancel}
+                  title={dict().cancel}
+                  onClick={() => setCreateModal({ kind: "none" })}
+                >
+                  <XIcon size={15} />
+                </button>
+              </div>
               <div class="modal-member-list">
                 <Show
                   when={otherMembers().length > 0}
@@ -2826,7 +2870,18 @@ export function App() {
               }}
             >
               <div class="ns-modal" role="dialog" aria-modal="true">
-                <h3 class="ns-modal-title">{dict().newGroupTitle}</h3>
+                <div class="chat-modal-head">
+                  <h3 class="ns-modal-title">{dict().newGroupTitle}</h3>
+                  <button
+                    type="button"
+                    class="ns-icon-btn"
+                    aria-label={dict().cancel}
+                    title={dict().cancel}
+                    onClick={() => setCreateModal({ kind: "none" })}
+                  >
+                    <XIcon size={15} />
+                  </button>
+                </div>
                 <div class="modal-notice">{dict().groupHistoryNotice}</div>
                 <input
                   type="text"
@@ -2927,7 +2982,18 @@ export function App() {
               }}
             >
               <div class="ns-modal" role="dialog" aria-modal="true">
-                <h3 class="ns-modal-title">{dict().newBoardTitle}</h3>
+                <div class="chat-modal-head">
+                  <h3 class="ns-modal-title">{dict().newBoardTitle}</h3>
+                  <button
+                    type="button"
+                    class="ns-icon-btn"
+                    aria-label={dict().cancel}
+                    title={dict().cancel}
+                    onClick={() => setCreateModal({ kind: "none" })}
+                  >
+                    <XIcon size={15} />
+                  </button>
+                </div>
                 <input
                   type="text"
                   class="ns-input"

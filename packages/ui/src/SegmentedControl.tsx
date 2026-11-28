@@ -9,7 +9,7 @@ export interface SegmentedOption<T extends string> {
 
 export interface SegmentedControlProps<T extends string> {
   options: ReadonlyArray<SegmentedOption<T>>;
-  value: T;
+  value: T | null;
   onChange: (next: T) => void;
   role?: "tablist" | "radiogroup";
   id?: string;
@@ -22,7 +22,8 @@ export function SegmentedControl<T extends string>(props: SegmentedControlProps<
   const [indicator, setIndicator] = createSignal<{ left: number; width: number } | null>(null);
 
   const measureIndicator = () => {
-    const activeBtn = buttonRefs.get(props.value);
+    const val = props.value;
+    const activeBtn = val !== null ? buttonRefs.get(val) : undefined;
     if (!activeBtn || activeBtn.offsetWidth <= 0) {
       setIndicator(null);
       return;

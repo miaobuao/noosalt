@@ -117,7 +117,12 @@ export function PinnedPane(props: PinnedPaneProps) {
       <aside
         ref={(el) => props.onContainerRef(el)}
         data-testid="global-pinned-pane"
-        class="ns-anim-slide-right flex h-full shrink-0 flex-col overflow-hidden border-l border-[var(--ui-border)] bg-transparent"
+        class={cn(
+          "ns-anim-slide-right flex h-full shrink-0 flex-col overflow-hidden border-l border-[var(--ui-border)] bg-transparent transition-shadow duration-150",
+          activeSurface() &&
+            props.activeSurfaceId === activeSurface() &&
+            "ring-1 ring-inset ring-[var(--ui-primary)]/40",
+        )}
         style={{ width: `${clampedWidth()}px` }}
       >
         <div
@@ -160,16 +165,16 @@ export function PinnedPane(props: PinnedPaneProps) {
                       }
                     }}
                     class={cn(
-                      "flex h-7 max-w-[14rem] shrink-0 cursor-pointer items-center gap-1.5 rounded-[0.5rem] px-2 text-xs transition-colors",
+                      "flex h-7 max-w-[14rem] shrink-0 cursor-pointer items-center gap-1.5 rounded-[0.5rem] px-2 text-xs transition-all duration-150",
                       selected()
-                        ? "bg-[var(--ui-surface)] font-medium text-[var(--ui-ink)] shadow-[var(--ui-shadow-xs)]"
+                        ? "wb-tab-active"
                         : "text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)]/70 hover:text-[var(--ui-ink)]",
                     )}
                   >
                     <AppIcon
                       appId={inst()?.appId ?? "sys.workbench"}
                       iconDataUrl={inst()?.iconDataUrl}
-                      size={14}
+                      size={15}
                     />
                     <span class="truncate">{labelFor(surfaceId)}</span>
                     <Show when={inst()?.windowDirty}>
@@ -239,8 +244,6 @@ export function PinnedPane(props: PinnedPaneProps) {
                 activeInst()?.lifecycle.state === "Running"
                   ? "wb-slot-transparent"
                   : "wb-slot-interactive flex items-center justify-center",
-                props.activeSurfaceId === sid &&
-                  "ring-1 ring-inset ring-[var(--ui-primary)]/35",
               )}
             >
               <Show when={activeInst() && activeInst()!.lifecycle.state !== "Running"}>

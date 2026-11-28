@@ -1,34 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <defs>
-    <linearGradient id="tm-bg" x1="8" y1="2" x2="56" y2="62" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#313F58"/>
-      <stop offset="52%" stop-color="#20293B"/>
-      <stop offset="100%" stop-color="#161D2B"/>
+    <linearGradient id="tm-bg" x1="10" y1="0" x2="54" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2D3648"/>
+      <stop offset="52%" stop-color="#191F2D"/>
+      <stop offset="100%" stop-color="#0E121B"/>
     </linearGradient>
-    <radialGradient id="tm-sheen" cx="16" cy="10" r="38" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    <radialGradient id="tm-sheen" cx="18" cy="8" r="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#94A3B8" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#191F2D" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="tm-well" x1="32" y1="7" x2="32" y2="57" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#111723" stop-opacity="0.68"/>
-      <stop offset="100%" stop-color="#1D273A" stop-opacity="0.42"/>
+    <radialGradient id="tm-ambient" cx="34" cy="44" r="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0E121B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tm-prompt" x1="15" y1="20" x2="30" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#E0F2FE"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
     </linearGradient>
-    <linearGradient id="tm-prompt" x1="16" y1="21" x2="31" y2="43" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#7DD3FC"/>
-      <stop offset="55%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#0EA5E9"/>
-    </linearGradient>
-    <linearGradient id="tm-cursor" x1="32" y1="38" x2="48" y2="44" gradientUnits="userSpaceOnUse">
+    <linearGradient id="tm-cursor" x1="32" y1="38" x2="49" y2="44" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#6EE7B7"/>
       <stop offset="100%" stop-color="#10B981"/>
     </linearGradient>
   </defs>
-  <rect width="64" height="64" rx="18" fill="url(#tm-bg)"/>
-  <rect width="64" height="64" rx="18" fill="url(#tm-sheen)"/>
-  <rect x="6.5" y="6.5" width="51" height="51" rx="12.5" fill="url(#tm-well)" stroke="#94A3B8" stroke-opacity="0.18"/>
-  <rect x="0.5" y="0.5" width="63" height="63" rx="17.5" stroke="#94A3B8" stroke-opacity="0.28"/>
-  <path d="M17.5 22.2L29.2 32L17.5 41.8" stroke="#38BDF8" stroke-opacity="0.24" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M17.5 22.2L29.2 32L17.5 41.8" stroke="url(#tm-prompt)" stroke-width="5.1" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="31" y="36.8" width="18" height="9" rx="4.5" fill="#34D399" fill-opacity="0.22"/>
-  <rect x="33" y="38.7" width="14.2" height="5.2" rx="2.6" fill="url(#tm-cursor)"/>
+  <rect width="64" height="64" fill="url(#tm-bg)"/>
+  <rect width="64" height="64" fill="url(#tm-sheen)"/>
+  <rect width="64" height="64" fill="url(#tm-ambient)"/>
+  <path d="M16 21.5L29 32L16 42.5" stroke="#020617" stroke-opacity="0.45" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round" transform="translate(0 1.6)"/>
+  <path d="M16 21.5L29 32L16 42.5" stroke="url(#tm-prompt)" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="32.5" y="39.8" width="16" height="5.2" rx="2.6" fill="#020617" fill-opacity="0.45"/>
+  <rect x="32.5" y="38.2" width="16" height="5.2" rx="2.6" fill="url(#tm-cursor)"/>
 </svg>

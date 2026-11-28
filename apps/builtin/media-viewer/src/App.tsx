@@ -325,6 +325,17 @@ export function App() {
 
   onMount(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (
+        targetEl &&
+        (targetEl.tagName === "INPUT" ||
+          targetEl.tagName === "TEXTAREA" ||
+          targetEl.tagName === "SELECT" ||
+          targetEl.isContentEditable)
+      ) {
+        return;
+      }
       const s = state();
       if ((e.key === "i" || e.key === "I") && (s.kind === "image" || s.kind === "video")) {
         e.preventDefault();

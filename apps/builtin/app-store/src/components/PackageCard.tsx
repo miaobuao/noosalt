@@ -134,8 +134,9 @@ export function PackageCard(props: PackageCardProps) {
       </Show>
 
       <Show when={props.pkg.installStatus === "BuiltIn" && isActiveDesktop()}>
-        <span class="inline-flex h-[28px] items-center rounded-full bg-ui-primary-container px-3 text-[0.7188rem] font-semibold text-ui-on-primary-container">
-          {props.dict.activeDesktop}
+        <span class="inline-flex items-center gap-1.5 rounded-md border border-ui-primary/25 bg-ui-primary-container/65 px-2 py-0.5 text-[0.6875rem] font-semibold text-ui-on-primary-container">
+          <span class="h-1.5 w-1.5 rounded-full bg-ui-primary" aria-hidden="true" />
+          <span>{props.dict.activeDesktop}</span>
         </span>
       </Show>
     </div>

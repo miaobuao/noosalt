@@ -46,11 +46,12 @@
               "prefs_write",
               "asset_read",
               "asset_write",
-              "node_read"
+              "node_read",
+              "storage_manage"
             ],
             "reason": {
-              "en": "Read and update appearance preferences, workbench backdrop media, and local node status",
-              "zh": "读取和更新外观偏好、工作台背景媒体与本地节点状态"
+              "en": "Read and update appearance preferences, workbench backdrop media, local node status, and local storage settings",
+              "zh": "读取和更新外观偏好、工作台背景媒体、本地节点状态与本机存储设置"
             }
           },
           {

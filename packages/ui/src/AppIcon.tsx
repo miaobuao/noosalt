@@ -35,40 +35,53 @@ export interface AppIconProps {
 }
 
 const BUILTIN_ACCENTS: Record<string, string> = {
-  [PKG_WORKBENCH]: "#2563EB",
-  [PKG_FILES]: "#0284C7",
-  [PKG_CHAT]: "#0D9488",
-  [PKG_MEMBERS]: "#059669",
-  [PKG_APP_STORE]: "#A21CAF",
-  [PKG_TERMINAL]: "#1B2230",
-  [PKG_MARKDOWN]: "#4338CA",
-  [PKG_TEXT_EDITOR]: "#EA580C",
-  [PKG_MEDIA_VIEWER]: "#E11D48",
-  [PKG_AGENT]: "#7C3AED",
-  [PKG_SETTINGS]: "#334155",
+  [PKG_WORKBENCH]: "#3145D2",
+  [PKG_FILES]: "#2563EB",
+  [PKG_CHAT]: "#0D9468",
+  [PKG_MEMBERS]: "#DC5B3C",
+  [PKG_APP_STORE]: "#4F46E5",
+  [PKG_TERMINAL]: "#38BDF8",
+  [PKG_MARKDOWN]: "#3145D2",
+  [PKG_TEXT_EDITOR]: "#D67C12",
+  [PKG_MEDIA_VIEWER]: "#D9335E",
+  [PKG_AGENT]: "#8B5CF6",
+  [PKG_SETTINGS]: "#64748B",
 };
 
 const PALETTES: ReadonlyArray<readonly [string, string]> = [
-  ["#60A5FA", "#2563EB"],
-  ["#FBBF24", "#EA580C"],
-  ["#34D399", "#059669"],
-  ["#A78BFA", "#6D28D9"],
-  ["#FB7185", "#E11D48"],
-  ["#38BDF8", "#0284C7"],
+  ["#3B82F6", "#1D4ED8"],
+  ["#EE7252", "#C24124"],
+  ["#18B981", "#047857"],
+  ["#7C6CF6", "#4338CA"],
+  ["#E4426B", "#9F1239"],
+  ["#EDA22E", "#B8620B"],
 ];
 
-function fallbackGradient(appId: string, accent?: string | null): string {
-  const effectiveAccent = accent ?? BUILTIN_ACCENTS[appId];
-  if (effectiveAccent && /^#[0-9a-fA-F]{6}$/.test(effectiveAccent)) {
-    return `linear-gradient(145deg, color-mix(in srgb, ${effectiveAccent} 80%, #ffffff), ${effectiveAccent})`;
-  }
+function hashAppId(appId: string): number {
   let h = 0;
   for (let i = 0; i < appId.length; i++) {
     h = (h * 31 + appId.charCodeAt(i)) >>> 0;
   }
-  const palette = PALETTES[h % PALETTES.length] ?? PALETTES[0] ?? ["#1d4ed8", "#1e3a8a"];
+  return h;
+}
+
+export function resolveAppAccent(appId: string, accent?: string | null): string {
+  const effectiveAccent = accent ?? BUILTIN_ACCENTS[appId];
+  if (effectiveAccent && /^#[0-9a-fA-F]{6}$/.test(effectiveAccent)) {
+    return effectiveAccent;
+  }
+  const palette = PALETTES[hashAppId(appId) % PALETTES.length] ?? PALETTES[0]!;
+  return palette[0];
+}
+
+function fallbackGradient(appId: string, accent?: string | null): string {
+  const effectiveAccent = accent ?? BUILTIN_ACCENTS[appId];
+  if (effectiveAccent && /^#[0-9a-fA-F]{6}$/.test(effectiveAccent)) {
+    return `linear-gradient(155deg, color-mix(in srgb, ${effectiveAccent} 82%, #ffffff), ${effectiveAccent} 55%, color-mix(in srgb, ${effectiveAccent} 78%, #000000))`;
+  }
+  const palette = PALETTES[hashAppId(appId) % PALETTES.length] ?? PALETTES[0] ?? ["#3B82F6", "#1D4ED8"];
   const [from, to] = palette;
-  return `linear-gradient(145deg, ${from}, ${to})`;
+  return `linear-gradient(155deg, ${from}, ${to})`;
 }
 
 function BuiltinFallbackGlyph(props: { appId: string; size: number }) {
@@ -143,7 +156,13 @@ function BuiltinFallbackGlyph(props: { appId: string; size: number }) {
 
 export function AppIcon(props: AppIconProps) {
   const size = () => props.size ?? 30;
-  const radius = () => props.radius ?? Math.round(size() * 0.28);
+  const radius = () => props.radius ?? Math.round(size() * 0.25);
+  const sizeTier = () => {
+    const s = size();
+    if (s <= 20) return "sm";
+    if (s <= 38) return "md";
+    return "lg";
+  };
   const safeSrc = createMemo(() => {
     const url = props.iconDataUrl;
     if (
@@ -158,13 +177,13 @@ export function AppIcon(props: AppIconProps) {
   return (
     <span
       class={`ns-app-icon${props.class ? ` ${props.class}` : ""}`}
+      data-icon-size={sizeTier()}
       aria-hidden="true"
       style={{
         width: `${size()}px`,
         height: `${size()}px`,
         "border-radius": `${radius()}px`,
         background: safeSrc() ? "transparent" : fallbackGradient(props.appId, props.accent),
-        "box-shadow": safeSrc() ? "none" : undefined,
       }}
     >
       <Show

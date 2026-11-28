@@ -13,7 +13,12 @@ import type { BoardLabels, BoardSyncAdapter } from "@spacekernel/board";
 import { BoardPreviewCard } from "@spacekernel/board/solid";
 import { isImageFileName } from "@spacekernel/media-viewer";
 import { spacekernel } from "@spacekernel/sdk";
-import { MemberAvatar, resolveMemberAvatarTone } from "@spacekernel/ui";
+import {
+  EmptyState,
+  MemberAvatar,
+  MessageSquareIcon,
+  resolveMemberAvatarTone,
+} from "@spacekernel/ui";
 import { AudioCard, type AudioCardLabels } from "./AudioCard";
 import {
   FileAttachmentCard,
@@ -573,7 +578,10 @@ export function MessageThread(props: MessageThreadProps) {
             </div>
           </Show>
 
-          <div class="msg-bubble-wrap">
+          <div
+            class="msg-bubble-wrap"
+            tabIndex={props.canSend() ? 0 : undefined}
+          >
             <Show when={props.canSend()}>
               <div
                 class="quick-reaction-bar"
@@ -997,9 +1005,10 @@ export function MessageThread(props: MessageThreadProps) {
       <Show
         when={rows().length > 0}
         fallback={
-          <div class="ns-empty">
-            <div class="ns-empty-title">{props.dict().noMessages}</div>
-          </div>
+          <EmptyState
+            icon={<MessageSquareIcon size={22} strokeWidth={1.8} />}
+            title={props.dict().noMessages}
+          />
         }
       >
         <div

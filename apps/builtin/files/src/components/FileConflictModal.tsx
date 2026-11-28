@@ -216,25 +216,39 @@ export function FileConflictModal(props: FileConflictModalProps) {
                               <button
                                 type="button"
                                 class={cn(
-                                  "rounded-lg border px-2.5 py-1 text-[0.75rem] font-medium transition-colors",
+                                  "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[0.75rem] font-medium transition-colors",
                                   leftIdx() === idx()
                                     ? "border-ui-primary bg-ui-primary-container text-ui-on-primary-container"
                                     : rightIdx() === idx()
                                       ? "border-ui-primary/50 bg-ui-secondary-container text-ui-on-secondary-container"
                                       : "border-ui-border bg-ui-surface-low text-ui-muted hover:text-ui-ink",
                                 )}
-                                onClick={(e) => {
-                                  if (e.shiftKey || idx() === rightIdx()) {
-                                    if (idx() !== rightIdx()) setLeftIdx(idx());
-                                  } else if (idx() === leftIdx()) {
+                                onClick={() => {
+                                  const i = idx();
+                                  if (i === leftIdx()) return;
+                                  if (i === rightIdx()) {
+                                    const prevLeft = leftIdx();
+                                    setLeftIdx(i);
+                                    setRightIdx(prevLeft);
                                     return;
-                                  } else {
-                                    setRightIdx(idx());
                                   }
+                                  setRightIdx(i);
                                 }}
                               >
-                                {props.dict.conflictVersionLabel(idx(), tip.versionHex.slice(0, 8))} ·{" "}
-                                {props.dict.formatSize(tip.size)}
+                                <Show when={leftIdx() === idx()}>
+                                  <span class="rounded bg-ui-primary px-1 py-px text-[0.625rem] font-bold text-ui-on-primary">
+                                    A
+                                  </span>
+                                </Show>
+                                <Show when={rightIdx() === idx()}>
+                                  <span class="rounded bg-ui-surface-highest px-1 py-px text-[0.625rem] font-bold text-ui-ink">
+                                    B
+                                  </span>
+                                </Show>
+                                <span>
+                                  {props.dict.conflictVersionLabel(idx(), tip.versionHex.slice(0, 8))} ·{" "}
+                                  {props.dict.formatSize(tip.size)}
+                                </span>
                               </button>
                             )}
                           </For>

@@ -73,6 +73,7 @@ export const membersEn = {
   aliasFromProfile: (name: string) => `Profile: ${name}`,
   save: "Save",
   cancel: "Cancel",
+  dismiss: "Dismiss",
   saveFailed: "Unable to save changes.",
   noMembers: "No members found.",
   spacesTitle: "Spaces",

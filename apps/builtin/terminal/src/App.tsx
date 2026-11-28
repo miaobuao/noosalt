@@ -505,7 +505,7 @@ export function App() {
                   <Show when={tabs().length > 1}>
                     <button
                       type="button"
-                      class="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded border-0 bg-transparent text-ui-muted opacity-70 transition-colors hover:bg-ui-surface-high hover:text-ui-ink hover:opacity-100"
+                      class="-mr-1 inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-ui-muted opacity-70 transition-colors hover:bg-ui-surface-high hover:text-ui-ink hover:opacity-100"
                       title={dict().closeTab}
                       aria-label={dict().closeTab}
                       onClick={(e) => {
@@ -513,7 +513,7 @@ export function App() {
                         closeTabById(tab.id);
                       }}
                     >
-                      <XIcon size={11} strokeWidth={2.2} />
+                      <XIcon size={12} strokeWidth={2.2} />
                     </button>
                   </Show>
                 </div>

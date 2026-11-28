@@ -406,6 +406,8 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
         )}
       >
         <div
+          role="tablist"
+          aria-label={props.dict.openWindows}
           data-testid="window-tab-bar"
           data-chrome-surface-id={leaf.tabs.length === 1 ? leaf.activeTab : undefined}
           data-chrome-flight={leafFlightPhase() ?? "idle"}
@@ -468,16 +470,16 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
                       }
                     }}
                     class={cn(
-                      "group flex h-7 max-w-[16.5rem] shrink-0 cursor-pointer items-center gap-1.5 rounded-[0.5rem] px-2 text-xs transition-colors",
+                      "group flex h-7 max-w-[16.5rem] shrink-0 cursor-pointer items-center gap-1.5 rounded-[0.5rem] px-2 text-xs transition-all duration-150",
                       selected()
-                        ? "bg-[var(--ui-surface)] font-medium text-[var(--ui-ink)] shadow-[var(--ui-shadow-xs)]"
+                        ? "wb-tab-active"
                         : "text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)]/70 hover:text-[var(--ui-ink)]",
                     )}
                   >
                     <AppIcon
                       appId={inst()?.appId ?? "sys.workbench"}
                       iconDataUrl={inst()?.iconDataUrl}
-                      size={14}
+                      size={15}
                     />
                     <span class="truncate">{instanceLabel(surfaceId)}</span>
                     <Show when={inst()?.windowDirty}>
@@ -594,6 +596,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
               startDividerDrag(node.id, node.axis, splitContainer, ev);
             }
           }}
+          onDblClick={() => props.onSetSplitRatio(node.id, 0.5)}
         />
         <div
           class="min-h-0 min-w-0"
@@ -650,6 +653,21 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
             data-testid="compact-window-title"
             class="flex min-w-0 max-w-full items-center justify-center gap-1.5 justify-self-center"
           >
+            <Show
+              when={
+                props.activeSurfaceId
+                  ? props.instancesBySurface.get(props.activeSurfaceId)
+                  : null
+              }
+            >
+              {(activeInst) => (
+                <AppIcon
+                  appId={activeInst().appId}
+                  iconDataUrl={activeInst().iconDataUrl}
+                  size={16}
+                />
+              )}
+            </Show>
             <span class="truncate text-sm font-medium text-[var(--ui-ink)]">
               {props.activeSurfaceId
                 ? instanceLabel(props.activeSurfaceId)

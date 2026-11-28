@@ -14,6 +14,7 @@ export {
   Check as CheckIcon,
   CheckCircle2 as CheckCircleIcon,
   ChevronDown as ChevronDownIcon,
+  ChevronLeft as ChevronLeftIcon,
   ChevronRight as ChevronRightIcon,
   ClipboardPaste as PasteIcon,
   Code as CodeIcon,

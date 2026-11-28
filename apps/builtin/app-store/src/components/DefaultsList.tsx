@@ -1,10 +1,12 @@
 import { For, Show, createMemo } from "solid-js";
-import type {
-  BindingEntry,
-  BindingMatchKind,
-  BindingScope,
-  PackageSummary,
+import {
+  resolveLocalizedText,
+  type BindingEntry,
+  type BindingMatchKind,
+  type BindingScope,
+  type PackageSummary,
 } from "@spacekernel/sdk";
+import { useLocale } from "@spacekernel/sdk-solid";
 import { AppIcon, EmptyState, NsButton } from "@spacekernel/ui";
 import type { StoreDict } from "../locales";
 import {
@@ -33,6 +35,7 @@ function matchKindLabel(dict: StoreDict, kind: BindingMatchKind): string {
 }
 
 export function DefaultsList(props: DefaultsListProps) {
+  const locale = useLocale();
   const pkgByKey = createMemo(() => {
     const map = new Map<string, PackageSummary>();
     for (const p of props.catalog || []) {
@@ -71,8 +74,12 @@ export function DefaultsList(props: DefaultsListProps) {
                     b.targetSourceSpaceHex ?? null,
                   ),
                 ) ?? pkgById().get(b.targetPackageId);
-              const appDisplay = () =>
-                targetPkg()?.name || b.targetPackageId;
+              const appDisplay = () => {
+                const pkg = targetPkg();
+                return pkg
+                  ? resolveLocalizedText(pkg.name, locale(), b.targetPackageId)
+                  : b.targetPackageId;
+              };
               return (
                 <div class="flex items-center justify-between gap-3 px-4 py-3">
                   <div class="flex min-w-0 items-center gap-3">
@@ -118,7 +125,7 @@ export function DefaultsList(props: DefaultsListProps) {
                   <Show
                     when={!isPrivilegedContractBinding(b.matchKind, b.key)}
                     fallback={
-                      <span class="inline-flex h-[28px] shrink-0 items-center rounded-full bg-ui-surface-container px-3 text-[0.7188rem] font-medium text-ui-muted">
+                      <span class="inline-flex shrink-0 items-center rounded-md border border-ui-border/80 bg-ui-surface px-2 py-0.5 text-[0.6875rem] font-medium text-ui-muted">
                         {props.dict.hostManagedBinding}
                       </span>
                     }
