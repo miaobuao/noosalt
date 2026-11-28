@@ -6,7 +6,7 @@
 
 #include <memory>
 
-#include "spacekernel_webview_plugin.h"
+#include "space_webview_plugin.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.

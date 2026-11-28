@@ -1,12 +1,14 @@
-#include "spacekernel_webview_plugin.h"
+#include "space_webview_plugin.h"
 
 #include <objbase.h>
 #include <unknwn.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <unordered_set>
+#include <vector>
 
 namespace {
 
@@ -19,8 +21,48 @@ struct ICoreWebView2NavigationStartingEventArgs;
 struct ICoreWebView2NavigationStartingEventHandler;
 struct ICoreWebView2NewWindowRequestedEventArgs;
 struct ICoreWebView2NewWindowRequestedEventHandler;
+struct ICoreWebView2AcceleratorKeyPressedEventArgs;
+struct ICoreWebView2AcceleratorKeyPressedEventHandler;
+struct ICoreWebView2CallDevToolsProtocolMethodCompletedHandler;
 struct ICoreWebView2CreateCoreWebView2ControllerCompletedHandler;
 struct ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler;
+
+struct CoreWebView2PhysicalKeyStatus {
+  UINT32 repeat_count;
+  UINT32 scan_code;
+  BOOL is_extended_key;
+  BOOL is_menu_key_down;
+  BOOL was_key_down;
+  BOOL is_key_released;
+};
+
+MIDL_INTERFACE("9f760f8a-fb79-42be-9990-7b56900fa9c7")
+ICoreWebView2AcceleratorKeyPressedEventArgs : public IUnknown {
+ public:
+  virtual HRESULT STDMETHODCALLTYPE get_KeyEventKind(int* key_event_kind) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_VirtualKey(UINT* virtual_key) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_KeyEventLParam(INT* l_param) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_PhysicalKeyStatus(
+      CoreWebView2PhysicalKeyStatus* physical_key_status) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_Handled(BOOL* handled) = 0;
+  virtual HRESULT STDMETHODCALLTYPE put_Handled(BOOL handled) = 0;
+};
+
+MIDL_INTERFACE("b29c7e28-fa79-41a8-8e44-65811c76dcb2")
+ICoreWebView2AcceleratorKeyPressedEventHandler : public IUnknown {
+ public:
+  virtual HRESULT STDMETHODCALLTYPE Invoke(
+      ICoreWebView2Controller* sender,
+      ICoreWebView2AcceleratorKeyPressedEventArgs* args) = 0;
+};
+
+MIDL_INTERFACE("5c4889f0-5ef6-4c5a-952c-d8f1b92d0574")
+ICoreWebView2CallDevToolsProtocolMethodCompletedHandler : public IUnknown {
+ public:
+  virtual HRESULT STDMETHODCALLTYPE Invoke(
+      HRESULT error_code,
+      LPCWSTR return_object_as_json) = 0;
+};
 
 MIDL_INTERFACE("5b495469-e119-438a-9b18-7604f25f2e49")
 ICoreWebView2NavigationStartingEventArgs : public IUnknown {
@@ -114,7 +156,9 @@ ICoreWebView2 : public IUnknown {
       IUnknown* event_handler, int64_t* token) = 0;
   virtual HRESULT STDMETHODCALLTYPE remove_WebMessageReceived(int64_t token) = 0;
   virtual HRESULT STDMETHODCALLTYPE CallDevToolsProtocolMethod(
-      LPCWSTR method_name, LPCWSTR parameters_as_json, IUnknown* handler) = 0;
+      LPCWSTR method_name,
+      LPCWSTR parameters_as_json,
+      ICoreWebView2CallDevToolsProtocolMethodCompletedHandler* handler) = 0;
   virtual HRESULT STDMETHODCALLTYPE get_BrowserProcessId(UINT32* value) = 0;
   virtual HRESULT STDMETHODCALLTYPE get_CanGoBack(BOOL* can_go_back) = 0;
   virtual HRESULT STDMETHODCALLTYPE get_CanGoForward(BOOL* can_go_forward) = 0;
@@ -155,7 +199,8 @@ ICoreWebView2Controller : public IUnknown {
                                                   int64_t* token) = 0;
   virtual HRESULT STDMETHODCALLTYPE remove_LostFocus(int64_t token) = 0;
   virtual HRESULT STDMETHODCALLTYPE add_AcceleratorKeyPressed(
-      IUnknown* event_handler, int64_t* token) = 0;
+      ICoreWebView2AcceleratorKeyPressedEventHandler* event_handler,
+      int64_t* token) = 0;
   virtual HRESULT STDMETHODCALLTYPE remove_AcceleratorKeyPressed(
       int64_t token) = 0;
   virtual HRESULT STDMETHODCALLTYPE get_ParentWindow(HWND* parent_window) = 0;
@@ -227,9 +272,84 @@ std::string LookupString(const flutter::EncodableMap& map, const char* key) {
   return std::string();
 }
 
+struct InterceptedKeySpec {
+  std::string id;
+  std::string key_lower;
+  bool meta = false;
+  bool ctrl = false;
+  bool alt = false;
+  bool shift = false;
+};
+
+std::string ToLowerAscii(std::string s) {
+  for (char& c : s) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return s;
+}
+
+std::string VirtualKeyToCanonicalLower(UINT vk) {
+  if (vk == VK_ESCAPE) return "escape";
+  if (vk == VK_TAB) return "tab";
+  if (vk == VK_RETURN) return "enter";
+  if (vk == VK_BACK) return "backspace";
+  if (vk == VK_DELETE) return "delete";
+  if (vk == VK_SPACE) return " ";
+  if (vk == VK_UP) return "arrowup";
+  if (vk == VK_DOWN) return "arrowdown";
+  if (vk == VK_LEFT) return "arrowleft";
+  if (vk == VK_RIGHT) return "arrowright";
+  if (vk >= 'A' && vk <= 'Z') {
+    return std::string(1, static_cast<char>('a' + (vk - 'A')));
+  }
+  if (vk >= '0' && vk <= '9') {
+    return std::string(1, static_cast<char>('0' + (vk - '0')));
+  }
+  if (vk >= VK_F1 && vk <= VK_F12) {
+    return "f" + std::to_string(1 + (vk - VK_F1));
+  }
+  return std::string();
+}
+
+std::string EscapeJsonString(const std::string& input) {
+  std::string out;
+  out.reserve(input.size() + 8);
+  for (unsigned char c : input) {
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\b':
+        out += "\\b";
+        break;
+      case '\f':
+        out += "\\f";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (c >= 0x20) out.push_back(static_cast<char>(c));
+        break;
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 struct SpaceWebViewPlugin::ViewEntry {
+  std::string view_id;
+  SpaceWebViewPlugin* plugin = nullptr;
   HWND host_hwnd = nullptr;
   ICoreWebView2Controller* controller = nullptr;
   ICoreWebView2* webview = nullptr;
@@ -238,9 +358,11 @@ struct SpaceWebViewPlugin::ViewEntry {
   bool disposed = false;
   int stage_port = 0;
   std::unordered_set<int> child_ports;
+  std::vector<InterceptedKeySpec> intercepted_keys;
   int64_t nav_token = 0;
   int64_t frame_nav_token = 0;
   int64_t new_win_token = 0;
+  int64_t accel_key_token = 0;
   std::wstring pending_url;
 
   ~ViewEntry() {
@@ -253,6 +375,9 @@ struct SpaceWebViewPlugin::ViewEntry {
       webview = nullptr;
     }
     if (controller != nullptr) {
+      if (accel_key_token != 0) {
+        controller->remove_AcceleratorKeyPressed(accel_key_token);
+      }
       controller->Close();
       controller->Release();
       controller = nullptr;
@@ -391,6 +516,121 @@ class BlockNewWindowHandler final
   volatile LONG ref_count_ = 1;
 };
 
+class AcceleratorKeyHandler final
+    : public ICoreWebView2AcceleratorKeyPressedEventHandler {
+ public:
+  explicit AcceleratorKeyHandler(SpaceWebViewPlugin::ViewEntry* entry)
+      : entry_(entry) {}
+
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return static_cast<ULONG>(InterlockedIncrement(&ref_count_));
+  }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = static_cast<ULONG>(InterlockedDecrement(&ref_count_));
+    if (count == 0) delete this;
+    return count;
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (ppv == nullptr) return E_POINTER;
+    if (riid == IID_IUnknown ||
+        riid == __uuidof(ICoreWebView2AcceleratorKeyPressedEventHandler)) {
+      *ppv = static_cast<ICoreWebView2AcceleratorKeyPressedEventHandler*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(
+      ICoreWebView2Controller*,
+      ICoreWebView2AcceleratorKeyPressedEventArgs* args) override {
+    if (args == nullptr || entry_ == nullptr || entry_->disposed ||
+        entry_->plugin == nullptr || entry_->intercepted_keys.empty()) {
+      return S_OK;
+    }
+    int kind = -1;
+    if (FAILED(args->get_KeyEventKind(&kind)) || (kind != 0 && kind != 2)) {
+      return S_OK;
+    }
+    UINT vk = 0;
+    if (FAILED(args->get_VirtualKey(&vk))) {
+      return S_OK;
+    }
+    const std::string key = VirtualKeyToCanonicalLower(vk);
+    if (key.empty()) {
+      return S_OK;
+    }
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const bool meta = ((GetKeyState(VK_LWIN) & 0x8000) != 0) ||
+                      ((GetKeyState(VK_RWIN) & 0x8000) != 0);
+
+    for (const auto& spec : entry_->intercepted_keys) {
+      if (spec.key_lower == key && spec.ctrl == ctrl && spec.alt == alt &&
+          spec.shift == shift && spec.meta == meta) {
+        args->put_Handled(TRUE);
+        entry_->plugin->NotifyNativeKeyIntercepted(
+            entry_->view_id, spec.id, key, ctrl, meta, alt, shift);
+        return S_OK;
+      }
+    }
+    return S_OK;
+  }
+
+ private:
+  volatile LONG ref_count_ = 1;
+  SpaceWebViewPlugin::ViewEntry* entry_;
+};
+
+class DevToolsMethodCompletedHandler final
+    : public ICoreWebView2CallDevToolsProtocolMethodCompletedHandler {
+ public:
+  explicit DevToolsMethodCompletedHandler(
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result)
+      : result_(std::move(result)) {}
+
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return static_cast<ULONG>(InterlockedIncrement(&ref_count_));
+  }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = static_cast<ULONG>(InterlockedDecrement(&ref_count_));
+    if (count == 0) delete this;
+    return count;
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (ppv == nullptr) return E_POINTER;
+    if (riid == IID_IUnknown ||
+        riid ==
+            __uuidof(ICoreWebView2CallDevToolsProtocolMethodCompletedHandler)) {
+      *ppv = static_cast<
+          ICoreWebView2CallDevToolsProtocolMethodCompletedHandler*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(HRESULT error_code, LPCWSTR) override {
+    if (result_) {
+      if (SUCCEEDED(error_code)) {
+        result_->Success();
+      } else {
+        result_->Error("CLEAR_ORIGIN_FAILED",
+                       "Storage.clearDataForOrigin failed");
+      }
+      result_.reset();
+    }
+    return S_OK;
+  }
+
+ private:
+  volatile LONG ref_count_ = 1;
+  std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result_;
+};
+
 class ControllerCompletedHandler final
     : public ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
  public:
@@ -428,6 +668,10 @@ class ControllerCompletedHandler final
     }
     created_controller->AddRef();
     entry_->controller = created_controller;
+    auto* accel_handler = new AcceleratorKeyHandler(entry_);
+    created_controller->add_AcceleratorKeyPressed(accel_handler,
+                                                  &entry_->accel_key_token);
+    accel_handler->Release();
     ICoreWebView2* webview = nullptr;
     if (SUCCEEDED(created_controller->get_CoreWebView2(&webview)) &&
         webview != nullptr) {
@@ -509,8 +753,9 @@ class EnvironmentCompletedHandler final
 }  // namespace
 
 SpaceWebViewPlugin::SpaceWebViewPlugin(flutter::BinaryMessenger* messenger,
-                                           HWND parent_hwnd)
-    : parent_hwnd_(parent_hwnd) {
+                                       HWND parent_hwnd)
+    : parent_hwnd_(parent_hwnd),
+      user_data_folder_(CreateUniqueTempUserDataFolder()) {
   webview2_loader_ = LoadLibraryW(L"WebView2Loader.dll");
   channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       messenger, "spacekernel_webview",
@@ -533,6 +778,83 @@ void SpaceWebViewPlugin::DisposeAll() {
     FreeLibrary(webview2_loader_);
     webview2_loader_ = nullptr;
   }
+  if (!user_data_folder_.empty()) {
+    DeleteDirectoryBestEffort(user_data_folder_);
+    user_data_folder_.clear();
+  }
+}
+
+void SpaceWebViewPlugin::NotifyNativeKeyIntercepted(
+    const std::string& view_id,
+    const std::string& shortcut_id,
+    const std::string& key,
+    bool ctrl,
+    bool meta,
+    bool alt,
+    bool shift) {
+  if (!channel_) return;
+  flutter::EncodableMap payload;
+  payload[flutter::EncodableValue("viewId")] = flutter::EncodableValue(view_id);
+  payload[flutter::EncodableValue("shortcutId")] =
+      flutter::EncodableValue(shortcut_id);
+  payload[flutter::EncodableValue("key")] = flutter::EncodableValue(key);
+  payload[flutter::EncodableValue("ctrl")] = flutter::EncodableValue(ctrl);
+  payload[flutter::EncodableValue("meta")] = flutter::EncodableValue(meta);
+  payload[flutter::EncodableValue("alt")] = flutter::EncodableValue(alt);
+  payload[flutter::EncodableValue("shift")] = flutter::EncodableValue(shift);
+  channel_->InvokeMethod(
+      "onNativeKeyIntercepted",
+      std::make_unique<flutter::EncodableValue>(std::move(payload)));
+}
+
+std::wstring SpaceWebViewPlugin::CreateUniqueTempUserDataFolder() {
+  wchar_t temp_root[MAX_PATH] = {0};
+  DWORD len = GetTempPathW(MAX_PATH, temp_root);
+  if (len == 0 || len >= MAX_PATH) {
+    return std::wstring();
+  }
+  std::wstring dir(temp_root);
+  if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') {
+    dir.push_back(L'\\');
+  }
+  dir += L"spacekernel_wv2_";
+  dir += std::to_wstring(GetCurrentProcessId());
+  dir += L"_";
+  dir += std::to_wstring(GetTickCount64());
+  CreateDirectoryW(dir.c_str(), nullptr);
+  return dir;
+}
+
+void SpaceWebViewPlugin::DeleteDirectoryBestEffort(const std::wstring& dir) {
+  if (dir.empty()) return;
+  std::wstring pattern = dir;
+  if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/') {
+    pattern.push_back(L'\\');
+  }
+  pattern.push_back(L'*');
+
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+        continue;
+      }
+      std::wstring child = dir + L"\\" + fd.cFileName;
+      if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+          RemoveDirectoryW(child.c_str());
+        } else {
+          DeleteDirectoryBestEffort(child);
+        }
+      } else {
+        SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(child.c_str());
+      }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+  }
+  RemoveDirectoryW(dir.c_str());
 }
 
 bool SpaceWebViewPlugin::IsLoopbackHttpUrl(const std::string& url) {
@@ -608,6 +930,8 @@ void SpaceWebViewPlugin::HandleMethodCall(
 
     views_.erase(view_id);
     auto entry = std::make_unique<ViewEntry>();
+    entry->view_id = view_id;
+    entry->plugin = this;
     entry->bounds = ComputeScaledRect(LookupDouble(*args, "x", 0.0),
                                       LookupDouble(*args, "y", 0.0),
                                       LookupDouble(*args, "width", 1.0),
@@ -634,7 +958,9 @@ void SpaceWebViewPlugin::HandleMethodCall(
     views_[view_id] = std::move(entry);
 
     auto* env_handler = new EnvironmentCompletedHandler(raw_entry);
-    create_env(nullptr, nullptr, nullptr, env_handler);
+    PCWSTR udf =
+        user_data_folder_.empty() ? nullptr : user_data_folder_.c_str();
+    create_env(nullptr, udf, nullptr, env_handler);
     env_handler->Release();
 
     result->Success(flutter::EncodableValue(true));
@@ -728,17 +1054,50 @@ void SpaceWebViewPlugin::HandleMethodCall(
   if (method == "clearOriginData") {
     auto it = views_.find(view_id);
     const std::string origin = LookupString(*args, "origin");
-    if (it != views_.end() && it->second->webview != nullptr && !origin.empty()) {
-      std::string params = "{\"origin\":\"" + origin + "\",\"storageTypes\":\"all\"}";
+    if (it != views_.end() && it->second->webview != nullptr &&
+        !origin.empty()) {
+      std::string params = "{\"origin\":\"" + EscapeJsonString(origin) +
+                           "\",\"storageTypes\":\"all\"}";
       std::wstring wparams = Utf8ToWide(params);
-      it->second->webview->CallDevToolsProtocolMethod(
-          L"Storage.clearDataForOrigin", wparams.c_str(), nullptr);
+      auto* completed = new DevToolsMethodCompletedHandler(std::move(result));
+      HRESULT hr = it->second->webview->CallDevToolsProtocolMethod(
+          L"Storage.clearDataForOrigin", wparams.c_str(), completed);
+      if (FAILED(hr)) {
+        completed->Invoke(hr, nullptr);
+      }
+      completed->Release();
+      return;
     }
     result->Success();
     return;
   }
 
   if (method == "setInterceptedKeys") {
+    auto it = views_.find(view_id);
+    if (it != views_.end()) {
+      ViewEntry* entry = it->second.get();
+      entry->intercepted_keys.clear();
+      auto keys_it = args->find(flutter::EncodableValue("keys"));
+      if (keys_it != args->end()) {
+        if (const auto* list =
+                std::get_if<flutter::EncodableList>(&keys_it->second)) {
+          for (const auto& item : *list) {
+            const auto* spec_map = std::get_if<flutter::EncodableMap>(&item);
+            if (spec_map == nullptr) continue;
+            const std::string raw_key = LookupString(*spec_map, "key");
+            if (raw_key.empty()) continue;
+            InterceptedKeySpec spec;
+            spec.id = LookupString(*spec_map, "id");
+            spec.key_lower = ToLowerAscii(raw_key);
+            spec.meta = LookupBool(*spec_map, "meta", false);
+            spec.ctrl = LookupBool(*spec_map, "ctrl", false);
+            spec.alt = LookupBool(*spec_map, "alt", false);
+            spec.shift = LookupBool(*spec_map, "shift", false);
+            entry->intercepted_keys.push_back(std::move(spec));
+          }
+        }
+      }
+    }
     result->Success();
     return;
   }
