@@ -1133,6 +1133,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get capHostNodeRead => '读取本地账号概览、已配对设备与节点信息';
 
   @override
+  String get capHostStorageManage => '管理本机存储上限与清理临时缓存';
+
+  @override
   String get capHostSecuritySpaceLifecycle => '唤起创建、加入或移除空间的受信任宿主弹窗';
 
   @override
@@ -1330,4 +1333,22 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get confirmTransferOwnershipAction => '确认转让';
+
+  @override
+  String get onboardingCreateIdentityHint => '在当前设备本地生成端到端加密身份，无需注册云端账号。';
+
+  @override
+  String get showPasswordTooltip => '显示密码';
+
+  @override
+  String get hidePasswordTooltip => '隐藏密码';
+
+  @override
+  String get pasteAction => '粘贴';
+
+  @override
+  String get saveAsInvalidDirError => '目录路径必须以 / 开头，且不能包含 .. 或 \\';
+
+  @override
+  String get saveAsInvalidFileNameError => '请输入有效的文件名，且不能包含 / 或 \\';
 }

@@ -1197,6 +1197,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Read local account summary, paired devices, and node details';
 
   @override
+  String get capHostStorageManage =>
+      'Manage local storage limit and clear temporary cache';
+
+  @override
   String get capHostSecuritySpaceLifecycle =>
       'Open trusted host dialogs to create, join, or remove Spaces';
 
@@ -1406,4 +1410,25 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get confirmTransferOwnershipAction => 'Transfer ownership';
+
+  @override
+  String get onboardingCreateIdentityHint =>
+      'Generate an end-to-end encrypted identity stored locally on this device.';
+
+  @override
+  String get showPasswordTooltip => 'Show password';
+
+  @override
+  String get hidePasswordTooltip => 'Hide password';
+
+  @override
+  String get pasteAction => 'Paste';
+
+  @override
+  String get saveAsInvalidDirError =>
+      'Directory must start with / and cannot contain .. or \\';
+
+  @override
+  String get saveAsInvalidFileNameError =>
+      'Enter a valid file name without / or \\';
 }

@@ -344,35 +344,6 @@ impl From<model::OpenTargetInfo> for OpenTargetDto {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProcessSummaryDto {
-    pub pid: u64,
-    pub ppid: Option<u64>,
-    pub kind: ProcessKindDto,
-    pub app_id: String,
-    pub source_space_hex: Option<String>,
-    pub name: HashMap<String, String>,
-    pub space_hex: String,
-    pub built_in: bool,
-    pub active_target: Option<OpenTargetDto>,
-}
-
-impl From<model::ProcessSummaryInfo> for ProcessSummaryDto {
-    fn from(v: model::ProcessSummaryInfo) -> Self {
-        Self {
-            pid: v.pid,
-            ppid: v.ppid,
-            kind: v.kind.into(),
-            app_id: v.app_id,
-            source_space_hex: v.source_space_hex,
-            name: v.name.into_iter().collect(),
-            space_hex: v.space_hex,
-            built_in: v.built_in,
-            active_target: v.active_target.map(Into::into),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppBundleFileDto {
     pub path: String,
     pub mime: String,

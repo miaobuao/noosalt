@@ -458,6 +458,9 @@ class _RecoveryCardHandoverModalState
                                   labelText: l10n.recoveryPasswordLabel,
                                   helperText: l10n.recoveryPasswordMinHint,
                                   suffixIcon: IconButton(
+                                    tooltip: _obscurePassword
+                                        ? l10n.showPasswordTooltip
+                                        : l10n.hidePasswordTooltip,
                                     onPressed: () => setState(
                                       () =>
                                           _obscurePassword = !_obscurePassword,
@@ -492,6 +495,9 @@ class _RecoveryCardHandoverModalState
                                       ? l10n.recoveryPasswordMismatch
                                       : null,
                                   suffixIcon: IconButton(
+                                    tooltip: _obscureConfirm
+                                        ? l10n.showPasswordTooltip
+                                        : l10n.hidePasswordTooltip,
                                     onPressed: () => setState(
                                       () => _obscureConfirm = !_obscureConfirm,
                                     ),

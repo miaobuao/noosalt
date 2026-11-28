@@ -67,42 +67,48 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
     _preferences = workspace.preferences;
   }
 
+  bool _stringMapEquals(Map<String, String> a, Map<String, String> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      if (b[entry.key] != entry.value) return false;
+    }
+    return true;
+  }
+
+  bool _prefsEqual(ClientPreferencesDto a, ClientPreferencesDto b) =>
+      a.themeMode == b.themeMode &&
+      a.locale == b.locale &&
+      a.uiScaleMode == b.uiScaleMode &&
+      a.uiScalePct == b.uiScalePct &&
+      _stringMapEquals(a.surfacePrefs, b.surfacePrefs);
+
   Future<void> updateClientPreferences({
     ClientThemeModeDto? themeMode,
     ClientLocaleDto? locale,
     ClientUiScaleModeDto? uiScaleMode,
     int? uiScalePct,
-    int? dockOpacityPct,
-    int? dockBlurPx,
-    int? windowOpacityPct,
-    int? windowBlurPx,
-    WallpaperFitDto? wallpaperFit,
-    int? wallpaperDimPct,
+    Map<String, String?>? surfacePrefsPatch,
   }) async {
     final nextPct = (uiScalePct ?? _preferences.uiScalePct).clamp(75, 160);
-    final nextDockOpacity =
-        (dockOpacityPct ?? _preferences.dockOpacityPct).clamp(0, 100);
-    final nextDockBlur =
-        (dockBlurPx ?? _preferences.dockBlurPx).clamp(0, 40);
-    final nextWindowOpacity =
-        (windowOpacityPct ?? _preferences.windowOpacityPct).clamp(20, 100);
-    final nextWindowBlur =
-        (windowBlurPx ?? _preferences.windowBlurPx).clamp(0, 40);
-    final nextWallpaperDim =
-        (wallpaperDimPct ?? _preferences.wallpaperDimPct).clamp(0, 60);
+    final nextSurfacePrefs = Map<String, String>.of(_preferences.surfacePrefs);
+    if (surfacePrefsPatch != null) {
+      for (final entry in surfacePrefsPatch.entries) {
+        if (entry.value == null) {
+          nextSurfacePrefs.remove(entry.key);
+        } else {
+          nextSurfacePrefs[entry.key] = entry.value!;
+        }
+      }
+    }
     final next = ClientPreferencesDto(
       themeMode: themeMode ?? _preferences.themeMode,
       locale: locale ?? _preferences.locale,
       uiScaleMode: uiScaleMode ?? _preferences.uiScaleMode,
       uiScalePct: nextPct,
-      dockOpacityPct: nextDockOpacity,
-      dockBlurPx: nextDockBlur,
-      windowOpacityPct: nextWindowOpacity,
-      windowBlurPx: nextWindowBlur,
-      wallpaperFit: wallpaperFit ?? _preferences.wallpaperFit,
-      wallpaperDimPct: nextWallpaperDim,
+      surfacePrefs: nextSurfacePrefs,
     );
-    if (_disposed || next == _preferences) {
+    if (_disposed || _prefsEqual(next, _preferences)) {
       return;
     }
     final previous = _preferences;
@@ -123,7 +129,9 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
         rootDir: dataDir,
         preferences: next,
       );
-      if (!_disposed && epoch == _prefsEpoch && saved != _preferences) {
+      if (!_disposed &&
+          epoch == _prefsEpoch &&
+          !_prefsEqual(saved, _preferences)) {
         _preferences = saved;
         _safeNotify();
       }

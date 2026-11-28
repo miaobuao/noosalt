@@ -101,12 +101,7 @@ class _FakeClientGateway implements ClientGateway {
       locale: ClientLocaleDto.system,
       uiScaleMode: ClientUiScaleModeDto.auto,
       uiScalePct: 100,
-      dockOpacityPct: 84,
-      dockBlurPx: 20,
-      windowOpacityPct: 100,
-      windowBlurPx: 20,
-      wallpaperFit: WallpaperFitDto.cover,
-      wallpaperDimPct: 0,
+      surfacePrefs: <String, String>{},
     ),
   );
 
@@ -180,6 +175,40 @@ class _FakeClientGateway implements ClientGateway {
         endpointHex: 'ep_1',
         addrs: const [],
       );
+
+  @override
+  Future<StorageOverviewDto> storageOverview({required BigInt nodeId}) async =>
+      StorageOverviewDto(
+        totalUsedBytes: BigInt.zero,
+        physicalBlobBytes: BigInt.zero,
+        filesBytes: BigInt.zero,
+        chatMediaBytes: BigInt.zero,
+        historyBytes: BigInt.zero,
+        reclaimableBytes: BigInt.zero,
+        otherBytes: BigInt.zero,
+        reclaimableChunkCount: BigInt.zero,
+        reclaimBlockedPendingSync: false,
+        truncated: false,
+        largeFileThresholdBytes: BigInt.from(50 * 1024 * 1024),
+        spaces: const [],
+        largestFiles: const [],
+      );
+
+  @override
+  Future<StorageOverviewDto> setStorageQuota({
+    required BigInt nodeId,
+    BigInt? quotaBytes,
+  }) async => storageOverview(nodeId: nodeId);
+
+  @override
+  Future<StorageReclaimResultDto> reclaimStorage({
+    required BigInt nodeId,
+  }) async => StorageReclaimResultDto(
+    freedBytes: BigInt.zero,
+    freedChunks: BigInt.zero,
+    remainingPhysicalBytes: BigInt.zero,
+    abortedPendingDeps: false,
+  );
 
   @override
   Future<List<SpaceSummaryDto>> listSpaces({required BigInt nodeId}) async {

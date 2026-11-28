@@ -214,7 +214,7 @@ class CompositorController {
     final next = Map<String, Object?>.of(baseEnv);
 
     if (!hasAssetRead) {
-      next.remove('workbenchBackdrop');
+      next.remove('hostAssets');
     }
 
     // Enforce `sys:spaces:read` capability boundary on `env.availableSpaces`:
@@ -241,7 +241,7 @@ class CompositorController {
     }
 
     if (domainId == null || domainId.isEmpty) {
-      if (!hasSpacesRead && !(proc?.builtIn ?? false)) {
+      if (!hasSpacesRead) {
         final active = next['activeSpace'];
         final activeHex = active is Map
             ? (active['spaceHex']?.toString().toLowerCase() ?? '')

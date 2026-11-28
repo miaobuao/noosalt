@@ -10,6 +10,7 @@ import 'api/dto/runtime.dart';
 import 'api/dto/services.dart';
 import 'api/dto/shell.dart';
 import 'api/dto/space.dart';
+import 'api/dto/storage.dart';
 import 'api/dto/vfs.dart';
 
 import 'dart:async';
@@ -104,9 +105,6 @@ abstract class GuiBridgeLibApiImplPlatform
   BinaryAttachmentDto dco_decode_box_autoadd_binary_attachment_dto(dynamic raw);
 
   @protected
-  bool dco_decode_box_autoadd_bool(dynamic raw);
-
-  @protected
   ClientErrorDto dco_decode_box_autoadd_client_error_dto(dynamic raw);
 
   @protected
@@ -136,9 +134,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   MemberRoleDto dco_decode_box_autoadd_member_role_dto(dynamic raw);
-
-  @protected
-  OpenTargetDto dco_decode_box_autoadd_open_target_dto(dynamic raw);
 
   @protected
   PackageTargetDto dco_decode_box_autoadd_package_target_dto(dynamic raw);
@@ -280,6 +275,9 @@ abstract class GuiBridgeLibApiImplPlatform
   InvitationPhaseDto dco_decode_invitation_phase_dto(dynamic raw);
 
   @protected
+  LargeFileDto dco_decode_large_file_dto(dynamic raw);
+
+  @protected
   LaunchTypeDto dco_decode_launch_type_dto(dynamic raw);
 
   @protected
@@ -326,6 +324,9 @@ abstract class GuiBridgeLibApiImplPlatform
   List<FileVersionDto> dco_decode_list_file_version_dto(dynamic raw);
 
   @protected
+  List<LargeFileDto> dco_decode_list_large_file_dto(dynamic raw);
+
+  @protected
   List<MemberDto> dco_decode_list_member_dto(dynamic raw);
 
   @protected
@@ -351,9 +352,6 @@ abstract class GuiBridgeLibApiImplPlatform
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
-  List<ProcessSummaryDto> dco_decode_list_process_summary_dto(dynamic raw);
-
-  @protected
   List<(String, Map<String, String>)>
   dco_decode_list_record_string_map_string_string_none(dynamic raw);
 
@@ -373,6 +371,9 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   List<SpaceGrantDto> dco_decode_list_space_grant_dto(dynamic raw);
+
+  @protected
+  List<SpaceStorageDto> dco_decode_list_space_storage_dto(dynamic raw);
 
   @protected
   List<SpaceSummaryDto> dco_decode_list_space_summary_dto(dynamic raw);
@@ -454,9 +455,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
-
-  @protected
   ClientErrorDto? dco_decode_opt_box_autoadd_client_error_dto(dynamic raw);
 
   @protected
@@ -480,9 +478,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   MemberRoleDto? dco_decode_opt_box_autoadd_member_role_dto(dynamic raw);
-
-  @protected
-  OpenTargetDto? dco_decode_opt_box_autoadd_open_target_dto(dynamic raw);
 
   @protected
   PackageTargetDto? dco_decode_opt_box_autoadd_package_target_dto(dynamic raw);
@@ -564,9 +559,6 @@ abstract class GuiBridgeLibApiImplPlatform
   ProcessKindDto dco_decode_process_kind_dto(dynamic raw);
 
   @protected
-  ProcessSummaryDto dco_decode_process_summary_dto(dynamic raw);
-
-  @protected
   ProfileAvatarUpdateDto dco_decode_profile_avatar_update_dto(dynamic raw);
 
   @protected
@@ -640,7 +632,19 @@ abstract class GuiBridgeLibApiImplPlatform
   SpaceGrantDto dco_decode_space_grant_dto(dynamic raw);
 
   @protected
+  SpaceStorageDto dco_decode_space_storage_dto(dynamic raw);
+
+  @protected
   SpaceSummaryDto dco_decode_space_summary_dto(dynamic raw);
+
+  @protected
+  StorageItemCategoryDto dco_decode_storage_item_category_dto(dynamic raw);
+
+  @protected
+  StorageOverviewDto dco_decode_storage_overview_dto(dynamic raw);
+
+  @protected
+  StorageReclaimResultDto dco_decode_storage_reclaim_result_dto(dynamic raw);
 
   @protected
   TargetKindDto dco_decode_target_kind_dto(dynamic raw);
@@ -713,9 +717,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   VfsWriteSessionDto dco_decode_vfs_write_session_dto(dynamic raw);
-
-  @protected
-  WallpaperFitDto dco_decode_wallpaper_fit_dto(dynamic raw);
 
   @protected
   WatchBatchDto dco_decode_watch_batch_dto(dynamic raw);
@@ -829,9 +830,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  bool sse_decode_box_autoadd_bool(SseDeserializer deserializer);
-
-  @protected
   ClientErrorDto sse_decode_box_autoadd_client_error_dto(
     SseDeserializer deserializer,
   );
@@ -871,11 +869,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   MemberRoleDto sse_decode_box_autoadd_member_role_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  OpenTargetDto sse_decode_box_autoadd_open_target_dto(
     SseDeserializer deserializer,
   );
 
@@ -1061,6 +1054,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  LargeFileDto sse_decode_large_file_dto(SseDeserializer deserializer);
+
+  @protected
   LaunchTypeDto sse_decode_launch_type_dto(SseDeserializer deserializer);
 
   @protected
@@ -1127,6 +1123,11 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  List<LargeFileDto> sse_decode_list_large_file_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<MemberDto> sse_decode_list_member_dto(SseDeserializer deserializer);
 
   @protected
@@ -1152,11 +1153,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
-
-  @protected
-  List<ProcessSummaryDto> sse_decode_list_process_summary_dto(
-    SseDeserializer deserializer,
-  );
 
   @protected
   List<(String, Map<String, String>)>
@@ -1186,6 +1182,11 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   List<SpaceGrantDto> sse_decode_list_space_grant_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<SpaceStorageDto> sse_decode_list_space_storage_dto(
     SseDeserializer deserializer,
   );
 
@@ -1293,9 +1294,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
-
-  @protected
   ClientErrorDto? sse_decode_opt_box_autoadd_client_error_dto(
     SseDeserializer deserializer,
   );
@@ -1325,11 +1323,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   MemberRoleDto? sse_decode_opt_box_autoadd_member_role_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  OpenTargetDto? sse_decode_opt_box_autoadd_open_target_dto(
     SseDeserializer deserializer,
   );
 
@@ -1427,11 +1420,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   ProcessKindDto sse_decode_process_kind_dto(SseDeserializer deserializer);
-
-  @protected
-  ProcessSummaryDto sse_decode_process_summary_dto(
-    SseDeserializer deserializer,
-  );
 
   @protected
   ProfileAvatarUpdateDto sse_decode_profile_avatar_update_dto(
@@ -1535,7 +1523,25 @@ abstract class GuiBridgeLibApiImplPlatform
   SpaceGrantDto sse_decode_space_grant_dto(SseDeserializer deserializer);
 
   @protected
+  SpaceStorageDto sse_decode_space_storage_dto(SseDeserializer deserializer);
+
+  @protected
   SpaceSummaryDto sse_decode_space_summary_dto(SseDeserializer deserializer);
+
+  @protected
+  StorageItemCategoryDto sse_decode_storage_item_category_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  StorageOverviewDto sse_decode_storage_overview_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  StorageReclaimResultDto sse_decode_storage_reclaim_result_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   TargetKindDto sse_decode_target_kind_dto(SseDeserializer deserializer);
@@ -1626,9 +1632,6 @@ abstract class GuiBridgeLibApiImplPlatform
   VfsWriteSessionDto sse_decode_vfs_write_session_dto(
     SseDeserializer deserializer,
   );
-
-  @protected
-  WallpaperFitDto sse_decode_wallpaper_fit_dto(SseDeserializer deserializer);
 
   @protected
   WatchBatchDto sse_decode_watch_batch_dto(SseDeserializer deserializer);
@@ -1774,9 +1777,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_box_autoadd_bool(bool self, SseSerializer serializer);
-
-  @protected
   void sse_encode_box_autoadd_client_error_dto(
     ClientErrorDto self,
     SseSerializer serializer,
@@ -1824,12 +1824,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_box_autoadd_member_role_dto(
     MemberRoleDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_open_target_dto(
-    OpenTargetDto self,
     SseSerializer serializer,
   );
 
@@ -2071,6 +2065,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_large_file_dto(LargeFileDto self, SseSerializer serializer);
+
+  @protected
   void sse_encode_launch_type_dto(LaunchTypeDto self, SseSerializer serializer);
 
   @protected
@@ -2149,6 +2146,12 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_list_large_file_dto(
+    List<LargeFileDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_member_dto(
     List<MemberDto> self,
     SseSerializer serializer,
@@ -2188,12 +2191,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_list_process_summary_dto(
-    List<ProcessSummaryDto> self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_list_record_string_map_string_string_none(
     List<(String, Map<String, String>)> self,
     SseSerializer serializer,
@@ -2226,6 +2223,12 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_list_space_grant_dto(
     List<SpaceGrantDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_space_storage_dto(
+    List<SpaceStorageDto> self,
     SseSerializer serializer,
   );
 
@@ -2356,9 +2359,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer);
-
-  @protected
   void sse_encode_opt_box_autoadd_client_error_dto(
     ClientErrorDto? self,
     SseSerializer serializer,
@@ -2394,12 +2394,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_opt_box_autoadd_member_role_dto(
     MemberRoleDto? self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_opt_box_autoadd_open_target_dto(
-    OpenTargetDto? self,
     SseSerializer serializer,
   );
 
@@ -2523,12 +2517,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_process_kind_dto(
     ProcessKindDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_process_summary_dto(
-    ProcessSummaryDto self,
     SseSerializer serializer,
   );
 
@@ -2665,8 +2653,32 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_encode_space_grant_dto(SpaceGrantDto self, SseSerializer serializer);
 
   @protected
+  void sse_encode_space_storage_dto(
+    SpaceStorageDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_space_summary_dto(
     SpaceSummaryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_storage_item_category_dto(
+    StorageItemCategoryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_storage_overview_dto(
+    StorageOverviewDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_storage_reclaim_result_dto(
+    StorageReclaimResultDto self,
     SseSerializer serializer,
   );
 
@@ -2784,12 +2796,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_vfs_write_session_dto(
     VfsWriteSessionDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_wallpaper_fit_dto(
-    WallpaperFitDto self,
     SseSerializer serializer,
   );
 

@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../../../l10n/app_localizations.dart';
 import '../../../state/workspace_controller.dart';
@@ -51,6 +54,16 @@ class _JoinSpaceModalState extends State<_JoinSpaceModal> {
     super.dispose();
   }
 
+  Future<void> _pasteFromClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text?.trim();
+    if (!mounted || text == null || text.isEmpty) return;
+    _bundleController.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+  }
+
   Future<void> _submit() async {
     final raw = _bundleController.text.trim();
     if (raw.isEmpty) {
@@ -87,8 +100,21 @@ class _JoinSpaceModalState extends State<_JoinSpaceModal> {
                 autofocus: true,
                 minLines: 2,
                 maxLines: 3,
+                textInputAction: TextInputAction.done,
+                onSubmitted: (_) {
+                  if (!ctrl.busy && _canSubmit) {
+                    unawaited(_submit());
+                  }
+                },
                 decoration: InputDecoration(
                   hintText: l10n.pasteInviteBundle,
+                  suffixIcon: IconButton(
+                    tooltip: l10n.pasteAction,
+                    onPressed: ctrl.busy
+                        ? null
+                        : () => unawaited(_pasteFromClipboard()),
+                    icon: const Icon(Icons.content_paste_rounded, size: 18),
+                  ),
                 ),
                 style: TextStyle(
                   color: cs.onSurface,
@@ -98,11 +124,26 @@ class _JoinSpaceModalState extends State<_JoinSpaceModal> {
                 ),
               ),
               const SizedBox(height: 16),
-              FilledButton.icon(
-                key: const ValueKey('claim_invite_submit_button'),
-                onPressed: (ctrl.busy || !_canSubmit) ? null : _submit,
-                icon: const Icon(Icons.login_rounded, size: 18),
-                label: Text(l10n.joinSpace),
+              OverflowBar(
+                alignment: MainAxisAlignment.end,
+                overflowAlignment: OverflowBarAlignment.end,
+                spacing: 8,
+                overflowSpacing: 8,
+                children: [
+                  TextButton(
+                    onPressed: () {
+                      ctrl.clearError();
+                      Navigator.of(context).pop(false);
+                    },
+                    child: Text(l10n.cancel),
+                  ),
+                  FilledButton.icon(
+                    key: const ValueKey('claim_invite_submit_button'),
+                    onPressed: (ctrl.busy || !_canSubmit) ? null : _submit,
+                    icon: const Icon(Icons.login_rounded, size: 18),
+                    label: Text(l10n.joinSpace),
+                  ),
+                ],
               ),
             ],
           ),

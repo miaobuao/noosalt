@@ -6,4 +6,5 @@ export 'dto/runtime.dart';
 export 'dto/services.dart';
 export 'dto/shell.dart';
 export 'dto/space.dart';
+export 'dto/storage.dart';
 export 'dto/vfs.dart';

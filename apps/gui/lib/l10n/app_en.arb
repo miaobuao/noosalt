@@ -528,6 +528,7 @@
   "capHostAssetRead": "Read device-local host media assets (such as backdrop)",
   "capHostAssetWrite": "Update or clear device-local host media assets",
   "capHostNodeRead": "Read local account summary, paired devices, and node details",
+  "capHostStorageManage": "Manage local storage limit and clear temporary cache",
   "capHostSecuritySpaceLifecycle": "Open trusted host dialogs to create, join, or remove Spaces",
   "capHostSecurityAccountAndDevice": "Open trusted host dialogs for accounts, devices, and locking",
   "capSpacesRead": "List Spaces you belong to",
@@ -682,5 +683,11 @@
       }
     }
   },
-  "confirmTransferOwnershipAction": "Transfer ownership"
+  "confirmTransferOwnershipAction": "Transfer ownership",
+  "onboardingCreateIdentityHint": "Generate an end-to-end encrypted identity stored locally on this device.",
+  "showPasswordTooltip": "Show password",
+  "hidePasswordTooltip": "Hide password",
+  "pasteAction": "Paste",
+  "saveAsInvalidDirError": "Directory must start with / and cannot contain .. or \\",
+  "saveAsInvalidFileNameError": "Enter a valid file name without / or \\"
 }

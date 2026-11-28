@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use space_os::runtime_services::model;
 
 use super::common::{ClientErrorDto, NodeIdentityStateDto};
@@ -290,34 +292,6 @@ impl From<ClientUiScaleModeDto> for model::ClientUiScaleMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum WallpaperFitDto {
-    #[default]
-    Cover,
-    Contain,
-    Center,
-}
-
-impl From<model::WallpaperFit> for WallpaperFitDto {
-    fn from(v: model::WallpaperFit) -> Self {
-        match v {
-            model::WallpaperFit::Cover => Self::Cover,
-            model::WallpaperFit::Contain => Self::Contain,
-            model::WallpaperFit::Center => Self::Center,
-        }
-    }
-}
-
-impl From<WallpaperFitDto> for model::WallpaperFit {
-    fn from(v: WallpaperFitDto) -> Self {
-        match v {
-            WallpaperFitDto::Cover => Self::Cover,
-            WallpaperFitDto::Contain => Self::Contain,
-            WallpaperFitDto::Center => Self::Center,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostAssetMediaKindDto {
     Image,
@@ -379,18 +353,13 @@ impl From<model::HostAssetInfo> for HostAssetInfoDto {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClientPreferencesDto {
     pub theme_mode: ClientThemeModeDto,
     pub locale: ClientLocaleDto,
     pub ui_scale_mode: ClientUiScaleModeDto,
     pub ui_scale_pct: u16,
-    pub dock_opacity_pct: u8,
-    pub dock_blur_px: u8,
-    pub window_opacity_pct: u8,
-    pub window_blur_px: u8,
-    pub wallpaper_fit: WallpaperFitDto,
-    pub wallpaper_dim_pct: u8,
+    pub surface_prefs: HashMap<String, String>,
 }
 
 impl Default for ClientPreferencesDto {
@@ -400,12 +369,7 @@ impl Default for ClientPreferencesDto {
             locale: ClientLocaleDto::default(),
             ui_scale_mode: ClientUiScaleModeDto::Auto,
             ui_scale_pct: model::DEFAULT_UI_SCALE_PCT,
-            dock_opacity_pct: model::DEFAULT_DOCK_OPACITY_PCT,
-            dock_blur_px: model::DEFAULT_DOCK_BLUR_PX,
-            window_opacity_pct: model::DEFAULT_WINDOW_OPACITY_PCT,
-            window_blur_px: model::DEFAULT_WINDOW_BLUR_PX,
-            wallpaper_fit: WallpaperFitDto::default(),
-            wallpaper_dim_pct: model::DEFAULT_WALLPAPER_DIM_PCT,
+            surface_prefs: HashMap::new(),
         }
     }
 }
@@ -417,12 +381,7 @@ impl From<model::ClientPreferences> for ClientPreferencesDto {
             locale: v.locale.into(),
             ui_scale_mode: v.ui_scale_mode.into(),
             ui_scale_pct: v.ui_scale_pct.get(),
-            dock_opacity_pct: v.dock_opacity_pct.get(),
-            dock_blur_px: v.dock_blur_px.get(),
-            window_opacity_pct: v.window_opacity_pct.get(),
-            window_blur_px: v.window_blur_px.get(),
-            wallpaper_fit: v.wallpaper_fit.into(),
-            wallpaper_dim_pct: v.wallpaper_dim_pct.get(),
+            surface_prefs: v.surface_prefs.into_iter().collect(),
         }
     }
 }
@@ -436,21 +395,7 @@ impl TryFrom<ClientPreferencesDto> for model::ClientPreferences {
             locale: v.locale.into(),
             ui_scale_mode: v.ui_scale_mode.into(),
             ui_scale_pct: model::UiScalePct::try_new(v.ui_scale_pct, "ui_scale_pct")?,
-            dock_opacity_pct: model::DockOpacityPct::try_new(
-                v.dock_opacity_pct,
-                "dock_opacity_pct",
-            )?,
-            dock_blur_px: model::DockBlurPx::try_new(v.dock_blur_px, "dock_blur_px")?,
-            window_opacity_pct: model::WindowOpacityPct::try_new(
-                v.window_opacity_pct,
-                "window_opacity_pct",
-            )?,
-            window_blur_px: model::WindowBlurPx::try_new(v.window_blur_px, "window_blur_px")?,
-            wallpaper_fit: v.wallpaper_fit.into(),
-            wallpaper_dim_pct: model::WallpaperDimPct::try_new(
-                v.wallpaper_dim_pct,
-                "wallpaper_dim_pct",
-            )?,
+            surface_prefs: model::validate_surface_prefs(v.surface_prefs)?,
         })
     }
 }

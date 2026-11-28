@@ -179,12 +179,7 @@ class _RecordingClientGateway implements ClientGateway {
       locale: ClientLocaleDto.system,
       uiScaleMode: ClientUiScaleModeDto.auto,
       uiScalePct: 100,
-      dockOpacityPct: 84,
-      dockBlurPx: 20,
-      windowOpacityPct: 100,
-      windowBlurPx: 20,
-      wallpaperFit: WallpaperFitDto.cover,
-      wallpaperDimPct: 0,
+      surfacePrefs: <String, String>{},
     ),
   );
 
@@ -258,6 +253,40 @@ class _RecordingClientGateway implements ClientGateway {
         endpointHex: 'ep_1',
         addrs: const [],
       );
+
+  @override
+  Future<StorageOverviewDto> storageOverview({required BigInt nodeId}) async =>
+      StorageOverviewDto(
+        totalUsedBytes: BigInt.zero,
+        physicalBlobBytes: BigInt.zero,
+        filesBytes: BigInt.zero,
+        chatMediaBytes: BigInt.zero,
+        historyBytes: BigInt.zero,
+        reclaimableBytes: BigInt.zero,
+        otherBytes: BigInt.zero,
+        reclaimableChunkCount: BigInt.zero,
+        reclaimBlockedPendingSync: false,
+        truncated: false,
+        largeFileThresholdBytes: BigInt.from(50 * 1024 * 1024),
+        spaces: const [],
+        largestFiles: const [],
+      );
+
+  @override
+  Future<StorageOverviewDto> setStorageQuota({
+    required BigInt nodeId,
+    BigInt? quotaBytes,
+  }) async => storageOverview(nodeId: nodeId);
+
+  @override
+  Future<StorageReclaimResultDto> reclaimStorage({
+    required BigInt nodeId,
+  }) async => StorageReclaimResultDto(
+    freedBytes: BigInt.zero,
+    freedChunks: BigInt.zero,
+    remainingPhysicalBytes: BigInt.zero,
+    abortedPendingDeps: false,
+  );
 
   @override
   Future<List<SpaceSummaryDto>> listSpaces({required BigInt nodeId}) async => [
@@ -427,13 +456,7 @@ class _RecordingClientGateway implements ClientGateway {
     required BigInt pid,
   }) async => [_space];
 
-  @override
-  Future<LaunchedProcessDto> procSpawnApp({
-    required BigInt nodeId,
-    required BigInt desktopPid,
-    required String appId,
-    String? sourceSpaceHex,
-  }) async {
+  LaunchedProcessDto makeChildProc(BigInt desktopPid, String appId) {
     final pid = _nextPid;
     _nextPid += BigInt.one;
     return LaunchedProcessDto(
@@ -619,16 +642,11 @@ void main() {
       final dispatcher = rootState.hostGateway!.rpcDispatcher;
       final workbenchPid = dispatcher.desktopProc!.pid;
 
-      // 2. Workbench spawns Members via HostRpcDispatcher -> zero entryHtml/appFiles leaked.
-      final spawned = await tester.runAsync(
-        () => dispatcher.dispatch(workbenchPid, 'proc.spawn', {
-          'appId': 'sys.members',
-        }),
-      );
-      final spawnedMap = spawned! as Map<String, Object?>;
-      expect(spawnedMap.containsKey('entryHtml'), isFalse);
-      expect(spawnedMap.containsKey('appFiles'), isFalse);
-      final membersPid = BigInt.from(spawnedMap['pid']! as int);
+      // 2. Register Members child process via HostRpcDispatcher.
+      final membersProc = gateway.makeChildProc(workbenchPid, 'sys.members');
+      dispatcher.registerChildProcess(membersProc);
+      dispatcher.syncFocusedPid(membersProc.pid);
+      final membersPid = membersProc.pid;
 
       final members = await dispatcher.dispatch(membersPid, 'members.list', {});
       expect(members, hasLength(2));
@@ -755,12 +773,10 @@ void main() {
       final dispatcher = rootState.hostGateway!.rpcDispatcher;
       final workbenchPid = dispatcher.desktopProc!.pid;
 
-      final spawned = (await tester.runAsync(
-        () => dispatcher.dispatch(workbenchPid, 'proc.spawn', {
-          'appId': 'sys.members',
-        }),
-      ))! as Map<String, Object?>;
-      final membersPid = BigInt.from(spawned['pid']! as int);
+      final membersProc = gateway.makeChildProc(workbenchPid, 'sys.members');
+      dispatcher.registerChildProcess(membersProc);
+      dispatcher.syncFocusedPid(membersProc.pid);
+      final membersPid = membersProc.pid;
 
       final expirySecs =
           DateTime.now().add(const Duration(hours: 24)).millisecondsSinceEpoch ~/
@@ -904,8 +920,8 @@ void main() {
       expect(((await transferFuture)! as Map)['status'], 'transferred');
       expect(gateway.transferredOwnerHexes, [_RecordingClientGateway._editorHex]);
 
-      final mountFuture = dispatcher.dispatch(workbenchPid, 'wm.grantMount', {
-        'targetPid': membersPid.toInt(),
+      dispatcher.syncFocusedPid(membersPid);
+      final mountFuture = dispatcher.dispatch(membersPid, 'sys.requestMount', {
         'mountPoint': '/space/shared',
         'spaceSubpath': '/docs',
         'writable': true,
